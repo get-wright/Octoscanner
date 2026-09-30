@@ -1,0 +1,684 @@
+{
+  "prototype": true,
+  "analysis": "flow-sensitive within-function; unknown arguments/receivers taint results; no call-body traversal; not Python-wide soundness",
+  "complete": false,
+  "files": [
+    "tests/fixtures/python/oss/django_escape.py",
+    "tests/fixtures/python/oss/django_escape_removed.py",
+    "tests/fixtures/python/oss/django_escape_request.py",
+    "tests/fixtures/python/oss/django_parameterized.py",
+    "tests/fixtures/python/oss/django_parameterized_request.py",
+    "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+    "tests/fixtures/python/oss/pygoat_command.py",
+    "tests/fixtures/python/oss/pygoat_command_reassigned.py",
+    "tests/fixtures/python/oss/pygoat_sql.py"
+  ],
+  "findings": [
+    {
+      "rule": "oss-html-trust-boundary",
+      "file": "tests/fixtures/python/oss/django_escape_removed.py",
+      "start_byte": 240,
+      "end_byte": 249,
+      "line": 6,
+      "column": 23,
+      "message": "Display data marked as safe HTML without encoding",
+      "severity": "ERROR",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 240,
+              "end": 249
+            },
+            "text": "str(text)"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 240,
+              "end": 249
+            },
+            "text": "str(text)"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "oss-request-to-shell",
+      "file": "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+      "start_byte": 379,
+      "end_byte": 386,
+      "line": 9,
+      "column": 22,
+      "message": "Request input reaches a shell command",
+      "severity": "ERROR",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 260,
+              "end": 286
+            },
+            "text": "request.POST.get('domain')"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 251,
+              "end": 286
+            },
+            "text": "domain = request.POST.get('domain')"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 300,
+              "end": 319
+            },
+            "text": "html.escape(domain)"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 291,
+              "end": 319
+            },
+            "text": "domain = html.escape(domain)"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 334,
+              "end": 357
+            },
+            "text": "'dig {}'.format(domain)"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 324,
+              "end": 357
+            },
+            "text": "command = 'dig {}'.format(domain)"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 379,
+              "end": 386
+            },
+            "text": "command"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "oss-request-to-shell",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "start_byte": 959,
+      "end_byte": 966,
+      "line": 21,
+      "column": 21,
+      "message": "Request input reaches a shell command",
+      "severity": "ERROR",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 371,
+              "end": 397
+            },
+            "text": "request.POST.get('domain')"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 364,
+              "end": 397
+            },
+            "text": "domain=request.POST.get('domain')"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 495,
+              "end": 570
+            },
+            "text": "re.sub(r'^(?:(https?|ftp)://)?(?:www\\.)?', '', domain, flags=re.IGNORECASE)"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 486,
+              "end": 570
+            },
+            "text": "domain = re.sub(r'^(?:(https?|ftp)://)?(?:www\\.)?', '', domain, flags=re.IGNORECASE)"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 682,
+              "end": 710
+            },
+            "text": "\"nslookup {}\".format(domain)"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 674,
+              "end": 710
+            },
+            "text": "command=\"nslookup {}\".format(domain)"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 959,
+              "end": 966
+            },
+            "text": "command"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "oss-request-to-sql",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "start_byte": 702,
+      "end_byte": 711,
+      "line": 19,
+      "column": 43,
+      "message": "Request input reaches the SQL query string",
+      "severity": "ERROR",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 317,
+              "end": 341
+            },
+            "text": "request.POST.get('name')"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 312,
+              "end": 341
+            },
+            "text": "name=request.POST.get('name')"
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 481,
+              "end": 533
+            },
+            "text": "\"SELECT * FROM introduction_login WHERE user='\"+name"
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 481,
+              "end": 552
+            },
+            "text": "\"SELECT * FROM introduction_login WHERE user='\"+name+\"' AND password='\""
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 481,
+              "end": 561
+            },
+            "text": "\"SELECT * FROM introduction_login WHERE user='\"+name+\"' AND password='\"+password"
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 481,
+              "end": 565
+            },
+            "text": "\"SELECT * FROM introduction_login WHERE user='\"+name+\"' AND password='\"+password+\"'\""
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 469,
+              "end": 565
+            },
+            "text": "sql_query = \"SELECT * FROM introduction_login WHERE user='\"+name+\"' AND password='\"+password+\"'\""
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 702,
+              "end": 711
+            },
+            "text": "sql_query"
+          }
+        ],
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 360,
+              "end": 384
+            },
+            "text": "request.POST.get('pass')"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 351,
+              "end": 384
+            },
+            "text": "password=request.POST.get('pass')"
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 481,
+              "end": 561
+            },
+            "text": "\"SELECT * FROM introduction_login WHERE user='\"+name+\"' AND password='\"+password"
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 481,
+              "end": 565
+            },
+            "text": "\"SELECT * FROM introduction_login WHERE user='\"+name+\"' AND password='\"+password+\"'\""
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 469,
+              "end": 565
+            },
+            "text": "sql_query = \"SELECT * FROM introduction_login WHERE user='\"+name+\"' AND password='\"+password+\"'\""
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 702,
+              "end": 711
+            },
+            "text": "sql_query"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "oss-shell-enabled",
+      "file": "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+      "start_byte": 362,
+      "end_byte": 399,
+      "line": 9,
+      "column": 5,
+      "message": "Shell-enabled subprocess call",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "oss-shell-enabled",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "start_byte": 921,
+      "end_byte": 1088,
+      "line": 20,
+      "column": 27,
+      "message": "Shell-enabled subprocess call",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "oss-shell-enabled",
+      "file": "tests/fixtures/python/oss/pygoat_command_reassigned.py",
+      "start_byte": 412,
+      "end_byte": 449,
+      "line": 10,
+      "column": 5,
+      "message": "Shell-enabled subprocess call",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    }
+  ],
+  "diagnostics": [
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/django_escape.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 607
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_DECORATOR",
+      "file": "tests/fixtures/python/oss/django_escape.py",
+      "rule": null,
+      "message": "decorator execution and transformed callable semantics are not modeled",
+      "line": 4,
+      "column": 1,
+      "span": {
+        "start": 231,
+        "end": 253
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/django_escape_removed.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 251
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/django_escape_request.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 322
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/django_parameterized.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 704
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/django_parameterized.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 9,
+      "column": 14,
+      "span": {
+        "start": 399,
+        "end": 422
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/django_parameterized.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 10,
+      "column": 14,
+      "span": {
+        "start": 436,
+        "end": 455
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/django_parameterized.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 13,
+      "column": 43,
+      "span": {
+        "start": 575,
+        "end": 583
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/django_parameterized_request.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 413
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/django_parameterized_request.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 8,
+      "column": 38,
+      "span": {
+        "start": 400,
+        "end": 411
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 400
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 1764
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_DECORATOR",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "rule": null,
+      "message": "decorator execution and transformed callable semantics are not modeled",
+      "line": 4,
+      "column": 1,
+      "span": {
+        "start": 243,
+        "end": 255
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_EXCEPTION_APPROXIMATION",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "rule": null,
+      "message": "handler entry joins pre/post try-statement states; exception types are not resolved",
+      "line": 18,
+      "column": 13,
+      "span": {
+        "start": 804,
+        "end": 1545
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_UNPACK",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "rule": null,
+      "message": "unpacking uses a union of all elements, not element-level values",
+      "line": 25,
+      "column": 17,
+      "span": {
+        "start": 1105,
+        "end": 1143
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 34,
+      "column": 62,
+      "span": {
+        "start": 1527,
+        "end": 1544
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 36,
+      "column": 58,
+      "span": {
+        "start": 1629,
+        "end": 1646
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/pygoat_command_reassigned.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 450
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 1708
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_EXCEPTION_APPROXIMATION",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "rule": null,
+      "message": "handler entry joins pre/post try-statement states; exception types are not resolved",
+      "line": 17,
+      "column": 17,
+      "span": {
+        "start": 615,
+        "end": 1049
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 25,
+      "column": 25,
+      "span": {
+        "start": 921,
+        "end": 1048
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 31,
+      "column": 26,
+      "span": {
+        "start": 1100,
+        "end": 1106
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 32,
+      "column": 67,
+      "span": {
+        "start": 1178,
+        "end": 1192
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 37,
+      "column": 25,
+      "span": {
+        "start": 1357,
+        "end": 1484
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 42,
+      "column": 63,
+      "span": {
+        "start": 1566,
+        "end": 1590
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    }
+  ],
+  "states": []
+}

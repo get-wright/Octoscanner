@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "rules": ["demo-flow", "marker-collision", "unicode-focus", "quoted-ellipsis", "comment-dollar", "normalized-binding"],
+  "inputs": ["control.py"],
+  "findings": [
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(second)", "focus": "second"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(value)\n\n\ndef loop_may_not_run", "focus": "value"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(value)  # zero iterations", "focus": "value"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(exception_data)", "focus": "exception_data"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(finally_data)\n", "focus": "finally_data"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(receiver_result)", "focus": "receiver_result"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(alias)", "focus": "alias"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(holder_alias.field)", "focus": "holder_alias.field"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(dynamic_result)", "focus": "dynamic_result"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(callable_result)", "focus": "callable_result"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(chain_copy)", "focus": "chain_copy"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(expression_data)", "focus": "expression_data"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(break_data)", "focus": "break_data"},
+    {"rule": "demo-flow", "file": "control.py", "anchor": "sink(continue_data)", "focus": "continue_data"},
+    {"rule": "marker-collision", "file": "control.py", "anchor": "same(__SAST_SLOT_0, actual)"},
+    {"rule": "unicode-focus", "file": "control.py", "anchor": "inspect(\"é\", actual)", "focus": "actual"},
+    {"rule": "quoted-ellipsis", "file": "control.py", "anchor": "literal(\"...\")"},
+    {"rule": "comment-dollar", "file": "control.py", "anchor": "money(\"$\")"},
+    {"rule": "normalized-binding", "file": "control.py", "anchor": "equivalent(\n        actual + secondary,\n        (actual +  # $NOT_A_PATTERN_TOKEN ...\n         secondary),\n    )"}
+  ],
+  "required_diagnostics": ["W_OPAQUE_CALL_EFFECTS", "W_EXCEPTION_APPROXIMATION", "W_CONTAINER", "W_MUTATION", "W_DYNAMIC"]
+}

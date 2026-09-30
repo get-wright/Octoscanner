@@ -1,0 +1,758 @@
+{
+  "prototype": true,
+  "analysis": "flow-sensitive within-function; unknown arguments/receivers taint results; no call-body traversal; not Python-wide soundness",
+  "complete": false,
+  "files": [
+    "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py"
+  ],
+  "findings": [
+    {
+      "rule": "comment-dollar",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 3213,
+      "end_byte": 3223,
+      "line": 151,
+      "column": 5,
+      "message": "Pattern comments do not create placeholders",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 372,
+      "end_byte": 377,
+      "line": 17,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 354,
+              "end": 362
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 346,
+              "end": 362
+            },
+            "text": "value = source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 372,
+              "end": 377
+            },
+            "text": "value"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 478,
+      "end_byte": 483,
+      "line": 24,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 421,
+              "end": 429
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 413,
+              "end": 429
+            },
+            "text": "value = source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 478,
+              "end": 483
+            },
+            "text": "value"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 1230,
+      "end_byte": 1244,
+      "line": 64,
+      "column": 14,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1160,
+              "end": 1168
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1143,
+              "end": 1168
+            },
+            "text": "exception_data = source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1230,
+              "end": 1244
+            },
+            "text": "exception_data"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 1354,
+      "end_byte": 1366,
+      "line": 72,
+      "column": 14,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1295,
+              "end": 1303
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1280,
+              "end": 1303
+            },
+            "text": "finally_data = source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1354,
+              "end": 1366
+            },
+            "text": "finally_data"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 1546,
+      "end_byte": 1561,
+      "line": 79,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1479,
+              "end": 1487
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1468,
+              "end": 1487
+            },
+            "text": "receiver = source()"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 1510,
+              "end": 1536
+            },
+            "text": "receiver.transform('safe')"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1492,
+              "end": 1536
+            },
+            "text": "receiver_result = receiver.transform('safe')"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1546,
+              "end": 1561
+            },
+            "text": "receiver_result"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 1656,
+      "end_byte": 1661,
+      "line": 86,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1637,
+              "end": 1645
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "mutation approximation",
+            "span": {
+              "start": 1624,
+              "end": 1646
+            },
+            "text": "items.append(source())"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1656,
+              "end": 1661
+            },
+            "text": "alias"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 1804,
+      "end_byte": 1822,
+      "line": 92,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1786,
+              "end": 1794
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "write/alias approximation",
+            "span": {
+              "start": 1771,
+              "end": 1794
+            },
+            "text": "holder.field = source()"
+          },
+          {
+            "kind": "receiver",
+            "span": {
+              "start": 1804,
+              "end": 1822
+            },
+            "text": "holder_alias.field"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1804,
+              "end": 1822
+            },
+            "text": "holder_alias.field"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 1940,
+      "end_byte": 1954,
+      "line": 97,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1921,
+              "end": 1929
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 1916,
+              "end": 1930
+            },
+            "text": "eval(source())"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1899,
+              "end": 1930
+            },
+            "text": "dynamic_result = eval(source())"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1940,
+              "end": 1954
+            },
+            "text": "dynamic_result"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 2101,
+      "end_byte": 2116,
+      "line": 103,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 2044,
+              "end": 2052
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 2027,
+              "end": 2052
+            },
+            "text": "callable_value = source()"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 2075,
+              "end": 2091
+            },
+            "text": "callable_value()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 2057,
+              "end": 2091
+            },
+            "text": "callable_result = callable_value()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 2101,
+              "end": 2116
+            },
+            "text": "callable_result"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 2195,
+      "end_byte": 2205,
+      "line": 108,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 2177,
+              "end": 2185
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 2164,
+              "end": 2185
+            },
+            "text": "chain_copy = source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 2195,
+              "end": 2205
+            },
+            "text": "chain_copy"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 2298,
+      "end_byte": 2313,
+      "line": 114,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 2265,
+              "end": 2273
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 2246,
+              "end": 2273
+            },
+            "text": "expression_data := source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 2298,
+              "end": 2313
+            },
+            "text": "expression_data"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 2432,
+      "end_byte": 2442,
+      "line": 122,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 2400,
+              "end": 2408
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 2387,
+              "end": 2408
+            },
+            "text": "break_data = source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 2432,
+              "end": 2442
+            },
+            "text": "break_data"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "demo-flow",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 2619,
+      "end_byte": 2632,
+      "line": 131,
+      "column": 10,
+      "message": "Local input reaches the focused value",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 2538,
+              "end": 2546
+            },
+            "text": "source()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 2522,
+              "end": 2546
+            },
+            "text": "continue_data = source()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 2619,
+              "end": 2632
+            },
+            "text": "continue_data"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "marker-collision",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 2876,
+      "end_byte": 2903,
+      "line": 145,
+      "column": 5,
+      "message": "Literal identifier and annotated placeholder remain distinct",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "normalized-binding",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 3254,
+      "end_byte": 3366,
+      "line": 152,
+      "column": 5,
+      "message": "Parentheses and comments do not change repeated structural bindings",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "quoted-ellipsis",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 3054,
+      "end_byte": 3068,
+      "line": 148,
+      "column": 5,
+      "message": "Quoted ellipsis is an ordinary string",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "unicode-focus",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "start_byte": 3002,
+      "end_byte": 3008,
+      "line": 147,
+      "column": 19,
+      "message": "Focus after a multibyte literal",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    }
+  ],
+  "diagnostics": [
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 3367
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_LOOP_BUDGET",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "loop fixed point not reached within the configured iteration bound",
+      "line": 7,
+      "column": 5,
+      "span": {
+        "start": 141,
+        "end": 200
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_LOOP_BUDGET",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "loop fixed point not reached within the configured iteration bound",
+      "line": 15,
+      "column": 5,
+      "span": {
+        "start": 319,
+        "end": 362
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_EXCEPTION_APPROXIMATION",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "handler entry joins pre/post try-statement states; exception types are not resolved",
+      "line": 61,
+      "column": 5,
+      "span": {
+        "start": 1173,
+        "end": 1245
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_EXCEPTION_APPROXIMATION",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "handler entry joins pre/post try-statement states; exception types are not resolved",
+      "line": 69,
+      "column": 5,
+      "span": {
+        "start": 1308,
+        "end": 1367
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 83,
+      "column": 13,
+      "span": {
+        "start": 1599,
+        "end": 1601
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_MUTATION",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "mutable receiver/alias effects are overapproximated by contaminating local bindings",
+      "line": 85,
+      "column": 5,
+      "span": {
+        "start": 1624,
+        "end": 1646
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_MUTATION",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "attribute/subscript/alias writes are overapproximated; no clean verdict",
+      "line": 91,
+      "column": 5,
+      "span": {
+        "start": 1771,
+        "end": 1794
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_DYNAMIC",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "dynamic execution/reflection is not modeled; existing findings are retained",
+      "line": 96,
+      "column": 22,
+      "span": {
+        "start": 1916,
+        "end": 1930
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_LOOP_BUDGET",
+      "file": "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/cases/control.py",
+      "rule": null,
+      "message": "loop fixed point not reached within the configured iteration bound",
+      "line": 127,
+      "column": 5,
+      "span": {
+        "start": 2502,
+        "end": 2609
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    }
+  ],
+  "states": []
+}

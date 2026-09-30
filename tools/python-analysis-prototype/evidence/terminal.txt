@@ -1,0 +1,46 @@
+THROWAWAY Rust/tree-sitter Python analysis — no cross-file traversal
+
+tests/fixtures/python/oss/pygoat_command.py:21:21 [ERROR] oss-request-to-shell — Request input reaches a shell command
+  trace 1:
+    source (rule-defined) at 8:20 bytes [371..397) request.POST.get('domain')
+    assignment at 8:13 bytes [364..397) domain=request.POST.get('domain')
+    call result (arguments/receiver) at 10:22 bytes [495..570) re.sub(r'^(?:(https?|ftp)://)?(?:www\.)?', '', domain, flags=re.IGNORECASE)
+    assignment at 10:13 bytes [486..570) domain = re.sub(r'^(?:(https?|ftp)://)?(?:www\.)?', '', domain, flags=re.IGNORECASE)
+    call result (arguments/receiver) at 14:25 bytes [682..710) "nslookup {}".format(domain)
+    assignment at 14:17 bytes [674..710) command="nslookup {}".format(domain)
+    sink at 21:21 bytes [959..966) command
+tests/fixtures/python/oss/pygoat_sql.py:19:43 [ERROR] oss-request-to-sql — Request input reaches the SQL query string
+  trace 1:
+    source (rule-defined) at 7:14 bytes [317..341) request.POST.get('name')
+    assignment at 7:9 bytes [312..341) name=request.POST.get('name')
+    expression at 15:29 bytes [481..533) "SELECT * FROM introduction_login WHERE user='"+name
+    expression at 15:29 bytes [481..552) "SELECT * FROM introduction_login WHERE user='"+name+"' AND password='"
+    expression at 15:29 bytes [481..561) "SELECT * FROM introduction_login WHERE user='"+name+"' AND password='"+password
+    expression at 15:29 bytes [481..565) "SELECT * FROM introduction_login WHERE user='"+name+"' AND password='"+password+"'"
+    assignment at 15:17 bytes [469..565) sql_query = "SELECT * FROM introduction_login WHERE user='"+name+"' AND password='"+password+"'"
+    sink at 19:43 bytes [702..711) sql_query
+  trace 2:
+    source (rule-defined) at 9:18 bytes [360..384) request.POST.get('pass')
+    assignment at 9:9 bytes [351..384) password=request.POST.get('pass')
+    expression at 15:29 bytes [481..561) "SELECT * FROM introduction_login WHERE user='"+name+"' AND password='"+password
+    expression at 15:29 bytes [481..565) "SELECT * FROM introduction_login WHERE user='"+name+"' AND password='"+password+"'"
+    assignment at 15:17 bytes [469..565) sql_query = "SELECT * FROM introduction_login WHERE user='"+name+"' AND password='"+password+"'"
+    sink at 19:43 bytes [702..711) sql_query
+tests/fixtures/python/oss/pygoat_command.py:20:27 [INFO] oss-shell-enabled — Shell-enabled subprocess call
+INCOMPLETE tests/fixtures/python/oss/django_parameterized_request.py:1:1 W_OPAQUE_CALL_EFFECTS — argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled
+INCOMPLETE tests/fixtures/python/oss/django_parameterized_request.py:8:38 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+INCOMPLETE tests/fixtures/python/oss/pygoat_command.py:1:1 W_OPAQUE_CALL_EFFECTS — argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled
+INCOMPLETE tests/fixtures/python/oss/pygoat_command.py:4:1 W_DECORATOR — decorator execution and transformed callable semantics are not modeled
+INCOMPLETE tests/fixtures/python/oss/pygoat_command.py:18:13 W_EXCEPTION_APPROXIMATION — handler entry joins pre/post try-statement states; exception types are not resolved
+INCOMPLETE tests/fixtures/python/oss/pygoat_command.py:25:17 W_UNPACK — unpacking uses a union of all elements, not element-level values
+INCOMPLETE tests/fixtures/python/oss/pygoat_command.py:34:62 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+INCOMPLETE tests/fixtures/python/oss/pygoat_command.py:36:58 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+INCOMPLETE tests/fixtures/python/oss/pygoat_sql.py:1:1 W_OPAQUE_CALL_EFFECTS — argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled
+INCOMPLETE tests/fixtures/python/oss/pygoat_sql.py:17:17 W_EXCEPTION_APPROXIMATION — handler entry joins pre/post try-statement states; exception types are not resolved
+INCOMPLETE tests/fixtures/python/oss/pygoat_sql.py:25:25 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+INCOMPLETE tests/fixtures/python/oss/pygoat_sql.py:31:26 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+INCOMPLETE tests/fixtures/python/oss/pygoat_sql.py:32:67 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+INCOMPLETE tests/fixtures/python/oss/pygoat_sql.py:37:25 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+INCOMPLETE tests/fixtures/python/oss/pygoat_sql.py:42:63 W_CONTAINER — container values are unioned; element/alias precision is incomplete
+
+3 findings, 15 diagnostics; analysis INCOMPLETE (prototype scope only)

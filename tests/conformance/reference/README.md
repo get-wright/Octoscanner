@@ -64,7 +64,7 @@ python3 -m unittest discover -s tests/tooling -v
 
 These unit tests exercise manifest validation, focus byte offsets, duplicate findings, invalid result spans, and fail-fast version pinning without requiring either reference tool.
 
-`../invalid/` contains proposed Rust-scanner diagnostic expectations. They are not yet executable scanner tests and must not be reported as passing conformance checks.
+`../invalid/` contains proposed Rust-scanner diagnostic expectations. The [bounded native prototype](../../../tools/python-analysis-prototype/README.md) now executes these six rejection cases; that evidence is not release conformance or complete scanner support.
 
 ## Provenance
 

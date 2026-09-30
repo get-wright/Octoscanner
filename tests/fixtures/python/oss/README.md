@@ -71,17 +71,20 @@ preserves its known exact-sanitizer disagreement.
 
 ## Rust prototype boundary
 
-No Rust scanner has scanned these cases. Trace source anchors in `expected.json`
-are future prototype expectations. The SQL case names both input origins to
-exercise; it does not prescribe one terminal trace containing every path.
-The reference checker currently compares only finding locations.
+The [throwaway native experiment](../../../../tools/python-analysis-prototype/README.md),
+retained on branch `prototype/python-local-analysis`, now reproduces all seven
+finding spans and checks the trace source anchors in `expected.json`, including
+both SQL input origins. Human feedback is pending; this is not a production
+scanner capability or a whole-file clean verdict. The provenance/oracle files
+remain the original pre-experiment snapshots. The reference checker still
+compares only finding locations, not traces.
 
 The original functions expose decorators, exceptions, container use, and
 framework calls. Findings must survive unsupported constructs, but a scanner
 must visibly report incomplete analysis where those constructs are unmodeled.
 Zero expected taint findings for a named rule is **not** a whole-file clean
-security verdict. Add isolated loop/return/exception and unsupported-code cases
-when agreeing the [runnable prototype scope](../../../../.scratch/sast-scanner/issues/05-python-prototype.md).
+security verdict. Isolated loop/return/exception and unsupported-code cases now
+live with the experiment under the [runnable prototype scope](../../../../.scratch/sast-scanner/issues/05-python-prototype.md).
 
 See [corpus research](../../../../docs/research/python-oss-test-corpus.md) for the
 primary-source review and remaining release-evidence gaps.

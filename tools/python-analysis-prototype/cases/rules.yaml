@@ -1,0 +1,45 @@
+# Independently authored prototype walkthrough rules, not production coverage.
+rules:
+  - id: demo-flow
+    languages: [python]
+    message: Local input reaches the focused value
+    severity: WARNING
+    mode: taint
+    pattern-sources:
+      - pattern: source()
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: sink($VALUE)
+          - focus-metavariable: $VALUE
+    pattern-sanitizers:
+      - pattern: sanitize(...)
+        exact: true
+  - id: marker-collision
+    languages: [python]
+    message: Literal identifier and annotated placeholder remain distinct
+    severity: INFO
+    pattern: same(__SAST_SLOT_0, $VALUE)
+  - id: unicode-focus
+    languages: [python]
+    message: Focus after a multibyte literal
+    severity: INFO
+    patterns:
+      - pattern: inspect("é", $VALUE)
+      - focus-metavariable: $VALUE
+  - id: quoted-ellipsis
+    languages: [python]
+    message: Quoted ellipsis is an ordinary string
+    severity: INFO
+    pattern: literal("...")
+  - id: comment-dollar
+    languages: [python]
+    message: Pattern comments do not create placeholders
+    severity: INFO
+    pattern: |
+      money("$")  # $IGNORED and ... are just comment text
+  - id: normalized-binding
+    languages: [python]
+    message: Parentheses and comments do not change repeated structural bindings
+    severity: INFO
+    pattern: equivalent($VALUE, $VALUE)

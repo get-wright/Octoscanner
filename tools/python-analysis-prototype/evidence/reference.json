@@ -1,0 +1,608 @@
+{
+  "prototype": true,
+  "analysis": "flow-sensitive within-function; unknown arguments/receivers taint results; no call-body traversal; not Python-wide soundness",
+  "complete": false,
+  "files": [
+    "tests/conformance/reference/structural.py",
+    "tests/conformance/reference/taint.py"
+  ],
+  "findings": [
+    {
+      "rule": "alternative-calls",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 522,
+      "end_byte": 541,
+      "line": 15,
+      "column": 5,
+      "message": "Either call",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "alternative-calls",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 574,
+      "end_byte": 600,
+      "line": 16,
+      "column": 5,
+      "message": "Either call",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "argument-ellipsis",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 286,
+      "end_byte": 308,
+      "line": 11,
+      "column": 5,
+      "message": "Ordered argument sequence",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "argument-ellipsis",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 353,
+      "end_byte": 390,
+      "line": 12,
+      "column": 5,
+      "message": "Ordered argument sequence",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "exact-sanitizer",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 2207,
+      "end_byte": 2218,
+      "line": 81,
+      "column": 50,
+      "message": "Exact sanitizer does not suppress a sink in its arguments",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 2207,
+              "end": 2218
+            },
+            "text": "raw_value()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 2207,
+              "end": 2218
+            },
+            "text": "raw_value()"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "exact-source",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 2000,
+      "end_byte": 2012,
+      "line": 73,
+      "column": 23,
+      "message": "Exact source does not retroactively taint its arguments",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1945,
+              "end": 1977
+            },
+            "text": "exact_source_wrapper(\"constant\")"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1930,
+              "end": 1977
+            },
+            "text": "exact_result = exact_source_wrapper(\"constant\")"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 2000,
+              "end": 2012
+            },
+            "text": "exact_result"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "exclude-trusted",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 894,
+      "end_byte": 915,
+      "line": 29,
+      "column": 5,
+      "message": "Untrusted verification",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "exclude-trusted",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 946,
+      "end_byte": 982,
+      "line": 30,
+      "column": 5,
+      "message": "Untrusted verification",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "exclusion-range",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1782,
+      "end_byte": 1799,
+      "line": 63,
+      "column": 5,
+      "message": "A larger negative range is not a containing exclusion",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "focused-argument",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1108,
+      "end_byte": 1115,
+      "line": 35,
+      "column": 15,
+      "message": "Focused first argument",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "focused-sql",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 1287,
+      "end_byte": 1299,
+      "line": 49,
+      "column": 25,
+      "message": "User input reaches the query string",
+      "severity": "ERROR",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1166,
+              "end": 1190
+            },
+            "text": "request.POST.get(\"name\")"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1154,
+              "end": 1190
+            },
+            "text": "user_name = request.POST.get(\"name\")"
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 1210,
+              "end": 1256
+            },
+            "text": "\"SELECT * FROM users WHERE name='\" + user_name"
+          },
+          {
+            "kind": "expression",
+            "span": {
+              "start": 1210,
+              "end": 1262
+            },
+            "text": "\"SELECT * FROM users WHERE name='\" + user_name + \"'\""
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1195,
+              "end": 1262
+            },
+            "text": "injected_sql = \"SELECT * FROM users WHERE name='\" + user_name + \"'\""
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1287,
+              "end": 1299
+            },
+            "text": "injected_sql"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "independent-taint-bindings",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 1656,
+      "end_byte": 1666,
+      "line": 60,
+      "column": 29,
+      "message": "Source and sink names do not unify by default",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1603,
+              "end": 1627
+            },
+            "text": "named_input(source_name)"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 1590,
+              "end": 1627
+            },
+            "text": "named_data = named_input(source_name)"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1656,
+              "end": 1666
+            },
+            "text": "named_data"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "inside-binding",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 692,
+      "end_byte": 711,
+      "line": 21,
+      "column": 5,
+      "message": "Use of the enclosing function parameter",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 169,
+      "end_byte": 180,
+      "line": 7,
+      "column": 16,
+      "message": "Local source reaches first sink argument",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 107,
+              "end": 123
+            },
+            "text": "external_value()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 93,
+              "end": 123
+            },
+            "text": "direct_data = external_value()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 128,
+              "end": 153
+            },
+            "text": "direct_copy = direct_data"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 169,
+              "end": 180
+            },
+            "text": "direct_copy"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 333,
+      "end_byte": 344,
+      "line": 15,
+      "column": 16,
+      "message": "Local source reaches first sink argument",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 258,
+              "end": 274
+            },
+            "text": "external_value()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 244,
+              "end": 274
+            },
+            "text": "branch_data = external_value()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 333,
+              "end": 344
+            },
+            "text": "branch_data"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 770,
+      "end_byte": 778,
+      "line": 33,
+      "column": 16,
+      "message": "Local source reaches first sink argument",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 712,
+              "end": 728
+            },
+            "text": "external_value()"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 701,
+              "end": 728
+            },
+            "text": "original = external_value()"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 770,
+              "end": 778
+            },
+            "text": "original"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 918,
+      "end_byte": 924,
+      "line": 38,
+      "column": 16,
+      "message": "Local source reaches first sink argument",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 885,
+              "end": 901
+            },
+            "text": "external_value()"
+          },
+          {
+            "kind": "call result (arguments/receiver)",
+            "span": {
+              "start": 867,
+              "end": 902
+            },
+            "text": "unknown_transform(external_value())"
+          },
+          {
+            "kind": "assignment",
+            "span": {
+              "start": 858,
+              "end": 902
+            },
+            "text": "opaque = unknown_transform(external_value())"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 918,
+              "end": 924
+            },
+            "text": "opaque"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "nested-alternatives",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1891,
+      "end_byte": 1910,
+      "line": 67,
+      "column": 5,
+      "message": "Nested alternatives inside a function",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "nested-alternatives",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1976,
+      "end_byte": 1995,
+      "line": 69,
+      "column": 5,
+      "message": "Nested alternatives inside a function",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "nonexact-source-default",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 1765,
+      "end_byte": 1770,
+      "line": 64,
+      "column": 38,
+      "message": "Source subexpression is tainted by default",
+      "severity": "WARNING",
+      "metadata": null,
+      "traces": [
+        [
+          {
+            "kind": "source (rule-defined)",
+            "span": {
+              "start": 1732,
+              "end": 1772
+            },
+            "text": "source_wrapper(inner_source_sink(plain))"
+          },
+          {
+            "kind": "sink",
+            "span": {
+              "start": 1765,
+              "end": 1770
+            },
+            "text": "plain"
+          }
+        ]
+      ]
+    },
+    {
+      "rule": "repeated-argument",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 106,
+      "end_byte": 122,
+      "line": 5,
+      "column": 5,
+      "message": "Repeated structural argument",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "repeated-argument",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 189,
+      "end_byte": 221,
+      "line": 7,
+      "column": 5,
+      "message": "Repeated structural argument",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "statement-gap",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1198,
+      "end_byte": 1257,
+      "line": 39,
+      "column": 5,
+      "message": "Statement sequence with a gap",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    },
+    {
+      "rule": "statement-gap",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1451,
+      "end_byte": 1529,
+      "line": 50,
+      "column": 5,
+      "message": "Statement sequence with a gap",
+      "severity": "INFO",
+      "metadata": null,
+      "traces": []
+    }
+  ],
+  "diagnostics": [
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/conformance/reference/structural.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 2069
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_OPAQUE_CALL_EFFECTS",
+      "file": "tests/conformance/reference/taint.py",
+      "rule": null,
+      "message": "argument/receiver-to-result propagation is modeled; opaque call mutation, descriptors, and callback effects are not fully modeled",
+      "line": 1,
+      "column": 1,
+      "span": {
+        "start": 0,
+        "end": 2383
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    },
+    {
+      "code": "W_CONTAINER",
+      "file": "tests/conformance/reference/taint.py",
+      "rule": null,
+      "message": "container values are unioned; element/alias precision is incomplete",
+      "line": 54,
+      "column": 62,
+      "span": {
+        "start": 1457,
+        "end": 1468
+      },
+      "location_accuracy": "exact UTF-8 byte span; byte column"
+    }
+  ],
+  "states": []
+}

@@ -1,0 +1,269 @@
+{
+  "prototype": true,
+  "question": "Can native Rust/tree-sitter reproduce the manual local-rule oracles, retain valid traces, and surface incomplete analysis?",
+  "suites": [
+    {
+      "suite": "reference",
+      "exit": 3,
+      "expected": 24,
+      "actual": 24,
+      "passed": true,
+      "missing": [],
+      "unexpected": [],
+      "complete": false,
+      "diagnostic_count": 3
+    },
+    {
+      "suite": "oss",
+      "exit": 3,
+      "expected": 7,
+      "actual": 7,
+      "passed": true,
+      "missing": [],
+      "unexpected": [],
+      "complete": false,
+      "diagnostic_count": 25
+    },
+    {
+      "suite": "control",
+      "exit": 3,
+      "expected": 19,
+      "actual": 19,
+      "passed": true,
+      "missing": [],
+      "unexpected": [],
+      "complete": false,
+      "diagnostic_count": 7
+    }
+  ],
+  "diagnostics": [
+    {
+      "case": "unknown-operator.yaml",
+      "expected": "E_UNSUPPORTED_OPERATOR",
+      "passed": true,
+      "observation": {
+        "complete": false,
+        "diagnostics": [
+          {
+            "code": "E_UNSUPPORTED_OPERATOR",
+            "column": 5,
+            "file": "/Users/n3m0/Documents/SAST/tests/conformance/invalid/unknown-operator.yaml",
+            "line": 6,
+            "location_accuracy": "best-effort YAML key search (prototype)",
+            "message": "unsupported field pattern-regex; configuration was not partially accepted",
+            "rule": "unsupported-regex",
+            "span": null
+          }
+        ],
+        "files": [],
+        "findings": [],
+        "prototype": true,
+        "states": []
+      }
+    },
+    {
+      "case": "unknown-option.yaml",
+      "expected": "E_UNSUPPORTED_OPTION",
+      "passed": true,
+      "observation": {
+        "complete": false,
+        "diagnostics": [
+          {
+            "code": "E_UNSUPPORTED_OPTION",
+            "column": 5,
+            "file": "/Users/n3m0/Documents/SAST/tests/conformance/invalid/unknown-option.yaml",
+            "line": 7,
+            "location_accuracy": "best-effort YAML key search (prototype)",
+            "message": "unsupported field options; configuration was not partially accepted",
+            "rule": "unsupported-option",
+            "span": null
+          }
+        ],
+        "files": [],
+        "findings": [],
+        "prototype": true,
+        "states": []
+      }
+    },
+    {
+      "case": "unbound-focus.yaml",
+      "expected": "E_FOCUS_UNBOUND",
+      "passed": true,
+      "observation": {
+        "complete": false,
+        "diagnostics": [
+          {
+            "code": "E_FOCUS_UNBOUND",
+            "column": 9,
+            "file": "/Users/n3m0/Documents/SAST/tests/conformance/invalid/unbound-focus.yaml",
+            "line": 8,
+            "location_accuracy": "best-effort YAML key search (prototype)",
+            "message": "$UNBOUND must be bound on every positive alternative",
+            "rule": "unbound-focus",
+            "span": null
+          }
+        ],
+        "files": [],
+        "findings": [],
+        "prototype": true,
+        "states": []
+      }
+    },
+    {
+      "case": "malformed-pattern.yaml",
+      "expected": "E_PATTERN_PARSE",
+      "passed": true,
+      "observation": {
+        "complete": false,
+        "diagnostics": [
+          {
+            "code": "E_PATTERN_PARSE",
+            "column": 5,
+            "file": "/Users/n3m0/Documents/SAST/tests/conformance/invalid/malformed-pattern.yaml",
+            "line": 6,
+            "location_accuracy": "best-effort YAML key search (prototype)",
+            "message": "Python syntax recovery: (module (ERROR (integer)))",
+            "rule": "incomplete-expression",
+            "span": null
+          }
+        ],
+        "files": [],
+        "findings": [],
+        "prototype": true,
+        "states": []
+      }
+    },
+    {
+      "case": "negative-only.yaml",
+      "expected": "E_RULE_SHAPE",
+      "passed": true,
+      "observation": {
+        "complete": false,
+        "diagnostics": [
+          {
+            "code": "E_RULE_SHAPE",
+            "column": 5,
+            "file": "/Users/n3m0/Documents/SAST/tests/conformance/invalid/negative-only.yaml",
+            "line": 6,
+            "location_accuracy": "best-effort YAML key search (prototype)",
+            "message": "conjunction requires a positive term",
+            "rule": "negative-only",
+            "span": null
+          }
+        ],
+        "files": [],
+        "findings": [],
+        "prototype": true,
+        "states": []
+      }
+    },
+    {
+      "case": "duplicate-rule-id.yaml",
+      "expected": "E_DUPLICATE_RULE_ID",
+      "passed": true,
+      "observation": {
+        "complete": false,
+        "diagnostics": [
+          {
+            "code": "E_DUPLICATE_RULE_ID",
+            "column": 5,
+            "file": "/Users/n3m0/Documents/SAST/tests/conformance/invalid/duplicate-rule-id.yaml",
+            "line": 7,
+            "location_accuracy": "best-effort YAML key search (prototype)",
+            "message": "rule IDs must be nonempty and unique",
+            "rule": "duplicate",
+            "span": null
+          }
+        ],
+        "files": [],
+        "findings": [],
+        "prototype": true,
+        "states": []
+      }
+    }
+  ],
+  "additional_rejections": [
+    {
+      "case": "duplicate-yaml-key",
+      "expected": "E_YAML_PARSE",
+      "passed": true
+    },
+    {
+      "case": "quoted-metavariable",
+      "expected": "E_UNSUPPORTED_OPERATOR",
+      "passed": true
+    },
+    {
+      "case": "nonboolean-exact",
+      "expected": "E_RULE_SHAPE",
+      "passed": true
+    },
+    {
+      "case": "nonexact-sink",
+      "expected": "E_UNSUPPORTED_OPTION",
+      "passed": true
+    },
+    {
+      "case": "statement-source",
+      "expected": "E_UNSUPPORTED_OPERATOR",
+      "passed": true
+    },
+    {
+      "case": "unsupported-language",
+      "expected": "E_UNSUPPORTED_LANGUAGE",
+      "passed": true
+    }
+  ],
+  "passed": true,
+  "loop_exhaustion": {
+    "exit": 3,
+    "complete": false,
+    "finding_count": 18,
+    "codes": [
+      "W_CONTAINER",
+      "W_DYNAMIC",
+      "W_EXCEPTION_APPROXIMATION",
+      "W_LOOP_BUDGET",
+      "W_MUTATION",
+      "W_OPAQUE_CALL_EFFECTS"
+    ]
+  },
+  "sha256": {
+    "tests/conformance/invalid/duplicate-rule-id.yaml": "c0488c404a20e6da356b38e204d8b8c5b9d3958cd3b08ed5066ff83d6b50f58a",
+    "tests/conformance/invalid/expected.json": "14b28f71c01590360a6f7c1f1dd82ed7dce98b5cf3a7549daf118d9694ecb109",
+    "tests/conformance/invalid/malformed-pattern.yaml": "d45f143001cfd9d906b396d6ad40d3de07ec4cd20c6055e302bd8f5f928f0597",
+    "tests/conformance/invalid/negative-only.yaml": "b759ac6a1fa039f5ee27f0f6c68d3afb18a86b7bedccd0dfc6046a4edb7d2df2",
+    "tests/conformance/invalid/unbound-focus.yaml": "cef3493eff729c413d0f83f985598f1b9c85f9a1824057c68edd5f2912d98c8e",
+    "tests/conformance/invalid/unknown-operator.yaml": "6d5712084aa271ef75aec4643890675832adf00fc3dfce878352cfffaeda0707",
+    "tests/conformance/invalid/unknown-option.yaml": "5a5f580eb55599632473814a61b769a7a81bc0e76f8fdbfc5a5725058c90f30c",
+    "tests/conformance/reference/expected.json": "bd015fb69ef475e046143152bee5ec3f21b45fdaaf36c115a1fcdaba03659c8f",
+    "tests/conformance/reference/rules.yaml": "f5690ba652330bef1967b9854608d096be3b475a9c2d023d1bdf9a488a8569d1",
+    "tests/conformance/reference/structural.py": "393db7fddad84165b25f21c9025f2d5482f9cd48874e2b31befc70a493ab2328",
+    "tests/conformance/reference/taint.py": "3b07d85bbf550e5dcae2e6e304e53b61948ac4078d105a59abbeeab76367b0e7",
+    "tests/fixtures/python/oss/django_escape.py": "e47e5b724b8df7534b4b0b091187ef39775d9e602932f8231bb5e0e4a0ba6961",
+    "tests/fixtures/python/oss/django_escape_removed.py": "9ee33bfa33ac7a3a572be41a1a4a6065eadd42dc5a82ef8b77f7860681ec491f",
+    "tests/fixtures/python/oss/django_escape_request.py": "cdf8ff6e5ea0a41ccb3171581117731b6829c696c1fe5a4b7c6750de15c3840f",
+    "tests/fixtures/python/oss/django_parameterized.py": "d89dc9e8ad5135aa87d06d1e90583a913671b83f2b42429993edc82c27e3834e",
+    "tests/fixtures/python/oss/django_parameterized_request.py": "211d93e226f15ea6ffa15111edb47f7fb94fa871546e071e55f7ba0d94d80228",
+    "tests/fixtures/python/oss/expected.json": "a722d548af300f6843be9a834a845c3b84b6d835e61ebb4eaaf916ce719af4e2",
+    "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py": "7c8f52ef4993f9e1e380263831ae7102ac06e2ca4bfa26a414b0cac269438a51",
+    "tests/fixtures/python/oss/pygoat_command.py": "0ce3071dcba54869d15669659de09582fa0af4191c3df76faf1f850274e63ce4",
+    "tests/fixtures/python/oss/pygoat_command_reassigned.py": "f9512184d3ce0a585849a64e0434f53608c9036fcb786329fc9a75f4eee2ee37",
+    "tests/fixtures/python/oss/pygoat_sql.py": "08045686c0860ed09cfc078ed7b10ba766145106a0519e981eccddee414b2b1c",
+    "tests/fixtures/python/oss/rules.yaml": "156f2aa76ee580a6c204e972cb0bfc1f6bd64039a62f1b90f79fabb378f0a7b8",
+    "tools/python-analysis-prototype/Cargo.lock": "fda442daa3b984b1055cda3eac7f2dd46f2c157b472f35103611c1159525a5d5",
+    "tools/python-analysis-prototype/Cargo.toml": "c329150ccfeb78e27a3ba213738ee72217d37ecb68d0ca4b723a9b8feaada183",
+    "tools/python-analysis-prototype/cases/control.py": "3fa3015cb967d4520593ec52bc4fcf5afc778e9665db591589625b6d08f2c628",
+    "tools/python-analysis-prototype/cases/expected.json": "406dbfc08f0f3453f26227e121833f53230d75d164f8cab81982728a8d7b1af0",
+    "tools/python-analysis-prototype/cases/rules.yaml": "2ff437e6b19c6325036de084836705ecad81681fdc4b73a7334747e2085a01b4",
+    "tools/python-analysis-prototype/src/main.rs": "8d688de3b9a8e75724c6e666d19844598b20f6ccb1ce3e9bb7556bd4b3d32091",
+    "tools/python-analysis-prototype/src/matcher.rs": "8e715f5d097ba51465b521384dd63acdf725270ae1a1e126dd2e8008088b6159",
+    "tools/python-analysis-prototype/src/rules.rs": "33a2402d749abdf0c2a34fe689c4ad4e068624a3a5c1c2d2e26aeb9616046bc2",
+    "tools/python-analysis-prototype/src/syntax.rs": "b326eb52d248d1f969fcb898fbaddf44490659a17698b75200e21f047887343f",
+    "tools/python-analysis-prototype/src/taint.rs": "fd8642ce768f1bd13a385198dd4d4d60aafc6a9d11fe696958308ecafa0327f9",
+    "tools/python-analysis-prototype/verify.py": "3e2bc01130c93caa5fbe535b2b9aacbbc530ac0dfef7187591681d69bf53e1ae"
+  },
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+  "binary_sha256": "b314b89ce7012a9819fd88d569a070089bb4c16b4d88d9464d999ab36abd67fb",
+  "platform": "darwin"
+}

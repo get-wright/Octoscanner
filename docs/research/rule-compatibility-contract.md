@@ -2,7 +2,7 @@
 
 ## Status and conclusion
 
-The compatibility investigation is complete; the proposed scanner profile still needs the analysis-policy decisions and prototype evidence. No Rust engine exists yet, so this is not a claim that the scanner supports these rules.
+The compatibility investigation is complete; the proposed scanner profile still needs the analysis-policy decisions and prototype evidence. [A throwaway native Rust experiment](python-analysis-prototype.md) now reproduces the current manual finding oracles and proposed diagnostics; human feedback is pending. This is not a declared production compatibility profile.
 
 Two independently run reference tools agree on all 24 manually specified findings in the current suite, but **Semgrep reports one additional finding that OpenGrep does not**. The difference concerns the returned value of an `exact: true` sanitizer. Full simultaneous behavior parity is therefore not a useful target even for this small suite.
 
@@ -97,7 +97,7 @@ The source parsers in [Semgrep at the pinned commit](https://github.com/semgrep/
 | Sanitizer | `false` | no side effect |
 | Sink | `true` | not a source/sanitizer mutation setting |
 
-The approved profile accepts optional boolean `exact` on source/sink/sanitizer entries and freezes these defaults. This is a requirement, not a claim that a Rust engine already implements it. The suite exercises explicit exact sources and sanitizers; nonexact sinks require additional executable cases before claiming coverage.
+The approved exactness policy accepts optional boolean `exact` on source/sink/sanitizer entries and freezes these defaults. The bounded native experiment exercises the selected source/sanitizer cases; it explicitly rejects nonexact sinks pending a separate experiment, rather than claiming full release coverage. The suite exercises explicit exact sources and sanitizers; nonexact sinks require additional executable cases before claiming coverage.
 
 A nonexact source or sanitizer can apply to subexpressions within its structural match. Consequently, a sanitizer pattern matching `sanitize(sink(data))` may suppress the nested sink by default even though sanitization happens after the call at runtime. This is reference rule semantics, not a statement that the application is actually secure. Authors needing evaluation-order-aware behavior should use explicit exactness where supported.
 
@@ -105,7 +105,7 @@ Focused sinks target a value, not every argument under a call. The focused SQL c
 
 A returned sanitized value does not mutate the original variable unless the rule declares and the engine supports side effects. The current suite verifies that a discarded ordinary sanitizer result leaves the original tainted. The proposed profile rejects `by-side-effect`, propagators, labels/requires, control-flow taint, and `options` until modeled explicitly.
 
-The references propagate taint through assignments, branch joins, and unknown call arguments to results in the tested cases. The user approved the corresponding conservative call policy and flow-sensitive local control flow in [Select the Python prototype's analysis policy](../../.scratch/sast-scanner/issues/03-prototype-analysis-policy.md); Rust implementation evidence remains pending. Cross-file traversal is a separate release requirement; these local reference results do not validate it.
+The references propagate taint through assignments, branch joins, and unknown call arguments to results in the tested cases. The user approved the corresponding conservative call policy and flow-sensitive local control flow in [Select the Python prototype's analysis policy](../../.scratch/sast-scanner/issues/03-prototype-analysis-policy.md); the native experiment supplies selected-case evidence while retaining explicit analysis gaps. Cross-file traversal is a separate release requirement; these local reference results do not validate it.
 
 Primary semantic references: [pinned taint overview](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/data-flow/taint-mode/overview.mdx), [pinned advanced taint guidance](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/data-flow/taint-mode/advanced.mdx), and [pinned metavariable unification](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/pattern-syntax.mdx#metavariable-unification).
 
@@ -135,7 +135,7 @@ Observed artifacts:
 
 ## Diagnostics and unsupported features
 
-[`tests/conformance/invalid/expected.json`](../../tests/conformance/invalid/expected.json) specifies six proposed scanner rejection cases: unsupported operator, unsupported option, unbound focus, malformed pattern, negative-only formula, and duplicate rule ID. These are **future Rust-scanner expectations**, not tests already passing or expectations that the references reject the same configurations.
+[`tests/conformance/invalid/expected.json`](../../tests/conformance/invalid/expected.json) specifies six proposed scanner rejection cases: unsupported operator, unsupported option, unbound focus, malformed pattern, negative-only formula, and duplicate rule ID. These were authored as independent future-scanner expectations. [The bounded native experiment](python-analysis-prototype.md) now rejects all six before reading source files, but this is not production conformance or a claim that the references reject the same configurations.
 
 Diagnostics should identify a rule when available, YAML location, offending key or pattern span, and an actionable explanation. Distinguish a valid but unsupported pattern form from malformed source-pattern syntax. A recovered tree containing errors is not permission to silently accept a malformed rule.
 
@@ -161,6 +161,6 @@ Remaining decisions/evidence are explicitly assigned:
 
 - Exactness and local analysis policies are approved; other proposed profile restrictions still need explicit prototype-scope/spec approval.
 - Demonstrate pattern lowering and supported forms on tree-sitter: parser-foundation research and runnable prototype.
-- [The offline OSS corpus](../../tests/fixtures/python/oss/README.md) now retains a real HTML encoder and explicitly derived reassignment case; both references match its seven findings. Rust traces and completeness reporting remain prototype work.
+- [The offline OSS corpus](../../tests/fixtures/python/oss/README.md) now retains a real HTML encoder and explicitly derived reassignment case; both references match its seven findings. The native experiment now checks selected trace endpoints and reports incompleteness; full analysis/model coverage remains open.
 - Validate nonexact sinks, additional normalization, list focus, nested exclusions, and advanced taint options before claiming them supported.
 - Establish project-wide semantics and later language conformance independently; the present evidence is Python and within-function only.

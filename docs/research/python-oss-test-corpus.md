@@ -2,7 +2,7 @@
 
 ## Purpose and status
 
-Source inspection and offline fixtures for a Python-first SAST prototype, covering structural matching and within-function taint analysis. [The retained corpus](../../tests/fixtures/python/oss/README.md) has nine cases, four fixture-specific rules, and seven manually reviewed findings. Both pinned reference scanners match that finding oracle. No Rust scanner exists yet and no application was executed. Project-wide, cross-file analysis remains a release requirement and is not established by this corpus.
+Source inspection and offline fixtures for a Python-first SAST prototype, covering structural matching and within-function taint analysis. [The retained corpus](../../tests/fixtures/python/oss/README.md) has nine cases, four fixture-specific rules, and seven manually reviewed findings. Both pinned reference scanners match that finding oracle. [A throwaway native Rust experiment](python-analysis-prototype.md) now matches the selected findings/traces while reporting incomplete analysis; no production scanner exists and no application was executed. Project-wide, cross-file analysis remains a release requirement and is not established by this corpus.
 
 Use pinned source revisions, retain upstream licenses when copying excerpts, and distinguish unchanged upstream code from our derived fixtures. CI should scan local fixtures offline, not fetch moving branch heads or start vulnerable services.
 
@@ -103,11 +103,11 @@ Reference observations on all nine files:
 
 These observations compare finding sets and exact UTF-8 byte spans, not traces or analysis-completeness diagnostics. The separate 16-rule reference suite's known Semgrep exact-sanitizer disagreement remains unchanged. Copied inputs are parsed/scanned as text only; neither vulnerable application nor Django tests are executed.
 
-[The approved prototype policy](../../.scratch/sast-scanner/issues/03-prototype-analysis-policy.md) propagates unknown-call arguments/receivers to return values unless overridden, so formatting and prefix removal preserve taint. Actual Rust implementation evidence is still pending.
+[The approved prototype policy](../../.scratch/sast-scanner/issues/03-prototype-analysis-policy.md) propagates unknown-call arguments/receivers to return values unless overridden, so formatting and prefix removal preserve taint. [The bounded native experiment](python-analysis-prototype.md) now supplies implementation evidence for these selected flows; human feedback and production design remain pending.
 
 ## Remaining gaps
 
 - The pure reassignment-kill oracle is derived rather than an unchanged upstream endpoint.
-- Rust pattern matching, taint traces, bounded loops, conservative exceptions, and incomplete-analysis diagnostics remain to be demonstrated by the prototype.
+- The native prototype now demonstrates selected matching/trace/control cases, but remains incomplete and awaits human feedback. Full rule/language coverage and precise exception/heap semantics remain unestablished.
 - Cross-file fixtures and representative performance workloads remain release work.
 - Additional context-specific library models need independent review; this corpus does not establish full framework semantics or general sanitizer safety.
