@@ -122,6 +122,17 @@ return termination, for/while fixed points, break/continue/else, finally,
 mutation warnings, dynamic-code warnings, and forced exhaustion. These are
 **retained experiments**, not a new production unit-test suite.
 
+## Unrelated repository smoke scan
+
+[The Starlette smoke investigation](../../docs/research/starlette-repository-smoke-scan.md)
+records a random draw from a disclosed repository pool, immutable source pin,
+six separate review rules, and a release-build scan of all 84 Python files.
+It returned zero matches with no parser/budget failures, but **11,290 incomplete
+warnings**, exposing a reporting-noise problem. No upstream code was executed.
+This is neither a clean security verdict nor a comparative performance result.
+`scan_starlette.py` reproduces the pinned input scan without modifying the
+retained observations; see the investigation for commands and limitations.
+
 ## Explicit limits
 
 - Grammar forms are not automatically pattern capabilities. The admitted pattern

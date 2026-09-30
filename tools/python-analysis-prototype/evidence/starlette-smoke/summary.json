@@ -1,0 +1,588 @@
+{
+  "selection": {
+    "selection": "SystemRandom choice from a stated five-repository pool, before source inspection",
+    "pool": [
+      "bottlepy/bottle",
+      "tornadoweb/tornado",
+      "psf/requests",
+      "encode/httpx",
+      "Kludex/starlette"
+    ],
+    "repository": "Kludex/starlette",
+    "commit": "63c5760d8a672cee96e1e523d84bfa1c77d9ee4c",
+    "default_branch": "main",
+    "license_api": {
+      "key": "bsd-3-clause",
+      "name": "BSD 3-Clause \"New\" or \"Revised\" License",
+      "spdx_id": "BSD-3-Clause",
+      "url": "https://api.github.com/licenses/bsd-3-clause",
+      "node_id": "MDc6TGljZW5zZTU="
+    },
+    "url": "https://github.com/Kludex/starlette",
+    "archive_url": "https://codeload.github.com/Kludex/starlette/tar.gz/63c5760d8a672cee96e1e523d84bfa1c77d9ee4c",
+    "archive_sha256": "f64059efba2be1268bf5ff67e3bd58d17a49d98d6fd2b44220c7a0604a48d3a0",
+    "checkout_directory": "/tmp/sast-random-repo-smoke/checkout/starlette-63c5760d8a672cee96e1e523d84bfa1c77d9ee4c"
+  },
+  "engine_commit": "1891a6df21bb91c6838261c5a0aaf02cb306cd0c",
+  "build": "release, cargo build --release --locked; default optimization, no special CPU flags",
+  "binary_sha256": "67de65e5a92cb8ecca035d352d61e0ac28131a4eb508fc0a4809969af52e9e91",
+  "rules_sha256": "5f57149d769dc113fbe903aefa3dc71b61aaf75451f63f2213a6e816cf0a3765",
+  "rule_count": 6,
+  "cwd": "/tmp/sast-random-repo-smoke/checkout/starlette-63c5760d8a672cee96e1e523d84bfa1c77d9ee4c",
+  "command": [
+    "/tmp/sast-python-prototype-target/release/sast-python-prototype",
+    "scan",
+    "--config",
+    "/Users/n3m0/Documents/SAST/tools/python-analysis-prototype/evidence/starlette-smoke/rules.yaml",
+    "--json",
+    "benchmarks/__init__.py",
+    "benchmarks/_utils.py",
+    "benchmarks/conftest.py",
+    "benchmarks/file_response_benchmark.py",
+    "benchmarks/gzip_benchmark.py",
+    "benchmarks/json_benchmark.py",
+    "benchmarks/multipart_benchmark.py",
+    "benchmarks/request_benchmark.py",
+    "benchmarks/response_benchmark.py",
+    "benchmarks/routing_benchmark.py",
+    "benchmarks/streaming_response_benchmark.py",
+    "benchmarks/urlencoded_benchmark.py",
+    "benchmarks/websocket_benchmark.py",
+    "starlette/__init__.py",
+    "starlette/_exception_handler.py",
+    "starlette/_utils.py",
+    "starlette/applications.py",
+    "starlette/authentication.py",
+    "starlette/background.py",
+    "starlette/concurrency.py",
+    "starlette/config.py",
+    "starlette/convertors.py",
+    "starlette/datastructures.py",
+    "starlette/endpoints.py",
+    "starlette/exceptions.py",
+    "starlette/formparsers.py",
+    "starlette/middleware/__init__.py",
+    "starlette/middleware/authentication.py",
+    "starlette/middleware/base.py",
+    "starlette/middleware/body_limit.py",
+    "starlette/middleware/cors.py",
+    "starlette/middleware/errors.py",
+    "starlette/middleware/exceptions.py",
+    "starlette/middleware/gzip.py",
+    "starlette/middleware/httpsredirect.py",
+    "starlette/middleware/opentelemetry.py",
+    "starlette/middleware/sessions.py",
+    "starlette/middleware/trustedhost.py",
+    "starlette/middleware/wsgi.py",
+    "starlette/requests.py",
+    "starlette/responses.py",
+    "starlette/routing.py",
+    "starlette/schemas.py",
+    "starlette/staticfiles.py",
+    "starlette/status.py",
+    "starlette/templating.py",
+    "starlette/testclient.py",
+    "starlette/types.py",
+    "starlette/websockets.py",
+    "tests/__init__.py",
+    "tests/conftest.py",
+    "tests/middleware/__init__.py",
+    "tests/middleware/test_base.py",
+    "tests/middleware/test_body_limit.py",
+    "tests/middleware/test_cors.py",
+    "tests/middleware/test_errors.py",
+    "tests/middleware/test_gzip.py",
+    "tests/middleware/test_https_redirect.py",
+    "tests/middleware/test_middleware.py",
+    "tests/middleware/test_opentelemetry.py",
+    "tests/middleware/test_session.py",
+    "tests/middleware/test_trusted_host.py",
+    "tests/middleware/test_wsgi.py",
+    "tests/test__utils.py",
+    "tests/test_applications.py",
+    "tests/test_authentication.py",
+    "tests/test_background.py",
+    "tests/test_concurrency.py",
+    "tests/test_config.py",
+    "tests/test_convertors.py",
+    "tests/test_datastructures.py",
+    "tests/test_endpoints.py",
+    "tests/test_exceptions.py",
+    "tests/test_formparsers.py",
+    "tests/test_requests.py",
+    "tests/test_responses.py",
+    "tests/test_routing.py",
+    "tests/test_schemas.py",
+    "tests/test_staticfiles.py",
+    "tests/test_status.py",
+    "tests/test_templates.py",
+    "tests/test_testclient.py",
+    "tests/test_websockets.py",
+    "tests/types.py"
+  ],
+  "file_count": 84,
+  "python_bytes": 781249,
+  "python_lines": 21890,
+  "inputs": {
+    "benchmarks/__init__.py": {
+      "sha256": "4664b43a4fb5f82c163992ffb2870b5a4b0493d31fb2c84bf5e431f3bf48e265",
+      "bytes": 60,
+      "lines": 3
+    },
+    "benchmarks/_utils.py": {
+      "sha256": "cebca5e21fe875930c919fe4b1ab74ae640313586481f24d8c3f4c42db827368",
+      "bytes": 1645,
+      "lines": 53
+    },
+    "benchmarks/conftest.py": {
+      "sha256": "3e52c160440fe4af99852b7ccf7408541f36bb797362bd12a487422e03302a01",
+      "bytes": 269,
+      "lines": 14
+    },
+    "benchmarks/file_response_benchmark.py": {
+      "sha256": "1d1e3b5eef5b1db60d9f8801e04956eac26351c02dc868fe90282ed64765dedd",
+      "bytes": 3850,
+      "lines": 113
+    },
+    "benchmarks/gzip_benchmark.py": {
+      "sha256": "3f128b90b4b7b792e9770819fc739dd5e7feb66291237a1ad95f7ef909d98724",
+      "bytes": 12314,
+      "lines": 316
+    },
+    "benchmarks/json_benchmark.py": {
+      "sha256": "612629cd576540b58fa05c3f49e5682870bec8c67fe86690546d5da8f76e7030",
+      "bytes": 5117,
+      "lines": 156
+    },
+    "benchmarks/multipart_benchmark.py": {
+      "sha256": "759b86eb7068943147d950d05c734450b5d5367f4c2c92bbf9a3ecc8220981d0",
+      "bytes": 7233,
+      "lines": 210
+    },
+    "benchmarks/request_benchmark.py": {
+      "sha256": "2e55664acbe6cda2315c7a7fa96c7c3bb6858cd1aa32aea1a7a076ecc15787e1",
+      "bytes": 3687,
+      "lines": 116
+    },
+    "benchmarks/response_benchmark.py": {
+      "sha256": "c8f603ce1a7c74529383de0871473f118639e48658f584781417ec5a6bc7b4b5",
+      "bytes": 2631,
+      "lines": 90
+    },
+    "benchmarks/routing_benchmark.py": {
+      "sha256": "894d1d7f81587be3a4e098f87ba2492e6513f9770c47ffa5aebd94f696e14e66",
+      "bytes": 2862,
+      "lines": 71
+    },
+    "benchmarks/streaming_response_benchmark.py": {
+      "sha256": "44948e6c355cce4a1cf5a7c1d9e39090e0c0b4ba75cfd988f4a34e36ffcdb464",
+      "bytes": 2915,
+      "lines": 91
+    },
+    "benchmarks/urlencoded_benchmark.py": {
+      "sha256": "5a7be02610f25e634fdb55b9f56e33f7d2650b6e2584338a1a90a858245effdc",
+      "bytes": 4841,
+      "lines": 142
+    },
+    "benchmarks/websocket_benchmark.py": {
+      "sha256": "3f71cf04116dc4798f7af216e9daf736c1bef68301375cf87b15339496e9a3b4",
+      "bytes": 3718,
+      "lines": 120
+    },
+    "starlette/__init__.py": {
+      "sha256": "944131e65c229d46f2f98365ef0f9514651c8dc89bb09f44bb3809d96ee872b5",
+      "bytes": 22,
+      "lines": 1
+    },
+    "starlette/_exception_handler.py": {
+      "sha256": "f159bdd797d661ef712e8ff36b9890e56cab02f141bb690410973b5eb793c8e9",
+      "bytes": 2257,
+      "lines": 65
+    },
+    "starlette/_utils.py": {
+      "sha256": "413355d540af9e719cefaa92c1ed70af338e263c375cb336644309b1d242a6f4",
+      "bytes": 4109,
+      "lines": 152
+    },
+    "starlette/applications.py": {
+      "sha256": "81887e0baf7dda5811ba4b7a67e49cbbab7ae97b321ba72e475c797f989690e9",
+      "bytes": 5763,
+      "lines": 124
+    },
+    "starlette/authentication.py": {
+      "sha256": "ac9c74c2f935c6c5627cbb3288757a3ff6f7a0085eac14575ba4245cac3700f3",
+      "bytes": 5341,
+      "lines": 157
+    },
+    "starlette/background.py": {
+      "sha256": "0fe5e952915181406765e035b4783330e82e6dee8809564594e03830bd2ad53f",
+      "bytes": 1122,
+      "lines": 36
+    },
+    "starlette/concurrency.py": {
+      "sha256": "3e9e245d060ef39716c58ed754db7995c62f8581d4aaec8b82e09e73b84a2a83",
+      "bytes": 1701,
+      "lines": 59
+    },
+    "starlette/config.py": {
+      "sha256": "195c24a34a464aeb31b901cedf9b4bfcdb7f0292f47e65582f72221c76292d6e",
+      "bytes": 4426,
+      "lines": 140
+    },
+    "starlette/convertors.py": {
+      "sha256": "175aec7b701a70df6bb1f2674deb839e36cde75affa2e1dcdd62f26248e45ffa",
+      "bytes": 2304,
+      "lines": 89
+    },
+    "starlette/datastructures.py": {
+      "sha256": "35dc5f4f5bbd6be348a051a8cf6e7b7af335e29d6cabfff8ea2329f57a3ffbad",
+      "bytes": 23200,
+      "lines": 704
+    },
+    "starlette/endpoints.py": {
+      "sha256": "288fad313765aa2e2b535791f619cea6d772185c5cfd3d5a77038a22078e066d",
+      "bytes": 5304,
+      "lines": 127
+    },
+    "starlette/exceptions.py": {
+      "sha256": "fb4b0d98d34b6b8ea0f55eb1a6ca8eaaa3f00d124ca1ee2f12a0c06c25502535",
+      "bytes": 1492,
+      "lines": 43
+    },
+    "starlette/formparsers.py": {
+      "sha256": "add3dab420c2c13f328f59837853801e49d5ecee31df053470266ce066d568e2",
+      "bytes": 12374,
+      "lines": 301
+    },
+    "starlette/middleware/__init__.py": {
+      "sha256": "04e4673a3d27d262f5396514b353cb4eed520129af4fc90410303a71bba1b8fa",
+      "bytes": 1349,
+      "lines": 37
+    },
+    "starlette/middleware/authentication.py": {
+      "sha256": "f914b0c09d29224accd2ffb6229f075d5076e31b52a7b39bcd1dce7d30bcc120",
+      "bytes": 1800,
+      "lines": 52
+    },
+    "starlette/middleware/base.py": {
+      "sha256": "e4e77f966c82bdf2348ec1035a2413887cbd0c46c06f7b4a00f79d276e2d8a5b",
+      "bytes": 10500,
+      "lines": 248
+    },
+    "starlette/middleware/body_limit.py": {
+      "sha256": "2f5d84bc50bef6bc8efc0ff69e0743a6de96695930840b6a8ae24f87286ac80f",
+      "bytes": 4609,
+      "lines": 132
+    },
+    "starlette/middleware/cors.py": {
+      "sha256": "fce9d679b52dd9670f38216daacdcab159c6995cdb5256ee5162dc58d25a5c4f",
+      "bytes": 7688,
+      "lines": 177
+    },
+    "starlette/middleware/errors.py": {
+      "sha256": "135e006618f26dc7d11fbd81ca2690ecc76dd00c27619aa2bfacc6b42d05d313",
+      "bytes": 8126,
+      "lines": 259
+    },
+    "starlette/middleware/exceptions.py": {
+      "sha256": "ece812522060c074b854c9a9696970db5b8328d0e638cccb559ad60cb0d4a96a",
+      "bytes": 2784,
+      "lines": 73
+    },
+    "starlette/middleware/gzip.py": {
+      "sha256": "ee28df06ccd3e21eacc9b96471df3da657b8dd6a980601fe842c9cb0ab96b66b",
+      "bytes": 8805,
+      "lines": 222
+    },
+    "starlette/middleware/httpsredirect.py": {
+      "sha256": "7e88112b2a4cc7780ace81e026928f2084c674ac4575408402ab244479dd6414",
+      "bytes": 1023,
+      "lines": 22
+    },
+    "starlette/middleware/opentelemetry.py": {
+      "sha256": "9403f7058bce8ee9ef9cf04af4671069947b305eb056660b6e973be7ee788702",
+      "bytes": 5719,
+      "lines": 126
+    },
+    "starlette/middleware/sessions.py": {
+      "sha256": "f18a683533b4dbe296694bed25d35eee5284c4ac58b990fe848442dd376d05fe",
+      "bytes": 5175,
+      "lines": 137
+    },
+    "starlette/middleware/trustedhost.py": {
+      "sha256": "5a478228ffe5a15839201a638ccca85971274b4511426a27f0879ef9d4f3e3a5",
+      "bytes": 2456,
+      "lines": 66
+    },
+    "starlette/middleware/wsgi.py": {
+      "sha256": "f3fc6375436303e0dc598d28c1aab289994672f9a5e14308075f2b1b1b5d36f8",
+      "bytes": 5536,
+      "lines": 157
+    },
+    "starlette/requests.py": {
+      "sha256": "8691b01ae49ecfa085fe6419343678f73b77c92fc63a411106a77d8e9bf0ac44",
+      "bytes": 12708,
+      "lines": 348
+    },
+    "starlette/responses.py": {
+      "sha256": "8c67ec598cf25c21216b662c2dbbc788a8d98e760cc42d2b91293c117ef0f295",
+      "bytes": 23576,
+      "lines": 613
+    },
+    "starlette/routing.py": {
+      "sha256": "15215c88f4187c98cf498e757b188c0e06fbe80d95f78b7630c4e51f92611af4",
+      "bytes": 30472,
+      "lines": 765
+    },
+    "starlette/schemas.py": {
+      "sha256": "7bd2a708737528157d17c325e78c02e7922d1c4e4b112e565972d5118520a2dd",
+      "bytes": 5494,
+      "lines": 152
+    },
+    "starlette/staticfiles.py": {
+      "sha256": "50fde40ad8f302cd59b1d96eb8fecd2c4ab9e4447f148eb92cc7ca55baec3018",
+      "bytes": 9071,
+      "lines": 231
+    },
+    "starlette/status.py": {
+      "sha256": "5d87159fe694e76d93609f012719745949dfe89ff7c814d0cfb4ea8327bc28ee",
+      "bytes": 6430,
+      "lines": 211
+    },
+    "starlette/templating.py": {
+      "sha256": "cbe013950acd0e82cc66ce61ac7cd00536a9102043afdc0097e6ecf01964e63c",
+      "bytes": 5447,
+      "lines": 156
+    },
+    "starlette/testclient.py": {
+      "sha256": "dc228e34cc3753833a20a28eff0f6fa01570e700565270cd79e80e9d12a72cc1",
+      "bytes": 21446,
+      "lines": 562
+    },
+    "starlette/types.py": {
+      "sha256": "f3bc13bb0175d37e90c51b1ede62f9a8eb92f62e1af7168864ca938d8fa5befa",
+      "bytes": 1041,
+      "lines": 26
+    },
+    "starlette/websockets.py": {
+      "sha256": "99f948f4b53095ff77feeba323cc3eb58fa7a12fb375111bcda52678e5433fd7",
+      "bytes": 8518,
+      "lines": 202
+    },
+    "tests/__init__.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "lines": 0
+    },
+    "tests/conftest.py": {
+      "sha256": "e5fcfb5c49afcf694a1bcd86dee59592bc3447c0cac6ee275d3fcc55a57bc38b",
+      "bytes": 1589,
+      "lines": 48
+    },
+    "tests/middleware/__init__.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "lines": 0
+    },
+    "tests/middleware/test_base.py": {
+      "sha256": "1549ad0e090ba01f4cdc892ed2f82a6121601b40dbff686bb38a0deea7fee14c",
+      "bytes": 44701,
+      "lines": 1364
+    },
+    "tests/middleware/test_body_limit.py": {
+      "sha256": "cb7afb49958d0f109cf93bea75e1707ecc48d678bebf328f93c84bbed504917c",
+      "bytes": 11910,
+      "lines": 368
+    },
+    "tests/middleware/test_cors.py": {
+      "sha256": "927f987d1855b824863f3d3f3f9b91777266706f2b0802b36bfa8dd25e1b0914",
+      "bytes": 23684,
+      "lines": 627
+    },
+    "tests/middleware/test_errors.py": {
+      "sha256": "4079873796ef47d90162b184ad66fd73e569066ccc804e9e10766e72557ebe18",
+      "bytes": 3799,
+      "lines": 105
+    },
+    "tests/middleware/test_gzip.py": {
+      "sha256": "290e11a683fd97f5a1c4e3b1409e0348c0d7bc6cde407024893a7e63ad706874",
+      "bytes": 17350,
+      "lines": 426
+    },
+    "tests/middleware/test_https_redirect.py": {
+      "sha256": "5c22668d6dd6c69e2a2153c4b01d94ca0ec786f30271fd446b3e2a0a8cdf78ff",
+      "bytes": 3266,
+      "lines": 78
+    },
+    "tests/middleware/test_middleware.py": {
+      "sha256": "d593c116dfbf0f0a694859e23ef9167b6a6e64455b76d2eb556bb20fa2b21222",
+      "bytes": 776,
+      "lines": 22
+    },
+    "tests/middleware/test_opentelemetry.py": {
+      "sha256": "80593c0347c19267b08ca3df0c8f6306788dbd8d6f19a338005e8377ba609156",
+      "bytes": 19588,
+      "lines": 548
+    },
+    "tests/middleware/test_session.py": {
+      "sha256": "af7b898275059332bac8879a362b8841a8b61445c2b9a42aeddfb393bc9cf763",
+      "bytes": 13031,
+      "lines": 362
+    },
+    "tests/middleware/test_trusted_host.py": {
+      "sha256": "9cbcf175b2d794ce7aebf09d828e85ba650a6b82f3b820aab311d449fc376427",
+      "bytes": 3237,
+      "lines": 98
+    },
+    "tests/middleware/test_wsgi.py": {
+      "sha256": "c0b5d19a82c1712bac6a94acd70cdb108aeface078b8bd3253837314bf8ffbff",
+      "bytes": 5014,
+      "lines": 164
+    },
+    "tests/test__utils.py": {
+      "sha256": "ff2b413358eec4a260d021401d9a51ca08907c91017a7febc8d2158ad1c46a9c",
+      "bytes": 3548,
+      "lines": 132
+    },
+    "tests/test_applications.py": {
+      "sha256": "b54350fa4a4e879200a6b690b8b27859f64571669a8c80a41f6bc5d9b364033c",
+      "bytes": 17217,
+      "lines": 563
+    },
+    "tests/test_authentication.py": {
+      "sha256": "29bf87a949c87b8460cc075de014f6bf8a9b85d150ffbc9b30f8b97a97baa828",
+      "bytes": 12228,
+      "lines": 356
+    },
+    "tests/test_background.py": {
+      "sha256": "8a4b85753dd52a57c978f309fde83b7263866c44b018de5cc82f5c989f692100",
+      "bytes": 2829,
+      "lines": 89
+    },
+    "tests/test_concurrency.py": {
+      "sha256": "25c9a36c313c5b2f5c9498d211ed3bc876872c799dbdb2ce06cea3b7c6c3d6f0",
+      "bytes": 1577,
+      "lines": 55
+    },
+    "tests/test_config.py": {
+      "sha256": "3b8c7c2073a165caaf3c76e1fb2c17c507e01f0a4d70aa4000dc55b60ba40be9",
+      "bytes": 5152,
+      "lines": 148
+    },
+    "tests/test_convertors.py": {
+      "sha256": "9c4b9979918905e68b399d49ff795f3396bca0740f95d2613aa9ecfb94f41eaf",
+      "bytes": 3264,
+      "lines": 96
+    },
+    "tests/test_datastructures.py": {
+      "sha256": "bc6235b78ea3625c7d9ec4a8c982d144c7dbeabc0ce01f3af86ea4718d2a9f3b",
+      "bytes": 20767,
+      "lines": 601
+    },
+    "tests/test_endpoints.py": {
+      "sha256": "cba78be603629cd0c8c03c17ebe184e2f6d9c129078942270fc17169ff302d8a",
+      "bytes": 9405,
+      "lines": 251
+    },
+    "tests/test_exceptions.py": {
+      "sha256": "fda683002d70094dd435c00f764c6799a441dd4b9258861503199984048abc4c",
+      "bytes": 8304,
+      "lines": 235
+    },
+    "tests/test_formparsers.py": {
+      "sha256": "d67c5d51cb2b03b18673a1be51fdb60b073cb03b7924826cd79d38021e1b4537",
+      "bytes": 36878,
+      "lines": 1077
+    },
+    "tests/test_requests.py": {
+      "sha256": "f23d2de8944c47a5f4e6a6efc3b6bcc1d9c84b0c8b8b699e245db94512bf287d",
+      "bytes": 23255,
+      "lines": 671
+    },
+    "tests/test_responses.py": {
+      "sha256": "7ba9c2ce72327361b6b9f0e9095965c31ea625a6886e12643d6f5bbc02257149",
+      "bytes": 48381,
+      "lines": 1244
+    },
+    "tests/test_routing.py": {
+      "sha256": "c7085f00e3892e87df4895be3becd448d8a62e29888161a2d187dcd0d10431fa",
+      "bytes": 40634,
+      "lines": 1239
+    },
+    "tests/test_schemas.py": {
+      "sha256": "473b7f963ee67936070c075f23e310a82d508f81234150786de9ab83b2ea1785",
+      "bytes": 8655,
+      "lines": 312
+    },
+    "tests/test_staticfiles.py": {
+      "sha256": "4ab4facb44e6757df54ff3f323a8fb4bb0831399b4e29fc18a6f2646acc334d4",
+      "bytes": 24745,
+      "lines": 683
+    },
+    "tests/test_status.py": {
+      "sha256": "8dbb6cf39cb3d3297ec40bfde4cde7be8bd5eeb46f1e3629f278c7d13ef3b8c3",
+      "bytes": 1043,
+      "lines": 33
+    },
+    "tests/test_templates.py": {
+      "sha256": "accec0c372d0356c4a77fe976dff832b1701b2bcbefcd3b360078195bb219897",
+      "bytes": 6789,
+      "lines": 176
+    },
+    "tests/test_testclient.py": {
+      "sha256": "c96395bd68f5bcfe61425b8684822414ca49c450e89e0ece6e033e37ec13ed14",
+      "bytes": 21453,
+      "lines": 572
+    },
+    "tests/test_websockets.py": {
+      "sha256": "8e17f653e9ae937802c91ddccef894c34ce8f96a86734e00b2d7c114932d1874",
+      "bytes": 26063,
+      "lines": 653
+    },
+    "tests/types.py": {
+      "sha256": "b8d1080a62f766dc1e58cc3bbba528ab3fb9fe6156a7045aa4a5aec69cdf724b",
+      "bytes": 787,
+      "lines": 27
+    }
+  },
+  "findings": 0,
+  "finding_counts": {},
+  "diagnostics": 11290,
+  "diagnostic_counts": {
+    "W_CONTAINER": 3453,
+    "W_OPAQUE_CALL_EFFECTS": 79,
+    "W_IMPORT_RESOLUTION": 779,
+    "W_CLASS": 233,
+    "W_PARAMETER": 2602,
+    "W_MUTATION": 759,
+    "W_SUSPENSION": 1679,
+    "W_FUNCTION_BOUNDARY": 221,
+    "W_CLOSURE": 533,
+    "W_DECORATOR": 276,
+    "W_COMPREHENSION": 78,
+    "W_CONTEXT_MANAGER": 338,
+    "W_EXCEPTION_APPROXIMATION": 81,
+    "W_UNPACK": 110,
+    "W_SCOPE": 36,
+    "W_DELETE": 17,
+    "W_DYNAMIC": 16
+  },
+  "complete": false,
+  "exit_code": 3,
+  "elapsed_seconds_including_process_wrapper": 0.3936399590020301,
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "scan_groups": {
+    "benchmarks": 13,
+    "starlette": 36,
+    "tests": 35
+  },
+  "claim": "One end-to-end repository smoke scan; not accuracy ground truth, a benchmark comparison, or a clean security verdict.",
+  "license_sha256": "dcb95677a02240243187e964f941847d19b17821cf99e5afae684fab328c19bf",
+  "peak_rss_bytes_macos_time_l": 21397504,
+  "scan_sha256": "41393220cf18047a7d5c9fbb024604cf700371b0a8dce74cd9631f7ba5083140",
+  "ast_sanity_sha256": "9937fb14002e445e8905b53b71e928efeb15ef2f7a4de14f20b037a6909efc94",
+  "native_engine_unchanged": true,
+  "scan_report": "scan.json.gz",
+  "scan_gzip_sha256": "be9c0554a448ed9b9247f5d02aceb6900b35cf2b04e5469dc71adf534965013f"
+}

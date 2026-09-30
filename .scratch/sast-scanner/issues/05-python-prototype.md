@@ -42,3 +42,9 @@ The [standalone native experiment](../../../tools/python-analysis-prototype/READ
 All normal scans deliberately report incomplete analysis for opaque effects and additional unmodeled constructs. The [terminal walkthrough](../../../tools/python-analysis-prototype/evidence/terminal.txt) exposes source, propagation, and sink locations; `--state` exposes normal and terminating local states. Prototype-only profile restrictions, experimental limits/exit codes, and absent performance/cross-file capabilities are explicit in the README. No vulnerable program was executed and no baseline finding oracle was regenerated.
 
 Await user feedback on trace readability and usefulness of the incomplete-analysis warnings before resolving this ticket. The runnable artifact is evidence, not a production implementation or a validated module-seam design.
+
+## Repository smoke extension
+
+At the user's request, randomly selected Starlette from a stated five-repository pool, pinned commit `63c5760d8a672cee96e1e523d84bfa1c77d9ee4c`, and scanned all 84 Python files (21,890 lines) without executing the repository. [The research note](../../../docs/research/starlette-repository-smoke-scan.md) links the six disclosed smoke rules, input hashes, complete report, BSD notice, syntax sanity counts, timings, and pinned reproduction wrapper.
+
+The unchanged release engine returned zero rule matches with no source-parser or budget failures, but exit 3 / incomplete analysis and 11,290 warnings. First scan wall time was 0.394 seconds; this is not a comparative benchmark or a clean security verdict. A second local reproduction retained identical JSON results. The warning volume exposes a reporting/usability gap; it must not be hidden to make the scan appear complete. Human review remains pending.

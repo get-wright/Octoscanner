@@ -1,0 +1,30 @@
+{
+  "method": "Independent Python AST parse/unparse only; no imports, execution, reference scanner, or security verdict. Syntactic name counts do not resolve aliases/types.",
+  "call_counts": {
+    "eval": 0,
+    "exec": 0,
+    "pickle.load": 0,
+    "pickle.loads": 0,
+    "yaml.load": 0,
+    "os.system": 0,
+    "subprocess.Popen": 0,
+    "subprocess.run": 0,
+    "subprocess.call": 0,
+    "subprocess.check_call": 0,
+    "subprocess.check_output": 0,
+    "HTMLResponse": 1,
+    "starlette.responses.HTMLResponse": 0
+  },
+  "request_source_expression_counts": {
+    "request.headers": 9,
+    "request.path_params": 13,
+    "request.query_params": 2
+  },
+  "html_response_calls": [
+    {
+      "file": "starlette/middleware/errors.py",
+      "line": 254,
+      "code": "HTMLResponse(content, status_code=500)"
+    }
+  ]
+}

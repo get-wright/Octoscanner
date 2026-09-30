@@ -1,0 +1,24 @@
+{
+  "selection": "SystemRandom choice from a stated five-repository pool, before source inspection",
+  "pool": [
+    "bottlepy/bottle",
+    "tornadoweb/tornado",
+    "psf/requests",
+    "encode/httpx",
+    "Kludex/starlette"
+  ],
+  "repository": "Kludex/starlette",
+  "commit": "63c5760d8a672cee96e1e523d84bfa1c77d9ee4c",
+  "default_branch": "main",
+  "license_api": {
+    "key": "bsd-3-clause",
+    "name": "BSD 3-Clause \"New\" or \"Revised\" License",
+    "spdx_id": "BSD-3-Clause",
+    "url": "https://api.github.com/licenses/bsd-3-clause",
+    "node_id": "MDc6TGljZW5zZTU="
+  },
+  "url": "https://github.com/Kludex/starlette",
+  "archive_url": "https://codeload.github.com/Kludex/starlette/tar.gz/63c5760d8a672cee96e1e523d84bfa1c77d9ee4c",
+  "archive_sha256": "f64059efba2be1268bf5ff67e3bd58d17a49d98d6fd2b44220c7a0604a48d3a0",
+  "checkout_directory": "/tmp/sast-random-repo-smoke/checkout/starlette-63c5760d8a672cee96e1e523d84bfa1c77d9ee4c"
+}
