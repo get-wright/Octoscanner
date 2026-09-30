@@ -1,0 +1,7 @@
+rules:
+  - id: negative-only
+    languages: [python]
+    message: No positive matching term
+    severity: INFO
+    patterns:
+      - pattern-not: target(...)

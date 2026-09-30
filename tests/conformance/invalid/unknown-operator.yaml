@@ -1,0 +1,6 @@
+rules:
+  - id: unsupported-regex
+    languages: [python]
+    message: Unsupported regex matching
+    severity: INFO
+    pattern-regex: dangerous

@@ -1,0 +1,17 @@
+[package]
+name = "sast-parser-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+# Standalone research evidence, not the production scanner or its workspace.
+[workspace]
+
+[dependencies]
+tree-sitter = "=0.27.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-go = "=0.25.0"
+tree-sitter-c = "=0.24.2"
+tree-sitter-cpp = "=0.23.4"
+serde_json = "=1.0.150"

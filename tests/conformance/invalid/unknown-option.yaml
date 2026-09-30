@@ -1,0 +1,8 @@
+rules:
+  - id: unsupported-option
+    languages: [python]
+    message: Unsupported behavior-changing option
+    severity: INFO
+    pattern: target(...)
+    options:
+      constant_propagation: true

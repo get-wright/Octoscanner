@@ -1,0 +1,5 @@
+# Local/generated artifacts, not scanner inputs.
+.DS_Store
+**/target/
+**/__pycache__/
+*.pyc

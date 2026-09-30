@@ -1,0 +1,6 @@
+rules:
+  - id: incomplete-expression
+    languages: [python]
+    message: Incomplete source pattern
+    severity: INFO
+    pattern: 1 +

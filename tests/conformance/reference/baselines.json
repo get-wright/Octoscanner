@@ -1,0 +1,24 @@
+{
+  "semgrep": {
+    "version": "1.178.0",
+    "repository": "https://github.com/semgrep/semgrep",
+    "tag": "v1.178.0",
+    "commit": "2f122b2feb38cc06272b1dde5b482e85eaf3adad",
+    "engine_flags": ["--oss-only", "--metrics=off"]
+  },
+  "opengrep": {
+    "version": "1.30.0",
+    "repository": "https://github.com/opengrep/opengrep",
+    "tag": "v1.30.0",
+    "commit": "acf67b45c97c4b63626536605c77064ef536806d",
+    "engine_flags": [],
+    "verified_asset": {
+      "url": "https://github.com/opengrep/opengrep/releases/download/v1.30.0/opengrep_osx_arm64",
+      "sha256": "0f5bc3dec09d995c61331a4017b856ede508f90d95b018d95f1dc6166be89fdd"
+    }
+  },
+  "documentation": {
+    "repository": "https://github.com/semgrep/semgrep-docs",
+    "commit": "d17d68715637f3a9a0ff371b6c93acceac9a2fd2"
+  }
+}

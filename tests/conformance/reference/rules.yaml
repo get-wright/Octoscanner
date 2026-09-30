@@ -1,0 +1,172 @@
+rules:
+  - id: repeated-argument
+    languages: [python]
+    message: Repeated structural argument
+    severity: INFO
+    pattern: twin($VALUE, $VALUE)
+
+  - id: argument-ellipsis
+    languages: [python]
+    message: Ordered argument sequence
+    severity: INFO
+    pattern: launch(7, ..., strict=True)
+
+  - id: alternative-calls
+    languages: [python]
+    message: Either call
+    severity: INFO
+    pattern-either:
+      - pattern: choose_alpha(...)
+      - pattern: choose_beta(...)
+
+  - id: inside-binding
+    languages: [python]
+    message: Use of the enclosing function parameter
+    severity: INFO
+    patterns:
+      - pattern: inspect_value($ARG)
+      - pattern-inside: |
+          def $FUNCTION($ARG):
+              ...
+
+  - id: exclude-trusted
+    languages: [python]
+    message: Untrusted verification
+    severity: INFO
+    patterns:
+      - pattern-not: verify_value(..., trusted=True, ...)
+      - pattern: verify_value(...)
+
+  - id: focused-argument
+    languages: [python]
+    message: Focused first argument
+    severity: INFO
+    patterns:
+      - focus-metavariable: $VALUE
+      - pattern: highlight($VALUE, ...)
+
+  - id: statement-gap
+    languages: [python]
+    message: Statement sequence with a gap
+    severity: INFO
+    pattern: |
+      $VALUE = seed_value()
+      ...
+      consume_value($VALUE)
+
+  - id: exclusion-range
+    languages: [python]
+    message: A larger negative range is not a containing exclusion
+    severity: INFO
+    patterns:
+      - pattern: range_sink(...)
+      - pattern-not: |
+          range_gate()
+          ...
+          range_sink(...)
+
+  - id: nested-alternatives
+    languages: [python]
+    message: Nested alternatives inside a function
+    severity: INFO
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: nested_alpha($VALUE)
+              - pattern-not: nested_alpha(None)
+          - pattern: nested_beta($VALUE)
+      - pattern-inside: |
+          def $FUNCTION(...):
+              ...
+
+  - id: local-flow
+    languages: [python]
+    mode: taint
+    message: Local source reaches first sink argument
+    severity: WARNING
+    pattern-sources:
+      - pattern: external_value()
+    pattern-sinks:
+      - patterns:
+          - pattern: emit_value($VALUE, ...)
+          - focus-metavariable: $VALUE
+    pattern-sanitizers:
+      - pattern: clean_value(...)
+
+  - id: focused-sql
+    languages: [python]
+    mode: taint
+    message: User input reaches the query string
+    severity: ERROR
+    pattern-sources:
+      - pattern: request.POST.get(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: $MODEL.objects.raw($QUERY, ...)
+          - focus-metavariable: $QUERY
+
+  - id: independent-taint-bindings
+    languages: [python]
+    mode: taint
+    message: Source and sink names do not unify by default
+    severity: WARNING
+    pattern-sources:
+      - pattern: named_input($NAME)
+    pattern-sinks:
+      - patterns:
+          - pattern: named_output($NAME, $VALUE)
+          - focus-metavariable: $VALUE
+
+  - id: nonexact-source-default
+    languages: [python]
+    mode: taint
+    message: Source subexpression is tainted by default
+    severity: WARNING
+    pattern-sources:
+      - pattern: source_wrapper(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: inner_source_sink($VALUE)
+          - focus-metavariable: $VALUE
+
+  - id: exact-source
+    languages: [python]
+    mode: taint
+    message: Exact source does not retroactively taint its arguments
+    severity: WARNING
+    pattern-sources:
+      - pattern: exact_source_wrapper(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: exact_source_sink($VALUE)
+          - focus-metavariable: $VALUE
+
+  - id: nonexact-sanitizer-default
+    languages: [python]
+    mode: taint
+    message: Default sanitizer suppresses nested sink expressions
+    severity: WARNING
+    pattern-sources:
+      - pattern: raw_value()
+    pattern-sinks:
+      - patterns:
+          - pattern: inner_sanitizer_sink($VALUE)
+          - focus-metavariable: $VALUE
+    pattern-sanitizers:
+      - pattern: sanitizer_wrapper(...)
+
+  - id: exact-sanitizer
+    languages: [python]
+    mode: taint
+    message: Exact sanitizer does not suppress a sink in its arguments
+    severity: WARNING
+    pattern-sources:
+      - pattern: raw_value()
+    pattern-sinks:
+      - patterns:
+          - pattern: exact_sanitizer_sink($VALUE)
+          - focus-metavariable: $VALUE
+    pattern-sanitizers:
+      - pattern: exact_sanitizer_wrapper(...)
+        exact: true

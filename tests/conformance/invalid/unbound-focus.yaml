@@ -1,0 +1,8 @@
+rules:
+  - id: unbound-focus
+    languages: [python]
+    message: Focus is not bound by a positive pattern
+    severity: INFO
+    patterns:
+      - pattern: target($BOUND)
+      - focus-metavariable: $UNBOUND

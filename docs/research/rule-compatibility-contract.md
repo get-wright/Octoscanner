@@ -1,0 +1,166 @@
+# Rule compatibility: pinned evidence and proposed Python profile
+
+## Status and conclusion
+
+The compatibility investigation is complete; the proposed scanner profile still needs the analysis-policy decisions and prototype evidence. No Rust engine exists yet, so this is not a claim that the scanner supports these rules.
+
+Two independently run reference tools agree on all 24 manually specified findings in the current suite, but **Semgrep reports one additional finding that OpenGrep does not**. The difference concerns the returned value of an `exact: true` sanitizer. Full simultaneous behavior parity is therefore not a useful target even for this small suite.
+
+The user approved OpenGrep's observed sanitizer-result behavior at this specific boundary and explicit `exact` booleans. [The resolved exactness decision](../../.scratch/sast-scanner/issues/10-exactness-semantics.md) and [ADR-0001](../adr/0001-rule-exactness-semantics.md) record the policy. Other proposed profile restrictions still await the relevant analysis-policy and prototype decisions.
+
+## Pinned references
+
+The authoritative pins and engine-specific flags are in [`tests/conformance/reference/baselines.json`](../../tests/conformance/reference/baselines.json):
+
+| Reference | Version | Source commit |
+| --- | --- | --- |
+| Semgrep CE | 1.178.0 | `2f122b2feb38cc06272b1dde5b482e85eaf3adad` |
+| OpenGrep | 1.30.0 | `acf67b45c97c4b63626536605c77064ef536806d` |
+| Semgrep documentation | revision, not an engine version | `d17d68715637f3a9a0ff371b6c93acceac9a2fd2` |
+
+Primary release sources: [Semgrep v1.178.0](https://github.com/semgrep/semgrep/releases/tag/v1.178.0) and [OpenGrep v1.30.0](https://github.com/opengrep/opengrep/releases/tag/v1.30.0). These versions were selected from the published releases observed during this investigation, not from an assumption about the installed executable.
+
+Semgrep 1.178.0 was installed into an isolated temporary virtual environment. The existing system Semgrep 1.149.0 was left unchanged. OpenGrep was downloaded from its official release into a temporary directory; its Darwin ARM64 asset SHA-256 matched the release API's published digest, which is retained in the baseline manifest. No binaries are vendored in the repository.
+
+### Reference execution boundaries
+
+- Semgrep uses `--oss-only`, not the proprietary engine.
+- OpenGrep uses its ordinary scan mode, without `--taint-intrafile`; project-wide reference behavior is not being tested here.
+- Both scan local YAML and independently authored Python source only. Neither fixture module is imported or executed.
+- Version checking and Semgrep metrics are disabled; scanner settings and home directories are isolated. OpenGrep 1.30.0 does not accept Semgrep's `--metrics` CLI flag, so flags are tool-specific.
+- A virtual-environment executable may dispatch to a `pysemgrep` on PATH. The checker prepends the selected executable's directory and verifies both `--version` and the JSON output version, preventing an unnoticed system-version fallback.
+- No scanner license was selected and no reference engine source was copied into the planned Rust implementation.
+
+## Rule schema: proposed prototype profile
+
+This profile narrows the agreed rule vocabulary into something testable. Restrictions and proposed additions below are recommendations, not silently approved product choices.
+
+### Envelope and rule fields
+
+- A local YAML document contains a `rules` sequence of mappings.
+- Each rule requires unique string `id`, string `message`, `languages`, and `severity`.
+- Initially `languages: [python]` is executable; Go, C, and C++ remain release targets and receive explicit unsupported-language diagnostics until their adapters exist. Their eventual tags are `go`, `c`, and `cpp`.
+- Preserve documented severity spellings: `INFO`, `WARNING`, `ERROR`, `LOW`, `MEDIUM`, `HIGH`, and `CRITICAL`. Severity affects reporting, not pattern semantics. Only the legacy spellings are exercised in the current executable suite.
+- `mode` is omitted/`search` or `taint`. Search requires exactly one positive root formula. Taint uses `pattern-sources`, `pattern-sinks`, and optional `pattern-sanitizers`; require both sources and sinks in this proposed detection-focused profile. The current documentation also describes sinkless taint rules, which are outside this initial profile.
+- Permit optional `metadata` as inert, preserved JSON-compatible data. Do not interpret unrecognized metadata as engine options.
+- Unknown top-level fields, duplicate YAML keys/IDs, invalid types, and conflicting modes/formulas are configuration failures. Reject the entire configuration before scanning rather than silently dropping a rule.
+
+Primary schema reference: [pinned rule syntax](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/rule-syntax.mdx#schema).
+
+### Formula grammar
+
+Supported vocabulary remains the user-approved subset:
+
+- `pattern`: source-code pattern string.
+- `patterns`: nonempty conjunction of positive formulas, inside constraints, exclusions, and focus declarations. At least one positive term is required.
+- `pattern-either`: nonempty alternatives of positive formulas, including nested `patterns`/`pattern-either` where well formed.
+- `pattern-inside`: code-pattern context constraint in a conjunction.
+- `pattern-not`: string exclusion in a conjunction. Nested exclusion objects accepted by current Semgrep are a separately declared pattern form; recommend initially rejecting those objects until demonstrated rather than pretending the string implementation covers them.
+- `focus-metavariable`: a single metavariable bound by positive terms. Recommend initially rejecting list-valued focus and multiple focus declarations until their intersection/union semantics have dedicated tests.
+
+A positive standalone root is `pattern`, `patterns`, or `pattern-either`; focus and exclusion are not independent searches. Require focus bindings to be valid on every contributing alternative.
+
+### Formula evaluation
+
+The [pinned evaluation strategy](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/rule-syntax.mdx#patterns-operator-evaluation-strategy) requires:
+
+1. Compute positive structural matches with source ranges and binding environments.
+2. Combine positive matches with compatible metavariable bindings and the appropriate range/inside relationships.
+3. Filter using negative matches.
+4. Apply focus using an existing positive binding's range.
+
+YAML child order does not change this semantic ordering. The suite intentionally declares a negative before its positive pattern, and focus before the pattern that binds it.
+
+`pattern-not` is not a substitute for a containing exclusion: the suite verifies that a larger negative statement-sequence range does not remove a smaller positive call inside it. The supported profile does not include `pattern-not-inside`; report that key as unsupported instead of treating it like `pattern-not`.
+
+`pattern-either` unions alternative matches; branch binding environments must remain associated with their matches, not merged into a fictitious global binding. Deduplicate exact duplicate rule/range results for reporting, while preserving distinct matches needed by taint analysis.
+
+### Pattern forms and binding
+
+First prove these Python forms: call/attribute patterns; identifier/expression metavariables; positional and keyword arguments; string/number/boolean/null literals; assignments; expression statements; function context patterns; statement sequences and scoped ellipses. Syntax beyond that list needs an explicit capability declaration and tests rather than accidental acceptance by a raw language parser.
+
+The suite tests metavariables in call arguments, attribute receivers, assignments, and function names/parameters. Names use the documented uppercase/digit/underscore convention following `$`; lowercase metavariables are invalid. Repeated names enforce compatible code bindings within a structural formula. Equality is structural, not raw source-text equality: formatting and comments do not become part of a metavariable's identity.
+
+Ordinary `...` is a pattern construct, not Python's runtime `Ellipsis` value. In argument sequences it matches zero or more arguments. Statement ellipses retain their starting block scope: the references permit entering a descendant block, but not escaping an inner starting block into an enclosing one. Both cases are in the suite. Treating ellipses as unrestricted wildcards would be incorrect.
+
+Primary references: [pinned pattern syntax](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/pattern-syntax.mdx) and its [statement-block limitations](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/pattern-syntax.mdx#ellipses-and-statement-blocks).
+
+## Taint rule semantics
+
+Each source/sink/sanitizer list represents alternatives. Its entries use the same supported formula vocabulary, with separate binding environments for source and sink matching. Sharing `$NAME` between a source and a sink does **not** unify those bindings by default; `independent-taint-bindings` verifies this.
+
+The source parsers in [Semgrep at the pinned commit](https://github.com/semgrep/semgrep/blob/2f122b2feb38cc06272b1dde5b482e85eaf3adad/src/parsing/Parse_rule.ml) and [OpenGrep at the pinned commit](https://github.com/opengrep/opengrep/blob/acf67b45c97c4b63626536605c77064ef536806d/src/parsing/Parse_rule.ml) agree on these defaults:
+
+| Entry | `exact` default | Side-effect default |
+| --- | --- | --- |
+| Source | `false` | no side effect |
+| Sanitizer | `false` | no side effect |
+| Sink | `true` | not a source/sanitizer mutation setting |
+
+The approved profile accepts optional boolean `exact` on source/sink/sanitizer entries and freezes these defaults. This is a requirement, not a claim that a Rust engine already implements it. The suite exercises explicit exact sources and sanitizers; nonexact sinks require additional executable cases before claiming coverage.
+
+A nonexact source or sanitizer can apply to subexpressions within its structural match. Consequently, a sanitizer pattern matching `sanitize(sink(data))` may suppress the nested sink by default even though sanitization happens after the call at runtime. This is reference rule semantics, not a statement that the application is actually secure. Authors needing evaluation-order-aware behavior should use explicit exactness where supported.
+
+Focused sinks target a value, not every argument under a call. The focused SQL case reports a tainted query string while accepting a constant SQL template with tainted, separately bound parameters. Parameter binding is safe for that SQL use; it does not globally remove the value's taint.
+
+A returned sanitized value does not mutate the original variable unless the rule declares and the engine supports side effects. The current suite verifies that a discarded ordinary sanitizer result leaves the original tainted. The proposed profile rejects `by-side-effect`, propagators, labels/requires, control-flow taint, and `options` until modeled explicitly.
+
+The references propagate taint through assignments, branch joins, and unknown call arguments to results in the tested cases. The user approved the corresponding conservative call policy and flow-sensitive local control flow in [Select the Python prototype's analysis policy](../../.scratch/sast-scanner/issues/03-prototype-analysis-policy.md); Rust implementation evidence remains pending. Cross-file traversal is a separate release requirement; these local reference results do not validate it.
+
+Primary semantic references: [pinned taint overview](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/data-flow/taint-mode/overview.mdx), [pinned advanced taint guidance](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/data-flow/taint-mode/advanced.mdx), and [pinned metavariable unification](https://github.com/semgrep/semgrep-docs/blob/d17d68715637f3a9a0ff371b6c93acceac9a2fd2/docs/writing-rules/pattern-syntax.mdx#metavariable-unification).
+
+## Verified reference disagreement
+
+Rule: `exact-sanitizer`. Fixture: `sanitizer_exact_result` in [`taint.py`](../../tests/conformance/reference/taint.py).
+
+```python
+exact_safe = exact_sanitizer_wrapper(raw_value())
+exact_sanitizer_sink(exact_safe)
+```
+
+The rule declares `raw_value()` as a source, `exact_sanitizer_wrapper(...)` as an exact sanitizer, and focuses the sink on `exact_safe`.
+
+- The manually authored oracle expects the sanitizer's returned value to be safe for this rule.
+- OpenGrep 1.30.0 produces no finding here, agreeing with that oracle.
+- Semgrep CE 1.178.0 reports `exact_safe` as tainted. The system Semgrep 1.149.0 also reported the extra finding in an earlier, smaller suite.
+- Both current references report the separate nested-sink-before-sanitization example, as expected.
+
+This is a reproduced behavior difference, not a diagnosis of its internal cause or a general claim that one tool has better sanitizer analysis. The oracle is not overwritten to conceal the difference. The Semgrep command deliberately exits 1 on it.
+
+Observed artifacts:
+
+- [OpenGrep current suite](evidence/opengrep-1.30.0-conformance.json): 16 rules, 24 expected and observed findings, no differences.
+- [Semgrep current suite](evidence/semgrep-1.178.0-conformance.json): all 24 expected findings plus one additional exact-sanitizer finding.
+- [Earlier installed-Semgrep observation](evidence/semgrep-1.149.0-conformance.json): historical 14-rule/20-expected-finding suite; its recorded hashes deliberately refer to that earlier fixture revision, not the current one.
+
+## Diagnostics and unsupported features
+
+[`tests/conformance/invalid/expected.json`](../../tests/conformance/invalid/expected.json) specifies six proposed scanner rejection cases: unsupported operator, unsupported option, unbound focus, malformed pattern, negative-only formula, and duplicate rule ID. These are **future Rust-scanner expectations**, not tests already passing or expectations that the references reject the same configurations.
+
+Diagnostics should identify a rule when available, YAML location, offending key or pattern span, and an actionable explanation. Distinguish a valid but unsupported pattern form from malformed source-pattern syntax. A recovered tree containing errors is not permission to silently accept a malformed rule.
+
+Initially reject regex/conditional metavariable operators, typed/anonymous/ellipsis metavariables, deep-expression patterns, autofix, path filters, version gates, dependency rules, arbitrary engine options, and unsupported taint entry fields. Supporting a neighboring syntax feature must not cause these features to be ignored.
+
+### Semantic compatibility limits
+
+A syntax subset is not full prediction parity. Reference engines also provide import/name normalization, constant propagation, type-related matching, language-specific equivalences, and richer data-flow models. Those behaviors need separately declared capabilities; this investigation does not make them Rust-scanner requirements by implication. Existing YAML within the declared profile should not need rewriting, while deviations in matching/analysis must remain documented and observable.
+
+## Licensing and reuse
+
+Pinned [Semgrep license](https://github.com/semgrep/semgrep/blob/2f122b2feb38cc06272b1dde5b482e85eaf3adad/LICENSE) and [OpenGrep license](https://github.com/opengrep/opengrep/blob/acf67b45c97c4b63626536605c77064ef536806d/LICENSE) identify LGPL-2.1. The CLI license paths inspected refer to the repository license. This is repository-level evidence, not a complete audit of every bundled dependency or legal advice.
+
+Use these engines as externally installed reference tools. Their code, upstream engine tests, proprietary engine, and registry rule packs are not vendored or translated into the scanner. Current YAML and Python conformance fixtures were independently authored for this investigation, not copied from upstream tests. The project has not selected a license for its own code.
+
+Real OSS excerpts remain separate, with upstream license retention and provenance specified in [Python OSS corpus research](python-oss-test-corpus.md). Reusing a rules repository requires checking its own license rather than assuming the engine's license applies.
+
+## Reproduction and remaining work
+
+The [suite README](../../tests/conformance/reference/README.md) documents exact check commands and exit codes. The checker uses only the Python standard library, rejects incorrect reference versions and scan errors, verifies that every fixture was scanned, compares complete finding sets and byte spans, and never rewrites its oracle.
+
+Remaining decisions/evidence are explicitly assigned:
+
+- Exactness and local analysis policies are approved; other proposed profile restrictions still need explicit prototype-scope/spec approval.
+- Demonstrate pattern lowering and supported forms on tree-sitter: parser-foundation research and runnable prototype.
+- [The offline OSS corpus](../../tests/fixtures/python/oss/README.md) now retains a real HTML encoder and explicitly derived reassignment case; both references match its seven findings. Rust traces and completeness reporting remain prototype work.
+- Validate nonexact sinks, additional normalization, list focus, nested exclusions, and advanced taint options before claiming them supported.
+- Establish project-wide semantics and later language conformance independently; the present evidence is Python and within-function only.

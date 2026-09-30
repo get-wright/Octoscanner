@@ -1,0 +1,325 @@
+{
+  "grammars": [
+    {
+      "abi_version": 15,
+      "crate_version": "0.25.0",
+      "is_parseable": true,
+      "language": "python",
+      "ordinary_program_has_error": false
+    },
+    {
+      "abi_version": 15,
+      "crate_version": "0.25.0",
+      "is_parseable": true,
+      "language": "go",
+      "ordinary_program_has_error": false
+    },
+    {
+      "abi_version": 15,
+      "crate_version": "0.24.2",
+      "is_parseable": true,
+      "language": "c",
+      "ordinary_program_has_error": false
+    },
+    {
+      "abi_version": 14,
+      "crate_version": "0.23.4",
+      "is_parseable": true,
+      "language": "cpp",
+      "ordinary_program_has_error": false
+    }
+  ],
+  "incremental_probe": {
+    "after": "value = omega\n",
+    "before": "value = alpha\n",
+    "changed_syntax_ranges": [],
+    "edited_bytes": {
+      "new_end": 13,
+      "old_end": 13,
+      "start": 8
+    },
+    "fresh_sexp": "(module (expression_statement (assignment left: (identifier) right: (identifier))))",
+    "has_error": false,
+    "incremental_sexp": "(module (expression_statement (assignment left: (identifier) right: (identifier))))"
+  },
+  "query_probe": {
+    "captures": [
+      {
+        "end_byte": 20,
+        "name": "call",
+        "start_byte": 9,
+        "start_column_bytes": 9,
+        "start_row": 0,
+        "text": "call(value)"
+      },
+      {
+        "end_byte": 13,
+        "name": "callee",
+        "start_byte": 9,
+        "start_column_bytes": 9,
+        "start_row": 0,
+        "text": "call"
+      }
+    ],
+    "did_exceed_match_limit": false,
+    "source": "result = call(value)\n"
+  },
+  "runtime_abi_max": 15,
+  "runtime_abi_min": 13,
+  "scope": "dependency/API/syntax evidence; no rule matcher or taint implementation",
+  "syntax_probes": [
+    {
+      "case": "ordinary_program",
+      "has_error": false,
+      "language": "python",
+      "recovery_nodes": [],
+      "sexp": "(module (function_definition name: (identifier) parameters: (parameters (identifier)) body: (block (return_statement (call function: (identifier) arguments: (argument_list (identifier)))))))",
+      "source": "def f(value):\n    return sink(value)\n"
+    },
+    {
+      "case": "ordinary_program",
+      "has_error": false,
+      "language": "go",
+      "recovery_nodes": [],
+      "sexp": "(source_file (package_clause (package_identifier)) (function_declaration name: (identifier) parameters: (parameter_list (parameter_declaration name: (identifier) type: (type_identifier))) body: (block (statement_list (expression_statement (call_expression function: (identifier) arguments: (argument_list (identifier))))))))",
+      "source": "package main\nfunc f(value string) { sink(value) }\n"
+    },
+    {
+      "case": "ordinary_program",
+      "has_error": false,
+      "language": "c",
+      "recovery_nodes": [],
+      "sexp": "(translation_unit (function_definition type: (primitive_type) declarator: (function_declarator declarator: (identifier) parameters: (parameter_list (parameter_declaration type: (primitive_type) declarator: (identifier)))) body: (compound_statement (expression_statement (call_expression function: (identifier) arguments: (argument_list (identifier)))))))",
+      "source": "void f(int value) { sink(value); }\n"
+    },
+    {
+      "case": "ordinary_program",
+      "has_error": false,
+      "language": "cpp",
+      "recovery_nodes": [],
+      "sexp": "(translation_unit (function_definition type: (primitive_type) declarator: (function_declarator declarator: (identifier) parameters: (parameter_list (parameter_declaration type: (primitive_type) declarator: (identifier)))) body: (compound_statement (expression_statement (call_expression function: (identifier) arguments: (argument_list (identifier)))))))",
+      "source": "void f(int value) { sink(value); }\n"
+    },
+    {
+      "case": "raw_metavariable",
+      "has_error": true,
+      "language": "python",
+      "recovery_nodes": [
+        {
+          "end_byte": 6,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 5
+        },
+        {
+          "end_byte": 6,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 5
+        }
+      ],
+      "sexp": "(module (expression_statement (call function: (identifier) arguments: (argument_list (ERROR (UNEXPECTED '$')) (identifier)))))",
+      "source": "sink($VALUE)\n"
+    },
+    {
+      "case": "raw_metavariable",
+      "has_error": true,
+      "language": "go",
+      "recovery_nodes": [
+        {
+          "end_byte": 30,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 29
+        },
+        {
+          "end_byte": 30,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 29
+        }
+      ],
+      "sexp": "(source_file (package_clause (package_identifier)) (function_declaration name: (identifier) parameters: (parameter_list) body: (block (statement_list (expression_statement (call_expression function: (identifier) arguments: (argument_list (ERROR (UNEXPECTED '$')) (identifier))))))))",
+      "source": "package main\nfunc f() { sink($VALUE) }\n"
+    },
+    {
+      "case": "raw_metavariable",
+      "has_error": false,
+      "language": "c",
+      "recovery_nodes": [],
+      "sexp": "(translation_unit (function_definition type: (primitive_type) declarator: (function_declarator declarator: (identifier) parameters: (parameter_list (parameter_declaration type: (primitive_type)))) body: (compound_statement (expression_statement (call_expression function: (identifier) arguments: (argument_list (identifier)))))))",
+      "source": "void f(void) { sink($VALUE); }\n"
+    },
+    {
+      "case": "raw_metavariable",
+      "has_error": false,
+      "language": "cpp",
+      "recovery_nodes": [],
+      "sexp": "(translation_unit (function_definition type: (primitive_type) declarator: (function_declarator declarator: (identifier) parameters: (parameter_list)) body: (compound_statement (expression_statement (call_expression function: (identifier) arguments: (argument_list (identifier)))))))",
+      "source": "void f() { sink($VALUE); }\n"
+    },
+    {
+      "case": "call_ellipsis",
+      "has_error": false,
+      "language": "python",
+      "recovery_nodes": [],
+      "sexp": "(module (expression_statement (call function: (identifier) arguments: (argument_list (ellipsis)))))",
+      "source": "sink(...)\n"
+    },
+    {
+      "case": "call_ellipsis",
+      "has_error": true,
+      "language": "go",
+      "recovery_nodes": [
+        {
+          "end_byte": 32,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 29
+        }
+      ],
+      "sexp": "(source_file (package_clause (package_identifier)) (function_declaration name: (identifier) parameters: (parameter_list) body: (block (statement_list (expression_statement (call_expression function: (identifier) arguments: (argument_list (ERROR))))))))",
+      "source": "package main\nfunc f() { sink(...) }\n"
+    },
+    {
+      "case": "call_ellipsis",
+      "has_error": true,
+      "language": "c",
+      "recovery_nodes": [
+        {
+          "end_byte": 24,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 19
+        }
+      ],
+      "sexp": "(translation_unit (function_definition type: (primitive_type) declarator: (function_declarator declarator: (identifier) parameters: (parameter_list (parameter_declaration type: (primitive_type)))) body: (compound_statement (type_identifier) (ERROR))))",
+      "source": "void f(void) { sink(...); }\n"
+    },
+    {
+      "case": "call_ellipsis",
+      "has_error": true,
+      "language": "cpp",
+      "recovery_nodes": [
+        {
+          "end_byte": 20,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 11
+        }
+      ],
+      "sexp": "(translation_unit (function_definition type: (primitive_type) declarator: (function_declarator declarator: (identifier) parameters: (parameter_list)) body: (compound_statement (ERROR (function_declarator declarator: (identifier) parameters: (parameter_list))) (expression_statement))))",
+      "source": "void f() { sink(...); }\n"
+    },
+    {
+      "case": "function_ellipsis",
+      "has_error": true,
+      "language": "python",
+      "recovery_nodes": [
+        {
+          "end_byte": 9,
+          "is_error": true,
+          "is_missing": false,
+          "kind": "ERROR",
+          "start_byte": 6
+        }
+      ],
+      "sexp": "(module (function_definition name: (identifier) parameters: (parameters (ERROR (ellipsis))) body: (block (expression_statement (ellipsis)))))",
+      "source": "def f(...):\n    ...\n"
+    },
+    {
+      "case": "standalone_return_fragment",
+      "has_error": false,
+      "language": "python",
+      "recovery_nodes": [],
+      "sexp": "(module (return_statement (identifier)))",
+      "source": "return value\n"
+    },
+    {
+      "case": "standalone_statement_fragment",
+      "has_error": false,
+      "language": "go",
+      "recovery_nodes": [],
+      "sexp": "(source_file (expression_statement (call_expression function: (identifier) arguments: (argument_list (identifier)))))",
+      "source": "sink(value)\n"
+    },
+    {
+      "case": "standalone_statement_fragment",
+      "has_error": false,
+      "language": "c",
+      "recovery_nodes": [],
+      "sexp": "(translation_unit (return_statement (identifier)))",
+      "source": "return value;\n"
+    },
+    {
+      "case": "standalone_statement_fragment",
+      "has_error": false,
+      "language": "cpp",
+      "recovery_nodes": [],
+      "sexp": "(translation_unit (return_statement (identifier)))",
+      "source": "return value;\n"
+    },
+    {
+      "case": "missing_semicolon",
+      "has_error": true,
+      "language": "c",
+      "recovery_nodes": [
+        {
+          "end_byte": 13,
+          "is_error": false,
+          "is_missing": true,
+          "kind": ";",
+          "start_byte": 13
+        }
+      ],
+      "sexp": "(translation_unit (declaration type: (primitive_type) declarator: (init_declarator declarator: (identifier) value: (number_literal)) (MISSING \";\")))",
+      "source": "int value = 1\n"
+    }
+  ],
+  "tree_sitter_version": "0.27.0",
+  "utf8_probe": {
+    "identifiers": [
+      {
+        "column_bytes": 0,
+        "end_byte": 6,
+        "start_byte": 0,
+        "text": "result"
+      },
+      {
+        "column_bytes": 9,
+        "end_byte": 13,
+        "start_byte": 9,
+        "text": "call"
+      },
+      {
+        "column_bytes": 20,
+        "end_byte": 25,
+        "start_byte": 20,
+        "text": "value"
+      }
+    ],
+    "root_child_count": 1,
+    "root_named_child_count": 1,
+    "source": "result = call(\"é\", value)\n"
+  },
+  "provenance": {
+    "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+    "cargo": "cargo 1.92.0 (344c4567c 2025-10-21)",
+    "source_sha256": {
+      "tools/parser-probe/Cargo.toml": "219a258936f5bfd74ddfbccb716121247914e16e9f7802b79702f868aeb992fa",
+      "tools/parser-probe/Cargo.lock": "5143502f6dd2d53e534fae6634be0c330c6db5b5ba08c39176f96e8f64e22c04",
+      "tools/parser-probe/src/main.rs": "1a8dc7d1028d5440cfb94220eae0b883bf337bd6b11e06256fb7ab9920b0800f"
+    },
+    "test_command": "cargo test --locked --manifest-path tools/parser-probe/Cargo.toml",
+    "tests_passed": 9,
+    "clippy_warnings_denied": true,
+    "scope": "A retained research probe, not scanner capability or performance evidence."
+  }
+}

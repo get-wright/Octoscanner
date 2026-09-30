@@ -1,0 +1,99 @@
+{
+  "tool": "semgrep",
+  "version": "1.178.0",
+  "reference_commit": "2f122b2feb38cc06272b1dde5b482e85eaf3adad",
+  "command": [
+    "semgrep",
+    "scan",
+    "--json",
+    "--disable-version-check",
+    "--no-git-ignore",
+    "--no-rewrite-rule-ids",
+    "--strict",
+    "--jobs=1",
+    "--oss-only",
+    "--metrics=off",
+    "--config",
+    "tests/fixtures/python/oss/rules.yaml",
+    "tests/fixtures/python/oss/pygoat_command.py",
+    "tests/fixtures/python/oss/pygoat_sql.py",
+    "tests/fixtures/python/oss/django_escape.py",
+    "tests/fixtures/python/oss/django_parameterized.py",
+    "tests/fixtures/python/oss/pygoat_command_reassigned.py",
+    "tests/fixtures/python/oss/django_escape_removed.py",
+    "tests/fixtures/python/oss/django_parameterized_request.py",
+    "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+    "tests/fixtures/python/oss/django_escape_request.py"
+  ],
+  "sha256": {
+    "tests/fixtures/python/oss/rules.yaml": "156f2aa76ee580a6c204e972cb0bfc1f6bd64039a62f1b90f79fabb378f0a7b8",
+    "tests/fixtures/python/oss/expected.json": "a722d548af300f6843be9a834a845c3b84b6d835e61ebb4eaaf916ce719af4e2",
+    "tests/conformance/reference/baselines.json": "ba7a7777933158652b995b26f2b920033592da16918151b759b04106a7f437ab",
+    "tests/fixtures/python/oss/pygoat_command.py": "0ce3071dcba54869d15669659de09582fa0af4191c3df76faf1f850274e63ce4",
+    "tests/fixtures/python/oss/pygoat_sql.py": "08045686c0860ed09cfc078ed7b10ba766145106a0519e981eccddee414b2b1c",
+    "tests/fixtures/python/oss/django_escape.py": "e47e5b724b8df7534b4b0b091187ef39775d9e602932f8231bb5e0e4a0ba6961",
+    "tests/fixtures/python/oss/django_parameterized.py": "d89dc9e8ad5135aa87d06d1e90583a913671b83f2b42429993edc82c27e3834e",
+    "tests/fixtures/python/oss/pygoat_command_reassigned.py": "f9512184d3ce0a585849a64e0434f53608c9036fcb786329fc9a75f4eee2ee37",
+    "tests/fixtures/python/oss/django_escape_removed.py": "9ee33bfa33ac7a3a572be41a1a4a6065eadd42dc5a82ef8b77f7860681ec491f",
+    "tests/fixtures/python/oss/django_parameterized_request.py": "211d93e226f15ea6ffa15111edb47f7fb94fa871546e071e55f7ba0d94d80228",
+    "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py": "7c8f52ef4993f9e1e380263831ae7102ac06e2ca4bfa26a414b0cac269438a51",
+    "tests/fixtures/python/oss/django_escape_request.py": "cdf8ff6e5ea0a41ccb3171581117731b6829c696c1fe5a4b7c6750de15c3840f"
+  },
+  "rule_count": 4,
+  "expected_finding_count": 7,
+  "actual_finding_count": 7,
+  "passed": true,
+  "missing": [],
+  "unexpected": [],
+  "findings": [
+    {
+      "rule": "oss-html-trust-boundary",
+      "file": "tests/fixtures/python/oss/django_escape_removed.py",
+      "start_byte": 240,
+      "end_byte": 249,
+      "count": 1
+    },
+    {
+      "rule": "oss-request-to-shell",
+      "file": "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+      "start_byte": 379,
+      "end_byte": 386,
+      "count": 1
+    },
+    {
+      "rule": "oss-request-to-shell",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "start_byte": 959,
+      "end_byte": 966,
+      "count": 1
+    },
+    {
+      "rule": "oss-request-to-sql",
+      "file": "tests/fixtures/python/oss/pygoat_sql.py",
+      "start_byte": 702,
+      "end_byte": 711,
+      "count": 1
+    },
+    {
+      "rule": "oss-shell-enabled",
+      "file": "tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+      "start_byte": 362,
+      "end_byte": 399,
+      "count": 1
+    },
+    {
+      "rule": "oss-shell-enabled",
+      "file": "tests/fixtures/python/oss/pygoat_command.py",
+      "start_byte": 921,
+      "end_byte": 1088,
+      "count": 1
+    },
+    {
+      "rule": "oss-shell-enabled",
+      "file": "tests/fixtures/python/oss/pygoat_command_reassigned.py",
+      "start_byte": 412,
+      "end_byte": 449,
+      "count": 1
+    }
+  ]
+}

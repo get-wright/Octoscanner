@@ -1,0 +1,13 @@
+{
+  "status": "proposed scanner diagnostics; not reference-tool expectations and not implemented yet",
+  "cases": [
+    {"file": "unknown-operator.yaml", "code": "E_UNSUPPORTED_OPERATOR"},
+    {"file": "unknown-option.yaml", "code": "E_UNSUPPORTED_OPTION"},
+    {"file": "unbound-focus.yaml", "code": "E_FOCUS_UNBOUND"},
+    {"file": "malformed-pattern.yaml", "code": "E_PATTERN_PARSE"},
+    {"file": "negative-only.yaml", "code": "E_RULE_SHAPE"},
+    {"file": "duplicate-rule-id.yaml", "code": "E_DUPLICATE_RULE_ID"}
+  ],
+  "required_context": ["rule_id when available", "YAML location", "unsupported key or pattern span", "actionable explanation"],
+  "failure_behavior": "Reject the complete rule configuration before scanning; never silently skip an unsupported rule."
+}

@@ -1,0 +1,3 @@
+# Preserve exact sanitizer results without hiding earlier sinks
+
+The pinned reference engines disagree on the returned value of an exact sanitizer; the user approved the OpenGrep-observed behavior in [the exactness decision](../../.scratch/sast-scanner/issues/10-exactness-semantics.md). An exact sanitizer removes the relevant taint from its returned value, without suppressing sinks evaluated inside its arguments or mutating the original argument. Rules accept explicit boolean `exact` on sources, sanitizers, and sinks, with omitted defaults fixed at `false`, `false`, and `true` respectively; this preserves existing nonexact rule semantics while making the deliberate reference divergence reproducible.

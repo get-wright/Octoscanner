@@ -1,0 +1,57 @@
+{
+  "scope": "Verified parser-probe dependency matrix, not final scanner dependencies",
+  "toolchain_tested": {
+    "rustc": "1.92.0 (ded5c06cf 2025-12-08)",
+    "cargo": "1.92.0 (344c4567c 2025-10-21)",
+    "host": "macOS ARM64",
+    "runtime_declared_rust_version": "1.90",
+    "minimum_toolchain_tested": false
+  },
+  "runtime_abi": {"minimum": 13, "maximum": 15},
+  "packages": [
+    {
+      "name": "tree-sitter", "version": "0.27.0", "license": "MIT",
+      "archive_sha256": "2038684e0058edba0d17302619f62eabce4a8e11c6ac59506996a8d79848851d",
+      "repository": "https://github.com/tree-sitter/tree-sitter",
+      "source_commit": "6070dbfefd326bd735e5683eb128cc1b57dad0c0",
+      "path_in_vcs": "lib"
+    },
+    {
+      "name": "tree-sitter-python", "version": "0.25.0", "language_abi": 15, "license": "MIT",
+      "archive_sha256": "6bf85fd39652e740bf60f46f4cda9492c3a9ad75880575bf14960f775cb74a1c",
+      "repository": "https://github.com/tree-sitter/tree-sitter-python",
+      "source_commit": "293fdc02038ee2bf0e2e206711b69c90ac0d413f",
+      "path_in_vcs": ""
+    },
+    {
+      "name": "tree-sitter-go", "version": "0.25.0", "language_abi": 15, "license": "MIT",
+      "archive_sha256": "c8560a4d2f835cc0d4d2c2e03cbd0dde2f6114b43bc491164238d333e28b16ea",
+      "repository": "https://github.com/tree-sitter/tree-sitter-go",
+      "source_commit": "1547678a9da59885853f5f5cc8a99cc203fa2e2c",
+      "path_in_vcs": ""
+    },
+    {
+      "name": "tree-sitter-c", "version": "0.24.2", "language_abi": 15, "license": "MIT",
+      "archive_sha256": "a9b2eb57a55fed6b00812912e730b7a275cf4fe98bfd6a5d76263d4438371728",
+      "repository": "https://github.com/tree-sitter/tree-sitter-c",
+      "source_commit": "b780e47fc780ddc8da13afa35a3f4ed5c157823d",
+      "path_in_vcs": ""
+    },
+    {
+      "name": "tree-sitter-cpp", "version": "0.23.4", "language_abi": 14, "license": "MIT",
+      "archive_sha256": "df2196ea9d47b4ab4a31b9297eaa5a5d19a0b121dceb9f118f6790ad0ab94743",
+      "repository": "https://github.com/tree-sitter/tree-sitter-cpp",
+      "source_commit": "f41e1a044c8a84ea9fa8577fdd2eab92ec96de02",
+      "path_in_vcs": ""
+    }
+  ],
+  "context7": {
+    "library_id": "/websites/rs_tree-sitter",
+    "lookup_query": "Rust Parser set_language grammar ABI LanguageFn QueryCursor streaming iterator incremental Tree edit InputEdit Python Go C C++ grammars",
+    "documentation_queries": [
+      "Rust Parser set_language LanguageFn into abi_version LANGUAGE_VERSION MIN_COMPATIBLE_LANGUAGE_VERSION Node has_error is_missing QueryCursor matches StreamingIterator set_match_limit did_exceed_match_limit",
+      "Tree edit InputEdit start_byte old_end_byte new_end_byte start_position old_end_position new_end_position Parser parse old_tree changed_ranges incremental parsing is_missing is_error byte offsets"
+    ],
+    "caveat": "Retrieved examples are not uniformly pinned to 0.27.0. The immutable crate source and compiled probe establish the actual API, including QueryMatch::captures()."
+  }
+}

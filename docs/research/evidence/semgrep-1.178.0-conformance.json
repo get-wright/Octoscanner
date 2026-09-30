@@ -1,0 +1,219 @@
+{
+  "tool": "semgrep",
+  "version": "1.178.0",
+  "reference_commit": "2f122b2feb38cc06272b1dde5b482e85eaf3adad",
+  "command": [
+    "semgrep",
+    "scan",
+    "--json",
+    "--disable-version-check",
+    "--no-git-ignore",
+    "--no-rewrite-rule-ids",
+    "--strict",
+    "--jobs=1",
+    "--oss-only",
+    "--metrics=off",
+    "--config",
+    "tests/conformance/reference/rules.yaml",
+    "tests/conformance/reference/structural.py",
+    "tests/conformance/reference/taint.py"
+  ],
+  "sha256": {
+    "tests/conformance/reference/rules.yaml": "f5690ba652330bef1967b9854608d096be3b475a9c2d023d1bdf9a488a8569d1",
+    "tests/conformance/reference/expected.json": "bd015fb69ef475e046143152bee5ec3f21b45fdaaf36c115a1fcdaba03659c8f",
+    "tests/conformance/reference/baselines.json": "ba7a7777933158652b995b26f2b920033592da16918151b759b04106a7f437ab",
+    "tests/conformance/reference/structural.py": "393db7fddad84165b25f21c9025f2d5482f9cd48874e2b31befc70a493ab2328",
+    "tests/conformance/reference/taint.py": "3b07d85bbf550e5dcae2e6e304e53b61948ac4078d105a59abbeeab76367b0e7"
+  },
+  "rule_count": 16,
+  "expected_finding_count": 24,
+  "actual_finding_count": 25,
+  "passed": false,
+  "missing": [],
+  "unexpected": [
+    {
+      "rule": "exact-sanitizer",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 2341,
+      "end_byte": 2351,
+      "count": 1
+    }
+  ],
+  "findings": [
+    {
+      "rule": "alternative-calls",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 522,
+      "end_byte": 541,
+      "count": 1
+    },
+    {
+      "rule": "alternative-calls",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 574,
+      "end_byte": 600,
+      "count": 1
+    },
+    {
+      "rule": "argument-ellipsis",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 286,
+      "end_byte": 308,
+      "count": 1
+    },
+    {
+      "rule": "argument-ellipsis",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 353,
+      "end_byte": 390,
+      "count": 1
+    },
+    {
+      "rule": "exact-sanitizer",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 2207,
+      "end_byte": 2218,
+      "count": 1
+    },
+    {
+      "rule": "exact-sanitizer",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 2341,
+      "end_byte": 2351,
+      "count": 1
+    },
+    {
+      "rule": "exact-source",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 2000,
+      "end_byte": 2012,
+      "count": 1
+    },
+    {
+      "rule": "exclude-trusted",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 894,
+      "end_byte": 915,
+      "count": 1
+    },
+    {
+      "rule": "exclude-trusted",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 946,
+      "end_byte": 982,
+      "count": 1
+    },
+    {
+      "rule": "exclusion-range",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1782,
+      "end_byte": 1799,
+      "count": 1
+    },
+    {
+      "rule": "focused-argument",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1108,
+      "end_byte": 1115,
+      "count": 1
+    },
+    {
+      "rule": "focused-sql",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 1287,
+      "end_byte": 1299,
+      "count": 1
+    },
+    {
+      "rule": "independent-taint-bindings",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 1656,
+      "end_byte": 1666,
+      "count": 1
+    },
+    {
+      "rule": "inside-binding",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 692,
+      "end_byte": 711,
+      "count": 1
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 169,
+      "end_byte": 180,
+      "count": 1
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 333,
+      "end_byte": 344,
+      "count": 1
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 770,
+      "end_byte": 778,
+      "count": 1
+    },
+    {
+      "rule": "local-flow",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 918,
+      "end_byte": 924,
+      "count": 1
+    },
+    {
+      "rule": "nested-alternatives",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1891,
+      "end_byte": 1910,
+      "count": 1
+    },
+    {
+      "rule": "nested-alternatives",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1976,
+      "end_byte": 1995,
+      "count": 1
+    },
+    {
+      "rule": "nonexact-source-default",
+      "file": "tests/conformance/reference/taint.py",
+      "start_byte": 1765,
+      "end_byte": 1770,
+      "count": 1
+    },
+    {
+      "rule": "repeated-argument",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 106,
+      "end_byte": 122,
+      "count": 1
+    },
+    {
+      "rule": "repeated-argument",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 189,
+      "end_byte": 221,
+      "count": 1
+    },
+    {
+      "rule": "statement-gap",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1198,
+      "end_byte": 1257,
+      "count": 1
+    },
+    {
+      "rule": "statement-gap",
+      "file": "tests/conformance/reference/structural.py",
+      "start_byte": 1451,
+      "end_byte": 1529,
+      "count": 1
+    }
+  ]
+}

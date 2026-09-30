@@ -1,0 +1,11 @@
+rules:
+  - id: duplicate
+    languages: [python]
+    message: First rule
+    severity: INFO
+    pattern: first(...)
+  - id: duplicate
+    languages: [python]
+    message: Duplicate identifier
+    severity: INFO
+    pattern: second(...)
