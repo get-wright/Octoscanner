@@ -105,6 +105,29 @@ fn rewrites_metavars_and_contextual_ellipses() {
         .parse_pattern(LanguageId::Python, "a(); ...; b()")
         .expect("semicolon statement ellipsis should parse");
     assert_eq!(semi_stmt.holes[0].kind, PatternHoleKind::StatementEllipsis);
+
+    // Default parameter value and typed annotation ellipses are expression `Ellipsis`, not `ParameterEllipsis`.
+    let default_param = host
+        .parse_pattern(LanguageId::Python, "def f(a=...):\n    pass")
+        .expect("default parameter ellipsis should parse");
+    assert_eq!(default_param.holes[0].kind, PatternHoleKind::Ellipsis);
+
+    let typed_param = host
+        .parse_pattern(LanguageId::Python, "def f(a: ...):\n    pass")
+        .expect("typed parameter ellipsis should parse");
+    assert_eq!(typed_param.holes[0].kind, PatternHoleKind::Ellipsis);
+
+    let trailing_param_ellipsis = host
+        .parse_pattern(LanguageId::Python, "def f(a=..., ...):\n    pass")
+        .expect("mixed default and parameter ellipsis should parse");
+    assert_eq!(
+        trailing_param_ellipsis.holes[0].kind,
+        PatternHoleKind::Ellipsis
+    );
+    assert_eq!(
+        trailing_param_ellipsis.holes[1].kind,
+        PatternHoleKind::ParameterEllipsis
+    );
 }
 
 #[test]

@@ -1,9 +1,11 @@
 use octo_core::{
-    ByteSpan, ExactnessDefaults, LanguageId, ParsedPattern, PatternFragmentKind,
-    PatternLanguageHost, PatternParseError, RuleConfigErrorCode, TaintClauseKind,
+    ByteSpan, ExactnessDefaults, FileId, LanguageId, NormalizedAst, ParsedPattern,
+    PatternFragmentKind, PatternLanguageHost, PatternParseError, RuleConfigErrorCode,
+    TaintClauseKind,
 };
 use octo_match::{RuleSource, compile_rules};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 struct StubHost;
 
@@ -48,6 +50,7 @@ impl PatternLanguageHost for StubHost {
             language,
             fragment: PatternFragmentKind::Expression,
             source: source.to_string(),
+            ast: NormalizedAst::empty(FileId(0), language, Arc::from(source)),
             holes: Vec::new(),
             bound_metavars: bound.into_iter().collect(),
         })

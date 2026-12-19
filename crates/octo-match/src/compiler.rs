@@ -60,11 +60,15 @@ impl CompiledRuleSet {
     pub fn active_languages(&self) -> &[LanguageId] {
         &self.active_languages
     }
+
+    pub(crate) fn compiled_rules(&self) -> &[CompiledRule] {
+        &self.compiled_rules
+    }
 }
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
-enum CompiledRule {
+pub(crate) enum CompiledRule {
     Search {
         formula: CompiledFormula,
     },
@@ -77,15 +81,14 @@ enum CompiledRule {
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
-struct CompiledTaintClause {
-    kind: TaintClauseKind,
-    exact: bool,
-    formula: CompiledFormula,
+pub(crate) struct CompiledTaintClause {
+    pub(crate) kind: TaintClauseKind,
+    pub(crate) exact: bool,
+    pub(crate) formula: CompiledFormula,
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
-enum CompiledFormula {
+pub(crate) enum CompiledFormula {
     Pattern {
         patterns: Vec<ParsedPattern>,
     },

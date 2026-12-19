@@ -1,0 +1,161 @@
+use crate::ids::{FileId, RuleId};
+use crate::span::ByteSpan;
+use rustc_hash::FxHashSet;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Completeness severity tier per ADR 0003 and `GLOSSARY.md`.
+///
+/// **Incomplete analysis** comprises `AnalysisDegradation` and `PrecisionTierGap`.
+/// `SkippedScope` records files intentionally excluded by ignore rules or defaults.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompleteClass {
+    /// Hard abnormal failure (syntax error, budget exhaustion, read error). Triggers exit `3` when zero findings.
+    AnalysisDegradation,
+    /// Routine documented gap outside a language's promised **Precision tier**. Exit `0` unless `--strict-complete`.
+    PrecisionTierGap,
+    /// File or directory skipped by `.gitignore`, `.octoscannerignore`, globs, or default exclusions.
+    SkippedScope,
+}
+
+impl IncompleteClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnalysisDegradation => "analysis_degradation",
+            Self::PrecisionTierGap => "precision_tier_gap",
+            Self::SkippedScope => "skipped_scope",
+        }
+    }
+}
+
+impl fmt::Display for IncompleteClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed set of active incomplete-analysis diagnostic codes for structural batch scanning.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IncompleteCode {
+    SourceReadError,
+    SyntaxParseError,
+    MatchStateBudgetExceeded,
+    ExcludedByIgnoreOrVendor,
+    UnsupportedLanguageConstruct,
+}
+
+impl IncompleteCode {
+    /// Returns the ADR 0003 completeness class for this code.
+    pub const fn class(self) -> IncompleteClass {
+        match self {
+            Self::SourceReadError | Self::SyntaxParseError | Self::MatchStateBudgetExceeded => {
+                IncompleteClass::AnalysisDegradation
+            }
+            Self::UnsupportedLanguageConstruct => IncompleteClass::PrecisionTierGap,
+            Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceReadError => "SOURCE_READ_ERROR",
+            Self::SyntaxParseError => "SYNTAX_PARSE_ERROR",
+            Self::MatchStateBudgetExceeded => "MATCH_STATE_BUDGET_EXCEEDED",
+            Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
+            Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::SourceReadError => "failed to read source file",
+            Self::SyntaxParseError => "syntax parse error in source file",
+            Self::MatchStateBudgetExceeded => "matcher state budget exceeded",
+            Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
+            Self::UnsupportedLanguageConstruct => "unmodeled language construct",
+        }
+    }
+}
+
+impl fmt::Display for IncompleteCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Compact `Copy` site-deduplication key for O(1) completeness tracking.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct IncompleteSiteKey {
+    pub file: FileId,
+    pub span: ByteSpan,
+    pub code: IncompleteCode,
+    pub rule: Option<RuleId>,
+}
+
+impl IncompleteSiteKey {
+    pub const fn new(
+        file: FileId,
+        span: ByteSpan,
+        code: IncompleteCode,
+        rule: Option<RuleId>,
+    ) -> Self {
+        Self {
+            file,
+            span,
+            code,
+            rule,
+        }
+    }
+}
+
+/// Worker-local lock-free O(1) deduplicating collector of incomplete-analysis sites.
+#[derive(Clone, Debug, Default)]
+pub struct IncompleteCollector {
+    sites: FxHashSet<IncompleteSiteKey>,
+}
+
+impl IncompleteCollector {
+    /// Creates an empty collector.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a site key in O(1) amortized time.
+    pub fn record(&mut self, key: IncompleteSiteKey) -> bool {
+        self.sites.insert(key)
+    }
+
+    /// Records all site keys from an iterator.
+    pub fn extend(&mut self, keys: impl IntoIterator<Item = IncompleteSiteKey>) {
+        self.sites.extend(keys);
+    }
+
+    /// Merges another worker's collector into `self`.
+    pub fn merge(&mut self, other: IncompleteCollector) {
+        self.sites.extend(other.sites);
+    }
+
+    /// Returns the number of unique recorded sites.
+    pub fn len(&self) -> usize {
+        self.sites.len()
+    }
+
+    /// Returns whether no sites have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty()
+    }
+
+    /// Iterates over unique recorded sites in arbitrary order.
+    pub fn iter(&self) -> impl Iterator<Item = &IncompleteSiteKey> {
+        self.sites.iter()
+    }
+
+    /// Consumes the collector into a canonically sorted vector of unique site keys.
+    pub fn into_sorted_vec(self) -> Vec<IncompleteSiteKey> {
+        let mut out: Vec<IncompleteSiteKey> = self.sites.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+}

@@ -1,13 +1,18 @@
+use crate::parser_pool::with_parser;
+use crate::python_lower::lower_python_pattern_tree;
 use octo_core::{
     ByteSpan, LanguageId, ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind,
     PatternParseError,
 };
 use std::collections::BTreeSet;
-use tree_sitter::{Node, Parser, TreeCursor};
+use std::sync::Arc;
+use tree_sitter::{Node, TreeCursor};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum FrameKind {
-    ParamList,
+    ParamList {
+        at_param_start: bool,
+    },
     CallArgList {
         at_arg_start: bool,
     },
@@ -87,23 +92,12 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
 
     let rewritten_out = rewrite_python_pattern(source)?;
 
-    let mut parser = Parser::new();
-    let language = tree_sitter_python::LANGUAGE.into();
-    parser.set_language(&language).map_err(|err| {
-        PatternParseError::new(
-            format!("failed to configure Python grammar: {err}"),
-            ByteSpan::new(0, source.len() as u32),
-        )
-    })?;
-
-    let tree = parser
-        .parse(&rewritten_out.rewritten, None)
-        .ok_or_else(|| {
-            PatternParseError::new(
-                "tree-sitter-python failed to produce a syntax tree",
-                ByteSpan::new(0, source.len() as u32),
-            )
-        })?;
+    let tree = with_parser(LanguageId::Python, |parser| {
+        parser
+            .parse(&rewritten_out.rewritten, None)
+            .ok_or_else(|| "tree-sitter-python failed to produce a syntax tree".to_string())
+    })
+    .map_err(|msg| PatternParseError::new(msg, ByteSpan::new(0, source.len() as u32)))?;
 
     let root = tree.root_node();
     if root.has_error() {
@@ -125,6 +119,11 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
     }
 
     let fragment = classify_fragment(root);
+    let ast = lower_python_pattern_tree(
+        Arc::from(rewritten_out.rewritten.as_str()),
+        root,
+        &rewritten_out.holes,
+    );
     let mut bound_set = BTreeSet::new();
     for hole in &rewritten_out.holes {
         if let PatternHoleKind::Metavariable { name } = &hole.kind {
@@ -136,6 +135,7 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
         language: LanguageId::Python,
         fragment,
         source: source.to_string(),
+        ast,
         holes: rewritten_out.holes,
         bound_metavars: bound_set.into_iter().collect(),
     })
@@ -316,8 +316,10 @@ fn is_python_keyword_non_callable(ident: &str) -> bool {
 }
 
 fn clear_arg_start(frames: &mut [FrameKind]) {
-    if let Some(FrameKind::CallArgList { at_arg_start }) = frames.last_mut() {
-        *at_arg_start = false;
+    match frames.last_mut() {
+        Some(FrameKind::CallArgList { at_arg_start }) => *at_arg_start = false,
+        Some(FrameKind::ParamList { at_param_start }) => *at_param_start = false,
+        _ => {}
     }
 }
 
@@ -476,14 +478,17 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             && (i + 3 == bytes.len() || bytes[i + 3] != b'.')
         {
             let kind = match frames.last() {
-                Some(FrameKind::ParamList) => PatternHoleKind::ParameterEllipsis,
+                Some(FrameKind::ParamList {
+                    at_param_start: true,
+                }) if next_non_ws_is_arg_end(bytes, i + 3) => PatternHoleKind::ParameterEllipsis,
                 Some(FrameKind::CallArgList { at_arg_start: true })
                     if next_non_ws_is_arg_end(bytes, i + 3) =>
                 {
                     PatternHoleKind::ArgumentEllipsis
                 }
                 Some(
-                    FrameKind::CallArgList { .. }
+                    FrameKind::ParamList { .. }
+                    | FrameKind::CallArgList { .. }
                     | FrameKind::Paren
                     | FrameKind::Bracket
                     | FrameKind::Brace,
@@ -522,7 +527,9 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             b'(' => {
                 clear_arg_start(&mut frames);
                 if awaiting_def_params {
-                    frames.push(FrameKind::ParamList);
+                    frames.push(FrameKind::ParamList {
+                        at_param_start: true,
+                    });
                     awaiting_def_params = false;
                 } else if prev_can_call {
                     frames.push(FrameKind::CallArgList { at_arg_start: true });
@@ -539,7 +546,11 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             b')' => {
                 if matches!(
                     frames.last(),
-                    Some(FrameKind::ParamList | FrameKind::CallArgList { .. } | FrameKind::Paren)
+                    Some(
+                        FrameKind::ParamList { .. }
+                            | FrameKind::CallArgList { .. }
+                            | FrameKind::Paren
+                    )
                 ) {
                     frames.pop();
                 }
@@ -595,8 +606,10 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                 continue;
             }
             b',' => {
-                if let Some(FrameKind::CallArgList { at_arg_start }) = frames.last_mut() {
-                    *at_arg_start = true;
+                match frames.last_mut() {
+                    Some(FrameKind::CallArgList { at_arg_start }) => *at_arg_start = true,
+                    Some(FrameKind::ParamList { at_param_start }) => *at_param_start = true,
+                    _ => {}
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
