@@ -1,0 +1,386 @@
+{
+  "source": "/private/tmp/claude-501/-Users-n3m0-Documents-SAST/660a1bde-f962-4901-a27c-1ffa50e51358/scratchpad",
+  "artifacts": [
+    {
+      "path": "original/bench.py",
+      "source_sha256": "d995c7e5b4360af957cd69590b345de09ec23dec11283dd07cd4de0d1204b7af",
+      "stored_sha256": "d995c7e5b4360af957cd69590b345de09ec23dec11283dd07cd4de0d1204b7af",
+      "source_bytes": 3704,
+      "gzip": false
+    },
+    {
+      "path": "original/django-files.txt",
+      "source_sha256": "f965ed2e49c023a1310fdaffdf91efcef022488aad95f1825658d2b3d5c18ace",
+      "stored_sha256": "f965ed2e49c023a1310fdaffdf91efcef022488aad95f1825658d2b3d5c18ace",
+      "source_bytes": 117896,
+      "gzip": false
+    },
+    {
+      "path": "original/out/bench-django.json.gz",
+      "source_sha256": "b872b133a17632b9484988eaa91ad668ba79d146484df4befeb1bec816b4e2a5",
+      "stored_sha256": "d28f9a199684b5e4ced44ed07259d7355a416cbb91e4824ab18750a0a1a93be6",
+      "source_bytes": 596,
+      "gzip": true
+    },
+    {
+      "path": "original/out/bench.json.gz",
+      "source_sha256": "4337a0213dda6cc7129f09127a691dc0c0137b0991eeef8dc9f8784a19604285",
+      "stored_sha256": "eebbf15ea915621ef15644f87933a82cd76dacf9fb560c02b6ea6bbccf52510e",
+      "source_bytes": 12025,
+      "gzip": true
+    },
+    {
+      "path": "original/out/opengrep-oss.json.gz",
+      "source_sha256": "9eed351bc54786907408f0746b8461bd08279751b101aae8c0cb83dd9f547a39",
+      "stored_sha256": "2696803b7b93afae42c1198ccef9290f27f3732dfd4d4acdf47d9553e272a4b7",
+      "source_bytes": 3815,
+      "gzip": true
+    },
+    {
+      "path": "original/out/opengrep-reference.json.gz",
+      "source_sha256": "16e152488f02c7b6067504140e2125c1e2d222c1661bda0bffc4b20288252097",
+      "stored_sha256": "e45186677809cc2d3109268a8f59e3edcaa9fa5e0fab03fd0d45cc9df0b66ee5",
+      "source_bytes": 5263,
+      "gzip": true
+    },
+    {
+      "path": "original/out/proto-django.json.gz",
+      "source_sha256": "3ee7bf35b35a5d1c18f9cd97fe0054d9971c4d1ecc157b83b03636d3c52cf8b8",
+      "stored_sha256": "4be1f9284d7498a983be574105a997fd1505ef8c97ff055c8284252da0e66246",
+      "source_bytes": 52726997,
+      "gzip": true
+    },
+    {
+      "path": "original/out/semgrep-oss.json.gz",
+      "source_sha256": "1a19004599f09f87dadf2a8b23cd3888b3ffa8ae3e3e769f51ffb3d369d5c67b",
+      "stored_sha256": "2f3a6b0028c6ab69ee13eea74f9367c4f823294dfbf52f85810c8227f0b78c6a",
+      "source_bytes": 3853,
+      "gzip": true
+    },
+    {
+      "path": "original/out/semgrep-reference.json.gz",
+      "source_sha256": "077f2b478eefb5b02fbde1a46cf78e228051067246bc8c987242ac2849cb2af8",
+      "stored_sha256": "521f1ea4a2274be4bbf90119970f052d336da192512683a2519186da69a75ad2",
+      "source_bytes": 5638,
+      "gzip": true
+    },
+    {
+      "path": "original/out/semgrep-registry-pygoat.err.gz",
+      "source_sha256": "094b07d5559fdf0e9b8bde91b77f33703617f8cf13bf559de57478a0c2ecc4dd",
+      "stored_sha256": "bf3396f04216ac5a60fc5a763b14a75837eb26a198619b2d52bb3721b5c34a56",
+      "source_bytes": 29,
+      "gzip": true
+    },
+    {
+      "path": "original/out/semgrep-registry-pygoat.json.gz",
+      "source_sha256": "5e8b0fd8473e9caadde4fb248fba913a30d48e6bce78153a72a43af551530db4",
+      "stored_sha256": "17aa31bd7ee153c9fbe010b6038ced6c7d34ae0433f76f11829e04952c2fb78b",
+      "source_bytes": 155597,
+      "gzip": true
+    },
+    {
+      "path": "inputs/django.tar.gz",
+      "source_sha256": "bac98533ba1a5c9d6f3a1f3e7e82e8a535b258f9e5ad60d425ef8095c6992b65",
+      "stored_sha256": "bac98533ba1a5c9d6f3a1f3e7e82e8a535b258f9e5ad60d425ef8095c6992b65",
+      "source_bytes": 10993680,
+      "gzip": false
+    },
+    {
+      "path": "licenses/django/LICENSE",
+      "source_sha256": "b846415d1b514e9c1dff14a22deb906d794bc546ca6129f950a18cd091e2a669",
+      "stored_sha256": "b846415d1b514e9c1dff14a22deb906d794bc546ca6129f950a18cd091e2a669",
+      "source_bytes": 1552,
+      "gzip": false
+    },
+    {
+      "path": "licenses/django/LICENSE.python",
+      "source_sha256": "765e2b1e339fef8d3e9f12892e7e072a8be309996a0be43ffc5796398ec4e7d4",
+      "stored_sha256": "765e2b1e339fef8d3e9f12892e7e072a8be309996a0be43ffc5796398ec4e7d4",
+      "source_bytes": 14256,
+      "gzip": false
+    },
+    {
+      "path": "inputs/pygoat.tar.gz",
+      "source_sha256": "3cd7c1e39838d8fe9f10f15665f453828676c7b5cb9d456ab65ec02e07970f0f",
+      "stored_sha256": "3cd7c1e39838d8fe9f10f15665f453828676c7b5cb9d456ab65ec02e07970f0f",
+      "source_bytes": 574599,
+      "gzip": false
+    },
+    {
+      "path": "licenses/pygoat/LICENSE.md",
+      "source_sha256": "f3e0249f489c8823e83c5f6e4a65795e624ef9024381722f21592134dcab611f",
+      "stored_sha256": "f3e0249f489c8823e83c5f6e4a65795e624ef9024381722f21592134dcab611f",
+      "source_bytes": 1063,
+      "gzip": false
+    },
+    {
+      "path": "inputs/starlette.tar.gz",
+      "source_sha256": "f64059efba2be1268bf5ff67e3bd58d17a49d98d6fd2b44220c7a0604a48d3a0",
+      "stored_sha256": "f64059efba2be1268bf5ff67e3bd58d17a49d98d6fd2b44220c7a0604a48d3a0",
+      "source_bytes": 2729760,
+      "gzip": false
+    },
+    {
+      "path": "licenses/starlette/LICENSE.md",
+      "source_sha256": "dcb95677a02240243187e964f941847d19b17821cf99e5afae684fab328c19bf",
+      "stored_sha256": "dcb95677a02240243187e964f941847d19b17821cf99e5afae684fab328c19bf",
+      "source_bytes": 1518,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/conformance/reference/README.md",
+      "source_sha256": "21ee89250585c1246508fec144d7131188bb4b513d3a59e7ec7ed90271a99029",
+      "stored_sha256": "21ee89250585c1246508fec144d7131188bb4b513d3a59e7ec7ed90271a99029",
+      "source_bytes": 4649,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/conformance/reference/baselines.json",
+      "source_sha256": "ba7a7777933158652b995b26f2b920033592da16918151b759b04106a7f437ab",
+      "stored_sha256": "ba7a7777933158652b995b26f2b920033592da16918151b759b04106a7f437ab",
+      "source_bytes": 801,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/conformance/reference/expected.json",
+      "source_sha256": "bd015fb69ef475e046143152bee5ec3f21b45fdaaf36c115a1fcdaba03659c8f",
+      "stored_sha256": "bd015fb69ef475e046143152bee5ec3f21b45fdaaf36c115a1fcdaba03659c8f",
+      "source_bytes": 3063,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/conformance/reference/rules.yaml",
+      "source_sha256": "f5690ba652330bef1967b9854608d096be3b475a9c2d023d1bdf9a488a8569d1",
+      "stored_sha256": "f5690ba652330bef1967b9854608d096be3b475a9c2d023d1bdf9a488a8569d1",
+      "source_bytes": 4535,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/conformance/reference/structural.py",
+      "source_sha256": "393db7fddad84165b25f21c9025f2d5482f9cd48874e2b31befc70a493ab2328",
+      "stored_sha256": "393db7fddad84165b25f21c9025f2d5482f9cd48874e2b31befc70a493ab2328",
+      "source_bytes": 2069,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/conformance/reference/taint.py",
+      "source_sha256": "3b07d85bbf550e5dcae2e6e304e53b61948ac4078d105a59abbeeab76367b0e7",
+      "stored_sha256": "3b07d85bbf550e5dcae2e6e304e53b61948ac4078d105a59abbeeab76367b0e7",
+      "source_bytes": 2383,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/README.md",
+      "source_sha256": "f0d914d7e452ef7d34fa00464830bb4c07c9948e48b6510ff51628be35c63272",
+      "stored_sha256": "f0d914d7e452ef7d34fa00464830bb4c07c9948e48b6510ff51628be35c63272",
+      "source_bytes": 5049,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/django_escape.py",
+      "source_sha256": "e47e5b724b8df7534b4b0b091187ef39775d9e602932f8231bb5e0e4a0ba6961",
+      "stored_sha256": "e47e5b724b8df7534b4b0b091187ef39775d9e602932f8231bb5e0e4a0ba6961",
+      "source_bytes": 607,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/django_escape_removed.py",
+      "source_sha256": "9ee33bfa33ac7a3a572be41a1a4a6065eadd42dc5a82ef8b77f7860681ec491f",
+      "stored_sha256": "9ee33bfa33ac7a3a572be41a1a4a6065eadd42dc5a82ef8b77f7860681ec491f",
+      "source_bytes": 251,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/django_escape_request.py",
+      "source_sha256": "cdf8ff6e5ea0a41ccb3171581117731b6829c696c1fe5a4b7c6750de15c3840f",
+      "stored_sha256": "cdf8ff6e5ea0a41ccb3171581117731b6829c696c1fe5a4b7c6750de15c3840f",
+      "source_bytes": 322,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/django_parameterized.py",
+      "source_sha256": "d89dc9e8ad5135aa87d06d1e90583a913671b83f2b42429993edc82c27e3834e",
+      "stored_sha256": "d89dc9e8ad5135aa87d06d1e90583a913671b83f2b42429993edc82c27e3834e",
+      "source_bytes": 704,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/django_parameterized_request.py",
+      "source_sha256": "211d93e226f15ea6ffa15111edb47f7fb94fa871546e071e55f7ba0d94d80228",
+      "stored_sha256": "211d93e226f15ea6ffa15111edb47f7fb94fa871546e071e55f7ba0d94d80228",
+      "source_bytes": 413,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/expected.json",
+      "source_sha256": "a722d548af300f6843be9a834a845c3b84b6d835e61ebb4eaaf916ce719af4e2",
+      "stored_sha256": "a722d548af300f6843be9a834a845c3b84b6d835e61ebb4eaaf916ce719af4e2",
+      "source_bytes": 2160,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/html_escape_is_not_shell_sanitization.py",
+      "source_sha256": "7c8f52ef4993f9e1e380263831ae7102ac06e2ca4bfa26a414b0cac269438a51",
+      "stored_sha256": "7c8f52ef4993f9e1e380263831ae7102ac06e2ca4bfa26a414b0cac269438a51",
+      "source_bytes": 400,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/licenses/Django-BSD.txt",
+      "source_sha256": "b846415d1b514e9c1dff14a22deb906d794bc546ca6129f950a18cd091e2a669",
+      "stored_sha256": "b846415d1b514e9c1dff14a22deb906d794bc546ca6129f950a18cd091e2a669",
+      "source_bytes": 1552,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/licenses/PyGoat-MIT.txt",
+      "source_sha256": "f3e0249f489c8823e83c5f6e4a65795e624ef9024381722f21592134dcab611f",
+      "stored_sha256": "f3e0249f489c8823e83c5f6e4a65795e624ef9024381722f21592134dcab611f",
+      "source_bytes": 1063,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/manifest.json",
+      "source_sha256": "474a24be3c19e79104070509b677d6b169e8b86ab7cc7facb6602c247b0d4534",
+      "stored_sha256": "474a24be3c19e79104070509b677d6b169e8b86ab7cc7facb6602c247b0d4534",
+      "source_bytes": 12495,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/pygoat_command.py",
+      "source_sha256": "0ce3071dcba54869d15669659de09582fa0af4191c3df76faf1f850274e63ce4",
+      "stored_sha256": "0ce3071dcba54869d15669659de09582fa0af4191c3df76faf1f850274e63ce4",
+      "source_bytes": 1764,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/pygoat_command_reassigned.py",
+      "source_sha256": "f9512184d3ce0a585849a64e0434f53608c9036fcb786329fc9a75f4eee2ee37",
+      "stored_sha256": "f9512184d3ce0a585849a64e0434f53608c9036fcb786329fc9a75f4eee2ee37",
+      "source_bytes": 450,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/pygoat_sql.py",
+      "source_sha256": "08045686c0860ed09cfc078ed7b10ba766145106a0519e981eccddee414b2b1c",
+      "stored_sha256": "08045686c0860ed09cfc078ed7b10ba766145106a0519e981eccddee414b2b1c",
+      "source_bytes": 1708,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tests/fixtures/python/oss/rules.yaml",
+      "source_sha256": "156f2aa76ee580a6c204e972cb0bfc1f6bd64039a62f1b90f79fabb378f0a7b8",
+      "stored_sha256": "156f2aa76ee580a6c204e972cb0bfc1f6bd64039a62f1b90f79fabb378f0a7b8",
+      "source_bytes": 1456,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tools/python-analysis-prototype/evidence/starlette-smoke/ast-sanity.json",
+      "source_sha256": "9937fb14002e445e8905b53b71e928efeb15ef2f7a4de14f20b037a6909efc94",
+      "stored_sha256": "9937fb14002e445e8905b53b71e928efeb15ef2f7a4de14f20b037a6909efc94",
+      "source_bytes": 822,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tools/python-analysis-prototype/evidence/starlette-smoke/process-stderr.txt",
+      "source_sha256": "08c40a15f2e41529949b4eb6abfaea9a58c7dd4333550eb2080e024aca5f429b",
+      "stored_sha256": "08c40a15f2e41529949b4eb6abfaea9a58c7dd4333550eb2080e024aca5f429b",
+      "source_bytes": 777,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tools/python-analysis-prototype/evidence/starlette-smoke/rules.yaml",
+      "source_sha256": "5f57149d769dc113fbe903aefa3dc71b61aaf75451f63f2213a6e816cf0a3765",
+      "stored_sha256": "5f57149d769dc113fbe903aefa3dc71b61aaf75451f63f2213a6e816cf0a3765",
+      "source_bytes": 3259,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tools/python-analysis-prototype/evidence/starlette-smoke/selection.json",
+      "source_sha256": "ccaada1c14be2ef4e9f9ed0290619f1208df7aa516508bdfd08ee0ce610cc7ef",
+      "stored_sha256": "ccaada1c14be2ef4e9f9ed0290619f1208df7aa516508bdfd08ee0ce610cc7ef",
+      "source_bytes": 949,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tools/python-analysis-prototype/evidence/starlette-smoke/summary.json",
+      "source_sha256": "70596799a17f2e5afe965eb1bd99138c866ea7f209f17d56340d494e95062ab4",
+      "stored_sha256": "70596799a17f2e5afe965eb1bd99138c866ea7f209f17d56340d494e95062ab4",
+      "source_bytes": 20168,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/tools/python-analysis-prototype/evidence/starlette-smoke/upstream-LICENSE.md",
+      "source_sha256": "dcb95677a02240243187e964f941847d19b17821cf99e5afae684fab328c19bf",
+      "stored_sha256": "dcb95677a02240243187e964f941847d19b17821cf99e5afae684fab328c19bf",
+      "source_bytes": 1518,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/Cargo.lock",
+      "source_sha256": "fda442daa3b984b1055cda3eac7f2dd46f2c157b472f35103611c1159525a5d5",
+      "stored_sha256": "fda442daa3b984b1055cda3eac7f2dd46f2c157b472f35103611c1159525a5d5",
+      "source_bytes": 6578,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/Cargo.toml",
+      "source_sha256": "c329150ccfeb78e27a3ba213738ee72217d37ecb68d0ca4b723a9b8feaada183",
+      "stored_sha256": "c329150ccfeb78e27a3ba213738ee72217d37ecb68d0ca4b723a9b8feaada183",
+      "source_bytes": 412,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/src/main.rs",
+      "source_sha256": "8d688de3b9a8e75724c6e666d19844598b20f6ccb1ce3e9bb7556bd4b3d32091",
+      "stored_sha256": "8d688de3b9a8e75724c6e666d19844598b20f6ccb1ce3e9bb7556bd4b3d32091",
+      "source_bytes": 8786,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/src/matcher.rs",
+      "source_sha256": "8e715f5d097ba51465b521384dd63acdf725270ae1a1e126dd2e8008088b6159",
+      "stored_sha256": "8e715f5d097ba51465b521384dd63acdf725270ae1a1e126dd2e8008088b6159",
+      "source_bytes": 9322,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/src/rules.rs",
+      "source_sha256": "33a2402d749abdf0c2a34fe689c4ad4e068624a3a5c1c2d2e26aeb9616046bc2",
+      "stored_sha256": "33a2402d749abdf0c2a34fe689c4ad4e068624a3a5c1c2d2e26aeb9616046bc2",
+      "source_bytes": 16739,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/src/syntax.rs",
+      "source_sha256": "b326eb52d248d1f969fcb898fbaddf44490659a17698b75200e21f047887343f",
+      "stored_sha256": "b326eb52d248d1f969fcb898fbaddf44490659a17698b75200e21f047887343f",
+      "source_bytes": 9563,
+      "gzip": false
+    },
+    {
+      "path": "repo-snapshot/src/taint.rs",
+      "source_sha256": "fd8642ce768f1bd13a385198dd4d4d60aafc6a9d11fe696958308ecafa0327f9",
+      "stored_sha256": "fd8642ce768f1bd13a385198dd4d4d60aafc6a9d11fe696958308ecafa0327f9",
+      "source_bytes": 29108,
+      "gzip": false
+    }
+  ],
+  "binaries_not_vendored": {
+    "prototype": {
+      "sha256": "67de65e5a92cb8ecca035d352d61e0ac28131a4eb508fc0a4809969af52e9e91",
+      "bytes": 1671328
+    },
+    "opengrep": {
+      "sha256": "0f5bc3dec09d995c61331a4017b856ede508f90d95b018d95f1dc6166be89fdd",
+      "bytes": 47364272
+    }
+  },
+  "excluded": [
+    "tool binaries/venvs",
+    "CodeQL outputs/queries/databases/bundle (excluded at user request)",
+    "session logs",
+    "unrelated language research",
+    "tool settings and home directories"
+  ]
+}

@@ -1,0 +1,212 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,5 +1,6 @@
+ //! THROWAWAY native CLI: scans text only, never invokes Python or a reference tool.
+ mod matcher;
++mod profile;
+ mod rules;
+ mod syntax;
+ mod taint;
+@@ -7,6 +8,8 @@
+ use taint::{Report, gap};
+ 
+ fn run() -> Result<u8, String> {
++    profile::init();
++    let _total = profile::timer("total");
+     let args = env::args().skip(1).collect::<Vec<_>>();
+     if args.is_empty() || args.iter().any(|s| s == "--help") {
+         println!(
+@@ -85,6 +88,7 @@
+         }
+     }
+     let config = config.ok_or("--config is required")?;
++    let compile_timer = profile::timer("compile_rules");
+     let raw = fs::read_to_string(&config).map_err(|e| format!("{config}: {e}"))?;
+     // Atomic configuration acceptance precedes every source read.
+     let rules = match rules::compile(&raw, &config) {
+@@ -109,6 +113,7 @@
+             return Ok(2);
+         }
+     };
++    drop(compile_timer);
+     if mode == "validate" {
+         if !inputs.is_empty() {
+             return Err("validate does not accept source inputs".into());
+@@ -137,13 +142,18 @@
+     let mut report=Report { prototype:true,analysis:"flow-sensitive within-function; unknown arguments/receivers taint results; no call-body traversal; not Python-wide soundness".into(),complete:true,files:inputs.clone(),findings:vec![],diagnostics:vec![],states:vec![] };
+     let mut snapshots = BTreeMap::new();
+     for file in &inputs {
++        let file_timer = std::time::Instant::now();
++        let warnings_before = report.diagnostics.len();
+         if !file.ends_with(".py") {
+             return Err(format!("unsupported source extension: {file}"));
+         }
++        let read_timer = profile::timer("read_source");
+         let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
++        drop(read_timer);
+         if !json {
+             snapshots.insert(file.clone(), text.clone());
+         }
++        let parse_timer = profile::timer("parse_source");
+         let root = match syntax::parse(&text, &BTreeMap::new()) {
+             Ok(root) => root,
+             Err(e) => {
+@@ -155,11 +165,22 @@
+                     "W_SOURCE_PARSE",
+                     &e,
+                 );
++                drop(parse_timer);
++                profile::file(
++                    file,
++                    file_timer.elapsed().as_nanos() as u64,
++                    warnings_before,
++                    report.diagnostics.len(),
++                );
+                 continue;
+             }
+         };
++        drop(parse_timer);
++        let gaps_timer = profile::timer("syntax_gaps");
+         taint::syntax_gaps(&root, file, &text, &mut report);
++        drop(gaps_timer);
+         for rule in &rules {
++            let _rule_timer = profile::timer("analyze_rules");
+             if let Err(message) =
+                 taint::analyze(rule, &root, file, &text, &mut report, loops, state)
+             {
+@@ -173,8 +194,19 @@
+                 );
+             }
+         }
+-    }
++        profile::file(
++            file,
++            file_timer.elapsed().as_nanos() as u64,
++            warnings_before,
++            report.diagnostics.len(),
++        );
++        let drop_timer = profile::timer("drop_syntax");
++        drop(root);
++        drop(drop_timer);
++    }
++    let dedup_timer = profile::timer("final_deduplicate");
+     taint::deduplicate(&mut report);
++    drop(dedup_timer);
+     let exit = if !report.complete {
+         3
+     } else if report.findings.is_empty() {
+@@ -183,10 +215,14 @@
+         1
+     };
+     if json {
+-        println!(
+-            "{}",
+-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+-        );
++        let json_timer = profile::timer("json_serialize");
++        let serialized = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
++        drop(json_timer);
++        let write_timer = profile::timer("stdout_write");
++        if std::env::var_os("SAST_PROFILE_NO_STDOUT").is_none() {
++            println!("{}", serialized);
++        }
++        drop(write_timer);
+     } else {
+         println!("THROWAWAY Rust/tree-sitter Python analysis — no cross-file traversal\n");
+         for f in &report.findings {
+@@ -236,7 +272,9 @@
+     Ok(exit)
+ }
+ fn main() -> ExitCode {
+-    match run() {
++    let result = run();
++    profile::finish();
++    match result {
+         Ok(code) => ExitCode::from(code),
+         Err(e) => {
+             eprintln!("Prototype failure: {e}");
+--- a/src/syntax.rs
++++ b/src/syntax.rs
+@@ -101,7 +101,9 @@
+     parser
+         .set_language(&tree_sitter_python::LANGUAGE.into())
+         .map_err(|e| e.to_string())?;
++    let raw_timer = crate::profile::timer("tree_sitter_parse");
+     let tree = parser.parse(text, None).ok_or("parser canceled")?;
++    drop(raw_timer);
+     if tree.root_node().has_error() {
+         return Err(format!(
+             "Python syntax recovery: {}",
+@@ -147,6 +149,7 @@
+             children,
+         })
+     }
++    let _own_timer = crate::profile::timer("own_syntax");
+     own(tree.root_node(), text, holes, 0, &mut 100_000)
+ }
+ 
+--- a/src/taint.rs
++++ b/src/taint.rs
+@@ -127,14 +127,23 @@
+     }
+ }
+ pub fn gap(report: &mut Report, file: &str, text: &str, span: Span, code: &str, message: &str) {
+-    if report
++    let _gap_timer = crate::profile::timer("diagnostic_gap");
++    let lookup_timer = crate::profile::timer("diagnostic_lookup");
++    let index = report
+         .diagnostics
+         .iter()
+-        .any(|d| d.file == file && d.span == Some(span) && d.code == code)
+-    {
++        .position(|d| d.file == file && d.span == Some(span) && d.code == code);
++    drop(lookup_timer);
++    crate::profile::count(
++        "diagnostic_entries_examined",
++        index.map_or(report.diagnostics.len(), |i| i + 1) as u64,
++    );
++    if index.is_some() {
+         return;
+     }
++    let position_timer = crate::profile::timer("diagnostic_position");
+     let (line, column) = position(text, span.start);
++    drop(position_timer);
+     report.complete = false;
+     report.diagnostics.push(Diagnostic {
+         code: code.into(),
+@@ -220,7 +229,13 @@
+         if let Some((code, message)) = warning {
+             gap(report, file, text, n.span, code, message);
+         }
+-        if n.kind == "function_definition" && nodes_parent_function(root, n.span) {
++        let nested = if n.kind == "function_definition" {
++            let _parent_timer = crate::profile::timer("parent_function_search");
++            nodes_parent_function(root, n.span)
++        } else {
++            false
++        };
++        if nested {
+             gap(
+                 report,
+                 file,
+@@ -711,6 +726,7 @@
+ ) -> Result<(), String> {
+     let mut budget = Budget { left: 200_000 };
+     if let Some(formula) = &rule.search {
++        let _match_timer = crate::profile::timer("structural_matching");
+         for h in matcher::evaluate(formula, root, &mut budget)? {
+             report
+                 .findings
+@@ -727,9 +743,12 @@
+         }
+         Ok(out)
+     };
++    let match_timer = crate::profile::timer("taint_region_matching");
+     let sources = regions(&rule.sources)?;
+     let sanitizers = regions(&rule.sanitizers)?;
+     let sinks = regions(&rule.sinks)?.into_iter().map(|(s, _)| s).collect();
++    drop(match_timer);
++    let _flow_timer = crate::profile::timer("local_flow");
+     let mut engine = Engine {
+         rule,
+         file,

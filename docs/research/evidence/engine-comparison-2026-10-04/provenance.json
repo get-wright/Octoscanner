@@ -1,0 +1,73 @@
+{
+  "date": "2026-10-04",
+  "scanner_commit": "ffe9bff4ac1c5ead09b8f21868c24969fd4bb666",
+  "branch": "prototype/python-local-analysis",
+  "hardware": {
+    "command": [
+      "sysctl",
+      "-n",
+      "machdep.cpu.brand_string",
+      "hw.ncpu",
+      "hw.memsize"
+    ],
+    "exit": 0,
+    "stdout": "Apple M4\n10\n17179869184",
+    "stderr": ""
+  },
+  "os": {
+    "command": [
+      "sw_vers"
+    ],
+    "exit": 0,
+    "stdout": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0.1\nBuildVersion:\t\t26A434",
+    "stderr": ""
+  },
+  "rustc": {
+    "command": [
+      "rustc",
+      "--version"
+    ],
+    "exit": 0,
+    "stdout": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+    "stderr": ""
+  },
+  "cargo": {
+    "command": [
+      "cargo",
+      "--version"
+    ],
+    "exit": 0,
+    "stdout": "cargo 1.92.0 (344c4567c 2025-10-21)",
+    "stderr": ""
+  },
+  "semgrep": {
+    "command": [
+      "/private/tmp/claude-501/-Users-n3m0-Documents-SAST/660a1bde-f962-4901-a27c-1ffa50e51358/scratchpad/semgrep-venv/bin/semgrep",
+      "--version"
+    ],
+    "env_path_prefix": "/private/tmp/claude-501/-Users-n3m0-Documents-SAST/660a1bde-f962-4901-a27c-1ffa50e51358/scratchpad/semgrep-venv/bin",
+    "exit": 0,
+    "stdout": "1.178.0",
+    "stderr": ""
+  },
+  "opengrep": {
+    "command": [
+      "/private/tmp/claude-501/-Users-n3m0-Documents-SAST/660a1bde-f962-4901-a27c-1ffa50e51358/scratchpad/opengrep",
+      "--version"
+    ],
+    "exit": 0,
+    "stdout": "1.30.0",
+    "stderr": ""
+  },
+  "archive_urls": {
+    "django": "https://codeload.github.com/django/django/tar.gz/5a4511adb247a44a1cada11fe4763abba0a42663",
+    "pygoat": "https://codeload.github.com/adeyosemanputra/pygoat/tar.gz/19d17cc8874861142b330636d068bbde54e86b85",
+    "starlette": "https://codeload.github.com/Kludex/starlette/tar.gz/63c5760d8a672cee96e1e523d84bfa1c77d9ee4c"
+  },
+  "limits": [
+    "Original aggregate timing summaries lack individual trial times",
+    "Original reference worker counts use defaults",
+    "No CodeQL evidence retained, at user request",
+    "No scanned applications/tests/imports executed"
+  ]
+}

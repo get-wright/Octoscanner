@@ -1,0 +1,16 @@
+{
+  "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+  "cargo": "cargo 1.92.0 (344c4567c 2025-10-21)",
+  "with_control": true,
+  "measured_probe": false,
+  "source_hashes": {
+    "main.rs": "aecb91ecaa007efb1e1f332dcc5f3a63426bed09b2f5d846e3c003ebd8e9af61",
+    "matcher.rs": "8e715f5d097ba51465b521384dd63acdf725270ae1a1e126dd2e8008088b6159",
+    "profile.rs": "c3c795f5eb5e155703d96566a2b6abc66aac9b7d1e88ef49242151fe64ad3087",
+    "rules.rs": "33a2402d749abdf0c2a34fe689c4ad4e068624a3a5c1c2d2e26aeb9616046bc2",
+    "syntax.rs": "7b1919c317b6b5a640a5057a25a9ae2ed4bd9a1f779a4856bdcd3b92395bd410",
+    "taint.rs": "625e3df3b4de65587a6f554e85f0dc585980b20f2ae019820129ec32f4603631"
+  },
+  "lockfile_sha256": "fda442daa3b984b1055cda3eac7f2dd46f2c157b472f35103611c1159525a5d5",
+  "binary_sha256": "13eea097ae559811099734c8b288f6cf7b5086ca1b262bc40d1e77dc27c564e5"
+}

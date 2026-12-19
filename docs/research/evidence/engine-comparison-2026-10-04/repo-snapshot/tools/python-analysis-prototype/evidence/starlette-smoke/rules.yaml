@@ -1,0 +1,85 @@
+# Independent repository-smoke probes, NOT a production security rule pack.
+# Defined before examining scan findings. Structural matches require review.
+# Syntactic names only: aliases, request identity/types, media-type overrides,
+# deployment reachability, call-body traversal, and arbitrary sanitizers are not modeled.
+rules:
+  - id: smoke-shell-enabled
+    languages: [python]
+    severity: INFO
+    message: Shell-enabled subprocess call requires contextual review
+    pattern-either:
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: subprocess.check_call(..., shell=True, ...)
+      - pattern: subprocess.check_output(..., shell=True, ...)
+      - pattern: os.system(...)
+
+  - id: smoke-dynamic-python
+    languages: [python]
+    severity: INFO
+    message: Dynamic Python execution primitive; not automatically a vulnerability
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: smoke-pickle-loading
+    languages: [python]
+    severity: INFO
+    message: Pickle loading primitive requires trust-boundary review
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+
+  - id: smoke-yaml-loading
+    languages: [python]
+    severity: INFO
+    message: YAML loading call requires Loader/trust-boundary review
+    pattern: yaml.load(...)
+
+  - id: smoke-request-to-shell
+    languages: [python]
+    severity: WARNING
+    message: Syntactically request-sourced value reaches a shell primitive; review context
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.query_params
+          - pattern: request.path_params
+          - pattern: request.headers
+          - pattern: request.body()
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: os.system($COMMAND)
+              - pattern: subprocess.Popen($COMMAND, ..., shell=True, ...)
+              - pattern: subprocess.run($COMMAND, ..., shell=True, ...)
+              - pattern: subprocess.call($COMMAND, ..., shell=True, ...)
+              - pattern: subprocess.check_call($COMMAND, ..., shell=True, ...)
+              - pattern: subprocess.check_output($COMMAND, ..., shell=True, ...)
+          - focus-metavariable: $COMMAND
+
+  - id: smoke-request-to-html
+    languages: [python]
+    severity: WARNING
+    message: Syntactically request-sourced value reaches HTMLResponse content; review escaping and context
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.query_params
+          - pattern: request.path_params
+          - pattern: request.headers
+          - pattern: request.body()
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: HTMLResponse($CONTENT, ...)
+              - pattern: HTMLResponse(..., content=$CONTENT, ...)
+              - pattern: starlette.responses.HTMLResponse($CONTENT, ...)
+              - pattern: starlette.responses.HTMLResponse(..., content=$CONTENT, ...)
+          - focus-metavariable: $CONTENT
+    pattern-sanitizers:
+      - pattern: html.escape(...)
+        exact: true

@@ -1,0 +1,9 @@
+{
+  "preserve_benchmark.py": "6f66edf1dc79a516f4a101e135905dfacd3613ae88badfa64b2f71a7297e45b2",
+  "profile_django.py": "fe737579bc8aa05c1c485708cb369ef8370348e249edf0a1d2d1973c910f2d1a",
+  "profiling/build.py": "9a7c114d1201307de60e257ff981a6259598a078e0f2addeb5f04602d8d33895",
+  "profiling/verify_evidence.py": "669a96ac4c7cb5822bd53c9888f9c617e9d6de27bb8ade41433e808401099840",
+  "profiling/profile.rs": "96baf3453cb2f03f10d82352ba2c5c524fe23da00eb6e3298da21617203fecf4",
+  "profiling/instrumentation.patch": "f3ca20fd6315fe1103d986452e5ab98bb69b9f9d9f2a82d834433eaa388cb481",
+  "profiling/diagnostic-control.patch": "6820d48c7a9e0a4f6b5c6412025f52c612fd00a6105e615fccd16a2fa601e38b"
+}

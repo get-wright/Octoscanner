@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "rules": [
+    "repeated-argument", "argument-ellipsis", "alternative-calls",
+    "inside-binding", "exclude-trusted", "focused-argument", "statement-gap",
+    "exclusion-range", "nested-alternatives",
+    "local-flow", "focused-sql", "independent-taint-bindings",
+    "nonexact-source-default", "exact-source", "nonexact-sanitizer-default", "exact-sanitizer"
+  ],
+  "inputs": ["structural.py", "taint.py"],
+  "findings": [
+    {"rule": "repeated-argument", "file": "structural.py", "anchor": "twin(left, left)"},
+    {"rule": "repeated-argument", "file": "structural.py", "anchor": "twin(left + right, left + right)"},
+    {"rule": "argument-ellipsis", "file": "structural.py", "anchor": "launch(7, strict=True)"},
+    {"rule": "argument-ellipsis", "file": "structural.py", "anchor": "launch(7, first, second, strict=True)"},
+    {"rule": "alternative-calls", "file": "structural.py", "anchor": "choose_alpha(first)"},
+    {"rule": "alternative-calls", "file": "structural.py", "anchor": "choose_beta(first, second)"},
+    {"rule": "inside-binding", "file": "structural.py", "anchor": "inspect_value(item)"},
+    {"rule": "exclude-trusted", "file": "structural.py", "anchor": "verify_value(payload)"},
+    {"rule": "exclude-trusted", "file": "structural.py", "anchor": "verify_value(payload, trusted=False)"},
+    {"rule": "focused-argument", "file": "structural.py", "anchor": "highlight(primary, secondary)", "focus": "primary"},
+    {"rule": "statement-gap", "file": "structural.py", "anchor": "data = seed_value()\n    unrelated()\n    consume_value(data)"},
+    {"rule": "statement-gap", "file": "structural.py", "anchor": "downward_data = seed_value()\n    if flag:\n        consume_value(downward_data)"},
+    {"rule": "exclusion-range", "file": "structural.py", "anchor": "range_sink(value)"},
+    {"rule": "nested-alternatives", "file": "structural.py", "anchor": "nested_alpha(first)"},
+    {"rule": "nested-alternatives", "file": "structural.py", "anchor": "nested_beta(second)"},
+    {"rule": "local-flow", "file": "taint.py", "anchor": "emit_value(direct_copy)", "focus": "direct_copy"},
+    {"rule": "local-flow", "file": "taint.py", "anchor": "emit_value(branch_data)", "focus": "branch_data"},
+    {"rule": "local-flow", "file": "taint.py", "anchor": "emit_value(original)", "focus": "original"},
+    {"rule": "local-flow", "file": "taint.py", "anchor": "emit_value(opaque)", "focus": "opaque"},
+    {"rule": "focused-sql", "file": "taint.py", "anchor": "Account.objects.raw(injected_sql)", "focus": "injected_sql"},
+    {"rule": "independent-taint-bindings", "file": "taint.py", "anchor": "named_output(sink_name, named_data)", "focus": "named_data"},
+    {"rule": "nonexact-source-default", "file": "taint.py", "anchor": "inner_source_sink(plain)", "focus": "plain"},
+    {"rule": "exact-source", "file": "taint.py", "anchor": "exact_source_sink(exact_result)", "focus": "exact_result"},
+    {"rule": "exact-sanitizer", "file": "taint.py", "anchor": "exact_sanitizer_sink(raw_value())", "focus": "raw_value()"}
+  ]
+}

@@ -1,0 +1,75 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -144,6 +144,7 @@
+     for file in &inputs {
+         let file_timer = std::time::Instant::now();
+         let warnings_before = report.diagnostics.len();
++        profile::begin_file(warnings_before);
+         if !file.ends_with(".py") {
+             return Err(format!("unsupported source extension: {file}"));
+         }
+--- a/src/profile.rs
++++ b/src/profile.rs
+@@ -7,6 +7,8 @@
+     time::Instant,
+ };
+ static ENABLED: AtomicBool = AtomicBool::new(false);
++static LOCAL_GAPS: AtomicBool = AtomicBool::new(false);
++static DIAGNOSTIC_START: AtomicU64 = AtomicU64::new(0);
+ static ALLOCS: AtomicU64 = AtomicU64::new(0);
+ static BYTES: AtomicU64 = AtomicU64::new(0);
+ struct Counting;
+@@ -51,10 +53,24 @@
+     static FILES: RefCell<Vec<serde_json::Value>> = const { RefCell::new(Vec::new()) };
+ }
+ pub fn init() {
++    LOCAL_GAPS.store(
++        std::env::var_os("SAST_PROFILE_FILE_LOCAL_GAPS").is_some(),
++        Ordering::Relaxed,
++    );
+     ENABLED.store(
+         std::env::var_os("SAST_PROFILE_ALLOC").is_some(),
+         Ordering::Relaxed,
+     );
++}
++pub fn begin_file(start: usize) {
++    DIAGNOSTIC_START.store(start as u64, Ordering::Relaxed);
++}
++pub fn diagnostic_start() -> usize {
++    if LOCAL_GAPS.load(Ordering::Relaxed) {
++        DIAGNOSTIC_START.load(Ordering::Relaxed) as usize
++    } else {
++        0
++    }
+ }
+ pub struct Timer {
+     label: &'static str,
+@@ -94,7 +110,7 @@
+ pub fn finish() {
+     if let Some(path) = std::env::var_os("SAST_PROFILE_OUTPUT") {
+         ENABLED.store(false, Ordering::Relaxed);
+-        let mut value = serde_json::json!({"allocation_counting":std::env::var_os("SAST_PROFILE_ALLOC").is_some(),"nested_timers_are_inclusive":true});
++        let mut value = serde_json::json!({"allocation_counting":std::env::var_os("SAST_PROFILE_ALLOC").is_some(),"nested_timers_are_inclusive":true,"file_local_diagnostic_control":LOCAL_GAPS.load(Ordering::Relaxed)});
+         STATS.with(|stats| value["timers"] = serde_json::to_value(&*stats.borrow()).unwrap());
+         COUNTS.with(|counts| value["counts"] = serde_json::to_value(&*counts.borrow()).unwrap());
+         FILES.with(|files| value["files"] = serde_json::to_value(&*files.borrow()).unwrap());
+--- a/src/taint.rs
++++ b/src/taint.rs
+@@ -129,14 +129,14 @@
+ pub fn gap(report: &mut Report, file: &str, text: &str, span: Span, code: &str, message: &str) {
+     let _gap_timer = crate::profile::timer("diagnostic_gap");
+     let lookup_timer = crate::profile::timer("diagnostic_lookup");
+-    let index = report
+-        .diagnostics
++    let start = crate::profile::diagnostic_start();
++    let index = report.diagnostics[start..]
+         .iter()
+         .position(|d| d.file == file && d.span == Some(span) && d.code == code);
+     drop(lookup_timer);
+     crate::profile::count(
+         "diagnostic_entries_examined",
+-        index.map_or(report.diagnostics.len(), |i| i + 1) as u64,
++        index.map_or(report.diagnostics.len() - start, |i| i + 1) as u64,
+     );
+     if index.is_some() {
+         return;

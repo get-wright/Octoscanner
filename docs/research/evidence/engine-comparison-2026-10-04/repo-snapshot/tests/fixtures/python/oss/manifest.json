@@ -1,0 +1,248 @@
+{
+  "schema_version": 1,
+  "status": "Manually reviewed offline fixture oracles; no Rust scanner implemented or run yet.",
+  "rules_file": "rules.yaml",
+  "rules_sha256": "156f2aa76ee580a6c204e972cb0bfc1f6bd64039a62f1b90f79fabb378f0a7b8",
+  "rules": [
+    "oss-shell-enabled",
+    "oss-request-to-shell",
+    "oss-request-to-sql",
+    "oss-html-trust-boundary"
+  ],
+  "oracle_policy": "Expected rule/file/focused-span findings live only in expected.json. Unspecified findings are unexpected. Trace source anchors are future Rust-scanner expectations, not validated by the reference checker.",
+  "limitations": [
+    "The HTML rule uses fixture-specific str(...) conversions as declared sources; it is not a production source model.",
+    "The HTML trust-marker case validates context-specific sanitizer semantics; it does not add an HTML vulnerability class to the agreed release scope.",
+    "The pure reassignment-kill case is derived, not an unmodified upstream request-to-constant-to-shell example.",
+    "No application is executed; unresolved imports/globals are intentionally retained in source-only excerpts."
+  ],
+  "upstreams": {
+    "pygoat": {
+      "repository": "https://github.com/adeyosemanputra/pygoat",
+      "commit": "19d17cc8874861142b330636d068bbde54e86b85",
+      "license_file": "licenses/PyGoat-MIT.txt",
+      "license_url": "https://github.com/adeyosemanputra/pygoat/blob/19d17cc8874861142b330636d068bbde54e86b85/LICENSE.md",
+      "license": "MIT",
+      "license_sha256": "f3e0249f489c8823e83c5f6e4a65795e624ef9024381722f21592134dcab611f"
+    },
+    "django": {
+      "repository": "https://github.com/django/django",
+      "commit": "5a4511adb247a44a1cada11fe4763abba0a42663",
+      "license_file": "licenses/Django-BSD.txt",
+      "license_url": "https://github.com/django/django/blob/5a4511adb247a44a1cada11fe4763abba0a42663/LICENSE",
+      "license": "BSD-3-Clause",
+      "license_sha256": "b846415d1b514e9c1dff14a22deb906d794bc546ca6129f950a18cd091e2a669"
+    }
+  },
+  "cases": [
+    {
+      "id": "pygoat-command",
+      "file": "pygoat_command.py",
+      "kind": "upstream-excerpt",
+      "provenance": [
+        {
+          "upstream": "pygoat",
+          "path": "introduction/views.py",
+          "start_line": 414,
+          "end_line": 450,
+          "source_file_sha256": "72fc98c98cab529f1d631d44ff980dbcb2017600c97be5a862164c8b0fd1714e",
+          "raw_excerpt_sha256": "2b63e24cb9e2496c5c5945351bb77de1bd23bccd965bf6b1b43616baa821afe7",
+          "url": "https://github.com/adeyosemanputra/pygoat/blob/19d17cc8874861142b330636d068bbde54e86b85/introduction/views.py#L414-L450"
+        }
+      ],
+      "modifications": [
+        "Added three provenance comment lines; no source program is executed.",
+        "Selected function/decorator lines are byte-for-byte unchanged after the comment prefix; surrounding imports/globals are omitted."
+      ],
+      "completeness": "Original framework/runtime behavior is not guaranteed modeled; scanner must surface unsupported code semantics. This oracle specifies findings, not a whole-file clean verdict.",
+      "sha256": "0ce3071dcba54869d15669659de09582fa0af4191c3df76faf1f850274e63ce4"
+    },
+    {
+      "id": "pygoat-sql",
+      "file": "pygoat_sql.py",
+      "kind": "upstream-excerpt",
+      "provenance": [
+        {
+          "upstream": "pygoat",
+          "path": "introduction/views.py",
+          "start_line": 147,
+          "end_line": 189,
+          "source_file_sha256": "72fc98c98cab529f1d631d44ff980dbcb2017600c97be5a862164c8b0fd1714e",
+          "raw_excerpt_sha256": "6af16bc6efa3f237edb3e9757a1367d22b8cfa2ea4d39dbb6bfb3a997318e338",
+          "url": "https://github.com/adeyosemanputra/pygoat/blob/19d17cc8874861142b330636d068bbde54e86b85/introduction/views.py#L147-L189"
+        }
+      ],
+      "modifications": [
+        "Added three provenance comment lines; no source program is executed.",
+        "Selected function/decorator lines are byte-for-byte unchanged after the comment prefix; surrounding imports/globals are omitted."
+      ],
+      "completeness": "Original framework/runtime behavior is not guaranteed modeled; scanner must surface unsupported code semantics. This oracle specifies findings, not a whole-file clean verdict.",
+      "sha256": "08045686c0860ed09cfc078ed7b10ba766145106a0519e981eccddee414b2b1c"
+    },
+    {
+      "id": "django-html-escape",
+      "file": "django_escape.py",
+      "kind": "upstream-excerpt",
+      "provenance": [
+        {
+          "upstream": "django",
+          "path": "django/utils/html.py",
+          "start_line": 52,
+          "end_line": 62,
+          "source_file_sha256": "b0d3fce78b92485dccfc2f1ecceadff2da547b54e673ff12ce0a8e0d6b05d991",
+          "raw_excerpt_sha256": "5d4441d1bf544f0b018dcd82ebb5640cb7881dc55e3245002af67cf9a9c7f2b8",
+          "url": "https://github.com/django/django/blob/5a4511adb247a44a1cada11fe4763abba0a42663/django/utils/html.py#L52-L62"
+        }
+      ],
+      "modifications": [
+        "Added three provenance comment lines; no source program is executed.",
+        "Selected function/decorator lines are byte-for-byte unchanged after the comment prefix; surrounding imports/globals are omitted."
+      ],
+      "completeness": "Original framework/runtime behavior is not guaranteed modeled; scanner must surface unsupported code semantics. This oracle specifies findings, not a whole-file clean verdict.",
+      "sha256": "e47e5b724b8df7534b4b0b091187ef39775d9e602932f8231bb5e0e4a0ba6961"
+    },
+    {
+      "id": "django-parameterized",
+      "file": "django_parameterized.py",
+      "kind": "derived-excerpt",
+      "provenance": [
+        {
+          "upstream": "django",
+          "path": "tests/raw_query/tests.py",
+          "start_line": 221,
+          "end_line": 233,
+          "source_file_sha256": "c932d0336e88cd06bc74cb45a2b5528c23c0d970ec8177ee4eb4f752dcd96968",
+          "raw_excerpt_sha256": "a867f2a354782060632f2ef3c85a1dbb6446e60aa6608b51b75bea9da27536b8",
+          "url": "https://github.com/django/django/blob/5a4511adb247a44a1cada11fe4763abba0a42663/tests/raw_query/tests.py#L221-L233"
+        }
+      ],
+      "modifications": [
+        "Added three provenance comment lines; no source program is executed.",
+        "Dedented class method to a standalone function; method body unchanged; class/runtime context is not reproduced."
+      ],
+      "completeness": "Original framework/runtime behavior is not guaranteed modeled; scanner must surface unsupported code semantics. This oracle specifies findings, not a whole-file clean verdict.",
+      "sha256": "d89dc9e8ad5135aa87d06d1e90583a913671b83f2b42429993edc82c27e3834e"
+    },
+    {
+      "id": "pygoat-command-reassigned",
+      "file": "pygoat_command_reassigned.py",
+      "kind": "derived-fixture",
+      "provenance": [
+        {
+          "upstream": "pygoat",
+          "path": "introduction/views.py",
+          "start_line": 414,
+          "end_line": 450,
+          "source_file_sha256": "72fc98c98cab529f1d631d44ff980dbcb2017600c97be5a862164c8b0fd1714e",
+          "raw_excerpt_sha256": "2b63e24cb9e2496c5c5945351bb77de1bd23bccd965bf6b1b43616baa821afe7",
+          "url": "https://github.com/adeyosemanputra/pygoat/blob/19d17cc8874861142b330636d068bbde54e86b85/introduction/views.py#L414-L450"
+        }
+      ],
+      "modifications": [
+        "Minimized original request-to-format-to-subprocess flow.",
+        "Removed auth/decorators/logging/exception/output handling.",
+        "Inserted an unconditional constant reassignment after the request source. This is not unchanged upstream code."
+      ],
+      "completeness": "Restricted local immutable-value example; no claim of full framework semantics.",
+      "sha256": "f9512184d3ce0a585849a64e0434f53608c9036fcb786329fc9a75f4eee2ee37"
+    },
+    {
+      "id": "django-html-escape-removed",
+      "file": "django_escape_removed.py",
+      "kind": "derived-fixture",
+      "provenance": [
+        {
+          "upstream": "django",
+          "path": "django/utils/html.py",
+          "start_line": 52,
+          "end_line": 62,
+          "source_file_sha256": "b0d3fce78b92485dccfc2f1ecceadff2da547b54e673ff12ce0a8e0d6b05d991",
+          "raw_excerpt_sha256": "5d4441d1bf544f0b018dcd82ebb5640cb7881dc55e3245002af67cf9a9c7f2b8",
+          "url": "https://github.com/django/django/blob/5a4511adb247a44a1cada11fe4763abba0a42663/django/utils/html.py#L52-L62"
+        }
+      ],
+      "modifications": [
+        "Removed the HTML encoding operation, decorator, and docstring; renamed function.",
+        "This intentionally unsafe trust-marker variant is not unchanged upstream code."
+      ],
+      "completeness": "Restricted local immutable-value example; no claim of full framework semantics.",
+      "sha256": "9ee33bfa33ac7a3a572be41a1a4a6065eadd42dc5a82ef8b77f7860681ec491f"
+    },
+    {
+      "id": "django-parameterized-request",
+      "file": "django_parameterized_request.py",
+      "kind": "derived-fixture",
+      "provenance": [
+        {
+          "upstream": "django",
+          "path": "tests/raw_query/tests.py",
+          "start_line": 221,
+          "end_line": 233,
+          "source_file_sha256": "c932d0336e88cd06bc74cb45a2b5528c23c0d970ec8177ee4eb4f752dcd96968",
+          "raw_excerpt_sha256": "a867f2a354782060632f2ef3c85a1dbb6446e60aa6608b51b75bea9da27536b8",
+          "url": "https://github.com/django/django/blob/5a4511adb247a44a1cada11fe4763abba0a42663/tests/raw_query/tests.py#L221-L233"
+        }
+      ],
+      "modifications": [
+        "Added request-provided parameter data and preserved the constant query/separate parameter binding.",
+        "Removed test assertions, fixture lookup, and class context."
+      ],
+      "completeness": "Restricted local immutable-value example; no claim of full framework semantics.",
+      "sha256": "211d93e226f15ea6ffa15111edb47f7fb94fa871546e071e55f7ba0d94d80228"
+    },
+    {
+      "id": "html-escape-not-shell",
+      "file": "html_escape_is_not_shell_sanitization.py",
+      "kind": "derived-fixture",
+      "provenance": [
+        {
+          "upstream": "pygoat",
+          "path": "introduction/views.py",
+          "start_line": 414,
+          "end_line": 450,
+          "source_file_sha256": "72fc98c98cab529f1d631d44ff980dbcb2017600c97be5a862164c8b0fd1714e",
+          "raw_excerpt_sha256": "2b63e24cb9e2496c5c5945351bb77de1bd23bccd965bf6b1b43616baa821afe7",
+          "url": "https://github.com/adeyosemanputra/pygoat/blob/19d17cc8874861142b330636d068bbde54e86b85/introduction/views.py#L414-L450"
+        },
+        {
+          "upstream": "django",
+          "path": "django/utils/html.py",
+          "start_line": 52,
+          "end_line": 62,
+          "source_file_sha256": "b0d3fce78b92485dccfc2f1ecceadff2da547b54e673ff12ce0a8e0d6b05d991",
+          "raw_excerpt_sha256": "5d4441d1bf544f0b018dcd82ebb5640cb7881dc55e3245002af67cf9a9c7f2b8",
+          "url": "https://github.com/django/django/blob/5a4511adb247a44a1cada11fe4763abba0a42663/django/utils/html.py#L52-L62"
+        }
+      ],
+      "modifications": [
+        "Combined a minimized PyGoat shell flow with Django-style HTML encoding.",
+        "HTML encoding is deliberately not declared a sanitizer in the shell rule."
+      ],
+      "completeness": "Restricted local immutable-value example; no claim of full framework semantics.",
+      "sha256": "7c8f52ef4993f9e1e380263831ae7102ac06e2ca4bfa26a414b0cac269438a51"
+    },
+    {
+      "id": "django-html-escape-request",
+      "file": "django_escape_request.py",
+      "kind": "derived-fixture",
+      "provenance": [
+        {
+          "upstream": "django",
+          "path": "django/utils/html.py",
+          "start_line": 52,
+          "end_line": 62,
+          "source_file_sha256": "b0d3fce78b92485dccfc2f1ecceadff2da547b54e673ff12ce0a8e0d6b05d991",
+          "raw_excerpt_sha256": "5d4441d1bf544f0b018dcd82ebb5640cb7881dc55e3245002af67cf9a9c7f2b8",
+          "url": "https://github.com/django/django/blob/5a4511adb247a44a1cada11fe4763abba0a42663/django/utils/html.py#L52-L62"
+        }
+      ],
+      "modifications": [
+        "Added an explicit request source and preserved the conversion/HTML encoding/trust-marker sequence.",
+        "Removed decorator/docstring and renamed function."
+      ],
+      "completeness": "Restricted local immutable-value example; no claim of full framework semantics.",
+      "sha256": "cdf8ff6e5ea0a41ccb3171581117731b6829c696c1fe5a4b7c6750de15c3840f"
+    }
+  ],
+  "expected_file": "expected.json"
+}

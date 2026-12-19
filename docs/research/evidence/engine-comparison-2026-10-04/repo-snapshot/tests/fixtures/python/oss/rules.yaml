@@ -1,0 +1,51 @@
+# Fixture-specific oracles, not a production security rule pack.
+rules:
+  - id: oss-shell-enabled
+    languages: [python]
+    message: Shell-enabled subprocess call
+    severity: INFO
+    pattern: subprocess.Popen($COMMAND, ..., shell=True, ...)
+
+  - id: oss-request-to-shell
+    languages: [python]
+    mode: taint
+    message: Request input reaches a shell command
+    severity: ERROR
+    pattern-sources:
+      - pattern: request.POST.get(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: subprocess.Popen($COMMAND, ..., shell=True, ...)
+          - focus-metavariable: $COMMAND
+
+  - id: oss-request-to-sql
+    languages: [python]
+    mode: taint
+    message: Request input reaches the SQL query string
+    severity: ERROR
+    pattern-sources:
+      - pattern: request.POST.get(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: $MODEL.objects.raw($QUERY, ...)
+          - focus-metavariable: $QUERY
+
+  - id: oss-html-trust-boundary
+    languages: [python]
+    mode: taint
+    message: Display data marked as safe HTML without encoding
+    severity: ERROR
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.POST.get(...)
+          - pattern: str($TEXT)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: SafeString($HTML)
+          - focus-metavariable: $HTML
+    pattern-sanitizers:
+      - pattern: html.escape(...)
+        exact: true

@@ -13,6 +13,7 @@ An approved, buildable spec for a Rust scanner using tree-sitter, with Semgrep/O
 - Reference scanners are external research/conformance dependencies, not scanner runtime dependencies. Pinned versions and observations live in the compatibility investigation; the fixture suite preserves disagreements instead of masking them.
 - Only run source analysis on vulnerable fixtures; application execution requires a separate, isolated procedure.
 - [The native Python experiment](../../docs/research/python-analysis-prototype.md) is retained on `prototype/python-local-analysis`, outside `main`; the prototype ticket remains claimed pending human feedback. Selected-case evidence does not approve production architecture or demonstrate speed.
+- [The preserved engine comparison and Django profile](../../docs/research/engine-comparison-eval.md) reproduce a 6.12× single-worker wall gap against Semgrep; repository-wide linear warning deduplication is the dominant measured cost. An isolated file-local lookup control preserves full output while reducing the prototype median from 15.54 s to 5.21 s. No runtime optimization, release budget, or module seam is approved; CodeQL evidence is excluded at user request.
 
 ## Decisions so far
 

@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "rules": [
+    "oss-shell-enabled",
+    "oss-request-to-shell",
+    "oss-request-to-sql",
+    "oss-html-trust-boundary"
+  ],
+  "inputs": [
+    "pygoat_command.py",
+    "pygoat_sql.py",
+    "django_escape.py",
+    "django_parameterized.py",
+    "pygoat_command_reassigned.py",
+    "django_escape_removed.py",
+    "django_parameterized_request.py",
+    "html_escape_is_not_shell_sanitization.py",
+    "django_escape_request.py"
+  ],
+  "findings": [
+    {
+      "file": "pygoat_command.py",
+      "rule": "oss-shell-enabled",
+      "anchor": "subprocess.Popen(\n                    command,\n                    shell=True,\n                    stdout=subprocess.PIPE, \n                    stderr=subprocess.PIPE)"
+    },
+    {
+      "file": "pygoat_command.py",
+      "rule": "oss-request-to-shell",
+      "anchor": "subprocess.Popen(\n                    command,\n                    shell=True,\n                    stdout=subprocess.PIPE, \n                    stderr=subprocess.PIPE)",
+      "focus": "command",
+      "required_source_anchor": "request.POST.get('domain')"
+    },
+    {
+      "file": "pygoat_sql.py",
+      "rule": "oss-request-to-sql",
+      "anchor": "login.objects.raw(sql_query)",
+      "focus": "sql_query",
+      "required_source_anchors": [
+        "request.POST.get('name')",
+        "request.POST.get('pass')"
+      ]
+    },
+    {
+      "file": "pygoat_command_reassigned.py",
+      "rule": "oss-shell-enabled",
+      "anchor": "subprocess.Popen(command, shell=True)"
+    },
+    {
+      "file": "django_escape_removed.py",
+      "rule": "oss-html-trust-boundary",
+      "anchor": "SafeString(str(text))",
+      "focus": "str(text)",
+      "required_source_anchor": "str(text)"
+    },
+    {
+      "file": "html_escape_is_not_shell_sanitization.py",
+      "rule": "oss-shell-enabled",
+      "anchor": "subprocess.Popen(command, shell=True)"
+    },
+    {
+      "file": "html_escape_is_not_shell_sanitization.py",
+      "rule": "oss-request-to-shell",
+      "anchor": "subprocess.Popen(command, shell=True)",
+      "focus": "command",
+      "required_source_anchor": "request.POST.get('domain')"
+    }
+  ]
+}

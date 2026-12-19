@@ -15,6 +15,11 @@ trace usefulness is pending in the
 [prototype ticket](../../.scratch/sast-scanner/issues/05-python-prototype.md).
 No fixture module, vulnerable application, or upstream Django test was executed.
 
+A later [preserved engine comparison and Django profile](engine-comparison-eval.md)
+adds comparative throughput evidence without changing the prototype runtime or
+approving production seams. It separates recovered original measurements from
+fresh profiles and an output-preserving diagnostic-only control.
+
 ## Observations
 
 The [native summary](../../tools/python-analysis-prototype/evidence/summary.json)
