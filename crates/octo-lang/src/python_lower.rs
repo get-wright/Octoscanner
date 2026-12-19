@@ -139,8 +139,13 @@ impl<'h, 'l> Lowerer<'h, 'l> {
     }
 
     #[inline]
+    fn aborted(&self) -> bool {
+        self.cancelled || self.timed_out || self.node_budget_exceeded
+    }
+
+    #[inline]
     fn check_abort(&mut self, span: ByteSpan) -> bool {
-        if self.cancelled || self.timed_out || self.node_budget_exceeded {
+        if self.aborted() {
             return true;
         }
         self.steps = self.steps.wrapping_add(1);
@@ -347,6 +352,8 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 }
             }
             if !self.has_node_budget(span) {
+                // Keep already-lowered children attached to `parent` rather than orphaning them.
+                out.extend(inner);
                 return;
             }
             let id = self.push_node(
@@ -378,12 +385,12 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             let mut has_interp = false;
             self.lower_string_children(cursor, id, depth + 1, &mut kids, &mut has_interp);
             if !has_interp
-                && !self.node_budget_exceeded
                 && kids
                     .iter()
                     .all(|&k| self.nodes[k.0 as usize].kind == AstNodeKind::Literal)
             {
-                // Roll back pure static content children so plain strings remain compact leaves.
+                // Roll back pure static content children so plain strings remain compact leaves,
+                // even if node budget / timeout / cancellation triggered mid-string.
                 let keep_len = id.0 as usize + 1;
                 self.nodes.truncate(keep_len);
                 self.nodes[id.0 as usize].kind = AstNodeKind::Literal;
@@ -426,7 +433,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                     } else {
                         self.lower_current(cursor, id, depth + 1, &mut kids);
                     }
-                    if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                    if self.aborted() {
                         break;
                     }
                     if !cursor.goto_next_sibling() {
@@ -472,7 +479,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                     } else {
                         self.lower_current(cursor, id, depth + 1, &mut kids);
                     }
-                    if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                    if self.aborted() {
                         break;
                     }
                     if !cursor.goto_next_sibling() {
@@ -539,7 +546,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
     ) {
         if cursor.goto_first_child() {
             loop {
-                if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                if self.aborted() {
                     break;
                 }
                 let child = cursor.node();
@@ -581,7 +588,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
     ) {
         if cursor.goto_first_child() {
             loop {
-                if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                if self.aborted() {
                     break;
                 }
                 self.lower_current(cursor, parent, depth, out);

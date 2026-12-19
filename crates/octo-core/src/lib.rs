@@ -23,8 +23,8 @@ pub use pattern::{
 pub use report::{
     CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,
     JSON_SCHEMA_VERSION, RawFinding, RawTraceStep, ReportHeader, RuleDescriptor, SARIF_SCHEMA_URI,
-    ScanReport, TraceStep, build_scan_report, classify_exit_code, render_human, render_json,
-    render_sarif,
+    ScanReport, TraceStep, TraceStepKind, build_scan_report, classify_exit_code, render_human,
+    render_json, render_sarif,
 };
 pub use rule::{
     ExactnessDefaults, RuleConfigError, RuleConfigErrorCode, RuleMode, Severity, TaintClauseKind,

@@ -1,8 +1,8 @@
 use octo_core::{
     ByteSpan, ExitCode, FileId, IncompleteClass, IncompleteCode, IncompleteCollector,
     IncompleteSiteKey, JSON_SCHEMA_VERSION, RawFinding, RawTraceStep, ReportHeader, RuleDescriptor,
-    RuleId, SARIF_SCHEMA_URI, Severity, build_scan_report, classify_exit_code, render_human,
-    render_json, render_sarif,
+    RuleId, SARIF_SCHEMA_URI, Severity, TraceStepKind, build_scan_report, classify_exit_code,
+    render_human, render_json, render_sarif,
 };
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -296,14 +296,14 @@ fn sarif_2_1_0_maps_rules_results_codeflows_and_completeness_notifications() {
         span: ByteSpan::new(0, 7),
         trace: vec![
             RawTraceStep {
-                kind: "source".to_string(),
+                kind: TraceStepKind::Source,
                 file: FileId(0),
                 rel_path: "a.py".to_string(),
                 span: ByteSpan::new(0, 7),
                 message: "Untrusted source".to_string(),
             },
             RawTraceStep {
-                kind: "sink".to_string(),
+                kind: TraceStepKind::Sink,
                 file: FileId(1),
                 rel_path: "b.py".to_string(),
                 span: ByteSpan::new(0, 7),
@@ -422,11 +422,11 @@ fn sarif_2_1_0_maps_rules_results_codeflows_and_completeness_notifications() {
         "b.py"
     );
 
-    // Invocations: 2 individual degradations + 1 grouped summary note when compact.
+    // Invocations: 2 individual degradations + 1 precision-gap summary + 1 skipped-scope summary.
     let inv = &run["invocations"][0];
     assert_eq!(inv["executionSuccessful"], false);
     let notifs = inv["toolExecutionNotifications"].as_array().unwrap();
-    assert_eq!(notifs.len(), 3);
+    assert_eq!(notifs.len(), 4);
     assert_eq!(notifs[0]["descriptor"]["id"], "SOURCE_READ_ERROR");
     assert_eq!(notifs[0]["level"], "error");
     assert_eq!(
@@ -444,11 +444,72 @@ fn sarif_2_1_0_maps_rules_results_codeflows_and_completeness_notifications() {
             .contains("UNSUPPORTED_LANGUAGE_CONSTRUCT=2")
     );
     assert!(
-        notifs[2]["message"]["text"]
+        !notifs[2]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("EXCLUDED_BY_IGNORE_OR_VENDOR")
+    );
+    assert_eq!(notifs[3]["descriptor"]["id"], "SKIPPED_SCOPE_SUMMARY");
+    assert_eq!(notifs[3]["level"], "note");
+    assert!(
+        notifs[3]["message"]["text"]
             .as_str()
             .unwrap()
             .contains("EXCLUDED_BY_IGNORE_OR_VENDOR=1")
     );
+
+    // JSON v1.0 header must NOT include SARIF-only `rules` field.
+    let mut json_bytes = Vec::new();
+    render_json(&report, &mut json_bytes).unwrap();
+    let json_val: Value = serde_json::from_slice(&json_bytes).unwrap();
+    assert!(json_val["header"].get("rules").is_none());
+
+    // Pure SkippedScope must NOT emit PRECISION_TIER_GAP_SUMMARY.
+    let mut skip_only_col = IncompleteCollector::new();
+    skip_only_col.record(IncompleteSiteKey::new(
+        FileId(1),
+        ByteSpan::new(0, 0),
+        IncompleteCode::ExcludedByIgnoreOrVendor,
+        None,
+    ));
+    let skip_only_report = build_scan_report(
+        sample_header(),
+        vec![],
+        vec![skip_only_col],
+        &file_paths,
+        &file_texts,
+        &rule_names,
+    );
+    let mut skip_sarif_bytes = Vec::new();
+    render_sarif(&skip_only_report, false, &mut skip_sarif_bytes).unwrap();
+    let skip_sarif: Value = serde_json::from_slice(&skip_sarif_bytes).unwrap();
+    let skip_notifs = skip_sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap();
+    assert_eq!(skip_notifs.len(), 1);
+    assert_eq!(skip_notifs[0]["descriptor"]["id"], "SKIPPED_SCOPE_SUMMARY");
+
+    // Synthetic `<file:N>` degradation path omits `locations` rather than emitting an invalid URI.
+    let mut synth_col = IncompleteCollector::new();
+    synth_col.record(IncompleteSiteKey::new(
+        FileId(99),
+        ByteSpan::new(0, 0),
+        IncompleteCode::ScanTimeoutExceeded,
+        None,
+    ));
+    let synth_report = build_scan_report(
+        sample_header(),
+        vec![],
+        vec![synth_col],
+        &file_paths,
+        &file_texts,
+        &rule_names,
+    );
+    let mut synth_bytes = Vec::new();
+    render_sarif(&synth_report, false, &mut synth_bytes).unwrap();
+    let synth_sarif: Value = serde_json::from_slice(&synth_bytes).unwrap();
+    let synth_notif = &synth_sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"][0];
+    assert!(synth_notif.get("locations").is_none());
 
     // Verbose mode expands individual precision-tier gap notifications.
     let mut verbose_bytes = Vec::new();

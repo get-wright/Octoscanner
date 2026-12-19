@@ -28,10 +28,35 @@ pub struct RuleDescriptor {
     pub default_level: Severity,
 }
 
+/// Typed hop classification in a stitched **Taint trace**.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TraceStepKind {
+    Source,
+    Call,
+    Parameter,
+    Propagation,
+    Return,
+    Sink,
+}
+
+impl TraceStepKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Call => "call",
+            Self::Parameter => "parameter",
+            Self::Propagation => "propagation",
+            Self::Return => "return",
+            Self::Sink => "sink",
+        }
+    }
+}
+
 /// Single step in a stitched **Taint trace** (emitted as SARIF `codeFlows` when non-empty).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TraceStep {
-    pub kind: String,
+    pub kind: TraceStepKind,
     pub file: String,
     pub start_byte: u32,
     pub end_byte: u32,
@@ -58,7 +83,7 @@ pub struct RawFinding {
 /// Unformatted trace hop attached to a [`RawFinding`] (ready for taint traces).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct RawTraceStep {
-    pub kind: String,
+    pub kind: TraceStepKind,
     pub file: FileId,
     pub rel_path: String,
     pub span: ByteSpan,
@@ -129,13 +154,13 @@ pub struct CompletenessReport {
     pub diagnostics: Vec<IncompleteDiagnostic>,
 }
 
-/// Metadata header emitted in versioned JSON and SARIF reports.
+/// Metadata header emitted in versioned JSON reports (with SARIF rule descriptors excluded from JSON v1.0).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReportHeader {
     pub tool_version: String,
     pub grammar_versions: BTreeMap<String, usize>,
     pub rule_count: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     pub rules: Vec<RuleDescriptor>,
 }
 
@@ -445,22 +470,8 @@ struct SarifResult<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SarifLocation<'a> {
-    physical_location: SarifPhysicalLocation<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<SarifMessage<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SarifPhysicalLocation<'a> {
-    artifact_location: SarifArtifactLocation<'a>,
-    region: SarifRegion,
-}
-
-#[derive(Serialize)]
-struct SarifArtifactLocation<'a> {
-    uri: &'a str,
+struct SarifArtifactLocation {
+    uri: String,
 }
 
 #[derive(Serialize)]
@@ -492,8 +503,7 @@ struct SarifThreadFlow<'a> {
 #[derive(Serialize)]
 struct SarifThreadFlowLocation<'a> {
     location: SarifLocation<'a>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    kinds: Vec<&'a str>,
+    kinds: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -520,6 +530,42 @@ struct SarifDescriptorRef<'a> {
     id: &'a str,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifLocation<'a> {
+    physical_location: SarifPhysicalLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<SarifMessage<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifPhysicalLocation {
+    artifact_location: SarifArtifactLocation,
+    region: SarifRegion,
+}
+
+/// RFC 3986 percent-encodes a relative artifact path for `artifactLocation.uri`,
+/// preserving `/` separators and unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+fn encode_sarif_uri(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn is_synthetic_file_label(path: &str) -> bool {
+    path.is_empty() || (path.starts_with("<file:") && path.ends_with('>'))
+}
+
 fn sarif_diagnostic_notification<'a>(
     diag: &'a IncompleteDiagnostic,
     level: &'static str,
@@ -529,15 +575,14 @@ fn sarif_diagnostic_notification<'a>(
         None => diag.code.description().to_string(),
     };
     let byte_length = diag.end_byte.saturating_sub(diag.start_byte);
-    SarifNotification {
-        descriptor: SarifDescriptorRef {
-            id: diag.code.as_str(),
-        },
-        level,
-        message: SarifOwnedMessage { text: message },
-        locations: vec![SarifLocation {
+    let locations = if is_synthetic_file_label(&diag.file) {
+        Vec::new()
+    } else {
+        vec![SarifLocation {
             physical_location: SarifPhysicalLocation {
-                artifact_location: SarifArtifactLocation { uri: &diag.file },
+                artifact_location: SarifArtifactLocation {
+                    uri: encode_sarif_uri(&diag.file),
+                },
                 region: SarifRegion {
                     start_line: None,
                     start_column: None,
@@ -548,7 +593,15 @@ fn sarif_diagnostic_notification<'a>(
                 },
             },
             message: None,
-        }],
+        }]
+    };
+    SarifNotification {
+        descriptor: SarifDescriptorRef {
+            id: diag.code.as_str(),
+        },
+        level,
+        message: SarifOwnedMessage { text: message },
+        locations,
         associated_rule: diag.rule.as_deref().map(|id| SarifDescriptorRef { id }),
     }
 }
@@ -602,7 +655,9 @@ pub fn render_sarif(
                     .map(|step| SarifThreadFlowLocation {
                         location: SarifLocation {
                             physical_location: SarifPhysicalLocation {
-                                artifact_location: SarifArtifactLocation { uri: &step.file },
+                                artifact_location: SarifArtifactLocation {
+                                    uri: encode_sarif_uri(&step.file),
+                                },
                                 region: SarifRegion {
                                     start_line: Some(step.start_line),
                                     start_column: Some(step.start_col),
@@ -616,11 +671,7 @@ pub fn render_sarif(
                                 text: &step.message,
                             }),
                         },
-                        kinds: if step.kind.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![step.kind.as_str()]
-                        },
+                        kinds: vec![step.kind.as_str()],
                     })
                     .collect();
                 vec![SarifCodeFlow {
@@ -634,7 +685,9 @@ pub fn render_sarif(
                 message: SarifMessage { text: &f.message },
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation { uri: &f.file },
+                        artifact_location: SarifArtifactLocation {
+                            uri: encode_sarif_uri(&f.file),
+                        },
                         region: SarifRegion {
                             start_line: Some(f.start_line),
                             start_column: Some(f.start_col),
@@ -671,43 +724,33 @@ pub fn render_sarif(
                 notifications.push(sarif_diagnostic_notification(diag, "note"));
             }
         }
-        if skipped_total > 0 {
-            let text = format!(
-                "Skipped scope ({skipped_total}): {}",
-                format_category_counts(&report.completeness.summary.skipped_scope)
-            );
-            notifications.push(SarifNotification {
-                descriptor: SarifDescriptorRef {
-                    id: "SKIPPED_SCOPE_SUMMARY",
-                },
-                level: "note",
-                message: SarifOwnedMessage { text },
-                locations: Vec::new(),
-                associated_rule: None,
-            });
-        }
-    } else if gap_total > 0 || skipped_total > 0 {
-        let mut parts = Vec::new();
-        if gap_total > 0 {
-            parts.push(format!(
-                "Precision-tier gaps ({gap_total}): {}",
-                format_category_counts(&report.completeness.summary.precision_gap)
-            ));
-        }
-        if skipped_total > 0 {
-            parts.push(format!(
-                "Skipped scope ({skipped_total}): {}",
-                format_category_counts(&report.completeness.summary.skipped_scope)
-            ));
-        }
+    } else if gap_total > 0 {
+        let text = format!(
+            "Precision-tier gaps ({gap_total}): {}",
+            format_category_counts(&report.completeness.summary.precision_gap)
+        );
         notifications.push(SarifNotification {
             descriptor: SarifDescriptorRef {
                 id: "PRECISION_TIER_GAP_SUMMARY",
             },
             level: "note",
-            message: SarifOwnedMessage {
-                text: parts.join("; "),
+            message: SarifOwnedMessage { text },
+            locations: Vec::new(),
+            associated_rule: None,
+        });
+    }
+
+    if skipped_total > 0 {
+        let text = format!(
+            "Skipped scope ({skipped_total}): {}",
+            format_category_counts(&report.completeness.summary.skipped_scope)
+        );
+        notifications.push(SarifNotification {
+            descriptor: SarifDescriptorRef {
+                id: "SKIPPED_SCOPE_SUMMARY",
             },
+            level: "note",
+            message: SarifOwnedMessage { text },
             locations: Vec::new(),
             associated_rule: None,
         });

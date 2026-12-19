@@ -85,34 +85,24 @@ fn sarif_reference_suite_determinism_and_output_file() {
     assert_eq!(j1.stdout, j4.stdout);
 
     let sarif: Value = serde_json::from_slice(&j1.stdout).unwrap();
-    assert_eq!(sarif["$schema"], SARIF_SCHEMA_URI);
-    assert_eq!(sarif["version"], "2.1.0");
+    assert_sarif_2_1_0_valid(&sarif);
     let run = &sarif["runs"][0];
     assert_eq!(run["tool"]["driver"]["name"], "octoscanner");
-    assert!(
-        !run["tool"]["driver"]["rules"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    let driver_rule_ids: BTreeSet<&str> = run["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    // Reference rules.yaml has 9 structural rules + 7 taint rules; only executed structural rules appear.
+    assert_eq!(driver_rule_ids.len(), 9);
+    assert!(!driver_rule_ids.contains("direct-taint"));
     assert_eq!(run["results"].as_array().unwrap().len(), 15);
     assert_eq!(run["invocations"][0]["executionSuccessful"], true);
 
     for result in run["results"].as_array().unwrap() {
-        assert!(result["ruleId"].is_string());
-        assert!(matches!(
-            result["level"].as_str(),
-            Some("error" | "warning" | "note" | "none")
-        ));
-        assert!(result["message"]["text"].is_string());
+        assert!(driver_rule_ids.contains(result["ruleId"].as_str().unwrap()));
         assert!(result.get("codeFlows").is_none());
-        let region = &result["locations"][0]["physicalLocation"]["region"];
-        assert!(region["startLine"].as_u64().unwrap() >= 1);
-        assert!(region["startColumn"].as_u64().unwrap() >= 1);
-        assert!(region["endLine"].as_u64().unwrap() >= 1);
-        assert!(region["endColumn"].as_u64().unwrap() >= 1);
-        assert!(region["byteOffset"].is_u64());
-        assert!(region["byteLength"].is_u64());
     }
 
     // Verify --output writes atomically to file and keeps stdout empty.
@@ -311,11 +301,13 @@ rules:
             >= 1
     );
 
-    // Invalid flag values fail closed with exit 2.
+    // Invalid flag values (including clock-overflowing timeouts) fail closed with exit 2.
     for args in [
         vec!["--file-timeout", "0"],
         vec!["--file-timeout", "nan"],
+        vec!["--file-timeout", "1e19"],
         vec!["--timeout", "-1"],
+        vec!["--timeout", "1e19"],
         vec!["--max-syntax-nodes", "0"],
     ] {
         let mut cmd = Command::new(bin());
@@ -326,6 +318,181 @@ rules:
         assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());
     }
+}
+
+fn assert_rfc3986_relative_uri(uri: &str) {
+    let bytes = uri.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            assert!(
+                i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit(),
+                "invalid percent-encoding in URI {uri:?}"
+            );
+            i += 3;
+        } else {
+            assert!(
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/'),
+                "unescaped character {:?} in URI {uri:?}",
+                b as char
+            );
+            i += 1;
+        }
+    }
+}
+
+fn assert_sarif_2_1_0_valid(sarif: &Value) {
+    assert_eq!(sarif["$schema"], SARIF_SCHEMA_URI);
+    assert_eq!(sarif["version"], "2.1.0");
+    let runs = sarif["runs"].as_array().expect("runs must be an array");
+    assert!(!runs.is_empty());
+
+    for run in runs {
+        let driver = &run["tool"]["driver"];
+        assert!(driver["name"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(driver["version"].is_string());
+
+        let mut rule_ids = BTreeSet::new();
+        for rule in driver["rules"].as_array().expect("driver.rules array") {
+            let id = rule["id"].as_str().expect("rule.id string");
+            assert!(!id.is_empty());
+            assert!(rule_ids.insert(id));
+            assert!(rule["shortDescription"]["text"].is_string());
+            assert!(matches!(
+                rule["defaultConfiguration"]["level"].as_str(),
+                Some("error" | "warning" | "note" | "none")
+            ));
+        }
+
+        for result in run["results"].as_array().expect("results array") {
+            let rid = result["ruleId"].as_str().expect("result.ruleId string");
+            assert!(rule_ids.contains(rid), "unknown ruleId {rid:?}");
+            assert!(matches!(
+                result["level"].as_str(),
+                Some("error" | "warning" | "note" | "none")
+            ));
+            assert!(result["message"]["text"].is_string());
+            let locs = result["locations"].as_array().expect("result.locations");
+            assert!(!locs.is_empty());
+            for loc in locs {
+                let phys = &loc["physicalLocation"];
+                let uri = phys["artifactLocation"]["uri"]
+                    .as_str()
+                    .expect("artifactLocation.uri string");
+                assert_rfc3986_relative_uri(uri);
+                let reg = &phys["region"];
+                let sl = reg["startLine"].as_u64().unwrap();
+                let sc = reg["startColumn"].as_u64().unwrap();
+                let el = reg["endLine"].as_u64().unwrap();
+                let ec = reg["endColumn"].as_u64().unwrap();
+                assert!(sl >= 1 && sc >= 1 && el >= sl);
+                assert!(el > sl || ec >= sc);
+                assert!(reg["byteOffset"].is_u64());
+                assert!(reg["byteLength"].is_u64());
+            }
+        }
+
+        for inv in run["invocations"].as_array().expect("invocations array") {
+            assert!(inv["executionSuccessful"].is_boolean());
+            for notif in inv["toolExecutionNotifications"]
+                .as_array()
+                .expect("toolExecutionNotifications array")
+            {
+                assert!(notif["message"]["text"].is_string());
+                assert!(matches!(
+                    notif["level"].as_str(),
+                    Some("error" | "warning" | "note" | "none")
+                ));
+                if let Some(locs) = notif.get("locations") {
+                    for loc in locs.as_array().expect("notification.locations array") {
+                        let phys = &loc["physicalLocation"];
+                        let uri = phys["artifactLocation"]["uri"]
+                            .as_str()
+                            .expect("notification uri string");
+                        assert_rfc3986_relative_uri(uri);
+                        assert!(phys["region"]["byteOffset"].is_u64());
+                        assert!(phys["region"]["byteLength"].is_u64());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sarif_uri_encoding_and_output_path_edge_cases() {
+    let dir = TempDir::new("uri_and_output");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: hit
+    languages: [python]
+    message: Hit
+    severity: WARNING
+    pattern: boom()
+"#,
+    );
+
+    // Filename with space, '#', and '%' must be RFC 3986 percent-encoded in SARIF URIs.
+    let weird = dir.write("sub dir/a #1 %2.py", "boom()\n");
+    let out_weird = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "sarif"])
+        .arg(dir.path().join("sub dir"))
+        .output()
+        .unwrap();
+    assert_eq!(out_weird.status.code(), Some(1));
+    let sarif: Value = serde_json::from_slice(&out_weird.stdout).unwrap();
+    assert_sarif_2_1_0_valid(&sarif);
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "a%20%231%20%252.py"
+    );
+
+    // --output /dev/null writes directly without creating temp files in /dev/.
+    #[cfg(unix)]
+    {
+        let out_null = Command::new(bin())
+            .args(["scan", "--rules"])
+            .arg(&rules)
+            .args(["--format", "sarif", "--output", "/dev/null"])
+            .arg(&weird)
+            .output()
+            .unwrap();
+        assert_eq!(out_null.status.code(), Some(1));
+        assert!(out_null.stdout.is_empty());
+        assert!(out_null.stderr.is_empty());
+    }
+
+    // --output pointing to a nonexistent parent directory fails closed with exit 2.
+    let bad_parent = dir.path().join("no_such_dir").join("report.sarif");
+    let out_bad_parent = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "sarif", "--output"])
+        .arg(&bad_parent)
+        .arg(&weird)
+        .output()
+        .unwrap();
+    assert_eq!(out_bad_parent.status.code(), Some(2));
+    assert!(out_bad_parent.stdout.is_empty());
+
+    // --output pointing to an existing directory fails closed with exit 2.
+    let out_is_dir = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "sarif", "--output"])
+        .arg(dir.path())
+        .arg(&weird)
+        .output()
+        .unwrap();
+    assert_eq!(out_is_dir.status.code(), Some(2));
+    assert!(out_is_dir.stdout.is_empty());
 }
 
 #[cfg(unix)]

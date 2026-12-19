@@ -188,6 +188,9 @@ impl<'a> RuleMatcher<'a> {
                             let mut joined = Vec::new();
                             for p in &prev {
                                 for h in &hits {
+                                    if !self.tick() {
+                                        return Vec::new();
+                                    }
                                     if p.span == h.span
                                         && let Some(env) = p.env.merge(self.ast, &h.env)
                                     {
@@ -218,6 +221,9 @@ impl<'a> RuleMatcher<'a> {
                     let mut next = Vec::new();
                     for m in &matches {
                         for ins in &inside_hits {
+                            if !self.tick() {
+                                return Vec::new();
+                            }
                             if ins.span.start <= m.span.start
                                 && m.span.end <= ins.span.end
                                 && let Some(env) = m.env.merge(self.ast, &ins.env)
@@ -242,11 +248,23 @@ impl<'a> RuleMatcher<'a> {
                     if self.aborted() {
                         return Vec::new();
                     }
-                    matches.retain(|m| {
-                        !neg_hits.iter().any(|neg| {
-                            neg.span == m.span && m.env.merge(self.ast, &neg.env).is_some()
-                        })
-                    });
+                    let mut retained = Vec::with_capacity(matches.len());
+                    for m in matches {
+                        let mut excluded = false;
+                        for neg in &neg_hits {
+                            if !self.tick() {
+                                return Vec::new();
+                            }
+                            if neg.span == m.span && m.env.merge(self.ast, &neg.env).is_some() {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                        if !excluded {
+                            retained.push(m);
+                        }
+                    }
+                    matches = retained;
                     if matches.is_empty() {
                         return matches;
                     }
@@ -296,7 +314,7 @@ impl<'a> RuleMatcher<'a> {
             let empty_env = BindingEnv::default();
             for idx in 0..self.ast.nodes.len() {
                 if !self.tick() {
-                    return Vec::new();
+                    break;
                 }
                 let src_id = AstNodeId(idx as u32);
                 let src_kind = self.ast.node(src_id).kind;
@@ -314,12 +332,15 @@ impl<'a> RuleMatcher<'a> {
                         env,
                     });
                 }
+                if self.aborted() {
+                    break;
+                }
             }
         } else {
             // Multi-statement sequence pattern: slide start position across every statement block.
-            for idx in 0..self.ast.nodes.len() {
+            'blocks: for idx in 0..self.ast.nodes.len() {
                 if !self.tick() {
-                    return Vec::new();
+                    break;
                 }
                 let block_id = AstNodeId(idx as u32);
                 if !self.ast.node(block_id).kind.is_block_scope() {
@@ -328,7 +349,7 @@ impl<'a> RuleMatcher<'a> {
                 let src_stmts = self.ast.child_ids(block_id);
                 for start_si in 0..src_stmts.len() {
                     if self.aborted() {
-                        return Vec::new();
+                        break 'blocks;
                     }
                     let start_byte = self.ast.node(src_stmts[start_si]).span.start;
                     let empty_env = BindingEnv::default();
@@ -345,6 +366,9 @@ impl<'a> RuleMatcher<'a> {
                             span: ByteSpan::new(start_byte, end_byte),
                             env,
                         });
+                    }
+                    if self.aborted() {
+                        break 'blocks;
                     }
                 }
             }
@@ -609,10 +633,13 @@ impl<'a> RuleMatcher<'a> {
                 let stmt_end = self.ast.node(stmt_id).span.end;
                 // Option 2: descend into nested blocks inside `stmt_id` (downward-only!).
                 let mut inner_blocks = Vec::new();
-                collect_descendant_blocks(self.ast, stmt_id, &mut inner_blocks);
+                self.collect_descendant_blocks(stmt_id, &mut inner_blocks);
+                if self.aborted() {
+                    return out;
+                }
                 for block_id in inner_blocks {
                     if self.aborted() {
-                        return Vec::new();
+                        break;
                     }
                     let inner_stmts = self.ast.child_ids(block_id);
                     if !inner_stmts.is_empty() {
@@ -656,16 +683,18 @@ impl<'a> RuleMatcher<'a> {
         }
         out
     }
-}
-
-/// Collects descendant `Block` nodes strictly inside `root_stmt` (never escaping upward).
-fn collect_descendant_blocks(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<AstNodeId>) {
-    for &child in ast.child_ids(node_id) {
-        let kind = ast.node(child).kind;
-        if kind == AstNodeKind::Block {
-            out.push(child);
-        } else {
-            collect_descendant_blocks(ast, child, out);
+    /// Collects descendant `Block` nodes strictly inside `root_stmt` (never escaping upward).
+    fn collect_descendant_blocks(&mut self, node_id: AstNodeId, out: &mut Vec<AstNodeId>) {
+        for &child in self.ast.child_ids(node_id) {
+            if !self.tick() {
+                return;
+            }
+            let kind = self.ast.node(child).kind;
+            if kind == AstNodeKind::Block {
+                out.push(child);
+            } else {
+                self.collect_descendant_blocks(child, out);
+            }
         }
     }
 }
@@ -763,6 +792,16 @@ pub fn match_file_with_control(
             output.cancelled = true;
             return output;
         }
+        // Retain findings already discovered before a timeout or match-state budget hit.
+        for hit in hits {
+            if seen.insert((meta.id, hit.span)) {
+                output.findings.push(StructuralMatch {
+                    rule_id: meta.id,
+                    file: file_id,
+                    span: hit.span,
+                });
+            }
+        }
         if matcher.timed_out {
             output.timed_out = true;
             output.incomplete.push(IncompleteSiteKey::new(
@@ -780,17 +819,6 @@ pub fn match_file_with_control(
                 IncompleteCode::MatchStateBudgetExceeded,
                 Some(meta.id),
             ));
-            continue;
-        }
-
-        for hit in hits {
-            if seen.insert((meta.id, hit.span)) {
-                output.findings.push(StructuralMatch {
-                    rule_id: meta.id,
-                    file: file_id,
-                    span: hit.span,
-                });
-            }
         }
     }
 
