@@ -19,6 +19,7 @@ rayon.workspace = true
 ignore.workspace = true
 globset.workspace = true
 rustc-hash.workspace = true
+ctrlc.workspace = true
 
 [dev-dependencies]
 serde.workspace = true

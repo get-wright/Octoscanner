@@ -1,9 +1,11 @@
 use octo_core::{
     ByteSpan, ExitCode, FileId, IncompleteClass, IncompleteCode, IncompleteCollector,
-    IncompleteSiteKey, JSON_SCHEMA_VERSION, RawFinding, ReportHeader, RuleId, Severity,
-    build_scan_report, classify_exit_code, render_human, render_json,
+    IncompleteSiteKey, JSON_SCHEMA_VERSION, RawFinding, RawTraceStep, ReportHeader, RuleDescriptor,
+    RuleId, SARIF_SCHEMA_URI, Severity, build_scan_report, classify_exit_code, render_human,
+    render_json, render_sarif,
 };
 use rustc_hash::FxHashMap;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 fn sample_header() -> ReportHeader {
@@ -13,6 +15,18 @@ fn sample_header() -> ReportHeader {
         tool_version: "0.1.0".to_string(),
         grammar_versions: grammars,
         rule_count: 2,
+        rules: vec![
+            RuleDescriptor {
+                id: "r-beta".to_string(),
+                short_description: "Beta rule".to_string(),
+                default_level: Severity::Warning,
+            },
+            RuleDescriptor {
+                id: "r-alpha".to_string(),
+                short_description: "Alpha rule".to_string(),
+                default_level: Severity::High,
+            },
+        ],
     }
 }
 
@@ -58,6 +72,7 @@ fn deduplicates_and_sorts_deterministically_independent_of_arrival_order() {
         file: FileId(1),
         rel_path: "b.py".to_string(),
         span: ByteSpan::new(0, 7),
+        trace: Vec::new(),
     };
     let f_a1 = RawFinding {
         rule_id: RuleId(1),
@@ -67,6 +82,7 @@ fn deduplicates_and_sorts_deterministically_independent_of_arrival_order() {
         file: FileId(0),
         rel_path: "a.py".to_string(),
         span: ByteSpan::new(8, 16),
+        trace: Vec::new(),
     };
     let f_a0 = RawFinding {
         rule_id: RuleId(0),
@@ -76,6 +92,7 @@ fn deduplicates_and_sorts_deterministically_independent_of_arrival_order() {
         file: FileId(0),
         rel_path: "a.py".to_string(),
         span: ByteSpan::new(0, 7),
+        trace: Vec::new(),
     };
 
     let mut c1 = IncompleteCollector::new();
@@ -250,6 +267,7 @@ fn exit_codes_honor_adr_0003() {
             file: FileId(0),
             rel_path: "a.py".to_string(),
             span: ByteSpan::new(0, 7),
+            trace: Vec::new(),
         }],
         vec![deg_col],
         &file_paths,
@@ -258,4 +276,221 @@ fn exit_codes_honor_adr_0003() {
     );
     assert_eq!(classify_exit_code(&with_finding, false), ExitCode::Findings);
     assert_eq!(classify_exit_code(&with_finding, true), ExitCode::Findings);
+}
+
+#[test]
+fn sarif_2_1_0_maps_rules_results_codeflows_and_completeness_notifications() {
+    let ReportMaps {
+        file_paths,
+        file_texts,
+        rule_names,
+    } = maps();
+
+    let f_with_trace = RawFinding {
+        rule_id: RuleId(0),
+        rule_name: "r-alpha".to_string(),
+        severity: Severity::Critical,
+        message: "Tainted flow".to_string(),
+        file: FileId(1),
+        rel_path: "b.py".to_string(),
+        span: ByteSpan::new(0, 7),
+        trace: vec![
+            RawTraceStep {
+                kind: "source".to_string(),
+                file: FileId(0),
+                rel_path: "a.py".to_string(),
+                span: ByteSpan::new(0, 7),
+                message: "Untrusted source".to_string(),
+            },
+            RawTraceStep {
+                kind: "sink".to_string(),
+                file: FileId(1),
+                rel_path: "b.py".to_string(),
+                span: ByteSpan::new(0, 7),
+                message: "Dangerous sink".to_string(),
+            },
+        ],
+    };
+    let f_structural = RawFinding {
+        rule_id: RuleId(1),
+        rule_name: "r-beta".to_string(),
+        severity: Severity::Low,
+        message: "Structural hit".to_string(),
+        file: FileId(0),
+        rel_path: "a.py".to_string(),
+        span: ByteSpan::new(8, 16),
+        trace: Vec::new(),
+    };
+
+    let mut collector = IncompleteCollector::new();
+    collector.record(IncompleteSiteKey::new(
+        FileId(0),
+        ByteSpan::new(2, 5),
+        IncompleteCode::SyntaxParseError,
+        None,
+    ));
+    collector.record(IncompleteSiteKey::new(
+        FileId(0),
+        ByteSpan::new(0, 7),
+        IncompleteCode::SourceReadError,
+        None,
+    ));
+    collector.record(IncompleteSiteKey::new(
+        FileId(1),
+        ByteSpan::new(0, 4),
+        IncompleteCode::UnsupportedLanguageConstruct,
+        None,
+    ));
+    collector.record(IncompleteSiteKey::new(
+        FileId(1),
+        ByteSpan::new(4, 7),
+        IncompleteCode::UnsupportedLanguageConstruct,
+        None,
+    ));
+    collector.record(IncompleteSiteKey::new(
+        FileId(1),
+        ByteSpan::new(0, 0),
+        IncompleteCode::ExcludedByIgnoreOrVendor,
+        None,
+    ));
+
+    let report = build_scan_report(
+        sample_header(),
+        vec![f_with_trace, f_structural],
+        vec![collector],
+        &file_paths,
+        &file_texts,
+        &rule_names,
+    );
+
+    let mut compact_bytes = Vec::new();
+    render_sarif(&report, false, &mut compact_bytes).unwrap();
+    let sarif: Value = serde_json::from_slice(&compact_bytes).unwrap();
+
+    assert_eq!(sarif["$schema"], SARIF_SCHEMA_URI);
+    assert_eq!(sarif["version"], "2.1.0");
+
+    let run = &sarif["runs"][0];
+    assert_eq!(run["tool"]["driver"]["name"], "octoscanner");
+    assert_eq!(run["tool"]["driver"]["version"], "0.1.0");
+
+    let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    // Rules must be sorted deterministically by id.
+    assert_eq!(rules[0]["id"], "r-alpha");
+    assert_eq!(rules[0]["shortDescription"]["text"], "Alpha rule");
+    assert_eq!(rules[0]["defaultConfiguration"]["level"], "error");
+    assert_eq!(rules[1]["id"], "r-beta");
+    assert_eq!(rules[1]["shortDescription"]["text"], "Beta rule");
+    assert_eq!(rules[1]["defaultConfiguration"]["level"], "warning");
+
+    let results = run["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+
+    // First sorted result is a.py (structural, no codeFlows, LOW -> "note").
+    assert_eq!(results[0]["ruleId"], "r-beta");
+    assert_eq!(results[0]["level"], "note");
+    assert_eq!(results[0]["message"]["text"], "Structural hit");
+    assert!(results[0].get("codeFlows").is_none());
+    let r0_region = &results[0]["locations"][0]["physicalLocation"]["region"];
+    assert_eq!(r0_region["startLine"], 2);
+    assert_eq!(r0_region["startColumn"], 1);
+    assert_eq!(r0_region["endLine"], 2);
+    assert_eq!(r0_region["endColumn"], 9);
+    assert_eq!(r0_region["byteOffset"], 8);
+    assert_eq!(r0_region["byteLength"], 8);
+
+    // Second sorted result is b.py (with trace -> codeFlows, CRITICAL -> "error").
+    assert_eq!(results[1]["ruleId"], "r-alpha");
+    assert_eq!(results[1]["level"], "error");
+    let tf_locs = results[1]["codeFlows"][0]["threadFlows"][0]["locations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tf_locs.len(), 2);
+    assert_eq!(tf_locs[0]["kinds"][0], "source");
+    assert_eq!(
+        tf_locs[0]["location"]["physicalLocation"]["artifactLocation"]["uri"],
+        "a.py"
+    );
+    assert_eq!(
+        tf_locs[0]["location"]["message"]["text"],
+        "Untrusted source"
+    );
+    assert_eq!(tf_locs[1]["kinds"][0], "sink");
+    assert_eq!(
+        tf_locs[1]["location"]["physicalLocation"]["artifactLocation"]["uri"],
+        "b.py"
+    );
+
+    // Invocations: 2 individual degradations + 1 grouped summary note when compact.
+    let inv = &run["invocations"][0];
+    assert_eq!(inv["executionSuccessful"], false);
+    let notifs = inv["toolExecutionNotifications"].as_array().unwrap();
+    assert_eq!(notifs.len(), 3);
+    assert_eq!(notifs[0]["descriptor"]["id"], "SOURCE_READ_ERROR");
+    assert_eq!(notifs[0]["level"], "error");
+    assert_eq!(
+        notifs[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "a.py"
+    );
+    assert_eq!(notifs[1]["descriptor"]["id"], "SYNTAX_PARSE_ERROR");
+    assert_eq!(notifs[1]["level"], "warning");
+    assert_eq!(notifs[2]["descriptor"]["id"], "PRECISION_TIER_GAP_SUMMARY");
+    assert_eq!(notifs[2]["level"], "note");
+    assert!(
+        notifs[2]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("UNSUPPORTED_LANGUAGE_CONSTRUCT=2")
+    );
+    assert!(
+        notifs[2]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("EXCLUDED_BY_IGNORE_OR_VENDOR=1")
+    );
+
+    // Verbose mode expands individual precision-tier gap notifications.
+    let mut verbose_bytes = Vec::new();
+    render_sarif(&report, true, &mut verbose_bytes).unwrap();
+    let verbose: Value = serde_json::from_slice(&verbose_bytes).unwrap();
+    let vnotifs = verbose["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap();
+    // 2 degradation + 2 individual precision gaps + 1 skipped-scope summary.
+    assert_eq!(vnotifs.len(), 5);
+    assert_eq!(
+        vnotifs[2]["descriptor"]["id"],
+        "UNSUPPORTED_LANGUAGE_CONSTRUCT"
+    );
+    assert_eq!(vnotifs[2]["level"], "note");
+    assert_eq!(
+        vnotifs[3]["descriptor"]["id"],
+        "UNSUPPORTED_LANGUAGE_CONSTRUCT"
+    );
+    assert_eq!(vnotifs[4]["descriptor"]["id"], "SKIPPED_SCOPE_SUMMARY");
+
+    // Clean report reports executionSuccessful: true and zero notifications.
+    let clean = build_scan_report(
+        sample_header(),
+        vec![],
+        vec![],
+        &file_paths,
+        &file_texts,
+        &rule_names,
+    );
+    let mut clean_bytes = Vec::new();
+    render_sarif(&clean, false, &mut clean_bytes).unwrap();
+    let clean_sarif: Value = serde_json::from_slice(&clean_bytes).unwrap();
+    assert_eq!(
+        clean_sarif["runs"][0]["invocations"][0]["executionSuccessful"],
+        true
+    );
+    assert_eq!(
+        clean_sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }

@@ -37,9 +37,12 @@ enum Command {
         /// Target files or directories to scan (defaults to `.`).
         #[arg(default_value = ".")]
         paths: Vec<PathBuf>,
-        /// Output format (`text` or `json`).
+        /// Output format (`text`, `json`, or `sarif`).
         #[arg(long = "format", value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        /// Write report output atomically to a file instead of stdout.
+        #[arg(long = "output")]
+        output: Option<PathBuf>,
         /// Number of parallel worker threads (defaults to logical CPU count).
         #[arg(long = "jobs")]
         jobs: Option<usize>,
@@ -55,12 +58,30 @@ enum Command {
         /// Include test directories/files (`testdata`, `*_test.go`) excluded by default.
         #[arg(long = "include-tests")]
         include_tests: bool,
-        /// Print full site-deduplicated incomplete-analysis details in text output.
+        /// Print full site-deduplicated incomplete-analysis details in text and SARIF output.
         #[arg(long = "verbose-incomplete")]
         verbose_incomplete: bool,
         /// Exit with code 3 on any incomplete-analysis event (including routine precision-tier gaps).
         #[arg(long = "strict-complete")]
         strict_complete: bool,
+        /// Maximum source file size in bytes before skipping with `FILE_SIZE_LIMIT_EXCEEDED`.
+        #[arg(long = "max-file-bytes", default_value_t = 2_097_152)]
+        max_file_bytes: u64,
+        /// Maximum AST nesting depth allowed during lowering.
+        #[arg(long = "max-syntax-depth", default_value_t = 256)]
+        max_syntax_depth: u32,
+        /// Maximum lowered AST nodes allowed per file.
+        #[arg(long = "max-syntax-nodes", default_value_t = 250_000)]
+        max_syntax_nodes: u32,
+        /// Maximum matcher backtracking states allowed per `(file, rule)`.
+        #[arg(long = "max-match-states", default_value_t = 200_000)]
+        max_match_states: u64,
+        /// Per-file soft timeout in seconds (supports fractional values).
+        #[arg(long = "file-timeout", default_value_t = 30.0)]
+        file_timeout: f64,
+        /// Optional overall scan timeout in seconds (supports fractional values).
+        #[arg(long = "timeout")]
+        timeout: Option<f64>,
     },
 }
 
@@ -72,6 +93,7 @@ fn main() -> ExitCode {
             rules,
             paths,
             format,
+            output,
             jobs,
             include,
             exclude,
@@ -79,6 +101,12 @@ fn main() -> ExitCode {
             include_tests,
             verbose_incomplete,
             strict_complete,
+            max_file_bytes,
+            max_syntax_depth,
+            max_syntax_nodes,
+            max_match_states,
+            file_timeout,
+            timeout,
         } => {
             let host = LanguageRegistry::new();
             // Fail closed: compile all rules atomically before discovering or reading any target source file.
@@ -91,6 +119,7 @@ fn main() -> ExitCode {
             let config = ScanConfig {
                 paths,
                 format,
+                output,
                 jobs: jobs.unwrap_or(default_jobs),
                 include,
                 exclude,
@@ -98,6 +127,12 @@ fn main() -> ExitCode {
                 include_tests,
                 verbose_incomplete,
                 strict_complete,
+                max_file_bytes,
+                max_syntax_depth,
+                max_syntax_nodes,
+                max_match_states,
+                file_timeout,
+                timeout,
             };
             run_scan(config, compiled, &host)
         }

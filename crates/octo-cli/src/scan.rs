@@ -3,30 +3,36 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use octo_core::{
     ByteSpan, FileId, IncompleteCode, IncompleteCollector, IncompleteSiteKey, LanguageId,
-    RawFinding, ReportHeader, RuleId, build_scan_report, classify_exit_code, render_human,
-    render_json,
+    RawFinding, ReportHeader, RuleDescriptor, RuleId, build_scan_report, classify_exit_code,
+    render_human, render_json, render_sarif,
 };
-use octo_lang::{LanguageRegistry, parse_and_lower_file};
-use octo_match::{CompiledRuleSet, MatchLimits, match_file};
+use octo_lang::{LanguageRegistry, ParseLimits, parse_and_lower_file_with_limits};
+use octo_match::{CompiledRuleSet, MatchLimits, match_file_with_control};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub enum OutputFormat {
     Text,
     Json,
+    Sarif,
 }
 
 #[derive(Debug)]
 pub struct ScanConfig {
     pub paths: Vec<PathBuf>,
     pub format: OutputFormat,
+    pub output: Option<PathBuf>,
     pub jobs: usize,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -34,6 +40,12 @@ pub struct ScanConfig {
     pub include_tests: bool,
     pub verbose_incomplete: bool,
     pub strict_complete: bool,
+    pub max_file_bytes: u64,
+    pub max_syntax_depth: u32,
+    pub max_syntax_nodes: u32,
+    pub max_match_states: u64,
+    pub file_timeout: f64,
+    pub timeout: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +65,7 @@ struct WorkerResult {
     findings: Vec<RawFinding>,
     incomplete: IncompleteCollector,
     finding_texts: Vec<(FileId, Arc<str>)>,
+    cancelled: bool,
 }
 
 impl WorkerResult {
@@ -61,6 +74,7 @@ impl WorkerResult {
             findings: Vec::new(),
             incomplete: IncompleteCollector::new(),
             finding_texts: Vec::new(),
+            cancelled: false,
         }
     }
 
@@ -68,8 +82,84 @@ impl WorkerResult {
         self.findings.extend(other.findings);
         self.incomplete.merge(other.incomplete);
         self.finding_texts.extend(other.finding_texts);
+        self.cancelled |= other.cancelled;
         self
     }
+}
+
+fn parse_positive_timeout(secs: f64, flag: &str) -> Result<Duration, String> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(format!(
+            "{flag} must be a positive finite number of seconds"
+        ));
+    }
+    Duration::try_from_secs_f64(secs).map_err(|err| format!("invalid value for {flag}: {err}"))
+}
+
+fn install_cancel_handler() -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = Arc::clone(&cancel);
+    if let Err(err) = ctrlc::set_handler(move || {
+        cancel_cb.store(true, Ordering::Relaxed);
+    }) {
+        eprintln!("warning: failed to install signal cancellation handler: {err}");
+    }
+    cancel
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Ok(None);
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Ok(None);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn write_output_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "report".to_string());
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.octoscanner-{pid}-{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let res = tmp_file
+        .write_all(data)
+        .and_then(|()| tmp_file.flush())
+        .and_then(|()| {
+            drop(tmp_file);
+            fs::rename(&tmp_path, path)
+        });
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 pub fn run_scan(
@@ -81,6 +171,27 @@ pub fn run_scan(
         eprintln!("error: --jobs must be at least 1");
         return ExitCode::from(2);
     }
+    if config.max_syntax_nodes == 0 {
+        eprintln!("error: --max-syntax-nodes must be at least 1");
+        return ExitCode::from(2);
+    }
+    let file_timeout = match parse_positive_timeout(config.file_timeout, "--file-timeout") {
+        Ok(d) => d,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let scan_deadline = match config.timeout {
+        Some(secs) => match parse_positive_timeout(secs, "--timeout") {
+            Ok(d) => Some(Instant::now() + d),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
 
     let include_set = match build_glob_set(&config.include, "--include") {
         Ok(set) => set,
@@ -97,6 +208,8 @@ pub fn run_scan(
         }
     };
 
+    let cancel = install_cancel_handler();
+
     let discovery = match discover_targets(
         &config.paths,
         compiled.active_languages(),
@@ -112,6 +225,11 @@ pub fn run_scan(
         }
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        eprintln!("cancelled: scan interrupted by signal");
+        return ExitCode::from(130);
+    }
+
     let pool = match rayon::ThreadPoolBuilder::new()
         .num_threads(config.jobs)
         .build()
@@ -124,13 +242,23 @@ pub fn run_scan(
     };
 
     let rule_meta: Vec<_> = compiled.rules().to_vec();
+    let rule_descriptors: Vec<RuleDescriptor> = rule_meta
+        .iter()
+        .map(|r| RuleDescriptor {
+            id: r.rule_id.clone(),
+            short_description: r.message.clone(),
+            default_level: r.severity,
+        })
+        .collect();
     let rule_names: FxHashMap<RuleId, String> = rule_meta
         .iter()
         .map(|r| (r.id, r.rule_id.clone()))
         .collect();
     let rule_meta_map: FxHashMap<RuleId, _> = rule_meta.into_iter().map(|r| (r.id, r)).collect();
 
-    let limits = MatchLimits::default();
+    let match_limits = MatchLimits {
+        max_states: config.max_match_states,
+    };
 
     let mut file_paths: FxHashMap<FileId, String> = discovery
         .targets
@@ -157,8 +285,31 @@ pub fn run_scan(
             .targets
             .par_iter()
             .fold(WorkerResult::new, |mut acc, target| {
-                let text = match fs::read_to_string(&target.abs_path) {
-                    Ok(content) => Arc::<str>::from(content),
+                if cancel.load(Ordering::Relaxed) {
+                    acc.cancelled = true;
+                    return acc;
+                }
+                if scan_deadline.is_some_and(|d| Instant::now() >= d) {
+                    acc.incomplete.record(IncompleteSiteKey::new(
+                        target.file_id,
+                        ByteSpan::new(0, 0),
+                        IncompleteCode::ScanTimeoutExceeded,
+                        None,
+                    ));
+                    return acc;
+                }
+
+                let content = match read_bounded_utf8(&target.abs_path, config.max_file_bytes) {
+                    Ok(Some(content)) => content,
+                    Ok(None) => {
+                        acc.incomplete.record(IncompleteSiteKey::new(
+                            target.file_id,
+                            ByteSpan::new(0, 0),
+                            IncompleteCode::FileSizeLimitExceeded,
+                            None,
+                        ));
+                        return acc;
+                    }
                     Err(_err) => {
                         acc.incomplete.record(IncompleteSiteKey::new(
                             target.file_id,
@@ -169,13 +320,59 @@ pub fn run_scan(
                         return acc;
                     }
                 };
+                let text = Arc::<str>::from(content);
 
-                let lowered =
-                    parse_and_lower_file(target.file_id, target.language, Arc::clone(&text));
-                acc.incomplete.extend(lowered.incomplete);
+                let own_deadline = Instant::now() + file_timeout;
+                let (effective_deadline, bounded_by_scan) = match scan_deadline {
+                    Some(sd) if sd <= own_deadline => (sd, true),
+                    _ => (own_deadline, false),
+                };
 
-                let match_out = match_file(&compiled, &lowered.ast, target.file_id, &limits);
-                acc.incomplete.extend(match_out.incomplete);
+                let parse_limits = ParseLimits {
+                    max_syntax_depth: config.max_syntax_depth,
+                    max_syntax_nodes: config.max_syntax_nodes,
+                    deadline: Some(effective_deadline),
+                    cancel: Some(cancel.as_ref()),
+                };
+
+                let lowered = parse_and_lower_file_with_limits(
+                    target.file_id,
+                    target.language,
+                    Arc::clone(&text),
+                    &parse_limits,
+                );
+                if lowered.cancelled || cancel.load(Ordering::Relaxed) {
+                    acc.cancelled = true;
+                    return acc;
+                }
+                for mut site in lowered.incomplete {
+                    if bounded_by_scan && site.code == IncompleteCode::FileTimeoutExceeded {
+                        site.code = IncompleteCode::ScanTimeoutExceeded;
+                    }
+                    acc.incomplete.record(site);
+                }
+                if lowered.timed_out {
+                    return acc;
+                }
+
+                let match_out = match_file_with_control(
+                    &compiled,
+                    &lowered.ast,
+                    target.file_id,
+                    &match_limits,
+                    Some(effective_deadline),
+                    Some(cancel.as_ref()),
+                );
+                if match_out.cancelled || cancel.load(Ordering::Relaxed) {
+                    acc.cancelled = true;
+                    return acc;
+                }
+                for mut site in match_out.incomplete {
+                    if bounded_by_scan && site.code == IncompleteCode::FileTimeoutExceeded {
+                        site.code = IncompleteCode::ScanTimeoutExceeded;
+                    }
+                    acc.incomplete.record(site);
+                }
 
                 // Drop lowered AST immediately after matching to bound batch RSS.
                 drop(lowered.ast);
@@ -192,6 +389,7 @@ pub fn run_scan(
                                 file: m.file,
                                 rel_path: target.rel_path.clone(),
                                 span: m.span,
+                                trace: Vec::new(),
                             });
                         }
                     }
@@ -202,6 +400,11 @@ pub fn run_scan(
             .reduce(WorkerResult::new, WorkerResult::merge)
     });
 
+    if worker_result.cancelled || cancel.load(Ordering::Relaxed) {
+        eprintln!("cancelled: scan interrupted by signal");
+        return ExitCode::from(130);
+    }
+
     let mut grammar_versions = BTreeMap::new();
     for &lang in compiled.active_languages() {
         grammar_versions.insert(lang.as_tag().to_string(), host.grammar_abi_version(lang));
@@ -211,6 +414,7 @@ pub fn run_scan(
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         grammar_versions,
         rule_count: compiled.rule_count(),
+        rules: rule_descriptors,
     };
 
     let text_store: FxHashMap<FileId, Arc<str>> = worker_result.finding_texts.into_iter().collect();
@@ -228,14 +432,32 @@ pub fn run_scan(
         &rule_names,
     );
 
-    let stdout = io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    let write_res = match config.format {
-        OutputFormat::Text => render_human(&report, config.verbose_incomplete, &mut writer),
-        OutputFormat::Json => render_json(&report, &mut writer),
+    let mut rendered = Vec::new();
+    let render_res = match config.format {
+        OutputFormat::Text => render_human(&report, config.verbose_incomplete, &mut rendered),
+        OutputFormat::Json => render_json(&report, &mut rendered),
+        OutputFormat::Sarif => render_sarif(&report, config.verbose_incomplete, &mut rendered),
+    };
+    if let Err(err) = render_res {
+        eprintln!("error: failed to render scan output: {err}");
+        return ExitCode::from(2);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        eprintln!("cancelled: scan interrupted by signal");
+        return ExitCode::from(130);
+    }
+
+    let write_res = match &config.output {
+        Some(path) => write_output_atomic(path, &rendered),
+        None => {
+            let stdout = io::stdout();
+            let mut handle = stdout.lock();
+            handle.write_all(&rendered).and_then(|()| handle.flush())
+        }
     };
 
-    if let Err(err) = write_res.and_then(|()| writer.flush()) {
+    if let Err(err) = write_res {
         eprintln!("error: failed to write scan output: {err}");
         return ExitCode::from(2);
     }

@@ -41,3 +41,4 @@ clap = { version = "4.6.10", features = ["derive"] }
 rayon = "1.12"
 ignore = "0.4.35"
 globset = "0.4"
+ctrlc = { version = "3.5.4", features = ["termination"] }

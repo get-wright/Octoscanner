@@ -1,0 +1,426 @@
+use octo_core::SARIF_SCHEMA_URI;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_octoscanner")
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "octoscanner_sarif_limits_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.0.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn sarif_reference_suite_determinism_and_output_file() {
+    let root = workspace_root();
+    let ref_base = root.join("tests/conformance/reference");
+    let ref_rules = ref_base.join("rules.yaml");
+    let dir = TempDir::new("ref_sarif");
+    let out_path = dir.path().join("report.sarif");
+
+    let j1 = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&ref_rules)
+        .args(["--format", "sarif", "--jobs", "1"])
+        .arg(&ref_base)
+        .output()
+        .unwrap();
+    let j4 = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&ref_rules)
+        .args(["--format", "sarif", "--jobs", "4"])
+        .arg(&ref_base)
+        .output()
+        .unwrap();
+
+    assert_eq!(j1.status.code(), Some(1));
+    assert_eq!(j4.status.code(), Some(1));
+    assert!(j1.stderr.is_empty());
+    assert!(j4.stderr.is_empty());
+    assert_eq!(j1.stdout, j4.stdout);
+
+    let sarif: Value = serde_json::from_slice(&j1.stdout).unwrap();
+    assert_eq!(sarif["$schema"], SARIF_SCHEMA_URI);
+    assert_eq!(sarif["version"], "2.1.0");
+    let run = &sarif["runs"][0];
+    assert_eq!(run["tool"]["driver"]["name"], "octoscanner");
+    assert!(
+        !run["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(run["results"].as_array().unwrap().len(), 15);
+    assert_eq!(run["invocations"][0]["executionSuccessful"], true);
+
+    for result in run["results"].as_array().unwrap() {
+        assert!(result["ruleId"].is_string());
+        assert!(matches!(
+            result["level"].as_str(),
+            Some("error" | "warning" | "note" | "none")
+        ));
+        assert!(result["message"]["text"].is_string());
+        assert!(result.get("codeFlows").is_none());
+        let region = &result["locations"][0]["physicalLocation"]["region"];
+        assert!(region["startLine"].as_u64().unwrap() >= 1);
+        assert!(region["startColumn"].as_u64().unwrap() >= 1);
+        assert!(region["endLine"].as_u64().unwrap() >= 1);
+        assert!(region["endColumn"].as_u64().unwrap() >= 1);
+        assert!(region["byteOffset"].is_u64());
+        assert!(region["byteLength"].is_u64());
+    }
+
+    // Verify --output writes atomically to file and keeps stdout empty.
+    let to_file = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&ref_rules)
+        .args(["--format", "sarif", "--output"])
+        .arg(&out_path)
+        .arg(&ref_base)
+        .output()
+        .unwrap();
+    assert_eq!(to_file.status.code(), Some(1));
+    assert!(to_file.stdout.is_empty());
+    assert!(to_file.stderr.is_empty());
+    let written = fs::read(&out_path).unwrap();
+    assert_eq!(written, j1.stdout);
+}
+
+#[test]
+fn enforces_file_size_depth_node_and_match_state_limits() {
+    let dir = TempDir::new("resource_limits");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: hit
+    languages: [python]
+    message: Hit
+    severity: WARNING
+    pattern: boom()
+"#,
+    );
+
+    // 1. --max-file-bytes skips oversized file with exit 3 when zero findings exist.
+    let big = dir.write("big.py", "x = 12345678901234567890\n");
+    let out_big = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "sarif", "--max-file-bytes", "10"])
+        .arg(&big)
+        .output()
+        .unwrap();
+    assert_eq!(out_big.status.code(), Some(3));
+    let val_big: Value = serde_json::from_slice(&out_big.stdout).unwrap();
+    assert_eq!(
+        val_big["runs"][0]["invocations"][0]["executionSuccessful"],
+        false
+    );
+    assert_eq!(
+        val_big["runs"][0]["invocations"][0]["toolExecutionNotifications"][0]["descriptor"]["id"],
+        "FILE_SIZE_LIMIT_EXCEEDED"
+    );
+
+    // 2. --max-syntax-depth emits SYNTAX_DEPTH_LIMIT_EXCEEDED and retains shallow findings.
+    let nested_only = dir.write("nested_clean.py", "x = (((((((1)))))))\n");
+    let out_depth_clean = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--max-syntax-depth", "3"])
+        .arg(&nested_only)
+        .output()
+        .unwrap();
+    assert_eq!(out_depth_clean.status.code(), Some(3));
+    let val_depth_clean: Value = serde_json::from_slice(&out_depth_clean.stdout).unwrap();
+    assert!(
+        val_depth_clean["completeness"]["summary"]["degradation"]["SYNTAX_DEPTH_LIMIT_EXCEEDED"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    let nested_with_hit = dir.write("nested_hit.py", "boom()\nx = (((((((1)))))))\n");
+    let out_depth_hit = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--max-syntax-depth", "3"])
+        .arg(&nested_with_hit)
+        .output()
+        .unwrap();
+    assert_eq!(out_depth_hit.status.code(), Some(1));
+    let val_depth_hit: Value = serde_json::from_slice(&out_depth_hit.stdout).unwrap();
+    assert_eq!(val_depth_hit["findings"].as_array().unwrap().len(), 1);
+    assert!(
+        val_depth_hit["completeness"]["summary"]["degradation"]["SYNTAX_DEPTH_LIMIT_EXCEEDED"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    // 3. --max-syntax-nodes emits SYNTAX_NODE_BUDGET_EXCEEDED and retains already-lowered findings.
+    let many_nodes = dir.write(
+        "nodes.py",
+        "boom()\na = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n",
+    );
+    let out_nodes = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--max-syntax-nodes", "6"])
+        .arg(&many_nodes)
+        .output()
+        .unwrap();
+    assert_eq!(out_nodes.status.code(), Some(1));
+    let val_nodes: Value = serde_json::from_slice(&out_nodes.stdout).unwrap();
+    assert_eq!(val_nodes["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        val_nodes["completeness"]["summary"]["degradation"]["SYNTAX_NODE_BUDGET_EXCEEDED"],
+        1
+    );
+
+    let many_nodes_clean = dir.write("nodes_clean.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n");
+    let out_nodes_clean = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--max-syntax-nodes", "5"])
+        .arg(&many_nodes_clean)
+        .output()
+        .unwrap();
+    assert_eq!(out_nodes_clean.status.code(), Some(3));
+    let val_nodes_clean: Value = serde_json::from_slice(&out_nodes_clean.stdout).unwrap();
+    assert_eq!(
+        val_nodes_clean["completeness"]["summary"]["degradation"]["SYNTAX_NODE_BUDGET_EXCEEDED"],
+        1
+    );
+
+    // 4. --max-match-states emits MATCH_STATE_BUDGET_EXCEEDED and exits 3 when zero findings.
+    let out_states = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--max-match-states", "3"])
+        .arg(&many_nodes_clean)
+        .output()
+        .unwrap();
+    assert_eq!(out_states.status.code(), Some(3));
+    let val_states: Value = serde_json::from_slice(&out_states.stdout).unwrap();
+    assert_eq!(
+        val_states["completeness"]["summary"]["degradation"]["MATCH_STATE_BUDGET_EXCEEDED"],
+        1
+    );
+}
+
+#[test]
+fn enforces_file_and_scan_timeouts_and_rejects_invalid_limit_flags() {
+    let dir = TempDir::new("timeouts");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: hit
+    languages: [python]
+    message: Hit
+    severity: WARNING
+    pattern: boom()
+"#,
+    );
+
+    // Generate a moderately large file so per-file timeout fires reliably under a tiny budget.
+    let mut big_src = String::new();
+    for i in 0..4000 {
+        big_src.push_str(&format!("x_{i} = {i}\n"));
+    }
+    let slow_file = dir.write("slow.py", &big_src);
+
+    let out_file_to = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--file-timeout", "0.000001"])
+        .arg(&slow_file)
+        .output()
+        .unwrap();
+    assert_eq!(out_file_to.status.code(), Some(3));
+    let val_file_to: Value = serde_json::from_slice(&out_file_to.stdout).unwrap();
+    assert_eq!(
+        val_file_to["completeness"]["summary"]["degradation"]["FILE_TIMEOUT_EXCEEDED"],
+        1
+    );
+
+    // Overall --timeout emits SCAN_TIMEOUT_EXCEEDED across many files.
+    let multi_dir = dir.path().join("many");
+    fs::create_dir_all(&multi_dir).unwrap();
+    for i in 0..50 {
+        dir.write(&format!("many/f_{i:02}.py"), &big_src);
+    }
+    let out_scan_to = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--jobs", "1", "--timeout", "0.000001"])
+        .arg(&multi_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out_scan_to.status.code(), Some(3));
+    let val_scan_to: Value = serde_json::from_slice(&out_scan_to.stdout).unwrap();
+    assert!(
+        val_scan_to["completeness"]["summary"]["degradation"]["SCAN_TIMEOUT_EXCEEDED"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    // Invalid flag values fail closed with exit 2.
+    for args in [
+        vec!["--file-timeout", "0"],
+        vec!["--file-timeout", "nan"],
+        vec!["--timeout", "-1"],
+        vec!["--max-syntax-nodes", "0"],
+    ] {
+        let mut cmd = Command::new(bin());
+        cmd.args(["scan", "--rules"]).arg(&rules);
+        cmd.args(args);
+        cmd.arg(&slow_file);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_cancels_cleanly_without_partial_stdout_or_output_file() {
+    let dir = TempDir::new("sigterm");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: slow-seq
+    languages: [python]
+    message: Slow sequence
+    severity: WARNING
+    patterns:
+      - pattern: |
+          a()
+          ...
+          b()
+          ...
+          c()
+"#,
+    );
+
+    // Build a workload that keeps the scanner busy long enough (>1s) to receive SIGTERM mid-scan.
+    let mut workload = String::new();
+    for _ in 0..120 {
+        workload.push_str("a()\nb()\nc()\n");
+    }
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    for i in 0..120 {
+        dir.write(&format!("src/mod_{i:03}.py"), &workload);
+    }
+
+    let out_file = dir.path().join("out.sarif");
+    let child = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args([
+            "--format",
+            "sarif",
+            "--jobs",
+            "2",
+            "--max-match-states",
+            "50000000",
+            "--output",
+        ])
+        .arg(&out_file)
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Give the process a short moment to enter scanning before delivering SIGTERM.
+    std::thread::sleep(Duration::from_millis(50));
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(kill_status.success());
+
+    let start = Instant::now();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "process did not exit promptly after SIGTERM"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "expected cancellation exit code 130 after SIGTERM, got {:?}, stderr={:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout on SIGTERM cancellation, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !out_file.exists(),
+        "cancelled scan must not create --output file"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cancelled"),
+        "expected cancellation message on stderr, got: {stderr:?}"
+    );
+
+    // Confirm no leftover temp files exist next to out_file.
+    let leftover: BTreeSet<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+}

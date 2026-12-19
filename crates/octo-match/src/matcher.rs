@@ -4,6 +4,8 @@ use octo_core::{
     NormalizedAst, ParsedPattern, PatternHoleKind, RuleId,
 };
 use rustc_hash::FxHashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Resource limits enforced per `(file, rule)` during structural matching.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -33,6 +35,8 @@ pub struct StructuralMatch {
 pub struct FileMatchOutput {
     pub findings: Vec<StructuralMatch>,
     pub incomplete: Vec<IncompleteSiteKey>,
+    pub cancelled: bool,
+    pub timed_out: bool,
 }
 
 /// Metavariable binding environment stored as a compact slice of `(hole_name, AstNodeId)` pairs.
@@ -89,33 +93,61 @@ struct RuleMatcher<'a> {
     max_states: u64,
     states_used: u64,
     budget_exceeded: bool,
+    deadline: Option<Instant>,
+    cancel: Option<&'a AtomicBool>,
+    timed_out: bool,
+    cancelled: bool,
 }
 
 impl<'a> RuleMatcher<'a> {
-    fn new(ast: &'a NormalizedAst, max_states: u64) -> Self {
+    fn new(
+        ast: &'a NormalizedAst,
+        max_states: u64,
+        deadline: Option<Instant>,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
         Self {
             ast,
             max_states,
             states_used: 0,
             budget_exceeded: false,
+            deadline,
+            cancel,
+            timed_out: false,
+            cancelled: false,
         }
     }
 
     #[inline]
+    fn aborted(&self) -> bool {
+        self.budget_exceeded || self.timed_out || self.cancelled
+    }
+
+    #[inline]
     fn tick(&mut self) -> bool {
-        if self.budget_exceeded {
+        if self.aborted() {
             return false;
         }
         if self.states_used >= self.max_states {
             self.budget_exceeded = true;
             return false;
         }
+        if (self.states_used & 0xFF) == 0 {
+            if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                self.cancelled = true;
+                return false;
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.timed_out = true;
+                return false;
+            }
+        }
         self.states_used += 1;
         true
     }
 
     fn eval_formula(&mut self, formula: &CompiledFormula) -> Vec<MatchHit> {
-        if self.budget_exceeded {
+        if self.aborted() {
             return Vec::new();
         }
         match formula {
@@ -128,7 +160,7 @@ impl<'a> RuleMatcher<'a> {
             CompiledFormula::Either { alternatives } => {
                 let mut out = Vec::new();
                 for alt in alternatives {
-                    if self.budget_exceeded {
+                    if self.aborted() {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
@@ -147,7 +179,7 @@ impl<'a> RuleMatcher<'a> {
                 // 1. Positive terms joined by exact span equality and compatible bindings.
                 for pos in positives {
                     let hits = self.eval_formula(pos);
-                    if self.budget_exceeded {
+                    if self.aborted() {
                         return Vec::new();
                     }
                     current = Some(match current {
@@ -180,7 +212,7 @@ impl<'a> RuleMatcher<'a> {
                         return Vec::new();
                     };
                     let inside_hits = self.match_pattern(pat);
-                    if self.budget_exceeded {
+                    if self.aborted() {
                         return Vec::new();
                     }
                     let mut next = Vec::new();
@@ -207,7 +239,7 @@ impl<'a> RuleMatcher<'a> {
                         continue;
                     };
                     let neg_hits = self.match_pattern(pat);
-                    if self.budget_exceeded {
+                    if self.aborted() {
                         return Vec::new();
                     }
                     matches.retain(|m| {
@@ -295,7 +327,7 @@ impl<'a> RuleMatcher<'a> {
                 }
                 let src_stmts = self.ast.child_ids(block_id);
                 for start_si in 0..src_stmts.len() {
-                    if self.budget_exceeded {
+                    if self.aborted() {
                         return Vec::new();
                     }
                     let start_byte = self.ast.node(src_stmts[start_si]).span.start;
@@ -465,7 +497,7 @@ impl<'a> RuleMatcher<'a> {
             let mut next = Vec::new();
             for cur in &envs {
                 next.extend(self.match_node(pat, pchild, schild, cur));
-                if self.budget_exceeded {
+                if self.aborted() {
                     return Vec::new();
                 }
             }
@@ -579,7 +611,7 @@ impl<'a> RuleMatcher<'a> {
                 let mut inner_blocks = Vec::new();
                 collect_descendant_blocks(self.ast, stmt_id, &mut inner_blocks);
                 for block_id in inner_blocks {
-                    if self.budget_exceeded {
+                    if self.aborted() {
                         return Vec::new();
                     }
                     let inner_stmts = self.ast.child_ids(block_id);
@@ -686,11 +718,37 @@ pub fn match_file(
     file_id: FileId,
     limits: &MatchLimits,
 ) -> FileMatchOutput {
+    match_file_with_control(rules, ast, file_id, limits, None, None)
+}
+
+/// Runs all matching structural `search` rules with optional soft deadline and cooperative cancellation.
+pub fn match_file_with_control(
+    rules: &CompiledRuleSet,
+    ast: &NormalizedAst,
+    file_id: FileId,
+    limits: &MatchLimits,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> FileMatchOutput {
     let mut output = FileMatchOutput::default();
     let mut seen: FxHashSet<(RuleId, ByteSpan)> = FxHashSet::default();
     let root_span = ast.node(ast.root).span;
 
     for (meta, compiled) in rules.rules().iter().zip(rules.compiled_rules().iter()) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            output.cancelled = true;
+            return output;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            output.timed_out = true;
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::FileTimeoutExceeded,
+                Some(meta.id),
+            ));
+            return output;
+        }
         if !meta.languages.contains(&ast.language) {
             continue;
         }
@@ -699,8 +757,22 @@ pub fn match_file(
             continue;
         };
 
-        let mut matcher = RuleMatcher::new(ast, limits.max_states);
+        let mut matcher = RuleMatcher::new(ast, limits.max_states, deadline, cancel);
         let hits = matcher.eval_formula(formula);
+        if matcher.cancelled {
+            output.cancelled = true;
+            return output;
+        }
+        if matcher.timed_out {
+            output.timed_out = true;
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::FileTimeoutExceeded,
+                Some(meta.id),
+            ));
+            return output;
+        }
         if matcher.budget_exceeded {
             output.incomplete.push(IncompleteSiteKey::new(
                 file_id,

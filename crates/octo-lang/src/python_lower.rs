@@ -1,3 +1,4 @@
+use crate::ParseLimits;
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
@@ -5,8 +6,11 @@ use octo_core::{
     NormalizedAst, PatternHole,
 };
 use rustc_hash::FxHashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
-use tree_sitter::{Node, TreeCursor};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use tree_sitter::{Node, ParseOptions, ParseState, Point, TreeCursor};
 
 /// Output of single-pass file parsing and lowering.
 ///
@@ -15,28 +19,69 @@ use tree_sitter::{Node, TreeCursor};
 pub struct LoweredFile {
     pub ast: NormalizedAst,
     pub incomplete: Vec<IncompleteSiteKey>,
+    pub cancelled: bool,
+    pub timed_out: bool,
 }
 
 /// Parses and lowers a Python source file in one `TreeCursor` pass into a `'static` [`NormalizedAst`].
-pub(crate) fn parse_and_lower_python(file_id: FileId, text: Arc<str>) -> LoweredFile {
+pub(crate) fn parse_and_lower_python(
+    file_id: FileId,
+    text: Arc<str>,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let bytes = text.as_bytes();
+    let deadline = limits.deadline;
+    let cancel = limits.cancel;
+
     let parse_res = with_parser(LanguageId::Python, |parser| {
+        let mut read_cb = |byte_offset: usize, _position: Point| -> &[u8] {
+            bytes.get(byte_offset..).unwrap_or(&[])
+        };
+        let mut progress_cb = |_state: &ParseState| -> ControlFlow<()> {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                cancelled = true;
+                return ControlFlow::Break(());
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                timed_out = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+        let opts = ParseOptions::new().progress_callback(&mut progress_cb);
         parser
-            .parse(text.as_bytes(), None)
+            .parse_with_options(&mut read_cb, None, Some(opts))
             .ok_or_else(|| "tree-sitter-python failed to produce a syntax tree".to_string())
     });
 
     match parse_res {
-        Ok(tree) => lower_python_tree(file_id, text, tree.root_node(), None),
+        Ok(tree) => lower_python_tree(file_id, text, tree.root_node(), None, limits),
         Err(_err) => {
             let len = text.len().min(u32::MAX as usize) as u32;
-            LoweredFile {
-                ast: NormalizedAst::empty(file_id, LanguageId::Python, text),
-                incomplete: vec![IncompleteSiteKey::new(
+            let incomplete = if cancelled {
+                Vec::new()
+            } else if timed_out {
+                vec![IncompleteSiteKey::new(
+                    file_id,
+                    ByteSpan::new(0, len),
+                    IncompleteCode::FileTimeoutExceeded,
+                    None,
+                )]
+            } else {
+                vec![IncompleteSiteKey::new(
                     file_id,
                     ByteSpan::new(0, len),
                     IncompleteCode::SyntaxParseError,
                     None,
-                )],
+                )]
+            };
+            LoweredFile {
+                ast: NormalizedAst::empty(file_id, LanguageId::Python, text),
+                incomplete,
+                cancelled,
+                timed_out,
             }
         }
     }
@@ -53,22 +98,29 @@ pub(crate) fn lower_python_pattern_tree(
     for hole in holes {
         hole_map.insert(hole.rewritten_span, (hole.id, hole.kind.as_hole_kind()));
     }
-    lower_python_tree(FileId(0), rewritten_text, root, Some(&hole_map)).ast
+    let limits = ParseLimits::default();
+    lower_python_tree(FileId(0), rewritten_text, root, Some(&hole_map), &limits).ast
 }
 
-struct Lowerer<'h> {
+struct Lowerer<'h, 'l> {
     file_id: FileId,
     nodes: Vec<AstNode>,
     children_buf: Vec<AstNodeId>,
     hole_map: Option<&'h FxHashMap<ByteSpan, (u32, HoleKind)>>,
+    limits: &'l ParseLimits<'l>,
     incomplete: Vec<IncompleteSiteKey>,
     saw_syntax_error: bool,
+    node_budget_exceeded: bool,
+    cancelled: bool,
+    timed_out: bool,
+    steps: u32,
 }
 
-impl<'h> Lowerer<'h> {
+impl<'h, 'l> Lowerer<'h, 'l> {
     fn new(
         file_id: FileId,
         hole_map: Option<&'h FxHashMap<ByteSpan, (u32, HoleKind)>>,
+        limits: &'l ParseLimits<'l>,
         node_cap: usize,
     ) -> Self {
         Self {
@@ -76,9 +128,61 @@ impl<'h> Lowerer<'h> {
             nodes: Vec::with_capacity(node_cap),
             children_buf: Vec::with_capacity(node_cap),
             hole_map,
+            limits,
             incomplete: Vec::new(),
             saw_syntax_error: false,
+            node_budget_exceeded: false,
+            cancelled: false,
+            timed_out: false,
+            steps: 0,
         }
+    }
+
+    #[inline]
+    fn check_abort(&mut self, span: ByteSpan) -> bool {
+        if self.cancelled || self.timed_out || self.node_budget_exceeded {
+            return true;
+        }
+        self.steps = self.steps.wrapping_add(1);
+        if (self.steps & 0xFF) == 0 {
+            if self
+                .limits
+                .cancel
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                self.cancelled = true;
+                return true;
+            }
+            if self.limits.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.timed_out = true;
+                self.incomplete.push(IncompleteSiteKey::new(
+                    self.file_id,
+                    span,
+                    IncompleteCode::FileTimeoutExceeded,
+                    None,
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn has_node_budget(&mut self, span: ByteSpan) -> bool {
+        if self.node_budget_exceeded {
+            return false;
+        }
+        if self.nodes.len() >= self.limits.max_syntax_nodes as usize {
+            self.node_budget_exceeded = true;
+            self.incomplete.push(IncompleteSiteKey::new(
+                self.file_id,
+                span,
+                IncompleteCode::SyntaxNodeBudgetExceeded,
+                None,
+            ));
+            return false;
+        }
+        true
     }
 
     #[inline]
@@ -133,12 +237,29 @@ impl<'h> Lowerer<'h> {
         &mut self,
         cursor: &mut TreeCursor<'_>,
         parent: AstNodeId,
+        depth: u32,
         out: &mut Vec<AstNodeId>,
     ) {
         let node = cursor.node();
         let span = node_span(node);
 
+        if self.check_abort(span) {
+            return;
+        }
+        if depth > self.limits.max_syntax_depth {
+            self.incomplete.push(IncompleteSiteKey::new(
+                self.file_id,
+                span,
+                IncompleteCode::SyntaxDepthLimitExceeded,
+                None,
+            ));
+            return;
+        }
+
         if node.is_missing() {
+            if !self.has_node_budget(span) {
+                return;
+            }
             self.record_syntax_error(span);
             let id = self.push_node(
                 AstNodeKind::Opaque(IncompleteCode::SyntaxParseError),
@@ -151,6 +272,9 @@ impl<'h> Lowerer<'h> {
         }
 
         if node.is_error() {
+            if !self.has_node_budget(span) {
+                return;
+            }
             self.record_syntax_error(span);
             let id = self.push_node(
                 AstNodeKind::Opaque(IncompleteCode::SyntaxParseError),
@@ -159,7 +283,7 @@ impl<'h> Lowerer<'h> {
                 AstNodeDetail::None,
             );
             let mut kids = Vec::new();
-            self.lower_children(cursor, id, &mut kids);
+            self.lower_children(cursor, id, depth + 1, &mut kids);
             self.set_children(id, &kids);
             out.push(id);
             return;
@@ -177,6 +301,9 @@ impl<'h> Lowerer<'h> {
             && let Some(hm) = self.hole_map
             && let Some(&(index, hole_kind)) = hm.get(&span)
         {
+            if !self.has_node_budget(span) {
+                return;
+            }
             let id = self.push_node(
                 AstNodeKind::Hole {
                     kind: hole_kind,
@@ -192,14 +319,14 @@ impl<'h> Lowerer<'h> {
 
         // Transparent wrapper nodes that do not add structural meaning.
         if kind_str == "parenthesized_expression" || kind_str == "argument_list" {
-            self.lower_children(cursor, parent, out);
+            self.lower_children(cursor, parent, depth + 1, out);
             return;
         }
 
         // Expression statements: unwrap assigns, augmented assigns, yields, and pattern statement ellipses directly.
         if kind_str == "expression_statement" {
             let mut inner = Vec::new();
-            self.lower_children(cursor, parent, &mut inner);
+            self.lower_children(cursor, parent, depth + 1, &mut inner);
             if inner.is_empty() {
                 return;
             }
@@ -219,6 +346,9 @@ impl<'h> Lowerer<'h> {
                     return;
                 }
             }
+            if !self.has_node_budget(span) {
+                return;
+            }
             let id = self.push_node(
                 AstNodeKind::ExprStmt,
                 span,
@@ -235,6 +365,9 @@ impl<'h> Lowerer<'h> {
 
         // Plain Python strings vs f-strings (single pass: preserve static segments when interpolated).
         if kind_str == "string" || kind_str == "concatenated_string" {
+            if !self.has_node_budget(span) {
+                return;
+            }
             let id = self.push_node(
                 AstNodeKind::FormatString,
                 span,
@@ -243,8 +376,9 @@ impl<'h> Lowerer<'h> {
             );
             let mut kids = Vec::new();
             let mut has_interp = false;
-            self.lower_string_children(cursor, id, &mut kids, &mut has_interp);
+            self.lower_string_children(cursor, id, depth + 1, &mut kids, &mut has_interp);
             if !has_interp
+                && !self.node_budget_exceeded
                 && kids
                     .iter()
                     .all(|&k| self.nodes[k.0 as usize].kind == AstNodeKind::Literal)
@@ -262,6 +396,9 @@ impl<'h> Lowerer<'h> {
 
         // Chained comparisons: preserve every operator token as a leaf `Operator` child.
         if kind_str == "comparison_operator" {
+            if !self.has_node_budget(span) {
+                return;
+            }
             let id = self.push_node(
                 AstNodeKind::Compare,
                 span,
@@ -274,16 +411,23 @@ impl<'h> Lowerer<'h> {
                     let child = cursor.node();
                     if !child.is_named() {
                         if child.kind() != "comment" {
+                            let cspan = node_span(child);
+                            if !self.has_node_budget(cspan) {
+                                break;
+                            }
                             let op_id = self.push_node(
                                 AstNodeKind::Operator,
-                                node_span(child),
+                                cspan,
                                 Some(id),
                                 AstNodeDetail::None,
                             );
                             kids.push(op_id);
                         }
                     } else {
-                        self.lower_current(cursor, id, &mut kids);
+                        self.lower_current(cursor, id, depth + 1, &mut kids);
+                    }
+                    if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                        break;
                     }
                     if !cursor.goto_next_sibling() {
                         break;
@@ -305,6 +449,9 @@ impl<'h> Lowerer<'h> {
                 | "not_operator"
                 | "augmented_assignment"
         ) {
+            if !self.has_node_budget(span) {
+                return;
+            }
             let ast_kind = match kind_str {
                 "binary_operator" => AstNodeKind::BinaryOp,
                 "boolean_operator" => AstNodeKind::BoolOp,
@@ -323,7 +470,10 @@ impl<'h> Lowerer<'h> {
                             first_op = Some(node_span(child));
                         }
                     } else {
-                        self.lower_current(cursor, id, &mut kids);
+                        self.lower_current(cursor, id, depth + 1, &mut kids);
+                    }
+                    if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                        break;
                     }
                     if !cursor.goto_next_sibling() {
                         break;
@@ -342,6 +492,9 @@ impl<'h> Lowerer<'h> {
         let (ast_kind, detail) = match classify_python_kind(kind_str) {
             Some(pair) => pair,
             None => {
+                if !self.has_node_budget(span) {
+                    return;
+                }
                 // Unmodeled construct: emit PrecisionTierGap and preserve children so nested patterns remain visible.
                 self.record_unsupported(span);
                 let id = self.push_node(
@@ -351,12 +504,16 @@ impl<'h> Lowerer<'h> {
                     AstNodeDetail::None,
                 );
                 let mut kids = Vec::new();
-                self.lower_children(cursor, id, &mut kids);
+                self.lower_children(cursor, id, depth + 1, &mut kids);
                 self.set_children(id, &kids);
                 out.push(id);
                 return;
             }
         };
+
+        if !self.has_node_budget(span) {
+            return;
+        }
 
         // Leaf nodes do not need child recursion.
         if matches!(ast_kind, AstNodeKind::Identifier | AstNodeKind::Literal) {
@@ -367,7 +524,7 @@ impl<'h> Lowerer<'h> {
 
         let id = self.push_node(ast_kind, span, Some(parent), detail);
         let mut kids = Vec::new();
-        self.lower_children(cursor, id, &mut kids);
+        self.lower_children(cursor, id, depth + 1, &mut kids);
         self.set_children(id, &kids);
         out.push(id);
     }
@@ -376,28 +533,36 @@ impl<'h> Lowerer<'h> {
         &mut self,
         cursor: &mut TreeCursor<'_>,
         parent: AstNodeId,
+        depth: u32,
         out: &mut Vec<AstNodeId>,
         has_interp: &mut bool,
     ) {
         if cursor.goto_first_child() {
             loop {
+                if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                    break;
+                }
                 let child = cursor.node();
                 let ck = child.kind();
                 if ck == "interpolation" {
                     *has_interp = true;
-                    self.lower_current(cursor, parent, out);
+                    self.lower_current(cursor, parent, depth + 1, out);
                 } else if ck == "string_content" || ck == "escape_sequence" {
+                    let cspan = node_span(child);
+                    if !self.has_node_budget(cspan) {
+                        break;
+                    }
                     let seg_id = self.push_node(
                         AstNodeKind::Literal,
-                        node_span(child),
+                        cspan,
                         Some(parent),
                         AstNodeDetail::Literal(LiteralKind::String),
                     );
                     out.push(seg_id);
                 } else if ck == "string" {
-                    self.lower_string_children(cursor, parent, out, has_interp);
+                    self.lower_string_children(cursor, parent, depth + 1, out, has_interp);
                 } else if child.is_error() || child.is_missing() {
-                    self.lower_current(cursor, parent, out);
+                    self.lower_current(cursor, parent, depth + 1, out);
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -411,11 +576,15 @@ impl<'h> Lowerer<'h> {
         &mut self,
         cursor: &mut TreeCursor<'_>,
         parent: AstNodeId,
+        depth: u32,
         out: &mut Vec<AstNodeId>,
     ) {
         if cursor.goto_first_child() {
             loop {
-                self.lower_current(cursor, parent, out);
+                if self.cancelled || self.timed_out || self.node_budget_exceeded {
+                    break;
+                }
+                self.lower_current(cursor, parent, depth, out);
                 if !cursor.goto_next_sibling() {
                     break;
                 }
@@ -430,18 +599,22 @@ fn lower_python_tree(
     text: Arc<str>,
     root: Node<'_>,
     hole_map: Option<&FxHashMap<ByteSpan, (u32, HoleKind)>>,
+    limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    let est_nodes = root.descendant_count().min(65_536);
-    let mut lowerer = Lowerer::new(file_id, hole_map, est_nodes);
+    let est_nodes = root
+        .descendant_count()
+        .min(limits.max_syntax_nodes as usize)
+        .min(65_536);
+    let mut lowerer = Lowerer::new(file_id, hole_map, limits, est_nodes);
     let root_span = node_span(root);
     let root_id = lowerer.push_node(AstNodeKind::Module, root_span, None, AstNodeDetail::None);
 
     let mut cursor = root.walk();
     let mut kids = Vec::new();
-    lowerer.lower_children(&mut cursor, root_id, &mut kids);
+    lowerer.lower_children(&mut cursor, root_id, 1, &mut kids);
     lowerer.set_children(root_id, &kids);
 
-    if root.has_error() && !lowerer.saw_syntax_error {
+    if root.has_error() && !lowerer.saw_syntax_error && !lowerer.cancelled && !lowerer.timed_out {
         lowerer.record_syntax_error(root_span);
     }
 
@@ -455,6 +628,8 @@ fn lower_python_tree(
             root: root_id,
         },
         incomplete: lowerer.incomplete,
+        cancelled: lowerer.cancelled,
+        timed_out: lowerer.timed_out,
     }
 }
 

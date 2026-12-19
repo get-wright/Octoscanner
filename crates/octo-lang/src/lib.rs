@@ -12,15 +12,73 @@ use octo_core::{
     PatternLanguageHost, PatternParseError,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub use python_lower::LoweredFile;
+
+/// Resource limits and cooperative cancellation controls for parsing and lowering.
+#[derive(Copy, Clone, Debug)]
+pub struct ParseLimits<'a> {
+    /// Maximum AST nesting depth allowed during lowering (default `256`).
+    pub max_syntax_depth: u32,
+    /// Maximum lowered AST nodes allowed per file (default `250_000`).
+    pub max_syntax_nodes: u32,
+    /// Optional soft wall-clock deadline checked during parsing and lowering.
+    pub deadline: Option<Instant>,
+    /// Optional cooperative cancellation flag (e.g., wired to `SIGINT`/`SIGTERM`).
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl Default for ParseLimits<'_> {
+    fn default() -> Self {
+        Self {
+            max_syntax_depth: 256,
+            max_syntax_nodes: 250_000,
+            deadline: None,
+            cancel: None,
+        }
+    }
+}
 
 /// Parses and lowers a source file in a single `TreeCursor` pass into a `'static` [`NormalizedAst`].
 ///
 /// Reuses worker-local `tree_sitter::Parser` instances and drops `tree_sitter::Tree` before returning.
 pub fn parse_and_lower_file(file_id: FileId, language: LanguageId, text: Arc<str>) -> LoweredFile {
+    parse_and_lower_file_with_limits(file_id, language, text, &ParseLimits::default())
+}
+
+/// Parses and lowers a source file with explicit syntax depth/node budgets, soft deadline, and cancellation.
+pub fn parse_and_lower_file_with_limits(
+    file_id: FileId,
+    language: LanguageId,
+    text: Arc<str>,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
+    if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return LoweredFile {
+            ast: NormalizedAst::empty(file_id, language, text),
+            incomplete: Vec::new(),
+            cancelled: true,
+            timed_out: false,
+        };
+    }
+    if limits.deadline.is_some_and(|d| Instant::now() >= d) {
+        let len = text.len().min(u32::MAX as usize) as u32;
+        return LoweredFile {
+            ast: NormalizedAst::empty(file_id, language, text),
+            incomplete: vec![IncompleteSiteKey::new(
+                file_id,
+                ByteSpan::new(0, len),
+                IncompleteCode::FileTimeoutExceeded,
+                None,
+            )],
+            cancelled: false,
+            timed_out: true,
+        };
+    }
     match language {
-        LanguageId::Python => python_lower::parse_and_lower_python(file_id, text),
+        LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
         LanguageId::Go | LanguageId::C | LanguageId::Cpp => {
             let len = text.len().min(u32::MAX as usize) as u32;
             LoweredFile {
@@ -31,6 +89,8 @@ pub fn parse_and_lower_file(file_id: FileId, language: LanguageId, text: Arc<str
                     IncompleteCode::UnsupportedLanguageConstruct,
                     None,
                 )],
+                cancelled: false,
+                timed_out: false,
             }
         }
     }
