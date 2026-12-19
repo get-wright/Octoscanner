@@ -45,10 +45,14 @@ pub enum IncompleteCode {
     SyntaxDepthLimitExceeded,
     SyntaxNodeBudgetExceeded,
     MatchStateBudgetExceeded,
+    LocalFixpointBudgetExceeded,
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
     UnsupportedLanguageConstruct,
+    DecoratorIndirection,
+    DynamicDispatchOrReflection,
+    UnmodeledAliasingOrHeap,
 }
 
 impl IncompleteCode {
@@ -61,9 +65,13 @@ impl IncompleteCode {
             | Self::SyntaxDepthLimitExceeded
             | Self::SyntaxNodeBudgetExceeded
             | Self::MatchStateBudgetExceeded
+            | Self::LocalFixpointBudgetExceeded
             | Self::FileTimeoutExceeded
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
-            Self::UnsupportedLanguageConstruct => IncompleteClass::PrecisionTierGap,
+            Self::UnsupportedLanguageConstruct
+            | Self::DecoratorIndirection
+            | Self::DynamicDispatchOrReflection
+            | Self::UnmodeledAliasingOrHeap => IncompleteClass::PrecisionTierGap,
             Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
         }
     }
@@ -76,10 +84,14 @@ impl IncompleteCode {
             Self::SyntaxDepthLimitExceeded => "SYNTAX_DEPTH_LIMIT_EXCEEDED",
             Self::SyntaxNodeBudgetExceeded => "SYNTAX_NODE_BUDGET_EXCEEDED",
             Self::MatchStateBudgetExceeded => "MATCH_STATE_BUDGET_EXCEEDED",
+            Self::LocalFixpointBudgetExceeded => "LOCAL_FIXPOINT_BUDGET_EXCEEDED",
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
+            Self::DecoratorIndirection => "DECORATOR_INDIRECTION",
+            Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
+            Self::UnmodeledAliasingOrHeap => "UNMODELED_ALIASING_OR_HEAP",
         }
     }
 
@@ -91,10 +103,22 @@ impl IncompleteCode {
             Self::SyntaxDepthLimitExceeded => "syntax depth limit exceeded",
             Self::SyntaxNodeBudgetExceeded => "syntax node budget exceeded",
             Self::MatchStateBudgetExceeded => "matcher state budget exceeded",
+            Self::LocalFixpointBudgetExceeded => {
+                "intraprocedural taint CFG iteration budget exceeded"
+            }
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
+            Self::DecoratorIndirection => {
+                "decorator indirection not executed; underlying body analyzed conservatively"
+            }
+            Self::DynamicDispatchOrReflection => {
+                "dynamic dispatch or reflection outside precision tier"
+            }
+            Self::UnmodeledAliasingOrHeap => {
+                "unmodeled aliasing or heap mutation outside precision tier"
+            }
         }
     }
 }

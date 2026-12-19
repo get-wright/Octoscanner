@@ -4,18 +4,30 @@
 //! never leave this crate.
 
 mod parser_pool;
+mod python_cfg;
 mod python_lower;
 mod python_pattern;
 
 use octo_core::{
-    ByteSpan, FileId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst, ParsedPattern,
-    PatternLanguageHost, PatternParseError,
+    ByteSpan, FileCfgs, FileId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
+    ParsedPattern, PatternLanguageHost, PatternParseError,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub use python_lower::LoweredFile;
+
+/// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
+pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
+    match ast.language {
+        LanguageId::Python => python_cfg::lower_file_to_cfgs(ast, file_id),
+        LanguageId::Go | LanguageId::C | LanguageId::Cpp => FileCfgs {
+            file: file_id,
+            ..FileCfgs::default()
+        },
+    }
+}
 
 /// Resource limits and cooperative cancellation controls for parsing and lowering.
 #[derive(Copy, Clone, Debug)]

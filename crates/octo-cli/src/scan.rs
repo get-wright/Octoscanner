@@ -3,11 +3,14 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use octo_core::{
     ByteSpan, FileId, IncompleteCode, IncompleteCollector, IncompleteSiteKey, LanguageId,
-    RawFinding, ReportHeader, RuleDescriptor, RuleId, RuleMode, build_scan_report,
+    RawFinding, RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, build_scan_report,
     classify_exit_code, render_human, render_json, render_sarif,
 };
-use octo_lang::{LanguageRegistry, ParseLimits, parse_and_lower_file_with_limits};
+use octo_lang::{
+    LanguageRegistry, ParseLimits, lower_file_to_cfgs, parse_and_lower_file_with_limits,
+};
 use octo_match::{CompiledRuleSet, MatchLimits, match_file_with_control};
+use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +47,7 @@ pub struct ScanConfig {
     pub max_syntax_depth: u32,
     pub max_syntax_nodes: u32,
     pub max_match_states: u64,
+    pub max_cfg_iters: u32,
     pub file_timeout: f64,
     pub timeout: Option<f64>,
 }
@@ -267,6 +271,10 @@ pub fn run_scan(
         eprintln!("error: --max-syntax-nodes must be at least 1");
         return ExitCode::from(2);
     }
+    if config.max_cfg_iters == 0 {
+        eprintln!("error: --max-cfg-iters must be at least 1");
+        return ExitCode::from(2);
+    }
     let file_timeout = match parse_positive_timeout(config.file_timeout, "--file-timeout") {
         Ok(d) => d,
         Err(msg) => {
@@ -361,10 +369,9 @@ pub fn run_scan(
     };
 
     let rule_meta: Vec<_> = compiled.rules().to_vec();
-    // Only executed rules appear in SARIF `runs[0].tool.driver.rules` (taint rules execute in Ticket 04).
+    let has_taint_rules = rule_meta.iter().any(|r| r.mode == RuleMode::Taint);
     let rule_descriptors: Vec<RuleDescriptor> = rule_meta
         .iter()
-        .filter(|r| r.mode == RuleMode::Search)
         .map(|r| RuleDescriptor {
             id: r.rule_id.clone(),
             short_description: r.message.clone(),
@@ -380,6 +387,11 @@ pub fn run_scan(
     let match_limits = MatchLimits {
         max_states: config.max_match_states,
     };
+    let taint_limits = TaintLimits {
+        max_cfg_iters: config.max_cfg_iters,
+        ..TaintLimits::default()
+    };
+    let library_models = LibraryModelCatalog::default_python();
 
     let mut file_paths: FxHashMap<FileId, String> = discovery
         .targets
@@ -496,10 +508,24 @@ pub fn run_scan(
                 }
                 record_incomplete(&mut acc.incomplete, match_out.incomplete, bounded_by_scan);
 
-                // Drop lowered AST immediately after matching to bound batch RSS.
+                let mut taint_findings = Vec::new();
+                if has_taint_rules {
+                    let file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                    let taint_out = analyze_local_taint(
+                        &file_cfgs,
+                        &lowered.ast,
+                        &match_out.raw_taint_specs,
+                        &library_models,
+                        &taint_limits,
+                    );
+                    record_incomplete(&mut acc.incomplete, taint_out.incomplete, bounded_by_scan);
+                    taint_findings = taint_out.findings;
+                }
+
+                // Drop lowered AST immediately after matching and local taint analysis to bound batch RSS.
                 drop(lowered.ast);
 
-                if !match_out.findings.is_empty() {
+                if !match_out.findings.is_empty() || !taint_findings.is_empty() {
                     acc.finding_texts.push((target.file_id, text));
                     for m in match_out.findings {
                         if let Some(meta) = rule_meta_map.get(&m.rule_id) {
@@ -512,6 +538,31 @@ pub fn run_scan(
                                 rel_path: target.rel_path.clone(),
                                 span: m.span,
                                 trace: Vec::new(),
+                            });
+                        }
+                    }
+                    for tf in taint_findings {
+                        if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
+                            let trace = tf
+                                .trace
+                                .into_iter()
+                                .map(|step| RawTraceStep {
+                                    kind: step.kind,
+                                    file: step.file,
+                                    rel_path: target.rel_path.clone(),
+                                    span: step.span,
+                                    message: step.message,
+                                })
+                                .collect();
+                            acc.findings.push(RawFinding {
+                                rule_id: tf.rule_id,
+                                rule_name: meta.rule_id.clone(),
+                                severity: meta.severity,
+                                message: meta.message.clone(),
+                                file: tf.file,
+                                rel_path: target.rel_path.clone(),
+                                span: tf.sink_span,
+                                trace,
                             });
                         }
                     }

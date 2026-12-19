@@ -33,6 +33,10 @@ pub enum ContainerKind {
     Dict,
     Set,
     Pair,
+    AsPattern,
+    AsTarget,
+    ListSplat,
+    DictSplat,
     Other,
 }
 

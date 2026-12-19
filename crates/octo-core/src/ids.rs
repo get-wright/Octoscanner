@@ -21,6 +21,42 @@ pub struct ExpansionId(pub u32);
 )]
 pub struct AstNodeId(pub u32);
 
+/// Stable per-file lexical symbol identifier inside [`crate::FileSymbols`].
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub struct SymbolId(pub u32);
+
+/// Stable per-file lexical scope identifier inside [`crate::FileSymbols`].
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub struct ScopeId(pub u32);
+
+/// Stable per-file callable (module top-level, function, or nested function) identifier.
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub struct CallableId(pub u32);
+
+/// Basic block identifier inside a [`crate::FunctionCfg`].
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub struct BasicBlockId(pub u32);
+
+/// Linearized 3-address instruction identifier inside a [`crate::FunctionCfg`].
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub struct IlNodeId(pub u32);
+
+/// Synthetic temporary variable identifier inside a [`crate::FunctionCfg`].
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub struct TempId(pub u32);
+
 /// Supported target language tags in the Octoscanner v1 contract.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

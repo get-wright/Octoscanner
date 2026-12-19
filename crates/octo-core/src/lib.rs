@@ -5,6 +5,7 @@
 pub mod ast;
 pub mod completeness;
 pub mod ids;
+pub mod ir;
 pub mod pattern;
 pub mod report;
 pub mod rule;
@@ -15,7 +16,14 @@ pub use ast::{
     LiteralKind, LoopKind, NormalizedAst,
 };
 pub use completeness::{IncompleteClass, IncompleteCode, IncompleteCollector, IncompleteSiteKey};
-pub use ids::{AstNodeId, ExpansionId, FileId, LanguageId, RuleId};
+pub use ids::{
+    AstNodeId, BasicBlockId, CallableId, ExpansionId, FileId, IlNodeId, LanguageId, RuleId,
+    ScopeId, SymbolId, TempId,
+};
+pub use ir::{
+    BasicBlock, CallTarget, EdgeKind, FileCfgs, FileSymbols, FunctionCfg, IlInstr, IlInstrKind,
+    Lval, LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator, VarBase,
+};
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,
     PatternParseError,

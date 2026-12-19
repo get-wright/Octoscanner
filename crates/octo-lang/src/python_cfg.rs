@@ -1,0 +1,1875 @@
+//! Python `FileSymbols` side-table overlay and `NormalizedAst -> FunctionCfg` lowering
+//! (Public IR Seam #2 per ADR 0004).
+
+use octo_core::{
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallTarget, CallableId,
+    ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg, IlInstr,
+    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval, LvalOffset,
+    NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
+    Terminator, VarBase,
+};
+use rustc_hash::FxHashMap;
+
+/// Lowers a file's module top-level code and every `FunctionDef` (including methods
+/// and nested/decorated functions) into immutable [`FileSymbols`] and [`FunctionCfg`]s.
+pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
+    let mut resolver = SymbolResolver::new(file_id, ast);
+    let mod_scope = resolver.push_scope(None, true, None);
+
+    // Pre-collect top-level declarations in module scope.
+    let root_children = ast.child_ids(ast.root).to_vec();
+    resolver.collect_scope_decls(mod_scope, &root_children);
+
+    let mut cfgs = Vec::new();
+    let mut incomplete = Vec::new();
+    let mut next_callable = 0u32;
+
+    // 1. Lower module top-level statements into its own CFG.
+    let mod_callable = CallableId(next_callable);
+    next_callable += 1;
+    resolver.symbols.scopes[mod_scope.0 as usize].callable = Some(mod_callable);
+    let mod_cfg = {
+        let mut builder = CfgBuilder::new(
+            ast,
+            file_id,
+            mod_callable,
+            None,
+            ast.origin_span(ast.root),
+            Vec::new(),
+            mod_scope,
+            &mut resolver,
+        );
+        builder.lower_block_stmts(&root_children);
+        builder.finish()
+    };
+    cfgs.push(mod_cfg);
+
+    // 2. Recursively discover and lower all FunctionDef bodies (preserving enclosing lexical scopes).
+    lower_nested_function_defs(
+        ast,
+        file_id,
+        &root_children,
+        mod_scope,
+        &mut resolver,
+        &mut next_callable,
+        &mut incomplete,
+        &mut cfgs,
+    );
+
+    FileCfgs {
+        file: file_id,
+        symbols: resolver.symbols,
+        cfgs,
+        incomplete,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_nested_function_defs<'a>(
+    ast: &'a NormalizedAst,
+    file_id: FileId,
+    stmts: &[AstNodeId],
+    enclosing_scope: ScopeId,
+    resolver: &mut SymbolResolver<'a>,
+    next_callable: &mut u32,
+    incomplete: &mut Vec<IncompleteSiteKey>,
+    cfgs: &mut Vec<FunctionCfg>,
+) {
+    for &id in stmts {
+        let node = ast.node(id);
+        match node.kind {
+            AstNodeKind::FunctionDef => {
+                let callable = CallableId(*next_callable);
+                *next_callable += 1;
+                let (cfg, fn_scope, body_stmts) =
+                    lower_function_def(ast, file_id, callable, id, enclosing_scope, resolver);
+                cfgs.push(cfg);
+                lower_nested_function_defs(
+                    ast,
+                    file_id,
+                    &body_stmts,
+                    fn_scope,
+                    resolver,
+                    next_callable,
+                    incomplete,
+                    cfgs,
+                );
+            }
+            AstNodeKind::Decorated => {
+                let mut has_func = false;
+                let kids = ast.child_ids(id).to_vec();
+                for child in kids {
+                    match ast.node(child).kind {
+                        AstNodeKind::FunctionDef => {
+                            has_func = true;
+                            lower_nested_function_defs(
+                                ast,
+                                file_id,
+                                &[child],
+                                enclosing_scope,
+                                resolver,
+                                next_callable,
+                                incomplete,
+                                cfgs,
+                            );
+                        }
+                        AstNodeKind::ClassDef => {
+                            lower_nested_function_defs(
+                                ast,
+                                file_id,
+                                &[child],
+                                enclosing_scope,
+                                resolver,
+                                next_callable,
+                                incomplete,
+                                cfgs,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if has_func {
+                    incomplete.push(IncompleteSiteKey::new(
+                        ast.file,
+                        node.span,
+                        IncompleteCode::DecoratorIndirection,
+                        None,
+                    ));
+                }
+            }
+            AstNodeKind::ClassDef => {
+                if let Some(body) = find_last_block(ast, id) {
+                    let body_stmts = ast.child_ids(body).to_vec();
+                    lower_nested_function_defs(
+                        ast,
+                        file_id,
+                        &body_stmts,
+                        enclosing_scope,
+                        resolver,
+                        next_callable,
+                        incomplete,
+                        cfgs,
+                    );
+                }
+            }
+            _ => {
+                let kids = ast.child_ids(id).to_vec();
+                if !kids.is_empty()
+                    && matches!(
+                        node.kind,
+                        AstNodeKind::If
+                            | AstNodeKind::Else
+                            | AstNodeKind::Loop
+                            | AstNodeKind::Try
+                            | AstNodeKind::Except
+                            | AstNodeKind::Finally
+                            | AstNodeKind::With
+                            | AstNodeKind::Block
+                    )
+                {
+                    lower_nested_function_defs(
+                        ast,
+                        file_id,
+                        &kids,
+                        enclosing_scope,
+                        resolver,
+                        next_callable,
+                        incomplete,
+                        cfgs,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn find_last_block(ast: &NormalizedAst, id: AstNodeId) -> Option<AstNodeId> {
+    ast.child_ids(id)
+        .iter()
+        .rev()
+        .copied()
+        .find(|&c| ast.node(c).kind == AstNodeKind::Block)
+}
+
+fn lower_function_def<'a>(
+    ast: &'a NormalizedAst,
+    file_id: FileId,
+    callable: CallableId,
+    fn_id: AstNodeId,
+    parent_scope: ScopeId,
+    resolver: &mut SymbolResolver<'a>,
+) -> (FunctionCfg, ScopeId, Vec<AstNodeId>) {
+    let fn_scope = resolver.push_scope(Some(parent_scope), false, Some(callable));
+    let kids = ast.child_ids(fn_id);
+    let mut name = None;
+    let mut params_node = None;
+    let mut body_node = None;
+
+    for &kid in kids {
+        match ast.node(kid).kind {
+            AstNodeKind::Identifier if name.is_none() => {
+                name = Some(ast.node_text(kid).to_string());
+            }
+            AstNodeKind::Parameters => params_node = Some(kid),
+            AstNodeKind::Block => body_node = Some(kid),
+            _ => {}
+        }
+    }
+
+    let mut param_syms = Vec::new();
+    if let Some(pnode) = params_node {
+        collect_param_symbols(ast, pnode, fn_scope, resolver, &mut param_syms);
+    }
+    resolver
+        .symbols
+        .callable_params
+        .insert(callable, param_syms.clone());
+
+    let body_stmts = body_node
+        .map(|b| ast.child_ids(b).to_vec())
+        .unwrap_or_default();
+    resolver.collect_scope_decls(fn_scope, &body_stmts);
+
+    let mut builder = CfgBuilder::new(
+        ast,
+        file_id,
+        callable,
+        name,
+        ast.origin_span(fn_id),
+        param_syms,
+        fn_scope,
+        resolver,
+    );
+    builder.lower_block_stmts(&body_stmts);
+    (builder.finish(), fn_scope, body_stmts)
+}
+
+fn collect_param_symbols(
+    ast: &NormalizedAst,
+    params_node: AstNodeId,
+    scope: ScopeId,
+    resolver: &mut SymbolResolver<'_>,
+    out: &mut Vec<SymbolId>,
+) {
+    for &child in ast.child_ids(params_node) {
+        match ast.node(child).kind {
+            AstNodeKind::Identifier => {
+                let sym = resolver.define_local(scope, child, true);
+                out.push(sym);
+            }
+            AstNodeKind::Parameter => {
+                // First Identifier inside Parameter is the parameter name (skip type/default).
+                if let Some(&ident) = ast
+                    .child_ids(child)
+                    .iter()
+                    .find(|&&c| ast.node(c).kind == AstNodeKind::Identifier)
+                {
+                    let sym = resolver.define_local(scope, ident, true);
+                    out.push(sym);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ScopeFrame {
+    locals: FxHashMap<String, SymbolId>,
+    globals: FxHashMap<String, ()>,
+    nonlocals: FxHashMap<String, ()>,
+}
+
+struct SymbolResolver<'a> {
+    ast: &'a NormalizedAst,
+    symbols: FileSymbols,
+    frames: Vec<ScopeFrame>,
+    module_scope: ScopeId,
+}
+
+impl<'a> SymbolResolver<'a> {
+    fn new(file_id: FileId, ast: &'a NormalizedAst) -> Self {
+        Self {
+            ast,
+            symbols: FileSymbols {
+                file: file_id,
+                ..FileSymbols::default()
+            },
+            frames: Vec::new(),
+            module_scope: ScopeId(0),
+        }
+    }
+
+    fn push_scope(
+        &mut self,
+        parent: Option<ScopeId>,
+        is_module: bool,
+        callable: Option<CallableId>,
+    ) -> ScopeId {
+        let id = ScopeId(self.symbols.scopes.len() as u32);
+        if is_module {
+            self.module_scope = id;
+        }
+        self.symbols.scopes.push(ScopeInfo {
+            id,
+            parent,
+            is_module,
+            callable,
+        });
+        self.frames.push(ScopeFrame {
+            locals: FxHashMap::default(),
+            globals: FxHashMap::default(),
+            nonlocals: FxHashMap::default(),
+        });
+        id
+    }
+
+    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId, is_param: bool) -> SymbolId {
+        let name = self.ast.node_text(ident_node).to_string();
+        let def_span = self.ast.node(ident_node).span;
+        let frame = &mut self.frames[scope.0 as usize];
+        if let Some(&existing) = frame.locals.get(&name) {
+            self.symbols.node_symbols.insert(ident_node, existing);
+            return existing;
+        }
+        let id = SymbolId(self.symbols.symbols.len() as u32);
+        let is_module = self.symbols.scopes[scope.0 as usize].is_module;
+        self.symbols.symbols.push(SymbolInfo {
+            id,
+            name: name.clone(),
+            scope,
+            is_param,
+            is_global: is_module,
+            is_nonlocal: false,
+            def_span,
+        });
+        frame.locals.insert(name, id);
+        self.symbols.node_symbols.insert(ident_node, id);
+        id
+    }
+
+    fn resolve_or_create_global(&mut self, ident_node: AstNodeId) -> SymbolId {
+        let mod_scope = self.module_scope;
+        let sym = self.define_local(mod_scope, ident_node, false);
+        self.symbols.symbols[sym.0 as usize].is_global = true;
+        sym
+    }
+
+    fn resolve_name(&mut self, scope: ScopeId, ident_node: AstNodeId) -> (SymbolId, VarBase) {
+        let name = self.ast.node_text(ident_node);
+        let frame = &self.frames[scope.0 as usize];
+        if frame.globals.contains_key(name) {
+            let sym = self.resolve_or_create_global(ident_node);
+            return (sym, VarBase::Global(sym));
+        }
+        if frame.nonlocals.contains_key(name) {
+            let mut cur = self.symbols.scopes[scope.0 as usize].parent;
+            while let Some(sc) = cur {
+                if self.symbols.scopes[sc.0 as usize].is_module {
+                    break;
+                }
+                if let Some(&sym) = self.frames[sc.0 as usize].locals.get(name) {
+                    self.symbols.node_symbols.insert(ident_node, sym);
+                    return (sym, VarBase::Local(sym));
+                }
+                cur = self.symbols.scopes[sc.0 as usize].parent;
+            }
+        }
+        if let Some(&sym) = frame.locals.get(name) {
+            self.symbols.node_symbols.insert(ident_node, sym);
+            let is_mod = self.symbols.scopes[scope.0 as usize].is_module;
+            let base = if is_mod {
+                VarBase::Global(sym)
+            } else {
+                VarBase::Local(sym)
+            };
+            return (sym, base);
+        }
+        // Walk enclosing scopes.
+        let mut cur = self.symbols.scopes[scope.0 as usize].parent;
+        while let Some(sc) = cur {
+            if let Some(&sym) = self.frames[sc.0 as usize].locals.get(name) {
+                self.symbols.node_symbols.insert(ident_node, sym);
+                let is_mod = self.symbols.scopes[sc.0 as usize].is_module;
+                let base = if is_mod {
+                    VarBase::Global(sym)
+                } else {
+                    VarBase::Local(sym)
+                };
+                return (sym, base);
+            }
+            cur = self.symbols.scopes[sc.0 as usize].parent;
+        }
+        // Unknown / external free name (e.g., `request`, `subprocess`, `html`).
+        let sym = self.resolve_or_create_global(ident_node);
+        (sym, VarBase::Global(sym))
+    }
+
+    fn bind_target(&mut self, scope: ScopeId, ident_node: AstNodeId) -> (SymbolId, VarBase) {
+        let name = self.ast.node_text(ident_node);
+        if self.frames[scope.0 as usize].globals.contains_key(name) {
+            let sym = self.resolve_or_create_global(ident_node);
+            return (sym, VarBase::Global(sym));
+        }
+        if self.frames[scope.0 as usize].nonlocals.contains_key(name) {
+            let (sym, base) = self.resolve_name(scope, ident_node);
+            return (sym, base);
+        }
+        let sym = self.define_local(scope, ident_node, false);
+        let is_mod = self.symbols.scopes[scope.0 as usize].is_module;
+        let base = if is_mod {
+            VarBase::Global(sym)
+        } else {
+            VarBase::Local(sym)
+        };
+        (sym, base)
+    }
+
+    fn collect_scope_decls(&mut self, scope: ScopeId, nodes: &[AstNodeId]) {
+        for &id in nodes {
+            self.collect_decls_recursive(scope, id);
+        }
+    }
+
+    fn collect_decls_recursive(&mut self, scope: ScopeId, id: AstNodeId) {
+        let node = self.ast.node(id);
+        match node.kind {
+            // Do not descend into nested scopes.
+            AstNodeKind::FunctionDef
+            | AstNodeKind::ClassDef
+            | AstNodeKind::Decorated
+            | AstNodeKind::Lambda => {}
+            AstNodeKind::ControlJump => {
+                if node.detail == AstNodeDetail::Jump(JumpKind::Global) {
+                    for &c in self.ast.child_ids(id) {
+                        if self.ast.node(c).kind == AstNodeKind::Identifier {
+                            let name = self.ast.node_text(c).to_string();
+                            self.frames[scope.0 as usize].globals.insert(name, ());
+                        }
+                    }
+                } else if node.detail == AstNodeDetail::Jump(JumpKind::Nonlocal) {
+                    for &c in self.ast.child_ids(id) {
+                        if self.ast.node(c).kind == AstNodeKind::Identifier {
+                            let name = self.ast.node_text(c).to_string();
+                            self.frames[scope.0 as usize].nonlocals.insert(name, ());
+                        }
+                    }
+                }
+            }
+            AstNodeKind::Assign => {
+                let kids = self.ast.child_ids(id);
+                if kids.len() >= 2 {
+                    for &target in &kids[..kids.len() - 1] {
+                        self.collect_target_idents(scope, target);
+                    }
+                    self.collect_decls_recursive(scope, kids[kids.len() - 1]);
+                }
+            }
+            AstNodeKind::AugAssign => {
+                let kids = self.ast.child_ids(id);
+                if kids.len() >= 2 {
+                    self.collect_target_idents(scope, kids[0]);
+                    self.collect_decls_recursive(scope, kids[1]);
+                }
+            }
+            AstNodeKind::NamedExpr => {
+                let kids = self.ast.child_ids(id);
+                if kids.len() >= 2 {
+                    self.collect_target_idents(scope, kids[0]);
+                    self.collect_decls_recursive(scope, kids[1]);
+                }
+            }
+            AstNodeKind::Loop if node.detail == AstNodeDetail::Loop(LoopKind::For) => {
+                let kids = self.ast.child_ids(id);
+                if !kids.is_empty() {
+                    self.collect_target_idents(scope, kids[0]);
+                    for &k in &kids[1..] {
+                        self.collect_decls_recursive(scope, k);
+                    }
+                }
+            }
+            AstNodeKind::Container
+                if node.detail == AstNodeDetail::Container(ContainerKind::AsTarget) =>
+            {
+                for &c in self.ast.child_ids(id) {
+                    self.collect_target_idents(scope, c);
+                }
+            }
+            AstNodeKind::Except => {
+                let kids = self.ast.child_ids(id);
+                if kids.len() >= 3
+                    && self.ast.node(kids[kids.len() - 1]).kind == AstNodeKind::Block
+                    && self.ast.node(kids[kids.len() - 2]).kind == AstNodeKind::Identifier
+                {
+                    let target = kids[kids.len() - 2];
+                    let name = self.ast.node_text(target).to_string();
+                    if !self.frames[scope.0 as usize].globals.contains_key(&name) {
+                        self.define_local(scope, target, false);
+                    }
+                }
+                for &k in kids {
+                    self.collect_decls_recursive(scope, k);
+                }
+            }
+            _ => {
+                let kids = self.ast.child_ids(id).to_vec();
+                for k in kids {
+                    self.collect_decls_recursive(scope, k);
+                }
+            }
+        }
+    }
+
+    fn collect_target_idents(&mut self, scope: ScopeId, target: AstNodeId) {
+        let node = self.ast.node(target);
+        match node.kind {
+            AstNodeKind::Identifier => {
+                let name = self.ast.node_text(target);
+                if !self.frames[scope.0 as usize].globals.contains_key(name)
+                    && !self.frames[scope.0 as usize].nonlocals.contains_key(name)
+                {
+                    self.define_local(scope, target, false);
+                }
+            }
+            AstNodeKind::Container => {
+                let kids = self.ast.child_ids(target).to_vec();
+                for k in kids {
+                    self.collect_target_idents(scope, k);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LoopTargets {
+    continue_bb: BasicBlockId,
+    break_bb: BasicBlockId,
+}
+
+#[derive(Clone)]
+struct TryTargets {
+    except_bb: Option<BasicBlockId>,
+    finally_node: Option<AstNodeId>,
+}
+
+struct CfgBuilder<'a, 'r> {
+    ast: &'a NormalizedAst,
+    file_id: FileId,
+    callable: CallableId,
+    name: Option<String>,
+    origin: OriginSpan,
+    params: Vec<SymbolId>,
+    scope: ScopeId,
+    resolver: &'r mut SymbolResolver<'a>,
+    blocks: Vec<BasicBlock>,
+    edges: Vec<(BasicBlockId, BasicBlockId, EdgeKind)>,
+    current_bb: BasicBlockId,
+    terminated: bool,
+    exit_bb: BasicBlockId,
+    next_instr_id: u32,
+    next_temp_id: u32,
+    loop_stack: Vec<LoopTargets>,
+    try_stack: Vec<TryTargets>,
+}
+
+impl<'a, 'r> CfgBuilder<'a, 'r> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ast: &'a NormalizedAst,
+        file_id: FileId,
+        callable: CallableId,
+        name: Option<String>,
+        origin: OriginSpan,
+        params: Vec<SymbolId>,
+        scope: ScopeId,
+        resolver: &'r mut SymbolResolver<'a>,
+    ) -> Self {
+        let entry = BasicBlock {
+            id: BasicBlockId(0),
+            instrs: Vec::new(),
+            terminator: Terminator::Unreachable,
+        };
+        let exit = BasicBlock {
+            id: BasicBlockId(1),
+            instrs: Vec::new(),
+            terminator: Terminator::Return(None),
+        };
+        Self {
+            ast,
+            file_id,
+            callable,
+            name,
+            origin,
+            params,
+            scope,
+            resolver,
+            blocks: vec![entry, exit],
+            edges: Vec::new(),
+            current_bb: BasicBlockId(0),
+            terminated: false,
+            exit_bb: BasicBlockId(1),
+            next_instr_id: 0,
+            next_temp_id: 0,
+            loop_stack: Vec::new(),
+            try_stack: Vec::new(),
+        }
+    }
+
+    fn new_block(&mut self) -> BasicBlockId {
+        let id = BasicBlockId(self.blocks.len() as u32);
+        self.blocks.push(BasicBlock {
+            id,
+            instrs: Vec::new(),
+            terminator: Terminator::Unreachable,
+        });
+        id
+    }
+
+    fn switch_to(&mut self, bb: BasicBlockId) {
+        self.current_bb = bb;
+        self.terminated = false;
+    }
+
+    fn terminate(&mut self, term: Terminator) {
+        if self.terminated {
+            return;
+        }
+        let from = self.current_bb;
+        match &term {
+            Terminator::Goto(to) => self.edges.push((from, *to, EdgeKind::Normal)),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                self.edges.push((from, *then_bb, EdgeKind::BranchTrue));
+                self.edges.push((from, *else_bb, EdgeKind::BranchFalse));
+            }
+            Terminator::Return(_) => self.edges.push((from, self.exit_bb, EdgeKind::Normal)),
+            Terminator::Throw(_) => {
+                if let Some(exc_bb) = self.try_stack.iter().rev().find_map(|t| t.except_bb) {
+                    self.edges.push((from, exc_bb, EdgeKind::Exception));
+                } else {
+                    self.edges.push((from, self.exit_bb, EdgeKind::Exception));
+                }
+            }
+            Terminator::Unreachable => {}
+        }
+        self.blocks[from.0 as usize].terminator = term;
+        self.terminated = true;
+    }
+
+    fn emit_back_edge(&mut self, to: BasicBlockId) {
+        if self.terminated {
+            return;
+        }
+        let from = self.current_bb;
+        self.edges.push((from, to, EdgeKind::BackEdge));
+        self.blocks[from.0 as usize].terminator = Terminator::Goto(to);
+        self.terminated = true;
+    }
+
+    fn fresh_temp(&mut self) -> TempId {
+        let id = TempId(self.next_temp_id);
+        self.next_temp_id += 1;
+        id
+    }
+
+    fn push_instr(
+        &mut self,
+        origin_ast: Option<AstNodeId>,
+        origin: OriginSpan,
+        is_statement_step: bool,
+        is_synthetic: bool,
+        kind: IlInstrKind,
+    ) -> IlNodeId {
+        let id = IlNodeId(self.next_instr_id);
+        self.next_instr_id += 1;
+        self.blocks[self.current_bb.0 as usize]
+            .instrs
+            .push(IlInstr {
+                id,
+                origin_ast,
+                origin,
+                is_statement_step,
+                is_synthetic,
+                kind,
+            });
+        id
+    }
+
+    fn finish(mut self) -> FunctionCfg {
+        if !self.terminated {
+            self.terminate(Terminator::Return(None));
+        }
+        let live_out = compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
+        FunctionCfg {
+            callable: self.callable,
+            file: self.file_id,
+            name: self.name,
+            origin: self.origin,
+            params: self.params,
+            entry: BasicBlockId(0),
+            exit: self.exit_bb,
+            blocks: self.blocks,
+            edges: self.edges,
+            temp_count: self.next_temp_id,
+            live_out,
+        }
+    }
+
+    fn lower_block_stmts(&mut self, stmts: &[AstNodeId]) {
+        for &stmt in stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(stmt);
+        }
+    }
+
+    fn lower_stmt(&mut self, id: AstNodeId) {
+        let node = self.ast.node(id);
+        let origin = self.ast.origin_span(id);
+
+        match node.kind {
+            AstNodeKind::Module | AstNodeKind::Block => {
+                let kids = self.ast.child_ids(id).to_vec();
+                self.lower_block_stmts(&kids);
+            }
+            // Nested definitions are lowered as separate FunctionCfgs.
+            AstNodeKind::FunctionDef
+            | AstNodeKind::ClassDef
+            | AstNodeKind::Decorated
+            | AstNodeKind::Import => {}
+            AstNodeKind::Assign => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let rhs = self.lower_expr(kids[kids.len() - 1], false);
+                    for &target in &kids[..kids.len() - 1] {
+                        self.assign_target(target, rhs.clone(), id, origin);
+                    }
+                }
+            }
+            AstNodeKind::AugAssign => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let rhs = self.lower_expr(kids[1], false);
+                    if let Some(dst) = self.lower_lval(kids[0]) {
+                        let cur = Rval::new(Some(kids[0]), dst.origin, RvalKind::Var(dst.clone()));
+                        let combined = Rval::new(
+                            Some(id),
+                            origin,
+                            RvalKind::Binary(Box::new(cur), Box::new(rhs)),
+                        );
+                        self.push_instr(
+                            Some(id),
+                            origin,
+                            true,
+                            false,
+                            IlInstrKind::Assign { dst, src: combined },
+                        );
+                    }
+                }
+            }
+            AstNodeKind::ExprStmt => {
+                let kids = self.ast.child_ids(id).to_vec();
+                for (i, &k) in kids.iter().enumerate() {
+                    let is_last = i + 1 == kids.len();
+                    let _ = self.lower_expr(k, is_last);
+                }
+            }
+            AstNodeKind::Return => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let rv = kids.first().map(|&k| self.lower_expr(k, false));
+                // Execute any enclosing `finally` cleanup bodies once before returning
+                // so `try: return x finally: sink(x)` sees `sink(x)`.
+                let fin_nodes: Vec<AstNodeId> = self
+                    .try_stack
+                    .iter()
+                    .rev()
+                    .filter_map(|t| t.finally_node)
+                    .collect();
+                if !fin_nodes.is_empty() {
+                    let saved_try = self.try_stack.clone();
+                    self.try_stack.clear();
+                    let ret_tmp = rv.as_ref().map(|r| {
+                        let t = self.fresh_temp();
+                        self.push_instr(
+                            Some(id),
+                            origin,
+                            false,
+                            true,
+                            IlInstrKind::Assign {
+                                dst: Lval::temp(t, Some(id), origin),
+                                src: r.clone(),
+                            },
+                        );
+                        Rval::new(
+                            Some(id),
+                            origin,
+                            RvalKind::Var(Lval::temp(t, Some(id), origin)),
+                        )
+                    });
+                    for fin in fin_nodes {
+                        if let Some(fin_block) = find_last_block(self.ast, fin) {
+                            let fin_stmts = self.ast.child_ids(fin_block).to_vec();
+                            self.lower_block_stmts(&fin_stmts);
+                        }
+                    }
+                    self.try_stack = saved_try;
+                    if !self.terminated {
+                        self.terminate(Terminator::Return(ret_tmp));
+                    }
+                } else {
+                    self.terminate(Terminator::Return(rv));
+                }
+            }
+            AstNodeKind::Raise => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let rv = kids.first().map(|&k| self.lower_expr(k, false));
+                self.terminate(Terminator::Throw(rv));
+            }
+            AstNodeKind::Assert => {
+                let kids = self.ast.child_ids(id).to_vec();
+                for k in kids {
+                    let _ = self.lower_expr(k, false);
+                }
+            }
+            AstNodeKind::Delete => {
+                let kids = self.ast.child_ids(id).to_vec();
+                for k in kids {
+                    let _ = self.lower_expr(k, false);
+                }
+            }
+            AstNodeKind::ControlJump => match node.detail {
+                AstNodeDetail::Jump(JumpKind::Break) => {
+                    if let Some(targets) = self.loop_stack.last().copied() {
+                        self.terminate(Terminator::Goto(targets.break_bb));
+                    }
+                }
+                AstNodeDetail::Jump(JumpKind::Continue) => {
+                    if let Some(targets) = self.loop_stack.last().copied() {
+                        self.emit_back_edge(targets.continue_bb);
+                    }
+                }
+                _ => {}
+            },
+            AstNodeKind::If => self.lower_if(id),
+            AstNodeKind::Loop => match node.detail {
+                AstNodeDetail::Loop(LoopKind::For) => self.lower_for(id),
+                AstNodeDetail::Loop(LoopKind::While) => self.lower_while(id),
+                _ => {}
+            },
+            AstNodeKind::Try => self.lower_try(id),
+            AstNodeKind::With => self.lower_with(id),
+            AstNodeKind::Opaque(code) => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let inputs: Vec<Rval> = kids
+                    .into_iter()
+                    .map(|k| self.lower_expr(k, false))
+                    .collect();
+                self.push_instr(
+                    Some(id),
+                    origin,
+                    true,
+                    false,
+                    IlInstrKind::Opaque {
+                        code,
+                        inputs,
+                        dst: None,
+                    },
+                );
+            }
+            _ => {
+                let _ = self.lower_expr(id, true);
+            }
+        }
+    }
+
+    fn lower_if(&mut self, if_id: AstNodeId) {
+        let kids = self.ast.child_ids(if_id).to_vec();
+        if kids.len() < 2 {
+            return;
+        }
+        let join_bb = self.new_block();
+        let mut cond_node = kids[0];
+        let mut then_node = kids[1];
+        let mut clauses: Vec<AstNodeId> = kids[2..].to_vec();
+
+        loop {
+            let cond = self.lower_expr(cond_node, false);
+            let then_bb = self.new_block();
+            let else_bb = self.new_block();
+            self.terminate(Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            });
+
+            self.switch_to(then_bb);
+            self.lower_stmt(then_node);
+            if !self.terminated {
+                self.terminate(Terminator::Goto(join_bb));
+            }
+
+            self.switch_to(else_bb);
+            if clauses.is_empty() {
+                self.terminate(Terminator::Goto(join_bb));
+                break;
+            }
+            let next_clause = clauses.remove(0);
+            let detail = self.ast.node(next_clause).detail;
+            let ckids = self.ast.child_ids(next_clause).to_vec();
+            if detail == AstNodeDetail::Clause(ClauseKind::Elif) && ckids.len() >= 2 {
+                // Evaluate `elif` condition directly in `else_bb` so walrus `:=` bindings persist!
+                cond_node = ckids[0];
+                then_node = ckids[1];
+                continue;
+            } else {
+                // `else` clause.
+                self.lower_block_stmts(&ckids);
+                if !self.terminated {
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+                break;
+            }
+        }
+
+        self.switch_to(join_bb);
+    }
+
+    fn lower_for(&mut self, for_id: AstNodeId) {
+        let kids = self.ast.child_ids(for_id).to_vec();
+        if kids.len() < 3 {
+            return;
+        }
+        let target = kids[0];
+        let iterable = kids[1];
+        let body = kids[2];
+        let else_clause = kids.get(3).copied();
+
+        let iter_rv = self.lower_expr(iterable, false);
+        let header_bb = self.new_block();
+        let body_bb = self.new_block();
+        let after_bb = self.new_block();
+        let else_bb = else_clause.map(|_| self.new_block());
+
+        self.terminate(Terminator::Goto(header_bb));
+        self.switch_to(header_bb);
+
+        let origin = self.ast.origin_span(for_id);
+        self.assign_target(target, iter_rv, for_id, origin);
+        let cond = Rval::new(Some(for_id), origin, RvalKind::Literal);
+        self.terminate(Terminator::Branch {
+            cond,
+            then_bb: body_bb,
+            else_bb: else_bb.unwrap_or(after_bb),
+        });
+
+        self.loop_stack.push(LoopTargets {
+            continue_bb: header_bb,
+            break_bb: after_bb,
+        });
+        self.switch_to(body_bb);
+        self.lower_stmt(body);
+        if !self.terminated {
+            self.emit_back_edge(header_bb);
+        }
+        self.loop_stack.pop();
+
+        if let (Some(ec), Some(ebb)) = (else_clause, else_bb) {
+            self.switch_to(ebb);
+            let ekids = self.ast.child_ids(ec).to_vec();
+            self.lower_block_stmts(&ekids);
+            if !self.terminated {
+                self.terminate(Terminator::Goto(after_bb));
+            }
+        }
+
+        self.switch_to(after_bb);
+    }
+
+    fn lower_while(&mut self, while_id: AstNodeId) {
+        let kids = self.ast.child_ids(while_id).to_vec();
+        if kids.len() < 2 {
+            return;
+        }
+        let cond_node = kids[0];
+        let body = kids[1];
+        let else_clause = kids.get(2).copied();
+
+        let header_bb = self.new_block();
+        let body_bb = self.new_block();
+        let after_bb = self.new_block();
+        let else_bb = else_clause.map(|_| self.new_block());
+
+        self.terminate(Terminator::Goto(header_bb));
+        self.switch_to(header_bb);
+
+        let cond = self.lower_expr(cond_node, false);
+        self.terminate(Terminator::Branch {
+            cond,
+            then_bb: body_bb,
+            else_bb: else_bb.unwrap_or(after_bb),
+        });
+
+        self.loop_stack.push(LoopTargets {
+            continue_bb: header_bb,
+            break_bb: after_bb,
+        });
+        self.switch_to(body_bb);
+        self.lower_stmt(body);
+        if !self.terminated {
+            self.emit_back_edge(header_bb);
+        }
+        self.loop_stack.pop();
+
+        if let (Some(ec), Some(ebb)) = (else_clause, else_bb) {
+            self.switch_to(ebb);
+            let ekids = self.ast.child_ids(ec).to_vec();
+            self.lower_block_stmts(&ekids);
+            if !self.terminated {
+                self.terminate(Terminator::Goto(after_bb));
+            }
+        }
+
+        self.switch_to(after_bb);
+    }
+
+    fn lower_try(&mut self, try_id: AstNodeId) {
+        let kids = self.ast.child_ids(try_id).to_vec();
+        if kids.is_empty() {
+            return;
+        }
+        let try_body = kids[0];
+        let mut excepts = Vec::new();
+        let mut else_clause = None;
+        let mut finally_clause = None;
+
+        for &k in &kids[1..] {
+            match self.ast.node(k).kind {
+                AstNodeKind::Except => excepts.push(k),
+                AstNodeKind::Else => else_clause = Some(k),
+                AstNodeKind::Finally => finally_clause = Some(k),
+                _ => {}
+            }
+        }
+
+        let after_bb = self.new_block();
+        let finally_bb = finally_clause.map(|_| self.new_block());
+        let normal_post_bb = finally_bb.unwrap_or(after_bb);
+        let exc_entry_bb = if !excepts.is_empty() {
+            Some(self.new_block())
+        } else {
+            None
+        };
+
+        let try_entry_bb = self.new_block();
+        self.terminate(Terminator::Goto(try_entry_bb));
+
+        // Conservative exception edge from try entry to except handlers.
+        if let Some(ebb) = exc_entry_bb {
+            self.edges.push((try_entry_bb, ebb, EdgeKind::Exception));
+        } else if let Some(fbb) = finally_bb {
+            self.edges.push((try_entry_bb, fbb, EdgeKind::Exception));
+        }
+
+        self.try_stack.push(TryTargets {
+            except_bb: exc_entry_bb,
+            finally_node: finally_clause,
+        });
+        self.switch_to(try_entry_bb);
+        self.lower_stmt(try_body);
+
+        // Remember normal end of try body for optional `else` clause.
+        let try_fell_through = !self.terminated;
+        let try_end_bb = self.current_bb;
+
+        self.try_stack.pop();
+
+        // Also allow early-exception path from mid-try into except/finally conservatively.
+        if let Some(ebb) = exc_entry_bb {
+            self.edges.push((try_end_bb, ebb, EdgeKind::Exception));
+        }
+
+        if try_fell_through {
+            if let Some(ec) = else_clause {
+                let else_bb = self.new_block();
+                self.terminate(Terminator::Goto(else_bb));
+                self.switch_to(else_bb);
+                let ekids = self.ast.child_ids(ec).to_vec();
+                self.lower_block_stmts(&ekids);
+                if !self.terminated {
+                    self.terminate(Terminator::Goto(normal_post_bb));
+                }
+            } else {
+                self.terminate(Terminator::Goto(normal_post_bb));
+            }
+        }
+
+        if let Some(ebb) = exc_entry_bb {
+            self.switch_to(ebb);
+            let mut handler_bbs = Vec::with_capacity(excepts.len());
+            for &exc in &excepts {
+                let hbb = self.new_block();
+                handler_bbs.push((exc, hbb));
+                self.edges.push((ebb, hbb, EdgeKind::Exception));
+            }
+            if let Some((_, first_hbb)) = handler_bbs.first() {
+                self.terminate(Terminator::Goto(*first_hbb));
+            }
+            for (i, (exc, hbb)) in handler_bbs.iter().copied().enumerate() {
+                self.switch_to(hbb);
+                if let Some(&(_, next_hbb)) = handler_bbs.get(i + 1) {
+                    self.edges.push((hbb, next_hbb, EdgeKind::Exception));
+                }
+                let ekids = self.ast.child_ids(exc).to_vec();
+                if let Some(block_pos) = ekids
+                    .iter()
+                    .rposition(|&c| self.ast.node(c).kind == AstNodeKind::Block)
+                {
+                    // `except E as e:` -> bind `e` as a fresh local symbol (killing any outer `e`).
+                    // tree-sitter-python 0.25 wraps `E as e` in `as_pattern` -> `[E, as_pattern_target(e)]`.
+                    let origin = self.ast.origin_span(exc);
+                    let src = Rval::new(Some(exc), origin, RvalKind::Literal);
+                    if block_pos >= 1 {
+                        let before = ekids[block_pos - 1];
+                        let bnode = self.ast.node(before);
+                        if bnode.kind == AstNodeKind::Container
+                            && bnode.detail == AstNodeDetail::Container(ContainerKind::AsPattern)
+                        {
+                            let akids = self.ast.child_ids(before).to_vec();
+                            if akids.len() >= 2 {
+                                let target_wrap = akids[1];
+                                let target = if self.ast.node(target_wrap).detail
+                                    == AstNodeDetail::Container(ContainerKind::AsTarget)
+                                {
+                                    self.ast
+                                        .child_ids(target_wrap)
+                                        .first()
+                                        .copied()
+                                        .unwrap_or(target_wrap)
+                                } else {
+                                    target_wrap
+                                };
+                                self.assign_target(target, src, exc, origin);
+                            }
+                        } else if block_pos >= 2 && bnode.kind == AstNodeKind::Identifier {
+                            self.assign_target(before, src, exc, origin);
+                        }
+                    }
+                    self.lower_stmt(ekids[block_pos]);
+                }
+                if !self.terminated {
+                    self.terminate(Terminator::Goto(normal_post_bb));
+                }
+            }
+        }
+
+        if let (Some(fin), Some(fbb)) = (finally_clause, finally_bb) {
+            self.switch_to(fbb);
+            if let Some(fin_block) = find_last_block(self.ast, fin) {
+                let fin_stmts = self.ast.child_ids(fin_block).to_vec();
+                self.lower_block_stmts(&fin_stmts);
+            }
+            if !self.terminated {
+                self.terminate(Terminator::Goto(after_bb));
+            }
+        }
+
+        self.switch_to(after_bb);
+    }
+
+    fn lower_with(&mut self, with_id: AstNodeId) {
+        let kids = self.ast.child_ids(with_id).to_vec();
+        for &kid in &kids {
+            match self.ast.node(kid).kind {
+                AstNodeKind::With => {
+                    // `with_clause` -> `with_item` -> `as_pattern` or expr
+                    self.lower_with_items(kid);
+                }
+                AstNodeKind::Block => {
+                    self.lower_stmt(kid);
+                }
+                _ => {
+                    let _ = self.lower_expr(kid, false);
+                }
+            }
+        }
+    }
+
+    fn lower_with_items(&mut self, node_id: AstNodeId) {
+        let kids = self.ast.child_ids(node_id).to_vec();
+        for &kid in &kids {
+            let knode = self.ast.node(kid);
+            if knode.kind == AstNodeKind::With {
+                self.lower_with_items(kid);
+            } else if knode.kind == AstNodeKind::Container
+                && knode.detail == AstNodeDetail::Container(ContainerKind::AsPattern)
+            {
+                let akids = self.ast.child_ids(kid).to_vec();
+                if akids.len() >= 2 {
+                    let val = self.lower_expr(akids[0], false);
+                    let target_wrap = akids[1];
+                    let target = if self.ast.node(target_wrap).detail
+                        == AstNodeDetail::Container(ContainerKind::AsTarget)
+                    {
+                        self.ast
+                            .child_ids(target_wrap)
+                            .first()
+                            .copied()
+                            .unwrap_or(target_wrap)
+                    } else {
+                        target_wrap
+                    };
+                    self.assign_target(target, val, kid, self.ast.origin_span(kid));
+                }
+            } else {
+                let _ = self.lower_expr(kid, false);
+            }
+        }
+    }
+
+    fn assign_target(
+        &mut self,
+        target: AstNodeId,
+        rhs: Rval,
+        stmt_id: AstNodeId,
+        stmt_origin: OriginSpan,
+    ) {
+        let tnode = self.ast.node(target);
+        if tnode.kind == AstNodeKind::Container
+            && matches!(
+                tnode.detail,
+                AstNodeDetail::Container(ContainerKind::Tuple | ContainerKind::List)
+            )
+        {
+            let elems = self.ast.child_ids(target).to_vec();
+            for elem in elems {
+                self.assign_target(elem, rhs.clone(), stmt_id, stmt_origin);
+            }
+            return;
+        }
+        if let Some(dst) = self.lower_lval(target) {
+            self.push_instr(
+                Some(stmt_id),
+                stmt_origin,
+                true,
+                false,
+                IlInstrKind::Assign { dst, src: rhs },
+            );
+        }
+    }
+
+    fn lower_lval(&mut self, id: AstNodeId) -> Option<Lval> {
+        let node = self.ast.node(id);
+        let origin = self.ast.origin_span(id);
+        match node.kind {
+            AstNodeKind::Identifier => {
+                let (_sym, base) = self.resolver.bind_target(self.scope, id);
+                Some(Lval {
+                    base,
+                    offsets: Vec::new(),
+                    origin_ast: Some(id),
+                    origin,
+                })
+            }
+            AstNodeKind::Attribute => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let field_name = self.ast.node_text(kids[1]).to_string();
+                    if let Some(mut base_lval) = self.lower_lval_read(kids[0]) {
+                        base_lval.offsets.push(LvalOffset::Field(field_name));
+                        base_lval.origin_ast = Some(id);
+                        base_lval.origin = origin;
+                        return Some(base_lval);
+                    }
+                    let rv = self.lower_expr(kids[0], false);
+                    let t = self.fresh_temp();
+                    self.push_instr(
+                        Some(kids[0]),
+                        rv.origin,
+                        false,
+                        true,
+                        IlInstrKind::Assign {
+                            dst: Lval::temp(t, Some(kids[0]), rv.origin),
+                            src: rv,
+                        },
+                    );
+                    return Some(Lval {
+                        base: VarBase::Temp(t),
+                        offsets: vec![LvalOffset::Field(field_name)],
+                        origin_ast: Some(id),
+                        origin,
+                    });
+                }
+                None
+            }
+            AstNodeKind::Subscript => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if !kids.is_empty() {
+                    // Evaluate index expressions for side effects / sources.
+                    for &idx in &kids[1..] {
+                        let _ = self.lower_expr(idx, false);
+                    }
+                    if let Some(mut base_lval) = self.lower_lval_read(kids[0]) {
+                        base_lval.offsets.push(LvalOffset::DynamicIndex);
+                        base_lval.origin_ast = Some(id);
+                        base_lval.origin = origin;
+                        return Some(base_lval);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_lval_read(&mut self, id: AstNodeId) -> Option<Lval> {
+        let node = self.ast.node(id);
+        let origin = self.ast.origin_span(id);
+        match node.kind {
+            AstNodeKind::Identifier => {
+                let (_sym, base) = self.resolver.resolve_name(self.scope, id);
+                Some(Lval {
+                    base,
+                    offsets: Vec::new(),
+                    origin_ast: Some(id),
+                    origin,
+                })
+            }
+            AstNodeKind::Attribute => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let field_name = self.ast.node_text(kids[1]).to_string();
+                    let mut base_lval = self.lower_lval_read(kids[0])?;
+                    base_lval.offsets.push(LvalOffset::Field(field_name));
+                    base_lval.origin_ast = Some(id);
+                    base_lval.origin = origin;
+                    Some(base_lval)
+                } else {
+                    None
+                }
+            }
+            AstNodeKind::Subscript => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if !kids.is_empty() {
+                    let mut base_lval = self.lower_lval_read(kids[0])?;
+                    base_lval.offsets.push(LvalOffset::DynamicIndex);
+                    base_lval.origin_ast = Some(id);
+                    base_lval.origin = origin;
+                    Some(base_lval)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_expr(&mut self, id: AstNodeId, as_stmt_step: bool) -> Rval {
+        let node = self.ast.node(id);
+        let origin = self.ast.origin_span(id);
+        match node.kind {
+            AstNodeKind::Identifier => {
+                let (_sym, base) = self.resolver.resolve_name(self.scope, id);
+                Rval::new(
+                    Some(id),
+                    origin,
+                    RvalKind::Var(Lval {
+                        base,
+                        offsets: Vec::new(),
+                        origin_ast: Some(id),
+                        origin,
+                    }),
+                )
+            }
+            AstNodeKind::Literal => Rval::new(Some(id), origin, RvalKind::Literal),
+            AstNodeKind::Attribute => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let field_name = self.ast.node_text(kids[1]).to_string();
+                    let recv = self.lower_expr(kids[0], false);
+                    match recv.kind {
+                        RvalKind::Var(mut lval) => {
+                            lval.offsets.push(LvalOffset::Field(field_name));
+                            lval.origin_ast = Some(id);
+                            lval.origin = origin;
+                            Rval::new(Some(id), origin, RvalKind::Var(lval))
+                        }
+                        _ => {
+                            let t = self.fresh_temp();
+                            self.push_instr(
+                                Some(kids[0]),
+                                recv.origin,
+                                false,
+                                true,
+                                IlInstrKind::Assign {
+                                    dst: Lval::temp(t, Some(kids[0]), recv.origin),
+                                    src: recv,
+                                },
+                            );
+                            Rval::new(
+                                Some(id),
+                                origin,
+                                RvalKind::Var(Lval {
+                                    base: VarBase::Temp(t),
+                                    offsets: vec![LvalOffset::Field(field_name)],
+                                    origin_ast: Some(id),
+                                    origin,
+                                }),
+                            )
+                        }
+                    }
+                } else {
+                    Rval::new(Some(id), origin, RvalKind::Literal)
+                }
+            }
+            AstNodeKind::Subscript => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.is_empty() {
+                    return Rval::new(Some(id), origin, RvalKind::Literal);
+                }
+                let base_rv = self.lower_expr(kids[0], false);
+                let mut idx_rvs = Vec::new();
+                for &idx in &kids[1..] {
+                    idx_rvs.push(self.lower_expr(idx, false));
+                }
+                match base_rv.kind {
+                    RvalKind::Var(mut lval) => {
+                        lval.offsets.push(LvalOffset::DynamicIndex);
+                        lval.origin_ast = Some(id);
+                        lval.origin = origin;
+                        Rval::new(Some(id), origin, RvalKind::Var(lval))
+                    }
+                    _ => base_rv,
+                }
+            }
+            AstNodeKind::Slice => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let parts: Vec<Rval> = kids
+                    .into_iter()
+                    .map(|k| self.lower_expr(k, false))
+                    .collect();
+                Rval::new(Some(id), origin, RvalKind::Container(parts))
+            }
+            AstNodeKind::Call => self.lower_call(id, as_stmt_step),
+            AstNodeKind::BinaryOp | AstNodeKind::BoolOp => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let l = self.lower_expr(kids[0], false);
+                    let r = self.lower_expr(kids[1], false);
+                    Rval::new(Some(id), origin, RvalKind::Binary(Box::new(l), Box::new(r)))
+                } else {
+                    Rval::new(Some(id), origin, RvalKind::Literal)
+                }
+            }
+            AstNodeKind::Compare => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let mut parts = Vec::new();
+                for k in kids {
+                    if self.ast.node(k).kind != AstNodeKind::Operator {
+                        parts.push(self.lower_expr(k, false));
+                    }
+                }
+                Rval::new(Some(id), origin, RvalKind::Container(parts))
+            }
+            AstNodeKind::UnaryOp | AstNodeKind::Await | AstNodeKind::Yield => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if let Some(&k) = kids.first() {
+                    let inner = self.lower_expr(k, false);
+                    Rval::new(Some(id), origin, RvalKind::Unary(Box::new(inner)))
+                } else {
+                    Rval::new(Some(id), origin, RvalKind::Literal)
+                }
+            }
+            AstNodeKind::Conditional => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 3 {
+                    let true_rv = self.lower_expr(kids[0], false);
+                    let cond_rv = self.lower_expr(kids[1], false);
+                    let false_rv = self.lower_expr(kids[2], false);
+                    let t = self.fresh_temp();
+                    let then_bb = self.new_block();
+                    let else_bb = self.new_block();
+                    let join_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: cond_rv,
+                        then_bb,
+                        else_bb,
+                    });
+                    self.switch_to(then_bb);
+                    self.push_instr(
+                        Some(id),
+                        origin,
+                        false,
+                        true,
+                        IlInstrKind::Assign {
+                            dst: Lval::temp(t, Some(id), origin),
+                            src: true_rv,
+                        },
+                    );
+                    self.terminate(Terminator::Goto(join_bb));
+                    self.switch_to(else_bb);
+                    self.push_instr(
+                        Some(id),
+                        origin,
+                        false,
+                        true,
+                        IlInstrKind::Assign {
+                            dst: Lval::temp(t, Some(id), origin),
+                            src: false_rv,
+                        },
+                    );
+                    self.terminate(Terminator::Goto(join_bb));
+                    self.switch_to(join_bb);
+                    Rval::new(
+                        Some(id),
+                        origin,
+                        RvalKind::Var(Lval::temp(t, Some(id), origin)),
+                    )
+                } else {
+                    Rval::new(Some(id), origin, RvalKind::Literal)
+                }
+            }
+            AstNodeKind::NamedExpr => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let rhs = self.lower_expr(kids[1], false);
+                    if let Some(dst) = self.lower_lval(kids[0]) {
+                        self.push_instr(
+                            Some(id),
+                            origin,
+                            true,
+                            false,
+                            IlInstrKind::Assign {
+                                dst: dst.clone(),
+                                src: rhs,
+                            },
+                        );
+                        return Rval::new(Some(id), origin, RvalKind::Var(dst));
+                    }
+                    return rhs;
+                }
+                Rval::new(Some(id), origin, RvalKind::Literal)
+            }
+            AstNodeKind::FormatString | AstNodeKind::FormatInterpolation => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let mut parts = Vec::new();
+                for k in kids {
+                    if self.ast.node(k).kind != AstNodeKind::Literal {
+                        parts.push(self.lower_expr(k, false));
+                    }
+                }
+                Rval::new(Some(id), origin, RvalKind::Format(parts))
+            }
+            AstNodeKind::Container => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let parts: Vec<Rval> = kids
+                    .into_iter()
+                    .map(|k| self.lower_expr(k, false))
+                    .collect();
+                Rval::new(Some(id), origin, RvalKind::Container(parts))
+            }
+            AstNodeKind::Comprehension => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let parts: Vec<Rval> = kids
+                    .into_iter()
+                    .map(|k| self.lower_expr(k, false))
+                    .collect();
+                Rval::new(Some(id), origin, RvalKind::Container(parts))
+            }
+            AstNodeKind::Lambda => Rval::new(Some(id), origin, RvalKind::Literal),
+            AstNodeKind::Opaque(code) => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let inputs: Vec<Rval> = kids
+                    .into_iter()
+                    .map(|k| self.lower_expr(k, false))
+                    .collect();
+                let t = self.fresh_temp();
+                self.push_instr(
+                    Some(id),
+                    origin,
+                    false,
+                    false,
+                    IlInstrKind::Opaque {
+                        code,
+                        inputs,
+                        dst: Some(Lval::temp(t, Some(id), origin)),
+                    },
+                );
+                Rval::new(
+                    Some(id),
+                    origin,
+                    RvalKind::Var(Lval::temp(t, Some(id), origin)),
+                )
+            }
+            _ => Rval::new(Some(id), origin, RvalKind::Literal),
+        }
+    }
+
+    fn lower_call(&mut self, call_id: AstNodeId, as_stmt_step: bool) -> Rval {
+        let origin = self.ast.origin_span(call_id);
+        let kids = self.ast.child_ids(call_id).to_vec();
+        if kids.is_empty() {
+            return Rval::new(Some(call_id), origin, RvalKind::Literal);
+        }
+
+        let callee_node = kids[0];
+        let callee_kind = self.ast.node(callee_node).kind;
+        let callee_origin = self.ast.origin_span(callee_node);
+
+        let (callee, receiver) = match callee_kind {
+            AstNodeKind::Identifier => {
+                let name = self.ast.node_text(callee_node).to_string();
+                let _ = self.resolver.resolve_name(self.scope, callee_node);
+                (
+                    CallTarget::Direct {
+                        name,
+                        origin_ast: Some(callee_node),
+                        origin: callee_origin,
+                    },
+                    None,
+                )
+            }
+            AstNodeKind::Attribute => {
+                let akids = self.ast.child_ids(callee_node).to_vec();
+                if akids.len() >= 2 {
+                    let recv = self.lower_expr(akids[0], false);
+                    let method_name = self.ast.node_text(akids[1]).to_string();
+                    let full_name = if let Some(prefix) = dotted_name(self.ast, akids[0]) {
+                        format!("{prefix}.{method_name}")
+                    } else {
+                        method_name
+                    };
+                    (
+                        CallTarget::Direct {
+                            name: full_name,
+                            origin_ast: Some(callee_node),
+                            origin: callee_origin,
+                        },
+                        Some(recv),
+                    )
+                } else {
+                    let rv = self.lower_expr(callee_node, false);
+                    (CallTarget::Dynamic(rv), None)
+                }
+            }
+            _ => {
+                let rv = self.lower_expr(callee_node, false);
+                (CallTarget::Dynamic(rv), None)
+            }
+        };
+
+        let mut args = Vec::new();
+        let mut kwargs = Vec::new();
+        for &arg in &kids[1..] {
+            let anode = self.ast.node(arg);
+            if anode.kind == AstNodeKind::KeywordArg {
+                let kkids = self.ast.child_ids(arg).to_vec();
+                if kkids.len() >= 2 {
+                    let kname = self.ast.node_text(kkids[0]).to_string();
+                    let kval = self.lower_expr(kkids[1], false);
+                    kwargs.push((kname, kval));
+                }
+            } else if anode.kind == AstNodeKind::Container
+                && matches!(
+                    anode.detail,
+                    AstNodeDetail::Container(ContainerKind::ListSplat | ContainerKind::DictSplat)
+                )
+            {
+                if let Some(&inner) = self.ast.child_ids(arg).first() {
+                    args.push(self.lower_expr(inner, false));
+                }
+            } else {
+                args.push(self.lower_expr(arg, false));
+            }
+        }
+
+        let t = self.fresh_temp();
+        self.push_instr(
+            Some(call_id),
+            origin,
+            as_stmt_step,
+            false,
+            IlInstrKind::Call {
+                dst: Some(Lval::temp(t, Some(call_id), origin)),
+                callee,
+                receiver,
+                args,
+                kwargs,
+            },
+        );
+
+        Rval::new(
+            Some(call_id),
+            origin,
+            RvalKind::Var(Lval::temp(t, Some(call_id), origin)),
+        )
+    }
+}
+
+fn dotted_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
+    match ast.node(id).kind {
+        AstNodeKind::Identifier => Some(ast.node_text(id).to_string()),
+        AstNodeKind::Attribute => {
+            let kids = ast.child_ids(id);
+            if kids.len() >= 2 {
+                let prefix = dotted_name(ast, kids[0])?;
+                let attr = ast.node_text(kids[1]);
+                Some(format!("{prefix}.{attr}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Computes backward temporary liveness (`live_out`) bitsets for every basic block.
+fn compute_temp_liveness(
+    blocks: &[BasicBlock],
+    edges: &[(BasicBlockId, BasicBlockId, EdgeKind)],
+    temp_count: u32,
+) -> Vec<Vec<u64>> {
+    let n = blocks.len();
+    let words = (temp_count as usize).div_ceil(64);
+    if words == 0 {
+        return vec![Vec::new(); n];
+    }
+
+    let mut uses = vec![vec![0u64; words]; n];
+    let mut defs = vec![vec![0u64; words]; n];
+
+    for (bi, bb) in blocks.iter().enumerate() {
+        for instr in &bb.instrs {
+            match &instr.kind {
+                IlInstrKind::Assign { dst, src } => {
+                    record_rval_temps(src, &defs[bi], &mut uses[bi]);
+                    if let VarBase::Temp(t) = dst.base {
+                        set_bit(&mut defs[bi], t.0 as usize);
+                    }
+                    // Field/index write reads the base temp.
+                    if !dst.offsets.is_empty()
+                        && let VarBase::Temp(t) = dst.base
+                    {
+                        record_temp_use(t, &defs[bi], &mut uses[bi]);
+                    }
+                }
+                IlInstrKind::Call {
+                    dst,
+                    callee,
+                    receiver,
+                    args,
+                    kwargs,
+                } => {
+                    if let CallTarget::Dynamic(rv) = callee {
+                        record_rval_temps(rv, &defs[bi], &mut uses[bi]);
+                    }
+                    if let Some(rv) = receiver {
+                        record_rval_temps(rv, &defs[bi], &mut uses[bi]);
+                    }
+                    for a in args {
+                        record_rval_temps(a, &defs[bi], &mut uses[bi]);
+                    }
+                    for (_, v) in kwargs {
+                        record_rval_temps(v, &defs[bi], &mut uses[bi]);
+                    }
+                    if let Some(d) = dst
+                        && let VarBase::Temp(t) = d.base
+                    {
+                        set_bit(&mut defs[bi], t.0 as usize);
+                    }
+                }
+                IlInstrKind::Opaque { inputs, dst, .. } => {
+                    for inp in inputs {
+                        record_rval_temps(inp, &defs[bi], &mut uses[bi]);
+                    }
+                    if let Some(d) = dst
+                        && let VarBase::Temp(t) = d.base
+                    {
+                        set_bit(&mut defs[bi], t.0 as usize);
+                    }
+                }
+            }
+        }
+        match &bb.terminator {
+            Terminator::Branch { cond, .. } => record_rval_temps(cond, &defs[bi], &mut uses[bi]),
+            Terminator::Return(Some(rv)) | Terminator::Throw(Some(rv)) => {
+                record_rval_temps(rv, &defs[bi], &mut uses[bi]);
+            }
+            _ => {}
+        }
+    }
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(from, to, _) in edges {
+        succs[from.0 as usize].push(to.0 as usize);
+    }
+
+    let mut live_in = vec![vec![0u64; words]; n];
+    let mut live_out = vec![vec![0u64; words]; n];
+    let mut changed = true;
+
+    while changed {
+        changed = false;
+        for bi in (0..n).rev() {
+            for &succ in &succs[bi] {
+                for w in 0..words {
+                    let next = live_out[bi][w] | live_in[succ][w];
+                    if next != live_out[bi][w] {
+                        live_out[bi][w] = next;
+                        changed = true;
+                    }
+                }
+            }
+            for w in 0..words {
+                let next_in = uses[bi][w] | (live_out[bi][w] & !defs[bi][w]);
+                if next_in != live_in[bi][w] {
+                    live_in[bi][w] = next_in;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    live_out
+}
+
+#[inline]
+fn set_bit(bits: &mut [u64], idx: usize) {
+    bits[idx / 64] |= 1u64 << (idx % 64);
+}
+
+#[inline]
+fn get_bit(bits: &[u64], idx: usize) -> bool {
+    (bits[idx / 64] & (1u64 << (idx % 64))) != 0
+}
+
+#[inline]
+fn record_temp_use(t: TempId, defs: &[u64], uses: &mut [u64]) {
+    let idx = t.0 as usize;
+    if !get_bit(defs, idx) {
+        set_bit(uses, idx);
+    }
+}
+
+fn record_rval_temps(rv: &Rval, defs: &[u64], uses: &mut [u64]) {
+    match &rv.kind {
+        RvalKind::Var(lval) => {
+            if let VarBase::Temp(t) = lval.base {
+                record_temp_use(t, defs, uses);
+            }
+        }
+        RvalKind::Literal => {}
+        RvalKind::Unary(inner) => record_rval_temps(inner, defs, uses),
+        RvalKind::Binary(l, r) => {
+            record_rval_temps(l, defs, uses);
+            record_rval_temps(r, defs, uses);
+        }
+        RvalKind::Container(items) | RvalKind::Format(items) => {
+            for item in items {
+                record_rval_temps(item, defs, uses);
+            }
+        }
+    }
+}
