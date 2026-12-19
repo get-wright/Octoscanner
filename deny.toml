@@ -1,0 +1,25 @@
+# cargo-deny policy for Octoscanner (ADR 0004 / offline OSI-permissive policy).
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "Unlicense",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = [
+    { name = "notify", reason = "CC0-1.0 is not OSI-approved; use an OSI-permissive FileWatchAdapter instead" },
+]

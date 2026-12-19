@@ -1,0 +1,202 @@
+use octo_lang::LanguageRegistry;
+use octo_match::{RuleSource, compile_rules};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_octoscanner")
+}
+
+#[test]
+fn validates_reference_and_oss_rule_packs_with_exit_0() {
+    let root = repo_root();
+    let ref_rules = root.join("tests/conformance/reference/rules.yaml");
+    let oss_rules = root.join("tests/fixtures/python/oss/rules.yaml");
+
+    let output = Command::new(bin_path())
+        .args(["validate-rules", "--rules"])
+        .arg(&ref_rules)
+        .arg("--rules")
+        .arg(&oss_rules)
+        .output()
+        .expect("failed to execute octoscanner");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Validated 20 rule(s)"), "stdout: {stdout}");
+    assert!(output.stderr.is_empty());
+
+    // Also verify normalized exactness defaults on the real reference rules.
+    let ref_content = fs::read_to_string(&ref_rules).unwrap();
+    let host = LanguageRegistry::new();
+    let compiled = compile_rules(
+        &[RuleSource {
+            file: "rules.yaml",
+            content: &ref_content,
+        }],
+        &host,
+    )
+    .unwrap();
+    assert_eq!(compiled.rule_count(), 16);
+    let local_flow = compiled
+        .rules()
+        .iter()
+        .find(|r| r.rule_id == "local-flow")
+        .unwrap();
+    assert!(!local_flow.sources[0].exact);
+    assert!(!local_flow.sanitizers[0].exact);
+    assert!(local_flow.sinks[0].exact);
+}
+
+#[test]
+fn rejects_all_six_invalid_conformance_fixtures_with_exact_codes() {
+    let root = repo_root();
+    let invalid_dir = root.join("tests/conformance/invalid");
+    let expected_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(invalid_dir.join("expected.json")).unwrap())
+            .unwrap();
+
+    let cases = expected_json["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 6);
+
+    for case in cases {
+        let file = case["file"].as_str().unwrap();
+        let expected_code = case["code"].as_str().unwrap();
+        let path = invalid_dir.join(file);
+
+        let output = Command::new(bin_path())
+            .args(["validate-rules", "--rules"])
+            .arg(&path)
+            .output()
+            .expect("failed to execute octoscanner");
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit 2 for {file}, stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "stdout must be empty on error for {file}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_code),
+            "expected {expected_code} for {file}, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(file),
+            "expected YAML filename {file} in diagnostic:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("(rule `"),
+            "expected rule ID in diagnostic for {file}:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn rejects_lowercase_metavariable_and_supports_directory_discovery() {
+    let root = repo_root();
+    let tmp_dir = std::env::temp_dir().join(format!("octoscanner-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("nested")).unwrap();
+
+    // Valid directory scan.
+    let valid_yaml = r#"
+rules:
+  - id: dir-rule-a
+    languages: [python]
+    message: Valid rule in dir
+    severity: INFO
+    pattern: foo("$lower", ...) # $bad ...
+"#;
+    fs::write(tmp_dir.join("nested/a.yml"), valid_yaml).unwrap();
+
+    let ok_out = Command::new(bin_path())
+        .args(["validate-rules", "--rules"])
+        .arg(&tmp_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    // Add a rule with lowercase metavariable -> entire directory must fail atomically with exit 2.
+    let bad_yaml = r#"
+rules:
+  - id: bad-lower
+    languages: [python]
+    message: Lowercase metavariable
+    severity: INFO
+    pattern: sink($lower)
+"#;
+    fs::write(tmp_dir.join("b.yaml"), bad_yaml).unwrap();
+
+    let bad_out = Command::new(bin_path())
+        .args(["validate-rules", "--rules"])
+        .arg(&tmp_dir)
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert!(bad_out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(stderr.contains("E_PATTERN_PARSE"), "stderr: {stderr}");
+    assert!(stderr.contains("$lower"), "stderr: {stderr}");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let _ = root;
+}
+
+#[test]
+fn rejects_unimplemented_language_tags_explicitly() {
+    let tmp_file = std::env::temp_dir().join(format!("octoscanner-go-{}.yaml", std::process::id()));
+    fs::write(
+        &tmp_file,
+        r#"
+rules:
+  - id: go-rule
+    languages: [go]
+    message: Go rule not yet implemented
+    severity: WARNING
+    pattern: exec.Command($CMD)
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin_path())
+        .args(["validate-rules", "--rules"])
+        .arg(&tmp_file)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&tmp_file);
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("E_UNSUPPORTED_OPERATOR"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("go"), "stderr: {stderr}");
+}
