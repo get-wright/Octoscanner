@@ -3,14 +3,12 @@ use crate::span::ByteSpan;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Syntactic fragment kind produced when lowering a rule pattern.
+/// Syntactic fragment kind produced when validating a rule pattern.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PatternFragmentKind {
     Module,
     Statement,
     Expression,
-    ParameterList,
-    CallArgumentList,
 }
 
 /// Placeholder classification inside a rewritten pattern.
@@ -32,32 +30,15 @@ pub struct PatternHole {
     pub rewritten_span: ByteSpan,
 }
 
-/// Tree-sitter-free node in a parsed rule pattern AST.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PatternNode {
-    pub kind: String,
-    pub span: ByteSpan,
-    pub hole_id: Option<u32>,
-    pub field: Option<String>,
-    pub is_named: bool,
-    pub children: Vec<u32>,
-}
-
-/// Owned, grammar-free representation of a parsed rule pattern.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PatternAst {
-    pub root: u32,
-    pub nodes: Vec<PatternNode>,
-}
-
-/// Validated and lowered rule pattern returned by a `PatternLanguageHost`.
+/// Language-agnostic validated rule pattern returned by a `PatternLanguageHost`.
+///
+/// Grammar-specific tree-sitter node kinds, fields, and CST structure remain strictly
+/// private inside `octo-lang` (ADR 0004).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ParsedPattern {
     pub language: LanguageId,
-    pub raw: String,
-    pub rewritten: String,
     pub fragment: PatternFragmentKind,
-    pub ast: PatternAst,
+    pub source: String,
     pub holes: Vec<PatternHole>,
     pub bound_metavars: Vec<String>,
 }

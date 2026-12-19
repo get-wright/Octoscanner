@@ -37,9 +37,13 @@ fn validates_reference_and_oss_rule_packs_with_exit_0() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Validated 20 rule(s)"), "stdout: {stdout}");
-    assert!(output.stderr.is_empty());
+    assert!(
+        output.stdout.is_empty(),
+        "operational validation summary must go to stderr, got stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Validated 20 rule(s)"), "stderr: {stderr}");
 
     // Also verify normalized exactness defaults on the real reference rules.
     let ref_content = fs::read_to_string(&ref_rules).unwrap();
@@ -199,4 +203,31 @@ rules:
         "stderr: {stderr}"
     );
     assert!(stderr.contains("go"), "stderr: {stderr}");
+}
+
+#[test]
+fn deduplicates_relative_and_absolute_rules_paths() {
+    let root = repo_root();
+    let abs_rules = root.join("tests/conformance/reference/rules.yaml");
+    let rel_rules = "tests/conformance/reference/rules.yaml";
+
+    let output = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["validate-rules", "--rules", rel_rules, "--rules"])
+        .arg(&abs_rules)
+        .output()
+        .expect("failed to execute octoscanner");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Validated 16 rule(s) across 1 file(s)"),
+        "stderr: {stderr}"
+    );
 }

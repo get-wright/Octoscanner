@@ -1,17 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Stable identifier for a scanned source file.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct FileId(pub u32);
-
 /// Stable interned identifier for a compiled rule.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct RuleId(pub u32);
-
-/// Stable identifier for a C/C++ macro expansion site.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct ExpansionId(pub u32);
 
 /// Supported target language tags in the Octoscanner v1 contract.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]

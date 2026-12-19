@@ -3,6 +3,7 @@ use octo_lang::LanguageRegistry;
 use octo_match::{RuleSource, compile_rules};
 // Linked now to enforce the ADR 0004 5-crate workspace graph; consumed by `scan` in Ticket 04.
 use octo_taint as _;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -75,7 +76,7 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
                 .iter()
                 .map(|l| l.as_tag())
                 .collect();
-            println!(
+            eprintln!(
                 "Validated {} rule(s) across {} file(s) (languages: {})",
                 compiled.rule_count(),
                 files.len(),
@@ -93,7 +94,8 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
 }
 
 fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
+    // Key by canonical path so relative and absolute references to the same file deduplicate cleanly.
+    let mut unique: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for path in paths {
         let meta = fs::metadata(path).map_err(|err| {
             format!(
@@ -102,9 +104,15 @@ fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             )
         })?;
         if meta.is_file() {
-            out.push(path.clone());
+            let canon = fs::canonicalize(path).map_err(|err| {
+                format!(
+                    "failed to canonicalize `--rules` path `{}`: {err}",
+                    path.display()
+                )
+            })?;
+            unique.entry(canon).or_insert_with(|| path.clone());
         } else if meta.is_dir() {
-            collect_yaml_files(path, &mut out)?;
+            collect_yaml_files(path, &mut unique)?;
         } else {
             return Err(format!(
                 "`--rules` path `{}` is neither a regular file nor a directory",
@@ -112,12 +120,10 @@ fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             ));
         }
     }
-    out.sort();
-    out.dedup();
-    Ok(out)
+    Ok(unique.into_values().collect())
 }
 
-fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_yaml_files(dir: &Path, out: &mut BTreeMap<PathBuf, PathBuf>) -> Result<(), String> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|err| format!("failed to read rules directory `{}`: {err}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -138,7 +144,9 @@ fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         if meta.is_dir() {
             collect_yaml_files(&entry, out)?;
         } else if meta.is_file() && is_yaml_file(&entry) {
-            out.push(entry);
+            let canon = fs::canonicalize(&entry)
+                .map_err(|err| format!("failed to canonicalize `{}`: {err}", entry.display()))?;
+            out.entry(canon).or_insert(entry);
         }
     }
     Ok(())

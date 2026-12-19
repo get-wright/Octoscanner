@@ -100,6 +100,43 @@ enum CompiledFormula {
     },
 }
 
+struct CompileCtx<'a, 'b> {
+    languages: &'a [LanguageId],
+    rule_id: Option<&'a str>,
+    index: &'a SourceIndex<'a>,
+    host: &'a dyn PatternLanguageHost,
+    errors: &'b mut Vec<RuleConfigError>,
+}
+
+impl<'a, 'b> CompileCtx<'a, 'b> {
+    fn push_error(
+        &mut self,
+        code: RuleConfigErrorCode,
+        location: octo_core::YamlLocation,
+        span_text: Option<String>,
+        message: impl Into<String>,
+    ) {
+        self.errors.push(RuleConfigError::new(
+            code,
+            self.rule_id.map(str::to_string),
+            location,
+            span_text,
+            message,
+        ));
+    }
+
+    fn push_unexpected_key(&mut self, key: &str, span: saphyr_parser::Span, context: &str) {
+        let code = classify_unknown_key(key);
+        let msg = format_unknown_key_error(key, code, context);
+        self.push_error(
+            code,
+            self.index.location_from_span(span),
+            Some(key.to_string()),
+            msg,
+        );
+    }
+}
+
 /// Atomically compiles and validates all supplied YAML rule sources.
 ///
 /// Fails closed on any syntax error, duplicate key, duplicate rule ID, unsupported operator,
@@ -315,7 +352,6 @@ fn compile_single_rule(
         },
     }
 
-    // Collect known fields and reject unsupported/unknown keys.
     let mut message: Option<String> = None;
     let mut severity: Option<Severity> = None;
     let mut mode: RuleMode = RuleMode::Search;
@@ -464,15 +500,7 @@ fn compile_single_rule(
             }
             other => {
                 let code = classify_unknown_key(other);
-                let msg = match code {
-                    RuleConfigErrorCode::UnsupportedOption => {
-                        format!("unsupported rule option `{other}` is not allowed in this profile")
-                    }
-                    RuleConfigErrorCode::UnsupportedOperator => format!(
-                        "unsupported rule operator `{other}` is not implemented in this profile"
-                    ),
-                    _ => format!("unknown rule field `{other}`"),
-                };
+                let msg = format_unknown_key_error(other, code, "rule");
                 errors.push(RuleConfigError::new(
                     code,
                     rule_id_opt.clone(),
@@ -512,6 +540,14 @@ fn compile_single_rule(
         ));
     }
 
+    let mut ctx = CompileCtx {
+        languages: &languages,
+        rule_id: rule_id_opt.as_deref(),
+        index,
+        host,
+        errors,
+    };
+
     let mut compiled_rule = None;
     let mut sources_meta = Vec::new();
     let mut sanitizers_meta = Vec::new();
@@ -520,69 +556,56 @@ fn compile_single_rule(
     match mode {
         RuleMode::Search => {
             for (key, k_node) in taint_keys_seen {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id_opt.clone(),
                     index.location_from_span(k_node.span),
                     Some(key.to_string()),
                     format!("taint key `{key}` is not allowed when `mode` is `search`"),
-                ));
+                );
             }
             for (key, k_node) in invalid_search_roots {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id_opt.clone(),
                     index.location_from_span(k_node.span),
                     Some(key.to_string()),
                     format!(
                         "`{key}` cannot be used as a standalone root formula; wrap it inside `patterns`"
                     ),
-                ));
+                );
             }
             if search_roots.len() != 1 {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id_opt.clone(),
                     index.location_from_span(rule_node.span),
                     None,
                     format!(
                         "search rules require exactly one positive root formula (`pattern`, `patterns`, or `pattern-either`), found {}",
                         search_roots.len()
                     ),
-                ));
-            } else if !languages.is_empty() {
+                );
+            } else if !ctx.languages.is_empty() {
                 let (key, _, v_node) = search_roots[0];
-                if let Some((formula, _)) = compile_positive_formula(
-                    key,
-                    v_node,
-                    &languages,
-                    rule_id_opt.as_deref(),
-                    index,
-                    host,
-                    errors,
-                ) {
+                if let Some((formula, _)) = compile_positive_formula(key, v_node, &mut ctx) {
                     compiled_rule = Some(CompiledRule::Search { formula });
                 }
             }
         }
         RuleMode::Taint => {
             for (key, k_node, _) in search_roots {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id_opt.clone(),
                     index.location_from_span(k_node.span),
                     Some(key.to_string()),
                     format!("search root key `{key}` is not allowed when `mode` is `taint`"),
-                ));
+                );
             }
             for (key, k_node) in invalid_search_roots {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id_opt.clone(),
                     index.location_from_span(k_node.span),
                     Some(key.to_string()),
                     format!("`{key}` is not allowed at rule root when `mode` is `taint`"),
-                ));
+                );
             }
 
             let sources = compile_taint_clauses(
@@ -591,11 +614,7 @@ fn compile_single_rule(
                 sources_node,
                 true,
                 rule_node,
-                &languages,
-                rule_id_opt.as_deref(),
-                index,
-                host,
-                errors,
+                &mut ctx,
             );
             let sinks = compile_taint_clauses(
                 TaintClauseKind::Sink,
@@ -603,11 +622,7 @@ fn compile_single_rule(
                 sinks_node,
                 true,
                 rule_node,
-                &languages,
-                rule_id_opt.as_deref(),
-                index,
-                host,
-                errors,
+                &mut ctx,
             );
             let sanitizers = compile_taint_clauses(
                 TaintClauseKind::Sanitizer,
@@ -615,34 +630,12 @@ fn compile_single_rule(
                 sanitizers_node,
                 false,
                 rule_node,
-                &languages,
-                rule_id_opt.as_deref(),
-                index,
-                host,
-                errors,
+                &mut ctx,
             );
 
-            sources_meta = sources
-                .iter()
-                .map(|c| CompiledTaintClauseMeta {
-                    kind: c.kind,
-                    exact: c.exact,
-                })
-                .collect();
-            sanitizers_meta = sanitizers
-                .iter()
-                .map(|c| CompiledTaintClauseMeta {
-                    kind: c.kind,
-                    exact: c.exact,
-                })
-                .collect();
-            sinks_meta = sinks
-                .iter()
-                .map(|c| CompiledTaintClauseMeta {
-                    kind: c.kind,
-                    exact: c.exact,
-                })
-                .collect();
+            sources_meta = extract_clause_meta(&sources);
+            sanitizers_meta = extract_clause_meta(&sanitizers);
+            sinks_meta = extract_clause_meta(&sinks);
 
             compiled_rule = Some(CompiledRule::Taint {
                 sources,
@@ -674,64 +667,65 @@ fn compile_single_rule(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+fn extract_clause_meta(clauses: &[CompiledTaintClause]) -> Vec<CompiledTaintClauseMeta> {
+    clauses
+        .iter()
+        .map(|c| CompiledTaintClauseMeta {
+            kind: c.kind,
+            exact: c.exact,
+        })
+        .collect()
+}
+
 fn compile_taint_clauses(
     kind: TaintClauseKind,
     field_name: &str,
     node_opt: Option<&MarkedYaml<'_>>,
     required: bool,
     rule_node: &MarkedYaml<'_>,
-    languages: &[LanguageId],
-    rule_id: Option<&str>,
-    index: &SourceIndex<'_>,
-    host: &dyn PatternLanguageHost,
-    errors: &mut Vec<RuleConfigError>,
+    ctx: &mut CompileCtx<'_, '_>,
 ) -> Vec<CompiledTaintClause> {
     let Some(node) = node_opt else {
         if required {
-            errors.push(RuleConfigError::new(
+            ctx.push_error(
                 RuleConfigErrorCode::RuleShape,
-                rule_id.map(str::to_string),
-                index.location_from_span(rule_node.span),
+                ctx.index.location_from_span(rule_node.span),
                 Some(field_name.to_string()),
                 format!("taint rule is missing required field `{field_name}`"),
-            ));
+            );
         }
         return Vec::new();
     };
 
     let YamlData::Sequence(entries) = &node.data else {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(node.span),
-            index.slice_span(node.span),
+            ctx.index.location_from_span(node.span),
+            ctx.index.slice_span(node.span),
             format!("`{field_name}` must be a YAML sequence"),
-        ));
+        );
         return Vec::new();
     };
 
     if required && entries.is_empty() {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(node.span),
+            ctx.index.location_from_span(node.span),
             Some(field_name.to_string()),
             format!("taint field `{field_name}` must not be empty"),
-        ));
+        );
         return Vec::new();
     }
 
     let mut compiled = Vec::with_capacity(entries.len());
     for entry in entries {
         let YamlData::Mapping(map) = &entry.data else {
-            errors.push(RuleConfigError::new(
+            ctx.push_error(
                 RuleConfigErrorCode::RuleShape,
-                rule_id.map(str::to_string),
-                index.location_from_span(entry.span),
-                index.slice_span(entry.span),
+                ctx.index.location_from_span(entry.span),
+                ctx.index.slice_span(entry.span),
                 format!("each entry in `{field_name}` must be a YAML mapping"),
-            ));
+            );
             continue;
         };
 
@@ -740,68 +734,49 @@ fn compile_taint_clauses(
 
         for (k_node, v_node) in map {
             let Some(key) = as_str(k_node) else {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id.map(str::to_string),
-                    index.location_from_span(k_node.span),
-                    index.slice_span(k_node.span),
+                    ctx.index.location_from_span(k_node.span),
+                    ctx.index.slice_span(k_node.span),
                     format!("keys inside `{field_name}` entries must be strings"),
-                ));
+                );
                 continue;
             };
             match key {
                 "exact" => match as_bool(v_node) {
                     Some(b) => exact = b,
-                    None => errors.push(RuleConfigError::new(
+                    None => ctx.push_error(
                         RuleConfigErrorCode::RuleShape,
-                        rule_id.map(str::to_string),
-                        index.location_from_span(v_node.span),
-                        index.slice_span(v_node.span),
+                        ctx.index.location_from_span(v_node.span),
+                        ctx.index.slice_span(v_node.span),
                         format!("`exact` in `{field_name}` must be a boolean (`true` or `false`)"),
-                    )),
+                    ),
                 },
                 "pattern" | "patterns" | "pattern-either" => {
                     formula_roots.push((key, v_node));
                 }
                 other => {
-                    let code = classify_unknown_key(other);
-                    let msg = if code == RuleConfigErrorCode::UnsupportedOperator {
-                        format!("unsupported taint clause operator `{other}` in `{field_name}`")
-                    } else if code == RuleConfigErrorCode::UnsupportedOption {
-                        format!("unsupported option `{other}` in `{field_name}`")
-                    } else {
-                        format!("unexpected key `{other}` in `{field_name}` entry")
-                    };
-                    errors.push(RuleConfigError::new(
-                        code,
-                        rule_id.map(str::to_string),
-                        index.location_from_span(k_node.span),
-                        Some(other.to_string()),
-                        msg,
-                    ));
+                    ctx.push_unexpected_key(other, k_node.span, field_name);
                 }
             }
         }
 
         if formula_roots.len() != 1 {
-            errors.push(RuleConfigError::new(
+            ctx.push_error(
                 RuleConfigErrorCode::RuleShape,
-                rule_id.map(str::to_string),
-                index.location_from_span(entry.span),
+                ctx.index.location_from_span(entry.span),
                 None,
                 format!(
                     "each entry in `{field_name}` requires exactly one positive formula (`pattern`, `patterns`, or `pattern-either`), found {}",
                     formula_roots.len()
                 ),
-            ));
+            );
             continue;
         }
 
-        if !languages.is_empty() {
+        if !ctx.languages.is_empty() {
             let (key, v_node) = formula_roots[0];
-            if let Some((formula, _)) =
-                compile_positive_formula(key, v_node, languages, rule_id, index, host, errors)
-            {
+            if let Some((formula, _)) = compile_positive_formula(key, v_node, ctx) {
                 compiled.push(CompiledTaintClause {
                     kind,
                     exact,
@@ -817,37 +792,30 @@ fn compile_taint_clauses(
 fn compile_positive_formula(
     key: &str,
     value_node: &MarkedYaml<'_>,
-    languages: &[LanguageId],
-    rule_id: Option<&str>,
-    index: &SourceIndex<'_>,
-    host: &dyn PatternLanguageHost,
-    errors: &mut Vec<RuleConfigError>,
+    ctx: &mut CompileCtx<'_, '_>,
 ) -> Option<(CompiledFormula, FxHashSet<String>)> {
     match key {
         "pattern" => {
-            let (patterns, bound) =
-                compile_pattern_scalar(value_node, languages, rule_id, index, host, errors)?;
+            let (patterns, bound) = compile_pattern_scalar(value_node, ctx)?;
             Some((CompiledFormula::Pattern { patterns }, bound))
         }
         "pattern-either" => {
             let YamlData::Sequence(items) = &value_node.data else {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id.map(str::to_string),
-                    index.location_from_span(value_node.span),
-                    index.slice_span(value_node.span),
+                    ctx.index.location_from_span(value_node.span),
+                    ctx.index.slice_span(value_node.span),
                     "`pattern-either` must be a non-empty sequence of positive formulas",
-                ));
+                );
                 return None;
             };
             if items.is_empty() {
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::RuleShape,
-                    rule_id.map(str::to_string),
-                    index.location_from_span(value_node.span),
+                    ctx.index.location_from_span(value_node.span),
                     Some("pattern-either".to_string()),
                     "`pattern-either` must contain at least one alternative formula",
-                ));
+                );
                 return None;
             }
 
@@ -856,15 +824,15 @@ fn compile_positive_formula(
 
             for item in items {
                 let Some((alt_key, alt_val)) =
-                    extract_single_entry_map(item, "pattern-either", rule_id, index, errors)
+                    extract_single_entry_map(item, "pattern-either", ctx)
                 else {
                     continue;
                 };
                 match alt_key {
                     "pattern" | "patterns" | "pattern-either" => {
-                        if let Some((formula, alt_bound)) = compile_positive_formula(
-                            alt_key, alt_val, languages, rule_id, index, host, errors,
-                        ) {
+                        if let Some((formula, alt_bound)) =
+                            compile_positive_formula(alt_key, alt_val, ctx)
+                        {
                             match &mut guaranteed_bound {
                                 None => guaranteed_bound = Some(alt_bound),
                                 Some(acc) => acc.retain(|m| alt_bound.contains(m)),
@@ -873,16 +841,7 @@ fn compile_positive_formula(
                         }
                     }
                     other => {
-                        let code = classify_unknown_key(other);
-                        errors.push(RuleConfigError::new(
-                            code,
-                            rule_id.map(str::to_string),
-                            index.location_from_span(item.span),
-                            Some(other.to_string()),
-                            format!(
-                                "`{other}` is not allowed as an alternative directly inside `pattern-either`"
-                            ),
-                        ));
+                        ctx.push_unexpected_key(other, item.span, "pattern-either");
                     }
                 }
             }
@@ -892,37 +851,31 @@ fn compile_positive_formula(
                 guaranteed_bound.unwrap_or_default(),
             ))
         }
-        "patterns" => compile_conjunction(value_node, languages, rule_id, index, host, errors),
+        "patterns" => compile_conjunction(value_node, ctx),
         _ => None,
     }
 }
 
 fn compile_conjunction(
     value_node: &MarkedYaml<'_>,
-    languages: &[LanguageId],
-    rule_id: Option<&str>,
-    index: &SourceIndex<'_>,
-    host: &dyn PatternLanguageHost,
-    errors: &mut Vec<RuleConfigError>,
+    ctx: &mut CompileCtx<'_, '_>,
 ) -> Option<(CompiledFormula, FxHashSet<String>)> {
     let YamlData::Sequence(items) = &value_node.data else {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(value_node.span),
-            index.slice_span(value_node.span),
+            ctx.index.location_from_span(value_node.span),
+            ctx.index.slice_span(value_node.span),
             "`patterns` must be a non-empty sequence of clause mappings",
-        ));
+        );
         return None;
     };
     if items.is_empty() {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(value_node.span),
+            ctx.index.location_from_span(value_node.span),
             Some("patterns".to_string()),
             "`patterns` must contain at least one positive matching term",
-        ));
+        );
         return None;
     }
 
@@ -934,136 +887,107 @@ fn compile_conjunction(
     let mut saw_positive = false;
 
     for item in items {
-        let Some((clause_key, clause_val)) =
-            extract_single_entry_map(item, "patterns", rule_id, index, errors)
-        else {
+        let Some((clause_key, clause_val)) = extract_single_entry_map(item, "patterns", ctx) else {
             continue;
         };
 
         match clause_key {
             "pattern" | "patterns" | "pattern-either" => {
                 saw_positive = true;
-                if let Some((formula, term_bound)) = compile_positive_formula(
-                    clause_key, clause_val, languages, rule_id, index, host, errors,
-                ) {
+                if let Some((formula, term_bound)) =
+                    compile_positive_formula(clause_key, clause_val, ctx)
+                {
                     bound.extend(term_bound);
                     positives.push(formula);
                 }
             }
             "pattern-inside" => {
-                if let Some((patterns, inside_bound)) =
-                    compile_pattern_scalar(clause_val, languages, rule_id, index, host, errors)
-                {
+                if let Some((patterns, inside_bound)) = compile_pattern_scalar(clause_val, ctx) {
                     bound.extend(inside_bound);
                     insides.push(patterns);
                 }
             }
             "pattern-not" => {
                 if !matches!(&clause_val.data, YamlData::Value(saphyr::Scalar::String(_))) {
-                    errors.push(RuleConfigError::new(
+                    ctx.push_error(
                         RuleConfigErrorCode::UnsupportedOperator,
-                        rule_id.map(str::to_string),
-                        index.location_from_span(clause_val.span),
-                        index.slice_span(clause_val.span),
+                        ctx.index.location_from_span(clause_val.span),
+                        ctx.index.slice_span(clause_val.span),
                         "nested object form of `pattern-not` is not supported; pass a string pattern",
-                    ));
+                    );
                     continue;
                 }
-                if let Some((patterns, _)) =
-                    compile_pattern_scalar(clause_val, languages, rule_id, index, host, errors)
-                {
+                if let Some((patterns, _)) = compile_pattern_scalar(clause_val, ctx) {
                     nots.push(patterns);
                 }
             }
             "focus-metavariable" => {
                 if focus.is_some() {
-                    errors.push(RuleConfigError::new(
+                    ctx.push_error(
                         RuleConfigErrorCode::RuleShape,
-                        rule_id.map(str::to_string),
-                        index.location_from_span(item.span),
+                        ctx.index.location_from_span(item.span),
                         Some("focus-metavariable".to_string()),
                         "duplicate `focus-metavariable` inside the same `patterns` block is not supported",
-                    ));
+                    );
                     continue;
                 }
                 if matches!(&clause_val.data, YamlData::Sequence(_)) {
-                    errors.push(RuleConfigError::new(
+                    ctx.push_error(
                         RuleConfigErrorCode::UnsupportedOperator,
-                        rule_id.map(str::to_string),
-                        index.location_from_span(clause_val.span),
-                        index.slice_span(clause_val.span),
+                        ctx.index.location_from_span(clause_val.span),
+                        ctx.index.slice_span(clause_val.span),
                         "list-valued `focus-metavariable` is not supported in this profile; specify a single metavariable",
-                    ));
+                    );
                     continue;
                 }
                 let Some(mv) = as_str(clause_val) else {
-                    errors.push(RuleConfigError::new(
+                    ctx.push_error(
                         RuleConfigErrorCode::RuleShape,
-                        rule_id.map(str::to_string),
-                        index.location_from_span(clause_val.span),
-                        index.slice_span(clause_val.span),
+                        ctx.index.location_from_span(clause_val.span),
+                        ctx.index.slice_span(clause_val.span),
                         "`focus-metavariable` must be a single uppercase metavariable string like `$VALUE`",
-                    ));
+                    );
                     continue;
                 };
                 if !is_valid_metavariable_name(mv) {
-                    errors.push(RuleConfigError::new(
+                    ctx.push_error(
                         RuleConfigErrorCode::RuleShape,
-                        rule_id.map(str::to_string),
-                        index.location_from_span(clause_val.span),
+                        ctx.index.location_from_span(clause_val.span),
                         Some(mv.to_string()),
                         format!(
                             "invalid `focus-metavariable` name `{mv}`; expected `$` followed by uppercase ASCII letters, digits, or underscores"
                         ),
-                    ));
+                    );
                     continue;
                 }
                 focus = Some((mv.to_string(), clause_val.span));
             }
             other => {
-                let code = classify_unknown_key(other);
-                let msg = match code {
-                    RuleConfigErrorCode::UnsupportedOption => {
-                        format!("unsupported option `{other}` inside `patterns`")
-                    }
-                    RuleConfigErrorCode::UnsupportedOperator => {
-                        format!("unsupported operator `{other}` inside `patterns`")
-                    }
-                    _ => format!("unexpected key `{other}` inside `patterns`"),
-                };
-                errors.push(RuleConfigError::new(
-                    code,
-                    rule_id.map(str::to_string),
-                    index.location_from_span(item.span),
-                    Some(other.to_string()),
-                    msg,
-                ));
+                ctx.push_unexpected_key(other, item.span, "patterns");
             }
         }
     }
 
     if !saw_positive {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(value_node.span),
+            ctx.index.location_from_span(value_node.span),
             Some("patterns".to_string()),
             "`patterns` must contain at least one positive term (`pattern`, `patterns`, or `pattern-either`)",
-        ));
+        );
         return None;
     }
 
     let focus_metavariable = if let Some((mv, mv_span)) = focus {
         if !bound.contains(&mv) {
-            errors.push(RuleConfigError::new(
+            ctx.push_error(
                 RuleConfigErrorCode::FocusUnbound,
-                rule_id.map(str::to_string),
-                index.location_from_span(mv_span),
+                ctx.index.location_from_span(mv_span),
                 Some(mv.clone()),
                 format!(
                     "`focus-metavariable` `{mv}` is not guaranteed to be bound by every positive alternative in this `patterns` block"
                 ),
-            ));
+            );
             None
         } else {
             Some(mv)
@@ -1085,28 +1009,23 @@ fn compile_conjunction(
 
 fn compile_pattern_scalar(
     value_node: &MarkedYaml<'_>,
-    languages: &[LanguageId],
-    rule_id: Option<&str>,
-    index: &SourceIndex<'_>,
-    host: &dyn PatternLanguageHost,
-    errors: &mut Vec<RuleConfigError>,
+    ctx: &mut CompileCtx<'_, '_>,
 ) -> Option<(Vec<ParsedPattern>, FxHashSet<String>)> {
     let Some(raw) = as_str(value_node) else {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(value_node.span),
-            index.slice_span(value_node.span),
+            ctx.index.location_from_span(value_node.span),
+            ctx.index.slice_span(value_node.span),
             "pattern value must be a string",
-        ));
+        );
         return None;
     };
 
-    let mut parsed_list = Vec::with_capacity(languages.len());
+    let mut parsed_list = Vec::with_capacity(ctx.languages.len());
     let mut guaranteed_bound: Option<FxHashSet<String>> = None;
 
-    for &lang in languages {
-        match host.parse_pattern(lang, raw) {
+    for &lang in ctx.languages {
+        match ctx.host.parse_pattern(lang, raw) {
             Ok(parsed) => {
                 let bset: FxHashSet<String> = parsed.bound_metavars.iter().cloned().collect();
                 match &mut guaranteed_bound {
@@ -1116,7 +1035,7 @@ fn compile_pattern_scalar(
                 parsed_list.push(parsed);
             }
             Err(err) => {
-                let loc = index.location_in_scalar(value_node.span, raw, err.span);
+                let loc = ctx.index.location_in_scalar(value_node.span, raw, err.span);
                 let s = (err.span.start as usize).min(raw.len());
                 let e = (err.span.end as usize).min(raw.len()).max(s);
                 let span_text = if s < e {
@@ -1124,18 +1043,17 @@ fn compile_pattern_scalar(
                 } else {
                     raw.to_string()
                 };
-                errors.push(RuleConfigError::new(
+                ctx.push_error(
                     RuleConfigErrorCode::PatternParse,
-                    rule_id.map(str::to_string),
                     loc,
                     Some(span_text),
                     format!("failed to parse {lang} pattern: {}", err.message),
-                ));
+                );
             }
         }
     }
 
-    if parsed_list.len() != languages.len() {
+    if parsed_list.len() != ctx.languages.len() {
         return None;
     }
 
@@ -1145,42 +1063,37 @@ fn compile_pattern_scalar(
 fn extract_single_entry_map<'a>(
     item: &'a MarkedYaml<'a>,
     context: &str,
-    rule_id: Option<&str>,
-    index: &SourceIndex<'_>,
-    errors: &mut Vec<RuleConfigError>,
+    ctx: &mut CompileCtx<'_, '_>,
 ) -> Option<(&'a str, &'a MarkedYaml<'a>)> {
     let YamlData::Mapping(map) = &item.data else {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(item.span),
-            index.slice_span(item.span),
+            ctx.index.location_from_span(item.span),
+            ctx.index.slice_span(item.span),
             format!("each entry in `{context}` must be a single-key YAML mapping"),
-        ));
+        );
         return None;
     };
     if map.len() != 1 {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(item.span),
-            index.slice_span(item.span),
+            ctx.index.location_from_span(item.span),
+            ctx.index.slice_span(item.span),
             format!(
                 "each entry in `{context}` must have exactly 1 key, found {}",
                 map.len()
             ),
-        ));
+        );
         return None;
     }
     let (k, v) = map.iter().next()?;
     let Some(key) = as_str(k) else {
-        errors.push(RuleConfigError::new(
+        ctx.push_error(
             RuleConfigErrorCode::RuleShape,
-            rule_id.map(str::to_string),
-            index.location_from_span(k.span),
-            index.slice_span(k.span),
+            ctx.index.location_from_span(k.span),
+            ctx.index.slice_span(k.span),
             format!("key in `{context}` entry must be a string"),
-        ));
+        );
         return None;
     };
     Some((key, v))
@@ -1200,7 +1113,42 @@ fn is_valid_metavariable_name(name: &str) -> bool {
     chars.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+fn format_unknown_key_error(key: &str, code: RuleConfigErrorCode, context: &str) -> String {
+    match code {
+        RuleConfigErrorCode::UnsupportedOption => {
+            format!("unsupported option `{key}` in `{context}` is not allowed in this profile")
+        }
+        RuleConfigErrorCode::UnsupportedOperator => {
+            format!(
+                "unsupported operator `{key}` in `{context}` is not implemented in this profile"
+            )
+        }
+        _ if is_supported_but_misplaced_key(key) => {
+            format!("`{key}` is not allowed inside `{context}`")
+        }
+        _ => format!("unexpected key `{key}` in `{context}`"),
+    }
+}
+
+fn is_supported_but_misplaced_key(key: &str) -> bool {
+    matches!(
+        key,
+        "pattern"
+            | "patterns"
+            | "pattern-either"
+            | "pattern-inside"
+            | "pattern-not"
+            | "focus-metavariable"
+            | "pattern-sources"
+            | "pattern-sanitizers"
+            | "pattern-sinks"
+    )
+}
+
 fn classify_unknown_key(key: &str) -> RuleConfigErrorCode {
+    if is_supported_but_misplaced_key(key) {
+        return RuleConfigErrorCode::RuleShape;
+    }
     match key {
         "options" | "min-version" | "max-version" => RuleConfigErrorCode::UnsupportedOption,
         "pattern-regex"

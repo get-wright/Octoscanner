@@ -1,13 +1,16 @@
 use octo_core::{
-    ByteSpan, LanguageId, ParsedPattern, PatternAst, PatternFragmentKind, PatternHole,
-    PatternHoleKind, PatternNode, PatternParseError,
+    ByteSpan, LanguageId, ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind,
+    PatternParseError,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser, TreeCursor};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum FrameKind {
     ParamList,
+    CallArgList {
+        at_arg_start: bool,
+    },
     Paren,
     Bracket,
     Brace,
@@ -16,6 +19,15 @@ enum FrameKind {
         triple: bool,
         is_raw: bool,
     },
+}
+
+#[derive(Copy, Clone, Debug)]
+struct StringDelim {
+    quote_pos: usize,
+    quote: u8,
+    triple: bool,
+    is_raw: bool,
+    is_fstring: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -34,18 +46,16 @@ struct RewriteOutput {
 }
 
 impl RewriteOutput {
-    fn map_rewritten_span(&self, start: usize, end: usize, orig_len: usize) -> ByteSpan {
-        let rs = start as u32;
-        let re = end as u32;
+    fn map_rewritten_span(&self, span: ByteSpan, orig_len: usize) -> ByteSpan {
         let mapped_start = self
             .segments
             .iter()
-            .find(|s| rs >= s.rewritten_start && rs <= s.rewritten_end)
+            .find(|s| span.start >= s.rewritten_start && span.start <= s.rewritten_end)
             .map(|s| {
                 if s.rewritten_end == s.rewritten_start {
                     s.orig_start
                 } else {
-                    let delta = rs - s.rewritten_start;
+                    let delta = span.start - s.rewritten_start;
                     (s.orig_start + delta).min(s.orig_end)
                 }
             })
@@ -53,12 +63,12 @@ impl RewriteOutput {
         let mapped_end = self
             .segments
             .iter()
-            .find(|s| re >= s.rewritten_start && re <= s.rewritten_end)
+            .find(|s| span.end >= s.rewritten_start && span.end <= s.rewritten_end)
             .map(|s| {
                 if s.rewritten_end == s.rewritten_start {
                     s.orig_end
                 } else {
-                    let delta = re - s.rewritten_start;
+                    let delta = span.end - s.rewritten_start;
                     (s.orig_start + delta).min(s.orig_end)
                 }
             })
@@ -98,30 +108,16 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
     let root = tree.root_node();
     if root.has_error() {
         let (msg, err_span) = find_first_syntax_error(root);
-        let mapped = rewritten_out.map_rewritten_span(err_span.0, err_span.1, source.len());
+        let mapped = rewritten_out.map_rewritten_span(err_span, source.len());
         return Err(PatternParseError::new(msg, mapped));
     }
 
     if let Some((msg, err_span)) = find_empty_block(root) {
-        let mapped = rewritten_out.map_rewritten_span(err_span.0, err_span.1, source.len());
+        let mapped = rewritten_out.map_rewritten_span(err_span, source.len());
         return Err(PatternParseError::new(msg, mapped));
     }
 
-    let mut has_syntax = false;
-    let mut top_cursor = root.walk();
-    if top_cursor.goto_first_child() {
-        loop {
-            let child = top_cursor.node();
-            if child.is_named() && child.kind() != "comment" {
-                has_syntax = true;
-                break;
-            }
-            if !top_cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-    if !has_syntax {
+    if !has_non_comment_child(root) {
         return Err(PatternParseError::new(
             "pattern contains no executable syntax (only comments or whitespace)",
             ByteSpan::new(0, source.len() as u32),
@@ -129,55 +125,80 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
     }
 
     let fragment = classify_fragment(root);
-    let mut hole_by_rewritten = HashMap::with_capacity(rewritten_out.holes.len());
     let mut bound_set = BTreeSet::new();
     for hole in &rewritten_out.holes {
-        hole_by_rewritten.insert(
-            (hole.rewritten_span.start, hole.rewritten_span.end),
-            hole.id,
-        );
         if let PatternHoleKind::Metavariable { name } = &hole.kind {
             bound_set.insert(name.clone());
         }
     }
 
-    let ast = lower_pattern_ast(root, &hole_by_rewritten);
-
     Ok(ParsedPattern {
         language: LanguageId::Python,
-        raw: source.to_string(),
-        rewritten: rewritten_out.rewritten,
         fragment,
-        ast,
+        source: source.to_string(),
         holes: rewritten_out.holes,
         bound_metavars: bound_set.into_iter().collect(),
     })
 }
 
+fn has_non_comment_child(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if child.is_named() && child.kind() != "comment" {
+                return true;
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn classify_fragment(root: Node<'_>) -> PatternFragmentKind {
-    if root.named_child_count() == 1
-        && let Some(child) = root.named_child(0)
-        && child.kind() == "expression_statement"
-    {
+    let mut non_comment_count = 0usize;
+    let mut first_kind = None;
+    let mut cursor = root.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if child.is_named() && child.kind() != "comment" {
+                non_comment_count += 1;
+                if first_kind.is_none() {
+                    first_kind = Some(child.kind());
+                }
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    if non_comment_count == 1 && first_kind == Some("expression_statement") {
         return PatternFragmentKind::Expression;
     }
-    if root.named_child_count() == 1 {
+    if non_comment_count == 1 {
         return PatternFragmentKind::Statement;
     }
     PatternFragmentKind::Module
 }
 
-fn find_empty_block(root: Node<'_>) -> Option<(String, (usize, usize))> {
+fn node_byte_span(node: Node<'_>) -> ByteSpan {
+    ByteSpan::new(node.start_byte() as u32, node.end_byte() as u32)
+}
+
+fn find_empty_block(root: Node<'_>) -> Option<(String, ByteSpan)> {
     let mut cursor = root.walk();
     find_empty_block_cursor(&mut cursor)
 }
 
-fn find_empty_block_cursor(cursor: &mut TreeCursor<'_>) -> Option<(String, (usize, usize))> {
+fn find_empty_block_cursor(cursor: &mut TreeCursor<'_>) -> Option<(String, ByteSpan)> {
     let node = cursor.node();
     if node.kind() == "block" && node.child_count() == 0 {
         return Some((
             "missing indented block body in pattern".to_string(),
-            (node.start_byte(), node.end_byte()),
+            node_byte_span(node),
         ));
     }
     if cursor.goto_first_child() {
@@ -195,18 +216,18 @@ fn find_empty_block_cursor(cursor: &mut TreeCursor<'_>) -> Option<(String, (usiz
     None
 }
 
-fn find_first_syntax_error(root: Node<'_>) -> (String, (usize, usize)) {
+fn find_first_syntax_error(root: Node<'_>) -> (String, ByteSpan) {
     let mut cursor = root.walk();
     if let Some(found) = find_error_node(&mut cursor) {
         return found;
     }
     (
         "invalid Python pattern syntax".to_string(),
-        (root.start_byte(), root.end_byte()),
+        node_byte_span(root),
     )
 }
 
-fn find_error_node(cursor: &mut TreeCursor<'_>) -> Option<(String, (usize, usize))> {
+fn find_error_node(cursor: &mut TreeCursor<'_>) -> Option<(String, ByteSpan)> {
     let node = cursor.node();
     if !node.has_error() && !node.is_error() && !node.is_missing() {
         return None;
@@ -214,7 +235,7 @@ fn find_error_node(cursor: &mut TreeCursor<'_>) -> Option<(String, (usize, usize
     if node.is_missing() {
         return Some((
             format!("missing syntax element `{}` in pattern", node.kind()),
-            (node.start_byte(), node.end_byte()),
+            node_byte_span(node),
         ));
     }
     if cursor.goto_first_child() {
@@ -232,58 +253,13 @@ fn find_error_node(cursor: &mut TreeCursor<'_>) -> Option<(String, (usize, usize
     if node.is_error() {
         return Some((
             "unexpected syntax error in pattern".to_string(),
-            (node.start_byte(), node.end_byte()),
+            node_byte_span(node),
         ));
     }
     Some((
         "invalid Python pattern syntax".to_string(),
-        (node.start_byte(), node.end_byte()),
+        node_byte_span(node),
     ))
-}
-
-fn lower_pattern_ast(root: Node<'_>, hole_by_rewritten: &HashMap<(u32, u32), u32>) -> PatternAst {
-    let mut nodes = Vec::new();
-    let mut cursor = root.walk();
-    let root_id = build_pattern_node(&mut cursor, None, hole_by_rewritten, &mut nodes);
-    PatternAst {
-        root: root_id,
-        nodes,
-    }
-}
-
-fn build_pattern_node(
-    cursor: &mut TreeCursor<'_>,
-    field: Option<&str>,
-    hole_by_rewritten: &HashMap<(u32, u32), u32>,
-    nodes: &mut Vec<PatternNode>,
-) -> u32 {
-    let node = cursor.node();
-    let start = node.start_byte() as u32;
-    let end = node.end_byte() as u32;
-    let id = nodes.len() as u32;
-    nodes.push(PatternNode {
-        kind: node.kind().to_string(),
-        span: ByteSpan::new(start, end),
-        hole_id: hole_by_rewritten.get(&(start, end)).copied(),
-        field: field.map(str::to_string),
-        is_named: node.is_named(),
-        children: Vec::new(),
-    });
-
-    let mut children = Vec::new();
-    if cursor.goto_first_child() {
-        loop {
-            let child_field = cursor.field_name();
-            let child_id = build_pattern_node(cursor, child_field, hole_by_rewritten, nodes);
-            children.push(child_id);
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-        cursor.goto_parent();
-    }
-    nodes[id as usize].children = children;
-    id
 }
 
 fn choose_collision_free_prefix(source: &str) -> String {
@@ -292,6 +268,57 @@ fn choose_collision_free_prefix(source: &str) -> String {
         prefix.push('_');
     }
     prefix
+}
+
+fn next_non_ws_is_arg_end(bytes: &[u8], mut pos: usize) -> bool {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    pos < bytes.len() && matches!(bytes[pos], b',' | b')')
+}
+
+fn is_python_keyword_non_callable(ident: &str) -> bool {
+    matches!(
+        ident,
+        "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
+fn clear_arg_start(frames: &mut [FrameKind]) {
+    if let Some(FrameKind::CallArgList { at_arg_start }) = frames.last_mut() {
+        *at_arg_start = false;
+    }
 }
 
 fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseError> {
@@ -305,6 +332,7 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
     let mut at_line_start = true;
     let mut saw_def_keyword = false;
     let mut awaiting_def_params = false;
+    let mut prev_can_call = false;
     let mut frames: Vec<FrameKind> = Vec::new();
 
     let push_verbatim =
@@ -337,32 +365,29 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
         }
 
         // String literal (with optional prefixes such as r, b, u, f).
-        if let Some((prefix_end, quote, triple, is_raw, is_fstring)) = match_string_start(bytes, i)
-        {
-            if is_fstring {
+        if let Some(delim) = match_string_start(bytes, i) {
+            clear_arg_start(&mut frames);
+            if delim.is_fstring {
                 let start = i;
-                i = prefix_end + if triple { 3 } else { 1 };
-                // Emit opening prefix + quotes verbatim.
+                i = delim.quote_pos + if delim.triple { 3 } else { 1 };
                 push_verbatim(&mut rewritten, &mut segments, start, i);
-                // Consume literal content until closing quote or `{` expression.
                 i = consume_fstring_segment(
                     source,
                     i,
-                    quote,
-                    triple,
-                    is_raw,
+                    delim,
                     &mut rewritten,
                     &mut segments,
                     &mut frames,
                 );
             } else {
-                let end = scan_string_end(bytes, prefix_end, quote, triple, is_raw);
+                let end = scan_string_end(bytes, delim);
                 push_verbatim(&mut rewritten, &mut segments, i, end);
                 i = end;
             }
             at_line_start = false;
             saw_def_keyword = false;
             awaiting_def_params = false;
+            prev_can_call = false;
             continue;
         }
 
@@ -377,16 +402,22 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             frames.pop();
             push_verbatim(&mut rewritten, &mut segments, i, i + 1);
             i += 1;
-            i = consume_fstring_segment(
-                source,
-                i,
+            let delim = StringDelim {
+                quote_pos: i,
                 quote,
                 triple,
                 is_raw,
+                is_fstring: true,
+            };
+            i = consume_fstring_segment(
+                source,
+                i,
+                delim,
                 &mut rewritten,
                 &mut segments,
                 &mut frames,
             );
+            prev_can_call = false;
             continue;
         }
 
@@ -394,7 +425,8 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
         if b == b'\n' {
             push_verbatim(&mut rewritten, &mut segments, i, i + 1);
             i += 1;
-            at_line_start = true;
+            at_line_start = frames.is_empty();
+            prev_can_call = false;
             continue;
         }
         if b == b' ' || b == b'\t' || b == b'\r' {
@@ -405,6 +437,7 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
 
         // Metavariable token starting with `$`.
         if b == b'$' {
+            clear_arg_start(&mut frames);
             let start = i;
             let (name, end) = parse_metavar(source, start)?;
             let id = holes.len() as u32;
@@ -430,6 +463,7 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                 saw_def_keyword = false;
                 awaiting_def_params = true;
             }
+            prev_can_call = true;
             continue;
         }
 
@@ -443,11 +477,21 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
         {
             let kind = match frames.last() {
                 Some(FrameKind::ParamList) => PatternHoleKind::ParameterEllipsis,
-                Some(FrameKind::Paren) => PatternHoleKind::ArgumentEllipsis,
-                Some(FrameKind::Bracket | FrameKind::Brace) => PatternHoleKind::Ellipsis,
+                Some(FrameKind::CallArgList { at_arg_start: true })
+                    if next_non_ws_is_arg_end(bytes, i + 3) =>
+                {
+                    PatternHoleKind::ArgumentEllipsis
+                }
+                Some(
+                    FrameKind::CallArgList { .. }
+                    | FrameKind::Paren
+                    | FrameKind::Bracket
+                    | FrameKind::Brace,
+                ) => PatternHoleKind::Ellipsis,
                 _ if at_line_start => PatternHoleKind::StatementEllipsis,
                 _ => PatternHoleKind::Ellipsis,
             };
+            clear_arg_start(&mut frames);
             let id = holes.len() as u32;
             let placeholder = format!("{prefix}e{id}");
             let rs = rewritten.len() as u32;
@@ -469,15 +513,19 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             at_line_start = false;
             saw_def_keyword = false;
             awaiting_def_params = false;
+            prev_can_call = false;
             continue;
         }
 
         // Delimiters for context tracking.
         match b {
             b'(' => {
+                clear_arg_start(&mut frames);
                 if awaiting_def_params {
                     frames.push(FrameKind::ParamList);
                     awaiting_def_params = false;
+                } else if prev_can_call {
+                    frames.push(FrameKind::CallArgList { at_arg_start: true });
                 } else {
                     frames.push(FrameKind::Paren);
                 }
@@ -485,25 +533,32 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                 i += 1;
                 at_line_start = false;
                 saw_def_keyword = false;
+                prev_can_call = false;
                 continue;
             }
             b')' => {
-                if matches!(frames.last(), Some(FrameKind::ParamList | FrameKind::Paren)) {
+                if matches!(
+                    frames.last(),
+                    Some(FrameKind::ParamList | FrameKind::CallArgList { .. } | FrameKind::Paren)
+                ) {
                     frames.pop();
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_line_start = false;
                 saw_def_keyword = false;
+                prev_can_call = true;
                 continue;
             }
             b'[' => {
+                clear_arg_start(&mut frames);
                 frames.push(FrameKind::Bracket);
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_line_start = false;
                 saw_def_keyword = false;
                 awaiting_def_params = false;
+                prev_can_call = false;
                 continue;
             }
             b']' => {
@@ -514,15 +569,18 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                 i += 1;
                 at_line_start = false;
                 saw_def_keyword = false;
+                prev_can_call = true;
                 continue;
             }
             b'{' => {
+                clear_arg_start(&mut frames);
                 frames.push(FrameKind::Brace);
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_line_start = false;
                 saw_def_keyword = false;
                 awaiting_def_params = false;
+                prev_can_call = false;
                 continue;
             }
             b'}' => {
@@ -533,6 +591,18 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                 i += 1;
                 at_line_start = false;
                 saw_def_keyword = false;
+                prev_can_call = false;
+                continue;
+            }
+            b',' => {
+                if let Some(FrameKind::CallArgList { at_arg_start }) = frames.last_mut() {
+                    *at_arg_start = true;
+                }
+                push_verbatim(&mut rewritten, &mut segments, i, i + 1);
+                i += 1;
+                at_line_start = false;
+                saw_def_keyword = false;
+                prev_can_call = false;
                 continue;
             }
             _ => {}
@@ -540,6 +610,7 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
 
         // Identifiers / keywords.
         if is_ident_start(b) {
+            clear_arg_start(&mut frames);
             let start = i;
             i += 1;
             while i < bytes.len() && is_ident_continue(bytes[i]) {
@@ -550,23 +621,28 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             if ident == "def" && frames.is_empty() {
                 saw_def_keyword = true;
                 awaiting_def_params = false;
+                prev_can_call = false;
             } else if saw_def_keyword {
                 saw_def_keyword = false;
                 awaiting_def_params = true;
+                prev_can_call = false;
             } else {
                 awaiting_def_params = false;
+                prev_can_call = !is_python_keyword_non_callable(ident);
             }
             at_line_start = false;
             continue;
         }
 
         // Any other UTF-8 character.
+        clear_arg_start(&mut frames);
         let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
         push_verbatim(&mut rewritten, &mut segments, i, i + ch_len);
-        at_line_start = b == b':' && frames.is_empty();
+        at_line_start = (b == b':' || b == b';') && frames.is_empty();
         i += ch_len;
         saw_def_keyword = false;
         awaiting_def_params = false;
+        prev_can_call = false;
     }
 
     Ok(RewriteOutput {
@@ -574,6 +650,17 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
         holes,
         segments,
     })
+}
+
+fn consume_unicode_ident_tail(source: &str, mut end: usize) -> usize {
+    while let Some(ch) = source[end..].chars().next() {
+        if ch.is_alphanumeric() || ch == '_' {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
 }
 
 fn parse_metavar(source: &str, start: usize) -> Result<(String, usize), PatternParseError> {
@@ -588,10 +675,7 @@ fn parse_metavar(source: &str, start: usize) -> Result<(String, usize), PatternP
 
     // Reject ellipsis metavariable `$...NAME`.
     if bytes[next..].starts_with(b"...") {
-        let mut end = next + 3;
-        while end < bytes.len() && is_ident_continue(bytes[end]) {
-            end += 1;
-        }
+        let end = consume_unicode_ident_tail(source, next + 3);
         return Err(PatternParseError::new(
             format!(
                 "ellipsis metavariable `{}` is not supported in this profile",
@@ -611,27 +695,24 @@ fn parse_metavar(source: &str, start: usize) -> Result<(String, usize), PatternP
         {
             end += 1;
         }
-        // Reject mixed-case metavariable like `$Foo` or `$Value`.
-        if end < bytes.len() && bytes[end].is_ascii_lowercase() {
-            while end < bytes.len() && is_ident_continue(bytes[end]) {
-                end += 1;
-            }
+        // Reject mixed-case or Unicode-continued metavariables like `$Foo` or `$Xé`.
+        if let Some(ch) = source[end..].chars().next()
+            && (ch.is_alphanumeric() || ch == '_')
+        {
+            let full_end = consume_unicode_ident_tail(source, end);
             return Err(PatternParseError::new(
                 format!(
                     "invalid metavariable `{}`: metavariable names must use uppercase ASCII letters, digits, and underscores",
-                    &source[start..end]
+                    &source[start..full_end]
                 ),
-                ByteSpan::new(start as u32, end as u32),
+                ByteSpan::new(start as u32, full_end as u32),
             ));
         }
         return Ok((source[start..end].to_string(), end));
     }
 
     if first.is_ascii_lowercase() {
-        let mut end = next + 1;
-        while end < bytes.len() && is_ident_continue(bytes[end]) {
-            end += 1;
-        }
+        let end = consume_unicode_ident_tail(source, next + 1);
         return Err(PatternParseError::new(
             format!(
                 "invalid lowercase metavariable `{}`: metavariables must be uppercase (e.g., `${}`)",
@@ -643,10 +724,7 @@ fn parse_metavar(source: &str, start: usize) -> Result<(String, usize), PatternP
     }
 
     if first == b'_' {
-        let mut end = next + 1;
-        while end < bytes.len() && is_ident_continue(bytes[end]) {
-            end += 1;
-        }
+        let end = consume_unicode_ident_tail(source, next + 1);
         return Err(PatternParseError::new(
             format!(
                 "anonymous or underscore-prefixed metavariable `{}` is not supported in this profile",
@@ -656,16 +734,18 @@ fn parse_metavar(source: &str, start: usize) -> Result<(String, usize), PatternP
         ));
     }
 
-    let mut end = next + 1;
-    while end < bytes.len() && is_ident_continue(bytes[end]) {
-        end += 1;
-    }
+    let end = consume_unicode_ident_tail(source, next);
+    let display_end = if end == next {
+        next + source[next..].chars().next().map_or(0, char::len_utf8)
+    } else {
+        end
+    };
     Err(PatternParseError::new(
         format!(
             "invalid metavariable `{}`: expected uppercase name like `$VALUE`",
-            &source[start..end]
+            &source[start..display_end]
         ),
-        ByteSpan::new(start as u32, end as u32),
+        ByteSpan::new(start as u32, display_end as u32),
     ))
 }
 
@@ -678,8 +758,7 @@ fn is_ident_continue(b: u8) -> bool {
 }
 
 /// Checks if `bytes[pos..]` starts a Python string literal.
-/// Returns `(quote_pos, quote_byte, is_triple, is_raw, is_fstring)`.
-fn match_string_start(bytes: &[u8], pos: usize) -> Option<(usize, u8, bool, bool, bool)> {
+fn match_string_start(bytes: &[u8], pos: usize) -> Option<StringDelim> {
     let mut p = pos;
     let mut is_raw = false;
     let mut is_fstring = false;
@@ -713,43 +792,46 @@ fn match_string_start(bytes: &[u8], pos: usize) -> Option<(usize, u8, bool, bool
         return None;
     }
     let triple = p + 2 < bytes.len() && bytes[p + 1] == quote && bytes[p + 2] == quote;
-    Some((p, quote, triple, is_raw, is_fstring))
+    Some(StringDelim {
+        quote_pos: p,
+        quote,
+        triple,
+        is_raw,
+        is_fstring,
+    })
 }
 
-fn scan_string_end(bytes: &[u8], quote_pos: usize, quote: u8, triple: bool, is_raw: bool) -> usize {
-    let mut i = quote_pos + if triple { 3 } else { 1 };
+fn scan_string_end(bytes: &[u8], delim: StringDelim) -> usize {
+    let mut i = delim.quote_pos + if delim.triple { 3 } else { 1 };
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            // Even in raw strings, `\"` / `\'` escapes the quote delimiter so scanning continues.
-            if !is_raw || bytes[i + 1] == quote || bytes[i + 1] == b'\\' {
-                i += 2;
-                continue;
-            }
+        if b == b'\\'
+            && i + 1 < bytes.len()
+            && (!delim.is_raw || bytes[i + 1] == delim.quote || bytes[i + 1] == b'\\')
+        {
+            i += 2;
+            continue;
         }
-        if triple {
+        if delim.triple {
             if i + 2 < bytes.len()
-                && bytes[i] == quote
-                && bytes[i + 1] == quote
-                && bytes[i + 2] == quote
+                && bytes[i] == delim.quote
+                && bytes[i + 1] == delim.quote
+                && bytes[i + 2] == delim.quote
             {
                 return i + 3;
             }
-        } else if b == quote || b == b'\n' {
-            return if b == quote { i + 1 } else { i };
+        } else if b == delim.quote || b == b'\n' {
+            return if b == delim.quote { i + 1 } else { i };
         }
         i += 1;
     }
     bytes.len()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn consume_fstring_segment(
     source: &str,
     mut i: usize,
-    quote: u8,
-    triple: bool,
-    is_raw: bool,
+    delim: StringDelim,
     rewritten: &mut String,
     segments: &mut Vec<SpanSegment>,
     frames: &mut Vec<FrameKind>,
@@ -758,9 +840,12 @@ fn consume_fstring_segment(
     let start = i;
     while i < bytes.len() {
         let b = bytes[i];
+        // In Python f-strings, `\` never escapes `{` or `}` (only `{{` and `}}` do).
         if b == b'\\'
             && i + 1 < bytes.len()
-            && (!is_raw || bytes[i + 1] == quote || bytes[i + 1] == b'\\')
+            && bytes[i + 1] != b'{'
+            && bytes[i + 1] != b'}'
+            && (!delim.is_raw || bytes[i + 1] == delim.quote || bytes[i + 1] == b'\\')
         {
             i += 2;
             continue;
@@ -770,7 +855,6 @@ fn consume_fstring_segment(
                 i += 2;
                 continue;
             }
-            // Emit literal up to and including `{`, then push f-string expr frame.
             let rs = rewritten.len() as u32;
             rewritten.push_str(&source[start..=i]);
             let re = rewritten.len() as u32;
@@ -781,9 +865,9 @@ fn consume_fstring_segment(
                 orig_end: (i + 1) as u32,
             });
             frames.push(FrameKind::FStringExpr {
-                quote,
-                triple,
-                is_raw,
+                quote: delim.quote,
+                triple: delim.triple,
+                is_raw: delim.is_raw,
             });
             return i + 1;
         }
@@ -791,17 +875,17 @@ fn consume_fstring_segment(
             i += 2;
             continue;
         }
-        if triple {
+        if delim.triple {
             if i + 2 < bytes.len()
-                && bytes[i] == quote
-                && bytes[i + 1] == quote
-                && bytes[i + 2] == quote
+                && bytes[i] == delim.quote
+                && bytes[i + 1] == delim.quote
+                && bytes[i + 2] == delim.quote
             {
                 i += 3;
                 break;
             }
-        } else if b == quote || b == b'\n' {
-            if b == quote {
+        } else if b == delim.quote || b == b'\n' {
+            if b == delim.quote {
                 i += 1;
             }
             break;

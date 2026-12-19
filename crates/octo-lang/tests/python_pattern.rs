@@ -56,6 +56,55 @@ fn rewrites_metavars_and_contextual_ellipses() {
             .iter()
             .any(|h| matches!(h.kind, PatternHoleKind::StatementEllipsis))
     );
+
+    // Keyword argument value and parenthesized expression ellipses are expression `Ellipsis`.
+    let kw_ellipsis = host
+        .parse_pattern(LanguageId::Python, "foo(a=...)")
+        .expect("kwarg ellipsis should parse");
+    assert_eq!(kw_ellipsis.holes[0].kind, PatternHoleKind::Ellipsis);
+
+    let paren_expr = host
+        .parse_pattern(LanguageId::Python, "($X + ...)")
+        .expect("parenthesized expression ellipsis should parse");
+    assert!(
+        paren_expr
+            .holes
+            .iter()
+            .any(|h| matches!(h.kind, PatternHoleKind::Ellipsis))
+    );
+    assert!(
+        !paren_expr
+            .holes
+            .iter()
+            .any(|h| matches!(h.kind, PatternHoleKind::ArgumentEllipsis))
+    );
+
+    // Call argument binary expression `foo($X + ...)` and `foo(... + $X)`.
+    let arg_expr = host
+        .parse_pattern(LanguageId::Python, "foo($X + ...)")
+        .expect("call arg expression ellipsis should parse");
+    assert!(
+        !arg_expr
+            .holes
+            .iter()
+            .any(|h| matches!(h.kind, PatternHoleKind::ArgumentEllipsis))
+    );
+
+    let leading_arg_expr = host
+        .parse_pattern(LanguageId::Python, "foo(... + $X)")
+        .expect("leading call arg expression ellipsis should parse");
+    assert!(
+        !leading_arg_expr
+            .holes
+            .iter()
+            .any(|h| matches!(h.kind, PatternHoleKind::ArgumentEllipsis))
+    );
+
+    // Semicolon-separated statement ellipsis `a(); ...; b()`.
+    let semi_stmt = host
+        .parse_pattern(LanguageId::Python, "a(); ...; b()")
+        .expect("semicolon statement ellipsis should parse");
+    assert_eq!(semi_stmt.holes[0].kind, PatternHoleKind::StatementEllipsis);
 }
 
 #[test]
@@ -69,26 +118,50 @@ fn preserves_strings_raw_strings_fstrings_and_comments_as_lexical_boundaries() {
         .expect("strings and comments must not trigger invalid metavar errors");
     assert_eq!(parsed.bound_metavars, vec!["$REAL"]);
     assert_eq!(parsed.holes.len(), 1);
-    assert!(parsed.rewritten.contains("\"$lower\""));
-    assert!(parsed.rewritten.contains("'...'"));
-    assert!(parsed.rewritten.contains("# $comment ..."));
+    assert!(parsed.source.contains("\"$lower\""));
+    assert!(parsed.source.contains("# $comment ..."));
 }
 
 #[test]
-fn rejects_raw_fstring_interpolation_invalid_metavar_preserving_raw_mode() {
+fn handles_fstring_backslash_and_double_brace_rules() {
+    let host = LanguageRegistry::new();
+
+    // In Python f-strings, `\` does NOT escape `{`; `$VAL` is still an interpolation metavariable.
+    let escaped_bs = host
+        .parse_pattern(LanguageId::Python, r#"f"\{$VAL}""#)
+        .expect("f-string with literal backslash before interpolation should parse");
+    assert_eq!(escaped_bs.bound_metavars, vec!["$VAL"]);
+
+    // `{{` and `}}` escape braces so `$LITERAL` stays literal text.
+    let double_brace = host
+        .parse_pattern(LanguageId::Python, r#"f"{{$LITERAL}}""#)
+        .expect("f-string with escaped double braces should parse");
+    assert!(double_brace.bound_metavars.is_empty());
+    assert!(double_brace.holes.is_empty());
+}
+
+#[test]
+fn preserves_raw_mode_across_fstring_interpolation() {
     let host = LanguageRegistry::new();
     let ok = host
         .parse_pattern(LanguageId::Python, r#"rf"\{$VAL}""#)
         .expect("raw f-string interpolation should parse");
     assert_eq!(ok.bound_metavars, vec!["$VAL"]);
+
+    // Raw f-string after interpolation: `\"` closes after the escaped backslash rather than consuming closing quote.
+    let after_interp = host
+        .parse_pattern(LanguageId::Python, r#"rf"{$A}\n{$B}""#)
+        .expect("raw f-string with multiple interpolations should parse");
+    assert_eq!(after_interp.bound_metavars, vec!["$A", "$B"]);
 }
 
 #[test]
-fn rejects_lowercase_anonymous_ellipsis_and_bare_dollar_metavars() {
+fn rejects_lowercase_anonymous_ellipsis_unicode_and_bare_dollar_metavars() {
     let host = LanguageRegistry::new();
     for bad in [
         "foo($lower)",
         "foo($Mixed)",
+        "foo($Xé)",
         "foo($_)",
         "foo($_ANON)",
         "foo($...ARGS)",
@@ -111,7 +184,7 @@ fn fails_closed_on_tree_sitter_error_or_missing_nodes() {
         assert!(
             res.is_err(),
             "malformed pattern `{bad}` must fail closed, got: {:?}",
-            res.unwrap().ast
+            res.unwrap()
         );
     }
 }

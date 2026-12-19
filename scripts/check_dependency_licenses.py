@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Offline dependency license and ADR 0004 workspace-DAG checker (stdlib only)."""
+"""Offline dependency license and ADR 0004 workspace-DAG checker (stdlib only).
+
+Runs two checks against `cargo metadata --format-version 1 --locked`:
+1. Workspace DAG & quarantine check (ADR 0004): verifies the 5-crate acyclic graph
+   and ensures `tree-sitter*` is linked only by `octo-lang`.
+2. License & crate-ban check: verifies every reachable non-workspace normal/build
+   dependency satisfies the strict OSI-approved permissive SPDX allowlist via full
+   boolean expression evaluation (consistently rejecting non-OSI `CC0-1.0` and
+   copyleft terms unless an OSI-permissive `OR` branch applies) and bans `notify`.
+"""
 
 from __future__ import annotations
 
@@ -18,12 +27,8 @@ ALLOWED_LICENSES = {
     "ISC",
     "Zlib",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "BSL-1.0",
-    "Unlicense",
 }
-
-FORBIDDEN_LICENSE_RE = re.compile(r"\b(GPL|LGPL|AGPL|MPL|CC0-1\.0)\b", re.IGNORECASE)
 
 EXPECTED_WORKSPACE_DEPS = {
     "octo-core": set(),
@@ -131,24 +136,10 @@ def transitive_closure(start_id: str, resolve_nodes: dict[str, dict]) -> set[str
     return visited
 
 
-def main() -> int:
-    proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(f"error: cargo metadata failed:\n{proc.stderr}\n")
-        return 1
-
-    meta = json.loads(proc.stdout)
-    packages = {p["id"]: p for p in meta["packages"]}
-    ws_members = set(meta["workspace_members"])
-    resolve_nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+def check_workspace_dag(
+    packages: dict[str, dict], ws_members: set[str], resolve_nodes: dict[str, dict]
+) -> list[str]:
     errors: list[str] = []
-
-    # 1. Enforce ADR 0004 5-crate workspace DAG and tree-sitter quarantine.
     ws_by_name = {packages[pid]["name"]: pid for pid in ws_members}
     if set(ws_by_name) != set(EXPECTED_WORKSPACE_DEPS):
         errors.append(
@@ -176,17 +167,10 @@ def main() -> int:
                 f"ADR 0004 quarantine violation: `{crate_name}` directly depends on {direct_ts}"
             )
 
-        if crate_name == "octo-core":
-            if "clap" in direct_deps:
-                errors.append("ADR 0004 violation: `octo-core` must not depend on `clap`")
-            closure_names = {packages[d]["name"] for d in transitive_closure(pid, resolve_nodes)}
-            ts_transitive = sorted(n for n in closure_names if n.startswith("tree-sitter"))
-            if ts_transitive:
-                errors.append(
-                    f"ADR 0004 violation: `octo-core` transitively depends on {ts_transitive}"
-                )
+        if crate_name == "octo-core" and "clap" in direct_deps:
+            errors.append("ADR 0004 violation: `octo-core` must not depend on `clap`")
 
-        if crate_name in ("octo-match", "octo-taint"):
+        if crate_name in ("octo-core", "octo-match", "octo-taint"):
             closure_names = {packages[d]["name"] for d in transitive_closure(pid, resolve_nodes)}
             ts_transitive = sorted(n for n in closure_names if n.startswith("tree-sitter"))
             if ts_transitive:
@@ -194,12 +178,17 @@ def main() -> int:
                     f"ADR 0004 violation: `{crate_name}` transitively depends on {ts_transitive}"
                 )
 
-        # Confirm manifest deps never pull notify.
         for dep in pkg.get("dependencies", []):
             if dep["name"] == "notify":
                 errors.append(f"banned crate `notify` declared in `{crate_name}`")
 
-    # 2. Check licenses and banned crates for all reachable non-workspace runtime/build deps.
+    return errors
+
+
+def check_licenses(
+    packages: dict[str, dict], ws_members: set[str], resolve_nodes: dict[str, dict]
+) -> tuple[int, list[str]]:
+    errors: list[str] = []
     reachable: set[str] = set()
     for pid in ws_members:
         reachable |= transitive_closure(pid, resolve_nodes)
@@ -217,21 +206,38 @@ def main() -> int:
         if not lic:
             errors.append(f"missing SPDX license metadata for `{name}` {version}")
             continue
-        if "CC0-1.0" in lic:
-            errors.append(f"non-OSI license `CC0-1.0` present on `{name}` {version}")
-            continue
         try:
             satisfied = spdx_satisfied(lic)
         except ValueError as exc:
             errors.append(f"invalid SPDX expression for `{name}` {version}: {exc}")
             continue
-        if FORBIDDEN_LICENSE_RE.search(lic) and not satisfied:
-            errors.append(
-                f"forbidden license `{lic}` on `{name}` {version} (no OSI-permissive alternative)"
-            )
-            continue
         if not satisfied:
-            errors.append(f"license `{lic}` on `{name}` {version} is not in OSI allowlist")
+            errors.append(
+                f"license `{lic}` on `{name}` {version} is not satisfied by the OSI-permissive allowlist"
+            )
+
+    return len(third_party), errors
+
+
+def main() -> int:
+    proc = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(f"error: cargo metadata failed:\n{proc.stderr}\n")
+        return 1
+
+    meta = json.loads(proc.stdout)
+    packages = {p["id"]: p for p in meta["packages"]}
+    ws_members = set(meta["workspace_members"])
+    resolve_nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+
+    errors = check_workspace_dag(packages, ws_members, resolve_nodes)
+    dep_count, license_errors = check_licenses(packages, ws_members, resolve_nodes)
+    errors.extend(license_errors)
 
     if errors:
         for err in errors:
@@ -239,7 +245,7 @@ def main() -> int:
         return 1
 
     print(
-        f"OK: verified {len(third_party)} third-party runtime/build dependency(ies) "
+        f"OK: verified {dep_count} third-party runtime/build dependency(ies) "
         f"and ADR 0004 5-crate workspace DAG."
     )
     return 0

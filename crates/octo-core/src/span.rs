@@ -1,4 +1,3 @@
-use crate::ids::{ExpansionId, FileId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -26,14 +25,6 @@ impl ByteSpan {
     pub const fn is_empty(self) -> bool {
         self.start >= self.end
     }
-}
-
-/// Source provenance span carrying optional macro expansion context (ADR 0004).
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-pub struct OriginSpan {
-    pub file: FileId,
-    pub range: ByteSpan,
-    pub expansion: Option<ExpansionId>,
 }
 
 /// Actionable location inside a YAML rule file (1-based line and column).

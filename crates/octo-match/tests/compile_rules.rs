@@ -1,6 +1,6 @@
 use octo_core::{
-    ByteSpan, ExactnessDefaults, LanguageId, ParsedPattern, PatternAst, PatternFragmentKind,
-    PatternLanguageHost, PatternNode, PatternParseError, RuleConfigErrorCode, TaintClauseKind,
+    ByteSpan, ExactnessDefaults, LanguageId, ParsedPattern, PatternFragmentKind,
+    PatternLanguageHost, PatternParseError, RuleConfigErrorCode, TaintClauseKind,
 };
 use octo_match::{RuleSource, compile_rules};
 use std::collections::BTreeSet;
@@ -17,10 +17,10 @@ impl PatternLanguageHost for StubHost {
         language: LanguageId,
         source: &str,
     ) -> Result<ParsedPattern, PatternParseError> {
-        if source.trim() == "1 +" {
+        if let Some(pos) = source.find("1 +") {
             return Err(PatternParseError::new(
                 "syntax error",
-                ByteSpan::new(0, source.len() as u32),
+                ByteSpan::new(pos as u32, (pos + 3) as u32),
             ));
         }
         let mut bound = BTreeSet::new();
@@ -46,20 +46,8 @@ impl PatternLanguageHost for StubHost {
         }
         Ok(ParsedPattern {
             language,
-            raw: source.to_string(),
-            rewritten: source.to_string(),
             fragment: PatternFragmentKind::Expression,
-            ast: PatternAst {
-                root: 0,
-                nodes: vec![PatternNode {
-                    kind: "stub".to_string(),
-                    span: ByteSpan::new(0, source.len() as u32),
-                    hole_id: None,
-                    field: None,
-                    is_named: true,
-                    children: Vec::new(),
-                }],
-            },
+            source: source.to_string(),
             holes: Vec::new(),
             bound_metavars: bound.into_iter().collect(),
         })
@@ -424,4 +412,121 @@ rules:
     )
     .unwrap_err();
     assert_eq!(errs[0].code, RuleConfigErrorCode::UnsupportedOperator);
+}
+
+#[test]
+fn reports_accurate_locations_for_block_and_quoted_scalars() {
+    // Literal block scalar (`|`) with error on the second content line (YAML line 8, col 11).
+    let block_yaml = "rules:\n  - id: block-err\n    languages: [python]\n    message: Bad block pattern\n    severity: INFO\n    pattern: |\n      def $FN($ARG):\n          1 +\n";
+    let errs = compile_rules(
+        &[RuleSource {
+            file: "block.yaml",
+            content: block_yaml,
+        }],
+        &StubHost,
+    )
+    .unwrap_err();
+    assert_eq!(errs[0].code, RuleConfigErrorCode::PatternParse);
+    assert_eq!(errs[0].location.line, 8);
+    assert_eq!(errs[0].location.column, 11);
+    let bs = errs[0].location.byte_span;
+    assert_eq!(&block_yaml[bs.start as usize..bs.end as usize], "1 +");
+
+    // Simple double-quoted scalar: column points inside quotes, not at opening `"`.
+    let quoted_yaml = "rules:\n  - id: quoted-err\n    languages: [python]\n    message: Bad quoted pattern\n    severity: INFO\n    pattern: \"1 +\"\n";
+    let errs = compile_rules(
+        &[RuleSource {
+            file: "quoted.yaml",
+            content: quoted_yaml,
+        }],
+        &StubHost,
+    )
+    .unwrap_err();
+    assert_eq!(errs[0].code, RuleConfigErrorCode::PatternParse);
+    assert_eq!(errs[0].location.line, 6);
+    assert_eq!(errs[0].location.column, 15);
+    let bs = errs[0].location.byte_span;
+    assert_eq!(&quoted_yaml[bs.start as usize..bs.end as usize], "1 +");
+
+    // Double-quoted scalar with `\n` escape sequence preceding the offending token.
+    let esc_yaml = "rules:\n  - id: esc-err\n    languages: [python]\n    message: Bad escaped quoted pattern\n    severity: INFO\n    pattern: \"a = 1\\n1 +\"\n";
+    let errs = compile_rules(
+        &[RuleSource {
+            file: "esc.yaml",
+            content: esc_yaml,
+        }],
+        &StubHost,
+    )
+    .unwrap_err();
+    assert_eq!(errs[0].code, RuleConfigErrorCode::PatternParse);
+    assert_eq!(errs[0].location.line, 6);
+    assert_eq!(errs[0].location.column, 22);
+    let bs = errs[0].location.byte_span;
+    assert_eq!(&esc_yaml[bs.start as usize..bs.end as usize], "1 +");
+}
+
+#[test]
+fn misplaced_supported_keys_emit_rule_shape_not_unsupported_operator() {
+    for key_yaml in [
+        "pattern-not: foo()",
+        "pattern-inside: foo()",
+        "focus-metavariable: $X",
+    ] {
+        let in_either = format!(
+            r#"
+rules:
+  - id: misplaced-either
+    languages: [python]
+    message: Misplaced key in pattern-either
+    severity: INFO
+    pattern-either:
+      - pattern: foo($X)
+      - {key_yaml}
+"#
+        );
+        let errs = compile_rules(
+            &[RuleSource {
+                file: "me.yaml",
+                content: &in_either,
+            }],
+            &StubHost,
+        )
+        .unwrap_err();
+        assert_eq!(
+            errs[0].code,
+            RuleConfigErrorCode::RuleShape,
+            "expected E_RULE_SHAPE for `{key_yaml}` inside pattern-either, got {:?}",
+            errs[0]
+        );
+
+        let in_taint = format!(
+            r#"
+rules:
+  - id: misplaced-taint
+    languages: [python]
+    mode: taint
+    message: Misplaced key in taint clause
+    severity: WARNING
+    pattern-sources:
+      - pattern: src($X)
+        {key_yaml}
+    pattern-sinks:
+      - pattern: sink($X)
+"#
+        );
+        let errs = compile_rules(
+            &[RuleSource {
+                file: "mt.yaml",
+                content: &in_taint,
+            }],
+            &StubHost,
+        )
+        .unwrap_err();
+        assert_eq!(
+            errs[0].code,
+            RuleConfigErrorCode::RuleShape,
+            "expected E_RULE_SHAPE for `{key_yaml}` in taint clause, got {:?}",
+            errs[0]
+        );
+    }
 }
