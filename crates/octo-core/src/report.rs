@@ -20,7 +20,54 @@ pub enum ExitCode {
     AnalysisDegradation = 3,
 }
 
-/// Raw unformatted structural finding emitted by `octo-match`.
+/// Executed rule metadata emitted in SARIF `runs[0].tool.driver.rules`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuleDescriptor {
+    pub id: String,
+    pub short_description: String,
+    pub default_level: Severity,
+}
+
+/// Typed hop classification in a stitched **Taint trace**.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TraceStepKind {
+    Source,
+    Call,
+    Parameter,
+    Propagation,
+    Return,
+    Sink,
+}
+
+impl TraceStepKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Call => "call",
+            Self::Parameter => "parameter",
+            Self::Propagation => "propagation",
+            Self::Return => "return",
+            Self::Sink => "sink",
+        }
+    }
+}
+
+/// Single step in a stitched **Taint trace** (emitted as SARIF `codeFlows` when non-empty).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub kind: TraceStepKind,
+    pub file: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub message: String,
+}
+
+/// Raw unformatted structural or taint finding emitted by `octo-match` / `octo-taint`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct RawFinding {
     pub rule_id: RuleId,
@@ -30,9 +77,20 @@ pub struct RawFinding {
     pub file: FileId,
     pub rel_path: String,
     pub span: ByteSpan,
+    pub trace: Vec<RawTraceStep>,
 }
 
-/// Canonical finding stored in [`ScanReport`] and emitted in JSON output.
+/// Unformatted trace hop attached to a [`RawFinding`] (ready for taint traces).
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RawTraceStep {
+    pub kind: TraceStepKind,
+    pub file: FileId,
+    pub rel_path: String,
+    pub span: ByteSpan,
+    pub message: String,
+}
+
+/// Canonical finding stored in [`ScanReport`] and emitted in JSON/SARIF output.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub rule: String,
@@ -45,6 +103,8 @@ pub struct Finding {
     pub start_col: u32,
     pub end_line: u32,
     pub end_col: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<TraceStep>,
 }
 
 /// Site-deduplicated incomplete-analysis diagnostic entry.
@@ -94,12 +154,14 @@ pub struct CompletenessReport {
     pub diagnostics: Vec<IncompleteDiagnostic>,
 }
 
-/// Metadata header emitted in versioned JSON reports.
+/// Metadata header emitted in versioned JSON reports (with SARIF rule descriptors excluded from JSON v1.0).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReportHeader {
     pub tool_version: String,
     pub grammar_versions: BTreeMap<String, usize>,
     pub rule_count: usize,
+    #[serde(skip)]
+    pub rules: Vec<RuleDescriptor>,
 }
 
 /// Deterministic, worker-count-independent scan report.
@@ -115,33 +177,62 @@ pub struct ScanReport {
 ///
 /// Output ordering is strictly independent of worker scheduling and input arrival order.
 pub fn build_scan_report(
-    header: ReportHeader,
+    mut header: ReportHeader,
     raw_findings: Vec<RawFinding>,
     incomplete_collectors: Vec<IncompleteCollector>,
     file_paths: &FxHashMap<FileId, String>,
     file_texts: &FxHashMap<FileId, &str>,
     rule_names: &FxHashMap<RuleId, String>,
 ) -> ScanReport {
+    header.rules.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    header.rules.dedup_by(|a, b| a.id == b.id);
+
     // Cache line indexes lazily only for files that actually have findings.
     let mut line_indexes: FxHashMap<FileId, LineIndex> = FxHashMap::default();
     let mut seen_findings: FxHashSet<(RuleId, FileId, ByteSpan)> = FxHashSet::default();
     let mut findings: Vec<Finding> = Vec::with_capacity(raw_findings.len());
 
+    let resolve_span = |file: FileId,
+                        span: ByteSpan,
+                        line_indexes: &mut FxHashMap<FileId, LineIndex>|
+     -> (u32, u32, u32, u32) {
+        match file_texts.get(&file) {
+            Some(&text) => {
+                let idx = line_indexes
+                    .entry(file)
+                    .or_insert_with(|| LineIndex::new(text));
+                let (sl, sc) = idx.line_col(text, span.start);
+                let (el, ec) = idx.line_col(text, span.end);
+                (sl, sc, el, ec)
+            }
+            None => (1, 1, 1, 1),
+        }
+    };
+
     for raw in raw_findings {
         if !seen_findings.insert((raw.rule_id, raw.file, raw.span)) {
             continue;
         }
-        let (start_line, start_col, end_line, end_col) = match file_texts.get(&raw.file) {
-            Some(&text) => {
-                let idx = line_indexes
-                    .entry(raw.file)
-                    .or_insert_with(|| LineIndex::new(text));
-                let (sl, sc) = idx.line_col(text, raw.span.start);
-                let (el, ec) = idx.line_col(text, raw.span.end);
-                (sl, sc, el, ec)
-            }
-            None => (1, 1, 1, 1),
-        };
+        let (start_line, start_col, end_line, end_col) =
+            resolve_span(raw.file, raw.span, &mut line_indexes);
+        let trace = raw
+            .trace
+            .into_iter()
+            .map(|step| {
+                let (sl, sc, el, ec) = resolve_span(step.file, step.span, &mut line_indexes);
+                TraceStep {
+                    kind: step.kind,
+                    file: step.rel_path,
+                    start_byte: step.span.start,
+                    end_byte: step.span.end,
+                    start_line: sl,
+                    start_col: sc,
+                    end_line: el,
+                    end_col: ec,
+                    message: step.message,
+                }
+            })
+            .collect();
         findings.push(Finding {
             rule: raw.rule_name,
             severity: raw.severity,
@@ -153,6 +244,7 @@ pub fn build_scan_report(
             start_col,
             end_line,
             end_col,
+            trace,
         });
     }
 
@@ -309,6 +401,381 @@ fn write_code_counts(
 /// Renders deterministic, pretty-printed JSON (`schema_version: "1.0"`).
 pub fn render_json(report: &ScanReport, out: &mut dyn Write) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut *out, report).map_err(io::Error::other)?;
+    writeln!(out)
+}
+
+/// Official OASIS SARIF 2.1.0 schema URI.
+pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+
+#[derive(Serialize)]
+struct SarifLog<'a> {
+    #[serde(rename = "$schema")]
+    schema: &'static str,
+    version: &'static str,
+    runs: Vec<SarifRun<'a>>,
+}
+
+#[derive(Serialize)]
+struct SarifRun<'a> {
+    tool: SarifTool<'a>,
+    results: Vec<SarifResult<'a>>,
+    invocations: Vec<SarifInvocation<'a>>,
+}
+
+#[derive(Serialize)]
+struct SarifTool<'a> {
+    driver: SarifDriver<'a>,
+}
+
+#[derive(Serialize)]
+struct SarifDriver<'a> {
+    name: &'static str,
+    version: &'a str,
+    rules: Vec<SarifRuleDescriptor<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifRuleDescriptor<'a> {
+    id: &'a str,
+    short_description: SarifMessage<'a>,
+    default_configuration: SarifReportingConfig,
+}
+
+#[derive(Serialize)]
+struct SarifReportingConfig {
+    level: &'static str,
+}
+
+#[derive(Serialize)]
+struct SarifMessage<'a> {
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct SarifOwnedMessage {
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifResult<'a> {
+    rule_id: &'a str,
+    level: &'static str,
+    message: SarifMessage<'a>,
+    locations: Vec<SarifLocation<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    code_flows: Vec<SarifCodeFlow<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifArtifactLocation {
+    uri: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifRegion {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_column: Option<u32>,
+    byte_offset: u32,
+    byte_length: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifCodeFlow<'a> {
+    thread_flows: Vec<SarifThreadFlow<'a>>,
+}
+
+#[derive(Serialize)]
+struct SarifThreadFlow<'a> {
+    locations: Vec<SarifThreadFlowLocation<'a>>,
+}
+
+#[derive(Serialize)]
+struct SarifThreadFlowLocation<'a> {
+    location: SarifLocation<'a>,
+    kinds: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifInvocation<'a> {
+    execution_successful: bool,
+    tool_execution_notifications: Vec<SarifNotification<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifNotification<'a> {
+    descriptor: SarifDescriptorRef<'a>,
+    level: &'static str,
+    message: SarifOwnedMessage,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    locations: Vec<SarifLocation<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    associated_rule: Option<SarifDescriptorRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct SarifDescriptorRef<'a> {
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifLocation<'a> {
+    physical_location: SarifPhysicalLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<SarifMessage<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifPhysicalLocation {
+    artifact_location: SarifArtifactLocation,
+    region: SarifRegion,
+}
+
+/// RFC 3986 percent-encodes a relative artifact path for `artifactLocation.uri`,
+/// preserving `/` separators and unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+fn encode_sarif_uri(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn is_synthetic_file_label(path: &str) -> bool {
+    path.is_empty() || (path.starts_with("<file:") && path.ends_with('>'))
+}
+
+fn sarif_diagnostic_notification<'a>(
+    diag: &'a IncompleteDiagnostic,
+    level: &'static str,
+) -> SarifNotification<'a> {
+    let message = match &diag.rule {
+        Some(rule) => format!("{} (rule `{rule}`)", diag.code.description()),
+        None => diag.code.description().to_string(),
+    };
+    let byte_length = diag.end_byte.saturating_sub(diag.start_byte);
+    let locations = if is_synthetic_file_label(&diag.file) {
+        Vec::new()
+    } else {
+        vec![SarifLocation {
+            physical_location: SarifPhysicalLocation {
+                artifact_location: SarifArtifactLocation {
+                    uri: encode_sarif_uri(&diag.file),
+                },
+                region: SarifRegion {
+                    start_line: None,
+                    start_column: None,
+                    end_line: None,
+                    end_column: None,
+                    byte_offset: diag.start_byte,
+                    byte_length,
+                },
+            },
+            message: None,
+        }]
+    };
+    SarifNotification {
+        descriptor: SarifDescriptorRef {
+            id: diag.code.as_str(),
+        },
+        level,
+        message: SarifOwnedMessage { text: message },
+        locations,
+        associated_rule: diag.rule.as_deref().map(|id| SarifDescriptorRef { id }),
+    }
+}
+
+fn format_category_counts(counts: &BTreeMap<String, usize>) -> String {
+    counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Renders deterministic, worker-count-independent OASIS SARIF 2.1.0 output.
+///
+/// Maps executed rules to `runs[0].tool.driver.rules`, findings to `runs[0].results`
+/// (including `codeFlows` when a finding carries a **Taint trace**), and completeness
+/// to `runs[0].invocations[0]` (`executionSuccessful: false` on **Analysis degradation**).
+pub fn render_sarif(
+    report: &ScanReport,
+    verbose_incomplete: bool,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut rules: Vec<SarifRuleDescriptor<'_>> = report
+        .header
+        .rules
+        .iter()
+        .map(|r| SarifRuleDescriptor {
+            id: &r.id,
+            short_description: SarifMessage {
+                text: &r.short_description,
+            },
+            default_configuration: SarifReportingConfig {
+                level: r.default_level.sarif_level(),
+            },
+        })
+        .collect();
+    rules.sort_unstable_by(|a, b| a.id.cmp(b.id));
+    rules.dedup_by(|a, b| a.id == b.id);
+
+    let results: Vec<SarifResult<'_>> = report
+        .findings
+        .iter()
+        .map(|f| {
+            let byte_length = f.end_byte.saturating_sub(f.start_byte);
+            let code_flows = if f.trace.is_empty() {
+                Vec::new()
+            } else {
+                let locations = f
+                    .trace
+                    .iter()
+                    .map(|step| SarifThreadFlowLocation {
+                        location: SarifLocation {
+                            physical_location: SarifPhysicalLocation {
+                                artifact_location: SarifArtifactLocation {
+                                    uri: encode_sarif_uri(&step.file),
+                                },
+                                region: SarifRegion {
+                                    start_line: Some(step.start_line),
+                                    start_column: Some(step.start_col),
+                                    end_line: Some(step.end_line),
+                                    end_column: Some(step.end_col),
+                                    byte_offset: step.start_byte,
+                                    byte_length: step.end_byte.saturating_sub(step.start_byte),
+                                },
+                            },
+                            message: Some(SarifMessage {
+                                text: &step.message,
+                            }),
+                        },
+                        kinds: vec![step.kind.as_str()],
+                    })
+                    .collect();
+                vec![SarifCodeFlow {
+                    thread_flows: vec![SarifThreadFlow { locations }],
+                }]
+            };
+
+            SarifResult {
+                rule_id: &f.rule,
+                level: f.severity.sarif_level(),
+                message: SarifMessage { text: &f.message },
+                locations: vec![SarifLocation {
+                    physical_location: SarifPhysicalLocation {
+                        artifact_location: SarifArtifactLocation {
+                            uri: encode_sarif_uri(&f.file),
+                        },
+                        region: SarifRegion {
+                            start_line: Some(f.start_line),
+                            start_column: Some(f.start_col),
+                            end_line: Some(f.end_line),
+                            end_column: Some(f.end_col),
+                            byte_offset: f.start_byte,
+                            byte_length,
+                        },
+                    },
+                    message: None,
+                }],
+                code_flows,
+            }
+        })
+        .collect();
+
+    let mut notifications: Vec<SarifNotification<'_>> = Vec::new();
+    for diag in &report.completeness.diagnostics {
+        if diag.class == IncompleteClass::AnalysisDegradation {
+            let level = match diag.code {
+                IncompleteCode::SourceReadError => "error",
+                _ => "warning",
+            };
+            notifications.push(sarif_diagnostic_notification(diag, level));
+        }
+    }
+
+    let gap_total = report.completeness.summary.precision_gap_total();
+    let skipped_total = report.completeness.summary.skipped_scope_total();
+
+    if verbose_incomplete {
+        for diag in &report.completeness.diagnostics {
+            if diag.class == IncompleteClass::PrecisionTierGap {
+                notifications.push(sarif_diagnostic_notification(diag, "note"));
+            }
+        }
+    } else if gap_total > 0 {
+        let text = format!(
+            "Precision-tier gaps ({gap_total}): {}",
+            format_category_counts(&report.completeness.summary.precision_gap)
+        );
+        notifications.push(SarifNotification {
+            descriptor: SarifDescriptorRef {
+                id: "PRECISION_TIER_GAP_SUMMARY",
+            },
+            level: "note",
+            message: SarifOwnedMessage { text },
+            locations: Vec::new(),
+            associated_rule: None,
+        });
+    }
+
+    if skipped_total > 0 {
+        let text = format!(
+            "Skipped scope ({skipped_total}): {}",
+            format_category_counts(&report.completeness.summary.skipped_scope)
+        );
+        notifications.push(SarifNotification {
+            descriptor: SarifDescriptorRef {
+                id: "SKIPPED_SCOPE_SUMMARY",
+            },
+            level: "note",
+            message: SarifOwnedMessage { text },
+            locations: Vec::new(),
+            associated_rule: None,
+        });
+    }
+
+    let log = SarifLog {
+        schema: SARIF_SCHEMA_URI,
+        version: "2.1.0",
+        runs: vec![SarifRun {
+            tool: SarifTool {
+                driver: SarifDriver {
+                    name: "octoscanner",
+                    version: &report.header.tool_version,
+                    rules,
+                },
+            },
+            results,
+            invocations: vec![SarifInvocation {
+                execution_successful: !report.completeness.has_degradation,
+                tool_execution_notifications: notifications,
+            }],
+        }],
+    };
+
+    serde_json::to_writer_pretty(&mut *out, &log).map_err(io::Error::other)?;
     writeln!(out)
 }
 

@@ -35,13 +35,18 @@ impl fmt::Display for IncompleteClass {
     }
 }
 
-/// Closed set of active incomplete-analysis diagnostic codes for structural batch scanning.
+/// Closed set of active incomplete-analysis diagnostic codes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IncompleteCode {
     SourceReadError,
+    FileSizeLimitExceeded,
     SyntaxParseError,
+    SyntaxDepthLimitExceeded,
+    SyntaxNodeBudgetExceeded,
     MatchStateBudgetExceeded,
+    FileTimeoutExceeded,
+    ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
     UnsupportedLanguageConstruct,
 }
@@ -50,9 +55,14 @@ impl IncompleteCode {
     /// Returns the ADR 0003 completeness class for this code.
     pub const fn class(self) -> IncompleteClass {
         match self {
-            Self::SourceReadError | Self::SyntaxParseError | Self::MatchStateBudgetExceeded => {
-                IncompleteClass::AnalysisDegradation
-            }
+            Self::SourceReadError
+            | Self::FileSizeLimitExceeded
+            | Self::SyntaxParseError
+            | Self::SyntaxDepthLimitExceeded
+            | Self::SyntaxNodeBudgetExceeded
+            | Self::MatchStateBudgetExceeded
+            | Self::FileTimeoutExceeded
+            | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
             Self::UnsupportedLanguageConstruct => IncompleteClass::PrecisionTierGap,
             Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
         }
@@ -61,8 +71,13 @@ impl IncompleteCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SourceReadError => "SOURCE_READ_ERROR",
+            Self::FileSizeLimitExceeded => "FILE_SIZE_LIMIT_EXCEEDED",
             Self::SyntaxParseError => "SYNTAX_PARSE_ERROR",
+            Self::SyntaxDepthLimitExceeded => "SYNTAX_DEPTH_LIMIT_EXCEEDED",
+            Self::SyntaxNodeBudgetExceeded => "SYNTAX_NODE_BUDGET_EXCEEDED",
             Self::MatchStateBudgetExceeded => "MATCH_STATE_BUDGET_EXCEEDED",
+            Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
+            Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
         }
@@ -71,8 +86,13 @@ impl IncompleteCode {
     pub const fn description(self) -> &'static str {
         match self {
             Self::SourceReadError => "failed to read source file",
+            Self::FileSizeLimitExceeded => "file size limit exceeded",
             Self::SyntaxParseError => "syntax parse error in source file",
+            Self::SyntaxDepthLimitExceeded => "syntax depth limit exceeded",
+            Self::SyntaxNodeBudgetExceeded => "syntax node budget exceeded",
             Self::MatchStateBudgetExceeded => "matcher state budget exceeded",
+            Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
+            Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
         }

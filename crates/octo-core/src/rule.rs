@@ -41,6 +41,15 @@ impl Severity {
             Self::Critical => "CRITICAL",
         }
     }
+
+    /// Maps rule severity to the OASIS SARIF 2.1.0 `level` enum (`error`, `warning`, `note`).
+    pub const fn sarif_level(self) -> &'static str {
+        match self {
+            Self::Critical | Self::Error | Self::High => "error",
+            Self::Warning | Self::Medium => "warning",
+            Self::Info | Self::Low => "note",
+        }
+    }
 }
 
 impl fmt::Display for Severity {
