@@ -22,6 +22,7 @@ An approved, buildable spec for a Rust scanner using tree-sitter, with Semgrep/O
 - [Complete the pinned Python OSS regression corpus](issues/04-oss-corpus.md): nine offline cases, retained licenses/provenance, and seven source-reviewed findings matched by both references; the pure reassignment-kill case is explicitly derived.
 - [Select exactness semantics at the reference divergence](issues/10-exactness-semantics.md): user approved exact sanitizer results without hiding nested sinks, explicit `exact` booleans, and fixed omitted defaults.
 - [Investigate Go and C/C++ analysis prerequisites](issues/07-language-adapters.md): no language resolves cross-file callees from the tree alone; C/C++ trees can be error-free and wrong under macros; 18 decisions carried to the project-wide taint ticket.
+- [Define project-wide taint precision and boundaries](issues/06-project-wide-taint.md): standalone metadata-driven scanning (no external toolchains), context-sensitive summaries with named-field/container granularity, explicit per-language precision tiers (bounded C/C++ macro resolver, Go structural interfaces, C++ CHA/known-type constructors), stitched cross-file traces, and mandatory site-deduplicated incomplete-analysis reporting.
 
 ## Not yet specified
 
@@ -37,6 +38,7 @@ An approved, buildable spec for a Rust scanner using tree-sitter, with Semgrep/O
 - Executing vulnerable OSS applications to establish static-analysis fixtures.
 - Claiming that a within-function prototype satisfies project-wide analysis.
 - Treating every potential issue in an OSS project as manually verified ground truth.
+- Invoking external compilers, build scripts, `go`, or Python interpreters at scan time; whole-program pointer alias analysis, SMT path sensitivity, cgo Go-to-C call graphs, C++20 modules, and scanning third-party dependencies by default ([Define project-wide taint precision and boundaries](issues/06-project-wide-taint.md)).
 
 ## Finding the frontier
 

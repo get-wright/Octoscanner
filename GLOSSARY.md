@@ -33,3 +33,16 @@ Analysis of data flow inside one function, without following execution into othe
 
 **Project-wide analysis**:
 Analysis that follows data flow across function and file boundaries within a scanned project.
+
+**Function summary**:
+A context-sensitive record of how a function transfers taint from parameters, receivers, or internal **Taint source**s to its return value, directly mutated parameters, or internal **Taint sink**s.
+
+**Library model**:
+A scanner-supplied **Function summary** or **Sanitizer** declaration for an external function whose source body is outside the scan boundary.
+
+**Incomplete analysis**:
+An explicit scan state and categorized diagnostic recording that unmodeled language behavior, missing project metadata, unresolved calls, syntax errors, or solver bounds prevented full coverage.
+_Avoid_: Partial analysis, silent fallback
+
+**Precision tier**:
+A documented per-language contract stating which cross-file resolution and data-flow semantics are promised versus reported as **Incomplete analysis**.
