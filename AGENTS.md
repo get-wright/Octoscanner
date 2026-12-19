@@ -4,15 +4,15 @@
 
 ### Issue tracker
 
-Planning and implementation tickets live in local Markdown under `.scratch/`. Before creating, claiming, or resolving tickets, read `docs/agents/issue-tracker.md`.
+Issues and specs are tracked in GitHub Issues on `get-wright/Octoscanner` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Incoming reports use the default triage vocabulary. Before triaging a report, read `docs/agents/triage-labels.md`.
+Incoming reports use the default five-role triage vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-This is a single-context project. Before exploring or changing domain behavior, read `docs/agents/domain.md` and the documents it points to.
+Single-context repo (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
 
 ## Planning entry point
 
