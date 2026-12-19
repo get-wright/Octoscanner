@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/octo-core",
+    "crates/octo-lang",
+    "crates/octo-match",
+    "crates/octo-taint",
+    "crates/octo-cli",
+]
+exclude = ["tools/parser-probe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[workspace.dependencies]
+octo-core = { path = "crates/octo-core" }
+octo-lang = { path = "crates/octo-lang" }
+octo-match = { path = "crates/octo-match" }
+octo-taint = { path = "crates/octo-taint" }
+
+# Pinned parser runtime & grammars (quarantined to octo-lang per ADR 0004)
+tree-sitter = "=0.27.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-go = "=0.25.0"
+tree-sitter-c = "=0.24.2"
+tree-sitter-cpp = "=0.23.4"
+
+# Span-preserving YAML parser (OSI-permissive)
+saphyr = "=0.4.1"
+saphyr-parser = "=0.4.1"
+
+# Core utilities
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4.6.10", features = ["derive"] }
