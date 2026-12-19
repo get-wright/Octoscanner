@@ -1,3 +1,4 @@
+use crate::ast::{HoleKind, NormalizedAst};
 use crate::ids::LanguageId;
 use crate::span::ByteSpan;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,19 @@ pub enum PatternHoleKind {
     ArgumentEllipsis,
 }
 
+impl PatternHoleKind {
+    /// Returns the compact `Copy` [`HoleKind`] discriminant for use inside `NormalizedAst`.
+    pub const fn as_hole_kind(&self) -> HoleKind {
+        match self {
+            Self::Metavariable { .. } => HoleKind::Metavariable,
+            Self::Ellipsis => HoleKind::Ellipsis,
+            Self::StatementEllipsis => HoleKind::StatementEllipsis,
+            Self::ParameterEllipsis => HoleKind::ParameterEllipsis,
+            Self::ArgumentEllipsis => HoleKind::ArgumentEllipsis,
+        }
+    }
+}
+
 /// Mapping between an original pattern placeholder and its rewritten token span.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct PatternHole {
@@ -32,13 +46,15 @@ pub struct PatternHole {
 
 /// Language-agnostic validated rule pattern returned by a `PatternLanguageHost`.
 ///
-/// Grammar-specific tree-sitter node kinds, fields, and CST structure remain strictly
+/// Both source files and rule patterns lower to the exact same [`NormalizedAst`] IR;
+/// grammar-specific tree-sitter node kinds, fields, and CST structure remain strictly
 /// private inside `octo-lang` (ADR 0004).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedPattern {
     pub language: LanguageId,
     pub fragment: PatternFragmentKind,
     pub source: String,
+    pub ast: NormalizedAst,
     pub holes: Vec<PatternHole>,
     pub bound_metavars: Vec<String>,
 }

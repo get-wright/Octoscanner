@@ -1,9 +1,12 @@
+use crate::parser_pool::with_parser;
+use crate::python_lower::lower_python_pattern_tree;
 use octo_core::{
     ByteSpan, LanguageId, ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind,
     PatternParseError,
 };
 use std::collections::BTreeSet;
-use tree_sitter::{Node, Parser, TreeCursor};
+use std::sync::Arc;
+use tree_sitter::{Node, TreeCursor};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum FrameKind {
@@ -87,23 +90,12 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
 
     let rewritten_out = rewrite_python_pattern(source)?;
 
-    let mut parser = Parser::new();
-    let language = tree_sitter_python::LANGUAGE.into();
-    parser.set_language(&language).map_err(|err| {
-        PatternParseError::new(
-            format!("failed to configure Python grammar: {err}"),
-            ByteSpan::new(0, source.len() as u32),
-        )
-    })?;
-
-    let tree = parser
-        .parse(&rewritten_out.rewritten, None)
-        .ok_or_else(|| {
-            PatternParseError::new(
-                "tree-sitter-python failed to produce a syntax tree",
-                ByteSpan::new(0, source.len() as u32),
-            )
-        })?;
+    let tree = with_parser(LanguageId::Python, |parser| {
+        parser
+            .parse(&rewritten_out.rewritten, None)
+            .ok_or_else(|| "tree-sitter-python failed to produce a syntax tree".to_string())
+    })
+    .map_err(|msg| PatternParseError::new(msg, ByteSpan::new(0, source.len() as u32)))?;
 
     let root = tree.root_node();
     if root.has_error() {
@@ -125,6 +117,11 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
     }
 
     let fragment = classify_fragment(root);
+    let ast = lower_python_pattern_tree(
+        Arc::from(rewritten_out.rewritten.as_str()),
+        root,
+        &rewritten_out.holes,
+    );
     let mut bound_set = BTreeSet::new();
     for hole in &rewritten_out.holes {
         if let PatternHoleKind::Metavariable { name } = &hole.kind {
@@ -136,6 +133,7 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
         language: LanguageId::Python,
         fragment,
         source: source.to_string(),
+        ast,
         holes: rewritten_out.holes,
         bound_metavars: bound_set.into_iter().collect(),
     })

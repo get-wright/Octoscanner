@@ -3,9 +3,38 @@
 //! `tree_sitter::Tree`, `Node<'tree>`, `TreeCursor<'tree>`, and grammar `u16` IDs
 //! never leave this crate.
 
+mod parser_pool;
+mod python_lower;
 mod python_pattern;
 
-use octo_core::{ByteSpan, LanguageId, ParsedPattern, PatternLanguageHost, PatternParseError};
+use octo_core::{
+    ByteSpan, FileId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst, ParsedPattern,
+    PatternLanguageHost, PatternParseError,
+};
+use std::sync::Arc;
+
+pub use python_lower::LoweredFile;
+
+/// Parses and lowers a source file in a single `TreeCursor` pass into a `'static` [`NormalizedAst`].
+///
+/// Reuses worker-local `tree_sitter::Parser` instances and drops `tree_sitter::Tree` before returning.
+pub fn parse_and_lower_file(file_id: FileId, language: LanguageId, text: Arc<str>) -> LoweredFile {
+    match language {
+        LanguageId::Python => python_lower::parse_and_lower_python(file_id, text),
+        LanguageId::Go | LanguageId::C | LanguageId::Cpp => {
+            let len = text.len().min(u32::MAX as usize) as u32;
+            LoweredFile {
+                ast: NormalizedAst::empty(file_id, language, text),
+                incomplete: vec![IncompleteSiteKey::new(
+                    file_id,
+                    ByteSpan::new(0, len),
+                    IncompleteCode::UnsupportedLanguageConstruct,
+                    None,
+                )],
+            }
+        }
+    }
+}
 
 /// Registry of language adapters implementing `PatternLanguageHost`.
 #[derive(Debug, Default)]

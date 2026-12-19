@@ -1,0 +1,206 @@
+use crate::completeness::IncompleteCode;
+use crate::ids::{AstNodeId, FileId, LanguageId};
+use crate::span::{ByteSpan, OriginSpan};
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Compact `Copy` hole classification stored directly inside `NormalizedAst` pattern nodes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum HoleKind {
+    Metavariable,
+    Ellipsis,
+    StatementEllipsis,
+    ParameterEllipsis,
+    ArgumentEllipsis,
+}
+
+/// Language-agnostic structural AST node kind (Public IR Seam #1 per ADR 0004).
+///
+/// Grammar-specific tree-sitter node kinds and `u16` IDs never appear here.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum AstNodeKind {
+    Module,
+    Block,
+    FunctionDef,
+    Parameters,
+    Parameter,
+    ClassDef,
+    Decorated,
+    Call,
+    KeywordArg,
+    Attribute,
+    Subscript,
+    Slice,
+    Assign,
+    AugAssign,
+    Return,
+    Raise,
+    Assert,
+    Delete,
+    ControlJump,
+    If,
+    Else,
+    Loop,
+    Try,
+    Except,
+    Finally,
+    With,
+    Import,
+    ExprStmt,
+    BinaryOp,
+    UnaryOp,
+    Compare,
+    BoolOp,
+    Conditional,
+    NamedExpr,
+    Await,
+    Yield,
+    Lambda,
+    Comprehension,
+    FormatString,
+    FormatInterpolation,
+    Identifier,
+    Literal,
+    Container,
+    /// Placeholder inside a parsed rule pattern AST; `index` indexes `ParsedPattern::holes`.
+    Hole {
+        kind: HoleKind,
+        index: u32,
+    },
+    /// Unmodeled construct or syntax error preserving child traversal and emitting completeness.
+    Opaque(IncompleteCode),
+}
+
+impl AstNodeKind {
+    /// Returns whether this node represents a statement-containing block scope.
+    pub const fn is_block_scope(self) -> bool {
+        matches!(self, Self::Module | Self::Block)
+    }
+}
+
+/// Compact arena node referencing immutable `NormalizedAst::text` solely via `ByteSpan`.
+///
+/// Zero per-node `String` allocations and zero `tree-sitter` types.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct AstNode {
+    pub kind: AstNodeKind,
+    pub span: ByteSpan,
+    pub parent: Option<AstNodeId>,
+    pub child_start: u32,
+    pub child_len: u32,
+    /// Optional compact secondary span (e.g., operator token span inside `BinaryOp`/`UnaryOp`/`AugAssign`/`Compare`/`BoolOp`).
+    pub op_span: ByteSpan,
+    /// Compact language-agnostic role/subtype discriminator (e.g., literal/container/loop kind).
+    pub detail: u16,
+}
+
+impl AstNode {
+    pub const fn new(
+        kind: AstNodeKind,
+        span: ByteSpan,
+        parent: Option<AstNodeId>,
+        child_start: u32,
+        child_len: u32,
+    ) -> Self {
+        Self {
+            kind,
+            span,
+            parent,
+            child_start,
+            child_len,
+            op_span: ByteSpan::new(0, 0),
+            detail: 0,
+        }
+    }
+
+    pub const fn child_range(&self) -> Range<usize> {
+        let start = self.child_start as usize;
+        let end = start + self.child_len as usize;
+        start..end
+    }
+}
+
+/// Immutable, `'static`, `Send + Sync`, `u32`-indexed flat AST arena (Public IR Seam #1).
+///
+/// Used identically for parsed source files and parsed rule patterns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NormalizedAst {
+    pub file: FileId,
+    pub language: LanguageId,
+    pub text: Arc<str>,
+    pub nodes: Vec<AstNode>,
+    pub children: Vec<AstNodeId>,
+    pub root: AstNodeId,
+}
+
+impl NormalizedAst {
+    /// Creates a minimal empty module AST (useful for tests or empty files).
+    pub fn empty(file: FileId, language: LanguageId, text: Arc<str>) -> Self {
+        let len = text.len().min(u32::MAX as usize) as u32;
+        let root_node = AstNode::new(AstNodeKind::Module, ByteSpan::new(0, len), None, 0, 0);
+        Self {
+            file,
+            language,
+            text,
+            nodes: vec![root_node],
+            children: Vec::new(),
+            root: AstNodeId(0),
+        }
+    }
+
+    /// Returns a node by ID.
+    #[inline]
+    pub fn node(&self, id: AstNodeId) -> &AstNode {
+        &self.nodes[id.0 as usize]
+    }
+
+    /// Returns the direct child IDs of `id`.
+    #[inline]
+    pub fn child_ids(&self, id: AstNodeId) -> &[AstNodeId] {
+        let range = self.node(id).child_range();
+        &self.children[range]
+    }
+
+    /// Slices the immutable source text for `span`, returning `""` if out of bounds.
+    #[inline]
+    pub fn slice(&self, span: ByteSpan) -> &str {
+        let start = span.start as usize;
+        let end = span.end as usize;
+        if start <= end && end <= self.text.len() {
+            &self.text[start..end]
+        } else {
+            ""
+        }
+    }
+
+    /// Returns the source slice covered by `id`.
+    #[inline]
+    pub fn node_text(&self, id: AstNodeId) -> &str {
+        self.slice(self.node(id).span)
+    }
+
+    /// Returns the operator token slice for `id`, if recorded.
+    #[inline]
+    pub fn op_text(&self, id: AstNodeId) -> &str {
+        self.slice(self.node(id).op_span)
+    }
+
+    /// Returns the direct `OriginSpan` for `id`.
+    #[inline]
+    pub fn origin_span(&self, id: AstNodeId) -> OriginSpan {
+        OriginSpan::direct(self.file, self.node(id).span)
+    }
+
+    /// Returns the number of nodes in the arena.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns whether the arena contains zero nodes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}

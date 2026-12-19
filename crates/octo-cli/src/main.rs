@@ -1,8 +1,11 @@
+mod scan;
+
 use clap::{Parser, Subcommand};
 use octo_lang::LanguageRegistry;
-use octo_match::{RuleSource, compile_rules};
-// Linked now to enforce the ADR 0004 5-crate workspace graph; consumed by `scan` in Ticket 04.
+use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
+// Linked now to enforce the ADR 0004 5-crate workspace graph; consumed by `scan` in Ticket 05.
 use octo_taint as _;
+use scan::{OutputFormat, ScanConfig, run_scan};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,27 +29,101 @@ enum Command {
         #[arg(long = "rules", required = true)]
         rules: Vec<PathBuf>,
     },
+    /// Scan one or more source files or directories with structural rules.
+    Scan {
+        /// Path to a YAML rule file or directory containing `.yaml`/`.yml` files (repeatable).
+        #[arg(long = "rules", required = true)]
+        rules: Vec<PathBuf>,
+        /// Target files or directories to scan (defaults to `.`).
+        #[arg(default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// Output format (`text` or `json`).
+        #[arg(long = "format", value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        /// Number of parallel worker threads (defaults to logical CPU count).
+        #[arg(long = "jobs")]
+        jobs: Option<usize>,
+        /// Include only paths matching the supplied glob (repeatable).
+        #[arg(long = "include")]
+        include: Vec<String>,
+        /// Exclude paths matching the supplied glob (repeatable).
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Disable `.gitignore` filtering (still respects `.octoscannerignore`).
+        #[arg(long = "no-gitignore")]
+        no_gitignore: bool,
+        /// Include test directories/files (`testdata`, `*_test.go`) excluded by default.
+        #[arg(long = "include-tests")]
+        include_tests: bool,
+        /// Print full site-deduplicated incomplete-analysis details in text output.
+        #[arg(long = "verbose-incomplete")]
+        verbose_incomplete: bool,
+        /// Exit with code 3 on any incomplete-analysis event (including routine precision-tier gaps).
+        #[arg(long = "strict-complete")]
+        strict_complete: bool,
+        /// Maximum matcher states allowed per (file, rule).
+        #[arg(long = "max-states", default_value_t = 200_000)]
+        max_states: u64,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::ValidateRules { rules } => run_validate_rules(&rules),
+        Command::Scan {
+            rules,
+            paths,
+            format,
+            jobs,
+            include,
+            exclude,
+            no_gitignore,
+            include_tests,
+            verbose_incomplete,
+            strict_complete,
+            max_states,
+        } => {
+            let host = LanguageRegistry::new();
+            // Fail closed: compile all rules atomically before discovering or reading any target source file.
+            let compiled = match load_and_compile_rules(&rules, &host) {
+                Ok((compiled, _)) => compiled,
+                Err(code) => return code,
+            };
+            let default_jobs =
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            let config = ScanConfig {
+                paths,
+                format,
+                jobs: jobs.unwrap_or(default_jobs),
+                include,
+                exclude,
+                no_gitignore,
+                include_tests,
+                verbose_incomplete,
+                strict_complete,
+                max_states,
+            };
+            run_scan(config, compiled, &host)
+        }
     }
 }
 
-fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
+fn load_and_compile_rules(
+    paths: &[PathBuf],
+    host: &LanguageRegistry,
+) -> Result<(CompiledRuleSet, usize), ExitCode> {
     let files = match discover_rule_files(paths) {
         Ok(files) => files,
         Err(msg) => {
             eprintln!("error: {msg}");
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     };
 
     if files.is_empty() {
         eprintln!("error: no YAML rule files (.yaml/.yml) found in supplied --rules paths");
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
 
     let mut loaded = Vec::with_capacity(files.len());
@@ -58,7 +135,7 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
                     "error: failed to read rule file `{}`: {err}",
                     path.display()
                 );
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         }
     }
@@ -68,9 +145,21 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
         .map(|(file, content)| RuleSource { file, content })
         .collect();
 
+    match compile_rules(&sources, host) {
+        Ok(compiled) => Ok((compiled, files.len())),
+        Err(errors) => {
+            for err in &errors {
+                eprintln!("{err}");
+            }
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
     let host = LanguageRegistry::new();
-    match compile_rules(&sources, &host) {
-        Ok(compiled) => {
+    match load_and_compile_rules(paths, &host) {
+        Ok((compiled, file_count)) => {
             let langs: Vec<&str> = compiled
                 .active_languages()
                 .iter()
@@ -79,17 +168,12 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
             eprintln!(
                 "Validated {} rule(s) across {} file(s) (languages: {})",
                 compiled.rule_count(),
-                files.len(),
+                file_count,
                 langs.join(", ")
             );
             ExitCode::SUCCESS
         }
-        Err(errors) => {
-            for err in &errors {
-                eprintln!("{err}");
-            }
-            ExitCode::from(2)
-        }
+        Err(code) => code,
     }
 }
 
