@@ -41,8 +41,14 @@ A context-sensitive record of how a function transfers taint from parameters, re
 A scanner-supplied **Function summary** or **Sanitizer** declaration for an external function whose source body is outside the scan boundary.
 
 **Incomplete analysis**:
-An explicit scan state and categorized diagnostic recording that unmodeled language behavior, missing project metadata, unresolved calls, syntax errors, or solver bounds prevented full coverage.
+An explicit scan state and categorized diagnostic recording that unmodeled language behavior, missing project metadata, unresolved calls, syntax errors, or solver bounds prevented full coverage. Subdivided into **Analysis degradation** and **Precision-tier gap**.
 _Avoid_: Partial analysis, silent fallback
+
+**Analysis degradation**:
+A hard **Incomplete analysis** event caused by abnormal scan failure—such as source syntax errors, matcher or solver resource-budget exhaustion, timeouts, or missing explicitly configured build metadata—that compromises even the promised **Precision tier**.
+
+**Precision-tier gap**:
+A routine **Incomplete analysis** event caused by code constructs or dynamic semantics explicitly documented as outside a language's promised **Precision tier** (such as opaque external call effects, dynamic reflection, or unmodeled aliasing).
 
 **Precision tier**:
 A documented per-language contract stating which cross-file resolution and data-flow semantics are promised versus reported as **Incomplete analysis**.
