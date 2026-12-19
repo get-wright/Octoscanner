@@ -268,8 +268,11 @@ impl<'a> RuleMatcher<'a> {
                 }
                 let src_id = AstNodeId(idx as u32);
                 let src_kind = self.ast.node(src_id).kind;
-                // Do not match unwrapped expression patterns against statement wrappers or module roots.
-                if matches!(src_kind, AstNodeKind::Module | AstNodeKind::Block) {
+                // Do not match standalone patterns against container scopes or leaf operators.
+                if matches!(
+                    src_kind,
+                    AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator
+                ) {
                     continue;
                 }
                 let envs = self.match_node(pat, pat_target, src_id, &empty_env);
@@ -300,11 +303,10 @@ impl<'a> RuleMatcher<'a> {
                     let seq_hits = self.match_stmt_sequence(
                         pat,
                         root_children,
-                        0,
-                        src_stmts,
-                        start_si,
+                        &src_stmts[start_si..],
                         &empty_env,
                         None,
+                        false,
                     );
                     for (end_byte, env) in seq_hits {
                         hits.push(MatchHit {
@@ -368,7 +370,7 @@ impl<'a> RuleMatcher<'a> {
             };
         }
 
-        if pnode.kind != snode.kind {
+        if pnode.kind != snode.kind || pnode.detail != snode.detail {
             return Vec::new();
         }
 
@@ -381,9 +383,14 @@ impl<'a> RuleMatcher<'a> {
                 }
             }
             AstNodeKind::Literal => {
-                if pnode.detail == snode.detail
-                    && pat.ast.node_text(pat_id).trim() == self.ast.node_text(src_id).trim()
-                {
+                if pat.ast.node_text(pat_id).trim() == self.ast.node_text(src_id).trim() {
+                    vec![env.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            AstNodeKind::Operator => {
+                if operators_equal(pat.ast.node_text(pat_id), self.ast.node_text(src_id)) {
                     vec![env.clone()]
                 } else {
                     Vec::new()
@@ -392,7 +399,6 @@ impl<'a> RuleMatcher<'a> {
             AstNodeKind::BinaryOp
             | AstNodeKind::UnaryOp
             | AstNodeKind::BoolOp
-            | AstNodeKind::Compare
             | AstNodeKind::AugAssign => {
                 if pat.ast.op_text(pat_id) != self.ast.op_text(src_id) {
                     return Vec::new();
@@ -416,9 +422,7 @@ impl<'a> RuleMatcher<'a> {
                     out.extend(self.match_seq_with_ellipsis(
                         pat,
                         &pk[1..],
-                        0,
                         &sk[1..],
-                        0,
                         HoleKind::ArgumentEllipsis,
                         &cenv,
                     ));
@@ -428,24 +432,13 @@ impl<'a> RuleMatcher<'a> {
             AstNodeKind::Parameters => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
-                self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, HoleKind::ParameterEllipsis, env)
+                self.match_seq_with_ellipsis(pat, pk, sk, HoleKind::ParameterEllipsis, env)
             }
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
-                let hits = self.match_stmt_sequence(pat, pk, 0, sk, 0, env, None);
+                let hits = self.match_stmt_sequence(pat, pk, sk, env, None, true);
                 hits.into_iter().map(|(_, e)| e).collect()
-            }
-            AstNodeKind::Loop | AstNodeKind::Else => {
-                if pnode.detail != snode.detail {
-                    return Vec::new();
-                }
-                self.match_exact_children(
-                    pat,
-                    pat.ast.child_ids(pat_id),
-                    self.ast.child_ids(src_id),
-                    env,
-                )
             }
             AstNodeKind::Module => Vec::new(),
             _ => self.match_exact_children(
@@ -484,90 +477,75 @@ impl<'a> RuleMatcher<'a> {
         envs
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn match_seq_with_ellipsis(
         &mut self,
         pat: &ParsedPattern,
         pk: &[AstNodeId],
-        pi: usize,
         sk: &[AstNodeId],
-        si: usize,
         ellipsis_kind: HoleKind,
         env: &BindingEnv,
     ) -> Vec<BindingEnv> {
         if !self.tick() {
             return Vec::new();
         }
-        if pi == pk.len() {
-            return if si == sk.len() {
+        let Some((&first_p, rest_p)) = pk.split_first() else {
+            return if sk.is_empty() {
                 vec![env.clone()]
             } else {
                 Vec::new()
             };
-        }
-        let pkind = pat.ast.node(pk[pi]).kind;
-        if matches!(pkind, AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind) {
+        };
+        if matches!(
+            pat.ast.node(first_p).kind,
+            AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
+        ) {
             let mut out = Vec::new();
             // Match 0 elements.
-            out.extend(self.match_seq_with_ellipsis(pat, pk, pi + 1, sk, si, ellipsis_kind, env));
+            out.extend(self.match_seq_with_ellipsis(pat, rest_p, sk, ellipsis_kind, env));
             // Or consume 1 element and keep ellipsis active.
-            if si < sk.len() {
-                out.extend(self.match_seq_with_ellipsis(
-                    pat,
-                    pk,
-                    pi,
-                    sk,
-                    si + 1,
-                    ellipsis_kind,
-                    env,
-                ));
+            if let Some((_, rest_s)) = sk.split_first() {
+                out.extend(self.match_seq_with_ellipsis(pat, pk, rest_s, ellipsis_kind, env));
             }
             return out;
         }
-        if si == sk.len() {
+        let Some((&first_s, rest_s)) = sk.split_first() else {
             return Vec::new();
-        }
+        };
         let mut out = Vec::new();
-        for next_env in self.match_node(pat, pk[pi], sk[si], env) {
-            out.extend(self.match_seq_with_ellipsis(
-                pat,
-                pk,
-                pi + 1,
-                sk,
-                si + 1,
-                ellipsis_kind,
-                &next_env,
-            ));
+        for next_env in self.match_node(pat, first_p, first_s, env) {
+            out.extend(self.match_seq_with_ellipsis(pat, rest_p, rest_s, ellipsis_kind, &next_env));
         }
         out
     }
 
     /// Matches a statement sequence inside one block scope.
     ///
-    /// Statement ellipses (`...`) may enter descendant blocks contained inside skipped
-    /// statements, but **never escape** upward into enclosing blocks.
-    #[allow(clippy::too_many_arguments)]
+    /// When `require_exact_end` is true (block bodies without a trailing `...`), all trailing
+    /// statements in `src_stmts` must be consumed. Statement ellipses (`...`) may enter descendant
+    /// blocks contained inside skipped statements, but **never escape** upward into enclosing blocks.
     fn match_stmt_sequence(
         &mut self,
         pat: &ParsedPattern,
         pat_stmts: &[AstNodeId],
-        pi: usize,
         src_stmts: &[AstNodeId],
-        si: usize,
         env: &BindingEnv,
         last_end: Option<u32>,
+        require_exact_end: bool,
     ) -> Vec<(u32, BindingEnv)> {
         if !self.tick() {
             return Vec::new();
         }
 
-        if pi == pat_stmts.len() {
+        let Some((&first_p, rest_p)) = pat_stmts.split_first() else {
+            if require_exact_end && !src_stmts.is_empty() {
+                return Vec::new();
+            }
             let end = last_end.unwrap_or(0);
             return vec![(end, env.clone())];
-        }
+        };
 
         let is_ellipsis = matches!(
-            pat.ast.node(pat_stmts[pi]).kind,
+            pat.ast.node(first_p).kind,
             AstNodeKind::Hole {
                 kind: HoleKind::StatementEllipsis,
                 ..
@@ -576,7 +554,7 @@ impl<'a> RuleMatcher<'a> {
 
         if is_ellipsis {
             // Trailing ellipsis matches remaining statements in this block.
-            if pi + 1 == pat_stmts.len() {
+            if rest_p.is_empty() {
                 let end = src_stmts
                     .last()
                     .map(|&id| self.ast.node(id).span.end)
@@ -589,15 +567,13 @@ impl<'a> RuleMatcher<'a> {
             // Option 1: match 0 statements here.
             out.extend(self.match_stmt_sequence(
                 pat,
-                pat_stmts,
-                pi + 1,
+                rest_p,
                 src_stmts,
-                si,
                 env,
                 last_end,
+                require_exact_end,
             ));
-            if si < src_stmts.len() {
-                let stmt_id = src_stmts[si];
+            if let Some((&stmt_id, rest_s)) = src_stmts.split_first() {
                 let stmt_end = self.ast.node(stmt_id).span.end;
                 // Option 2: descend into nested blocks inside `stmt_id` (downward-only!).
                 let mut inner_blocks = Vec::new();
@@ -611,11 +587,10 @@ impl<'a> RuleMatcher<'a> {
                         out.extend(self.match_stmt_sequence(
                             pat,
                             pat_stmts,
-                            pi,
                             inner_stmts,
-                            0,
                             env,
                             last_end,
+                            require_exact_end,
                         ));
                     }
                 }
@@ -623,32 +598,28 @@ impl<'a> RuleMatcher<'a> {
                 out.extend(self.match_stmt_sequence(
                     pat,
                     pat_stmts,
-                    pi,
-                    src_stmts,
-                    si + 1,
+                    rest_s,
                     env,
                     Some(stmt_end),
+                    require_exact_end,
                 ));
             }
             return out;
         }
 
-        if si == src_stmts.len() {
+        let Some((&stmt_id, rest_s)) = src_stmts.split_first() else {
             return Vec::new();
-        }
-
-        let stmt_id = src_stmts[si];
+        };
         let stmt_end = self.ast.node(stmt_id).span.end;
         let mut out = Vec::new();
-        for next_env in self.match_node(pat, pat_stmts[pi], stmt_id, env) {
+        for next_env in self.match_node(pat, first_p, stmt_id, env) {
             out.extend(self.match_stmt_sequence(
                 pat,
-                pat_stmts,
-                pi + 1,
-                src_stmts,
-                si + 1,
+                rest_p,
+                rest_s,
                 &next_env,
                 Some(stmt_end),
+                require_exact_end,
             ));
         }
         out
@@ -667,6 +638,20 @@ fn collect_descendant_blocks(ast: &NormalizedAst, node_id: AstNodeId, out: &mut 
     }
 }
 
+fn operators_equal(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
+fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
+    let ca = ast.child_ids(a);
+    let cb = ast.child_ids(b);
+    ca.len() == cb.len()
+        && ca
+            .iter()
+            .zip(cb.iter())
+            .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
+}
+
 /// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
 fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
     if a == b {
@@ -680,31 +665,14 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
     match na.kind {
         AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
         AstNodeKind::Literal => ast.node_text(a).trim() == ast.node_text(b).trim(),
+        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
-        | AstNodeKind::Compare
         | AstNodeKind::AugAssign => {
-            if ast.op_text(a) != ast.op_text(b) {
-                return false;
-            }
-            let ca = ast.child_ids(a);
-            let cb = ast.child_ids(b);
-            ca.len() == cb.len()
-                && ca
-                    .iter()
-                    .zip(cb.iter())
-                    .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
+            ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
         }
-        _ => {
-            let ca = ast.child_ids(a);
-            let cb = ast.child_ids(b);
-            ca.len() == cb.len()
-                && ca
-                    .iter()
-                    .zip(cb.iter())
-                    .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
-        }
+        _ => children_structurally_equal(ast, a, b),
     }
 }
 

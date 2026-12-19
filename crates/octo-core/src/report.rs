@@ -59,11 +59,30 @@ pub struct IncompleteDiagnostic {
     pub rule: Option<String>,
 }
 
-/// Grouped counts separating hard **Analysis degradation** from routine **Precision-tier gap**s.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Grouped per-code counts separating hard **Analysis degradation** from routine **Precision-tier gap**s.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompletenessSummary {
-    pub degradation: usize,
-    pub precision_gap: usize,
+    pub degradation: BTreeMap<String, usize>,
+    pub precision_gap: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skipped_scope: BTreeMap<String, usize>,
+}
+
+impl CompletenessSummary {
+    /// Total number of deduplicated **Analysis degradation** sites.
+    pub fn degradation_total(&self) -> usize {
+        self.degradation.values().sum()
+    }
+
+    /// Total number of deduplicated **Precision-tier gap** sites.
+    pub fn precision_gap_total(&self) -> usize {
+        self.precision_gap.values().sum()
+    }
+
+    /// Total number of skipped-scope sites.
+    pub fn skipped_scope_total(&self) -> usize {
+        self.skipped_scope.values().sum()
+    }
 }
 
 /// Structured completeness payload included in [`ScanReport`] and JSON output.
@@ -90,29 +109,6 @@ pub struct ScanReport {
     pub header: ReportHeader,
     pub findings: Vec<Finding>,
     pub completeness: CompletenessReport,
-    #[serde(skip)]
-    pub skipped_scope_count: usize,
-}
-
-/// Lookup seam supplying source text for human-readable rendering.
-pub trait SourceTextProvider {
-    fn source_text(&self, file_rel_path: &str) -> Option<&str>;
-}
-
-/// Map-backed source text provider.
-impl SourceTextProvider for BTreeMap<String, String> {
-    fn source_text(&self, file_rel_path: &str) -> Option<&str> {
-        self.get(file_rel_path).map(String::as_str)
-    }
-}
-
-/// Empty source text provider when snippets are unavailable.
-pub struct EmptySourceTextProvider;
-
-impl SourceTextProvider for EmptySourceTextProvider {
-    fn source_text(&self, _file_rel_path: &str) -> Option<&str> {
-        None
-    }
 }
 
 /// Builds a canonical, deduplicated, deterministically sorted [`ScanReport`].
@@ -174,18 +170,21 @@ pub fn build_scan_report(
         merged.merge(collector);
     }
 
-    let mut degradation = 0usize;
-    let mut precision_gap = 0usize;
-    let mut skipped_scope_count = 0usize;
+    let mut summary = CompletenessSummary::default();
     let mut diagnostics = Vec::new();
 
     for key in merged.into_sorted_vec() {
         let class = key.code.class();
+        let code_key = key.code.as_str().to_string();
         match class {
-            IncompleteClass::AnalysisDegradation => degradation += 1,
-            IncompleteClass::PrecisionTierGap => precision_gap += 1,
+            IncompleteClass::AnalysisDegradation => {
+                *summary.degradation.entry(code_key).or_insert(0) += 1;
+            }
+            IncompleteClass::PrecisionTierGap => {
+                *summary.precision_gap.entry(code_key).or_insert(0) += 1;
+            }
             IncompleteClass::SkippedScope => {
-                skipped_scope_count += 1;
+                *summary.skipped_scope.entry(code_key).or_insert(0) += 1;
                 continue;
             }
         }
@@ -214,8 +213,10 @@ pub fn build_scan_report(
             .then_with(|| a.rule.cmp(&b.rule))
     });
 
-    let has_degradation = degradation > 0;
-    let complete = degradation == 0 && precision_gap == 0;
+    let deg_total = summary.degradation_total();
+    let gap_total = summary.precision_gap_total();
+    let has_degradation = deg_total > 0;
+    let complete = deg_total == 0 && gap_total == 0;
 
     ScanReport {
         schema_version: JSON_SCHEMA_VERSION.to_string(),
@@ -224,20 +225,15 @@ pub fn build_scan_report(
         completeness: CompletenessReport {
             complete,
             has_degradation,
-            summary: CompletenessSummary {
-                degradation,
-                precision_gap,
-            },
+            summary,
             diagnostics,
         },
-        skipped_scope_count,
     }
 }
 
-/// Renders human-readable terminal output omitting raw byte offsets.
+/// Renders human-readable terminal output omitting raw byte offsets in default mode.
 pub fn render_human(
     report: &ScanReport,
-    _sources: &dyn SourceTextProvider,
     verbose_incomplete: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
@@ -249,8 +245,8 @@ pub fn render_human(
         )?;
     }
 
-    let deg = report.completeness.summary.degradation;
-    let gap = report.completeness.summary.precision_gap;
+    let deg = report.completeness.summary.degradation_total();
+    let gap = report.completeness.summary.precision_gap_total();
     if deg > 0 || gap > 0 {
         if !report.findings.is_empty() {
             writeln!(out)?;

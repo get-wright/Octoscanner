@@ -1,7 +1,7 @@
 use octo_core::{
-    ByteSpan, EmptySourceTextProvider, ExitCode, FileId, IncompleteClass, IncompleteCode,
-    IncompleteCollector, IncompleteSiteKey, JSON_SCHEMA_VERSION, RawFinding, ReportHeader, RuleId,
-    Severity, build_scan_report, classify_exit_code, render_human, render_json,
+    ByteSpan, ExitCode, FileId, IncompleteClass, IncompleteCode, IncompleteCollector,
+    IncompleteSiteKey, JSON_SCHEMA_VERSION, RawFinding, ReportHeader, RuleId, Severity,
+    build_scan_report, classify_exit_code, render_human, render_json,
 };
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
@@ -138,9 +138,21 @@ fn deduplicates_and_sorts_deterministically_independent_of_arrival_order() {
 
     assert!(!r1.completeness.complete);
     assert!(r1.completeness.has_degradation);
-    assert_eq!(r1.completeness.summary.degradation, 1);
-    assert_eq!(r1.completeness.summary.precision_gap, 1);
-    assert_eq!(r1.skipped_scope_count, 1);
+    assert_eq!(
+        r1.completeness.summary.degradation,
+        BTreeMap::from([("SYNTAX_PARSE_ERROR".to_string(), 1)])
+    );
+    assert_eq!(
+        r1.completeness.summary.precision_gap,
+        BTreeMap::from([("UNSUPPORTED_LANGUAGE_CONSTRUCT".to_string(), 1)])
+    );
+    assert_eq!(
+        r1.completeness.summary.skipped_scope,
+        BTreeMap::from([("EXCLUDED_BY_IGNORE_OR_VENDOR".to_string(), 1)])
+    );
+    assert_eq!(r1.completeness.summary.degradation_total(), 1);
+    assert_eq!(r1.completeness.summary.precision_gap_total(), 1);
+    assert_eq!(r1.completeness.summary.skipped_scope_total(), 1);
     assert_eq!(
         r1.completeness.diagnostics[0].class,
         IncompleteClass::AnalysisDegradation
@@ -151,14 +163,14 @@ fn deduplicates_and_sorts_deterministically_independent_of_arrival_order() {
     );
 
     let mut compact = Vec::new();
-    render_human(&r1, &EmptySourceTextProvider, false, &mut compact).unwrap();
+    render_human(&r1, false, &mut compact).unwrap();
     let compact_str = String::from_utf8(compact).unwrap();
     assert!(compact_str.contains("Analysis degradation: 1"));
     assert!(compact_str.contains("Precision-tier gap: 1"));
     assert!(!compact_str.contains("(8..12)"));
 
     let mut verbose = Vec::new();
-    render_human(&r1, &EmptySourceTextProvider, true, &mut verbose).unwrap();
+    render_human(&r1, true, &mut verbose).unwrap();
     let verbose_str = String::from_utf8(verbose).unwrap();
     assert!(verbose_str.contains("(8..12)"));
     assert!(verbose_str.contains("(0..7)"));

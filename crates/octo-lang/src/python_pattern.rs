@@ -10,7 +10,9 @@ use tree_sitter::{Node, TreeCursor};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum FrameKind {
-    ParamList,
+    ParamList {
+        at_param_start: bool,
+    },
     CallArgList {
         at_arg_start: bool,
     },
@@ -314,8 +316,10 @@ fn is_python_keyword_non_callable(ident: &str) -> bool {
 }
 
 fn clear_arg_start(frames: &mut [FrameKind]) {
-    if let Some(FrameKind::CallArgList { at_arg_start }) = frames.last_mut() {
-        *at_arg_start = false;
+    match frames.last_mut() {
+        Some(FrameKind::CallArgList { at_arg_start }) => *at_arg_start = false,
+        Some(FrameKind::ParamList { at_param_start }) => *at_param_start = false,
+        _ => {}
     }
 }
 
@@ -474,14 +478,17 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             && (i + 3 == bytes.len() || bytes[i + 3] != b'.')
         {
             let kind = match frames.last() {
-                Some(FrameKind::ParamList) => PatternHoleKind::ParameterEllipsis,
+                Some(FrameKind::ParamList {
+                    at_param_start: true,
+                }) if next_non_ws_is_arg_end(bytes, i + 3) => PatternHoleKind::ParameterEllipsis,
                 Some(FrameKind::CallArgList { at_arg_start: true })
                     if next_non_ws_is_arg_end(bytes, i + 3) =>
                 {
                     PatternHoleKind::ArgumentEllipsis
                 }
                 Some(
-                    FrameKind::CallArgList { .. }
+                    FrameKind::ParamList { .. }
+                    | FrameKind::CallArgList { .. }
                     | FrameKind::Paren
                     | FrameKind::Bracket
                     | FrameKind::Brace,
@@ -520,7 +527,9 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             b'(' => {
                 clear_arg_start(&mut frames);
                 if awaiting_def_params {
-                    frames.push(FrameKind::ParamList);
+                    frames.push(FrameKind::ParamList {
+                        at_param_start: true,
+                    });
                     awaiting_def_params = false;
                 } else if prev_can_call {
                     frames.push(FrameKind::CallArgList { at_arg_start: true });
@@ -537,7 +546,11 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             b')' => {
                 if matches!(
                     frames.last(),
-                    Some(FrameKind::ParamList | FrameKind::CallArgList { .. } | FrameKind::Paren)
+                    Some(
+                        FrameKind::ParamList { .. }
+                            | FrameKind::CallArgList { .. }
+                            | FrameKind::Paren
+                    )
                 ) {
                     frames.pop();
                 }
@@ -593,8 +606,10 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                 continue;
             }
             b',' => {
-                if let Some(FrameKind::CallArgList { at_arg_start }) = frames.last_mut() {
-                    *at_arg_start = true;
+                match frames.last_mut() {
+                    Some(FrameKind::CallArgList { at_arg_start }) => *at_arg_start = true,
+                    Some(FrameKind::ParamList { at_param_start }) => *at_param_start = true,
+                    _ => {}
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;

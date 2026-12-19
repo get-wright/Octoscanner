@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub enum OutputFormat {
@@ -34,7 +34,6 @@ pub struct ScanConfig {
     pub include_tests: bool,
     pub verbose_incomplete: bool,
     pub strict_complete: bool,
-    pub max_states: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +42,11 @@ struct TargetFile {
     abs_path: PathBuf,
     rel_path: String,
     language: LanguageId,
+}
+
+struct DiscoveryOutput {
+    targets: Vec<TargetFile>,
+    skipped_paths: Vec<String>,
 }
 
 struct WorkerResult {
@@ -93,7 +97,7 @@ pub fn run_scan(
         }
     };
 
-    let targets = match discover_targets(
+    let discovery = match discover_targets(
         &config.paths,
         compiled.active_languages(),
         include_set.as_ref(),
@@ -101,7 +105,7 @@ pub fn run_scan(
         config.no_gitignore,
         config.include_tests,
     ) {
-        Ok(t) => t,
+        Ok(d) => d,
         Err(msg) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
@@ -126,17 +130,31 @@ pub fn run_scan(
         .collect();
     let rule_meta_map: FxHashMap<RuleId, _> = rule_meta.into_iter().map(|r| (r.id, r)).collect();
 
-    let limits = MatchLimits {
-        max_states: config.max_states,
-    };
+    let limits = MatchLimits::default();
 
-    let file_paths: FxHashMap<FileId, String> = targets
+    let mut file_paths: FxHashMap<FileId, String> = discovery
+        .targets
         .iter()
         .map(|t| (t.file_id, t.rel_path.clone()))
         .collect();
 
+    // Record default vendor/site-packages/testdata/system-header exclusions as SkippedScope.
+    let mut skipped_collector = IncompleteCollector::new();
+    let base_skipped_id = discovery.targets.len() as u32;
+    for (idx, rel) in discovery.skipped_paths.into_iter().enumerate() {
+        let fid = FileId(base_skipped_id + idx as u32);
+        file_paths.insert(fid, rel);
+        skipped_collector.record(IncompleteSiteKey::new(
+            fid,
+            ByteSpan::new(0, 0),
+            IncompleteCode::ExcludedByIgnoreOrVendor,
+            None,
+        ));
+    }
+
     let worker_result = pool.install(|| {
-        targets
+        discovery
+            .targets
             .par_iter()
             .fold(WorkerResult::new, |mut acc, target| {
                 let text = match fs::read_to_string(&target.abs_path) {
@@ -204,7 +222,7 @@ pub fn run_scan(
     let report = build_scan_report(
         header,
         worker_result.findings,
-        vec![worker_result.incomplete],
+        vec![worker_result.incomplete, skipped_collector],
         &file_paths,
         &text_refs,
         &rule_names,
@@ -213,20 +231,7 @@ pub fn run_scan(
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     let write_res = match config.format {
-        OutputFormat::Text => {
-            let mut human_sources = BTreeMap::new();
-            for (&fid, text) in &text_store {
-                if let Some(path) = file_paths.get(&fid) {
-                    human_sources.insert(path.clone(), text.to_string());
-                }
-            }
-            render_human(
-                &report,
-                &human_sources,
-                config.verbose_incomplete,
-                &mut writer,
-            )
-        }
+        OutputFormat::Text => render_human(&report, config.verbose_incomplete, &mut writer),
         OutputFormat::Json => render_json(&report, &mut writer),
     };
 
@@ -254,6 +259,62 @@ fn build_glob_set(patterns: &[String], flag: &str) -> Result<Option<GlobSet>, St
     Ok(Some(set))
 }
 
+struct TargetRegistry<'a> {
+    active_set: BTreeSet<LanguageId>,
+    include_set: Option<&'a GlobSet>,
+    exclude_set: Option<&'a GlobSet>,
+    common_root: Option<PathBuf>,
+    by_canon: BTreeMap<PathBuf, (PathBuf, String, LanguageId)>,
+    skipped: BTreeSet<String>,
+}
+
+impl<'a> TargetRegistry<'a> {
+    fn register_file(
+        &mut self,
+        path: &Path,
+        canon: PathBuf,
+        single_root: Option<&Path>,
+    ) -> Result<(), String> {
+        let Some(lang) = language_for_path(path) else {
+            return Ok(());
+        };
+        if !self.active_set.contains(&lang) {
+            return Ok(());
+        }
+        let rel_path = compute_rel_path(path, &canon, single_root, self.common_root.as_deref());
+        if let Some(inc) = self.include_set
+            && !inc.is_match(&rel_path)
+        {
+            return Ok(());
+        }
+        if let Some(exc) = self.exclude_set
+            && exc.is_match(&rel_path)
+        {
+            return Ok(());
+        }
+        self.by_canon
+            .entry(canon)
+            .or_insert_with(|| (path.to_path_buf(), rel_path, lang));
+        Ok(())
+    }
+
+    fn record_skipped(&mut self, path: &Path, single_root: Option<&Path>) {
+        let rel = if let Some(root) = single_root {
+            path.strip_prefix(root)
+                .map(normalize_slashes)
+                .unwrap_or_else(|_| normalize_slashes(path))
+        } else if let Some(common) = self.common_root.as_deref() {
+            fs::canonicalize(path)
+                .ok()
+                .and_then(|c| c.strip_prefix(common).ok().map(normalize_slashes))
+                .unwrap_or_else(|| normalize_slashes(path))
+        } else {
+            normalize_slashes(path)
+        };
+        self.skipped.insert(rel);
+    }
+}
+
 fn discover_targets(
     roots: &[PathBuf],
     active_langs: &[LanguageId],
@@ -261,52 +322,64 @@ fn discover_targets(
     exclude_set: Option<&GlobSet>,
     no_gitignore: bool,
     include_tests: bool,
-) -> Result<Vec<TargetFile>, String> {
-    let active_set: BTreeSet<LanguageId> = active_langs.iter().copied().collect();
-    let mut by_canon: BTreeMap<PathBuf, (PathBuf, String, LanguageId)> = BTreeMap::new();
-
+) -> Result<DiscoveryOutput, String> {
+    // Validate & canonicalize all roots up front to compute a collision-free common ancestor for multi-root scans.
+    let mut resolved_roots: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(roots.len());
     for root in roots {
         let meta = fs::metadata(root)
             .map_err(|err| format!("failed to access target path `{}`: {err}", root.display()))?;
-
-        if meta.is_file() {
-            let Some(lang) = language_for_path(root) else {
-                continue;
-            };
-            if !active_set.contains(&lang) {
-                continue;
-            }
-            let rel = root
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| normalize_slashes(root));
-            if let Some(inc) = include_set
-                && !inc.is_match(&rel)
-            {
-                continue;
-            }
-            if let Some(exc) = exclude_set
-                && exc.is_match(&rel)
-            {
-                continue;
-            }
-            let canon = fs::canonicalize(root).map_err(|err| {
-                format!(
-                    "failed to canonicalize target path `{}`: {err}",
-                    root.display()
-                )
-            })?;
-            by_canon
-                .entry(canon)
-                .or_insert_with(|| (root.clone(), rel, lang));
-            continue;
-        }
-
-        if !meta.is_dir() {
+        if !meta.is_file() && !meta.is_dir() {
             return Err(format!(
                 "target path `{}` is neither a regular file nor a directory",
                 root.display()
             ));
+        }
+        let canon = fs::canonicalize(root).map_err(|err| {
+            format!(
+                "failed to canonicalize target path `{}`: {err}",
+                root.display()
+            )
+        })?;
+        resolved_roots.push((root.clone(), canon, meta.is_dir()));
+    }
+
+    let common_root = if resolved_roots.len() > 1 {
+        let anchor_dirs: Vec<&Path> = resolved_roots
+            .iter()
+            .map(|(_, canon, is_dir)| {
+                if *is_dir {
+                    canon.as_path()
+                } else {
+                    canon.parent().unwrap_or(canon.as_path())
+                }
+            })
+            .collect();
+        longest_common_ancestor(&anchor_dirs)
+    } else {
+        None
+    };
+
+    let mut registry = TargetRegistry {
+        active_set: active_langs.iter().copied().collect(),
+        include_set,
+        exclude_set,
+        common_root,
+        by_canon: BTreeMap::new(),
+        skipped: BTreeSet::new(),
+    };
+
+    let single_mode = resolved_roots.len() == 1;
+
+    for (root, canon_root, is_dir) in &resolved_roots {
+        let single_root = if single_mode {
+            Some(root.as_path())
+        } else {
+            None
+        };
+
+        if !*is_dir {
+            registry.register_file(root, canon_root.clone(), single_root)?;
+            continue;
         }
 
         let mut builder = WalkBuilder::new(root);
@@ -322,13 +395,20 @@ fn discover_targets(
             .require_git(false);
 
         let root_clone = root.clone();
+        let skipped_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let skipped_dirs_cb = Arc::clone(&skipped_dirs);
         builder.filter_entry(move |entry| {
             let path = entry.path();
             if path == root_clone {
                 return true;
             }
-            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return !is_default_excluded_dir(path, include_tests);
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && let Some(is_git) = classify_excluded_dir(path, include_tests)
+            {
+                if !is_git && let Ok(mut guard) = skipped_dirs_cb.lock() {
+                    guard.push(path.to_path_buf());
+                }
+                return false;
             }
             true
         });
@@ -345,46 +425,30 @@ fn discover_targets(
             }
             let path = entry.path();
             if is_default_excluded_file(path, include_tests) {
+                registry.record_skipped(path, single_root);
                 continue;
             }
-            let Some(lang) = language_for_path(path) else {
-                continue;
-            };
-            if !active_set.contains(&lang) {
-                continue;
-            }
-            let rel_path = path
-                .strip_prefix(root)
-                .map(normalize_slashes)
-                .unwrap_or_else(|_| normalize_slashes(path));
-
-            if let Some(inc) = include_set
-                && !inc.is_match(&rel_path)
-            {
-                continue;
-            }
-            if let Some(exc) = exclude_set
-                && exc.is_match(&rel_path)
-            {
-                continue;
-            }
-
             let canon = fs::canonicalize(path).map_err(|err| {
                 format!(
                     "failed to canonicalize target file `{}`: {err}",
                     path.display()
                 )
             })?;
-            by_canon
-                .entry(canon)
-                .or_insert_with(|| (path.to_path_buf(), rel_path, lang));
+            registry.register_file(path, canon, single_root)?;
+        }
+
+        if let Ok(guard) = skipped_dirs.lock() {
+            for dir in guard.iter() {
+                registry.record_skipped(dir, single_root);
+            }
         }
     }
 
-    let mut entries: Vec<(PathBuf, String, LanguageId)> = by_canon.into_values().collect();
-    entries.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    let mut entries: Vec<(PathBuf, String, LanguageId)> = registry.by_canon.into_values().collect();
+    // Deterministic ordering by relative path, tie-breaking on absolute path.
+    entries.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-    Ok(entries
+    let targets = entries
         .into_iter()
         .enumerate()
         .map(|(idx, (abs_path, rel_path, language))| TargetFile {
@@ -393,20 +457,83 @@ fn discover_targets(
             rel_path,
             language,
         })
-        .collect())
+        .collect();
+
+    Ok(DiscoveryOutput {
+        targets,
+        skipped_paths: registry.skipped.into_iter().collect(),
+    })
 }
 
-fn is_default_excluded_dir(path: &Path, include_tests: bool) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if matches!(name, ".git" | "site-packages" | "vendor") {
-        return true;
+fn compute_rel_path(
+    path: &Path,
+    canon: &Path,
+    single_root: Option<&Path>,
+    common_root: Option<&Path>,
+) -> String {
+    if let Some(root) = single_root {
+        if path == root {
+            if path.is_relative() {
+                normalize_slashes(path)
+            } else {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| normalize_slashes(path))
+            }
+        } else {
+            path.strip_prefix(root)
+                .map(normalize_slashes)
+                .unwrap_or_else(|_| normalize_slashes(path))
+        }
+    } else if let Some(common) = common_root {
+        canon
+            .strip_prefix(common)
+            .map(normalize_slashes)
+            .unwrap_or_else(|_| normalize_slashes(canon))
+    } else {
+        normalize_slashes(canon)
+    }
+}
+
+fn longest_common_ancestor(dirs: &[&Path]) -> Option<PathBuf> {
+    let first = dirs.first()?;
+    let mut prefix: Vec<Component<'_>> = first.components().collect();
+    for &dir in &dirs[1..] {
+        let comps: Vec<Component<'_>> = dir.components().collect();
+        let common_len = prefix
+            .iter()
+            .zip(comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix.truncate(common_len);
+        if prefix.is_empty() {
+            return None;
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in prefix {
+        out.push(comp);
+    }
+    Some(out)
+}
+
+/// Returns `Some(true)` for `.git` (silent skip), `Some(false)` for vendor/site-packages/testdata/system headers
+/// (recorded as `SkippedScope`), or `None` if the directory should be scanned.
+fn classify_excluded_dir(path: &Path, include_tests: bool) -> Option<bool> {
+    let name = path.file_name().and_then(|s| s.to_str())?;
+    if name == ".git" {
+        return Some(true);
+    }
+    if matches!(name, "site-packages" | "vendor") {
+        return Some(false);
     }
     if !include_tests && name == "testdata" {
-        return true;
+        return Some(false);
     }
-    is_system_header_path(path)
+    if is_system_header_path(path) {
+        return Some(false);
+    }
+    None
 }
 
 fn is_default_excluded_file(path: &Path, include_tests: bool) -> bool {

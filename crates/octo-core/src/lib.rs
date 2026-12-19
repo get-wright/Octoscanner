@@ -10,7 +10,10 @@ pub mod report;
 pub mod rule;
 pub mod span;
 
-pub use ast::{AstNode, AstNodeKind, HoleKind, NormalizedAst};
+pub use ast::{
+    AstNode, AstNodeDetail, AstNodeKind, ClauseKind, ContainerKind, HoleKind, JumpKind,
+    LiteralKind, LoopKind, NormalizedAst,
+};
 pub use completeness::{IncompleteClass, IncompleteCode, IncompleteCollector, IncompleteSiteKey};
 pub use ids::{AstNodeId, ExpansionId, FileId, LanguageId, RuleId};
 pub use pattern::{
@@ -18,9 +21,9 @@ pub use pattern::{
     PatternParseError,
 };
 pub use report::{
-    CompletenessReport, CompletenessSummary, EmptySourceTextProvider, ExitCode, Finding,
-    IncompleteDiagnostic, JSON_SCHEMA_VERSION, RawFinding, ReportHeader, ScanReport,
-    SourceTextProvider, build_scan_report, classify_exit_code, render_human, render_json,
+    CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,
+    JSON_SCHEMA_VERSION, RawFinding, ReportHeader, ScanReport, build_scan_report,
+    classify_exit_code, render_human, render_json,
 };
 pub use rule::{
     ExactnessDefaults, RuleConfigError, RuleConfigErrorCode, RuleMode, Severity, TaintClauseKind,

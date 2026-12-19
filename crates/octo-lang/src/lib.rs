@@ -50,13 +50,7 @@ impl LanguageRegistry {
     ///
     /// Keeps all four pinned MIT grammars verified against the linked runtime (ADR 0004).
     pub fn grammar_abi_version(&self, language: LanguageId) -> usize {
-        let ts_lang: tree_sitter::Language = match language {
-            LanguageId::Python => tree_sitter_python::LANGUAGE.into(),
-            LanguageId::Go => tree_sitter_go::LANGUAGE.into(),
-            LanguageId::C => tree_sitter_c::LANGUAGE.into(),
-            LanguageId::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        };
-        ts_lang.abi_version()
+        parser_pool::ts_language(language).abi_version()
     }
 }
 

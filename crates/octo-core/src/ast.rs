@@ -15,6 +15,66 @@ pub enum HoleKind {
     ArgumentEllipsis,
 }
 
+/// Typed literal subtype discriminator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum LiteralKind {
+    String,
+    Number,
+    Bool,
+    None,
+    Ellipsis,
+}
+
+/// Typed container subtype discriminator so `[x]`, `(x,)`, `{x}`, and `{k: v}` never conflate.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum ContainerKind {
+    List,
+    Tuple,
+    Dict,
+    Set,
+    Pair,
+    Other,
+}
+
+/// Typed control-jump subtype discriminator so `pass`, `break`, and `continue` never conflate.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum JumpKind {
+    Pass,
+    Break,
+    Continue,
+    Global,
+    Nonlocal,
+}
+
+/// Typed loop subtype discriminator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum LoopKind {
+    For,
+    While,
+}
+
+/// Typed conditional clause discriminator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum ClauseKind {
+    Else,
+    Elif,
+}
+
+/// Compact typed subtype/role discriminator replacing raw `u16` magic constants on [`AstNode`].
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub enum AstNodeDetail {
+    #[default]
+    None,
+    Literal(LiteralKind),
+    Container(ContainerKind),
+    Jump(JumpKind),
+    Loop(LoopKind),
+    Clause(ClauseKind),
+    Decorator,
+}
+
 /// Language-agnostic structural AST node kind (Public IR Seam #1 per ADR 0004).
 ///
 /// Grammar-specific tree-sitter node kinds and `u16` IDs never appear here.
@@ -52,6 +112,8 @@ pub enum AstNodeKind {
     UnaryOp,
     Compare,
     BoolOp,
+    /// Leaf operator token preserving every operator inside chained comparisons (e.g., `a < b < c`).
+    Operator,
     Conditional,
     NamedExpr,
     Await,
@@ -89,10 +151,10 @@ pub struct AstNode {
     pub parent: Option<AstNodeId>,
     pub child_start: u32,
     pub child_len: u32,
-    /// Optional compact secondary span (e.g., operator token span inside `BinaryOp`/`UnaryOp`/`AugAssign`/`Compare`/`BoolOp`).
+    /// Optional compact secondary span (e.g., operator token span inside `BinaryOp`/`UnaryOp`/`AugAssign`/`BoolOp`).
     pub op_span: ByteSpan,
-    /// Compact language-agnostic role/subtype discriminator (e.g., literal/container/loop kind).
-    pub detail: u16,
+    /// Typed language-agnostic role/subtype discriminator.
+    pub detail: AstNodeDetail,
 }
 
 impl AstNode {
@@ -110,7 +172,7 @@ impl AstNode {
             child_start,
             child_len,
             op_span: ByteSpan::new(0, 0),
-            detail: 0,
+            detail: AstNodeDetail::None,
         }
     }
 

@@ -61,9 +61,6 @@ enum Command {
         /// Exit with code 3 on any incomplete-analysis event (including routine precision-tier gaps).
         #[arg(long = "strict-complete")]
         strict_complete: bool,
-        /// Maximum matcher states allowed per (file, rule).
-        #[arg(long = "max-states", default_value_t = 200_000)]
-        max_states: u64,
     },
 }
 
@@ -82,7 +79,6 @@ fn main() -> ExitCode {
             include_tests,
             verbose_incomplete,
             strict_complete,
-            max_states,
         } => {
             let host = LanguageRegistry::new();
             // Fail closed: compile all rules atomically before discovering or reading any target source file.
@@ -102,7 +98,6 @@ fn main() -> ExitCode {
                 include_tests,
                 verbose_incomplete,
                 strict_complete,
-                max_states,
             };
             run_scan(config, compiled, &host)
         }

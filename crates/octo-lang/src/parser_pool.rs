@@ -34,7 +34,7 @@ thread_local! {
     };
 }
 
-fn ts_language(language: LanguageId) -> Language {
+pub(crate) fn ts_language(language: LanguageId) -> Language {
     match language {
         LanguageId::Python => tree_sitter_python::LANGUAGE.into(),
         LanguageId::Go => tree_sitter_go::LANGUAGE.into(),

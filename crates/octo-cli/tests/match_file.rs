@@ -2,13 +2,14 @@ use octo_core::{FileId, IncompleteCode, LanguageId};
 use octo_lang::{LanguageRegistry, parse_and_lower_file};
 use octo_match::{MatchLimits, RuleSource, compile_rules, match_file};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
 struct ExpectedSuite {
+    inputs: Vec<String>,
     findings: Vec<ExpectedFinding>,
 }
 
@@ -46,16 +47,32 @@ fn expected_span(text: &str, anchor: &str, focus: Option<&str>) -> (u32, u32) {
     }
 }
 
-#[test]
-fn passes_reference_structural_oracle_15_of_15_exact_byte_spans() {
-    let root = workspace_root();
-    let rules_yaml =
-        fs::read_to_string(root.join("tests/conformance/reference/rules.yaml")).unwrap();
-    let src = fs::read_to_string(root.join("tests/conformance/reference/structural.py")).unwrap();
-    let expected: ExpectedSuite = serde_json::from_str(
-        &fs::read_to_string(root.join("tests/conformance/reference/expected.json")).unwrap(),
+fn run_single_rule(rules_yaml: &str, src: &str) -> Vec<String> {
+    let host = LanguageRegistry::new();
+    let compiled = compile_rules(
+        &[RuleSource {
+            file: "r.yaml",
+            content: rules_yaml,
+        }],
+        &host,
     )
     .unwrap();
+    let lowered = parse_and_lower_file(FileId(0), LanguageId::Python, Arc::from(src));
+    let out = match_file(&compiled, &lowered.ast, FileId(0), &MatchLimits::default());
+    assert!(out.incomplete.is_empty());
+    out.findings
+        .into_iter()
+        .map(|m| src[m.span.start as usize..m.span.end as usize].to_string())
+        .collect()
+}
+
+#[test]
+fn passes_reference_structural_oracle_across_all_inputs() {
+    let root = workspace_root();
+    let base = root.join("tests/conformance/reference");
+    let rules_yaml = fs::read_to_string(base.join("rules.yaml")).unwrap();
+    let expected: ExpectedSuite =
+        serde_json::from_str(&fs::read_to_string(base.join("expected.json")).unwrap()).unwrap();
 
     let host = LanguageRegistry::new();
     let compiled = compile_rules(
@@ -67,32 +84,40 @@ fn passes_reference_structural_oracle_15_of_15_exact_byte_spans() {
     )
     .unwrap();
 
-    let lowered = parse_and_lower_file(FileId(0), LanguageId::Python, Arc::from(src.as_str()));
-    assert!(
-        lowered.incomplete.is_empty(),
-        "expected clean parse of structural.py, got {:?}",
-        lowered.incomplete
-    );
-
-    let out = match_file(&compiled, &lowered.ast, FileId(0), &MatchLimits::default());
-    assert!(out.incomplete.is_empty());
-
-    let actual: BTreeSet<(String, u32, u32)> = out
-        .findings
-        .into_iter()
-        .map(|m| {
+    let mut texts = BTreeMap::new();
+    let mut actual = BTreeSet::new();
+    for (idx, fname) in expected.inputs.iter().enumerate() {
+        let src = fs::read_to_string(base.join(fname)).unwrap();
+        let fid = FileId(idx as u32);
+        let lowered = parse_and_lower_file(fid, LanguageId::Python, Arc::from(src.as_str()));
+        assert!(
+            lowered.incomplete.is_empty(),
+            "expected clean parse of {fname}, got {:?}",
+            lowered.incomplete
+        );
+        let out = match_file(&compiled, &lowered.ast, fid, &MatchLimits::default());
+        assert!(out.incomplete.is_empty());
+        for m in out.findings {
             let name = compiled.rules()[m.rule_id.0 as usize].rule_id.clone();
-            (name, m.span.start, m.span.end)
-        })
+            actual.insert((name, fname.clone(), m.span.start, m.span.end));
+        }
+        texts.insert(fname.clone(), src);
+    }
+
+    let structural_rule_ids: BTreeSet<&str> = compiled
+        .rules()
+        .iter()
+        .filter(|r| r.mode == octo_core::RuleMode::Search)
+        .map(|r| r.rule_id.as_str())
         .collect();
 
-    let want: BTreeSet<(String, u32, u32)> = expected
+    let want: BTreeSet<(String, String, u32, u32)> = expected
         .findings
         .into_iter()
-        .filter(|f| f.file == "structural.py")
+        .filter(|f| structural_rule_ids.contains(f.rule.as_str()))
         .map(|f| {
-            let (s, e) = expected_span(&src, &f.anchor, f.focus.as_deref());
-            (f.rule, s, e)
+            let (s, e) = expected_span(&texts[&f.file], &f.anchor, f.focus.as_deref());
+            (f.rule, f.file, s, e)
         })
         .collect();
 
@@ -101,14 +126,13 @@ fn passes_reference_structural_oracle_15_of_15_exact_byte_spans() {
 }
 
 #[test]
-fn passes_python_oss_structural_oracle_exact_byte_span() {
+fn passes_python_oss_structural_oracle_across_all_nine_files() {
     let root = workspace_root();
-    let rules_yaml = fs::read_to_string(root.join("tests/fixtures/python/oss/rules.yaml")).unwrap();
-    let src = fs::read_to_string(root.join("tests/fixtures/python/oss/pygoat_command.py")).unwrap();
-    let expected: ExpectedSuite = serde_json::from_str(
-        &fs::read_to_string(root.join("tests/fixtures/python/oss/expected.json")).unwrap(),
-    )
-    .unwrap();
+    let base = root.join("tests/fixtures/python/oss");
+    let rules_yaml = fs::read_to_string(base.join("rules.yaml")).unwrap();
+    let expected: ExpectedSuite =
+        serde_json::from_str(&fs::read_to_string(base.join("expected.json")).unwrap()).unwrap();
+    assert_eq!(expected.inputs.len(), 9);
 
     let host = LanguageRegistry::new();
     let compiled = compile_rules(
@@ -120,33 +144,140 @@ fn passes_python_oss_structural_oracle_exact_byte_span() {
     )
     .unwrap();
 
-    let lowered = parse_and_lower_file(FileId(0), LanguageId::Python, Arc::from(src.as_str()));
-    assert!(lowered.incomplete.is_empty());
-
-    let out = match_file(&compiled, &lowered.ast, FileId(0), &MatchLimits::default());
-    assert!(out.incomplete.is_empty());
-
-    let actual: BTreeSet<(String, u32, u32)> = out
-        .findings
-        .into_iter()
-        .map(|m| {
+    let mut texts = BTreeMap::new();
+    let mut actual = BTreeSet::new();
+    for (idx, fname) in expected.inputs.iter().enumerate() {
+        let src = fs::read_to_string(base.join(fname)).unwrap();
+        let fid = FileId(idx as u32);
+        let lowered = parse_and_lower_file(fid, LanguageId::Python, Arc::from(src.as_str()));
+        assert!(
+            lowered.incomplete.is_empty(),
+            "expected clean parse of {fname}, got {:?}",
+            lowered.incomplete
+        );
+        let out = match_file(&compiled, &lowered.ast, fid, &MatchLimits::default());
+        assert!(out.incomplete.is_empty());
+        for m in out.findings {
             let name = compiled.rules()[m.rule_id.0 as usize].rule_id.clone();
-            (name, m.span.start, m.span.end)
-        })
-        .collect();
+            actual.insert((name, fname.clone(), m.span.start, m.span.end));
+        }
+        texts.insert(fname.clone(), src);
+    }
 
-    let want: BTreeSet<(String, u32, u32)> = expected
+    let want: BTreeSet<(String, String, u32, u32)> = expected
         .findings
         .into_iter()
-        .filter(|f| f.file == "pygoat_command.py" && f.rule == "oss-shell-enabled")
+        .filter(|f| f.rule == "oss-shell-enabled")
         .map(|f| {
-            let (s, e) = expected_span(&src, &f.anchor, f.focus.as_deref());
-            (f.rule, s, e)
+            let (s, e) = expected_span(&texts[&f.file], &f.anchor, f.focus.as_deref());
+            (f.rule, f.file, s, e)
         })
         .collect();
 
-    assert_eq!(want.len(), 1);
+    assert_eq!(want.len(), 3);
     assert_eq!(actual, want);
+}
+
+#[test]
+fn distinguishes_containers_jumps_fstrings_and_chained_comparisons() {
+    // 1. Containers: [x] != (x,) != {x}.
+    let list_rule = r#"
+rules:
+  - id: list-only
+    languages: [python]
+    message: List literal
+    severity: INFO
+    pattern: "[x]"
+"#;
+    let hits = run_single_rule(list_rule, "a = [x]\nb = (x,)\nc = {x}\n");
+    assert_eq!(hits, vec!["[x]"]);
+
+    // 2. Control jumps: break != pass != continue.
+    let break_rule = r#"
+rules:
+  - id: break-only
+    languages: [python]
+    message: Break statement
+    severity: INFO
+    pattern: break
+"#;
+    let hits = run_single_rule(
+        break_rule,
+        "for i in range(3):\n    pass\n    continue\n    break\n",
+    );
+    assert_eq!(hits, vec!["break"]);
+
+    // 3. F-string static segments: f"SELECT {x}" != f"safe {x}".
+    let fstr_rule = r#"
+rules:
+  - id: sql-fstr
+    languages: [python]
+    message: SQL f-string
+    severity: WARNING
+    pattern: f"SELECT {$X}"
+"#;
+    let hits = run_single_rule(fstr_rule, "a = f\"SELECT {user}\"\nb = f\"safe {user}\"\n");
+    assert_eq!(hits, vec!["f\"SELECT {user}\""]);
+
+    let twin_fstr_rule = r#"
+rules:
+  - id: twin-fstr
+    languages: [python]
+    message: Same f-string
+    severity: INFO
+    pattern: twin($A, $A)
+"#;
+    let hits = run_single_rule(
+        twin_fstr_rule,
+        "twin(f\"SELECT {x}\", f\"safe {x}\")\ntwin(f\"SELECT {x}\", f\"SELECT {x}\")\n",
+    );
+    assert_eq!(hits, vec!["twin(f\"SELECT {x}\", f\"SELECT {x}\")"]);
+
+    // 4. Chained comparison operators: a < b < c != a < b > c.
+    let cmp_rule = r#"
+rules:
+  - id: chained-lt
+    languages: [python]
+    message: Chained lt
+    severity: INFO
+    pattern: $A < $B < $C
+"#;
+    let hits = run_single_rule(cmp_rule, "x = a < b < c\ny = a < b > c\n");
+    assert_eq!(hits, vec!["a < b < c"]);
+}
+
+#[test]
+fn block_matching_rejects_extra_trailing_statements_without_ellipsis() {
+    let exact_if_rule = r#"
+rules:
+  - id: exact-if
+    languages: [python]
+    message: Exact single-stmt if
+    severity: INFO
+    pattern: |
+      if $C:
+          foo()
+"#;
+    let src = "if x:\n    foo()\n    bar()\nif y:\n    foo()\n";
+    let hits = run_single_rule(exact_if_rule, src);
+    assert_eq!(hits, vec!["if y:\n    foo()"]);
+
+    let open_if_rule = r#"
+rules:
+  - id: open-if
+    languages: [python]
+    message: Open if body
+    severity: INFO
+    pattern: |
+      if $C:
+          foo()
+          ...
+"#;
+    let hits = run_single_rule(open_if_rule, src);
+    assert_eq!(
+        hits,
+        vec!["if x:\n    foo()\n    bar()", "if y:\n    foo()"]
+    );
 }
 
 #[test]
@@ -161,21 +292,10 @@ rules:
 "#;
     let src =
         "twin(left + right, left+  right  # inline comment\n)\ntwin(left + right, left - right)\n";
-    let host = LanguageRegistry::new();
-    let compiled = compile_rules(
-        &[RuleSource {
-            file: "r.yaml",
-            content: rules_yaml,
-        }],
-        &host,
-    )
-    .unwrap();
-    let lowered = parse_and_lower_file(FileId(0), LanguageId::Python, Arc::from(src));
-    let out = match_file(&compiled, &lowered.ast, FileId(0), &MatchLimits::default());
-    assert_eq!(out.findings.len(), 1);
+    let hits = run_single_rule(rules_yaml, src);
     assert_eq!(
-        &src[out.findings[0].span.start as usize..out.findings[0].span.end as usize],
-        "twin(left + right, left+  right  # inline comment\n)"
+        hits,
+        vec!["twin(left + right, left+  right  # inline comment\n)"]
     );
 }
 

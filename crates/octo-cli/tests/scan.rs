@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,6 +56,7 @@ impl Drop for TempDir {
 
 #[derive(Deserialize)]
 struct ExpectedSuite {
+    inputs: Vec<String>,
     findings: Vec<ExpectedFinding>,
 }
 
@@ -81,23 +82,27 @@ fn expected_span(text: &str, anchor: &str, focus: Option<&str>) -> (u32, u32) {
 }
 
 #[test]
-fn cli_passes_reference_structural_and_oss_oracles_exact_byte_spans() {
+fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
     let root = workspace_root();
 
-    // 1. Reference structural suite (15/15).
-    let ref_rules = root.join("tests/conformance/reference/rules.yaml");
-    let ref_file = root.join("tests/conformance/reference/structural.py");
-    let ref_src = fs::read_to_string(&ref_file).unwrap();
-    let ref_expected: ExpectedSuite = serde_json::from_str(
-        &fs::read_to_string(root.join("tests/conformance/reference/expected.json")).unwrap(),
-    )
-    .unwrap();
+    // 1. Reference suite (both structural.py and taint.py -> 15/15 structural findings).
+    let ref_base = root.join("tests/conformance/reference");
+    let ref_rules = ref_base.join("rules.yaml");
+    let ref_expected: ExpectedSuite =
+        serde_json::from_str(&fs::read_to_string(ref_base.join("expected.json")).unwrap()).unwrap();
+    let mut ref_texts = BTreeMap::new();
+    for fname in &ref_expected.inputs {
+        ref_texts.insert(
+            fname.clone(),
+            fs::read_to_string(ref_base.join(fname)).unwrap(),
+        );
+    }
 
     let output = Command::new(bin())
         .args(["scan", "--rules"])
         .arg(&ref_rules)
         .args(["--format", "json"])
-        .arg(&ref_file)
+        .arg(&ref_base)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -107,6 +112,14 @@ fn cli_passes_reference_structural_and_oss_oracles_exact_byte_spans() {
     assert_eq!(report["schema_version"], "1.0");
     assert_eq!(report["completeness"]["complete"], true);
     assert_eq!(report["completeness"]["has_degradation"], false);
+    assert_eq!(
+        report["completeness"]["summary"]["degradation"],
+        serde_json::json!({})
+    );
+    assert_eq!(
+        report["completeness"]["summary"]["precision_gap"],
+        serde_json::json!({})
+    );
 
     let actual: BTreeSet<(String, String, u32, u32)> = report["findings"]
         .as_array()
@@ -122,12 +135,26 @@ fn cli_passes_reference_structural_and_oss_oracles_exact_byte_spans() {
         })
         .collect();
 
+    let structural_rules: BTreeSet<&str> = [
+        "repeated-argument",
+        "argument-ellipsis",
+        "alternative-calls",
+        "inside-binding",
+        "exclude-trusted",
+        "focused-argument",
+        "statement-gap",
+        "exclusion-range",
+        "nested-alternatives",
+    ]
+    .into_iter()
+    .collect();
+
     let want: BTreeSet<(String, String, u32, u32)> = ref_expected
         .findings
         .into_iter()
-        .filter(|f| f.file == "structural.py")
+        .filter(|f| structural_rules.contains(f.rule.as_str()))
         .map(|f| {
-            let (s, e) = expected_span(&ref_src, &f.anchor, f.focus.as_deref());
+            let (s, e) = expected_span(&ref_texts[&f.file], &f.anchor, f.focus.as_deref());
             (f.rule, f.file, s, e)
         })
         .collect();
@@ -135,37 +162,55 @@ fn cli_passes_reference_structural_and_oss_oracles_exact_byte_spans() {
     assert_eq!(want.len(), 15);
     assert_eq!(actual, want);
 
-    // 2. Python OSS fixture (oss-shell-enabled).
-    let oss_rules = root.join("tests/fixtures/python/oss/rules.yaml");
-    let oss_file = root.join("tests/fixtures/python/oss/pygoat_command.py");
-    let oss_src = fs::read_to_string(&oss_file).unwrap();
-    let oss_expected: ExpectedSuite = serde_json::from_str(
-        &fs::read_to_string(root.join("tests/fixtures/python/oss/expected.json")).unwrap(),
-    )
-    .unwrap();
+    // 2. Python OSS fixture corpus (all 9 files -> all 3 oss-shell-enabled findings, zero FPs).
+    let oss_base = root.join("tests/fixtures/python/oss");
+    let oss_rules = oss_base.join("rules.yaml");
+    let oss_expected: ExpectedSuite =
+        serde_json::from_str(&fs::read_to_string(oss_base.join("expected.json")).unwrap()).unwrap();
+    assert_eq!(oss_expected.inputs.len(), 9);
+    let mut oss_texts = BTreeMap::new();
+    for fname in &oss_expected.inputs {
+        oss_texts.insert(
+            fname.clone(),
+            fs::read_to_string(oss_base.join(fname)).unwrap(),
+        );
+    }
 
     let oss_out = Command::new(bin())
         .args(["scan", "--rules"])
         .arg(&oss_rules)
         .args(["--format", "json"])
-        .arg(&oss_file)
+        .arg(&oss_base)
         .output()
         .unwrap();
     assert_eq!(oss_out.status.code(), Some(1));
 
     let oss_report: Value = serde_json::from_slice(&oss_out.stdout).unwrap();
-    let oss_findings = oss_report["findings"].as_array().unwrap();
-    assert_eq!(oss_findings.len(), 1);
-    let exp = oss_expected
-        .findings
+    let oss_actual: BTreeSet<(String, String, u32, u32)> = oss_report["findings"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|f| f.file == "pygoat_command.py" && f.rule == "oss-shell-enabled")
-        .unwrap();
-    let (ws, we) = expected_span(&oss_src, &exp.anchor, None);
-    assert_eq!(oss_findings[0]["rule"], "oss-shell-enabled");
-    assert_eq!(oss_findings[0]["file"], "pygoat_command.py");
-    assert_eq!(oss_findings[0]["start_byte"], ws);
-    assert_eq!(oss_findings[0]["end_byte"], we);
+        .map(|f| {
+            (
+                f["rule"].as_str().unwrap().to_string(),
+                f["file"].as_str().unwrap().to_string(),
+                f["start_byte"].as_u64().unwrap() as u32,
+                f["end_byte"].as_u64().unwrap() as u32,
+            )
+        })
+        .collect();
+    let oss_want: BTreeSet<(String, String, u32, u32)> = oss_expected
+        .findings
+        .into_iter()
+        .filter(|f| f.rule == "oss-shell-enabled")
+        .map(|f| {
+            let (s, e) = expected_span(&oss_texts[&f.file], &f.anchor, None);
+            (f.rule, f.file, s, e)
+        })
+        .collect();
+
+    assert_eq!(oss_want.len(), 3);
+    assert_eq!(oss_actual, oss_want);
 }
 
 #[test]
@@ -210,7 +255,7 @@ rules:
 }
 
 #[test]
-fn respects_gitignore_octoscannerignore_globs_and_default_exclusions() {
+fn respects_gitignore_octoscannerignore_globs_default_exclusions_and_multi_roots() {
     let dir = TempDir::new("ignore");
     let rules = dir.write(
         "rules.yaml",
@@ -234,7 +279,7 @@ rules:
     dir.write("proj/vendor/lib.py", "boom()\n");
     dir.write("proj/testdata/case.py", "boom()\n");
 
-    let files_in = |extra: &[&str]| -> BTreeSet<String> {
+    let run = |extra: &[&str]| -> Value {
         let mut cmd = Command::new(bin());
         cmd.args(["scan", "--rules"])
             .arg(&rules)
@@ -242,7 +287,9 @@ rules:
             .args(extra)
             .arg(&src_dir);
         let out = cmd.output().unwrap();
-        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let files_from = |val: &Value| -> BTreeSet<String> {
         val["findings"]
             .as_array()
             .unwrap()
@@ -251,22 +298,71 @@ rules:
             .collect()
     };
 
-    assert_eq!(files_in(&[]), BTreeSet::from(["keep.py".to_string()]));
+    let default_val = run(&[]);
     assert_eq!(
-        files_in(&["--no-gitignore"]),
-        BTreeSet::from(["ignored_git.py".to_string(), "keep.py".to_string()])
-    );
-    assert_eq!(
-        files_in(&["--include-tests"]),
-        BTreeSet::from(["keep.py".to_string(), "testdata/case.py".to_string()])
-    );
-    assert_eq!(
-        files_in(&["--include-tests", "--exclude", "testdata/**"]),
+        files_from(&default_val),
         BTreeSet::from(["keep.py".to_string()])
     );
     assert_eq!(
-        files_in(&["--no-gitignore", "--include", "ignored_git.py"]),
+        default_val["completeness"]["summary"]["skipped_scope"]["EXCLUDED_BY_IGNORE_OR_VENDOR"],
+        3
+    );
+
+    assert_eq!(
+        files_from(&run(&["--no-gitignore"])),
+        BTreeSet::from(["ignored_git.py".to_string(), "keep.py".to_string()])
+    );
+    assert_eq!(
+        files_from(&run(&["--include-tests"])),
+        BTreeSet::from(["keep.py".to_string(), "testdata/case.py".to_string()])
+    );
+    assert_eq!(
+        files_from(&run(&["--include-tests", "--exclude", "testdata/**"])),
+        BTreeSet::from(["keep.py".to_string()])
+    );
+    assert_eq!(
+        files_from(&run(&["--no-gitignore", "--include", "ignored_git.py"])),
         BTreeSet::from(["ignored_git.py".to_string()])
+    );
+
+    // Multi-root scan preserves distinct relative paths instead of colliding on `a.py`.
+    dir.write("root1/a.py", "boom()\n");
+    dir.write("root2/a.py", "boom()\n");
+    let multi_out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json"])
+        .arg(dir.path().join("root1"))
+        .arg(dir.path().join("root2"))
+        .output()
+        .unwrap();
+    let multi_val: Value = serde_json::from_slice(&multi_out.stdout).unwrap();
+    assert_eq!(
+        files_from(&multi_val),
+        BTreeSet::from(["root1/a.py".to_string(), "root2/a.py".to_string()])
+    );
+
+    // `--include "pkg/*.py"` works on relative single-file CLI argument `pkg/a.py`.
+    dir.write("pkg/a.py", "boom()\n");
+    let single_inc = Command::new(bin())
+        .current_dir(dir.path())
+        .args([
+            "scan",
+            "--rules",
+            "rules.yaml",
+            "--format",
+            "json",
+            "--include",
+            "pkg/*.py",
+            "pkg/a.py",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(single_inc.status.code(), Some(1));
+    let single_val: Value = serde_json::from_slice(&single_inc.stdout).unwrap();
+    assert_eq!(
+        files_from(&single_val),
+        BTreeSet::from(["pkg/a.py".to_string()])
     );
 }
 
@@ -298,7 +394,7 @@ rules:
     let val_clean: Value = serde_json::from_slice(&out_clean.stdout).unwrap();
     assert_eq!(val_clean["completeness"]["complete"], true);
 
-    // 2. Syntax error with zero findings -> exit 3 + AnalysisDegradation.
+    // 2. Syntax error with zero findings -> exit 3 + AnalysisDegradation map count.
     let syntax_err = dir.write("broken.py", "def bad(:\n    pass\n");
     let out_deg = Command::new(bin())
         .args(["scan", "--rules"])
@@ -310,7 +406,10 @@ rules:
     assert_eq!(out_deg.status.code(), Some(3));
     let val_deg: Value = serde_json::from_slice(&out_deg.stdout).unwrap();
     assert_eq!(val_deg["completeness"]["has_degradation"], true);
-    assert_eq!(val_deg["completeness"]["summary"]["degradation"], 1);
+    assert_eq!(
+        val_deg["completeness"]["summary"]["degradation"]["SYNTAX_PARSE_ERROR"],
+        1
+    );
 
     // 3. Syntax error WITH a finding -> exit 1 takes precedence over 3.
     let mixed = dir.write("mixed.py", "boom()\ndef bad(:\n    pass\n");
@@ -359,22 +458,7 @@ rules:
         .unwrap();
     assert_eq!(out_gap_strict.status.code(), Some(3));
 
-    // 5. Forced low --max-states -> MatchStateBudgetExceeded (AnalysisDegradation) -> exit 3.
-    let out_budget = Command::new(bin())
-        .args(["scan", "--rules"])
-        .arg(&rules)
-        .args(["--format", "json", "--max-states", "2"])
-        .arg(&clean)
-        .output()
-        .unwrap();
-    assert_eq!(out_budget.status.code(), Some(3));
-    let val_budget: Value = serde_json::from_slice(&out_budget.stdout).unwrap();
-    assert_eq!(
-        val_budget["completeness"]["diagnostics"][0]["code"],
-        "MATCH_STATE_BUDGET_EXCEEDED"
-    );
-
-    // 6. Fail-closed invalid rule exits 2 even when target path does not exist.
+    // 5. Fail-closed invalid rule exits 2 even when target path does not exist.
     let bad_rules = dir.write("bad.yaml", "rules:\n  - id: bad\n");
     let out_bad = Command::new(bin())
         .args(["scan", "--rules"])
