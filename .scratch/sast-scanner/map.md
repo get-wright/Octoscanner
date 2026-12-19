@@ -22,6 +22,7 @@ An approved, buildable spec for a Rust scanner using tree-sitter, with Semgrep/O
 - [Select the Python prototype's analysis policy](issues/03-prototype-analysis-policy.md): user approved flow-sensitive local control flow, conservative unknown-call results, and visible incomplete analysis for unmodeled code.
 - [Complete the pinned Python OSS regression corpus](issues/04-oss-corpus.md): nine offline cases, retained licenses/provenance, and seven source-reviewed findings matched by both references; the pure reassignment-kill case is explicitly derived.
 - [Select exactness semantics at the reference divergence](issues/10-exactness-semantics.md): user approved exact sanitizer results without hiding nested sinks, explicit `exact` booleans, and fixed omitted defaults.
+- [Investigate Go and C/C++ analysis prerequisites](issues/07-language-adapters.md): no language resolves cross-file callees from the tree alone; C/C++ trees can be error-free and wrong under macros; 18 decisions carried to the project-wide taint ticket.
 
 ## Not yet specified
 
