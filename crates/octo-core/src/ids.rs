@@ -39,6 +39,12 @@ pub struct ScopeId(pub u32);
 )]
 pub struct CallableId(pub u32);
 
+/// Stable project-wide callable identifier inside [`crate::ProgramModel`].
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+pub struct FuncId(pub u32);
+
 /// Basic block identifier inside a [`crate::FunctionCfg`].
 #[derive(
     Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,

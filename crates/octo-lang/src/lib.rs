@@ -6,8 +6,10 @@
 mod go_cfg;
 mod go_lower;
 mod go_pattern;
+mod index;
 mod parser_pool;
 mod python_cfg;
+mod python_index;
 mod python_lower;
 mod python_pattern;
 
@@ -29,6 +31,13 @@ pub struct LoweredFile {
     pub cancelled: bool,
     pub timed_out: bool,
 }
+
+pub use index::{LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter};
+pub use python_index::{
+    FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
+    build_program_model, build_program_model_from_summaries, extract_file_index_summary,
+    normalize_rel_path,
+};
 
 /// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {

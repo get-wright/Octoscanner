@@ -7,6 +7,7 @@ pub mod completeness;
 pub mod ids;
 pub mod ir;
 pub mod pattern;
+pub mod program;
 pub mod report;
 pub mod rule;
 pub mod span;
@@ -17,7 +18,7 @@ pub use ast::{
 };
 pub use completeness::{IncompleteClass, IncompleteCode, IncompleteCollector, IncompleteSiteKey};
 pub use ids::{
-    AstNodeId, BasicBlockId, CallableId, ExpansionId, FileId, IlNodeId, LanguageId, RuleId,
+    AstNodeId, BasicBlockId, CallableId, ExpansionId, FileId, FuncId, IlNodeId, LanguageId, RuleId,
     ScopeId, SymbolId, TempId,
 };
 pub use ir::{
@@ -28,6 +29,10 @@ pub use ir::{
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,
     PatternParseError,
+};
+pub use program::{
+    CallGraph, CallResolution, CallSiteKey, CallSiteMeta, FuncMeta, PathExistenceProbe,
+    ProgramModel,
 };
 pub use report::{
     CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,

@@ -178,7 +178,7 @@ pub struct ScanReport {
 /// Output ordering is strictly independent of worker scheduling and input arrival order.
 pub fn build_scan_report(
     mut header: ReportHeader,
-    raw_findings: Vec<RawFinding>,
+    mut raw_findings: Vec<RawFinding>,
     incomplete_collectors: Vec<IncompleteCollector>,
     file_paths: &FxHashMap<FileId, String>,
     file_texts: &FxHashMap<FileId, &str>,
@@ -187,9 +187,50 @@ pub fn build_scan_report(
     header.rules.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     header.rules.dedup_by(|a, b| a.id == b.id);
 
+    // Sort canonically BEFORE deduplication so dedup and tie-breaking are strictly
+    // independent of worker count and input arrival order.
+    fn raw_src_key(r: &RawFinding) -> Option<(&str, u32, u32)> {
+        r.trace
+            .iter()
+            .find(|s| s.kind == TraceStepKind::Source)
+            .map(|s| (s.rel_path.as_str(), s.span.start, s.span.end))
+    }
+    raw_findings.sort_unstable_by(|a, b| {
+        a.rule_name
+            .cmp(&b.rule_name)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+            .then_with(|| a.span.cmp(&b.span))
+            .then_with(|| raw_src_key(a).cmp(&raw_src_key(b)))
+            .then_with(|| a.trace.len().cmp(&b.trace.len()))
+            .then_with(|| {
+                let mut ai = a.trace.iter();
+                let mut bi = b.trace.iter();
+                loop {
+                    match (ai.next(), bi.next()) {
+                        (Some(x), Some(y)) => {
+                            let c = x
+                                .kind
+                                .cmp(&y.kind)
+                                .then_with(|| x.rel_path.cmp(&y.rel_path))
+                                .then_with(|| x.span.cmp(&y.span))
+                                .then_with(|| x.message.cmp(&y.message));
+                            if c != std::cmp::Ordering::Equal {
+                                break c;
+                            }
+                        }
+                        (None, Some(_)) => break std::cmp::Ordering::Less,
+                        (Some(_), None) => break std::cmp::Ordering::Greater,
+                        (None, None) => break std::cmp::Ordering::Equal,
+                    }
+                }
+            })
+    });
+
     // Cache line indexes lazily only for files that actually have findings.
     let mut line_indexes: FxHashMap<FileId, LineIndex> = FxHashMap::default();
-    let mut seen_findings: FxHashMap<(RuleId, FileId, ByteSpan), usize> = FxHashMap::default();
+    let mut seen_same_file: FxHashMap<(RuleId, FileId, ByteSpan), usize> = FxHashMap::default();
+    let mut seen_cross_file: FxHashMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), usize> =
+        FxHashMap::default();
     let mut findings: Vec<Finding> = Vec::with_capacity(raw_findings.len());
 
     let resolve_span = |file: FileId,
@@ -210,6 +251,13 @@ pub fn build_scan_report(
     };
 
     for raw in raw_findings {
+        let is_cross_file = raw.trace.iter().any(|s| s.file != raw.file);
+        let source_site = raw
+            .trace
+            .iter()
+            .find(|s| s.kind == TraceStepKind::Source)
+            .map(|s| (s.file, s.span));
+
         let trace: Vec<TraceStep> = raw
             .trace
             .into_iter()
@@ -229,30 +277,43 @@ pub fn build_scan_report(
             })
             .collect();
 
-        let key = (raw.rule_id, raw.file, raw.span);
-        if let Some(&existing_idx) = seen_findings.get(&key) {
-            let existing = &mut findings[existing_idx];
-            // When multiple distinct taint sources reach the same `(rule, file, sink_span)`,
-            // keep one canonical finding and preserve every distinct source origin in `trace`.
-            if !trace.is_empty() {
-                for step in trace {
-                    if matches!(
-                        step.kind,
-                        TraceStepKind::Source | TraceStepKind::Propagation
-                    ) && !existing.trace.iter().any(|s| {
-                        s.kind == step.kind
-                            && s.file == step.file
-                            && s.start_byte == step.start_byte
-                            && s.end_byte == step.end_byte
-                    }) {
-                        existing.trace.push(step);
-                    }
+        if is_cross_file && let Some((src_file, src_span)) = source_site {
+            let xkey = (raw.rule_id, src_file, src_span, raw.file, raw.span);
+            if let Some(&existing_idx) = seen_cross_file.get(&xkey) {
+                let existing = &mut findings[existing_idx];
+                if trace.len() < existing.trace.len() {
+                    existing.trace = trace;
                 }
-                sort_trace_steps(&mut existing.trace);
+                continue;
             }
-            continue;
+            seen_cross_file.insert(xkey, findings.len());
+        } else {
+            let key = (raw.rule_id, raw.file, raw.span);
+            if let Some(&existing_idx) = seen_same_file.get(&key) {
+                let existing = &mut findings[existing_idx];
+                // For same-file findings (e.g., pygoat_sql.py multi-source concat),
+                // keep one canonical finding and preserve distinct source/propagation origins.
+                if !trace.is_empty() {
+                    for step in trace {
+                        if matches!(
+                            step.kind,
+                            TraceStepKind::Source | TraceStepKind::Propagation
+                        ) && !existing.trace.iter().any(|s| {
+                            s.kind == step.kind
+                                && s.file == step.file
+                                && s.start_byte == step.start_byte
+                                && s.end_byte == step.end_byte
+                        }) {
+                            existing.trace.push(step);
+                        }
+                    }
+                    sort_trace_steps(&mut existing.trace);
+                }
+                continue;
+            }
+            seen_same_file.insert(key, findings.len());
         }
-        seen_findings.insert(key, findings.len());
+
         let (start_line, start_col, end_line, end_col) =
             resolve_span(raw.file, raw.span, &mut line_indexes);
         findings.push(Finding {
@@ -270,12 +331,19 @@ pub fn build_scan_report(
         });
     }
 
+    fn finding_src_key(f: &Finding) -> Option<(&str, u32, u32)> {
+        f.trace
+            .iter()
+            .find(|s| s.kind == TraceStepKind::Source)
+            .map(|s| (s.file.as_str(), s.start_byte, s.end_byte))
+    }
     findings.sort_unstable_by(|a, b| {
         a.file
             .cmp(&b.file)
             .then_with(|| a.start_byte.cmp(&b.start_byte))
             .then_with(|| a.end_byte.cmp(&b.end_byte))
             .then_with(|| a.rule.cmp(&b.rule))
+            .then_with(|| finding_src_key(a).cmp(&finding_src_key(b)))
     });
 
     // Merge worker-local O(1) collectors and convert to canonical sorted diagnostics.
@@ -379,16 +447,29 @@ pub fn render_human(
             f.file, f.start_line, f.start_col, f.severity, f.rule, f.message
         )?;
         if !f.trace.is_empty() {
+            let is_cross_file = f.trace.iter().any(|s| s.file != f.file);
             writeln!(out, "  trace:")?;
             for step in &f.trace {
-                writeln!(
-                    out,
-                    "    {} at {}:{} — {}",
-                    step.kind.as_str(),
-                    step.start_line,
-                    step.start_col,
-                    step.message
-                )?;
+                if is_cross_file {
+                    writeln!(
+                        out,
+                        "    {} at {}:{}:{} — {}",
+                        step.kind.as_str(),
+                        step.file,
+                        step.start_line,
+                        step.start_col,
+                        step.message
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "    {} at {}:{} — {}",
+                        step.kind.as_str(),
+                        step.start_line,
+                        step.start_col,
+                        step.message
+                    )?;
+                }
             }
         }
     }

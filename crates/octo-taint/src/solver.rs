@@ -11,13 +11,17 @@ use octo_core::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Resource limits controlling intraprocedural taint solving.
+/// Resource limits controlling intraprocedural and interprocedural taint solving.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TaintLimits {
     /// Maximum times any basic block may be processed during CFG fixpoint (default `100`).
     pub max_cfg_iters: u32,
+    /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs (default `16`).
+    pub max_scc_rounds: u32,
     /// Maximum recursive field/container taint shape depth (default `8`).
     pub max_shape_depth: u32,
+    /// Maximum targets joined at a polymorphic call site (default `32`).
+    pub max_polymorphic_targets: u32,
     /// Maximum trace steps retained per taint origin (default `32`).
     pub max_trace_hops: u32,
 }
@@ -26,14 +30,16 @@ impl Default for TaintLimits {
     fn default() -> Self {
         Self {
             max_cfg_iters: 100,
+            max_scc_rounds: 16,
             max_shape_depth: 8,
+            max_polymorphic_targets: 32,
             max_trace_hops: 32,
         }
     }
 }
 
 /// Unformatted trace step emitted by `octo-taint`.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct TaintTraceStep {
     pub kind: TraceStepKind,
     pub file: FileId,
