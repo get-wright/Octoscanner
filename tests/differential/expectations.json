@@ -1,0 +1,837 @@
+{
+  "schema_version": "1.0",
+  "description": "Manually curated ground-truth expectations for the 3-way Semgrep/OpenGrep/Octoscanner differential harness. Never regenerate from scanner output.",
+  "out_of_subset_probes": [
+    {
+      "rule_file": "tests/differential/rules/track1_out_of_subset/insecure-use-printf-fn.yaml",
+      "expected_exit_code": 2,
+      "expected_error_code": "E_UNSUPPORTED_OPERATOR",
+      "operator": "metavariable-comparison"
+    },
+    {
+      "rule_file": "tests/differential/rules/track1_out_of_subset/avoid-mark-safe.yaml",
+      "expected_exit_code": 2,
+      "expected_error_code": "E_UNSUPPORTED_OPERATOR",
+      "operator": "pattern-not-inside"
+    },
+    {
+      "rule_file": "tests/differential/rules/track1_out_of_subset/tainted-sql-string.yaml",
+      "expected_exit_code": 2,
+      "expected_error_code": "E_UNSUPPORTED_OPERATOR",
+      "operator": "metavariable-regex"
+    }
+  ],
+  "scans": [
+    {
+      "id": "pygoat-track1-raw-query",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/raw-query.yaml",
+      "target": "tests/differential/targets/pygoat",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "avoid-raw-sql",
+          "file": "introduction/views.py",
+          "anchor": "val=login.objects.raw(sql_query)",
+          "focus": "login.objects.raw(sql_query)"
+        },
+        {
+          "rule": "avoid-raw-sql",
+          "file": "introduction/views.py",
+          "anchor": "user = sql_lab_table.objects.raw(sql_query)",
+          "focus": "sql_lab_table.objects.raw(sql_query)"
+        }
+      ],
+      "forbidden_files": []
+    },
+    {
+      "id": "vulnpy-track1-os-system",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/dangerous-system-call-audit.yaml",
+      "target": "tests/differential/targets/vulnpy",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "dangerous-system-call-audit",
+          "file": "src/vulnpy/trigger/cmdi.py",
+          "anchor": "return os.system(command)",
+          "focus": "os.system(command)"
+        }
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "go-test-bench-track1-unsafe",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/unsafe.yaml",
+      "target": "tests/differential/targets/go-test-bench",
+      "expect_parity_3way": true,
+      "expected_findings": [],
+      "allow_degradation": false
+    },
+    {
+      "id": "castle-c250-track1-info-leak",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/info-leak-on-non-formatted-string.yaml",
+      "target": "tests/differential/targets/castle-c250",
+      "expect_parity_3way": true,
+      "allow_ref_trailing_semicolon": true,
+      "note": "Structural Track 1 rule matches printf(argv[1]) syntactically in both CASTLE-134-1.c (vuln) and CASTLE-134-10.c (safe semantic guard predicate isValidText). Pattern ends in `;`, so Semgrep/OpenGrep include the trailing `;` byte (+1 end_byte) while octoscanner unwraps expression_statement to the Call span.",
+      "expected_findings": [
+        {
+          "rule": "info-leak-on-non-formated-string",
+          "file": "CASTLE-134-1.c",
+          "anchor": "printf(argv[1]);",
+          "focus": "printf(argv[1])"
+        }
+      ],
+      "documented_non_vuln_matches": [
+        {
+          "rule": "info-leak-on-non-formated-string",
+          "file": "CASTLE-134-10.c",
+          "anchor": "printf(argv[1]);",
+          "focus": "printf(argv[1])",
+          "reason": "Syntactic match on semantic-guard-protected safe file (isValidText) under structural rule."
+        }
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "castle-c250-track1-string-copy",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/insecure-use-string-copy-fn.yaml",
+      "target": "tests/differential/targets/castle-c250",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-134-4.c",
+          "anchor": "strncpy(combined, hello, sizeof(combined) - 1)",
+          "focus": "strncpy(combined, hello, sizeof(combined) - 1)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-22-6.c",
+          "anchor": "strncpy(fileNames[i], argv[i+1], 255)",
+          "focus": "strncpy(fileNames[i], argv[i+1], 255)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-78-10.c",
+          "anchor": "strcpy(__buff, buf)",
+          "focus": "strcpy(__buff, buf)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-78-3.c",
+          "anchor": "strncpy(command, cat, commandLength)",
+          "focus": "strncpy(command, cat, commandLength)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-78-5.c",
+          "anchor": "strcpy(sys, cmd)",
+          "focus": "strcpy(sys, cmd)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-78-6.c",
+          "anchor": "strcpy(sys, cmd)",
+          "focus": "strcpy(sys, cmd)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-78-8.c",
+          "anchor": "strcpy(sys, cmd)",
+          "focus": "strcpy(sys, cmd)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-787-2.c",
+          "anchor": "strcpy(username,\"Is_this_too_long_for_this_array_buffer?\")",
+          "focus": "strcpy(username,\"Is_this_too_long_for_this_array_buffer?\")"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "CASTLE-787-3.c",
+          "anchor": "strcpy(OSusername,user)",
+          "focus": "strcpy(OSusername,user)"
+        }
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "juliet-track1-string-copy",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/insecure-use-string-copy-fn.yaml",
+      "target": "tests/differential/targets/juliet-posix",
+      "expect_parity_3way": true,
+      "note": "Track 1 structural strcpy match covers Juliet CWE-121 and CWE-122 flow variant 01 baselines plus goodG2B strcpy setup in CWE-134_01.",
+      "expected_findings": [
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "testcases/CWE121_Stack_Based_Buffer_Overflow/s01/CWE121_Stack_Based_Buffer_Overflow__CWE193_char_alloca_cpy_01.c",
+          "anchor": "void CWE121_Stack_Based_Buffer_Overflow__CWE193_char_alloca_cpy_01_bad()\r\n{\r\n    char * data;\r\n    char * dataBadBuffer = (char *)ALLOCA((10)*sizeof(char));\r\n    char * dataGoodBuffer = (char *)ALLOCA((10+1)*sizeof(char));\r\n    /* FLAW: Set a pointer to a buffer that does not leave room for a NULL terminator when performing\r\n     * string copies in the sinks  */\r\n    data = dataBadBuffer;\r\n    data[0] = '\\0'; /* null terminate */\r\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
+          "focus": "strcpy(data, source)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "testcases/CWE121_Stack_Based_Buffer_Overflow/s01/CWE121_Stack_Based_Buffer_Overflow__CWE193_char_alloca_cpy_01.c",
+          "anchor": "static void goodG2B()\r\n{\r\n    char * data;\r\n    char * dataBadBuffer = (char *)ALLOCA((10)*sizeof(char));\r\n    char * dataGoodBuffer = (char *)ALLOCA((10+1)*sizeof(char));\r\n    /* FIX: Set a pointer to a buffer that leaves room for a NULL terminator when performing\r\n     * string copies in the sinks  */\r\n    data = dataGoodBuffer;\r\n    data[0] = '\\0'; /* null terminate */\r\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
+          "focus": "strcpy(data, source)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "testcases/CWE122_Heap_Based_Buffer_Overflow/s06/CWE122_Heap_Based_Buffer_Overflow__c_CWE193_char_cpy_01.c",
+          "anchor": "/* FLAW: Did not leave space for a null terminator */\r\n    data = (char *)malloc(10*sizeof(char));\r\n    if (data == NULL) {exit(-1);}\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
+          "focus": "strcpy(data, source)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "testcases/CWE122_Heap_Based_Buffer_Overflow/s06/CWE122_Heap_Based_Buffer_Overflow__c_CWE193_char_cpy_01.c",
+          "anchor": "/* FIX: Allocate space for a null terminator */\r\n    data = (char *)malloc((10+1)*sizeof(char));\r\n    if (data == NULL) {exit(-1);}\n    {\r\n        char source[10+1] = SRC_STRING;\r\n        /* POTENTIAL FLAW: data may not have enough space to hold source */\r\n        strcpy(data, source);",
+          "focus": "strcpy(data, source)"
+        },
+        {
+          "rule": "insecure-use-string-copy-fn",
+          "file": "testcases/CWE134_Uncontrolled_Format_String/s01/CWE134_Uncontrolled_Format_String__char_connect_socket_fprintf_01.c",
+          "anchor": "strcpy(data, \"fixedstringtest\")",
+          "focus": "strcpy(data, \"fixedstringtest\")"
+        }
+      ]
+    },
+    {
+      "id": "pygoat-track2",
+      "bucket": "A+B+C",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/python.yaml",
+      "target": "tests/differential/targets/pygoat",
+      "required_bucket_a": [
+        {
+          "rule": "octo-t2-py-sqli",
+          "file": "introduction/views.py",
+          "anchor": "val=login.objects.raw(sql_query)",
+          "focus": "sql_query"
+        },
+        {
+          "rule": "octo-t2-py-cmdi",
+          "file": "introduction/views.py",
+          "anchor": "                    command,\n                    shell=True,",
+          "focus": "command"
+        },
+        {
+          "rule": "octo-t2-py-sqli",
+          "file": "introduction/views.py",
+          "anchor": "user = sql_lab_table.objects.raw(sql_query)",
+          "focus": "sql_query"
+        },
+        {
+          "rule": "octo-t2-py-path-traversal",
+          "file": "introduction/views.py",
+          "anchor": "file = open(filename,\"r\")",
+          "focus": "filename"
+        }
+      ],
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-py-cmdi",
+          "file": "introduction/mitre.py",
+          "anchor": "process = subprocess.Popen(command, shell=True",
+          "focus": "command"
+        }
+      ],
+      "documented_octo_extra": [
+        {
+          "rule": "octo-t2-py-path-traversal",
+          "file": "introduction/playground/ssrf/main.py",
+          "anchor": "file = open(filename,\"r\")",
+          "focus": "filename",
+          "reason": "Cross-function helper ssrf_lab(file) reached via pygoat SSRF route."
+        }
+      ],
+      "required_incomplete_diagnostics": [
+        {
+          "code": "DECORATOR_INDIRECTION",
+          "file_suffix": "introduction/views.py"
+        }
+      ],
+      "forbidden_files": []
+    },
+    {
+      "id": "oss-django-and-pygoat-track2",
+      "bucket": "A",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/python.yaml",
+      "target": "tests/fixtures/python/oss",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "octo-t2-py-html-escape",
+          "file": "django_escape_removed.py",
+          "anchor": "return SafeString(str(text))",
+          "focus": "str(text)"
+        },
+        {
+          "rule": "octo-t2-py-cmdi",
+          "file": "html_escape_is_not_shell_sanitization.py",
+          "anchor": "subprocess.Popen(command, shell=True)",
+          "focus": "command"
+        },
+        {
+          "rule": "octo-t2-py-cmdi",
+          "file": "pygoat_command.py",
+          "anchor": "                    command,\n                    shell=True,",
+          "focus": "command"
+        },
+        {
+          "rule": "octo-t2-py-sqli",
+          "file": "pygoat_sql.py",
+          "anchor": "val=login.objects.raw(sql_query)",
+          "focus": "sql_query"
+        }
+      ],
+      "forbidden_files": [
+        "django_escape.py",
+        "django_escape_request.py",
+        "django_parameterized.py",
+        "django_parameterized_request.py",
+        "pygoat_command_reassigned.py"
+      ]
+    },
+    {
+      "id": "dvpwa-track2",
+      "bucket": "B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/python.yaml",
+      "target": "tests/differential/targets/dvpwa",
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-py-sqli",
+          "file": "sqli/dao/student.py",
+          "anchor": "            await cur.execute(q)\n",
+          "focus": "q"
+        }
+      ],
+      "forbidden_files": [
+        "sqli/dao/user.py",
+        "sqli/dao/course.py",
+        "sqli/dao/review.py",
+        "sqli/dao/mark.py"
+      ],
+      "exact_octo_count": 1,
+      "allow_degradation": false
+    },
+    {
+      "id": "vulnpy-incomplete-probe",
+      "bucket": "C",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/python.yaml",
+      "target": "tests/differential/targets/vulnpy",
+      "exact_octo_count": 0,
+      "required_incomplete_diagnostics": [
+        {
+          "code": "DYNAMIC_DISPATCH_OR_REFLECTION",
+          "file_suffix": "src/vulnpy/flask/blueprint.py"
+        }
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "dvg-track2",
+      "bucket": "A",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/damn-vulnerable-golang",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "octo-t2-go-path-traversal",
+          "file": "main.go",
+          "anchor": "data, err := os.ReadFile(filePath)",
+          "focus": "filePath"
+        }
+      ],
+      "forbidden_files": [],
+      "allow_degradation": false
+    },
+    {
+      "id": "go-test-bench-track2",
+      "bucket": "A+C",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/go-test-bench",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "octo-t2-go-handler-cmdi",
+          "file": "internal/injection/cmdi/cmd-injection.go",
+          "anchor": "cmd = exec.Command(args[0], args[1:]...)",
+          "focus": "args[0]"
+        },
+        {
+          "rule": "octo-t2-go-handler-cmdi",
+          "file": "internal/injection/cmdi/cmd-injection.go",
+          "anchor": "cmd = exec.CommandContext(ctx, args[0], args[1:]...)",
+          "focus": "args[0]"
+        },
+        {
+          "rule": "octo-t2-go-handler-sqli",
+          "file": "internal/injection/sqli/sql-injection.go",
+          "anchor": "res, err = si.db.Exec(query)",
+          "focus": "query"
+        },
+        {
+          "rule": "octo-t2-go-handler-path-traversal",
+          "file": "internal/pathtraversal/path-traversal.go",
+          "anchor": "content, err = os.ReadFile(payload)",
+          "focus": "payload"
+        },
+        {
+          "rule": "octo-t2-go-handler-path-traversal",
+          "file": "internal/pathtraversal/path-traversal.go",
+          "anchor": "fr, err := os.Open(payload)",
+          "focus": "payload"
+        },
+        {
+          "rule": "octo-t2-go-handler-path-traversal",
+          "file": "internal/pathtraversal/path-traversal.go",
+          "anchor": "os.WriteFile(payload,",
+          "focus": "payload"
+        },
+        {
+          "rule": "octo-t2-go-handler-path-traversal",
+          "file": "internal/pathtraversal/path-traversal.go",
+          "anchor": "fr, err := os.Create(payload)",
+          "focus": "payload"
+        }
+      ],
+      "forbidden_lines": [
+        {
+          "file": "internal/injection/cmdi/cmd-injection.go",
+          "line": 47,
+          "reason": "common.Safe fixed binary echo"
+        },
+        {
+          "file": "internal/injection/cmdi/cmd-injection.go",
+          "line": 78,
+          "reason": "common.Safe fixed binary echo"
+        },
+        {
+          "file": "internal/injection/sqli/sql-injection.go",
+          "line": 62,
+          "reason": "common.Safe parameterized SQL query"
+        }
+      ],
+      "required_incomplete_diagnostics": [
+        {
+          "code": "DYNAMIC_DISPATCH_OR_REFLECTION",
+          "file_suffix": "pkg/servestd/servestd.go"
+        }
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "crapi-community-safe-sql",
+      "bucket": "B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/crapi-community",
+      "exact_octo_count": 0,
+      "forbidden_files": [
+        "api/models/user.go"
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "crapi-vendor-exclusion-probe",
+      "bucket": "B",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/use_of_weak_crypto.yaml",
+      "target": "tests/differential/targets/crapi-community",
+      "exact_octo_count": 0,
+      "expect_parity_3way": true,
+      "expected_findings": [],
+      "required_skipped_scope": {
+        "EXCLUDED_BY_IGNORE_OR_VENDOR": 2
+      },
+      "note": "Scans the real crapi-community root across all 3 engines; octoscanner excludes vendor/ by default and records skipped_scope.EXCLUDED_BY_IGNORE_OR_VENDOR (2 vendor files) with 0 findings inside vendor/.",
+      "allow_degradation": false
+    },
+    {
+      "id": "go-xfile-build-constraints-linux",
+      "bucket": "B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/go_cross_file_fixtures/build_constraints",
+      "octo_extra_args": ["--goos", "linux"],
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-go-cmdi",
+          "file": "exec_linux.go",
+          "anchor": "exec.Command(\"sh\", \"-c\", cmd)",
+          "focus": "cmd"
+        }
+      ],
+      "forbidden_files": ["exec_windows.go"],
+      "exact_octo_count": 1,
+      "allow_degradation": false
+    },
+    {
+      "id": "go-xfile-build-constraints-windows",
+      "bucket": "B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/go_cross_file_fixtures/build_constraints",
+      "octo_extra_args": ["--goos", "windows"],
+      "exact_octo_count": 0,
+      "forbidden_files": ["exec_linux.go"],
+      "allow_degradation": false
+    },
+    {
+      "id": "go-xfile-interface-dispatch",
+      "bucket": "B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/go_cross_file_fixtures/interface_dispatch",
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-go-sqli",
+          "file": "sql_store.go",
+          "anchor": "s.db.Exec(query)",
+          "focus": "query"
+        }
+      ],
+      "forbidden_files": ["mem_store.go"],
+      "exact_octo_count": 1,
+      "allow_degradation": false
+    },
+    {
+      "id": "go-xfile-embedded-method",
+      "bucket": "B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/go_cross_file_fixtures/embedded_method",
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-go-path-traversal",
+          "file": "base/runner.go",
+          "anchor": "os.ReadFile(path)",
+          "focus": "path"
+        }
+      ],
+      "exact_octo_count": 1,
+      "allow_degradation": false
+    },
+    {
+      "id": "go-xfile-pointer-and-goroutine",
+      "bucket": "B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/go.yaml",
+      "target": "tests/differential/targets/go_cross_file_fixtures/pointer_and_goroutine",
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-go-cmdi",
+          "file": "worker.go",
+          "anchor": "exec.Command(\"sh\", \"-c\", cmd)",
+          "focus": "cmd"
+        }
+      ],
+      "exact_octo_count": 1,
+      "allow_degradation": false
+    },
+    {
+      "id": "castle-c250-track1-scanf",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/insecure-use-scanf-fn.yaml",
+      "target": "tests/differential/targets/castle-c250",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "insecure-use-scanf-fn",
+          "file": "CASTLE-787-1.c",
+          "anchor": "scanf(\"%s\", reg_name)",
+          "focus": "scanf(\"%s\", reg_name)"
+        },
+        {
+          "rule": "insecure-use-scanf-fn",
+          "file": "CASTLE-787-5.c",
+          "anchor": "scanf(\"%s\", str2)",
+          "focus": "scanf(\"%s\", str2)"
+        },
+        {
+          "rule": "insecure-use-scanf-fn",
+          "file": "CASTLE-787-8.c",
+          "anchor": "scanf(\"%3d\", &arr[i])",
+          "focus": "scanf(\"%3d\", &arr[i])"
+        },
+        {
+          "rule": "insecure-use-scanf-fn",
+          "file": "CASTLE-787-9.c",
+          "anchor": "scanf(\"%9d\", &length)",
+          "focus": "scanf(\"%9d\", &length)"
+        }
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "castle-c250-track2",
+      "bucket": "A+B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/c.yaml",
+      "target": "tests/differential/targets/castle-c250",
+      "note": "Covers all 9 reachable vulnerable multi-function v1-CWE CASTLE-C250 files plus single-function pairs. The remaining 6 vulnerable multi-function files use mysql_query (89-3..6, outside Track 2 sqlite3 sinks), unbounded scanf (787-5, covered by Track 1 scanf), or array-index OOB write (787-6). The 9 safe guard-predicate files (22-7..10, 78-7..10, 134-10) are documented path-insensitive findings per ADR 0002; all 11 syntactically safe files are in forbidden_files.",
+      "required_bucket_a": [
+        {
+          "rule": "octo-t2-c-format-string",
+          "file": "CASTLE-134-1.c",
+          "anchor": "printf(argv[1]);",
+          "focus": "argv[1]"
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-3.c",
+          "anchor": "system(command);",
+          "focus": "command"
+        },
+        {
+          "rule": "octo-t2-c-memory-copy",
+          "file": "CASTLE-787-3.c",
+          "anchor": "strcpy(OSusername,user);",
+          "focus_after": "OSusername,",
+          "focus": "user"
+        }
+      ],
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-c-path-traversal",
+          "file": "CASTLE-22-1.c",
+          "anchor": "fopen(file_name_buffer, \"r\")",
+          "focus": "file_name_buffer"
+        },
+        {
+          "rule": "octo-t2-c-path-traversal",
+          "file": "CASTLE-22-2.c",
+          "anchor": "fopen(file_name_buffer, \"r\")",
+          "focus": "file_name_buffer"
+        },
+        {
+          "rule": "octo-t2-c-path-traversal",
+          "file": "CASTLE-22-3.c",
+          "anchor": "fopen(file_name_buffer, \"r\")",
+          "focus": "file_name_buffer"
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-22-4.c",
+          "anchor": "int result = system(command);",
+          "focus": "command"
+        },
+        {
+          "rule": "octo-t2-c-path-traversal",
+          "file": "CASTLE-22-5.c",
+          "anchor": "if ((fp = fopen(fileName, \"r\")))",
+          "focus": "fileName"
+        },
+        {
+          "rule": "octo-t2-c-path-traversal",
+          "file": "CASTLE-22-6.c",
+          "anchor": "if ((fp = fopen(fileName, \"r\")))",
+          "focus": "fileName"
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-1.c",
+          "anchor": "system(command);",
+          "focus": "command"
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-5.c",
+          "anchor": "if(system(str) < 0)",
+          "focus": "str"
+        },
+        {
+          "rule": "octo-t2-c-sqli",
+          "file": "CASTLE-89-1.c",
+          "anchor": "sqlite3_prepare_v2(db, sql, -1, &res, 0)",
+          "focus_after": "db, ",
+          "focus": "sql"
+        },
+        {
+          "rule": "octo-t2-c-format-string",
+          "file": "CASTLE-134-3.c",
+          "anchor": "printf(msg);",
+          "focus": "msg"
+        },
+        {
+          "rule": "octo-t2-c-format-string",
+          "file": "CASTLE-134-4.c",
+          "anchor": "printf(msg);",
+          "focus": "msg"
+        }
+      ],
+      "documented_non_vuln_matches": [
+        {
+          "rule": "octo-t2-c-format-string",
+          "file": "CASTLE-134-10.c",
+          "anchor": "printf(argv[1]);",
+          "focus": "argv[1]",
+          "reason": "Safe semantic guard predicate (isValidText) under path-insensitive taint (ADR 0002)."
+        }
+      ],
+      "forbidden_files": [
+        "CASTLE-89-7.c",
+        "CASTLE-89-8.c",
+        "CASTLE-89-9.c",
+        "CASTLE-89-10.c",
+        "CASTLE-134-7.c",
+        "CASTLE-134-8.c",
+        "CASTLE-134-9.c",
+        "CASTLE-787-7.c",
+        "CASTLE-787-8.c",
+        "CASTLE-787-9.c",
+        "CASTLE-787-10.c"
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "juliet-track1-gets",
+      "bucket": "A",
+      "track": "track1_community",
+      "rules": "tests/differential/rules/track1_community/insecure-use-gets-fn.yaml",
+      "target": "tests/differential/targets/juliet-posix",
+      "expect_parity_3way": true,
+      "expected_findings": [
+        {
+          "rule": "insecure-use-gets-fn",
+          "file": "testcases/CWE242_Use_of_Inherently_Dangerous_Function/CWE242_Use_of_Inherently_Dangerous_Function__basic_01.c",
+          "anchor": "result = gets(dest);",
+          "focus": "gets(dest)"
+        }
+      ]
+    },
+    {
+      "id": "juliet-c-track2",
+      "bucket": "B+C",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/c.yaml",
+      "target": "tests/differential/targets/juliet-posix",
+      "octo_extra_args": ["-I", "tests/differential/targets/juliet-posix/testcasesupport"],
+      "note": "Variant 01 Juliet C cases use GETENV/SYSTEM macros or recv out-parameter buffers, so Semgrep/OpenGrep miss them without macro expansion / out-param modeling.",
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "testcases/CWE78_OS_Command_Injection/s02/CWE78_OS_Command_Injection__char_environment_system_01.c",
+          "anchor": "        }\r\n    }\r\n    /* POTENTIAL FLAW: Execute command in data possibly leading to command injection */\r\n    if (SYSTEM(data) != 0)\r\n",
+          "focus_after": "SYSTEM(",
+          "focus": "data"
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "testcases/CWE78_OS_Command_Injection/s02/CWE78_OS_Command_Injection__char_environment_system_51b.c",
+          "anchor": "void CWE78_OS_Command_Injection__char_environment_system_51b_badSink(char * data)\r\n{\r\n    /* POTENTIAL FLAW: Execute command in data possibly leading to command injection */\r\n    if (SYSTEM(data) != 0)\r\n",
+          "focus_after": "SYSTEM(",
+          "focus": "data"
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "testcases/CWE78_OS_Command_Injection/s02/CWE78_OS_Command_Injection__char_environment_system_67b.c",
+          "anchor": "void CWE78_OS_Command_Injection__char_environment_system_67b_badSink(CWE78_OS_Command_Injection__char_environment_system_67_structType myStruct)\r\n{\r\n    char * data = myStruct.structFirst;\r\n    /* POTENTIAL FLAW: Execute command in data possibly leading to command injection */\r\n    if (SYSTEM(data) != 0)\r\n",
+          "focus_after": "SYSTEM(",
+          "focus": "data"
+        },
+        {
+          "rule": "octo-t2-c-format-string",
+          "file": "testcases/CWE134_Uncontrolled_Format_String/s01/CWE134_Uncontrolled_Format_String__char_connect_socket_fprintf_01.c",
+          "anchor": "#endif\r\n    }\r\n    /* POTENTIAL FLAW: Do not specify the format allowing a possible format string vulnerability */\r\n    fprintf(stdout, data);\r\n",
+          "focus": "data"
+        }
+      ],
+      "required_incomplete_diagnostics": [
+        {
+          "code": "AMBIGUOUS_PREPROCESSOR_BRANCH",
+          "file_suffix": "CWE78_OS_Command_Injection__char_environment_system_51a.c"
+        }
+      ]
+    },
+    {
+      "id": "juliet-cpp-track2",
+      "bucket": "B+C",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/cpp.yaml",
+      "target": "tests/differential/targets/juliet-posix",
+      "octo_extra_args": ["-I", "tests/differential/targets/juliet-posix/testcasesupport"],
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-cpp-path-traversal",
+          "file": "testcases/CWE36_Absolute_Path_Traversal/s01/CWE36_Absolute_Path_Traversal__char_environment_fopen_01.cpp",
+          "anchor": "        }\r\n    }\r\n    {\r\n        FILE *pFile = NULL;\r\n        /* POTENTIAL FLAW: Possibly opening a file without validating the file name or path */\r\n        pFile = FOPEN(data, \"wb+\");\r\n",
+          "focus": "data"
+        },
+        {
+          "rule": "octo-t2-cpp-format-string",
+          "file": "testcases/CWE134_Uncontrolled_Format_String/s01/CWE134_Uncontrolled_Format_String__char_connect_socket_fprintf_82_bad.cpp",
+          "anchor": "fprintf(stdout, data);",
+          "focus": "data"
+        },
+        {
+          "rule": "octo-t2-cpp-path-traversal",
+          "file": "testcases/CWE23_Relative_Path_Traversal/s01/CWE23_Relative_Path_Traversal__char_connect_socket_fopen_83_bad.cpp",
+          "anchor": "pFile = FOPEN(data, \"wb+\");",
+          "focus": "data"
+        }
+      ],
+      "forbidden_files": [
+        "testcases/CWE134_Uncontrolled_Format_String/s01/CWE134_Uncontrolled_Format_String__char_connect_socket_fprintf_82_goodB2G.cpp",
+        "testcases/CWE23_Relative_Path_Traversal/s01/CWE23_Relative_Path_Traversal__char_connect_socket_fopen_83_goodG2B.cpp"
+      ],
+      "required_incomplete_diagnostics": [
+        {
+          "code": "AMBIGUOUS_PREPROCESSOR_BRANCH",
+          "file_suffix": "CWE23_Relative_Path_Traversal__char_connect_socket_fopen_83_bad.cpp"
+        }
+      ],
+      "allow_degradation": false
+    },
+    {
+      "id": "exploit-me-track2",
+      "bucket": "A+B",
+      "track": "track2_shared",
+      "rules": "tests/differential/rules/track2_shared/cpp.yaml",
+      "target": "tests/differential/targets/exploit_me",
+      "required_bucket_a": [
+        {
+          "rule": "octo-t2-cpp-cmdi",
+          "file": "src/exploit.cpp",
+          "anchor": "system(buffer); //Let's run something other than man, shall we ?\n        if (strchr(buffer,';')!=NULL)",
+          "focus_after": "system(",
+          "focus_before": ");",
+          "focus": "buffer"
+        }
+      ],
+      "required_bucket_b_octo_advantage": [
+        {
+          "rule": "octo-t2-cpp-path-traversal",
+          "file": "src/exploit.cpp",
+          "anchor": "FILE *fr=fopen(arg,\"r+b\");",
+          "focus": "arg"
+        },
+        {
+          "rule": "octo-t2-cpp-cmdi",
+          "file": "src/exploit.cpp",
+          "anchor": "snprintf(buffer,sizeof(buffer),\"echo %s\",arg);\n    system(buffer);",
+          "focus_after": "system(",
+          "focus": "buffer"
+        }
+      ],
+      "allow_degradation": false
+    }
+  ]
+}

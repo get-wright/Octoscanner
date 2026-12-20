@@ -946,3 +946,101 @@ rules:
         "expected `$NS::dispatch($X)` match on line 40: {shits:?}"
     );
 }
+
+#[test]
+fn cpp_namespaced_ifndef_cha_and_out_of_line_dtor_and_recv_ptr_arith() {
+    let proj = TempProject::new("ns_ifndef_cha_dtor");
+    proj.write("compile_flags.txt", "-I.\n");
+    proj.write(
+        "mod.h",
+        r#"
+namespace Mod {
+class Base {
+public:
+    virtual void action(char *data) = 0;
+};
+#ifndef OMITBAD
+class Bad : public Base {
+public:
+    void action(char *data);
+};
+class Holder {
+public:
+    Holder(char *dataCopy);
+    ~Holder();
+private:
+    char *data;
+};
+#endif
+}
+"#,
+    );
+    proj.write(
+        "mod_impl.cpp",
+        r#"
+#include "mod.h"
+namespace Mod {
+#ifndef OMITBAD
+void Bad::action(char *data) {
+    system(data);
+}
+Holder::Holder(char *dataCopy) {
+    data = dataCopy;
+    recv(0, (char *)(data + 0), 99, 0);
+}
+Holder::~Holder() {
+    system(data);
+}
+#endif
+}
+"#,
+    );
+    proj.write(
+        "mod_entry.cpp",
+        r#"
+#include "mod.h"
+namespace Mod {
+#ifndef OMITBAD
+void entry() {
+    char buf[100] = "";
+    char *data = buf;
+    recv(0, (char *)(data + 0), 99, 0);
+    Base *b = new Bad;
+    b->action(data);
+    Holder h(data);
+}
+#endif
+}
+"#,
+    );
+    let rule = proj.path().join("rule.yaml");
+    fs::write(
+        &rule,
+        r#"
+rules:
+  - id: cpp-recv-system
+    mode: taint
+    languages: [cpp]
+    message: Network input flows into system
+    severity: ERROR
+    pattern-sources:
+      - pattern: recv($S, $B, ...)
+    pattern-sinks:
+      - patterns:
+          - pattern: system($CMD)
+          - focus-metavariable: $CMD
+"#,
+    )
+    .unwrap();
+    let (code, json, stderr) = scan_json(proj.path(), &rule, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let hits = finding_files_and_lines(&json);
+    assert!(
+        hits.iter().any(|(_, p, l)| p == "mod_impl.cpp" && *l == 6),
+        "expected namespaced CHA virtual override finding at mod_impl.cpp:6: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(_, p, l)| p == "mod_impl.cpp" && *l == 13),
+        "expected cross-file constructor->implicit destructor finding at mod_impl.cpp:13: {hits:?}"
+    );
+}

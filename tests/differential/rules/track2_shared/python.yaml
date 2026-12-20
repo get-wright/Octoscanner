@@ -1,0 +1,86 @@
+rules:
+  - id: octo-t2-py-cmdi
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: Untrusted request input flows to shell command execution
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.post()
+        exact: true
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: subprocess.Popen($CMD, ..., shell=True, ...)
+              - focus-metavariable: $CMD
+          - patterns:
+              - pattern: os.system($CMD)
+              - focus-metavariable: $CMD
+
+  - id: octo-t2-py-sqli
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: Untrusted request input flows into SQL query string
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.post()
+        exact: true
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: $MODEL.objects.raw($QUERY, ...)
+              - focus-metavariable: $QUERY
+          - patterns:
+              - pattern: $CUR.execute($QUERY, ...)
+              - focus-metavariable: $QUERY
+
+  - id: octo-t2-py-path-traversal
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: Untrusted request input flows into file open path
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.POST.get(...)
+          - pattern: request.POST[...]
+          - pattern: request.GET.get(...)
+          - pattern: request.GET[...]
+          - pattern: request.args.get(...)
+          - pattern: request.args[...]
+          - pattern: request.post()
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: open($PATH, ...)
+          - focus-metavariable: $PATH
+
+  - id: octo-t2-py-html-escape
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: Unescaped data marked as safe HTML via SafeString
+    pattern-sources:
+      - pattern-either:
+          - pattern: request.POST.get(...)
+          - pattern: str($TEXT)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: SafeString($HTML)
+          - focus-metavariable: $HTML
+    pattern-sanitizers:
+      - pattern: html.escape(...)
+        exact: true

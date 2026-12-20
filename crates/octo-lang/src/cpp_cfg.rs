@@ -126,6 +126,24 @@ impl CppProjectTypes {
         self.dtor_classes.contains(short)
     }
 
+    pub fn has_dtor_in_ns(&self, ty: &str, ns_stack: &[String]) -> bool {
+        if self.has_dtor(ty) {
+            return true;
+        }
+        if !ns_stack.is_empty() {
+            let norm_owned = normalize_cpp_type(ty);
+            let norm = strip_template_args(&norm_owned);
+            let base = strip_ptr(norm);
+            if !base.contains("::") {
+                let candidate = format!("{}::{base}", ns_stack.join("::"));
+                if self.dtor_classes.contains(&candidate) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn fields_of(&self, class_name: &str) -> Option<&FxHashSet<String>> {
         let norm = strip_template_args(class_name);
         self.class_fields
@@ -312,6 +330,13 @@ fn collect_known_types_walk(
                                 methods.insert(sn.to_string());
                             }
                         }
+                    } else if mk == AstNodeKind::Declaration
+                        && is_member_dtor_decl(ast, member)
+                        && is_member_method_proto(ast, member)
+                    {
+                        // tree-sitter-cpp parses out-of-line `~ClassName();` declarations
+                        // as `declaration` rather than `field_declaration`.
+                        has_dtor = true;
                     }
                 }
             }
@@ -1777,7 +1802,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             .insert(instr_id, norm_type.to_string());
         self.call_kind.insert(instr_id, CppCallKind::Ctor);
 
-        if self.known_types.has_dtor(norm_type)
+        if self.known_types.has_dtor_in_ns(norm_type, self.ns_stack)
             && let Some(scope) = self.raii_scopes.last_mut()
         {
             scope.push((sym, norm_type.to_string()));
@@ -1829,7 +1854,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let cls = strip_template_args(strip_ptr(&final_ty));
                     if !final_ty.ends_with('*')
                         && self.known_types.is_known_class(cls)
-                        && self.known_types.has_dtor(cls)
+                        && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
                         && let Some(scope) = self.raii_scopes.last_mut()
                     {
                         scope.push((sym, cls.to_string()));
@@ -1843,7 +1868,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 let cls = strip_template_args(strip_ptr(&decl_type));
                 if !decl_type.ends_with('*')
                     && self.known_types.is_known_class(cls)
-                    && self.known_types.has_dtor(cls)
+                    && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
                     && let Some(scope) = self.raii_scopes.last_mut()
                 {
                     scope.push((sym, cls.to_string()));

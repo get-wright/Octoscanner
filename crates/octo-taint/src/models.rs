@@ -3,7 +3,30 @@
 //! Unknown calls default to conservative argument/receiver-to-return propagation
 //! unless overridden by a rule **Sanitizer** or an entry in [`LibraryModelCatalog`].
 
+use octo_core::{Lval, Rval, RvalKind};
 use std::collections::BTreeMap;
+
+/// Which argument buffer(s) a C/POSIX input call populates when matched as a taint source.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SourceOutArgs {
+    /// Source taint flows only to the return value.
+    None,
+    /// Source taint also populates a single out-parameter buffer argument at the given index.
+    Single(usize),
+    /// Source taint also populates all out-parameter buffer arguments starting at the given index.
+    From(usize),
+}
+
+impl SourceOutArgs {
+    /// Selects the out-parameter argument slice populated by a matched source call.
+    pub fn select<'a>(&self, args: &'a [Rval]) -> &'a [Rval] {
+        match *self {
+            Self::None => &[],
+            Self::Single(idx) => args.get(idx..=idx).unwrap_or(&[]),
+            Self::From(idx) => args.get(idx..).unwrap_or(&[]),
+        }
+    }
+}
 
 /// Modeled taint-transfer behavior for a known library function or method.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -12,8 +35,12 @@ pub struct LibraryCallModel {
     pub mutates_receiver: bool,
     /// Whether taint from arguments `1..` mutates argument `0` (e.g., C `strcpy(dst, src)`).
     pub mutates_arg0_from_rest: bool,
+    /// Whether `mutates_arg0_from_rest` appends/joins into existing `arg[0]` taint instead of overwriting.
+    pub appends_arg0: bool,
     /// Whether receiver/argument taint propagates to the return value.
     pub return_propagates: bool,
+    /// Buffer out-parameter(s) populated when this call matches a rule taint source.
+    pub source_out_args: SourceOutArgs,
 }
 
 /// Catalog of language-agnostic library behaviors consulted during local taint analysis.
@@ -49,7 +76,9 @@ impl LibraryModelCatalog {
                 LibraryCallModel {
                     mutates_receiver: true,
                     mutates_arg0_from_rest: false,
+                    appends_arg0: false,
                     return_propagates: false,
+                    source_out_args: SourceOutArgs::None,
                 },
             );
         }
@@ -58,7 +87,9 @@ impl LibraryModelCatalog {
             LibraryCallModel {
                 mutates_receiver: true,
                 mutates_arg0_from_rest: false,
+                appends_arg0: false,
                 return_propagates: true,
+                source_out_args: SourceOutArgs::None,
             },
         );
         catalog
@@ -68,13 +99,13 @@ impl LibraryModelCatalog {
     ///
     /// Functions like `strcpy(dst, src)` and `snprintf(dst, n, fmt, ...)` transfer taint
     /// from arguments `1..` into the destination buffer at argument `0` as well as returning `dst`.
+    /// Input functions like `fgets`, `recv`, `scanf`, and `fscanf` also populate buffer
+    /// out-parameters when matched as rule taint sources.
     pub fn default_c() -> Self {
         let mut catalog = Self::empty();
         for name in [
             "strcpy",
             "strncpy",
-            "strcat",
-            "strncat",
             "memcpy",
             "memmove",
             "sprintf",
@@ -89,7 +120,38 @@ impl LibraryModelCatalog {
                 LibraryCallModel {
                     mutates_receiver: false,
                     mutates_arg0_from_rest: true,
+                    appends_arg0: false,
                     return_propagates: true,
+                    source_out_args: SourceOutArgs::None,
+                },
+            );
+        }
+        for name in ["strcat", "strncat"] {
+            catalog.register(
+                name,
+                LibraryCallModel {
+                    mutates_receiver: false,
+                    mutates_arg0_from_rest: true,
+                    appends_arg0: true,
+                    return_propagates: true,
+                    source_out_args: SourceOutArgs::None,
+                },
+            );
+        }
+        for (name, source_out_args) in [
+            ("fgets", SourceOutArgs::Single(0)),
+            ("recv", SourceOutArgs::Single(1)),
+            ("scanf", SourceOutArgs::From(1)),
+            ("fscanf", SourceOutArgs::From(2)),
+        ] {
+            catalog.register(
+                name,
+                LibraryCallModel {
+                    mutates_receiver: false,
+                    mutates_arg0_from_rest: false,
+                    appends_arg0: false,
+                    return_propagates: true,
+                    source_out_args,
                 },
             );
         }
@@ -108,5 +170,16 @@ impl LibraryModelCatalog {
         }
         let method = callee_name.rsplit('.').next()?;
         self.methods.get(method).copied()
+    }
+}
+
+/// Extracts the base buffer [`Lval`] from a variable, cast/address-of unary expression,
+/// or pointer-arithmetic binary expression (`buf + offset`, `(char *)(buf + len)`).
+pub fn extract_buffer_lval(rv: &Rval) -> Option<Lval> {
+    match &rv.kind {
+        RvalKind::Var(lv) => Some(lv.clone()),
+        RvalKind::Unary(inner) => extract_buffer_lval(inner),
+        RvalKind::Binary(lhs, _) => extract_buffer_lval(lhs),
+        _ => None,
     }
 }

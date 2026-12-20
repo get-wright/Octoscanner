@@ -346,6 +346,45 @@ int f(void) { return 3; }
     );
 }
 
+#[test]
+fn c_preprocessor_skips_benign_mutually_guarded_header_cycles() {
+    let dir = make_temp_dir("mutual_guard");
+    let a_path = dir.join("a.h");
+    let b_path = dir.join("b.h");
+    fs::write(
+        &a_path,
+        "#ifndef _A_H\n#define _A_H\n#include \"b.h\"\nint from_a(void);\n#endif\n",
+    )
+    .unwrap();
+    fs::write(
+        &b_path,
+        "#ifndef _B_H\n#define _B_H\n#include \"a.h\"\nint from_b(void);\n#endif\n",
+    )
+    .unwrap();
+    let cfg = PreprocConfig {
+        include_dirs: vec![dir.clone()],
+        ..PreprocConfig::default()
+    };
+    let main_src = "#include \"a.h\"\nint main(void) { return from_a() + from_b(); }\n";
+    let res = preprocess_and_lower_c_file(
+        FileId(0),
+        Some(&dir.join("main.c")),
+        Arc::from(main_src),
+        &cfg,
+        &ParseLimits::default(),
+    );
+    assert!(
+        !res.incomplete
+            .iter()
+            .any(|k| k.code == IncompleteCode::PreprocBudgetExceeded),
+        "benign mutually-guarded headers must not emit PreprocBudgetExceeded: {:?}",
+        res.incomplete
+    );
+    assert!(res.ast.text.contains("from_a"));
+    assert!(res.ast.text.contains("from_b"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn make_temp_dir(label: &str) -> PathBuf {
     let pid = std::process::id();
     let dir = std::env::temp_dir().join(format!("octoscanner_{label}_{pid}"));
