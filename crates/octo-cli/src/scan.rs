@@ -74,17 +74,17 @@ pub struct ScanConfig {
 }
 
 #[derive(Clone, Debug)]
-struct TargetFile {
+pub(crate) struct TargetFile {
     file_id: FileId,
-    abs_path: PathBuf,
-    rel_path: String,
+    pub(crate) abs_path: PathBuf,
+    pub(crate) rel_path: String,
     language: LanguageId,
 }
 
-struct DiscoveryOutput {
-    targets: Vec<TargetFile>,
+pub(crate) struct DiscoveryOutput {
+    pub(crate) targets: Vec<TargetFile>,
     skipped_paths: Vec<String>,
-    probe_root: PathBuf,
+    pub(crate) probe_root: PathBuf,
     header_base_dir: Option<PathBuf>,
 }
 
@@ -201,7 +201,7 @@ fn validate_output_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-enum OutputWriteError {
+pub(crate) enum OutputWriteError {
     Cancelled,
     Io(io::Error),
 }
@@ -212,7 +212,7 @@ impl From<io::Error> for OutputWriteError {
     }
 }
 
-enum DiscoveryError {
+pub(crate) enum DiscoveryError {
     Cancelled,
     ScanTimedOut,
     Fatal(String),
@@ -365,7 +365,7 @@ fn compute_header_rel_path(
     normalize_slashes(&canon)
 }
 
-fn install_cancel_handler() -> Arc<AtomicBool> {
+pub(crate) fn install_cancel_handler() -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_cb = Arc::clone(&cancel);
     if let Err(err) = ctrlc::set_handler(move || {
@@ -376,7 +376,7 @@ fn install_cancel_handler() -> Arc<AtomicBool> {
     cancel
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
     let meta = fs::metadata(path)?;
     if meta.len() > max_bytes {
         return Ok(None);
@@ -393,7 +393,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn write_output_atomic(
+pub(crate) fn write_output_atomic(
     path: &Path,
     data: &[u8],
     cancel: &AtomicBool,
@@ -454,95 +454,84 @@ fn write_output_atomic(
     Ok(())
 }
 
+pub(crate) struct ValidatedScanConfig {
+    pub(crate) file_timeout: Duration,
+    pub(crate) scan_deadline: Option<Instant>,
+    pub(crate) include_set: Option<GlobSet>,
+    pub(crate) exclude_set: Option<GlobSet>,
+    pub(crate) parsed_c_defines: Vec<(String, Option<String>)>,
+}
+
+pub(crate) fn validate_scan_config(config: &ScanConfig) -> Result<ValidatedScanConfig, String> {
+    if config.jobs == 0 {
+        return Err("--jobs must be at least 1".to_string());
+    }
+    if config.max_syntax_nodes == 0 {
+        return Err("--max-syntax-nodes must be at least 1".to_string());
+    }
+    if config.max_cfg_iters == 0 {
+        return Err("--max-cfg-iters must be at least 1".to_string());
+    }
+    if config.max_scc_rounds == 0 {
+        return Err("--max-scc-rounds must be at least 1".to_string());
+    }
+    if config.max_shape_depth == 0 {
+        return Err("--max-shape-depth must be at least 1".to_string());
+    }
+    if config.max_polymorphic_targets == 0 {
+        return Err("--max-polymorphic-targets must be at least 1".to_string());
+    }
+    if config.max_trace_hops == 0 {
+        return Err("--max-trace-hops must be at least 1".to_string());
+    }
+    let file_timeout = parse_positive_timeout(config.file_timeout, "--file-timeout")?;
+    let scan_deadline = match config.timeout {
+        Some(secs) => {
+            let d = parse_positive_timeout(secs, "--timeout")?;
+            let deadline = Instant::now()
+                .checked_add(d)
+                .ok_or_else(|| format!("--timeout value {secs} overflows platform clock"))?;
+            Some(deadline)
+        }
+        None => None,
+    };
+    if let Some(out_path) = &config.output {
+        validate_output_path(out_path)?;
+    }
+    let include_set = build_glob_set(&config.include, "--include")?;
+    let exclude_set = build_glob_set(&config.exclude, "--exclude")?;
+    let mut parsed_c_defines: Vec<(String, Option<String>)> =
+        Vec::with_capacity(config.defines.len());
+    for raw_def in &config.defines {
+        parsed_c_defines.push(parse_define_flag(raw_def)?);
+    }
+    Ok(ValidatedScanConfig {
+        file_timeout,
+        scan_deadline,
+        include_set,
+        exclude_set,
+        parsed_c_defines,
+    })
+}
+
 pub fn run_scan(
     config: ScanConfig,
     compiled: CompiledRuleSet,
     host: &LanguageRegistry,
 ) -> ExitCode {
-    if config.jobs == 0 {
-        eprintln!("error: --jobs must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_syntax_nodes == 0 {
-        eprintln!("error: --max-syntax-nodes must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_cfg_iters == 0 {
-        eprintln!("error: --max-cfg-iters must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_scc_rounds == 0 {
-        eprintln!("error: --max-scc-rounds must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_shape_depth == 0 {
-        eprintln!("error: --max-shape-depth must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_polymorphic_targets == 0 {
-        eprintln!("error: --max-polymorphic-targets must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_trace_hops == 0 {
-        eprintln!("error: --max-trace-hops must be at least 1");
-        return ExitCode::from(2);
-    }
-    let file_timeout = match parse_positive_timeout(config.file_timeout, "--file-timeout") {
-        Ok(d) => d,
+    let ValidatedScanConfig {
+        file_timeout,
+        scan_deadline,
+        include_set,
+        exclude_set,
+        parsed_c_defines,
+    } = match validate_scan_config(&config) {
+        Ok(v) => v,
         Err(msg) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
         }
     };
-    let scan_deadline = match config.timeout {
-        Some(secs) => match parse_positive_timeout(secs, "--timeout") {
-            Ok(d) => match Instant::now().checked_add(d) {
-                Some(deadline) => Some(deadline),
-                None => {
-                    eprintln!("error: --timeout value {secs} overflows platform clock");
-                    return ExitCode::from(2);
-                }
-            },
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return ExitCode::from(2);
-            }
-        },
-        None => None,
-    };
-
-    if let Some(out_path) = &config.output
-        && let Err(msg) = validate_output_path(out_path)
-    {
-        eprintln!("error: {msg}");
-        return ExitCode::from(2);
-    }
-
-    let include_set = match build_glob_set(&config.include, "--include") {
-        Ok(set) => set,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::from(2);
-        }
-    };
-    let exclude_set = match build_glob_set(&config.exclude, "--exclude") {
-        Ok(set) => set,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::from(2);
-        }
-    };
-    let mut parsed_c_defines: Vec<(String, Option<String>)> =
-        Vec::with_capacity(config.defines.len());
-    for raw_def in &config.defines {
-        match parse_define_flag(raw_def) {
-            Ok(pair) => parsed_c_defines.push(pair),
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return ExitCode::from(2);
-            }
-        }
-    }
 
     let cancel = install_cancel_handler();
 
@@ -1527,16 +1516,16 @@ impl<'a> TargetRegistry<'a> {
     }
 }
 
-struct DiscoveryOptions<'a> {
-    include_set: Option<&'a GlobSet>,
-    exclude_set: Option<&'a GlobSet>,
-    no_gitignore: bool,
-    include_tests: bool,
-    scan_deadline: Option<Instant>,
-    cancel: &'a AtomicBool,
+pub(crate) struct DiscoveryOptions<'a> {
+    pub(crate) include_set: Option<&'a GlobSet>,
+    pub(crate) exclude_set: Option<&'a GlobSet>,
+    pub(crate) no_gitignore: bool,
+    pub(crate) include_tests: bool,
+    pub(crate) scan_deadline: Option<Instant>,
+    pub(crate) cancel: &'a AtomicBool,
 }
 
-fn discover_targets(
+pub(crate) fn discover_targets(
     roots: &[PathBuf],
     active_langs: &[LanguageId],
     opts: &DiscoveryOptions<'_>,
@@ -1799,7 +1788,7 @@ fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
     }
 }
 
-fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
+pub(crate) fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for r in roots {
         let norm = if r.is_absolute() {

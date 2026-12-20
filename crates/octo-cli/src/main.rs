@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand};
 use octo_cli::scan::{OutputFormat, ScanConfig, run_scan};
+use octo_cli::watch::{WatchConfig, discover_rule_files, run_watch};
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
-use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
@@ -27,6 +27,17 @@ enum Command {
     },
     /// Scan one or more source files or directories with structural rules.
     Scan(Box<ScanArgs>),
+    /// Watch target source files, rules, ignore files, and metadata for incremental updates.
+    Watch(Box<WatchArgs>),
+}
+
+#[derive(clap::Args, Debug)]
+struct WatchArgs {
+    #[command(flatten)]
+    scan: ScanArgs,
+    /// Debounce window in milliseconds for coalescing burst filesystem events.
+    #[arg(long = "debounce-ms", default_value_t = 100)]
+    debounce_ms: u64,
 }
 
 #[derive(clap::Args, Debug)]
@@ -117,79 +128,63 @@ struct ScanArgs {
     timeout: Option<f64>,
 }
 
+fn build_scan_config(args: ScanArgs) -> (Vec<PathBuf>, ScanConfig) {
+    let default_jobs = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let rules = args.rules;
+    let config = ScanConfig {
+        paths: args.paths,
+        format: args.format,
+        output: args.output,
+        jobs: args.jobs.unwrap_or(default_jobs),
+        include: args.include,
+        exclude: args.exclude,
+        no_gitignore: args.no_gitignore,
+        include_tests: args.include_tests,
+        verbose_incomplete: args.verbose_incomplete,
+        strict_complete: args.strict_complete,
+        max_file_bytes: args.max_file_bytes,
+        max_syntax_depth: args.max_syntax_depth,
+        max_syntax_nodes: args.max_syntax_nodes,
+        max_match_states: args.max_match_states,
+        max_cfg_iters: args.max_cfg_iters,
+        python_roots: args.python_roots,
+        goos: args.goos,
+        goarch: args.goarch,
+        compile_commands: args.compile_commands,
+        include_dirs: args.include_dirs,
+        defines: args.defines,
+        max_scc_rounds: args.max_scc_rounds,
+        max_shape_depth: args.max_shape_depth,
+        max_polymorphic_targets: args.max_polymorphic_targets,
+        max_trace_hops: args.max_trace_hops,
+        file_timeout: args.file_timeout,
+        timeout: args.timeout,
+    };
+    (rules, config)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::ValidateRules { rules } => run_validate_rules(&rules),
         Command::Scan(args) => {
-            let ScanArgs {
-                rules,
-                paths,
-                format,
-                output,
-                jobs,
-                include,
-                exclude,
-                no_gitignore,
-                include_tests,
-                verbose_incomplete,
-                strict_complete,
-                max_file_bytes,
-                max_syntax_depth,
-                max_syntax_nodes,
-                max_match_states,
-                max_cfg_iters,
-                python_roots,
-                goos,
-                goarch,
-                compile_commands,
-                include_dirs,
-                defines,
-                max_scc_rounds,
-                max_shape_depth,
-                max_polymorphic_targets,
-                max_trace_hops,
-                file_timeout,
-                timeout,
-            } = *args;
+            let (rules, config) = build_scan_config(*args);
             let host = LanguageRegistry::new();
             // Fail closed: compile all rules atomically before discovering or reading any target source file.
             let compiled = match load_and_compile_rules(&rules, &host) {
                 Ok((compiled, _)) => compiled,
                 Err(code) => return code,
             };
-            let default_jobs =
-                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            let config = ScanConfig {
-                paths,
-                format,
-                output,
-                jobs: jobs.unwrap_or(default_jobs),
-                include,
-                exclude,
-                no_gitignore,
-                include_tests,
-                verbose_incomplete,
-                strict_complete,
-                max_file_bytes,
-                max_syntax_depth,
-                max_syntax_nodes,
-                max_match_states,
-                max_cfg_iters,
-                python_roots,
-                goos,
-                goarch,
-                compile_commands,
-                include_dirs,
-                defines,
-                max_scc_rounds,
-                max_shape_depth,
-                max_polymorphic_targets,
-                max_trace_hops,
-                file_timeout,
-                timeout,
-            };
             run_scan(config, compiled, &host)
+        }
+        Command::Watch(args) => {
+            let WatchArgs { scan, debounce_ms } = *args;
+            let (rules, scan_config) = build_scan_config(scan);
+            run_watch(WatchConfig {
+                rules,
+                scan: scan_config,
+                debounce_ms,
+            })
         }
     }
 }
@@ -260,70 +255,4 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
         }
         Err(code) => code,
     }
-}
-
-fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    // Key by canonical path so relative and absolute references to the same file deduplicate cleanly.
-    let mut unique: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    for path in paths {
-        let meta = fs::metadata(path).map_err(|err| {
-            format!(
-                "failed to access `--rules` path `{}`: {err}",
-                path.display()
-            )
-        })?;
-        if meta.is_file() {
-            let canon = fs::canonicalize(path).map_err(|err| {
-                format!(
-                    "failed to canonicalize `--rules` path `{}`: {err}",
-                    path.display()
-                )
-            })?;
-            unique.entry(canon).or_insert_with(|| path.clone());
-        } else if meta.is_dir() {
-            collect_yaml_files(path, &mut unique)?;
-        } else {
-            return Err(format!(
-                "`--rules` path `{}` is neither a regular file nor a directory",
-                path.display()
-            ));
-        }
-    }
-    Ok(unique.into_values().collect())
-}
-
-fn collect_yaml_files(dir: &Path, out: &mut BTreeMap<PathBuf, PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|err| format!("failed to read rules directory `{}`: {err}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| {
-            format!(
-                "failed to iterate rules directory `{}`: {err}",
-                dir.display()
-            )
-        })?
-        .into_iter()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-
-    for entry in entries {
-        let meta = fs::metadata(&entry)
-            .map_err(|err| format!("failed to access `{}`: {err}", entry.display()))?;
-        if meta.is_dir() {
-            collect_yaml_files(&entry, out)?;
-        } else if meta.is_file() && is_yaml_file(&entry) {
-            let canon = fs::canonicalize(&entry)
-                .map_err(|err| format!("failed to canonicalize `{}`: {err}", entry.display()))?;
-            out.entry(canon).or_insert(entry);
-        }
-    }
-    Ok(())
-}
-
-fn is_yaml_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|s| s.to_str()),
-        Some("yaml" | "yml" | "YAML" | "YML")
-    )
 }

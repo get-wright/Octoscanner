@@ -541,6 +541,12 @@ pub fn render_json(report: &ScanReport, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out)
 }
 
+/// Renders deterministic compact single-line JSON (`schema_version: "1.0"`) for NDJSON streaming.
+pub fn render_json_compact(report: &ScanReport, out: &mut dyn Write) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, report).map_err(io::Error::other)?;
+    writeln!(out)
+}
+
 /// Official OASIS SARIF 2.1.0 schema URI.
 pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 
@@ -751,17 +757,8 @@ fn format_category_counts(counts: &BTreeMap<String, usize>) -> String {
         .join(", ")
 }
 
-/// Renders deterministic, worker-count-independent OASIS SARIF 2.1.0 output.
-///
-/// Maps executed rules to `runs[0].tool.driver.rules`, findings to `runs[0].results`
-/// (including `codeFlows` when a finding carries a **Taint trace**), and completeness
-/// to `runs[0].invocations[0]` (`executionSuccessful: false` on **Analysis degradation**).
-pub fn render_sarif(
-    report: &ScanReport,
-    verbose_incomplete: bool,
-    out: &mut dyn Write,
-) -> io::Result<()> {
-    let mut rules: Vec<SarifRuleDescriptor<'_>> = report
+fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> SarifLog<'a> {
+    let mut rules: Vec<SarifRuleDescriptor<'a>> = report
         .header
         .rules
         .iter()
@@ -893,7 +890,7 @@ pub fn render_sarif(
         });
     }
 
-    let log = SarifLog {
+    SarifLog {
         schema: SARIF_SCHEMA_URI,
         version: "2.1.0",
         runs: vec![SarifRun {
@@ -910,9 +907,32 @@ pub fn render_sarif(
                 tool_execution_notifications: notifications,
             }],
         }],
-    };
+    }
+}
 
+/// Renders deterministic, worker-count-independent OASIS SARIF 2.1.0 output.
+///
+/// Maps executed rules to `runs[0].tool.driver.rules`, findings to `runs[0].results`
+/// (including `codeFlows` when a finding carries a **Taint trace**), and completeness
+/// to `runs[0].invocations[0]` (`executionSuccessful: false` on **Analysis degradation**).
+pub fn render_sarif(
+    report: &ScanReport,
+    verbose_incomplete: bool,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let log = build_sarif_log(report, verbose_incomplete);
     serde_json::to_writer_pretty(&mut *out, &log).map_err(io::Error::other)?;
+    writeln!(out)
+}
+
+/// Renders deterministic compact single-line OASIS SARIF 2.1.0 output for NDJSON streaming.
+pub fn render_sarif_compact(
+    report: &ScanReport,
+    verbose_incomplete: bool,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let log = build_sarif_log(report, verbose_incomplete);
+    serde_json::to_writer(&mut *out, &log).map_err(io::Error::other)?;
     writeln!(out)
 }
 
