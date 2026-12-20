@@ -93,7 +93,7 @@ impl fmt::Display for RuleMode {
 }
 
 /// Taint clause category for exactness normalization.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaintClauseKind {
     Source,

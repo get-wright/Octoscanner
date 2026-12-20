@@ -1,7 +1,7 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, FileId, HoleKind, IncompleteCode, IncompleteSiteKey,
-    NormalizedAst, ParsedPattern, PatternHoleKind, RuleId,
+    AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
+    IncompleteSiteKey, NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
 };
 use rustc_hash::FxHashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,7 @@ pub struct StructuralMatch {
 #[derive(Clone, Debug, Default)]
 pub struct FileMatchOutput {
     pub findings: Vec<StructuralMatch>,
+    pub raw_taint_specs: Vec<RawSpecMatch>,
     pub incomplete: Vec<IncompleteSiteKey>,
     pub cancelled: bool,
     pub timed_out: bool,
@@ -84,7 +85,9 @@ impl BindingEnv {
 
 #[derive(Clone, Debug)]
 struct MatchHit {
+    node: AstNodeId,
     span: ByteSpan,
+    focus: Option<FocusTarget>,
     env: BindingEnv,
 }
 
@@ -194,7 +197,12 @@ impl<'a> RuleMatcher<'a> {
                                     if p.span == h.span
                                         && let Some(env) = p.env.merge(self.ast, &h.env)
                                     {
-                                        joined.push(MatchHit { span: p.span, env });
+                                        joined.push(MatchHit {
+                                            node: p.node,
+                                            span: p.span,
+                                            focus: p.focus.or(h.focus),
+                                            env,
+                                        });
                                     }
                                 }
                             }
@@ -228,7 +236,12 @@ impl<'a> RuleMatcher<'a> {
                                 && m.span.end <= ins.span.end
                                 && let Some(env) = m.env.merge(self.ast, &ins.env)
                             {
-                                next.push(MatchHit { span: m.span, env });
+                                next.push(MatchHit {
+                                    node: m.node,
+                                    span: m.span,
+                                    focus: m.focus,
+                                    env,
+                                });
                             }
                         }
                     }
@@ -275,8 +288,14 @@ impl<'a> RuleMatcher<'a> {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
                         if let Some(target_id) = m.env.get(focus_name) {
+                            let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
-                                span: self.ast.node(target_id).span,
+                                node: m.node,
+                                span: m.span,
+                                focus: Some(FocusTarget {
+                                    node: target_id,
+                                    span: fspan,
+                                }),
                                 env: m.env,
                             });
                         }
@@ -328,7 +347,9 @@ impl<'a> RuleMatcher<'a> {
                 let envs = self.match_node(pat, pat_target, src_id, &empty_env);
                 for env in envs {
                     hits.push(MatchHit {
+                        node: src_id,
                         span: self.ast.node(src_id).span,
+                        focus: None,
                         env,
                     });
                 }
@@ -363,7 +384,9 @@ impl<'a> RuleMatcher<'a> {
                     );
                     for (end_byte, env) in seq_hits {
                         hits.push(MatchHit {
+                            node: src_stmts[start_si],
                             span: ByteSpan::new(start_byte, end_byte),
+                            focus: None,
                             env,
                         });
                     }
@@ -761,6 +784,7 @@ pub fn match_file_with_control(
 ) -> FileMatchOutput {
     let mut output = FileMatchOutput::default();
     let mut seen: FxHashSet<(RuleId, ByteSpan)> = FxHashSet::default();
+    let mut seen_specs: FxHashSet<RawSpecMatch> = FxHashSet::default();
     let root_span = ast.node(ast.root).span;
 
     for (meta, compiled) in rules.rules().iter().zip(rules.compiled_rules().iter()) {
@@ -781,25 +805,58 @@ pub fn match_file_with_control(
         if !meta.languages.contains(&ast.language) {
             continue;
         }
-        let CompiledRule::Search { formula } = compiled else {
-            // Taint rules are validated at compile time and executed once `octo-taint` lands.
-            continue;
-        };
 
         let mut matcher = RuleMatcher::new(ast, limits.max_states, deadline, cancel);
-        let hits = matcher.eval_formula(formula);
-        if matcher.cancelled {
-            output.cancelled = true;
-            return output;
-        }
-        // Retain findings already discovered before a timeout or match-state budget hit.
-        for hit in hits {
-            if seen.insert((meta.id, hit.span)) {
-                output.findings.push(StructuralMatch {
-                    rule_id: meta.id,
-                    file: file_id,
-                    span: hit.span,
-                });
+        match compiled {
+            CompiledRule::Search { formula } => {
+                let hits = matcher.eval_formula(formula);
+                if matcher.cancelled {
+                    output.cancelled = true;
+                    return output;
+                }
+                // Retain findings already discovered before a timeout or match-state budget hit.
+                for hit in hits {
+                    let report_span = hit.focus.map_or(hit.span, |f| f.span);
+                    if seen.insert((meta.id, report_span)) {
+                        output.findings.push(StructuralMatch {
+                            rule_id: meta.id,
+                            file: file_id,
+                            span: report_span,
+                        });
+                    }
+                }
+            }
+            CompiledRule::Taint {
+                sources,
+                sanitizers,
+                sinks,
+            } => {
+                for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
+                    // Each taint clause evaluates in its own independent binding environment.
+                    let hits = matcher.eval_formula(&clause.formula);
+                    if matcher.cancelled {
+                        output.cancelled = true;
+                        return output;
+                    }
+                    for hit in hits {
+                        let report_span = hit.focus.map_or(hit.span, |f| f.span);
+                        let spec = RawSpecMatch {
+                            rule_id: meta.id,
+                            role: clause.kind,
+                            exact: clause.exact,
+                            ast_node: hit.node,
+                            match_span: hit.span,
+                            focus: hit.focus,
+                            report_span,
+                        };
+                        if seen_specs.insert(spec) {
+                            output.raw_taint_specs.push(spec);
+                        }
+                    }
+                    if matcher.timed_out || matcher.budget_exceeded {
+                        break;
+                    }
+                }
             }
         }
         if matcher.timed_out {

@@ -3,8 +3,6 @@ mod scan;
 use clap::{Parser, Subcommand};
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
-// Linked now to enforce the ADR 0004 5-crate workspace graph; consumed by `scan` in Ticket 05.
-use octo_taint as _;
 use scan::{OutputFormat, ScanConfig, run_scan};
 use std::collections::BTreeMap;
 use std::fs;
@@ -76,6 +74,9 @@ enum Command {
         /// Maximum matcher backtracking states allowed per `(file, rule)`.
         #[arg(long = "max-match-states", default_value_t = 200_000)]
         max_match_states: u64,
+        /// Maximum intraprocedural CFG fixpoint iterations per basic block.
+        #[arg(long = "max-cfg-iters", default_value_t = 100)]
+        max_cfg_iters: u32,
         /// Per-file soft timeout in seconds (supports fractional values).
         #[arg(long = "file-timeout", default_value_t = 30.0)]
         file_timeout: f64,
@@ -105,6 +106,7 @@ fn main() -> ExitCode {
             max_syntax_depth,
             max_syntax_nodes,
             max_match_states,
+            max_cfg_iters,
             file_timeout,
             timeout,
         } => {
@@ -131,6 +133,7 @@ fn main() -> ExitCode {
                 max_syntax_depth,
                 max_syntax_nodes,
                 max_match_states,
+                max_cfg_iters,
                 file_timeout,
                 timeout,
             };

@@ -33,6 +33,10 @@ pub enum ContainerKind {
     Dict,
     Set,
     Pair,
+    AsPattern,
+    AsTarget,
+    ListSplat,
+    DictSplat,
     Other,
 }
 
@@ -53,11 +57,13 @@ pub enum LoopKind {
     While,
 }
 
-/// Typed conditional clause discriminator.
+/// Typed conditional / comprehension clause discriminator.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum ClauseKind {
     Else,
     Elif,
+    ForIn,
+    IfFilter,
 }
 
 /// Compact typed subtype/role discriminator replacing raw `u16` magic constants on [`AstNode`].

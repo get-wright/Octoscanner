@@ -2,7 +2,7 @@ use crate::completeness::{IncompleteClass, IncompleteCode, IncompleteCollector};
 use crate::ids::{FileId, RuleId};
 use crate::rule::Severity;
 use crate::span::{ByteSpan, LineIndex};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -189,7 +189,7 @@ pub fn build_scan_report(
 
     // Cache line indexes lazily only for files that actually have findings.
     let mut line_indexes: FxHashMap<FileId, LineIndex> = FxHashMap::default();
-    let mut seen_findings: FxHashSet<(RuleId, FileId, ByteSpan)> = FxHashSet::default();
+    let mut seen_findings: FxHashMap<(RuleId, FileId, ByteSpan), usize> = FxHashMap::default();
     let mut findings: Vec<Finding> = Vec::with_capacity(raw_findings.len());
 
     let resolve_span = |file: FileId,
@@ -210,12 +210,7 @@ pub fn build_scan_report(
     };
 
     for raw in raw_findings {
-        if !seen_findings.insert((raw.rule_id, raw.file, raw.span)) {
-            continue;
-        }
-        let (start_line, start_col, end_line, end_col) =
-            resolve_span(raw.file, raw.span, &mut line_indexes);
-        let trace = raw
+        let trace: Vec<TraceStep> = raw
             .trace
             .into_iter()
             .map(|step| {
@@ -233,6 +228,33 @@ pub fn build_scan_report(
                 }
             })
             .collect();
+
+        let key = (raw.rule_id, raw.file, raw.span);
+        if let Some(&existing_idx) = seen_findings.get(&key) {
+            let existing = &mut findings[existing_idx];
+            // When multiple distinct taint sources reach the same `(rule, file, sink_span)`,
+            // keep one canonical finding and preserve every distinct source origin in `trace`.
+            if !trace.is_empty() {
+                for step in trace {
+                    if matches!(
+                        step.kind,
+                        TraceStepKind::Source | TraceStepKind::Propagation
+                    ) && !existing.trace.iter().any(|s| {
+                        s.kind == step.kind
+                            && s.file == step.file
+                            && s.start_byte == step.start_byte
+                            && s.end_byte == step.end_byte
+                    }) {
+                        existing.trace.push(step);
+                    }
+                }
+                sort_trace_steps(&mut existing.trace);
+            }
+            continue;
+        }
+        seen_findings.insert(key, findings.len());
+        let (start_line, start_col, end_line, end_col) =
+            resolve_span(raw.file, raw.span, &mut line_indexes);
         findings.push(Finding {
             rule: raw.rule_name,
             severity: raw.severity,
@@ -323,6 +345,27 @@ pub fn build_scan_report(
     }
 }
 
+fn sort_trace_steps(steps: &mut [TraceStep]) {
+    steps.sort_unstable_by(|a, b| {
+        let rank = |k: TraceStepKind| -> u8 {
+            match k {
+                TraceStepKind::Source => 0,
+                TraceStepKind::Call
+                | TraceStepKind::Parameter
+                | TraceStepKind::Propagation
+                | TraceStepKind::Return => 1,
+                TraceStepKind::Sink => 2,
+            }
+        };
+        rank(a.kind)
+            .cmp(&rank(b.kind))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.start_byte.cmp(&b.start_byte))
+            .then_with(|| a.end_byte.cmp(&b.end_byte))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+}
+
 /// Renders human-readable terminal output omitting raw byte offsets in default mode.
 pub fn render_human(
     report: &ScanReport,
@@ -335,6 +378,19 @@ pub fn render_human(
             "{}:{}:{} [{}] {} — {}",
             f.file, f.start_line, f.start_col, f.severity, f.rule, f.message
         )?;
+        if !f.trace.is_empty() {
+            writeln!(out, "  trace:")?;
+            for step in &f.trace {
+                writeln!(
+                    out,
+                    "    {} at {}:{} — {}",
+                    step.kind.as_str(),
+                    step.start_line,
+                    step.start_col,
+                    step.message
+                )?;
+            }
+        }
     }
 
     let deg = report.completeness.summary.degradation_total();

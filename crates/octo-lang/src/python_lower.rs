@@ -716,9 +716,15 @@ fn classify_python_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         "list_comprehension"
         | "dictionary_comprehension"
         | "set_comprehension"
-        | "generator_expression"
-        | "for_in_clause"
-        | "if_clause" => (AstNodeKind::Comprehension, AstNodeDetail::None),
+        | "generator_expression" => (AstNodeKind::Comprehension, AstNodeDetail::None),
+        "for_in_clause" => (
+            AstNodeKind::Comprehension,
+            AstNodeDetail::Clause(ClauseKind::ForIn),
+        ),
+        "if_clause" => (
+            AstNodeKind::Comprehension,
+            AstNodeDetail::Clause(ClauseKind::IfFilter),
+        ),
         "interpolation" | "format_specifier" | "type_conversion" => {
             (AstNodeKind::FormatInterpolation, AstNodeDetail::None)
         }
@@ -759,8 +765,23 @@ fn classify_python_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::Pair),
         ),
-        "list_splat" | "dictionary_splat" | "as_pattern" | "as_pattern_target" | "type"
-        | "chevron" | "exec_statement" | "print_statement" => (
+        "list_splat" => (
+            AstNodeKind::Container,
+            AstNodeDetail::Container(ContainerKind::ListSplat),
+        ),
+        "dictionary_splat" => (
+            AstNodeKind::Container,
+            AstNodeDetail::Container(ContainerKind::DictSplat),
+        ),
+        "as_pattern" => (
+            AstNodeKind::Container,
+            AstNodeDetail::Container(ContainerKind::AsPattern),
+        ),
+        "as_pattern_target" => (
+            AstNodeKind::Container,
+            AstNodeDetail::Container(ContainerKind::AsTarget),
+        ),
+        "type" | "chevron" | "exec_statement" | "print_statement" => (
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::Other),
         ),

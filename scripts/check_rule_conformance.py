@@ -75,19 +75,82 @@ def describe(counter):
     ]
 
 
+def normalize_octoscanner_results(payload, manifest, suite):
+    results = []
+    for finding in payload["findings"]:
+        raw_path = Path(finding["file"])
+        if raw_path.is_absolute():
+            path = raw_path.resolve()
+        elif (ROOT / raw_path).exists():
+            path = (ROOT / raw_path).resolve()
+        else:
+            path = (suite / raw_path).resolve()
+        relative = path.relative_to(ROOT).as_posix()
+        start, end = finding["start_byte"], finding["end_byte"]
+        if not isinstance(start, int) or not isinstance(end, int):
+            raise ValueError("octoscanner finding offsets must be integer byte offsets")
+        if not 0 <= start < end <= path.stat().st_size:
+            raise ValueError(f"Invalid octoscanner finding span: {relative}:{start}-{end}")
+        if finding["rule"] not in manifest["rules"]:
+            raise ValueError(f"Unexpected rule ID: {finding['rule']}")
+        results.append((finding["rule"], relative, start, end))
+    return Counter(results)
+
+
+def check_octoscanner(executable, suite, manifest, expected, relative_inputs):
+    executable = shutil.which(executable)
+    if executable is None:
+        raise ValueError("Executable not found for octoscanner")
+    executable = str(Path(executable).resolve())
+    command = [
+        executable, "scan", "--format", "json", "--no-gitignore", "--jobs", "1",
+        "--rules", (suite / "rules.yaml").relative_to(ROOT).as_posix(),
+        *relative_inputs,
+    ]
+    process = subprocess.run(
+        command, cwd=ROOT, capture_output=True, text=True, timeout=180, check=False,
+    )
+    if process.returncode not in (0, 1):
+        raise ValueError(f"octoscanner scan failed ({process.returncode}):\n{process.stderr[-6000:]}")
+    payload = json.loads(process.stdout)
+    if payload.get("schema_version") != "1.0":
+        raise ValueError(f"Unexpected octoscanner schema_version: {payload.get('schema_version')}")
+    if payload.get("completeness", {}).get("has_degradation"):
+        raise ValueError(f"octoscanner reported analysis degradation: {payload['completeness']}")
+    actual = normalize_octoscanner_results(payload, manifest, suite)
+    return {
+        "tool": "octoscanner",
+        "version": payload.get("header", {}).get("tool_version", "unknown"),
+        "command": [Path(command[0]).name, *command[1:]],
+        "sha256": {
+            path.relative_to(ROOT).as_posix(): digest(path)
+            for path in [suite / "rules.yaml", suite / "expected.json", *(ROOT / path for path in relative_inputs)]
+        },
+        "rule_count": len(manifest["rules"]),
+        "expected_finding_count": sum(expected.values()),
+        "actual_finding_count": sum(actual.values()),
+        "passed": actual == expected,
+        "missing": describe(expected - actual),
+        "unexpected": describe(actual - expected),
+        "findings": describe(actual),
+    }
+
+
 def check(tool, executable, suite=None):
     suite = SUITE if suite is None else Path(suite).resolve()
     if not suite.is_relative_to(ROOT):
         raise ValueError("Fixture suite must be inside the repository")
     manifest = json.loads((suite / "expected.json").read_text())
+    expected = expected_findings(manifest, suite=suite)
+    relative_inputs = [(suite / file).relative_to(ROOT).as_posix() for file in manifest["inputs"]]
+    if tool == "octoscanner":
+        return check_octoscanner(executable, suite, manifest, expected, relative_inputs)
     baselines = json.loads((SUITE / "baselines.json").read_text())
     baseline = baselines[tool]
-    expected = expected_findings(manifest, suite=suite)
     executable = shutil.which(executable)
     if executable is None:
         raise ValueError(f"Reference executable not found for {tool}")
     executable = str(Path(executable).resolve())
-    relative_inputs = [(suite / file).relative_to(ROOT).as_posix() for file in manifest["inputs"]]
     with tempfile.TemporaryDirectory(prefix="sast-reference-") as temporary:
         env = {
             key: value for key, value in os.environ.items()
@@ -159,7 +222,7 @@ def check(tool, executable, suite=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool", required=True, choices=["semgrep", "opengrep"])
+    parser.add_argument("--tool", required=True, choices=["semgrep", "opengrep", "octoscanner"])
     parser.add_argument("--executable", help="Executable name or absolute path; defaults to --tool")
     parser.add_argument("--suite", type=Path, default=SUITE, help="Local fixture suite containing rules.yaml and expected.json")
     parser.add_argument("--output", type=Path, help="Write the reference observation as JSON, not an expected snapshot")

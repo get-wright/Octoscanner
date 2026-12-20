@@ -85,7 +85,7 @@ fn expected_span(text: &str, anchor: &str, focus: Option<&str>) -> (u32, u32) {
 fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
     let root = workspace_root();
 
-    // 1. Reference suite (both structural.py and taint.py -> 15/15 structural findings).
+    // 1. Reference suite (both structural.py and taint.py -> all 24/24 findings).
     let ref_base = root.join("tests/conformance/reference");
     let ref_rules = ref_base.join("rules.yaml");
     let ref_expected: ExpectedSuite =
@@ -135,34 +135,19 @@ fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
         })
         .collect();
 
-    let structural_rules: BTreeSet<&str> = [
-        "repeated-argument",
-        "argument-ellipsis",
-        "alternative-calls",
-        "inside-binding",
-        "exclude-trusted",
-        "focused-argument",
-        "statement-gap",
-        "exclusion-range",
-        "nested-alternatives",
-    ]
-    .into_iter()
-    .collect();
-
     let want: BTreeSet<(String, String, u32, u32)> = ref_expected
         .findings
         .into_iter()
-        .filter(|f| structural_rules.contains(f.rule.as_str()))
         .map(|f| {
             let (s, e) = expected_span(&ref_texts[&f.file], &f.anchor, f.focus.as_deref());
             (f.rule, f.file, s, e)
         })
         .collect();
 
-    assert_eq!(want.len(), 15);
+    assert_eq!(want.len(), 24);
     assert_eq!(actual, want);
 
-    // 2. Python OSS fixture corpus (all 9 files -> all 3 oss-shell-enabled findings, zero FPs).
+    // 2. Python OSS fixture corpus (all 9 files -> all 7/7 findings, zero FPs).
     let oss_base = root.join("tests/fixtures/python/oss");
     let oss_rules = oss_base.join("rules.yaml");
     let oss_expected: ExpectedSuite =
@@ -202,14 +187,13 @@ fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
     let oss_want: BTreeSet<(String, String, u32, u32)> = oss_expected
         .findings
         .into_iter()
-        .filter(|f| f.rule == "oss-shell-enabled")
         .map(|f| {
-            let (s, e) = expected_span(&oss_texts[&f.file], &f.anchor, None);
+            let (s, e) = expected_span(&oss_texts[&f.file], &f.anchor, f.focus.as_deref());
             (f.rule, f.file, s, e)
         })
         .collect();
 
-    assert_eq!(oss_want.len(), 3);
+    assert_eq!(oss_want.len(), 7);
     assert_eq!(oss_actual, oss_want);
 }
 

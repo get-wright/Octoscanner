@@ -1,5 +1,17 @@
-//! Interprocedural taint engine scaffold for Octoscanner (Ticket 04+).
+//! Language-agnostic intraprocedural taint engine for Octoscanner.
 //!
-//! This crate depends only on `octo-core` (ADR 0004).
+//! This crate depends **only** on `octo-core` (ADR 0004).
 
+mod bind;
+mod models;
+mod shape;
+mod solver;
+
+pub use bind::{BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs};
+pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;
+pub use shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};
+pub use solver::{
+    LocalTaintOutput, TaintFinding, TaintLimits, TaintTraceStep, analyze_local_taint,
+    analyze_local_taint_with_rule,
+};

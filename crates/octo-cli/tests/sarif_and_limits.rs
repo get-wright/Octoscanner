@@ -94,15 +94,37 @@ fn sarif_reference_suite_determinism_and_output_file() {
         .iter()
         .map(|r| r["id"].as_str().unwrap())
         .collect();
-    // Reference rules.yaml has 9 structural rules + 7 taint rules; only executed structural rules appear.
-    assert_eq!(driver_rule_ids.len(), 9);
-    assert!(!driver_rule_ids.contains("direct-taint"));
-    assert_eq!(run["results"].as_array().unwrap().len(), 15);
+    // Reference rules.yaml has 9 structural rules + 7 taint rules; all 16 execute now.
+    assert_eq!(driver_rule_ids.len(), 16);
+    assert!(driver_rule_ids.contains("exact-sanitizer"));
+    assert_eq!(run["results"].as_array().unwrap().len(), 24);
     assert_eq!(run["invocations"][0]["executionSuccessful"], true);
 
+    let taint_rules: BTreeSet<&str> = [
+        "local-flow",
+        "focused-sql",
+        "independent-taint-bindings",
+        "nonexact-source-default",
+        "exact-source",
+        "nonexact-sanitizer-default",
+        "exact-sanitizer",
+    ]
+    .into_iter()
+    .collect();
+
     for result in run["results"].as_array().unwrap() {
-        assert!(driver_rule_ids.contains(result["ruleId"].as_str().unwrap()));
-        assert!(result.get("codeFlows").is_none());
+        let rule_id = result["ruleId"].as_str().unwrap();
+        assert!(driver_rule_ids.contains(rule_id));
+        if taint_rules.contains(rule_id) {
+            let tf_locs = result["codeFlows"][0]["threadFlows"][0]["locations"]
+                .as_array()
+                .expect("taint finding must include SARIF codeFlows threadFlow locations");
+            assert!(tf_locs.len() >= 2);
+            assert_eq!(tf_locs[0]["kinds"][0], "source");
+            assert_eq!(tf_locs.last().unwrap()["kinds"][0], "sink");
+        } else {
+            assert!(result.get("codeFlows").is_none());
+        }
     }
 
     // Verify --output writes atomically to file and keeps stdout empty.
