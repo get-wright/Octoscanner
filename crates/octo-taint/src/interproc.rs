@@ -250,17 +250,28 @@ impl SymTaintSet {
         Self { origins }
     }
 
-    /// Extends every symbolic `Param` origin by reading field/index offset `off`.
-    fn project_offset(&self, off: &LvalOffset) -> Self {
+    /// Extends every symbolic `Param` origin by reading field/index offset `off`,
+    /// folding at `max_depth` so recursive field reads (`f(x.next)`) always converge.
+    fn project_offset(
+        &self,
+        off: &LvalOffset,
+        max_depth: usize,
+        depth_exceeded: &mut bool,
+    ) -> Self {
         let mut origins = BTreeMap::new();
         for (origin, steps) in &self.origins {
             let projected = match origin {
                 SymOrigin::Param { param_idx, offsets } => {
-                    let mut next = offsets.clone();
-                    next.push(off.clone());
-                    SymOrigin::Param {
-                        param_idx: *param_idx,
-                        offsets: next,
+                    if offsets.len() >= max_depth {
+                        *depth_exceeded = true;
+                        origin.clone()
+                    } else {
+                        let mut next = offsets.clone();
+                        next.push(off.clone());
+                        SymOrigin::Param {
+                            param_idx: *param_idx,
+                            offsets: next,
+                        }
                     }
                 }
                 SymOrigin::Source { .. } => origin.clone(),
@@ -416,9 +427,7 @@ impl SymShape {
                     {
                         // Reading a field off a symbolic parameter creates a field-specific symbolic path
                         // while preserving concrete `Source` taint on `own`.
-                        let mut projected = own.project_offset(head);
-                        // Avoid projecting concrete source origins into param offsets (they stay concrete).
-                        let _ = &mut projected;
+                        let projected = own.project_offset(head, max_depth, depth_exceeded);
                         Self::from_set(projected).read_shape(tail, max_depth, depth_exceeded)
                     } else {
                         Self::from_set(own.clone())
@@ -433,7 +442,7 @@ impl SymShape {
                                 .keys()
                                 .any(|o| matches!(o, SymOrigin::Param { .. }))
                             {
-                                own.project_offset(head)
+                                own.project_offset(head, max_depth, depth_exceeded)
                             } else {
                                 own.clone()
                             };
@@ -447,7 +456,7 @@ impl SymShape {
                             .keys()
                             .any(|o| matches!(o, SymOrigin::Param { .. }))
                         {
-                            own.project_offset(head)
+                            own.project_offset(head, max_depth, depth_exceeded)
                         } else {
                             own.clone()
                         };
@@ -550,6 +559,34 @@ impl SymShape {
                 dynamic_index: dynamic_index
                     .as_deref()
                     .map(|d| Box::new(d.with_step(step, max_hops, trace_truncated))),
+                clean_fields: clean_fields.clone(),
+            },
+        }
+    }
+
+    /// Appends multiple trace steps recursively without flattening `fields` or `clean_fields`.
+    fn with_steps(
+        &self,
+        extra: &[TaintTraceStep],
+        max_hops: usize,
+        trace_truncated: &mut bool,
+    ) -> Self {
+        match self {
+            Self::Bot => Self::Bot,
+            Self::Obj {
+                own,
+                fields,
+                dynamic_index,
+                clean_fields,
+            } => Self::Obj {
+                own: own.with_steps(extra, max_hops, trace_truncated),
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.with_steps(extra, max_hops, trace_truncated)))
+                    .collect(),
+                dynamic_index: dynamic_index
+                    .as_deref()
+                    .map(|d| Box::new(d.with_steps(extra, max_hops, trace_truncated))),
                 clean_fields: clean_fields.clone(),
             },
         }
@@ -823,18 +860,16 @@ pub fn solve_taint_rule(
                 let specs = bound_specs
                     .get(&fid)
                     .expect("bound_specs populated for all cfgs");
-                let mut fn_res = analyze_function_summary(
-                    fid,
-                    cfg,
+                let env = FnSolveEnv {
                     model,
-                    specs,
-                    &summaries,
-                    &trace_data,
+                    summaries: &summaries,
+                    trace_data_map: &trace_data,
                     file_texts,
                     rule_id,
                     library_models,
                     limits,
-                );
+                };
+                let mut fn_res = analyze_function_summary(fid, cfg, specs, &env);
                 for inc in fn_res.incomplete {
                     incomplete_set.insert(inc);
                 }
@@ -842,12 +877,16 @@ pub fn solve_taint_rule(
                     insert_shortest_interproc_finding(&mut findings, finding);
                 }
 
-                let existing = summaries.entry(fid).or_default();
-                let changed = existing.join_from(&fn_res.summary);
-                scc_changed |= changed;
-
+                // Remap `src_id`/`sink_id` into the merged `trace_data[fid]` ID space BEFORE
+                // joining into `summaries[fid]` so summary and trace-data IDs never drift.
                 let td = trace_data.entry(fid).or_default();
-                merge_trace_data(fid, td, &mut fn_res.trace_data);
+                let (src_remap, sink_remap) = merge_trace_data(fid, td, &mut fn_res.trace_data);
+                let remapped_summary =
+                    remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
+
+                let existing = summaries.entry(fid).or_default();
+                let changed = existing.join_from(&remapped_summary);
+                scc_changed |= changed;
             }
             if !scc_changed {
                 converged = true;
@@ -899,7 +938,65 @@ fn insert_shortest_interproc_finding(
     }
 }
 
-fn merge_trace_data(owner_fid: FuncId, dst: &mut SummaryTraceData, src: &mut SummaryTraceData) {
+fn upsert_shortest_trace<K: Ord>(
+    map: &mut BTreeMap<K, Vec<TaintTraceStep>>,
+    key: K,
+    steps: Vec<TaintTraceStep>,
+) {
+    match map.entry(key) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(steps);
+        }
+        std::collections::btree_map::Entry::Occupied(mut o) => {
+            if is_better_trace(&steps, o.get()) {
+                o.insert(steps);
+            }
+        }
+    }
+}
+
+fn remap_summary_ids(
+    owner_fid: FuncId,
+    summary: &FunctionSummary,
+    src_remap: &BTreeMap<u32, u32>,
+    sink_remap: &BTreeMap<u32, u32>,
+) -> FunctionSummary {
+    let internal_source_to_return = summary
+        .internal_source_to_return
+        .iter()
+        .map(|(off, old_sid)| (off.clone(), *src_remap.get(old_sid).unwrap_or(old_sid)))
+        .collect();
+    let param_to_sink = summary
+        .param_to_sink
+        .iter()
+        .map(|(ap, sf, old_kid)| {
+            let new_kid = if *sf == owner_fid {
+                *sink_remap.get(old_kid).unwrap_or(old_kid)
+            } else {
+                *old_kid
+            };
+            (ap.clone(), *sf, new_kid)
+        })
+        .collect();
+    let internal_source_to_param_mutation = summary
+        .internal_source_to_param_mutation
+        .iter()
+        .map(|(ap, old_sid)| (ap.clone(), *src_remap.get(old_sid).unwrap_or(old_sid)))
+        .collect();
+    FunctionSummary {
+        param_to_return: summary.param_to_return.clone(),
+        internal_source_to_return,
+        param_to_sink,
+        param_to_param_mutation: summary.param_to_param_mutation.clone(),
+        internal_source_to_param_mutation,
+    }
+}
+
+fn merge_trace_data(
+    owner_fid: FuncId,
+    dst: &mut SummaryTraceData,
+    src: &mut SummaryTraceData,
+) -> (BTreeMap<u32, u32>, BTreeMap<u32, u32>) {
     let mut src_remap: BTreeMap<u32, u32> = BTreeMap::new();
     for (old_id, (file, span, snip)) in src.source_meta.drain(..).enumerate() {
         let new_id = dst.intern_source(file, span, snip);
@@ -913,29 +1010,10 @@ fn merge_trace_data(owner_fid: FuncId, dst: &mut SummaryTraceData, src: &mut Sum
 
     for ((off, old_sid), steps) in std::mem::take(&mut src.internal_src_ret_traces) {
         let new_sid = *src_remap.get(&old_sid).unwrap_or(&old_sid);
-        let entry = dst.internal_src_ret_traces.entry((off, new_sid));
-        match entry {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(steps);
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                if is_better_trace(&steps, o.get()) {
-                    o.insert(steps);
-                }
-            }
-        }
+        upsert_shortest_trace(&mut dst.internal_src_ret_traces, (off, new_sid), steps);
     }
     for (k, steps) in std::mem::take(&mut src.param_ret_traces) {
-        match dst.param_ret_traces.entry(k) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(steps);
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                if is_better_trace(&steps, o.get()) {
-                    o.insert(steps);
-                }
-            }
-        }
+        upsert_shortest_trace(&mut dst.param_ret_traces, k, steps);
     }
     for ((p, sf, old_kid), steps) in std::mem::take(&mut src.param_sink_traces) {
         let new_kid = if sf == owner_fid {
@@ -943,43 +1021,26 @@ fn merge_trace_data(owner_fid: FuncId, dst: &mut SummaryTraceData, src: &mut Sum
         } else {
             old_kid
         };
-        let key = (p, sf, new_kid);
-        match dst.param_sink_traces.entry(key) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(steps);
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                if is_better_trace(&steps, o.get()) {
-                    o.insert(steps);
-                }
-            }
-        }
+        upsert_shortest_trace(&mut dst.param_sink_traces, (p, sf, new_kid), steps);
     }
     for ((mp, old_sid), steps) in std::mem::take(&mut src.internal_src_mut_traces) {
         let new_sid = *src_remap.get(&old_sid).unwrap_or(&old_sid);
-        match dst.internal_src_mut_traces.entry((mp, new_sid)) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(steps);
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                if is_better_trace(&steps, o.get()) {
-                    o.insert(steps);
-                }
-            }
-        }
+        upsert_shortest_trace(&mut dst.internal_src_mut_traces, (mp, new_sid), steps);
     }
     for (k, steps) in std::mem::take(&mut src.param_mut_traces) {
-        match dst.param_mut_traces.entry(k) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(steps);
-            }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
-                if is_better_trace(&steps, o.get()) {
-                    o.insert(steps);
-                }
-            }
-        }
+        upsert_shortest_trace(&mut dst.param_mut_traces, k, steps);
     }
+    (src_remap, sink_remap)
+}
+
+struct FnSolveEnv<'a> {
+    model: &'a ProgramModel,
+    summaries: &'a BTreeMap<FuncId, FunctionSummary>,
+    trace_data_map: &'a BTreeMap<FuncId, SummaryTraceData>,
+    file_texts: &'a BTreeMap<FileId, &'a str>,
+    rule_id: RuleId,
+    library_models: &'a LibraryModelCatalog,
+    limits: &'a TaintLimits,
 }
 
 struct FnSummaryResult {
@@ -989,19 +1050,20 @@ struct FnSummaryResult {
     incomplete: Vec<IncompleteSiteKey>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn analyze_function_summary(
     func_id: FuncId,
     cfg: &FunctionCfg,
-    model: &ProgramModel,
     specs: &BoundTaintSpecs,
-    summaries: &BTreeMap<FuncId, FunctionSummary>,
-    trace_data_map: &BTreeMap<FuncId, SummaryTraceData>,
-    file_texts: &BTreeMap<FileId, &str>,
-    rule_id: RuleId,
-    library_models: &LibraryModelCatalog,
-    limits: &TaintLimits,
+    solve_env: &FnSolveEnv<'_>,
 ) -> FnSummaryResult {
+    let model = solve_env.model;
+    let summaries = solve_env.summaries;
+    let trace_data_map = solve_env.trace_data_map;
+    let file_texts = solve_env.file_texts;
+    let rule_id = solve_env.rule_id;
+    let library_models = solve_env.library_models;
+    let limits = solve_env.limits;
+
     let n = cfg.blocks.len();
     let max_shape_depth = limits.max_shape_depth as usize;
     let max_trace_hops = limits.max_trace_hops as usize;
@@ -1009,9 +1071,7 @@ fn analyze_function_summary(
 
     // Initialize formal parameters with symbolic taint origins.
     let mut entry_env = SymEnv::new();
-    let mut param_idx_map: BTreeMap<octo_core::SymbolId, u32> = BTreeMap::new();
     for (idx, &sym) in cfg.params.iter().enumerate() {
-        param_idx_map.insert(sym, idx as u32);
         let origin = SymOrigin::Param {
             param_idx: idx as u32,
             offsets: Vec::new(),
@@ -1713,26 +1773,29 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.poly_exceeded.push(instr.origin.range);
                         }
 
-                        // Build positional actual-arg shapes aligned with callee's formal params.
-                        let mut actual_shapes: Vec<SymShape> = Vec::new();
-                        let mut actual_lvals: Vec<Option<octo_core::Lval>> = Vec::new();
+                        // Build base positional actual-arg shapes (keyword args are mapped per-target below
+                        // since polymorphic targets may have distinct formal parameter names).
+                        let mut base_actual_shapes: Vec<SymShape> = Vec::new();
+                        let mut base_actual_lvals: Vec<Option<octo_core::Lval>> = Vec::new();
                         let is_ctor_call = site_meta.receiver_binds_self && receiver.is_none();
                         if site_meta.receiver_binds_self {
                             if let Some(rs) = &recv_shape {
-                                actual_shapes.push(rs.clone());
-                                actual_lvals.push(receiver.as_ref().and_then(|r| match &r.kind {
-                                    RvalKind::Var(lv) => Some(lv.clone()),
-                                    _ => None,
-                                }));
+                                base_actual_shapes.push(rs.clone());
+                                base_actual_lvals.push(receiver.as_ref().and_then(
+                                    |r| match &r.kind {
+                                        RvalKind::Var(lv) => Some(lv.clone()),
+                                        _ => None,
+                                    },
+                                ));
                             } else {
                                 // Constructor call `MyClass(arg0, ...)` binds `dst` as `self` (param 0).
-                                actual_shapes.push(SymShape::bot());
-                                actual_lvals.push(dst.clone());
+                                base_actual_shapes.push(SymShape::bot());
+                                base_actual_lvals.push(dst.clone());
                             }
                         }
                         for (i, ash) in arg_shapes.iter().enumerate() {
-                            actual_shapes.push(ash.clone());
-                            actual_lvals.push(match &args[i].kind {
+                            base_actual_shapes.push(ash.clone());
+                            base_actual_lvals.push(match &args[i].kind {
                                 RvalKind::Var(lv) => Some(lv.clone()),
                                 _ => None,
                             });
@@ -1750,10 +1813,33 @@ impl<'a> InterprocTransferCtx<'a> {
                             let Some(tsum) = self.summaries.get(&target_fid) else {
                                 continue;
                             };
+                            let mut actual_shapes = base_actual_shapes.clone();
+                            let mut actual_lvals = base_actual_lvals.clone();
+                            if !kwargs.is_empty() {
+                                let target_meta = self.model.func(target_fid);
+                                for (kwi, (kw_name, _)) in kwargs.iter().enumerate() {
+                                    if let Some(pidx) =
+                                        target_meta.param_names.iter().position(|n| n == kw_name)
+                                    {
+                                        if actual_shapes.len() <= pidx {
+                                            actual_shapes.resize(pidx + 1, SymShape::bot());
+                                            actual_lvals.resize(pidx + 1, None);
+                                        }
+                                        actual_shapes[pidx].join(
+                                            &kwarg_shapes[kwi],
+                                            self.max_shape_depth,
+                                            self.depth_exceeded,
+                                        );
+                                        if let RvalKind::Var(lv) = &kwargs[kwi].1.kind {
+                                            actual_lvals[pidx] = Some(lv.clone());
+                                        }
+                                    }
+                                }
+                            }
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
 
-                            // 1. param -> return
+                            // 1. param -> return (preserving `fields` and `clean_fields`!)
                             for (dst_off, src_paths) in &tsum.param_to_return {
                                 for ap in src_paths {
                                     let Some(ash) = actual_shapes.get(ap.param_idx as usize) else {
@@ -1776,12 +1862,11 @@ impl<'a> InterprocTransferCtx<'a> {
                                         && let Some(cal_steps) =
                                             td.param_ret_traces.get(&(dst_off.clone(), ap.clone()))
                                     {
-                                        let flat = stepped.flatten_all().with_steps(
+                                        stepped = stepped.with_steps(
                                             cal_steps,
                                             self.max_trace_hops,
                                             self.trace_truncated,
                                         );
-                                        stepped = SymShape::from_set(flat);
                                     }
                                     if dst_off.is_empty() {
                                         target_ret.join(

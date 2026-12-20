@@ -592,3 +592,43 @@ fn cross_file_json_and_sarif_are_deterministic_across_worker_counts() {
         assert_eq!(j1.stdout, j4.stdout);
     }
 }
+
+#[test]
+fn keyword_arguments_and_pass_through_field_sensitivity_cross_file() {
+    let dir = TempDir::new("kwargs_fields");
+    let rules = dir.write("rules.yaml", CORE_RULES);
+    dir.write(
+        "helpers.py",
+        r#"
+import os
+def passthrough(obj):
+    return obj
+
+def run_cmd(other, cmd):
+    os.system(cmd)
+"#,
+    );
+    dir.write(
+        "caller.py",
+        r#"
+import os
+from helpers import passthrough, run_cmd
+
+def handle(req):
+    u = get_user_input()
+    req.body = u
+    req.safe = "clean"
+    out = passthrough(req)
+    os.system(out.safe)              # NEGATIVE: field sensitivity preserved across pass-through
+    run_cmd(cmd="safe", other=u)     # NEGATIVE: tainted arg bound to unused kwarg `other`
+    run_cmd(other="ok", cmd=out.body) # POSITIVE: tainted field bound to kwarg `cmd`
+"#,
+    );
+
+    let (code, val) = scan_json(&rules, &dir.0, &[]);
+    assert_eq!(code, Some(1));
+    let findings = val["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["file"], "helpers.py");
+    assert_eq!(findings[0]["rule"], "cmd-injection");
+}

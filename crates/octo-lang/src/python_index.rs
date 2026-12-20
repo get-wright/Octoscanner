@@ -88,6 +88,26 @@ pub enum PyImport {
     },
 }
 
+/// Zero-offset semantic export summary for ADR 0005 Early Cutoff #1.
+///
+/// In-body edits that do not alter imports, `__all__`, module aliases, class
+/// hierarchies, method names, or function signatures compare equal and skip
+/// `ProgramIndex` / `CallGraph` rebuilds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileExportSummary {
+    pub rel_path: String,
+    pub language: LanguageId,
+    /// `(kind_tag, module_or_name, alias_or_empty, level)` — strictly zero byte offsets.
+    pub imports: Vec<(u8, String, String, usize)>,
+    pub all_exports: Option<Vec<String>>,
+    pub has_module_getattr: bool,
+    pub module_aliases: BTreeMap<String, String>,
+    /// `(class_name, base_exprs, sorted_method_names, is_decorated)`
+    pub classes: Vec<(String, Vec<String>, Vec<String>, bool)>,
+    /// `top_func_name -> (param_names, is_decorated, has_closure_mutation)`
+    pub top_funcs: BTreeMap<String, (Vec<String>, bool, bool)>,
+}
+
 /// Lightweight per-file Python export & call-hint summary.
 ///
 /// Extracted before dropping `NormalizedAst` to preserve ADR 0005 batch memory discipline.
@@ -115,6 +135,72 @@ pub struct FileIndexSummary {
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
+impl FileIndexSummary {
+    /// Extracts the zero-offset [`FileExportSummary`] for ADR 0005 Early Cutoff #1.
+    pub fn export_summary(&self) -> FileExportSummary {
+        let imports = self
+            .imports
+            .iter()
+            .map(|imp| match imp {
+                PyImport::Module { module, alias, .. } => {
+                    (0, module.clone(), alias.clone().unwrap_or_default(), 0)
+                }
+                PyImport::From {
+                    level,
+                    module,
+                    name,
+                    alias,
+                    ..
+                } => (
+                    1,
+                    format!("{}:{name}", module.as_deref().unwrap_or("")),
+                    alias.clone().unwrap_or_default(),
+                    *level,
+                ),
+            })
+            .collect();
+        let classes = self
+            .classes
+            .iter()
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    c.bases.clone(),
+                    c.methods.keys().cloned().collect(),
+                    c.is_decorated,
+                )
+            })
+            .collect();
+        let func_by_cid: FxHashMap<CallableId, &PyFuncSummary> =
+            self.funcs.iter().map(|f| (f.callable, f)).collect();
+        let top_funcs = self
+            .top_funcs
+            .iter()
+            .filter_map(|(name, cid)| {
+                let f = func_by_cid.get(cid)?;
+                Some((
+                    name.clone(),
+                    (
+                        f.param_names.clone(),
+                        f.is_decorated,
+                        f.has_closure_mutation,
+                    ),
+                ))
+            })
+            .collect();
+        FileExportSummary {
+            rel_path: self.rel_path.clone(),
+            language: self.language,
+            imports,
+            all_exports: self.all_exports.clone(),
+            has_module_getattr: self.has_module_getattr,
+            module_aliases: self.module_aliases.clone(),
+            classes,
+            top_funcs,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PyClassSummary {
     pub name: String,
@@ -131,6 +217,7 @@ pub struct PyFuncSummary {
     pub class_idx: Option<usize>,
     pub class_name: Option<String>,
     pub param_count: usize,
+    pub param_names: Vec<String>,
     pub is_method: bool,
     pub is_decorated: bool,
     pub is_module: bool,
@@ -177,7 +264,6 @@ pub struct PyCallHint {
     pub receiver_is_self_attr: Option<String>,
     pub receiver_dotted: Option<String>,
     pub method_name: Option<String>,
-    pub arg_count: usize,
 }
 
 /// Normalizes a path string to forward slashes without leading `./` or trailing `/`.
@@ -248,6 +334,7 @@ pub fn extract_file_index_summary(
             class_idx: None,
             class_name: None,
             param_count: 0,
+            param_names: Vec::new(),
             is_method: false,
             is_decorated: false,
             is_module: true,
@@ -264,6 +351,7 @@ pub fn extract_file_index_summary(
     let mut extractor = SummaryExtractor {
         file_id,
         ast,
+        symbols_ref: &cfgs.symbols,
         cfg_by_span: &cfg_by_span,
         cfg_by_id: &cfg_by_id,
         seen_funcs: &mut seen_funcs,
@@ -282,6 +370,11 @@ pub fn extract_file_index_summary(
                 class_idx: None,
                 class_name: None,
                 param_count: cfg.params.len(),
+                param_names: cfg
+                    .params
+                    .iter()
+                    .map(|&sid| cfgs.symbols.symbol(sid).name.clone())
+                    .collect(),
                 is_method: false,
                 is_decorated: false,
                 is_module: cfg.name.is_none(),
@@ -303,6 +396,7 @@ pub fn extract_file_index_summary(
 struct SummaryExtractor<'a> {
     file_id: FileId,
     ast: &'a NormalizedAst,
+    symbols_ref: &'a octo_core::FileSymbols,
     cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
     cfg_by_id: &'a FxHashMap<CallableId, &'a octo_core::FunctionCfg>,
     seen_funcs: &'a mut FxHashSet<CallableId>,
@@ -537,6 +631,14 @@ impl<'a> SummaryExtractor<'a> {
             class_idx: enclosing_class,
             class_name,
             param_count: cfg.map_or(0, |c| c.params.len()),
+            param_names: cfg
+                .map(|c| {
+                    c.params
+                        .iter()
+                        .map(|&sid| self.symbols_ref.symbol(sid).name.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
             is_method,
             is_decorated,
             is_module: false,
@@ -710,8 +812,8 @@ fn extract_cfg_facts(
                     dst,
                     callee,
                     receiver,
-                    args,
-                    kwargs,
+                    args: _,
+                    kwargs: _,
                 } => {
                     let (
                         callee_name,
@@ -776,7 +878,6 @@ fn extract_cfg_facts(
                         receiver_is_self_attr: recv_self_attr,
                         receiver_dotted,
                         method_name,
-                        arg_count: args.len() + kwargs.len(),
                     });
                 }
                 IlInstrKind::Assign { dst, src } => {
@@ -1123,6 +1224,7 @@ pub fn build_program_model_from_summaries(
                 qualified_name,
                 class_name: f.class_name.clone(),
                 param_count: f.param_count,
+                param_names: f.param_names.clone(),
                 is_method: f.is_method,
                 is_decorated: f.is_decorated,
                 is_module: f.is_module,
@@ -1336,22 +1438,22 @@ pub fn build_program_model_from_summaries(
             }
 
             // Resolve every call site in this callable.
+            let call_ctx = CallResolveCtx {
+                file: s.file_id,
+                current_class,
+                nested_map,
+                local_imports: &local_imports_map,
+                var_classes: &var_classes,
+                classes: &classes,
+                mro_memo: &mro_memo,
+                project_method_names: &project_method_names,
+                closure_mutating: &func_has_closure_mutation,
+                max_poly,
+            };
             for call in &f.calls {
                 let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
-                let (resolution, receiver_binds_self) = resolve_call_site(
-                    s.file_id,
-                    call,
-                    current_class,
-                    nested_map,
-                    &local_imports_map,
-                    &var_classes,
-                    &classes,
-                    &mro_memo,
-                    &project_method_names,
-                    &func_has_closure_mutation,
-                    max_poly,
-                    &mut resolver,
-                );
+                let (resolution, receiver_binds_self) =
+                    resolve_call_site(&call_ctx, call, &mut resolver);
                 model.call_graph.insert_site(
                     site_key,
                     CallSiteMeta {
@@ -1409,21 +1511,121 @@ fn build_local_import_map(imports: &[PyImport]) -> BTreeMap<String, ModuleBindin
     map
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_call_site(
+struct CallResolveCtx<'a> {
     file: FileId,
-    call: &PyCallHint,
     current_class: Option<ClassId>,
-    nested_map: Option<&BTreeMap<String, FuncId>>,
-    local_imports: &BTreeMap<String, ModuleBinding>,
-    var_classes: &FxHashMap<SymbolId, BTreeSet<ClassId>>,
-    classes: &[GlobalClassInfo],
-    mro_memo: &FxHashMap<ClassId, Option<Vec<ClassId>>>,
-    project_method_names: &FxHashSet<String>,
-    closure_mutating: &FxHashSet<FuncId>,
+    nested_map: Option<&'a BTreeMap<String, FuncId>>,
+    local_imports: &'a BTreeMap<String, ModuleBinding>,
+    var_classes: &'a FxHashMap<SymbolId, BTreeSet<ClassId>>,
+    classes: &'a [GlobalClassInfo],
+    mro_memo: &'a FxHashMap<ClassId, Option<Vec<ClassId>>>,
+    project_method_names: &'a FxHashSet<String>,
+    closure_mutating: &'a FxHashSet<FuncId>,
     max_poly: usize,
+}
+
+fn is_python_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "bytes"
+            | "bytearray"
+            | "complex"
+            | "list"
+            | "dict"
+            | "set"
+            | "frozenset"
+            | "tuple"
+            | "range"
+            | "enumerate"
+            | "zip"
+            | "map"
+            | "filter"
+            | "sorted"
+            | "reversed"
+            | "sum"
+            | "min"
+            | "max"
+            | "abs"
+            | "round"
+            | "divmod"
+            | "pow"
+            | "isinstance"
+            | "issubclass"
+            | "type"
+            | "id"
+            | "hash"
+            | "repr"
+            | "format"
+            | "print"
+            | "open"
+            | "super"
+            | "object"
+            | "any"
+            | "all"
+            | "iter"
+            | "next"
+            | "hasattr"
+            | "callable"
+            | "chr"
+            | "ord"
+            | "hex"
+            | "oct"
+            | "bin"
+            | "slice"
+            | "memoryview"
+            | "input"
+            | "staticmethod"
+            | "classmethod"
+            | "property"
+            | "vars"
+            | "dir"
+    )
+}
+
+fn checked_method_resolution(
+    ctx: &CallResolveCtx<'_>,
+    call_span: ByteSpan,
+    mfid: FuncId,
+    receiver_binds_self: bool,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
+    if ctx.closure_mutating.contains(&mfid) {
+        resolver.incomplete.insert(IncompleteSiteKey::new(
+            ctx.file,
+            call_span,
+            IncompleteCode::UnsupportedLanguageConstruct,
+            None,
+        ));
+        (
+            CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+            false,
+        )
+    } else {
+        (CallResolution::Resolved(vec![mfid]), receiver_binds_self)
+    }
+}
+
+fn resolve_call_site(
+    ctx: &CallResolveCtx<'_>,
+    call: &PyCallHint,
+    resolver: &mut PyResolver<'_>,
+) -> (CallResolution, bool) {
+    let file = ctx.file;
+    let current_class = ctx.current_class;
+    let nested_map = ctx.nested_map;
+    let local_imports = ctx.local_imports;
+    let var_classes = ctx.var_classes;
+    let classes = ctx.classes;
+    let mro_memo = ctx.mro_memo;
+    let project_method_names = ctx.project_method_names;
+    let closure_mutating = ctx.closure_mutating;
+    let max_poly = ctx.max_poly;
+
     if call.is_dynamic {
         resolver.incomplete.insert(IncompleteSiteKey::new(
             file,
@@ -1450,7 +1652,7 @@ fn resolve_call_site(
         );
     };
 
-    // Reflection builtins: `getattr`, `setattr`, `__import__`, `eval`, `exec`.
+    // Reflection builtins: `getattr`, `setattr`, `__import__`.
     if matches!(callee_name, "getattr" | "setattr" | "__import__") {
         resolver.incomplete.insert(IncompleteSiteKey::new(
             file,
@@ -1473,35 +1675,14 @@ fn resolve_call_site(
         if let Some(nm) = nested_map
             && let Some(&nfid) = nm.get(callee_name)
         {
-            if closure_mutating.contains(&nfid) {
-                resolver.incomplete.insert(IncompleteSiteKey::new(
-                    file,
-                    call.origin.range,
-                    IncompleteCode::UnsupportedLanguageConstruct,
-                    None,
-                ));
-                return (
-                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                    false,
-                );
-            }
-            return (CallResolution::Resolved(vec![nfid]), false);
+            return checked_method_resolution(ctx, call.origin.range, nfid, false, resolver);
         }
         if let Some(entity) =
             resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
         {
-            return entity_to_call_resolution(
-                entity,
-                file,
-                call.origin.range,
-                classes,
-                mro_memo,
-                closure_mutating,
-                false,
-                resolver,
-            );
+            return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
         }
-        // Check if it's an `importlib.*` or external call (unknown builtin / stdlib).
+        // Check if it's an `importlib.*` reflection call.
         if is_importlib_ref(file, callee_name, local_imports, resolver) {
             resolver.incomplete.insert(IncompleteSiteKey::new(
                 file,
@@ -1513,6 +1694,21 @@ fn resolve_call_site(
                 CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
                 false,
             );
+        }
+        // ADR 0002: explicitly imported symbol that failed to resolve emits PrecisionTierGap
+        // (skip known Python builtins and unimported external helpers).
+        let is_imported = local_imports.contains_key(callee_name)
+            || resolver
+                .file_bindings
+                .get(&file)
+                .is_some_and(|m| m.contains_key(callee_name));
+        if is_imported && !is_python_builtin(callee_name) {
+            resolver.incomplete.insert(IncompleteSiteKey::new(
+                file,
+                call.origin.range,
+                IncompleteCode::UnsupportedLanguageConstruct,
+                None,
+            ));
         }
         return (
             CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
@@ -1528,7 +1724,7 @@ fn resolve_call_site(
     {
         for &base_cid in mro.iter().skip(1) {
             if let Some(&mfid) = classes[base_cid.0].methods.get(mname) {
-                return (CallResolution::Resolved(vec![mfid]), true);
+                return checked_method_resolution(ctx, call.origin.range, mfid, true, resolver);
             }
         }
     }
@@ -1536,16 +1732,7 @@ fn resolve_call_site(
     // 3. Direct constructor-chained call `MyClass().method(...)` or module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
     if let Some(entity) = resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
     {
-        return entity_to_call_resolution(
-            entity,
-            file,
-            call.origin.range,
-            classes,
-            mro_memo,
-            closure_mutating,
-            false,
-            resolver,
-        );
+        return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
     }
 
     // Check `importlib.import_module(...)`.
@@ -1570,7 +1757,7 @@ fn resolve_call_site(
         resolver.resolve_dotted_in_file(file, recv_dotted, Some(local_imports), 0)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
-            return (CallResolution::Resolved(vec![mfid]), false);
+            return checked_method_resolution(ctx, call.origin.range, mfid, false, resolver);
         }
         resolver.incomplete.insert(IncompleteSiteKey::new(
             file,
@@ -1590,7 +1777,7 @@ fn resolve_call_site(
             resolver.resolve_dotted_in_file(file, recv_dotted, Some(local_imports), 0)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
-            return (CallResolution::Resolved(vec![mfid]), true);
+            return checked_method_resolution(ctx, call.origin.range, mfid, true, resolver);
         }
         resolver.incomplete.insert(IncompleteSiteKey::new(
             file,
@@ -1612,11 +1799,28 @@ fn resolve_call_site(
             && !cids.is_empty()
         {
             let mut targets: Vec<FuncId> = Vec::new();
+            let mut saw_closure_mut = false;
             for &cid in cids {
-                if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo)
-                    && !targets.contains(&mfid)
-                {
-                    targets.push(mfid);
+                if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
+                    if closure_mutating.contains(&mfid) {
+                        saw_closure_mut = true;
+                    } else if !targets.contains(&mfid) {
+                        targets.push(mfid);
+                    }
+                }
+            }
+            if saw_closure_mut {
+                resolver.incomplete.insert(IncompleteSiteKey::new(
+                    file,
+                    call.origin.range,
+                    IncompleteCode::UnsupportedLanguageConstruct,
+                    None,
+                ));
+                if targets.is_empty() {
+                    return (
+                        CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                        false,
+                    );
                 }
             }
             targets.sort_unstable();
@@ -1660,44 +1864,27 @@ fn resolve_call_site(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn entity_to_call_resolution(
+    ctx: &CallResolveCtx<'_>,
     entity: ResolvedEntity,
-    caller_file: FileId,
     call_span: ByteSpan,
-    classes: &[GlobalClassInfo],
-    mro_memo: &FxHashMap<ClassId, Option<Vec<ClassId>>>,
-    closure_mutating: &FxHashSet<FuncId>,
     receiver_binds_self: bool,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
     match entity {
         ResolvedEntity::Func(fid) => {
-            if closure_mutating.contains(&fid) {
-                resolver.incomplete.insert(IncompleteSiteKey::new(
-                    caller_file,
-                    call_span,
-                    IncompleteCode::UnsupportedLanguageConstruct,
-                    None,
-                ));
-                (
-                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                    false,
-                )
-            } else {
-                (CallResolution::Resolved(vec![fid]), receiver_binds_self)
-            }
+            checked_method_resolution(ctx, call_span, fid, receiver_binds_self, resolver)
         }
         ResolvedEntity::Class(cid) => {
-            if let Some(init_fid) = lookup_method_mro(cid, "__init__", classes, mro_memo) {
-                (CallResolution::Resolved(vec![init_fid]), true)
+            if let Some(init_fid) = lookup_method_mro(cid, "__init__", ctx.classes, ctx.mro_memo) {
+                checked_method_resolution(ctx, call_span, init_fid, true, resolver)
             } else {
                 (CallResolution::Resolved(Vec::new()), false)
             }
         }
         ResolvedEntity::ModuleGetAttr | ResolvedEntity::DynamicReflection => {
             resolver.incomplete.insert(IncompleteSiteKey::new(
-                caller_file,
+                ctx.file,
                 call_span,
                 IncompleteCode::DynamicDispatchOrReflection,
                 None,
@@ -1709,7 +1896,7 @@ fn entity_to_call_resolution(
         }
         ResolvedEntity::Module(_) => {
             resolver.incomplete.insert(IncompleteSiteKey::new(
-                caller_file,
+                ctx.file,
                 call_span,
                 IncompleteCode::DynamicDispatchOrReflection,
                 None,
@@ -2200,7 +2387,37 @@ fn resolve_python_roots(
     if files_by_path.keys().any(|p| p.starts_with("src/")) {
         add_root("src".to_string());
     }
-    add_root(String::new());
+    drop(add_root);
+    // Non-`__init__.py` ancestor root heuristic: if a subdirectory holds Python files and does NOT
+    // contain `__init__.py` itself (and is not already under a confirmed heuristic root), its
+    // directory may act as an import root (e.g., `services/app.py` imported as `import app`).
+    let mut non_pkg_ancestors: BTreeSet<String> = BTreeSet::new();
+    for dir in &candidate_dirs {
+        if dir.is_empty() {
+            continue;
+        }
+        let covered_by_explicit_heuristic = roots
+            .iter()
+            .any(|r| !r.is_empty() && (dir == r || dir.starts_with(&format!("{r}/"))));
+        if covered_by_explicit_heuristic {
+            continue;
+        }
+        let init_path = format!("{dir}/__init__.py");
+        let parent_has_init = dir
+            .rsplit_once('/')
+            .is_some_and(|(p, _)| files_by_path.contains_key(&format!("{p}/__init__.py")));
+        if !files_by_path.contains_key(&init_path) && !parent_has_init {
+            non_pkg_ancestors.insert(dir.clone());
+        }
+    }
+    if !roots.iter().any(String::is_empty) {
+        roots.push(String::new());
+    }
+    for anc in non_pkg_ancestors {
+        if !roots.contains(&anc) {
+            roots.push(anc);
+        }
+    }
     roots
 }
 

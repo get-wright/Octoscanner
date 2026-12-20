@@ -169,3 +169,84 @@ dynmod.magic()
             .all(|i| i.code.class() == octo_core::IncompleteClass::PrecisionTierGap)
     );
 }
+
+#[test]
+fn file_export_summary_is_zero_offset_for_adr_0005_early_cutoff() {
+    let t1: Arc<str> = Arc::from("def greet(name):\n    return name\n");
+    let t2: Arc<str> =
+        Arc::from("\n\n\n# comment\n\ndef greet(name):\n    x = name\n    return x\n");
+    let l1 = parse_and_lower_file(FileId(0), LanguageId::Python, t1);
+    let l2 = parse_and_lower_file(FileId(0), LanguageId::Python, t2);
+    let c1 = lower_file_to_cfgs(&l1.ast, FileId(0));
+    let c2 = lower_file_to_cfgs(&l2.ast, FileId(0));
+    let s1 = octo_lang::extract_file_index_summary(FileId(0), "a.py", &l1.ast, &c1);
+    let s2 = octo_lang::extract_file_index_summary(FileId(0), "a.py", &l2.ast, &c2);
+    assert_eq!(s1.export_summary(), s2.export_summary());
+}
+
+#[test]
+fn imported_missing_symbol_emits_precision_gap_while_builtins_and_closure_methods_are_honest() {
+    let f0: Arc<str> = Arc::from(
+        r#"
+from missing_mod import missing_fn
+def caller(x):
+    n = len(x)
+    missing_fn(x)
+    return n
+"#,
+    );
+    let f1: Arc<str> = Arc::from(
+        r#"
+count = 0
+class Mut:
+    def bump(self):
+        global count
+        count = 1
+def use_mut():
+    m = Mut()
+    m.bump()
+"#,
+    );
+    let l0 = parse_and_lower_file(FileId(0), LanguageId::Python, f0);
+    let l1 = parse_and_lower_file(FileId(1), LanguageId::Python, f1);
+    let c0 = lower_file_to_cfgs(&l0.ast, FileId(0));
+    let c1 = lower_file_to_cfgs(&l1.ast, FileId(1));
+    let inputs = vec![
+        IndexedFileInput {
+            file_id: FileId(0),
+            rel_path: "missing.py",
+            language: LanguageId::Python,
+            ast: &l0.ast,
+            cfgs: &c0,
+        },
+        IndexedFileInput {
+            file_id: FileId(1),
+            rel_path: "mut_method.py",
+            language: LanguageId::Python,
+            ast: &l1.ast,
+            cfgs: &c1,
+        },
+    ];
+    let mut probe = RecordingProbe::new([]);
+    let model = build_program_model(&inputs, &PythonIndexConfig::default(), &mut probe);
+
+    // `missing_fn(x)` must emit UnsupportedLanguageConstruct.
+    assert!(
+        model
+            .incomplete
+            .iter()
+            .any(|i| i.file == FileId(0) && i.code == IncompleteCode::UnsupportedLanguageConstruct)
+    );
+    // `m.bump()` (method with `global` mutation) must resolve to Unresolved.
+    let bump_fid = model
+        .funcs
+        .iter()
+        .find(|f| f.name.as_deref() == Some("bump"))
+        .unwrap()
+        .id;
+    assert!(
+        !model.call_graph.sites.values().any(
+            |m| matches!(&m.resolution, CallResolution::Resolved(ts) if ts.contains(&bump_fid))
+        )
+    );
+}

@@ -3,6 +3,7 @@
 //! `tree_sitter::Tree`, `Node<'tree>`, `TreeCursor<'tree>`, and grammar `u16` IDs
 //! never leave this crate.
 
+mod index;
 mod parser_pool;
 mod python_cfg;
 mod python_index;
@@ -17,9 +18,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+pub use index::{LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter};
 pub use python_index::{
-    FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig, build_program_model,
-    build_program_model_from_summaries, extract_file_index_summary, normalize_rel_path,
+    FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
+    build_program_model, build_program_model_from_summaries, extract_file_index_summary,
+    normalize_rel_path,
 };
 pub use python_lower::LoweredFile;
 

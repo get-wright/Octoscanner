@@ -24,6 +24,7 @@ fn func_meta(id: u32, file: u32, callable: u32, name: &str, params: usize) -> Fu
         qualified_name: Some(name.to_string()),
         class_name: None,
         param_count: params,
+        param_names: (0..params).map(|i| format!("p{i}")).collect(),
         is_method: false,
         is_decorated: false,
         is_module: false,
@@ -1088,4 +1089,260 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
     assert!(codes.contains(&IncompleteCode::ShapeDepthBudgetExceeded));
     assert!(codes.contains(&IncompleteCode::PolymorphicTargetBudgetExceeded));
     assert!(codes.contains(&IncompleteCode::TraceHopBudgetExceeded));
+}
+
+#[test]
+fn pass_through_call_preserves_field_sensitivity() {
+    // f0: id(p0) { return p0 }
+    // f1: caller() { req.body = src(); req.safe = "ok"; out = id(req); sink(out.body); sink(out.safe); }
+    let f_id = mk_cfg(
+        0,
+        0,
+        "id",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 10, 12, vec![])),
+        (0, 20),
+    );
+    let f_caller = mk_cfg(
+        1,
+        0,
+        "caller",
+        vec![],
+        vec![
+            instr(
+                0,
+                1,
+                0,
+                5,
+                IlInstrKind::Call {
+                    dst: Some(Lval::temp(TempId(0), None, orig(1, 0, 5))),
+                    callee: CallTarget::Direct {
+                        name: "src".into(),
+                        origin_ast: None,
+                        origin: orig(1, 0, 3),
+                    },
+                    receiver: None,
+                    args: vec![],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                1,
+                1,
+                6,
+                18,
+                IlInstrKind::Assign {
+                    dst: Lval {
+                        base: VarBase::Local(SymbolId(0)),
+                        offsets: vec![LvalOffset::Field("body".into())],
+                        origin_ast: None,
+                        origin: orig(1, 6, 14),
+                    },
+                    src: Rval::new(
+                        None,
+                        orig(1, 0, 5),
+                        RvalKind::Var(Lval::temp(TempId(0), None, orig(1, 0, 5))),
+                    ),
+                },
+            ),
+            instr(
+                2,
+                1,
+                20,
+                32,
+                IlInstrKind::Assign {
+                    dst: Lval {
+                        base: VarBase::Local(SymbolId(0)),
+                        offsets: vec![LvalOffset::Field("safe".into())],
+                        origin_ast: None,
+                        origin: orig(1, 20, 28),
+                    },
+                    src: Rval::new(None, orig(1, 30, 32), RvalKind::Literal),
+                },
+            ),
+            instr(
+                3,
+                1,
+                35,
+                42,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(1), None, orig(1, 35, 42))),
+                    callee: CallTarget::Direct {
+                        name: "id".into(),
+                        origin_ast: None,
+                        origin: orig(1, 35, 37),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(0, 1, 38, 41, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                4,
+                1,
+                45,
+                59,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 45, 49),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(1, 1, 50, 58, vec![LvalOffset::Field("body".into())])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                5,
+                1,
+                60,
+                74,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 60, 64),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(1, 1, 65, 73, vec![LvalOffset::Field("safe".into())])],
+                    kwargs: vec![],
+                },
+            ),
+        ],
+        None,
+        (0, 80),
+    );
+    let mut cg = CallGraph::new();
+    cg.insert_site(
+        CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(3)),
+        CallSiteMeta {
+            caller: FuncId(1),
+            resolution: CallResolution::Resolved(vec![FuncId(0)]),
+            receiver_binds_self: false,
+            origin: orig(1, 35, 42),
+        },
+    );
+    let model = ProgramModel {
+        funcs: vec![func_meta(0, 0, 0, "id", 1), func_meta(1, 1, 0, "caller", 0)],
+        call_graph: cg,
+        ..ProgramModel::default()
+    };
+    let cfgs = BTreeMap::from([(FuncId(0), &f_id), (FuncId(1), &f_caller)]);
+    let specs_f1 = vec![
+        spec(0, TaintClauseKind::Source, true, 0, 5),
+        spec(0, TaintClauseKind::Sink, true, 45, 59),
+        spec(0, TaintClauseKind::Sink, true, 60, 74),
+    ];
+    let out = solve_taint_rule(
+        &model,
+        &cfgs,
+        &BTreeMap::from([(FileId(1), specs_f1.as_slice())]),
+        &BTreeMap::from([(FileId(0), ""), (FileId(1), "")]),
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    );
+    let sinks: Vec<ByteSpan> = out.findings.iter().map(|f| f.sink_span).collect();
+    assert_eq!(sinks, vec![ByteSpan::new(45, 59)]);
+}
+
+#[test]
+fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
+    // f0: walk(p0) { if cond: return p0; else: r = walk(p0.next); return r }
+    let bb0 = BasicBlock {
+        id: BasicBlockId(0),
+        instrs: vec![],
+        terminator: Terminator::Branch {
+            cond: Rval::new(None, orig(0, 0, 1), RvalKind::Literal),
+            then_bb: BasicBlockId(1),
+            else_bb: BasicBlockId(2),
+        },
+    };
+    let bb1 = BasicBlock {
+        id: BasicBlockId(1),
+        instrs: vec![],
+        terminator: Terminator::Return(Some(var_rv(0, 0, 2, 4, vec![]))),
+    };
+    let bb2 = BasicBlock {
+        id: BasicBlockId(2),
+        instrs: vec![instr(
+            0,
+            0,
+            5,
+            18,
+            IlInstrKind::Call {
+                dst: Some(Lval::local(SymbolId(1), None, orig(0, 5, 18))),
+                callee: CallTarget::Direct {
+                    name: "walk".into(),
+                    origin_ast: None,
+                    origin: orig(0, 5, 9),
+                },
+                receiver: None,
+                args: vec![var_rv(0, 0, 10, 17, vec![LvalOffset::Field("next".into())])],
+                kwargs: vec![],
+            },
+        )],
+        terminator: Terminator::Return(Some(var_rv(1, 0, 20, 21, vec![]))),
+    };
+    let bb3 = BasicBlock {
+        id: BasicBlockId(3),
+        instrs: vec![],
+        terminator: Terminator::Return(None),
+    };
+    let f_walk = FunctionCfg {
+        callable: CallableId(0),
+        file: FileId(0),
+        name: Some("walk".into()),
+        origin: orig(0, 0, 30),
+        params: vec![SymbolId(0)],
+        entry: BasicBlockId(0),
+        exit: BasicBlockId(3),
+        blocks: vec![bb0, bb1, bb2, bb3],
+        edges: vec![
+            (BasicBlockId(0), BasicBlockId(1), EdgeKind::BranchTrue),
+            (BasicBlockId(0), BasicBlockId(2), EdgeKind::BranchFalse),
+            (BasicBlockId(1), BasicBlockId(3), EdgeKind::Normal),
+            (BasicBlockId(2), BasicBlockId(3), EdgeKind::Normal),
+        ],
+        temp_count: 4,
+        live_out: Vec::new(),
+    };
+    let mut cg = CallGraph::new();
+    cg.insert_site(
+        CallSiteKey::new(FileId(0), CallableId(0), IlNodeId(0)),
+        CallSiteMeta {
+            caller: FuncId(0),
+            resolution: CallResolution::Resolved(vec![FuncId(0)]),
+            receiver_binds_self: false,
+            origin: orig(0, 5, 18),
+        },
+    );
+    let model = ProgramModel {
+        funcs: vec![func_meta(0, 0, 0, "walk", 1)],
+        call_graph: cg,
+        ..ProgramModel::default()
+    };
+    let limits = TaintLimits {
+        max_cfg_iters: 100,
+        max_scc_rounds: 16,
+        max_shape_depth: 3,
+        max_polymorphic_targets: 32,
+        max_trace_hops: 32,
+    };
+    let out = solve_taint_rule(
+        &model,
+        &BTreeMap::from([(FuncId(0), &f_walk)]),
+        &BTreeMap::new(),
+        &BTreeMap::from([(FileId(0), "")]),
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &limits,
+    );
+    let codes: Vec<IncompleteCode> = out.incomplete.iter().map(|i| i.code).collect();
+    assert!(codes.contains(&IncompleteCode::ShapeDepthBudgetExceeded));
+    assert!(!codes.contains(&IncompleteCode::SccFixpointBudgetExceeded));
 }

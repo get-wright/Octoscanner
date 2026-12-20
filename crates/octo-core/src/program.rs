@@ -73,6 +73,8 @@ pub struct FuncMeta {
     pub qualified_name: Option<String>,
     pub class_name: Option<String>,
     pub param_count: usize,
+    /// Formal parameter names in positional order (for keyword-argument binding).
+    pub param_names: Vec<String>,
     pub is_method: bool,
     pub is_decorated: bool,
     pub is_module: bool,

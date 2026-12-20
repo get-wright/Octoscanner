@@ -555,3 +555,114 @@ fn sarif_2_1_0_maps_rules_results_codeflows_and_completeness_notifications() {
         0
     );
 }
+
+#[test]
+fn cross_file_dedup_is_arrival_order_independent_and_preserves_distinct_sources() {
+    let ReportMaps {
+        file_paths,
+        file_texts,
+        rule_names,
+    } = maps();
+
+    let s1_long = RawFinding {
+        rule_id: RuleId(0),
+        rule_name: "r-alpha".to_string(),
+        severity: Severity::Error,
+        message: "m".to_string(),
+        file: FileId(1),
+        rel_path: "b.py".to_string(),
+        span: ByteSpan::new(0, 5),
+        trace: vec![
+            RawTraceStep {
+                kind: TraceStepKind::Source,
+                file: FileId(0),
+                rel_path: "a.py".to_string(),
+                span: ByteSpan::new(0, 5),
+                message: "src1".to_string(),
+            },
+            RawTraceStep {
+                kind: TraceStepKind::Call,
+                file: FileId(0),
+                rel_path: "a.py".to_string(),
+                span: ByteSpan::new(6, 12),
+                message: "mid".to_string(),
+            },
+            RawTraceStep {
+                kind: TraceStepKind::Sink,
+                file: FileId(1),
+                rel_path: "b.py".to_string(),
+                span: ByteSpan::new(0, 5),
+                message: "sink".to_string(),
+            },
+        ],
+    };
+    let s1_short = RawFinding {
+        trace: vec![
+            RawTraceStep {
+                kind: TraceStepKind::Source,
+                file: FileId(0),
+                rel_path: "a.py".to_string(),
+                span: ByteSpan::new(0, 5),
+                message: "src1".to_string(),
+            },
+            RawTraceStep {
+                kind: TraceStepKind::Sink,
+                file: FileId(1),
+                rel_path: "b.py".to_string(),
+                span: ByteSpan::new(0, 5),
+                message: "sink".to_string(),
+            },
+        ],
+        ..s1_long.clone()
+    };
+    let s2 = RawFinding {
+        trace: vec![
+            RawTraceStep {
+                kind: TraceStepKind::Source,
+                file: FileId(0),
+                rel_path: "a.py".to_string(),
+                span: ByteSpan::new(8, 14),
+                message: "src2".to_string(),
+            },
+            RawTraceStep {
+                kind: TraceStepKind::Call,
+                file: FileId(0),
+                rel_path: "a.py".to_string(),
+                span: ByteSpan::new(8, 14),
+                message: "hop2".to_string(),
+            },
+            RawTraceStep {
+                kind: TraceStepKind::Sink,
+                file: FileId(1),
+                rel_path: "b.py".to_string(),
+                span: ByteSpan::new(0, 5),
+                message: "sink".to_string(),
+            },
+        ],
+        ..s1_long.clone()
+    };
+
+    let r1 = build_scan_report(
+        sample_header(),
+        vec![s2.clone(), s1_long.clone(), s1_short.clone()],
+        vec![],
+        &file_paths,
+        &file_texts,
+        &rule_names,
+    );
+    let r2 = build_scan_report(
+        sample_header(),
+        vec![s1_short, s1_long, s2],
+        vec![],
+        &file_paths,
+        &file_texts,
+        &rule_names,
+    );
+    assert_eq!(r1, r2);
+    // Two distinct `(rule, source_site, sink_site)` pairs remain distinct findings.
+    assert_eq!(r1.findings.len(), 2);
+    // Duplicate `(r-alpha, a.py:0..5, b.py:0..5)` retained the shortest trace (2 hops).
+    assert_eq!(r1.findings[0].trace.len(), 2);
+    // Second source retains its intermediate `hop2` step.
+    assert_eq!(r1.findings[1].trace.len(), 3);
+}
