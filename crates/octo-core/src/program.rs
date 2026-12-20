@@ -1,0 +1,145 @@
+//! Immutable cross-file program model seam between `octo-lang` (`ProgramIndex`)
+//! and `octo-taint` (`TaintSolver`) per ADR 0002 and ADR 0004.
+
+use crate::completeness::{IncompleteCode, IncompleteSiteKey};
+use crate::ids::{CallableId, FileId, FuncId, IlNodeId};
+use crate::span::OriginSpan;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Abstract file-existence probe injected into `ProgramIndex` so incremental watch
+/// mode and tests can record `probed_missing_paths` without coupling to OS I/O.
+pub trait PathExistenceProbe {
+    /// Returns whether the normalized forward-slash path (relative to scan root) exists.
+    fn exists(&mut self, path: &str) -> bool;
+}
+
+/// Unique project-wide identifier for a call instruction inside a file's CFG.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct CallSiteKey {
+    pub file: FileId,
+    pub callable: CallableId,
+    pub instr: IlNodeId,
+}
+
+impl CallSiteKey {
+    pub const fn new(file: FileId, callable: CallableId, instr: IlNodeId) -> Self {
+        Self {
+            file,
+            callable,
+            instr,
+        }
+    }
+}
+
+/// Resolution result for a single call site inside [`CallGraph`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallResolution {
+    /// Direct resolution to one or more statically known targets (e.g., direct call or single MRO method).
+    Resolved(Vec<FuncId>),
+    /// Multi-target resolution joined with may-taint semantics (e.g., ambiguous local receiver classes,
+    /// structural interfaces, virtual overrides).
+    PolymorphicMayTaint(Vec<FuncId>),
+    /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
+    Unresolved(IncompleteCode),
+}
+
+impl CallResolution {
+    /// Returns all resolved target [`FuncId`]s (empty for `Unresolved`).
+    pub fn targets(&self) -> &[FuncId] {
+        match self {
+            Self::Resolved(ts) | Self::PolymorphicMayTaint(ts) => ts.as_slice(),
+            Self::Unresolved(_) => &[],
+        }
+    }
+}
+
+/// Metadata attached to a resolved call site inside [`CallGraph`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallSiteMeta {
+    pub caller: FuncId,
+    pub resolution: CallResolution,
+    /// When `true`, the call site's `receiver` expression binds to formal parameter `0` (`self`).
+    pub receiver_binds_self: bool,
+    pub origin: OriginSpan,
+}
+
+/// Project-wide callable metadata stored inside [`ProgramModel`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuncMeta {
+    pub id: FuncId,
+    pub file: FileId,
+    pub callable: CallableId,
+    pub name: Option<String>,
+    pub qualified_name: Option<String>,
+    pub class_name: Option<String>,
+    pub param_count: usize,
+    pub is_method: bool,
+    pub is_decorated: bool,
+    pub is_module: bool,
+    pub origin: OriginSpan,
+}
+
+/// Immutable multi-target call graph over [`FuncId`]s.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CallGraph {
+    pub sites: BTreeMap<CallSiteKey, CallSiteMeta>,
+    pub caller_callees: BTreeMap<FuncId, Vec<FuncId>>,
+}
+
+impl CallGraph {
+    /// Creates an empty call graph.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a resolved call site and updates deterministic callee adjacency.
+    pub fn insert_site(&mut self, key: CallSiteKey, meta: CallSiteMeta) {
+        let callees = self.caller_callees.entry(meta.caller).or_default();
+        for &target in meta.resolution.targets() {
+            if !callees.contains(&target) {
+                callees.push(target);
+            }
+        }
+        callees.sort_unstable();
+        self.sites.insert(key, meta);
+    }
+
+    /// Returns metadata and resolution for `key`.
+    #[inline]
+    pub fn site(&self, key: &CallSiteKey) -> Option<&CallSiteMeta> {
+        self.sites.get(key)
+    }
+
+    /// Returns sorted, deduplicated callees reachable from `func`.
+    pub fn callees_of(&self, func: FuncId) -> &[FuncId] {
+        self.caller_callees.get(&func).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Immutable output of `octo-lang`'s `ProgramIndex`, consumed by `octo-taint`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProgramModel {
+    pub funcs: Vec<FuncMeta>,
+    pub local_to_func: BTreeMap<(FileId, CallableId), FuncId>,
+    pub call_graph: CallGraph,
+    /// Normalized paths probed during module resolution that did not exist.
+    pub probed_missing_paths: BTreeSet<String>,
+    /// Source roots selected during module resolution (explicit or heuristic).
+    pub resolved_roots: Vec<String>,
+    /// Site-deduplicated completeness diagnostics produced during indexing.
+    pub incomplete: Vec<IncompleteSiteKey>,
+}
+
+impl ProgramModel {
+    /// Returns metadata for a project-wide [`FuncId`].
+    #[inline]
+    pub fn func(&self, id: FuncId) -> &FuncMeta {
+        &self.funcs[id.0 as usize]
+    }
+
+    /// Looks up the project-wide [`FuncId`] for a file-local `(FileId, CallableId)`.
+    #[inline]
+    pub fn func_id(&self, file: FileId, callable: CallableId) -> Option<FuncId> {
+        self.local_to_func.get(&(file, callable)).copied()
+    }
+}

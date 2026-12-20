@@ -232,23 +232,59 @@ pub fn build_scan_report(
         let key = (raw.rule_id, raw.file, raw.span);
         if let Some(&existing_idx) = seen_findings.get(&key) {
             let existing = &mut findings[existing_idx];
-            // When multiple distinct taint sources reach the same `(rule, file, sink_span)`,
-            // keep one canonical finding and preserve every distinct source origin in `trace`.
+            // When multiple findings hit the same `(rule, file, sink_span)`:
+            // - If they share the same source origin, retain the shortest trace.
+            // - If they have distinct source origins, keep one canonical finding and
+            //   preserve every distinct source origin in `trace` (preserving chronological
+            //   order for cross-file traces).
             if !trace.is_empty() {
-                for step in trace {
-                    if matches!(
-                        step.kind,
-                        TraceStepKind::Source | TraceStepKind::Propagation
-                    ) && !existing.trace.iter().any(|s| {
-                        s.kind == step.kind
-                            && s.file == step.file
-                            && s.start_byte == step.start_byte
-                            && s.end_byte == step.end_byte
-                    }) {
-                        existing.trace.push(step);
+                let is_cross_file = existing.trace.iter().any(|s| s.file != existing.file)
+                    || trace.iter().any(|s| s.file != existing.file);
+                let new_sources: Vec<TraceStep> = trace
+                    .iter()
+                    .filter(|s| s.kind == TraceStepKind::Source)
+                    .cloned()
+                    .collect();
+                let all_sources_seen = !new_sources.is_empty()
+                    && new_sources.iter().all(|ns| {
+                        existing.trace.iter().any(|es| {
+                            es.kind == TraceStepKind::Source
+                                && es.file == ns.file
+                                && es.start_byte == ns.start_byte
+                                && es.end_byte == ns.end_byte
+                        })
+                    });
+                if all_sources_seen {
+                    if trace.len() < existing.trace.len() {
+                        existing.trace = trace;
                     }
+                } else if is_cross_file {
+                    for ns in new_sources {
+                        if !existing.trace.iter().any(|es| {
+                            es.kind == TraceStepKind::Source
+                                && es.file == ns.file
+                                && es.start_byte == ns.start_byte
+                                && es.end_byte == ns.end_byte
+                        }) {
+                            existing.trace.insert(0, ns);
+                        }
+                    }
+                } else {
+                    for step in trace {
+                        if matches!(
+                            step.kind,
+                            TraceStepKind::Source | TraceStepKind::Propagation
+                        ) && !existing.trace.iter().any(|s| {
+                            s.kind == step.kind
+                                && s.file == step.file
+                                && s.start_byte == step.start_byte
+                                && s.end_byte == step.end_byte
+                        }) {
+                            existing.trace.push(step);
+                        }
+                    }
+                    sort_trace_steps(&mut existing.trace);
                 }
-                sort_trace_steps(&mut existing.trace);
             }
             continue;
         }
@@ -379,16 +415,29 @@ pub fn render_human(
             f.file, f.start_line, f.start_col, f.severity, f.rule, f.message
         )?;
         if !f.trace.is_empty() {
+            let is_cross_file = f.trace.iter().any(|s| s.file != f.file);
             writeln!(out, "  trace:")?;
             for step in &f.trace {
-                writeln!(
-                    out,
-                    "    {} at {}:{} — {}",
-                    step.kind.as_str(),
-                    step.start_line,
-                    step.start_col,
-                    step.message
-                )?;
+                if is_cross_file {
+                    writeln!(
+                        out,
+                        "    {} at {}:{}:{} — {}",
+                        step.kind.as_str(),
+                        step.file,
+                        step.start_line,
+                        step.start_col,
+                        step.message
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "    {} at {}:{} — {}",
+                        step.kind.as_str(),
+                        step.start_line,
+                        step.start_col,
+                        step.message
+                    )?;
+                }
             }
         }
     }

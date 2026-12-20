@@ -1,0 +1,1091 @@
+//! Parser-free unit tests at `octo-taint`'s interprocedural interface.
+
+use octo_core::{
+    BasicBlock, BasicBlockId, ByteSpan, CallGraph, CallResolution, CallSiteKey, CallSiteMeta,
+    CallTarget, CallableId, EdgeKind, FileId, FuncId, FuncMeta, FunctionCfg, IlInstr, IlInstrKind,
+    IlNodeId, IncompleteCode, Lval, LvalOffset, OriginSpan, ProgramModel, RawSpecMatch, RuleId,
+    Rval, RvalKind, SymbolId, TaintClauseKind, TempId, Terminator, VarBase,
+};
+use octo_taint::{
+    AccessPath, LibraryModelCatalog, TaintLimits, compute_tarjan_sccs, solve_taint_rule,
+};
+use std::collections::BTreeMap;
+
+fn orig(file: u32, start: u32, end: u32) -> OriginSpan {
+    OriginSpan::direct(FileId(file), ByteSpan::new(start, end))
+}
+
+fn func_meta(id: u32, file: u32, callable: u32, name: &str, params: usize) -> FuncMeta {
+    FuncMeta {
+        id: FuncId(id),
+        file: FileId(file),
+        callable: CallableId(callable),
+        name: Some(name.to_string()),
+        qualified_name: Some(name.to_string()),
+        class_name: None,
+        param_count: params,
+        is_method: false,
+        is_decorated: false,
+        is_module: false,
+        origin: orig(file, 0, 100),
+    }
+}
+
+fn instr(id: u32, file: u32, start: u32, end: u32, kind: IlInstrKind) -> IlInstr {
+    IlInstr {
+        id: IlNodeId(id),
+        origin_ast: None,
+        origin: orig(file, start, end),
+        is_statement_step: true,
+        is_synthetic: false,
+        kind,
+    }
+}
+
+fn mk_cfg(
+    file: u32,
+    callable: u32,
+    name: &str,
+    params: Vec<u32>,
+    instrs: Vec<IlInstr>,
+    ret: Option<Rval>,
+    span: (u32, u32),
+) -> FunctionCfg {
+    let bb0 = BasicBlock {
+        id: BasicBlockId(0),
+        instrs,
+        terminator: Terminator::Return(ret),
+    };
+    let bb1 = BasicBlock {
+        id: BasicBlockId(1),
+        instrs: Vec::new(),
+        terminator: Terminator::Return(None),
+    };
+    FunctionCfg {
+        callable: CallableId(callable),
+        file: FileId(file),
+        name: Some(name.to_string()),
+        origin: orig(file, span.0, span.1),
+        params: params.into_iter().map(SymbolId).collect(),
+        entry: BasicBlockId(0),
+        exit: BasicBlockId(1),
+        blocks: vec![bb0, bb1],
+        edges: vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)],
+        temp_count: 16,
+        live_out: Vec::new(),
+    }
+}
+
+fn spec(rule: u32, role: TaintClauseKind, exact: bool, start: u32, end: u32) -> RawSpecMatch {
+    let sp = ByteSpan::new(start, end);
+    RawSpecMatch {
+        rule_id: RuleId(rule),
+        role,
+        exact,
+        ast_node: octo_core::AstNodeId(start),
+        match_span: sp,
+        focus: None,
+        report_span: sp,
+    }
+}
+
+fn var_rv(sym: u32, file: u32, start: u32, end: u32, offsets: Vec<LvalOffset>) -> Rval {
+    Rval::new(
+        None,
+        orig(file, start, end),
+        RvalKind::Var(Lval {
+            base: VarBase::Local(SymbolId(sym)),
+            offsets,
+            origin_ast: None,
+            origin: orig(file, start, end),
+        }),
+    )
+}
+
+#[test]
+fn context_sensitivity_does_not_poison_clean_call() {
+    // f0: id(p0) { return p0 }
+    // f1: caller() { a = src(); b = id(a); sink(b); c = "ok"; d = id(c); sink(d); }
+    let f_id = mk_cfg(
+        0,
+        0,
+        "id",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 10, 12, vec![])),
+        (0, 20),
+    );
+    let f_caller = mk_cfg(
+        1,
+        0,
+        "caller",
+        vec![],
+        vec![
+            instr(
+                0,
+                1,
+                0,
+                5,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(0), None, orig(1, 0, 5))),
+                    callee: CallTarget::Direct {
+                        name: "src".into(),
+                        origin_ast: None,
+                        origin: orig(1, 0, 3),
+                    },
+                    receiver: None,
+                    args: vec![],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                1,
+                1,
+                10,
+                15,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(1), None, orig(1, 10, 15))),
+                    callee: CallTarget::Direct {
+                        name: "id".into(),
+                        origin_ast: None,
+                        origin: orig(1, 10, 12),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(0, 1, 13, 14, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                2,
+                1,
+                20,
+                27,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 20, 24),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(1, 1, 25, 26, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                3,
+                1,
+                30,
+                35,
+                IlInstrKind::Assign {
+                    dst: Lval::local(SymbolId(2), None, orig(1, 30, 31)),
+                    src: Rval::new(None, orig(1, 32, 35), RvalKind::Literal),
+                },
+            ),
+            instr(
+                4,
+                1,
+                40,
+                45,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(3), None, orig(1, 40, 45))),
+                    callee: CallTarget::Direct {
+                        name: "id".into(),
+                        origin_ast: None,
+                        origin: orig(1, 40, 42),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(2, 1, 43, 44, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                5,
+                1,
+                50,
+                57,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 50, 54),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(3, 1, 55, 56, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+        ],
+        None,
+        (0, 80),
+    );
+
+    let mut cg = CallGraph::new();
+    cg.insert_site(
+        CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(1)),
+        CallSiteMeta {
+            caller: FuncId(1),
+            resolution: CallResolution::Resolved(vec![FuncId(0)]),
+            receiver_binds_self: false,
+            origin: orig(1, 10, 15),
+        },
+    );
+    cg.insert_site(
+        CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(4)),
+        CallSiteMeta {
+            caller: FuncId(1),
+            resolution: CallResolution::Resolved(vec![FuncId(0)]),
+            receiver_binds_self: false,
+            origin: orig(1, 40, 45),
+        },
+    );
+    let model = ProgramModel {
+        funcs: vec![func_meta(0, 0, 0, "id", 1), func_meta(1, 1, 0, "caller", 0)],
+        call_graph: cg,
+        ..ProgramModel::default()
+    };
+    let cfgs = BTreeMap::from([(FuncId(0), &f_id), (FuncId(1), &f_caller)]);
+    let specs_f1 = vec![
+        spec(0, TaintClauseKind::Source, true, 0, 5),
+        spec(0, TaintClauseKind::Sink, true, 20, 27),
+        spec(0, TaintClauseKind::Sink, true, 50, 57),
+    ];
+    let raw_specs = BTreeMap::from([(FileId(1), specs_f1.as_slice())]);
+    let texts = BTreeMap::from([
+        (FileId(0), "def id(x): return x"),
+        (
+            FileId(1),
+            "src()     id(a)     sink(b)   c=0   id(c)     sink(d)   ",
+        ),
+    ]);
+
+    let out = solve_taint_rule(
+        &model,
+        &cfgs,
+        &raw_specs,
+        &texts,
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    );
+    assert_eq!(out.findings.len(), 1);
+    assert_eq!(out.findings[0].sink_span, ByteSpan::new(20, 27));
+    assert_eq!(out.summaries[&FuncId(0)].param_to_return.len(), 1);
+    assert!(out.incomplete.is_empty());
+}
+
+#[test]
+fn field_sensitivity_and_receiver_mutation_across_calls() {
+    // f0: get_body(r) { return r.body }
+    // f1: set_data(o, v) { o.data = v }
+    // f2: caller() { req.body = src(); a = get_body(req); sink(a); set_data(out, src()); sink(out.data); sink(out.safe); }
+    let f_get_body = mk_cfg(
+        0,
+        0,
+        "get_body",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 10, 16, vec![LvalOffset::Field("body".into())])),
+        (0, 20),
+    );
+    let f_set_data = mk_cfg(
+        0,
+        1,
+        "set_data",
+        vec![0, 1],
+        vec![instr(
+            0,
+            0,
+            30,
+            40,
+            IlInstrKind::Assign {
+                dst: Lval {
+                    base: VarBase::Local(SymbolId(0)),
+                    offsets: vec![LvalOffset::Field("data".into())],
+                    origin_ast: None,
+                    origin: orig(0, 30, 36),
+                },
+                src: var_rv(1, 0, 39, 40, vec![]),
+            },
+        )],
+        None,
+        (25, 45),
+    );
+    let f_caller = mk_cfg(
+        1,
+        0,
+        "caller",
+        vec![],
+        vec![
+            instr(
+                0,
+                1,
+                0,
+                5,
+                IlInstrKind::Call {
+                    dst: Some(Lval::temp(TempId(0), None, orig(1, 0, 5))),
+                    callee: CallTarget::Direct {
+                        name: "src".into(),
+                        origin_ast: None,
+                        origin: orig(1, 0, 3),
+                    },
+                    receiver: None,
+                    args: vec![],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                1,
+                1,
+                6,
+                15,
+                IlInstrKind::Assign {
+                    dst: Lval {
+                        base: VarBase::Local(SymbolId(0)),
+                        offsets: vec![LvalOffset::Field("body".into())],
+                        origin_ast: None,
+                        origin: orig(1, 6, 14),
+                    },
+                    src: Rval::new(
+                        None,
+                        orig(1, 0, 5),
+                        RvalKind::Var(Lval::temp(TempId(0), None, orig(1, 0, 5))),
+                    ),
+                },
+            ),
+            // get_body(req) -> a
+            instr(
+                2,
+                1,
+                20,
+                33,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(1), None, orig(1, 20, 33))),
+                    callee: CallTarget::Direct {
+                        name: "get_body".into(),
+                        origin_ast: None,
+                        origin: orig(1, 20, 28),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(0, 1, 29, 32, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                3,
+                1,
+                35,
+                42,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 35, 39),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(1, 1, 40, 41, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            // set_data(out, src())
+            instr(
+                4,
+                1,
+                45,
+                60,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "set_data".into(),
+                        origin_ast: None,
+                        origin: orig(1, 45, 53),
+                    },
+                    receiver: None,
+                    args: vec![
+                        var_rv(2, 1, 54, 57, vec![]),
+                        Rval::new(
+                            None,
+                            orig(1, 0, 5),
+                            RvalKind::Var(Lval::temp(TempId(0), None, orig(1, 0, 5))),
+                        ),
+                    ],
+                    kwargs: vec![],
+                },
+            ),
+            // sink(out.data) -> HIT
+            instr(
+                5,
+                1,
+                65,
+                79,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 65, 69),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(2, 1, 70, 78, vec![LvalOffset::Field("data".into())])],
+                    kwargs: vec![],
+                },
+            ),
+            // sink(out.safe) -> CLEAN
+            instr(
+                6,
+                1,
+                80,
+                94,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 80, 84),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(2, 1, 85, 93, vec![LvalOffset::Field("safe".into())])],
+                    kwargs: vec![],
+                },
+            ),
+        ],
+        None,
+        (0, 100),
+    );
+
+    let mut cg = CallGraph::new();
+    cg.insert_site(
+        CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(2)),
+        CallSiteMeta {
+            caller: FuncId(2),
+            resolution: CallResolution::Resolved(vec![FuncId(0)]),
+            receiver_binds_self: false,
+            origin: orig(1, 20, 33),
+        },
+    );
+    cg.insert_site(
+        CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(4)),
+        CallSiteMeta {
+            caller: FuncId(2),
+            resolution: CallResolution::Resolved(vec![FuncId(1)]),
+            receiver_binds_self: false,
+            origin: orig(1, 45, 60),
+        },
+    );
+    let model = ProgramModel {
+        funcs: vec![
+            func_meta(0, 0, 0, "get_body", 1),
+            func_meta(1, 0, 1, "set_data", 2),
+            func_meta(2, 1, 0, "caller", 0),
+        ],
+        call_graph: cg,
+        ..ProgramModel::default()
+    };
+    let cfgs = BTreeMap::from([
+        (FuncId(0), &f_get_body),
+        (FuncId(1), &f_set_data),
+        (FuncId(2), &f_caller),
+    ]);
+    let specs_f1 = vec![
+        spec(0, TaintClauseKind::Source, true, 0, 5),
+        spec(0, TaintClauseKind::Sink, true, 35, 42),
+        spec(0, TaintClauseKind::Sink, true, 65, 79),
+        spec(0, TaintClauseKind::Sink, true, 80, 94),
+    ];
+    let raw_specs = BTreeMap::from([(FileId(1), specs_f1.as_slice())]);
+    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), "")]);
+
+    let out = solve_taint_rule(
+        &model,
+        &cfgs,
+        &raw_specs,
+        &texts,
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    );
+    let sinks: Vec<ByteSpan> = out.findings.iter().map(|f| f.sink_span).collect();
+    assert_eq!(sinks, vec![ByteSpan::new(35, 42), ByteSpan::new(65, 79)]);
+    assert!(
+        out.summaries[&FuncId(1)]
+            .param_to_param_mutation
+            .contains_key(&AccessPath::new(0, vec![LvalOffset::Field("data".into())]))
+    );
+}
+
+#[test]
+fn cross_file_sanitization_and_polymorphic_may_taint() {
+    // f0: safe_clean(x) { y = sanitize(x); return y }
+    // f1: tainted_id(x) { return x }
+    // f2: caller() { s = src(); c = safe_clean(s); sink(c); p = poly(s); sink(p); }
+    let f_clean = mk_cfg(
+        0,
+        0,
+        "safe_clean",
+        vec![0],
+        vec![instr(
+            0,
+            0,
+            10,
+            21,
+            IlInstrKind::Call {
+                dst: Some(Lval::local(SymbolId(1), None, orig(0, 10, 21))),
+                callee: CallTarget::Direct {
+                    name: "sanitize".into(),
+                    origin_ast: None,
+                    origin: orig(0, 10, 18),
+                },
+                receiver: None,
+                args: vec![var_rv(0, 0, 19, 20, vec![])],
+                kwargs: vec![],
+            },
+        )],
+        Some(var_rv(1, 0, 25, 26, vec![])),
+        (0, 30),
+    );
+    let f_tainted = mk_cfg(
+        1,
+        0,
+        "tainted_id",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 1, 10, 11, vec![])),
+        (0, 20),
+    );
+    let f_caller = mk_cfg(
+        2,
+        0,
+        "caller",
+        vec![],
+        vec![
+            instr(
+                0,
+                2,
+                0,
+                5,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(0), None, orig(2, 0, 5))),
+                    callee: CallTarget::Direct {
+                        name: "src".into(),
+                        origin_ast: None,
+                        origin: orig(2, 0, 3),
+                    },
+                    receiver: None,
+                    args: vec![],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                1,
+                2,
+                10,
+                23,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(1), None, orig(2, 10, 23))),
+                    callee: CallTarget::Direct {
+                        name: "safe_clean".into(),
+                        origin_ast: None,
+                        origin: orig(2, 10, 20),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(0, 2, 21, 22, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                2,
+                2,
+                25,
+                32,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(2, 25, 29),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(1, 2, 30, 31, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                3,
+                2,
+                40,
+                47,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(2), None, orig(2, 40, 47))),
+                    callee: CallTarget::Direct {
+                        name: "poly".into(),
+                        origin_ast: None,
+                        origin: orig(2, 40, 44),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(0, 2, 45, 46, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                4,
+                2,
+                50,
+                57,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(2, 50, 54),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(2, 2, 55, 56, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+        ],
+        None,
+        (0, 60),
+    );
+
+    let mut cg = CallGraph::new();
+    cg.insert_site(
+        CallSiteKey::new(FileId(2), CallableId(0), IlNodeId(1)),
+        CallSiteMeta {
+            caller: FuncId(2),
+            resolution: CallResolution::Resolved(vec![FuncId(0)]),
+            receiver_binds_self: false,
+            origin: orig(2, 10, 23),
+        },
+    );
+    cg.insert_site(
+        CallSiteKey::new(FileId(2), CallableId(0), IlNodeId(3)),
+        CallSiteMeta {
+            caller: FuncId(2),
+            resolution: CallResolution::PolymorphicMayTaint(vec![FuncId(0), FuncId(1)]),
+            receiver_binds_self: false,
+            origin: orig(2, 40, 47),
+        },
+    );
+    let model = ProgramModel {
+        funcs: vec![
+            func_meta(0, 0, 0, "safe_clean", 1),
+            func_meta(1, 1, 0, "tainted_id", 1),
+            func_meta(2, 2, 0, "caller", 0),
+        ],
+        call_graph: cg,
+        ..ProgramModel::default()
+    };
+    let cfgs = BTreeMap::from([
+        (FuncId(0), &f_clean),
+        (FuncId(1), &f_tainted),
+        (FuncId(2), &f_caller),
+    ]);
+    let specs_f0 = vec![spec(0, TaintClauseKind::Sanitizer, true, 10, 21)];
+    let specs_f2 = vec![
+        spec(0, TaintClauseKind::Source, true, 0, 5),
+        spec(0, TaintClauseKind::Sink, true, 25, 32),
+        spec(0, TaintClauseKind::Sink, true, 50, 57),
+    ];
+    let raw_specs = BTreeMap::from([
+        (FileId(0), specs_f0.as_slice()),
+        (FileId(2), specs_f2.as_slice()),
+    ]);
+    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), ""), (FileId(2), "")]);
+
+    let out = solve_taint_rule(
+        &model,
+        &cfgs,
+        &raw_specs,
+        &texts,
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    );
+    assert!(out.summaries[&FuncId(0)].is_empty());
+    // safe_clean(s) -> CLEAN; poly(s) joining [safe_clean, tainted_id] -> TAINTED!
+    assert_eq!(out.findings.len(), 1);
+    assert_eq!(out.findings[0].sink_span, ByteSpan::new(50, 57));
+}
+
+#[test]
+fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
+    // Mutual recursion: a(x) -> b(x); b(x) -> c(x); c(x) -> a(x) | return x
+    let f_a = mk_cfg(
+        0,
+        0,
+        "a",
+        vec![0],
+        vec![instr(
+            0,
+            0,
+            5,
+            9,
+            IlInstrKind::Call {
+                dst: Some(Lval::local(SymbolId(1), None, orig(0, 5, 9))),
+                callee: CallTarget::Direct {
+                    name: "b".into(),
+                    origin_ast: None,
+                    origin: orig(0, 5, 6),
+                },
+                receiver: None,
+                args: vec![var_rv(0, 0, 7, 8, vec![])],
+                kwargs: vec![],
+            },
+        )],
+        Some(var_rv(1, 0, 12, 13, vec![])),
+        (0, 20),
+    );
+    let f_b = mk_cfg(
+        1,
+        0,
+        "b",
+        vec![0],
+        vec![instr(
+            0,
+            1,
+            5,
+            9,
+            IlInstrKind::Call {
+                dst: Some(Lval::local(SymbolId(1), None, orig(1, 5, 9))),
+                callee: CallTarget::Direct {
+                    name: "c".into(),
+                    origin_ast: None,
+                    origin: orig(1, 5, 6),
+                },
+                receiver: None,
+                args: vec![var_rv(0, 1, 7, 8, vec![])],
+                kwargs: vec![],
+            },
+        )],
+        Some(var_rv(1, 1, 12, 13, vec![])),
+        (0, 20),
+    );
+    let f_c = mk_cfg(
+        2,
+        0,
+        "c",
+        vec![0],
+        vec![instr(
+            0,
+            2,
+            5,
+            9,
+            IlInstrKind::Call {
+                dst: Some(Lval::local(SymbolId(1), None, orig(2, 5, 9))),
+                callee: CallTarget::Direct {
+                    name: "a".into(),
+                    origin_ast: None,
+                    origin: orig(2, 5, 6),
+                },
+                receiver: None,
+                args: vec![var_rv(0, 2, 7, 8, vec![])],
+                kwargs: vec![],
+            },
+        )],
+        Some(var_rv(0, 2, 12, 13, vec![])),
+        (0, 20),
+    );
+
+    let mut cg = CallGraph::new();
+    cg.insert_site(
+        CallSiteKey::new(FileId(0), CallableId(0), IlNodeId(0)),
+        CallSiteMeta {
+            caller: FuncId(0),
+            resolution: CallResolution::Resolved(vec![FuncId(1)]),
+            receiver_binds_self: false,
+            origin: orig(0, 5, 9),
+        },
+    );
+    cg.insert_site(
+        CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(0)),
+        CallSiteMeta {
+            caller: FuncId(1),
+            resolution: CallResolution::Resolved(vec![FuncId(2)]),
+            receiver_binds_self: false,
+            origin: orig(1, 5, 9),
+        },
+    );
+    cg.insert_site(
+        CallSiteKey::new(FileId(2), CallableId(0), IlNodeId(0)),
+        CallSiteMeta {
+            caller: FuncId(2),
+            resolution: CallResolution::Resolved(vec![FuncId(0)]),
+            receiver_binds_self: false,
+            origin: orig(2, 5, 9),
+        },
+    );
+    let model = ProgramModel {
+        funcs: vec![
+            func_meta(0, 0, 0, "a", 1),
+            func_meta(1, 1, 0, "b", 1),
+            func_meta(2, 2, 0, "c", 1),
+        ],
+        call_graph: cg,
+        ..ProgramModel::default()
+    };
+    let sccs = compute_tarjan_sccs(&model);
+    assert_eq!(sccs, vec![vec![FuncId(0), FuncId(1), FuncId(2)]]);
+
+    let cfgs = BTreeMap::from([(FuncId(0), &f_a), (FuncId(1), &f_b), (FuncId(2), &f_c)]);
+    let raw_specs = BTreeMap::new();
+    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), ""), (FileId(2), "")]);
+
+    let ok = solve_taint_rule(
+        &model,
+        &cfgs,
+        &raw_specs,
+        &texts,
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    );
+    assert!(ok.incomplete.is_empty());
+    for fid in [FuncId(0), FuncId(1), FuncId(2)] {
+        assert!(ok.summaries[&fid].param_to_return.contains_key(&vec![]));
+    }
+
+    // Forced `max_scc_rounds: 1` emits SccFixpointBudgetExceeded while retaining discovered summaries.
+    let tight = TaintLimits {
+        max_scc_rounds: 1,
+        ..TaintLimits::default()
+    };
+    let exhausted = solve_taint_rule(
+        &model,
+        &cfgs,
+        &raw_specs,
+        &texts,
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &tight,
+    );
+    assert!(
+        exhausted
+            .incomplete
+            .iter()
+            .any(|k| k.code == IncompleteCode::SccFixpointBudgetExceeded)
+    );
+    assert!(
+        exhausted.summaries[&FuncId(2)]
+            .param_to_return
+            .contains_key(&vec![])
+    );
+}
+
+#[test]
+fn function_summary_is_span_decoupled_for_adr_0005_early_cutoff() {
+    let f1 = mk_cfg(
+        0,
+        0,
+        "id",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 10, 11, vec![])),
+        (0, 20),
+    );
+    let f2 = mk_cfg(
+        0,
+        0,
+        "id",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 250, 251, vec![])),
+        (200, 300),
+    );
+    let m1 = ProgramModel {
+        funcs: vec![func_meta(0, 0, 0, "id", 1)],
+        ..ProgramModel::default()
+    };
+    let m2 = ProgramModel {
+        funcs: vec![FuncMeta {
+            origin: orig(0, 200, 300),
+            ..func_meta(0, 0, 0, "id", 1)
+        }],
+        ..ProgramModel::default()
+    };
+    let o1 = solve_taint_rule(
+        &m1,
+        &BTreeMap::from([(FuncId(0), &f1)]),
+        &BTreeMap::new(),
+        &BTreeMap::from([(FileId(0), "")]),
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    );
+    let o2 = solve_taint_rule(
+        &m2,
+        &BTreeMap::from([(FuncId(0), &f2)]),
+        &BTreeMap::new(),
+        &BTreeMap::from([(FileId(0), "")]),
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    );
+    assert_eq!(o1.summaries[&FuncId(0)], o2.summaries[&FuncId(0)]);
+}
+
+#[test]
+fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
+    // 3 polymorphic callees with max_polymorphic_targets = 2.
+    let f_t1 = mk_cfg(
+        0,
+        0,
+        "t1",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 0, 1, vec![])),
+        (0, 5),
+    );
+    let f_t2 = mk_cfg(
+        0,
+        1,
+        "t2",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 0, 1, vec![])),
+        (6, 10),
+    );
+    let f_t3 = mk_cfg(
+        0,
+        2,
+        "t3",
+        vec![0],
+        vec![],
+        Some(var_rv(0, 0, 0, 1, vec![])),
+        (11, 15),
+    );
+    let f_caller = mk_cfg(
+        1,
+        0,
+        "caller",
+        vec![],
+        vec![
+            instr(
+                0,
+                1,
+                0,
+                5,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(0), None, orig(1, 0, 5))),
+                    callee: CallTarget::Direct {
+                        name: "src".into(),
+                        origin_ast: None,
+                        origin: orig(1, 0, 3),
+                    },
+                    receiver: None,
+                    args: vec![],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                1,
+                1,
+                10,
+                18,
+                IlInstrKind::Assign {
+                    dst: Lval {
+                        base: VarBase::Local(SymbolId(1)),
+                        offsets: vec![
+                            LvalOffset::Field("a".into()),
+                            LvalOffset::Field("b".into()),
+                            LvalOffset::Field("c".into()),
+                        ],
+                        origin_ast: None,
+                        origin: orig(1, 10, 18),
+                    },
+                    src: var_rv(0, 1, 0, 5, vec![]),
+                },
+            ),
+            instr(
+                2,
+                1,
+                20,
+                28,
+                IlInstrKind::Call {
+                    dst: Some(Lval::local(SymbolId(2), None, orig(1, 20, 28))),
+                    callee: CallTarget::Direct {
+                        name: "poly".into(),
+                        origin_ast: None,
+                        origin: orig(1, 20, 24),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(1, 1, 25, 27, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+            instr(
+                3,
+                1,
+                30,
+                37,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: "sink".into(),
+                        origin_ast: None,
+                        origin: orig(1, 30, 34),
+                    },
+                    receiver: None,
+                    args: vec![var_rv(2, 1, 35, 36, vec![])],
+                    kwargs: vec![],
+                },
+            ),
+        ],
+        None,
+        (0, 50),
+    );
+    let mut cg = CallGraph::new();
+    cg.insert_site(
+        CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(2)),
+        CallSiteMeta {
+            caller: FuncId(3),
+            resolution: CallResolution::PolymorphicMayTaint(vec![FuncId(0), FuncId(1), FuncId(2)]),
+            receiver_binds_self: false,
+            origin: orig(1, 20, 28),
+        },
+    );
+    let model = ProgramModel {
+        funcs: vec![
+            func_meta(0, 0, 0, "t1", 1),
+            func_meta(1, 0, 1, "t2", 1),
+            func_meta(2, 0, 2, "t3", 1),
+            func_meta(3, 1, 0, "caller", 0),
+        ],
+        call_graph: cg,
+        ..ProgramModel::default()
+    };
+    let cfgs = BTreeMap::from([
+        (FuncId(0), &f_t1),
+        (FuncId(1), &f_t2),
+        (FuncId(2), &f_t3),
+        (FuncId(3), &f_caller),
+    ]);
+    let specs_f1 = vec![
+        spec(0, TaintClauseKind::Source, true, 0, 5),
+        spec(0, TaintClauseKind::Sink, true, 30, 37),
+    ];
+    let limits = TaintLimits {
+        max_cfg_iters: 100,
+        max_scc_rounds: 16,
+        max_shape_depth: 1,
+        max_polymorphic_targets: 2,
+        max_trace_hops: 2,
+    };
+    let out = solve_taint_rule(
+        &model,
+        &cfgs,
+        &BTreeMap::from([(FileId(1), specs_f1.as_slice())]),
+        &BTreeMap::from([(FileId(0), ""), (FileId(1), "")]),
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &limits,
+    );
+    assert_eq!(out.findings.len(), 1);
+    assert!(out.findings[0].trace.len() <= 2);
+    let codes: Vec<IncompleteCode> = out.incomplete.iter().map(|i| i.code).collect();
+    assert!(codes.contains(&IncompleteCode::ShapeDepthBudgetExceeded));
+    assert!(codes.contains(&IncompleteCode::PolymorphicTargetBudgetExceeded));
+    assert!(codes.contains(&IncompleteCode::TraceHopBudgetExceeded));
+}

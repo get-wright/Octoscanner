@@ -46,11 +46,16 @@ pub enum IncompleteCode {
     SyntaxNodeBudgetExceeded,
     MatchStateBudgetExceeded,
     LocalFixpointBudgetExceeded,
+    SccFixpointBudgetExceeded,
+    ShapeDepthBudgetExceeded,
+    PolymorphicTargetBudgetExceeded,
+    TraceHopBudgetExceeded,
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
     UnsupportedLanguageConstruct,
     DynamicDispatchOrReflection,
+    DecoratorIndirection,
 }
 
 impl IncompleteCode {
@@ -64,11 +69,15 @@ impl IncompleteCode {
             | Self::SyntaxNodeBudgetExceeded
             | Self::MatchStateBudgetExceeded
             | Self::LocalFixpointBudgetExceeded
+            | Self::SccFixpointBudgetExceeded
+            | Self::ShapeDepthBudgetExceeded
+            | Self::PolymorphicTargetBudgetExceeded
+            | Self::TraceHopBudgetExceeded
             | Self::FileTimeoutExceeded
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
-            Self::UnsupportedLanguageConstruct | Self::DynamicDispatchOrReflection => {
-                IncompleteClass::PrecisionTierGap
-            }
+            Self::UnsupportedLanguageConstruct
+            | Self::DynamicDispatchOrReflection
+            | Self::DecoratorIndirection => IncompleteClass::PrecisionTierGap,
             Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
         }
     }
@@ -82,11 +91,16 @@ impl IncompleteCode {
             Self::SyntaxNodeBudgetExceeded => "SYNTAX_NODE_BUDGET_EXCEEDED",
             Self::MatchStateBudgetExceeded => "MATCH_STATE_BUDGET_EXCEEDED",
             Self::LocalFixpointBudgetExceeded => "LOCAL_FIXPOINT_BUDGET_EXCEEDED",
+            Self::SccFixpointBudgetExceeded => "SCC_FIXPOINT_BUDGET_EXCEEDED",
+            Self::ShapeDepthBudgetExceeded => "SHAPE_DEPTH_BUDGET_EXCEEDED",
+            Self::PolymorphicTargetBudgetExceeded => "POLYMORPHIC_TARGET_BUDGET_EXCEEDED",
+            Self::TraceHopBudgetExceeded => "TRACE_HOP_BUDGET_EXCEEDED",
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
+            Self::DecoratorIndirection => "DECORATOR_INDIRECTION",
         }
     }
 
@@ -101,6 +115,10 @@ impl IncompleteCode {
             Self::LocalFixpointBudgetExceeded => {
                 "intraprocedural taint CFG iteration budget exceeded"
             }
+            Self::SccFixpointBudgetExceeded => "interprocedural SCC round budget exceeded",
+            Self::ShapeDepthBudgetExceeded => "taint shape depth limit exceeded (folded)",
+            Self::PolymorphicTargetBudgetExceeded => "polymorphic call target limit exceeded",
+            Self::TraceHopBudgetExceeded => "taint trace hop limit exceeded",
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
@@ -108,6 +126,7 @@ impl IncompleteCode {
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"
             }
+            Self::DecoratorIndirection => "decorated function indirection outside precision tier",
         }
     }
 }

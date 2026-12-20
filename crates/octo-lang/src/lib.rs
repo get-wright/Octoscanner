@@ -5,6 +5,7 @@
 
 mod parser_pool;
 mod python_cfg;
+mod python_index;
 mod python_lower;
 mod python_pattern;
 
@@ -16,6 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+pub use python_index::{
+    FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig, build_program_model,
+    build_program_model_from_summaries, extract_file_index_summary, normalize_rel_path,
+};
 pub use python_lower::LoweredFile;
 
 /// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.

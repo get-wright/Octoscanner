@@ -3,11 +3,16 @@
 //! This crate depends **only** on `octo-core` (ADR 0004).
 
 mod bind;
+mod interproc;
 mod models;
 mod shape;
 mod solver;
 
 pub use bind::{BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs};
+pub use interproc::{
+    AccessPath, FunctionSummary, InterprocFinding, InterprocOutput, compute_tarjan_sccs,
+    solve_taint_rule,
+};
 pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;
 pub use shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};

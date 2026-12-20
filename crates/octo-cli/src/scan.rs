@@ -2,15 +2,18 @@ use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use octo_core::{
-    ByteSpan, FileId, IncompleteCode, IncompleteCollector, IncompleteSiteKey, LanguageId,
-    RawFinding, RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, build_scan_report,
-    classify_exit_code, render_human, render_json, render_sarif,
+    ByteSpan, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode, IncompleteCollector,
+    IncompleteSiteKey, LanguageId, RawFinding, RawSpecMatch, RawTraceStep, ReportHeader,
+    RuleDescriptor, RuleId, RuleMode, build_scan_report, classify_exit_code, render_human,
+    render_json, render_sarif,
 };
 use octo_lang::{
-    LanguageRegistry, ParseLimits, lower_file_to_cfgs, parse_and_lower_file_with_limits,
+    FileIndexSummary, FsPathProbe, LanguageRegistry, ParseLimits, PythonIndexConfig,
+    build_program_model_from_summaries, extract_file_index_summary, lower_file_to_cfgs,
+    normalize_rel_path, parse_and_lower_file_with_limits,
 };
 use octo_match::{CompiledRuleSet, MatchLimits, match_file_with_control};
-use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint};
+use octo_taint::{LibraryModelCatalog, TaintLimits, solve_taint_rule};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +51,11 @@ pub struct ScanConfig {
     pub max_syntax_nodes: u32,
     pub max_match_states: u64,
     pub max_cfg_iters: u32,
+    pub python_roots: Vec<PathBuf>,
+    pub max_scc_rounds: u32,
+    pub max_shape_depth: u32,
+    pub max_polymorphic_targets: u32,
+    pub max_trace_hops: u32,
     pub file_timeout: f64,
     pub timeout: Option<f64>,
 }
@@ -63,12 +71,22 @@ struct TargetFile {
 struct DiscoveryOutput {
     targets: Vec<TargetFile>,
     skipped_paths: Vec<String>,
+    probe_root: PathBuf,
+}
+
+struct TaintFileData {
+    file_id: FileId,
+    text: Arc<str>,
+    cfgs: FileCfgs,
+    summary: FileIndexSummary,
+    raw_specs: Vec<RawSpecMatch>,
 }
 
 struct WorkerResult {
     findings: Vec<RawFinding>,
     incomplete: IncompleteCollector,
     finding_texts: Vec<(FileId, Arc<str>)>,
+    taint_files: Vec<TaintFileData>,
     cancelled: bool,
 }
 
@@ -78,6 +96,7 @@ impl WorkerResult {
             findings: Vec::new(),
             incomplete: IncompleteCollector::new(),
             finding_texts: Vec::new(),
+            taint_files: Vec::new(),
             cancelled: false,
         }
     }
@@ -86,6 +105,7 @@ impl WorkerResult {
         self.findings.extend(other.findings);
         self.incomplete.merge(other.incomplete);
         self.finding_texts.extend(other.finding_texts);
+        self.taint_files.extend(other.taint_files);
         self.cancelled |= other.cancelled;
         self
     }
@@ -275,6 +295,22 @@ pub fn run_scan(
         eprintln!("error: --max-cfg-iters must be at least 1");
         return ExitCode::from(2);
     }
+    if config.max_scc_rounds == 0 {
+        eprintln!("error: --max-scc-rounds must be at least 1");
+        return ExitCode::from(2);
+    }
+    if config.max_shape_depth == 0 {
+        eprintln!("error: --max-shape-depth must be at least 1");
+        return ExitCode::from(2);
+    }
+    if config.max_polymorphic_targets == 0 {
+        eprintln!("error: --max-polymorphic-targets must be at least 1");
+        return ExitCode::from(2);
+    }
+    if config.max_trace_hops == 0 {
+        eprintln!("error: --max-trace-hops must be at least 1");
+        return ExitCode::from(2);
+    }
     let file_timeout = match parse_positive_timeout(config.file_timeout, "--file-timeout") {
         Ok(d) => d,
         Err(msg) => {
@@ -343,6 +379,7 @@ pub fn run_scan(
                 DiscoveryOutput {
                     targets: Vec::new(),
                     skipped_paths: Vec::new(),
+                    probe_root: PathBuf::from("."),
                 },
                 true,
             ),
@@ -389,9 +426,14 @@ pub fn run_scan(
     };
     let taint_limits = TaintLimits {
         max_cfg_iters: config.max_cfg_iters,
-        ..TaintLimits::default()
+        max_scc_rounds: config.max_scc_rounds,
+        max_shape_depth: config.max_shape_depth,
+        max_polymorphic_targets: config.max_polymorphic_targets,
+        max_trace_hops: config.max_trace_hops,
     };
     let library_models = LibraryModelCatalog::default_python();
+    let probe_root = discovery.probe_root.clone();
+    let explicit_python_roots = resolve_explicit_python_roots(&config.python_roots, &probe_root);
 
     let mut file_paths: FxHashMap<FileId, String> = discovery
         .targets
@@ -508,24 +550,29 @@ pub fn run_scan(
                 }
                 record_incomplete(&mut acc.incomplete, match_out.incomplete, bounded_by_scan);
 
-                let mut taint_findings = Vec::new();
+                let mut taint_data: Option<TaintFileData> = None;
                 if has_taint_rules {
                     let file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
-                    let taint_out = analyze_local_taint(
-                        &file_cfgs,
+                    let summary = extract_file_index_summary(
+                        target.file_id,
+                        &target.rel_path,
                         &lowered.ast,
-                        &match_out.raw_taint_specs,
-                        &library_models,
-                        &taint_limits,
+                        &file_cfgs,
                     );
-                    record_incomplete(&mut acc.incomplete, taint_out.incomplete, bounded_by_scan);
-                    taint_findings = taint_out.findings;
+                    taint_data = Some(TaintFileData {
+                        file_id: target.file_id,
+                        text: Arc::clone(&text),
+                        cfgs: file_cfgs,
+                        summary,
+                        raw_specs: match_out.raw_taint_specs,
+                    });
                 }
 
-                // Drop lowered AST immediately after matching and local taint analysis to bound batch RSS.
+                // Drop lowered AST immediately after matching, CFG lowering, and summary extraction
+                // to bound batch RSS (ADR 0005).
                 drop(lowered.ast);
 
-                if !match_out.findings.is_empty() || !taint_findings.is_empty() {
+                if !match_out.findings.is_empty() {
                     acc.finding_texts.push((target.file_id, text));
                     for m in match_out.findings {
                         if let Some(meta) = rule_meta_map.get(&m.rule_id) {
@@ -541,31 +588,9 @@ pub fn run_scan(
                             });
                         }
                     }
-                    for tf in taint_findings {
-                        if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
-                            let trace = tf
-                                .trace
-                                .into_iter()
-                                .map(|step| RawTraceStep {
-                                    kind: step.kind,
-                                    file: step.file,
-                                    rel_path: target.rel_path.clone(),
-                                    span: step.span,
-                                    message: step.message,
-                                })
-                                .collect();
-                            acc.findings.push(RawFinding {
-                                rule_id: tf.rule_id,
-                                rule_name: meta.rule_id.clone(),
-                                severity: meta.severity,
-                                message: meta.message.clone(),
-                                file: tf.file,
-                                rel_path: target.rel_path.clone(),
-                                span: tf.sink_span,
-                                trace,
-                            });
-                        }
-                    }
+                }
+                if let Some(td) = taint_data {
+                    acc.taint_files.push(td);
                 }
 
                 acc
@@ -576,6 +601,105 @@ pub fn run_scan(
     if worker_result.cancelled || cancel.load(Ordering::Relaxed) {
         eprintln!("cancelled: scan interrupted by signal");
         return ExitCode::from(130);
+    }
+
+    let mut all_findings = worker_result.findings;
+    let mut all_incomplete = worker_result.incomplete;
+    let mut text_store: FxHashMap<FileId, Arc<str>> =
+        worker_result.finding_texts.into_iter().collect();
+
+    if has_taint_rules && !worker_result.taint_files.is_empty() {
+        let mut taint_files = worker_result.taint_files;
+        taint_files.sort_unstable_by_key(|f| f.file_id);
+
+        let summaries: Vec<FileIndexSummary> =
+            taint_files.iter().map(|f| f.summary.clone()).collect();
+        let py_config = PythonIndexConfig {
+            explicit_roots: explicit_python_roots,
+            max_polymorphic_targets: config.max_polymorphic_targets,
+        };
+        let mut probe = FsPathProbe::new(probe_root);
+        let program_model = build_program_model_from_summaries(&summaries, &py_config, &mut probe);
+        record_incomplete(&mut all_incomplete, program_model.incomplete.clone(), false);
+
+        let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
+        let mut raw_specs_by_file: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
+        let mut file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
+        let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
+
+        for tf in &taint_files {
+            raw_specs_by_file.insert(tf.file_id, tf.raw_specs.as_slice());
+            file_texts_map.insert(tf.file_id, tf.text.as_ref());
+            for spec in &tf.raw_specs {
+                rule_ids_set.insert(spec.rule_id);
+            }
+            for cfg in &tf.cfgs.cfgs {
+                if let Some(fid) = program_model.func_id(tf.file_id, cfg.callable) {
+                    cfg_map.insert(fid, cfg);
+                }
+            }
+        }
+
+        let rule_ids: Vec<RuleId> = rule_ids_set.into_iter().collect();
+        let taint_outputs: Vec<_> = pool.install(|| {
+            rule_ids
+                .par_iter()
+                .map(|&rule_id| {
+                    solve_taint_rule(
+                        &program_model,
+                        &cfg_map,
+                        &raw_specs_by_file,
+                        &file_texts_map,
+                        rule_id,
+                        &library_models,
+                        &taint_limits,
+                    )
+                })
+                .collect()
+        });
+
+        let mut needed_files: BTreeSet<FileId> = BTreeSet::new();
+        for tout in taint_outputs {
+            record_incomplete(&mut all_incomplete, tout.incomplete, false);
+            for tf in tout.findings {
+                let Some(meta) = rule_meta_map.get(&tf.rule_id) else {
+                    continue;
+                };
+                needed_files.insert(tf.sink_file);
+                let rel_path = file_paths.get(&tf.sink_file).cloned().unwrap_or_default();
+                let trace = tf
+                    .trace
+                    .into_iter()
+                    .map(|step| {
+                        needed_files.insert(step.file);
+                        let step_rel = file_paths.get(&step.file).cloned().unwrap_or_default();
+                        RawTraceStep {
+                            kind: step.kind,
+                            file: step.file,
+                            rel_path: step_rel,
+                            span: step.span,
+                            message: step.message,
+                        }
+                    })
+                    .collect();
+                all_findings.push(RawFinding {
+                    rule_id: tf.rule_id,
+                    rule_name: meta.rule_id.clone(),
+                    severity: meta.severity,
+                    message: meta.message.clone(),
+                    file: tf.sink_file,
+                    rel_path,
+                    span: tf.sink_span,
+                    trace,
+                });
+            }
+        }
+
+        for tf in taint_files {
+            if needed_files.contains(&tf.file_id) {
+                text_store.entry(tf.file_id).or_insert(tf.text);
+            }
+        }
     }
 
     let mut grammar_versions = BTreeMap::new();
@@ -590,7 +714,6 @@ pub fn run_scan(
         rules: rule_descriptors,
     };
 
-    let text_store: FxHashMap<FileId, Arc<str>> = worker_result.finding_texts.into_iter().collect();
     let text_refs: FxHashMap<FileId, &str> = text_store
         .iter()
         .map(|(&fid, s)| (fid, s.as_ref()))
@@ -598,8 +721,8 @@ pub fn run_scan(
 
     let report = build_scan_report(
         header,
-        worker_result.findings,
-        vec![worker_result.incomplete, skipped_collector],
+        all_findings,
+        vec![all_incomplete, skipped_collector],
         &file_paths,
         &text_refs,
         &rule_names,
@@ -888,10 +1011,44 @@ fn discover_targets(
         })
         .collect();
 
+    let probe_root = if resolved_roots.len() == 1 {
+        let (_, canon, is_dir) = &resolved_roots[0];
+        if *is_dir {
+            canon.clone()
+        } else {
+            canon.parent().unwrap_or(canon.as_path()).to_path_buf()
+        }
+    } else {
+        registry
+            .common_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+
     Ok(DiscoveryOutput {
         targets,
         skipped_paths: registry.skipped.into_iter().collect(),
+        probe_root,
     })
+}
+
+fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in roots {
+        let norm = if r.is_absolute() {
+            let canon = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+            canon
+                .strip_prefix(probe_root)
+                .map(|rel| normalize_rel_path(&normalize_slashes(rel)))
+                .unwrap_or_else(|_| normalize_rel_path(&normalize_slashes(&canon)))
+        } else {
+            normalize_rel_path(&normalize_slashes(r))
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 fn compute_rel_path(
