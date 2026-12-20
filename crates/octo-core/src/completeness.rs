@@ -54,6 +54,8 @@ pub enum IncompleteCode {
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
+    ExcludedByBuildConstraint,
+    MissingBuildMetadata,
     UnsupportedLanguageConstruct,
     MissingHeader,
     DynamicDispatchOrReflection,
@@ -81,8 +83,11 @@ impl IncompleteCode {
             Self::UnsupportedLanguageConstruct
             | Self::MissingHeader
             | Self::DynamicDispatchOrReflection
-            | Self::DecoratorIndirection => IncompleteClass::PrecisionTierGap,
-            Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
+            | Self::DecoratorIndirection
+            | Self::MissingBuildMetadata => IncompleteClass::PrecisionTierGap,
+            Self::ExcludedByIgnoreOrVendor | Self::ExcludedByBuildConstraint => {
+                IncompleteClass::SkippedScope
+            }
         }
     }
 
@@ -103,6 +108,8 @@ impl IncompleteCode {
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
+            Self::ExcludedByBuildConstraint => "EXCLUDED_BY_BUILD_CONSTRAINT",
+            Self::MissingBuildMetadata => "MISSING_BUILD_METADATA",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
             Self::MissingHeader => "MISSING_HEADER",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
@@ -131,6 +138,12 @@ impl IncompleteCode {
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
+            Self::ExcludedByBuildConstraint => {
+                "excluded by build constraint or target platform filename suffix"
+            }
+            Self::MissingBuildMetadata => {
+                "missing build or project metadata (e.g. go.mod, go.work, compile_commands.json)"
+            }
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
             Self::MissingHeader => "included header file could not be resolved",
             Self::DynamicDispatchOrReflection => {

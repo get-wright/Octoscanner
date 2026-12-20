@@ -8,6 +8,7 @@ mod c_lower;
 mod c_pattern;
 mod c_preproc;
 mod go_cfg;
+mod go_index;
 mod go_lower;
 mod go_pattern;
 mod index;
@@ -39,7 +40,17 @@ pub struct LoweredFile {
 }
 
 pub use c_preproc::{IncludedHeader, PreprocConfig};
-pub use index::{LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter};
+pub use go_index::{
+    GoBindingFact, GoBuildEval, GoCallHint, GoFileExportSummary, GoFileIndexSummary, GoFuncSummary,
+    GoImport, GoImportAlias, GoIndexConfig, GoModule, GoReplace, GoTargetConfig, GoTypeKindSummary,
+    GoTypeRef, GoTypeSummary, GoWorkspace, GoWorkspaceMetadata, build_go_program_model,
+    build_go_program_model_from_summaries, eval_go_build_expr, eval_go_file_build_constraint,
+    eval_plus_build_line, extract_go_file_summary, matches_go_filename_constraints, parse_go_mod,
+    parse_go_work,
+};
+pub use index::{
+    GoIndexAdapter, IndexedFileSummary, LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
+};
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
     build_program_model, build_program_model_from_summaries, extract_file_index_summary,

@@ -92,6 +92,7 @@ pub enum AstNodeDetail {
     Clause(ClauseKind),
     Decorator,
     VarDecl,
+    Spawn,
 }
 
 /// Language-agnostic structural AST node kind (Public IR Seam #1 per ADR 0004).

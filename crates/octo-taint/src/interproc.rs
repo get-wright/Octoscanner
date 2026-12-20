@@ -1398,7 +1398,13 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     fn record_param_mutations(&mut self, env: &SymEnv) {
+        let func_meta = self.model.func(self.func_id);
         for (pidx, &sym) in self.cfg.params.iter().enumerate() {
+            // Value-receiver methods (e.g. Go `func (r Req) Set(v string)`) mutate only a
+            // local copy of param 0 and must not propagate mutations back to the caller.
+            if pidx == 0 && func_meta.is_method && !func_meta.is_pointer_receiver {
+                continue;
+            }
             let Some(shape) = env.get(&VarBase::Local(sym)) else {
                 continue;
             };
@@ -1758,15 +1764,21 @@ impl<'a> InterprocTransferCtx<'a> {
                 // Look up resolved call targets in `ProgramModel::call_graph`.
                 let site_key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr.id);
                 if let Some(site_meta) = self.model.call_graph.site(&site_key) {
+                    let is_fire_and_forget =
+                        matches!(site_meta.resolution, CallResolution::FireAndForget(_));
                     let (mut targets, is_resolved) = match &site_meta.resolution {
                         CallResolution::Resolved(ts) => (ts.clone(), true),
-                        CallResolution::PolymorphicMayTaint(ts) => (ts.clone(), true),
+                        CallResolution::PolymorphicMayTaint(ts)
+                        | CallResolution::FireAndForget(ts) => (ts.clone(), true),
                         CallResolution::Unresolved(_) => (Vec::new(), false),
                     };
 
                     if is_resolved && !targets.is_empty() {
-                        if matches!(site_meta.resolution, CallResolution::PolymorphicMayTaint(_))
-                            && targets.len() > self.max_poly
+                        if matches!(
+                            site_meta.resolution,
+                            CallResolution::PolymorphicMayTaint(_)
+                                | CallResolution::FireAndForget(_)
+                        ) && targets.len() > self.max_poly
                         {
                             targets.sort_unstable();
                             targets.truncate(self.max_poly);
@@ -1839,107 +1851,111 @@ impl<'a> InterprocTransferCtx<'a> {
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
 
-                            // 1. param -> return (preserving `fields` and `clean_fields`!)
-                            for (dst_off, src_paths) in &tsum.param_to_return {
-                                for ap in src_paths {
-                                    let Some(ash) = actual_shapes.get(ap.param_idx as usize) else {
-                                        continue;
-                                    };
-                                    let read = ash.read_shape(
-                                        &ap.offsets,
-                                        self.max_shape_depth,
-                                        self.depth_exceeded,
-                                    );
-                                    if read.is_empty() {
-                                        continue;
-                                    }
-                                    let mut stepped = read.with_step(
-                                        &call_step,
-                                        self.max_trace_hops,
-                                        self.trace_truncated,
-                                    );
-                                    if let Some(td) = ttd
-                                        && let Some(cal_steps) =
-                                            td.param_ret_traces.get(&(dst_off.clone(), ap.clone()))
-                                    {
-                                        stepped = stepped.with_steps(
-                                            cal_steps,
+                            // 1. param -> return (skipped for FireAndForget calls such as `go f(x)`)
+                            if !is_fire_and_forget {
+                                for (dst_off, src_paths) in &tsum.param_to_return {
+                                    for ap in src_paths {
+                                        let Some(ash) = actual_shapes.get(ap.param_idx as usize)
+                                        else {
+                                            continue;
+                                        };
+                                        let read = ash.read_shape(
+                                            &ap.offsets,
+                                            self.max_shape_depth,
+                                            self.depth_exceeded,
+                                        );
+                                        if read.is_empty() {
+                                            continue;
+                                        }
+                                        let mut stepped = read.with_step(
+                                            &call_step,
                                             self.max_trace_hops,
                                             self.trace_truncated,
                                         );
-                                    }
-                                    if dst_off.is_empty() {
-                                        target_ret.join(
-                                            &stepped,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
-                                    } else {
-                                        let mut nested = SymShape::bot();
-                                        nested.write(
-                                            dst_off,
-                                            stepped,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
-                                        target_ret.join(
-                                            &nested,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
+                                        if let Some(td) = ttd
+                                            && let Some(cal_steps) = td
+                                                .param_ret_traces
+                                                .get(&(dst_off.clone(), ap.clone()))
+                                        {
+                                            stepped = stepped.with_steps(
+                                                cal_steps,
+                                                self.max_trace_hops,
+                                                self.trace_truncated,
+                                            );
+                                        }
+                                        if dst_off.is_empty() {
+                                            target_ret.join(
+                                                &stepped,
+                                                self.max_shape_depth,
+                                                self.depth_exceeded,
+                                            );
+                                        } else {
+                                            let mut nested = SymShape::bot();
+                                            nested.write(
+                                                dst_off,
+                                                stepped,
+                                                self.max_shape_depth,
+                                                self.depth_exceeded,
+                                            );
+                                            target_ret.join(
+                                                &nested,
+                                                self.max_shape_depth,
+                                                self.depth_exceeded,
+                                            );
+                                        }
                                     }
                                 }
-                            }
 
-                            // 2. internal source -> return
-                            for (dst_off, src_id) in &tsum.internal_source_to_return {
-                                if let Some(td) = ttd
-                                    && let Some(&(sfile, sspan, ref ssnip)) =
-                                        td.source_meta.get(*src_id as usize)
-                                {
-                                    let mut steps = td
-                                        .internal_src_ret_traces
-                                        .get(&(dst_off.clone(), *src_id))
-                                        .cloned()
-                                        .unwrap_or_else(|| {
-                                            vec![TaintTraceStep {
-                                                kind: TraceStepKind::Source,
-                                                file: sfile,
-                                                span: sspan,
-                                                message: ssnip.clone(),
-                                            }]
-                                        });
-                                    steps = append_trace_step(
-                                        &steps,
-                                        &call_step,
-                                        self.max_trace_hops,
-                                        self.trace_truncated,
-                                    );
-                                    let origin = SymOrigin::Source {
-                                        file: sfile,
-                                        span: sspan,
-                                    };
-                                    let sshape =
-                                        SymShape::from_set(SymTaintSet::single(origin, steps));
-                                    if dst_off.is_empty() {
-                                        target_ret.join(
-                                            &sshape,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
+                                // 2. internal source -> return
+                                for (dst_off, src_id) in &tsum.internal_source_to_return {
+                                    if let Some(td) = ttd
+                                        && let Some(&(sfile, sspan, ref ssnip)) =
+                                            td.source_meta.get(*src_id as usize)
+                                    {
+                                        let mut steps = td
+                                            .internal_src_ret_traces
+                                            .get(&(dst_off.clone(), *src_id))
+                                            .cloned()
+                                            .unwrap_or_else(|| {
+                                                vec![TaintTraceStep {
+                                                    kind: TraceStepKind::Source,
+                                                    file: sfile,
+                                                    span: sspan,
+                                                    message: ssnip.clone(),
+                                                }]
+                                            });
+                                        steps = append_trace_step(
+                                            &steps,
+                                            &call_step,
+                                            self.max_trace_hops,
+                                            self.trace_truncated,
                                         );
-                                    } else {
-                                        let mut nested = SymShape::bot();
-                                        nested.write(
-                                            dst_off,
-                                            sshape,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
-                                        target_ret.join(
-                                            &nested,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
+                                        let origin = SymOrigin::Source {
+                                            file: sfile,
+                                            span: sspan,
+                                        };
+                                        let sshape =
+                                            SymShape::from_set(SymTaintSet::single(origin, steps));
+                                        if dst_off.is_empty() {
+                                            target_ret.join(
+                                                &sshape,
+                                                self.max_shape_depth,
+                                                self.depth_exceeded,
+                                            );
+                                        } else {
+                                            let mut nested = SymShape::bot();
+                                            nested.write(
+                                                dst_off,
+                                                sshape,
+                                                self.max_shape_depth,
+                                                self.depth_exceeded,
+                                            );
+                                            target_ret.join(
+                                                &nested,
+                                                self.max_shape_depth,
+                                                self.depth_exceeded,
+                                            );
+                                        }
                                     }
                                 }
                             }

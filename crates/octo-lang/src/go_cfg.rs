@@ -183,14 +183,14 @@ fn lower_function_or_method<'a>(
 
     let mut param_syms = Vec::new();
     if let Some(rn) = recv_node {
-        collect_go_params(ast, rn, fn_scope, resolver, &mut param_syms);
+        collect_go_params(ast, rn, fn_scope, resolver, &mut param_syms, true);
     }
     if let Some(pn) = params_node {
-        collect_go_params(ast, pn, fn_scope, resolver, &mut param_syms);
+        collect_go_params(ast, pn, fn_scope, resolver, &mut param_syms, true);
     }
     // Named return values live in the function scope as locals in Go.
     if let Some(res_n) = result_node {
-        collect_go_params(ast, res_n, fn_scope, resolver, &mut Vec::new());
+        collect_go_params(ast, res_n, fn_scope, resolver, &mut Vec::new(), false);
     }
     resolver
         .symbols
@@ -242,7 +242,7 @@ fn lower_func_literal<'a>(
     }
     let mut param_syms = Vec::new();
     if let Some(pn) = params_node {
-        collect_go_params(ast, pn, fn_scope, resolver, &mut param_syms);
+        collect_go_params(ast, pn, fn_scope, resolver, &mut param_syms, true);
     }
     resolver
         .symbols
@@ -278,28 +278,40 @@ fn lower_func_literal<'a>(
 /// `Identifier` kind and types like `string` are `type_identifier` — also `Identifier`
 /// in `NormalizedAst`!). For `parameter_declaration` with N children:
 /// - If `N >= 2`, children `0..N-1` are parameter names and the last child is the type!
-/// - If `N == 1`, it's an unnamed typed parameter (skip).
+/// - If `N == 1`, it's an unnamed typed parameter (when `include_unnamed` is true, emit a
+///   placeholder `SymbolId` so positional parameter indices stay 1-to-1 with call arguments).
 fn collect_go_params(
     ast: &NormalizedAst,
     params_node: AstNodeId,
     scope: ScopeId,
     resolver: &mut SymbolResolver<'_>,
     out: &mut Vec<SymbolId>,
+    include_unnamed: bool,
 ) {
     for &child in ast.child_ids(params_node) {
         if ast.node(child).kind != AstNodeKind::Parameter {
             continue;
         }
         let pkids = ast.child_ids(child);
-        if pkids.len() < 2 {
+        if pkids.is_empty() {
+            continue;
+        }
+        if pkids.len() == 1 {
+            if include_unnamed {
+                out.push(resolver.define_anonymous_param(scope, child));
+            }
             continue;
         }
         for &name_node in &pkids[..pkids.len() - 1] {
-            if ast.node(name_node).kind == AstNodeKind::Identifier
-                && ast.node_text(name_node) != "_"
-            {
-                let sym = resolver.define_local(scope, name_node, true);
-                out.push(sym);
+            if ast.node(name_node).kind == AstNodeKind::Identifier {
+                if ast.node_text(name_node) == "_" {
+                    if include_unnamed {
+                        out.push(resolver.define_anonymous_param(scope, name_node));
+                    }
+                } else {
+                    let sym = resolver.define_local(scope, name_node, true);
+                    out.push(sym);
+                }
             }
         }
     }
@@ -385,6 +397,19 @@ impl<'a> SymbolResolver<'a> {
             frame.locals.insert(name, id);
         }
         self.symbols.node_symbols.insert(node, id);
+        id
+    }
+
+    fn define_anonymous_param(&mut self, scope: ScopeId, node: AstNodeId) -> SymbolId {
+        let id = SymbolId(self.symbols.symbols.len() as u32);
+        self.symbols.symbols.push(SymbolInfo {
+            id,
+            name: "_".to_string(),
+            scope,
+            is_param: true,
+            is_global: false,
+            def_span: self.ast.node(node).span,
+        });
         id
     }
 
