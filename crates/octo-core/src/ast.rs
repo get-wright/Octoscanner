@@ -129,6 +129,10 @@ pub enum AstNodeKind {
     /// Surface syntax that is ambiguous between a type conversion and a call without types
     /// (e.g., Go `T(x)` or generic call `G[T](x)`), resolved once symbols are available.
     AmbiguousCallOrCast,
+    /// Surface syntax that is ambiguous between a function prototype declaration and a
+    /// constructor invocation (e.g., C++ `Widget w(src);`), resolved against known project
+    /// type names in scope before IL/CFG lowering.
+    AmbiguousDeclOrCtor,
     Loop,
     Label,
     Goto,

@@ -288,7 +288,7 @@ pub(crate) const fn ast_kind_index(kind: AstNodeKind) -> usize {
         AstNodeKind::Case => 47,
         AstNodeKind::Defer => 48,
         AstNodeKind::LabeledStmt => 49,
-        AstNodeKind::Declaration => 50,
+        AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor => 50,
         AstNodeKind::Label => 51,
         AstNodeKind::Goto => 52,
         AstNodeKind::Cast => 53,

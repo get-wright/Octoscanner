@@ -1934,6 +1934,53 @@ fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
             continue;
         }
 
+        // C++ raw string literals: `R"delim(...)delim"`, `u8R"delim(...)delim"`, `LR"..."`, `uR"..."`, `UR"..."`.
+        let raw_prefix_len = match b {
+            b'R' if bytes.get(i + 1) == Some(&b'"') => 1,
+            b'L' | b'u' | b'U'
+                if bytes.get(i + 1) == Some(&b'R') && bytes.get(i + 2) == Some(&b'"') =>
+            {
+                2
+            }
+            b'u' if bytes.get(i + 1) == Some(&b'8')
+                && bytes.get(i + 2) == Some(&b'R')
+                && bytes.get(i + 3) == Some(&b'"') =>
+            {
+                3
+            }
+            _ => 0,
+        };
+        if raw_prefix_len > 0 {
+            let start = i;
+            let delim_start = i + raw_prefix_len + 1;
+            if let Some(rel_paren) = bytes[delim_start..].iter().position(|&c| c == b'(') {
+                let delim = &bytes[delim_start..delim_start + rel_paren];
+                let mut j = delim_start + rel_paren + 1;
+                let mut closed = false;
+                while j < bytes.len() {
+                    if bytes[j] == b')'
+                        && bytes.len() - (j + 1) > delim.len()
+                        && &bytes[j + 1..j + 1 + delim.len()] == delim
+                        && bytes[j + 1 + delim.len()] == b'"'
+                    {
+                        j += 1 + delim.len() + 1;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = if closed { j } else { bytes.len() };
+                out.push(PpToken {
+                    kind: TokKind::StringLit,
+                    text: text[start..i].to_string(),
+                    origin: OriginSpan::direct(file_id, ByteSpan::new(start as u32, i as u32)),
+                    leading_space,
+                });
+                leading_space = false;
+                continue;
+            }
+        }
+
         // Prefixed string/char literals: `u8"..."`, `L"..."`, `u'...'`, `U"..."`.
         let str_prefix_len = match b {
             b'u' if bytes.get(i + 1) == Some(&b'8')
@@ -2045,7 +2092,7 @@ fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
 fn match_punct_len(rest: &[u8]) -> usize {
     if rest.len() >= 3 {
         let s3 = &rest[..3];
-        if matches!(s3, b"..." | b"<<=" | b">>=") {
+        if matches!(s3, b"..." | b"<<=" | b">>=" | b"->*") {
             return 3;
         }
     }
@@ -2054,6 +2101,8 @@ fn match_punct_len(rest: &[u8]) -> usize {
         if matches!(
             s2,
             b"##"
+                | b"::"
+                | b".*"
                 | b"->"
                 | b"++"
                 | b"--"
