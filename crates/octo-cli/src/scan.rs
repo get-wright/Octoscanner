@@ -3,13 +3,12 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use octo_core::{
     ByteSpan, CallableId, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
-    IncompleteCollector, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst,
-    ProgramModel, RawFinding, RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId,
-    RuleMode, TraceStepKind, build_scan_report, classify_exit_code, render_human, render_json,
-    render_sarif,
+    IncompleteCollector, IncompleteSiteKey, LanguageId, ProgramModel, RawFinding, RawSpecMatch,
+    RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, TraceStepKind, build_scan_report,
+    classify_exit_code, render_human, render_json, render_sarif,
 };
 use octo_lang::{
-    CFileIndexSummary, CIndexConfig, CppIndexConfig, CppProjectTypes, FileIndexSummary,
+    CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
     FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig, GoWorkspaceMetadata,
     IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex, PythonIndexConfig,
     eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
@@ -108,10 +107,10 @@ struct CTaintFileData {
 
 struct CppTaintFileData {
     file_id: FileId,
-    rel_path: String,
-    ast: NormalizedAst,
-    raw_specs: Vec<RawSpecMatch>,
-    indirect_sink_hints: Vec<IndirectSinkHint>,
+    cfgs: FileCfgs,
+    summary: CppFileIndexSummary,
+    bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    rule_ids: BTreeSet<RuleId>,
     local_header_rels: FxHashMap<FileId, String>,
 }
 
@@ -275,6 +274,112 @@ fn record_incomplete_with_headers(
             acc.incomplete.record(site);
         }
     }
+}
+
+fn remap_tu_headers(
+    local_header_rels: &FxHashMap<FileId, String>,
+    cfgs: &mut FileCfgs,
+    remap_summary: impl FnOnce(&dyn Fn(FileId) -> FileId),
+    bound_specs: &mut BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    resolve_fid: &dyn Fn(&str, FileId) -> FileId,
+) {
+    if local_header_rels.is_empty() {
+        return;
+    }
+    let map_file = |fid: FileId| -> FileId {
+        local_header_rels
+            .get(&fid)
+            .map(|rel| resolve_fid(rel, fid))
+            .unwrap_or(fid)
+    };
+    for cfg in &mut cfgs.cfgs {
+        cfg.remap_origin_files(map_file);
+    }
+    remap_summary(&map_file);
+    for bound in bound_specs.values_mut() {
+        bound.remap_files(map_file);
+    }
+}
+
+type PreboundFileRef<'a> = (
+    FileId,
+    &'a FileCfgs,
+    &'a BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    &'a BTreeSet<RuleId>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn solve_and_materialize_prebound(
+    pool: &rayon::ThreadPool,
+    program_model: &ProgramModel,
+    files: &[PreboundFileRef<'_>],
+    models: &LibraryModelCatalog,
+    taint_limits: &TaintLimits,
+    rule_meta_map: &FxHashMap<RuleId, CompiledRuleMeta>,
+    file_paths: &FxHashMap<FileId, String>,
+    file_abs_paths: &FxHashMap<FileId, PathBuf>,
+    max_file_bytes: u64,
+    interproc_acc: &mut InterprocAccum<'_>,
+) {
+    record_incomplete(
+        interproc_acc.all_incomplete,
+        program_model.incomplete.clone(),
+        false,
+    );
+
+    let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
+    let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
+    let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
+    let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
+    let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> = BTreeMap::new();
+
+    for &(file_id, cfgs, bound_specs, rids) in files {
+        for &rid in rids {
+            rule_ids_set.insert(rid);
+        }
+        for cfg in &cfgs.cfgs {
+            if let Some(fid) = program_model.func_id(file_id, cfg.callable) {
+                cfg_map.insert(fid, cfg);
+                for (&(cid, rid), bs) in bound_specs {
+                    if cid == cfg.callable {
+                        bound_by_rule.entry(rid).or_default().insert(fid, bs);
+                    }
+                }
+            }
+        }
+    }
+
+    let rule_ids: Vec<RuleId> = rule_ids_set.into_iter().collect();
+    let empty_bound: BTreeMap<FuncId, &BoundTaintSpecs> = BTreeMap::new();
+    let outputs: Vec<_> = pool.install(|| {
+        rule_ids
+            .par_iter()
+            .map(|&rule_id| {
+                let prebound = bound_by_rule.get(&rule_id).unwrap_or(&empty_bound);
+                solve_taint_rule_with_bound_specs(
+                    program_model,
+                    &cfg_map,
+                    prebound,
+                    &empty_raw_specs,
+                    &file_texts_map,
+                    rule_id,
+                    models,
+                    taint_limits,
+                )
+            })
+            .collect()
+    });
+
+    materialize_interproc_findings(
+        outputs,
+        interproc_acc.all_incomplete,
+        rule_meta_map,
+        file_paths,
+        file_abs_paths,
+        interproc_acc.text_store,
+        max_file_bytes,
+        interproc_acc.all_findings,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -569,7 +674,7 @@ pub fn run_scan(
         cancel: cancel.as_ref(),
     };
 
-    let (discovery, discovery_timed_out) =
+    let (mut discovery, discovery_timed_out) =
         match discover_targets(&config.paths, compiled.active_languages(), &discovery_opts) {
             Ok(d) => (d, false),
             Err(DiscoveryError::Cancelled) => {
@@ -594,6 +699,27 @@ pub fn run_scan(
     if cancel.load(Ordering::Relaxed) {
         eprintln!("cancelled: scan interrupted by signal");
         return ExitCode::from(130);
+    }
+
+    // In C++-only projects (no `.c` source files), treat `.h` headers as C++ so C++
+    // `mode: search` rules match `.h` headers and C++-only `.h` headers never emit spurious
+    // C `SyntaxParseError` degradations. Shared `.h` headers in mixed C/C++ projects are
+    // still analyzed inside each including TU in that TU's language (ADR 0002).
+    let has_c_source_files = discovery.targets.iter().any(|t| {
+        t.language == LanguageId::C && t.abs_path.extension().and_then(|e| e.to_str()) == Some("c")
+    });
+    let has_cpp_targets = discovery
+        .targets
+        .iter()
+        .any(|t| t.language == LanguageId::Cpp);
+    if has_cpp_targets && !has_c_source_files {
+        for t in &mut discovery.targets {
+            if t.language == LanguageId::C
+                && t.abs_path.extension().and_then(|e| e.to_str()) == Some("h")
+            {
+                t.language = LanguageId::Cpp;
+            }
+        }
     }
 
     let pool = match rayon::ThreadPoolBuilder::new()
@@ -943,16 +1069,58 @@ pub fn run_scan(
                             bounded_by_scan,
                         );
                         if is_cpp {
-                            // Retain preprocessed AST briefly to merge cross-file known project
-                            // class/type names before disambiguating `AmbiguousDeclOrCtor` in CFG lowering.
+                            // ADR 0005 batch memory discipline: the bounded preprocessor already
+                            // expanded local `#include`s into `lowered_exp.ast`, so every class
+                            // and destructor visible to this TU is present locally. Lower CFGs,
+                            // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
+                            let local_types = extract_cpp_known_types(&lowered_exp.ast);
+                            let (file_cfgs, mut summary) = lower_cpp_file_and_extract_summary(
+                                target.file_id,
+                                &target.rel_path,
+                                &lowered_exp.ast,
+                                &local_types,
+                            );
+                            let mut cpp_rule_ids: BTreeSet<RuleId> = BTreeSet::new();
+                            for spec in &exp_match.raw_taint_specs {
+                                cpp_rule_ids.insert(spec.rule_id);
+                            }
+                            for hint in &exp_match.indirect_sink_hints {
+                                cpp_rule_ids.insert(hint.rule_id);
+                            }
+                            let mut bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs> =
+                                BTreeMap::new();
+                            for &rid in &cpp_rule_ids {
+                                for cfg in &file_cfgs.cfgs {
+                                    let bound = bind_taint_specs_resolved(
+                                        cfg,
+                                        &lowered_exp.ast,
+                                        &exp_match.raw_taint_specs,
+                                        rid,
+                                        &exp_match.indirect_sink_hints,
+                                    );
+                                    if !bound.is_empty() {
+                                        for &site in bound.sinks.keys() {
+                                            summary.matched_indirect_sites.insert(site);
+                                        }
+                                        for &site in bound.sources.keys() {
+                                            summary.matched_indirect_sites.insert(site);
+                                        }
+                                        for &site in &bound.sanitizers {
+                                            summary.matched_indirect_sites.insert(site);
+                                        }
+                                        bound_specs.insert((cfg.callable, rid), bound);
+                                    }
+                                }
+                            }
                             cpp_taint_data = Some(CppTaintFileData {
                                 file_id: target.file_id,
-                                rel_path: target.rel_path.clone(),
-                                ast: lowered_exp.ast,
-                                raw_specs: exp_match.raw_taint_specs,
-                                indirect_sink_hints: exp_match.indirect_sink_hints,
+                                cfgs: file_cfgs,
+                                summary,
+                                bound_specs,
+                                rule_ids: cpp_rule_ids,
                                 local_header_rels,
                             });
+                            drop(lowered_exp.ast);
                         } else {
                             let file_cfgs = lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
                             let mut summary = extract_c_file_index_summary(
@@ -1348,25 +1516,14 @@ pub fn run_scan(
         let mut c_taint_files = worker_result.c_taint_files;
         c_taint_files.sort_unstable_by_key(|f| f.file_id);
 
-        // Remap worker-local header FileIds into canonical project-wide FileIds before indexing.
         for ctd in &mut c_taint_files {
-            if ctd.local_header_rels.is_empty() {
-                continue;
-            }
-            let local_rels = &ctd.local_header_rels;
-            let map_file = |fid: FileId| -> FileId {
-                local_rels
-                    .get(&fid)
-                    .map(|rel| resolve_fid(rel, fid))
-                    .unwrap_or(fid)
-            };
-            for cfg in &mut ctd.cfgs.cfgs {
-                cfg.remap_origin_files(map_file);
-            }
-            ctd.summary.remap_files(map_file);
-            for bound in ctd.bound_specs.values_mut() {
-                bound.remap_files(map_file);
-            }
+            remap_tu_headers(
+                &ctd.local_header_rels,
+                &mut ctd.cfgs,
+                |f| ctd.summary.remap_files(f),
+                &mut ctd.bound_specs,
+                &resolve_fid,
+            );
         }
 
         let c_summaries: Vec<IndexedFileSummary> = c_taint_files
@@ -1380,143 +1537,46 @@ pub fn run_scan(
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut c_probe = FsPathProbe::new(probe_root.clone());
-        let c_program_index = ProgramIndex::c_only(c_index_config);
-        let c_program_model =
-            c_program_index.build_program_model(LanguageId::C, &c_summaries, &mut c_probe);
-        record_incomplete(
-            interproc_acc.all_incomplete,
-            c_program_model.incomplete.clone(),
-            false,
+        let c_program_model = ProgramIndex::c_only(c_index_config).build_program_model(
+            LanguageId::C,
+            &c_summaries,
+            &mut c_probe,
         );
-
-        let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-        let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-        let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
-        let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
-        let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> =
-            BTreeMap::new();
-
-        for ctd in &c_taint_files {
-            for &rid in &ctd.rule_ids {
-                rule_ids_set.insert(rid);
-            }
-            for cfg in &ctd.cfgs.cfgs {
-                if let Some(fid) = c_program_model.func_id(ctd.file_id, cfg.callable) {
-                    cfg_map.insert(fid, cfg);
-                    for (&(cid, rid), bs) in &ctd.bound_specs {
-                        if cid == cfg.callable {
-                            bound_by_rule.entry(rid).or_default().insert(fid, bs);
-                        }
-                    }
-                }
-            }
-        }
-
-        let rule_ids: Vec<RuleId> = rule_ids_set.into_iter().collect();
-        let empty_bound: BTreeMap<FuncId, &BoundTaintSpecs> = BTreeMap::new();
-        let c_taint_outputs: Vec<_> = pool.install(|| {
-            rule_ids
-                .par_iter()
-                .map(|&rule_id| {
-                    let prebound = bound_by_rule.get(&rule_id).unwrap_or(&empty_bound);
-                    solve_taint_rule_with_bound_specs(
-                        &c_program_model,
-                        &cfg_map,
-                        prebound,
-                        &empty_raw_specs,
-                        &file_texts_map,
-                        rule_id,
-                        &c_models,
-                        &taint_limits,
-                    )
-                })
-                .collect()
-        });
-
-        materialize_interproc_findings(
-            c_taint_outputs,
-            interproc_acc.all_incomplete,
+        let prebound_files: Vec<_> = c_taint_files
+            .iter()
+            .map(|f| (f.file_id, &f.cfgs, &f.bound_specs, &f.rule_ids))
+            .collect();
+        solve_and_materialize_prebound(
+            &pool,
+            &c_program_model,
+            &prebound_files,
+            &c_models,
+            &taint_limits,
             &rule_meta_map,
             &file_paths,
             &file_abs_paths,
-            interproc_acc.text_store,
             config.max_file_bytes,
-            interproc_acc.all_findings,
+            &mut interproc_acc,
         );
     }
 
     if has_cpp_taint_rules && !worker_result.cpp_taint_files.is_empty() {
-        let mut cpp_raw_files = worker_result.cpp_taint_files;
-        cpp_raw_files.sort_unstable_by_key(|f| f.file_id);
+        let mut cpp_taint_files = worker_result.cpp_taint_files;
+        cpp_taint_files.sort_unstable_by_key(|f| f.file_id);
 
-        // Pass 1: Collect project-wide C++ class/type names, destructors, and fields so
-        // `AmbiguousDeclOrCtor` (`Widget w(src);`) and RAII destructors resolve across files.
-        let mut project_types = CppProjectTypes::default();
-        for f in &cpp_raw_files {
-            project_types.merge(&extract_cpp_known_types(&f.ast));
+        for cpptd in &mut cpp_taint_files {
+            remap_tu_headers(
+                &cpptd.local_header_rels,
+                &mut cpptd.cfgs,
+                |f| cpptd.summary.remap_files(f),
+                &mut cpptd.bound_specs,
+                &resolve_fid,
+            );
         }
 
-        // Pass 2: Lower each C++ TU to CFG + summary, bind taint specs, and drop ASTs.
-        let mut cpp_lowered: Vec<_> = pool.install(|| {
-            cpp_raw_files
-                .into_par_iter()
-                .map(|f| {
-                    let (mut cfgs, mut summary) = lower_cpp_file_and_extract_summary(
-                        f.file_id,
-                        &f.rel_path,
-                        &f.ast,
-                        &project_types,
-                    );
-                    let mut cpp_rule_ids: BTreeSet<RuleId> = BTreeSet::new();
-                    for spec in &f.raw_specs {
-                        cpp_rule_ids.insert(spec.rule_id);
-                    }
-                    for hint in &f.indirect_sink_hints {
-                        cpp_rule_ids.insert(hint.rule_id);
-                    }
-                    let mut bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs> =
-                        BTreeMap::new();
-                    for &rid in &cpp_rule_ids {
-                        for cfg in &cfgs.cfgs {
-                            let bound = bind_taint_specs_resolved(
-                                cfg,
-                                &f.ast,
-                                &f.raw_specs,
-                                rid,
-                                &f.indirect_sink_hints,
-                            );
-                            if !bound.is_empty() {
-                                bound_specs.insert((cfg.callable, rid), bound);
-                            }
-                        }
-                    }
-                    drop(f.ast);
-
-                    if !f.local_header_rels.is_empty() {
-                        let local_rels = &f.local_header_rels;
-                        let map_file = |fid: FileId| -> FileId {
-                            local_rels
-                                .get(&fid)
-                                .map(|rel| resolve_fid(rel, fid))
-                                .unwrap_or(fid)
-                        };
-                        for cfg in &mut cfgs.cfgs {
-                            cfg.remap_origin_files(map_file);
-                        }
-                        summary.remap_files(map_file);
-                        for bound in bound_specs.values_mut() {
-                            bound.remap_files(map_file);
-                        }
-                    }
-                    (f.file_id, cfgs, summary, bound_specs, cpp_rule_ids)
-                })
-                .collect()
-        });
-        cpp_lowered.sort_unstable_by_key(|(fid, _, _, _, _)| *fid);
-
-        let cpp_summaries: Vec<IndexedFileSummary> = cpp_lowered
+        let cpp_summaries: Vec<IndexedFileSummary> = cpp_taint_files
             .iter()
-            .map(|(_, _, summary, _, _)| IndexedFileSummary::Cpp(summary.clone()))
+            .map(|f| IndexedFileSummary::Cpp(f.summary.clone()))
             .collect();
         let cpp_index_config = CppIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
@@ -1525,68 +1585,26 @@ pub fn run_scan(
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut cpp_probe = FsPathProbe::new(probe_root);
-        let cpp_program_index = ProgramIndex::cpp_only(cpp_index_config);
-        let cpp_program_model =
-            cpp_program_index.build_program_model(LanguageId::Cpp, &cpp_summaries, &mut cpp_probe);
-        record_incomplete(
-            interproc_acc.all_incomplete,
-            cpp_program_model.incomplete.clone(),
-            false,
+        let cpp_program_model = ProgramIndex::cpp_only(cpp_index_config).build_program_model(
+            LanguageId::Cpp,
+            &cpp_summaries,
+            &mut cpp_probe,
         );
-
-        let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
-        let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-        let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
-        let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
-        let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> =
-            BTreeMap::new();
-
-        for (file_id, cfgs, _, bound_specs, rids) in &cpp_lowered {
-            for &rid in rids {
-                rule_ids_set.insert(rid);
-            }
-            for cfg in &cfgs.cfgs {
-                if let Some(fid) = cpp_program_model.func_id(*file_id, cfg.callable) {
-                    cfg_map.insert(fid, cfg);
-                    for (&(cid, rid), bs) in bound_specs {
-                        if cid == cfg.callable {
-                            bound_by_rule.entry(rid).or_default().insert(fid, bs);
-                        }
-                    }
-                }
-            }
-        }
-
-        let rule_ids: Vec<RuleId> = rule_ids_set.into_iter().collect();
-        let empty_bound: BTreeMap<FuncId, &BoundTaintSpecs> = BTreeMap::new();
-        let cpp_taint_outputs: Vec<_> = pool.install(|| {
-            rule_ids
-                .par_iter()
-                .map(|&rule_id| {
-                    let prebound = bound_by_rule.get(&rule_id).unwrap_or(&empty_bound);
-                    solve_taint_rule_with_bound_specs(
-                        &cpp_program_model,
-                        &cfg_map,
-                        prebound,
-                        &empty_raw_specs,
-                        &file_texts_map,
-                        rule_id,
-                        &c_models,
-                        &taint_limits,
-                    )
-                })
-                .collect()
-        });
-
-        materialize_interproc_findings(
-            cpp_taint_outputs,
-            interproc_acc.all_incomplete,
+        let prebound_files: Vec<_> = cpp_taint_files
+            .iter()
+            .map(|f| (f.file_id, &f.cfgs, &f.bound_specs, &f.rule_ids))
+            .collect();
+        solve_and_materialize_prebound(
+            &pool,
+            &cpp_program_model,
+            &prebound_files,
+            &c_models,
+            &taint_limits,
             &rule_meta_map,
             &file_paths,
             &file_abs_paths,
-            interproc_acc.text_store,
             config.max_file_bytes,
-            interproc_acc.all_findings,
+            &mut interproc_acc,
         );
     }
 

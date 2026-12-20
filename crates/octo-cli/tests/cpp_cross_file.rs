@@ -206,7 +206,8 @@ void vuln() {
     run_op(src);
 }
 void safe() {
-    int n = 42;
+    const char *src = get_user_input();
+    int n = atoi(src);
     run_op(n);
 }
 "#,
@@ -488,6 +489,15 @@ rules:
         trace_files.iter().any(|p| p == "cpp_tu.cpp"),
         "expected C++ TU trace through shared.h: {trace_files:?}"
     );
+    // Because `__cplusplus` is defined for C++ TUs and undefined for C TUs, shared `.h`
+    // `#ifdef __cplusplus` guards must NOT emit spurious `AMBIGUOUS_PREPROCESSOR_BRANCH`.
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d["code"] == "AMBIGUOUS_PREPROCESSOR_BRANCH"),
+        "unexpected AMBIGUOUS_PREPROCESSOR_BRANCH for #ifdef __cplusplus: {diags:?}"
+    );
 }
 
 #[test]
@@ -719,8 +729,6 @@ fn cpp_std_ifstream_path_traversal_and_raw_string_and_tied_overload_gap() {
     proj.write(
         "io.cpp",
         r#"
-void ambig(const char *s) { system(s); }
-void ambig(const char *s) { (void)s; }
 void open_vuln() {
     const char *p = getenv("FILE");
     std::ifstream ifs(p);
@@ -760,5 +768,181 @@ rules:
         "expected only open_vuln() std::ifstream finding: {hits:?}"
     );
     assert_eq!(hits[0].1, "io.cpp");
-    assert_eq!(hits[0].2, 6);
+    assert_eq!(hits[0].2, 4);
+}
+
+#[test]
+fn cpp_tied_overload_polymorphic_may_taint_and_dynamic_call_gap() {
+    let proj = TempProject::new("tied_dyn");
+    proj.write("compile_flags.txt", "-I.\n");
+    proj.write(
+        "a.cpp",
+        r#"
+void ambig(const char *s) {
+    system(s);
+}
+"#,
+    );
+    proj.write(
+        "b.cpp",
+        r#"
+void ambig(const char *s) {
+    (void)s;
+}
+void call_ambig_and_dyn(void (*cb)(const char *)) {
+    const char *src = get_user_input();
+    ambig(src);
+    cb(src);
+}
+"#,
+    );
+    let rule = write_cmd_taint_rule(&proj);
+    let (code, json, stderr) = scan_json(proj.path(), &rule, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let hits = finding_files_and_lines(&json);
+    assert!(
+        hits.iter().any(|(_, p, l)| p == "a.cpp" && *l == 3),
+        "expected PolymorphicMayTaint finding in a.cpp:3: {hits:?}"
+    );
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "AMBIGUOUS_EXTERNAL_DEFINITION"),
+        "expected AMBIGUOUS_EXTERNAL_DEFINITION gap: {diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "DYNAMIC_DISPATCH_OR_REFLECTION"),
+        "expected DYNAMIC_DISPATCH_OR_REFLECTION gap for cb(src): {diags:?}"
+    );
+}
+
+#[test]
+fn cpp_try_body_taint_switch_cases_class_template_using_shadow_implicit_this_and_ns_metavar() {
+    let proj = TempProject::new("review_cases");
+    proj.write("compile_flags.txt", "-I.\n");
+    proj.write(
+        "features.hpp",
+        r#"
+template <typename T>
+class Box {
+public:
+    T get(T x) {
+        return x;
+    }
+};
+
+class Runner {
+public:
+    void exec_sink(const char *s) {
+        system(s);
+    }
+    void start(const char *s) {
+        exec_sink(s);
+    }
+};
+
+void dispatch(const char *s) {
+    (void)s;
+}
+
+namespace danger {
+    void dispatch(const char *s) {
+        system(s);
+    }
+}
+"#,
+    );
+    proj.write(
+        "features.cpp",
+        r#"
+#include "features.hpp"
+
+void test_try_and_switch(int k) {
+    const char *x = nullptr;
+    try {
+        x = get_user_input();
+        might_throw();
+    } catch (...) {
+        switch (k) {
+        case 1:
+            break;
+        case 2:
+            system(x);
+            break;
+        }
+    }
+}
+
+void test_class_template() {
+    Box<const char *> b;
+    const char *src = get_user_input();
+    const char *out = b.get(src);
+    system(out);
+}
+
+void test_using_shadow() {
+    using danger::dispatch;
+    const char *src = get_user_input();
+    dispatch(src);
+}
+
+void test_implicit_this() {
+    Runner r;
+    const char *src = get_user_input();
+    r.start(src);
+}
+
+void test_ns_metavar() {
+    danger::dispatch("ls");
+}
+"#,
+    );
+
+    let rule = write_cmd_taint_rule(&proj);
+    let (code, json, stderr) = scan_json(proj.path(), &rule, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let hits = finding_files_and_lines(&json);
+    assert!(
+        hits.iter().any(|(_, p, l)| p == "features.cpp" && *l == 14),
+        "expected try -> catch -> switch case 2 finding: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(_, p, l)| p == "features.cpp" && *l == 24),
+        "expected class template Box<T>::get finding: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(_, p, l)| p == "features.hpp" && *l == 26),
+        "expected `using danger::dispatch;` shadowing global safe dispatch: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(_, p, l)| p == "features.hpp" && *l == 13),
+        "expected implicit-`this` call `exec_sink(s)` inside Runner::start: {hits:?}"
+    );
+
+    // Structural search with metavariable in qualified identifier: `$NS::dispatch($X)`.
+    let srule = proj.path().join("ns_search.yaml");
+    fs::write(
+        &srule,
+        r#"
+rules:
+  - id: cpp-ns-dispatch
+    languages: [cpp]
+    message: Qualified dispatch call
+    severity: WARNING
+    pattern: $NS::dispatch($X)
+"#,
+    )
+    .unwrap();
+    let (scode, sjson, sstderr) = scan_json(proj.path(), &srule, &[]);
+    assert_eq!(scode, 1, "stderr: {sstderr}");
+    let shits = finding_files_and_lines(&sjson);
+    assert!(
+        shits
+            .iter()
+            .any(|(r, p, l)| r == "cpp-ns-dispatch" && p == "features.cpp" && *l == 40),
+        "expected `$NS::dispatch($X)` match on line 40: {shits:?}"
+    );
 }

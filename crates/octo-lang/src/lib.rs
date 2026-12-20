@@ -51,10 +51,7 @@ pub use c_index::{
     parse_compile_commands_json, parse_compile_flags_txt, parse_define_flag, split_shell_command,
 };
 pub use c_preproc::{IncludedHeader, PreprocConfig};
-pub use cpp_cfg::{
-    CppProjectTypes, extract_cpp_known_types, lower_cpp_file_to_cfgs_with_types,
-    normalize_cpp_type, strip_template_args,
-};
+pub use cpp_cfg::{CppProjectTypes, extract_cpp_known_types};
 pub use cpp_index::{
     CppCallHint, CppClassSummary, CppFileExportSummary, CppFileIndexSummary, CppFuncSummary,
     CppIndexConfig, build_cpp_program_model_from_summaries, lower_cpp_file_and_extract_summary,
@@ -87,6 +84,47 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     }
 }
 
+/// Shared cancel/deadline wrapper for bounded C and C++ preprocessing + lowering.
+fn preprocess_and_lower_c_like(
+    lang: LanguageId,
+    file_id: FileId,
+    file_path: Option<&Path>,
+    text: Arc<str>,
+    preproc: &PreprocConfig,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
+    if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return LoweredFile {
+            ast: NormalizedAst::empty(file_id, lang, text),
+            incomplete: Vec::new(),
+            included_headers: Vec::new(),
+            cancelled: true,
+            timed_out: false,
+        };
+    }
+    if limits.deadline.is_some_and(|d| Instant::now() >= d) {
+        let len = text.len().min(u32::MAX as usize) as u32;
+        return LoweredFile {
+            ast: NormalizedAst::empty(file_id, lang, text),
+            incomplete: vec![IncompleteSiteKey::new(
+                file_id,
+                ByteSpan::new(0, len),
+                IncompleteCode::FileTimeoutExceeded,
+                None,
+            )],
+            included_headers: Vec::new(),
+            cancelled: false,
+            timed_out: true,
+        };
+    }
+    match lang {
+        LanguageId::Cpp => {
+            cpp_lower::preprocess_and_lower_cpp(file_id, file_path, &text, preproc, limits)
+        }
+        _ => c_lower::preprocess_and_lower_c(file_id, file_path, &text, preproc, limits),
+    }
+}
+
 /// Runs the bounded C/C++ preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
 /// the expanded buffer into a C++ [`NormalizedAst`] with `SpanMap` + `ExpansionTable` provenance.
 ///
@@ -99,31 +137,7 @@ pub fn preprocess_and_lower_cpp_file(
     preproc: &PreprocConfig,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return LoweredFile {
-            ast: NormalizedAst::empty(file_id, LanguageId::Cpp, text),
-            incomplete: Vec::new(),
-            included_headers: Vec::new(),
-            cancelled: true,
-            timed_out: false,
-        };
-    }
-    if limits.deadline.is_some_and(|d| Instant::now() >= d) {
-        let len = text.len().min(u32::MAX as usize) as u32;
-        return LoweredFile {
-            ast: NormalizedAst::empty(file_id, LanguageId::Cpp, text),
-            incomplete: vec![IncompleteSiteKey::new(
-                file_id,
-                ByteSpan::new(0, len),
-                IncompleteCode::FileTimeoutExceeded,
-                None,
-            )],
-            included_headers: Vec::new(),
-            cancelled: false,
-            timed_out: true,
-        };
-    }
-    cpp_lower::preprocess_and_lower_cpp(file_id, file_path, &text, preproc, limits)
+    preprocess_and_lower_c_like(LanguageId::Cpp, file_id, file_path, text, preproc, limits)
 }
 
 /// Runs the bounded C preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
@@ -138,31 +152,7 @@ pub fn preprocess_and_lower_c_file(
     preproc: &PreprocConfig,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return LoweredFile {
-            ast: NormalizedAst::empty(file_id, LanguageId::C, text),
-            incomplete: Vec::new(),
-            included_headers: Vec::new(),
-            cancelled: true,
-            timed_out: false,
-        };
-    }
-    if limits.deadline.is_some_and(|d| Instant::now() >= d) {
-        let len = text.len().min(u32::MAX as usize) as u32;
-        return LoweredFile {
-            ast: NormalizedAst::empty(file_id, LanguageId::C, text),
-            incomplete: vec![IncompleteSiteKey::new(
-                file_id,
-                ByteSpan::new(0, len),
-                IncompleteCode::FileTimeoutExceeded,
-                None,
-            )],
-            included_headers: Vec::new(),
-            cancelled: false,
-            timed_out: true,
-        };
-    }
-    c_lower::preprocess_and_lower_c(file_id, file_path, &text, preproc, limits)
+    preprocess_and_lower_c_like(LanguageId::C, file_id, file_path, text, preproc, limits)
 }
 
 /// Resource limits and cooperative cancellation controls for parsing and lowering.

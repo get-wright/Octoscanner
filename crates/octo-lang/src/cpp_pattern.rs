@@ -8,6 +8,7 @@
 //! - `catch(...)` vs argument, parameter, and statement `...` ellipsis holes
 //! - Fail-closed rejection of any `tree-sitter-cpp` syntax error or missing node.
 
+use crate::c_preproc::scan_cpp_raw_string_end;
 use crate::cpp_lower::lower_cpp_pattern_tree;
 use crate::parser_pool::with_parser;
 use octo_core::{
@@ -567,49 +568,16 @@ fn rewrite_cpp_pattern(source: &str) -> Result<RewriteOutput, PatternParseError>
         }
 
         // C++ raw string literal: `R"delim(...)delim"`, `u8R"..."`, `LR"..."`, `uR"..."`, `UR"..."`.
-        let raw_prefix_len = match b {
-            b'R' if bytes.get(i + 1) == Some(&b'"') => 1,
-            b'L' | b'u' | b'U'
-                if bytes.get(i + 1) == Some(&b'R') && bytes.get(i + 2) == Some(&b'"') =>
-            {
-                2
-            }
-            b'u' if bytes.get(i + 1) == Some(&b'8')
-                && bytes.get(i + 2) == Some(&b'R')
-                && bytes.get(i + 3) == Some(&b'"') =>
-            {
-                3
-            }
-            _ => 0,
-        };
-        if raw_prefix_len > 0 {
+        if let Some(end) = scan_cpp_raw_string_end(bytes, i) {
             clear_arg_start(&mut frames);
             let start = i;
-            let delim_start = i + raw_prefix_len + 1;
-            if let Some(rel_paren) = bytes[delim_start..].iter().position(|&c| c == b'(') {
-                let delim = &bytes[delim_start..delim_start + rel_paren];
-                let mut j = delim_start + rel_paren + 1;
-                let mut closed = false;
-                while j < bytes.len() {
-                    if bytes[j] == b')'
-                        && bytes.len() - (j + 1) > delim.len()
-                        && &bytes[j + 1..j + 1 + delim.len()] == delim
-                        && bytes[j + 1 + delim.len()] == b'"'
-                    {
-                        j += 1 + delim.len() + 1;
-                        closed = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                i = if closed { j } else { bytes.len() };
-                push_verbatim(&mut rewritten, &mut segments, start, i);
-                at_stmt_start = false;
-                prev_can_call = false;
-                prev_ident_char = false;
-                prev_word = None;
-                continue;
-            }
+            i = end;
+            push_verbatim(&mut rewritten, &mut segments, start, i);
+            at_stmt_start = false;
+            prev_can_call = false;
+            prev_ident_char = false;
+            prev_word = None;
+            continue;
         }
 
         // Prefixed string/char literal (`u8"..."`, `L"..."`, `u'...'`, `U"..."`) or ordinary string/char.

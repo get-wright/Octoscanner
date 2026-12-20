@@ -12,7 +12,7 @@
 
 use crate::LoweredFile;
 use crate::ParseLimits;
-use crate::c_preproc::{PreprocConfig, preprocess_c};
+use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind,
@@ -48,7 +48,15 @@ pub(crate) fn preprocess_and_lower_cpp(
     config: &PreprocConfig,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    let pp = preprocess_c(file_id, file_path, text, config);
+    let mut cpp_cfg = config.clone();
+    let user_set_cplusplus = cpp_cfg.defines.iter().any(|(k, _)| k == "__cplusplus")
+        || cpp_cfg.undefines.iter().any(|u| u == "__cplusplus");
+    if !user_set_cplusplus {
+        cpp_cfg
+            .defines
+            .push(("__cplusplus".to_string(), Some("201703L".to_string())));
+    }
+    let pp = preprocess_c(file_id, file_path, text, &cpp_cfg);
     let mut lowered = parse_and_lower_cpp_buffer(
         file_id,
         pp.expanded,
@@ -224,40 +232,9 @@ fn find_cpp20_module_directives(text: &str) -> Vec<ByteSpan> {
             continue;
         }
         // Raw string literal.
-        let raw_prefix = match b {
-            b'R' if bytes.get(i + 1) == Some(&b'"') => 1,
-            b'L' | b'u' | b'U'
-                if bytes.get(i + 1) == Some(&b'R') && bytes.get(i + 2) == Some(&b'"') =>
-            {
-                2
-            }
-            b'u' if bytes.get(i + 1) == Some(&b'8')
-                && bytes.get(i + 2) == Some(&b'R')
-                && bytes.get(i + 3) == Some(&b'"') =>
-            {
-                3
-            }
-            _ => 0,
-        };
-        if raw_prefix > 0 {
-            let delim_start = i + raw_prefix + 1;
-            if let Some(rel) = bytes[delim_start..].iter().position(|&c| c == b'(') {
-                let delim = &bytes[delim_start..delim_start + rel];
-                let mut j = delim_start + rel + 1;
-                while j < bytes.len() {
-                    if bytes[j] == b')'
-                        && bytes.len() - (j + 1) > delim.len()
-                        && &bytes[j + 1..j + 1 + delim.len()] == delim
-                        && bytes[j + 1 + delim.len()] == b'"'
-                    {
-                        j += 1 + delim.len() + 1;
-                        break;
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
+        if let Some(end) = scan_cpp_raw_string_end(bytes, i) {
+            i = end;
+            continue;
         }
         // Regular string/char literal.
         if b == b'"' || b == b'\'' {
@@ -889,18 +866,37 @@ impl<'t, 'h, 's, 'l> CppLowerer<'t, 'h, 's, 'l> {
             return;
         }
 
-        // `qualified_identifier` (`std::system`, `Widget::run`, `ns::func`): preserve as a single
-        // leaf-friendly node whose `span` covers the full qualified name, or child parts for templates.
+        // `qualified_identifier` (`std::system`, `Widget::run`, `ns::func`): lower as
+        // `Attribute` with `op_span = "::"` and child nodes (`scope`, `name`) so patterns
+        // with metavariables like `$NS::run($X)` match cleanly without losing structure.
         if kind_str == "qualified_identifier" {
             if !self.has_node_budget(span) {
                 return;
             }
+            let mut op_span = ByteSpan::new(0, 0);
+            let mut c2 = node.walk();
+            if c2.goto_first_child() {
+                loop {
+                    let ch = c2.node();
+                    if !ch.is_named() && ch.kind() == "::" {
+                        op_span = node_span(ch);
+                        break;
+                    }
+                    if !c2.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
             let id = self.push_node(
-                AstNodeKind::Identifier,
+                AstNodeKind::Attribute,
                 span,
                 Some(parent),
                 AstNodeDetail::None,
             );
+            self.nodes[id.0 as usize].op_span = op_span;
+            let mut kids = Vec::new();
+            self.lower_children(cursor, id, depth + 1, &mut kids);
+            self.set_children(id, &kids);
             out.push(id);
             return;
         }

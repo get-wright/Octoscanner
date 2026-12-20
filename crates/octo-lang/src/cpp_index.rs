@@ -11,8 +11,9 @@
 
 use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
-    extract_declarator_ident, find_class_body, find_func_def_header, is_template_decl,
-    lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr, strip_template_args,
+    extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
+    is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
+    strip_template_args,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
@@ -20,6 +21,7 @@ use octo_core::{
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan,
     PathExistenceProbe, ProgramModel,
 };
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Zero-offset semantic export summary for a C++ translation unit (ADR 0005 Early Cutoff #1).
@@ -94,6 +96,8 @@ pub struct CppFileIndexSummary {
     pub rel_path: String,
     pub classes: Vec<CppClassSummary>,
     pub funcs: Vec<CppFuncSummary>,
+    /// Call instruction sites already matched locally by a rule source/sink/sanitizer.
+    pub matched_indirect_sites: FxHashSet<IlNodeId>,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -261,6 +265,7 @@ fn extract_summary_from_lowered(
         rel_path: rel_path.to_string(),
         classes,
         funcs,
+        matched_indirect_sites: FxHashSet::default(),
         incomplete: lowered.file_cfgs.incomplete.clone(),
     }
 }
@@ -305,7 +310,7 @@ fn collect_class_summaries(
                     && ast.node_text(kid).trim_start().starts_with(':')
                 {
                     for &bk in ast.child_ids(kid) {
-                        if ast.node(bk).kind == AstNodeKind::Identifier {
+                        if is_cpp_name_node(ast, bk) {
                             let bname = strip_template_args(ast.node_text(bk).trim()).to_string();
                             if !bname.is_empty() {
                                 let full_base = if !namespace.is_empty() && !bname.contains("::") {
@@ -776,10 +781,31 @@ pub fn build_cpp_program_model_from_summaries(
                 continue;
             };
             for call in &f.calls {
+                let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
                 let Some(ref raw_callee) = call.callee_name else {
+                    // Dynamic / indirect call (function pointer, member pointer, callable expr):
+                    // never silently skip (ADR 0002).
+                    if !summary.matched_indirect_sites.contains(&call.instr) {
+                        incomplete_set.insert(IncompleteSiteKey::new(
+                            call.origin.file,
+                            call.origin.range,
+                            IncompleteCode::DynamicDispatchOrReflection,
+                            None,
+                        ));
+                    }
+                    call_graph.insert_site(
+                        site_key,
+                        CallSiteMeta {
+                            caller: caller_fid,
+                            resolution: CallResolution::Unresolved(
+                                IncompleteCode::DynamicDispatchOrReflection,
+                            ),
+                            receiver_binds_self: false,
+                            origin: call.origin,
+                        },
+                    );
                     continue;
                 };
-                let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
                 let callee_clean = strip_template_args(raw_callee);
 
                 // Case A: Constructor call (`Widget w(src);` or `new Widget(src)`).
@@ -845,8 +871,17 @@ pub fn build_cpp_program_model_from_summaries(
                     let cls = resolve_class_name(cls_raw, &f.namespace);
                     let short = format!("~{}", short_cpp_name(&cls));
                     if let Some(cands) = methods_by_class_name.get(&(cls, short)) {
-                        let (targets, _) = filter_overloads(cands, summary.file_id, 0, &[]);
+                        let (mut targets, _) = filter_overloads(cands, summary.file_id, 0, &[]);
                         if !targets.is_empty() {
+                            if targets.len() > max_poly {
+                                targets.truncate(max_poly);
+                                incomplete_set.insert(IncompleteSiteKey::new(
+                                    call.origin.file,
+                                    call.origin.range,
+                                    IncompleteCode::PolymorphicTargetBudgetExceeded,
+                                    None,
+                                ));
+                            }
                             let resolution = if targets.len() == 1 {
                                 CallResolution::Resolved(targets)
                             } else {
@@ -866,10 +901,30 @@ pub fn build_cpp_program_model_from_summaries(
                     continue;
                 }
 
-                // Case C: Method call (`obj.m(...)`, `ptr->m(...)`, `this->m(...)`).
+                // Case C: Method call (`obj.m(...)`, `ptr->m(...)`, `this->m(...)`, or implicit `this`).
                 if call.is_method {
                     let method_short = short_cpp_name(callee_clean).to_string();
                     let Some(ref recv_ty) = call.receiver_type else {
+                        // Method call on an unknown receiver type: never silently skip (ADR 0002).
+                        if !summary.matched_indirect_sites.contains(&call.instr) {
+                            incomplete_set.insert(IncompleteSiteKey::new(
+                                call.origin.file,
+                                call.origin.range,
+                                IncompleteCode::DynamicDispatchOrReflection,
+                                None,
+                            ));
+                        }
+                        call_graph.insert_site(
+                            site_key,
+                            CallSiteMeta {
+                                caller: caller_fid,
+                                resolution: CallResolution::Unresolved(
+                                    IncompleteCode::DynamicDispatchOrReflection,
+                                ),
+                                receiver_binds_self: true,
+                                origin: call.origin,
+                            },
+                        );
                         continue;
                     };
                     let cls = resolve_class_name(recv_ty, &f.namespace);
@@ -1021,9 +1076,21 @@ pub fn build_cpp_program_model_from_summaries(
                         }
                     }
                 } else {
-                    // Unqualified call: lexical enclosing namespaces -> `using` decls -> `using namespace` -> global.
-                    // 1. Inside a class method, prefer same-class static helper if present.
-                    if let Some(ref cls) = f.class_name
+                    // Unqualified call precedence (ADR 0002):
+                    // 1. Explicit `using ns::f;` declarations at the current scope (so global
+                    //    functions never shadow `using ns::f;`).
+                    for ud in &f.using_decls {
+                        if let Some((ns, short)) = ud.rsplit_once("::")
+                            && short == callee_clean
+                            && let Some(list) =
+                                free_by_ns_name.get(&(ns.to_string(), short.to_string()))
+                        {
+                            candidate_idxs.extend_from_slice(list);
+                        }
+                    }
+                    // 2. Inside a class method, same-class static helpers.
+                    if candidate_idxs.is_empty()
+                        && let Some(ref cls) = f.class_name
                         && let Some(list) =
                             methods_by_class_name.get(&(cls.clone(), callee_clean.to_string()))
                     {
@@ -1033,32 +1100,17 @@ pub fn build_cpp_program_model_from_summaries(
                             }
                         }
                     }
-                    // 2. Enclosing namespaces from innermost to outermost.
+                    // 3. Enclosing namespaces from innermost to outermost (before global `""`).
                     if candidate_idxs.is_empty() {
                         let mut ns = f.namespace.as_str();
-                        loop {
+                        while !ns.is_empty() {
                             if let Some(list) =
                                 free_by_ns_name.get(&(ns.to_string(), callee_clean.to_string()))
                             {
                                 candidate_idxs.extend_from_slice(list);
                                 break;
                             }
-                            if ns.is_empty() {
-                                break;
-                            }
                             ns = ns.rsplit_once("::").map_or("", |(parent, _)| parent);
-                        }
-                    }
-                    // 3. Explicit `using ns::f;` declarations.
-                    if candidate_idxs.is_empty() {
-                        for ud in &f.using_decls {
-                            if let Some((ns, short)) = ud.rsplit_once("::")
-                                && short == callee_clean
-                                && let Some(list) =
-                                    free_by_ns_name.get(&(ns.to_string(), short.to_string()))
-                            {
-                                candidate_idxs.extend_from_slice(list);
-                            }
                         }
                     }
                     // 4. `using namespace ns;` directives.
