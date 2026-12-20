@@ -651,11 +651,16 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 return;
             }
             self.record_unsupported(span);
+            let detail = if kind_str == "go_statement" {
+                AstNodeDetail::GoStmt
+            } else {
+                AstNodeDetail::None
+            };
             let id = self.push_node(
                 AstNodeKind::Opaque(IncompleteCode::UnsupportedLanguageConstruct),
                 span,
                 Some(parent),
-                AstNodeDetail::None,
+                detail,
             );
             let mut kids = Vec::new();
             self.lower_children(cursor, id, depth + 1, &mut kids);

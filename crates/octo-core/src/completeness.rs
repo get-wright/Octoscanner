@@ -53,6 +53,8 @@ pub enum IncompleteCode {
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
+    ExcludedByBuildConstraint,
+    MissingBuildMetadata,
     UnsupportedLanguageConstruct,
     DynamicDispatchOrReflection,
     DecoratorIndirection,
@@ -77,8 +79,11 @@ impl IncompleteCode {
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
             Self::UnsupportedLanguageConstruct
             | Self::DynamicDispatchOrReflection
-            | Self::DecoratorIndirection => IncompleteClass::PrecisionTierGap,
-            Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
+            | Self::DecoratorIndirection
+            | Self::MissingBuildMetadata => IncompleteClass::PrecisionTierGap,
+            Self::ExcludedByIgnoreOrVendor | Self::ExcludedByBuildConstraint => {
+                IncompleteClass::SkippedScope
+            }
         }
     }
 
@@ -98,6 +103,8 @@ impl IncompleteCode {
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
+            Self::ExcludedByBuildConstraint => "EXCLUDED_BY_BUILD_CONSTRAINT",
+            Self::MissingBuildMetadata => "MISSING_BUILD_METADATA",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
             Self::DecoratorIndirection => "DECORATOR_INDIRECTION",
@@ -122,6 +129,10 @@ impl IncompleteCode {
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
+            Self::ExcludedByBuildConstraint => {
+                "excluded by Go build constraint or platform filename suffix"
+            }
+            Self::MissingBuildMetadata => "missing go.mod or go.work build metadata",
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"

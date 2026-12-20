@@ -39,6 +39,9 @@ pub enum CallResolution {
     /// Multi-target resolution joined with may-taint semantics (e.g., ambiguous local receiver classes,
     /// structural interfaces, virtual overrides).
     PolymorphicMayTaint(Vec<FuncId>),
+    /// Fire-and-forget asynchronous call (e.g., Go `go f(x)`): propagates argument/receiver taint
+    /// into callee sinks and direct side effects while ignoring return values.
+    FireAndForget(Vec<FuncId>),
     /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
     Unresolved(IncompleteCode),
 }
@@ -47,7 +50,9 @@ impl CallResolution {
     /// Returns all resolved target [`FuncId`]s (empty for `Unresolved`).
     pub fn targets(&self) -> &[FuncId] {
         match self {
-            Self::Resolved(ts) | Self::PolymorphicMayTaint(ts) => ts.as_slice(),
+            Self::Resolved(ts) | Self::PolymorphicMayTaint(ts) | Self::FireAndForget(ts) => {
+                ts.as_slice()
+            }
             Self::Unresolved(_) => &[],
         }
     }

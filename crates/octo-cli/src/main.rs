@@ -84,6 +84,12 @@ struct ScanArgs {
     /// Explicit Python import source root (repeatable).
     #[arg(long = "python-root")]
     python_roots: Vec<PathBuf>,
+    /// Target Go operating system (`GOOS`) for build-constraint filtering (defaults to host OS).
+    #[arg(long = "goos")]
+    goos: Option<String>,
+    /// Target Go architecture (`GOARCH`) for build-constraint filtering (defaults to host arch).
+    #[arg(long = "goarch")]
+    goarch: Option<String>,
     /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs.
     #[arg(long = "max-scc-rounds", default_value_t = 16)]
     max_scc_rounds: u32,
@@ -127,6 +133,8 @@ fn main() -> ExitCode {
                 max_match_states,
                 max_cfg_iters,
                 python_roots,
+                goos,
+                goarch,
                 max_scc_rounds,
                 max_shape_depth,
                 max_polymorphic_targets,
@@ -159,6 +167,8 @@ fn main() -> ExitCode {
                 max_match_states,
                 max_cfg_iters,
                 python_roots,
+                goos,
+                goarch,
                 max_scc_rounds,
                 max_shape_depth,
                 max_polymorphic_targets,
