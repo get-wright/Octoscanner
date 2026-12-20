@@ -4,6 +4,7 @@
 //! never leave this crate.
 
 mod c_cfg;
+mod c_index;
 mod c_lower;
 mod c_pattern;
 mod c_preproc;
@@ -38,8 +39,16 @@ pub struct LoweredFile {
     pub timed_out: bool,
 }
 
+pub use c_index::{
+    CBuildMetadata, CCallHint, CFileExportSummary, CFileIndexSummary, CFlagSet, CFuncSummary,
+    CIndexConfig, CompileCommandEntry, build_c_program_model, build_c_program_model_from_summaries,
+    extract_c_file_index_summary, load_c_build_metadata, parse_c_compiler_flags,
+    parse_compile_commands_json, parse_compile_flags_txt, parse_define_flag, split_shell_command,
+};
 pub use c_preproc::{IncludedHeader, PreprocConfig};
-pub use index::{LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter};
+pub use index::{
+    CIndexAdapter, LanguageFileSummary, LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
+};
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
     build_program_model, build_program_model_from_summaries, extract_file_index_summary,

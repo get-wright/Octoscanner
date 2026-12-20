@@ -9,12 +9,12 @@ mod shape;
 mod solver;
 
 pub use bind::{
-    BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_with_ast,
-    bind_taint_specs_with_hints,
+    BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_resolved,
+    bind_taint_specs_with_ast, bind_taint_specs_with_hints, remap_cfg_origin_files,
 };
 pub use interproc::{
     AccessPath, FunctionSummary, InterprocFinding, InterprocOutput, compute_tarjan_sccs,
-    solve_taint_rule,
+    solve_taint_rule, solve_taint_rule_with_bound_specs,
 };
 pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;

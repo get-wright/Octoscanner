@@ -1,0 +1,778 @@
+//! End-to-end C cross-file taint, `compile_commands.json` / `compile_flags.txt`,
+//! linkage isolation, unknown `#ifdef`, function-pointer resolution, and precision-tier gap
+//! acceptance tests (Issue #13 / ADR 0002 / ADR 0003).
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_octoscanner")
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "octoscanner_c_cross_{label}_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_cmdi_rule(dir: &Path) -> PathBuf {
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        r#"
+rules:
+  - id: c-cross-cmdi
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Cross-file command injection
+    pattern-sources:
+      - pattern: getenv($K)
+      - pattern: argv[$I]
+    pattern-sanitizers:
+      - pattern: sanitize_cmd($X)
+    pattern-sinks:
+      - patterns:
+          - pattern: system($CMD)
+          - focus-metavariable: $CMD
+"#,
+    )
+    .unwrap();
+    rules
+}
+
+fn run_scan_raw(
+    rules_path: &Path,
+    target: &Path,
+    format: &str,
+    extra_args: &[&str],
+) -> (i32, String, String) {
+    let out = Command::new(bin_path())
+        .args(["scan", "--rules"])
+        .arg(rules_path)
+        .args(["--format", format])
+        .args(extra_args)
+        .arg(target)
+        .output()
+        .expect("failed to execute octoscanner");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (code, stdout, stderr)
+}
+
+fn run_scan_json(rules_path: &Path, target: &Path, extra_args: &[&str]) -> (i32, Value, String) {
+    let (code, stdout, stderr) = run_scan_raw(rules_path, target, "json", extra_args);
+    let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+        panic!("invalid JSON output (exit={code}): {err}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    });
+    (code, json, stderr)
+}
+
+#[test]
+fn header_declaration_matched_to_external_definition_with_stitched_cross_file_trace() {
+    let dir = make_temp_dir("hdr_ext_trace");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("include")).unwrap();
+
+    fs::write(
+        proj.join("include/util.h"),
+        "#ifndef UTIL_H\n#define UTIL_H\nint run_cmd(const char *cmd);\n#endif\n",
+    )
+    .unwrap();
+    let util_c = r#"#include "util.h"
+int run_cmd(const char *cmd) {
+    return system(cmd);
+}
+"#;
+    fs::write(proj.join("util.c"), util_c).unwrap();
+    let main_c = r#"#include "util.h"
+int main(int argc, char **argv) {
+    char *input = argv[1];
+    return run_cmd(input);
+}
+"#;
+    fs::write(proj.join("main.c"), main_c).unwrap();
+
+    let rules = write_cmdi_rule(&dir);
+    let inc_arg = proj.join("include").to_string_lossy().into_owned();
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["-I", &inc_arg]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "got {findings:?}");
+    let f = &findings[0];
+    assert_eq!(f["file"], "util.c");
+    assert_eq!(f["start_line"], 3);
+
+    // Verify stitched cross-file trace spans `main.c` -> `util.c`.
+    let trace = f["trace"].as_array().unwrap();
+    let files: Vec<&str> = trace.iter().map(|s| s["file"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = trace.iter().map(|s| s["kind"].as_str().unwrap()).collect();
+    assert!(files.contains(&"main.c"), "trace: {trace:?}");
+    assert!(files.contains(&"util.c"), "trace: {trace:?}");
+    assert_eq!(kinds.first(), Some(&"source"), "trace: {trace:?}");
+    assert!(kinds.contains(&"call"), "trace: {trace:?}");
+    assert!(kinds.contains(&"parameter"), "trace: {trace:?}");
+    assert_eq!(kinds.last(), Some(&"sink"), "trace: {trace:?}");
+
+    // Header include guard must NOT emit `AMBIGUOUS_PREPROCESSOR_BRANCH`, and `-I` prevents `MISSING_BUILD_METADATA`.
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d["code"] == "AMBIGUOUS_PREPROCESSOR_BRANCH"),
+        "unexpected branch ambiguity: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d["code"] == "MISSING_BUILD_METADATA"),
+        "unexpected missing build metadata when -I passed: {diags:?}"
+    );
+
+    // Determinism across `--jobs 1` vs `--jobs 4` for JSON and SARIF.
+    let (c1, j1, _) = run_scan_raw(&rules, &proj, "json", &["-I", &inc_arg, "--jobs", "1"]);
+    let (c4, j4, _) = run_scan_raw(&rules, &proj, "json", &["-I", &inc_arg, "--jobs", "4"]);
+    assert_eq!(c1, 1);
+    assert_eq!(c4, 1);
+    assert_eq!(j1, j4, "JSON must be byte-for-byte identical across --jobs");
+
+    let (sc1, s1, _) = run_scan_raw(&rules, &proj, "sarif", &["-I", &inc_arg, "--jobs", "1"]);
+    let (sc4, s4, _) = run_scan_raw(&rules, &proj, "sarif", &["-I", &inc_arg, "--jobs", "4"]);
+    assert_eq!(sc1, 1);
+    assert_eq!(sc4, 1);
+    assert_eq!(
+        s1, s4,
+        "SARIF must be byte-for-byte identical across --jobs"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn macro_wrapped_sink_across_files_reports_exact_original_source_spans() {
+    let dir = make_temp_dir("macro_cross_file");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("inc")).unwrap();
+
+    fs::write(
+        proj.join("inc/macros.h"),
+        "#define EXEC_CMD(x) system(x)\nint dispatch(const char *arg);\n",
+    )
+    .unwrap();
+    let exec_c = r#"#include "macros.h"
+int dispatch(const char *arg) {
+    return EXEC_CMD(arg);
+}
+"#;
+    fs::write(proj.join("exec.c"), exec_c).unwrap();
+    let main_c = r#"#include "macros.h"
+int main(void) {
+    char *u = getenv("USER_CMD");
+    return dispatch(u);
+}
+"#;
+    fs::write(proj.join("main.c"), main_c).unwrap();
+
+    let rules = write_cmdi_rule(&dir);
+    let inc = proj.join("inc").to_string_lossy().into_owned();
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["--include-dir", &inc]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "got {findings:?}");
+    let f = &findings[0];
+    assert_eq!(f["file"], "exec.c");
+    assert_eq!(f["start_line"], 3);
+    let expected_arg_start = exec_c.find("EXEC_CMD(arg)").unwrap() + "EXEC_CMD(".len();
+    assert_eq!(f["start_byte"], expected_arg_start as u64);
+    assert_eq!(f["end_byte"], (expected_arg_start + "arg".len()) as u64);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compile_commands_compile_flags_and_cli_overrides_select_active_ifdef_branch() {
+    let dir = make_temp_dir("compile_db_ifdef");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("hdrs")).unwrap();
+
+    fs::write(proj.join("hdrs/api.h"), "int run_cmd(const char *c);\n").unwrap();
+    fs::write(
+        proj.join("exec.c"),
+        r#"#include "api.h"
+#ifdef USE_SAFE
+int run_cmd(const char *c) {
+    return safe_exec(c);
+}
+#else
+int run_cmd(const char *c) {
+    return system(c);
+}
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.c"),
+        r#"#include "api.h"
+int main(int argc, char **argv) {
+    return run_cmd(argv[1]);
+}
+"#,
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+
+    // 1. Explicit `--compile-commands` with `-DUSE_SAFE` (shell-escaped `command` form) -> safe (exit 0)!
+    let db_safe_path = dir.join("db_safe.json");
+    let db_safe = format!(
+        r#"[
+  {{"directory": "{}", "file": "exec.c", "command": "cc -Ihdrs -DUSE_SAFE -c exec.c"}},
+  {{"directory": "{}", "file": "main.c", "arguments": ["cc", "-I", "hdrs", "-c", "main.c"]}}
+]"#,
+        proj.display(),
+        proj.display()
+    );
+    fs::write(&db_safe_path, db_safe).unwrap();
+    let db_safe_str = db_safe_path.to_string_lossy().into_owned();
+    let (code_safe, json_safe, stderr_safe) =
+        run_scan_json(&rules, &proj, &["--compile-commands", &db_safe_str]);
+    assert_eq!(code_safe, 0, "stderr: {stderr_safe}\njson: {json_safe}");
+    assert_eq!(json_safe["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(json_safe["completeness"]["complete"], true);
+
+    // 2. Explicit `--compile-commands` with `-UUSE_SAFE` -> `#else` vulnerable branch, ZERO ambiguity!
+    let db_vuln_path = dir.join("db_vuln.json");
+    let db_vuln = format!(
+        r#"[
+  {{"directory": "{}", "file": "exec.c", "arguments": ["cc", "-Ihdrs", "-UUSE_SAFE", "-c", "exec.c"]}},
+  {{"directory": "{}", "file": "main.c", "arguments": ["cc", "-Ihdrs", "-c", "main.c"]}}
+]"#,
+        proj.display(),
+        proj.display()
+    );
+    fs::write(&db_vuln_path, db_vuln).unwrap();
+    let db_vuln_str = db_vuln_path.to_string_lossy().into_owned();
+    let (code_vuln, json_vuln, _) =
+        run_scan_json(&rules, &proj, &["--compile-commands", &db_vuln_str]);
+    assert_eq!(code_vuln, 1);
+    assert_eq!(json_vuln["findings"].as_array().unwrap().len(), 1);
+    let diags_v = json_vuln["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        !diags_v
+            .iter()
+            .any(|d| d["code"] == "AMBIGUOUS_PREPROCESSOR_BRANCH"),
+        "explicit -UUSE_SAFE must not emit ambiguity: {diags_v:?}"
+    );
+
+    // 3. CLI `-D USE_SAFE` overrides `-UUSE_SAFE` from compile_commands.json -> safe (exit 0)!
+    let (code_override, json_override, _) = run_scan_json(
+        &rules,
+        &proj,
+        &["--compile-commands", &db_vuln_str, "-D", "USE_SAFE"],
+    );
+    assert_eq!(code_override, 0);
+    assert_eq!(json_override["findings"].as_array().unwrap().len(), 0);
+
+    // 4. Auto-discovered `compile_flags.txt` at scan root with `-Ihdrs` + `-DUSE_SAFE` -> safe (exit 0)!
+    fs::write(
+        proj.join("compile_flags.txt"),
+        "# auto-discovered flags\n-Ihdrs\n-DUSE_SAFE\n",
+    )
+    .unwrap();
+    let (code_flags, json_flags, _) = run_scan_json(&rules, &proj, &[]);
+    assert_eq!(code_flags, 0);
+    assert_eq!(json_flags["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(json_flags["completeness"]["complete"], true);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_ifdef_analyzes_both_branches_conservatively_with_precision_gap() {
+    let dir = make_temp_dir("unknown_ifdef");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    // Case 1: Vulnerable code is inside `#ifdef UNKNOWN_FLAG` (NOT `#else`) — both top-level and in-function!
+    fs::write(
+        proj.join("exec.c"),
+        r#"
+#ifdef ENABLE_SHELL
+int run_top(const char *c) {
+    return system(c);
+}
+#else
+int run_top(const char *c) {
+    return safe_exec(c);
+}
+#endif
+
+void run_inline(const char *c) {
+#ifdef INLINE_SHELL
+    system(c);
+#else
+    safe_exec(c);
+#endif
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.c"),
+        r#"
+int run_top(const char *c);
+void run_inline(const char *c);
+int main(int argc, char **argv) {
+    run_top(argv[1]);
+    run_inline(argv[1]);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        2,
+        "both top-level and in-function unknown `#ifdef` branches must fire: {findings:?}"
+    );
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    let ambig_count = diags
+        .iter()
+        .filter(|d| d["code"] == "AMBIGUOUS_PREPROCESSOR_BRANCH")
+        .count();
+    assert_eq!(
+        ambig_count, 2,
+        "expected 2 site-deduplicated AMBIGUOUS_PREPROCESSOR_BRANCH gaps: {diags:?}"
+    );
+    assert_eq!(json["completeness"]["has_degradation"], false);
+
+    // Also verifies `MISSING_BUILD_METADATA` was emitted once when no metadata / -I / -D was supplied.
+    let meta_count = diags
+        .iter()
+        .filter(|d| d["code"] == "MISSING_BUILD_METADATA")
+        .count();
+    assert_eq!(
+        meta_count, 1,
+        "expected 1 MISSING_BUILD_METADATA: {diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_and_struct_field_function_pointers_resolve_cross_file_and_local_sinks() {
+    let dir = make_temp_dir("fn_ptr_cross_file");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    fs::write(
+        proj.join("helper.c"),
+        r#"
+int exec_shell(const char *c) {
+    return system(c);
+}
+int exec_safe(const char *c) {
+    return puts(c);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.c"),
+        r#"
+struct Runner {
+    int (*exec)(const char *);
+};
+
+int exec_shell(const char *c);
+int exec_safe(const char *c);
+
+void test_struct_dot(void) {
+    struct Runner r;
+    r.exec = exec_shell;
+    char *cmd = getenv("CMD1");
+    r.exec(cmd);
+}
+
+void test_struct_arrow(struct Runner *r) {
+    r->exec = exec_shell;
+    char *cmd = getenv("CMD2");
+    r->exec(cmd);
+}
+
+void test_direct_fp(void) {
+    int (*fn)(const char *) = exec_shell;
+    char *cmd = getenv("CMD3");
+    fn(cmd);
+}
+
+void test_local_direct_sink_fp(void) {
+    struct Runner r;
+    r.exec = system;
+    char *cmd = getenv("CMD4");
+    r.exec(cmd);
+}
+
+void test_safe_fp(void) {
+    struct Runner r;
+    r.exec = exec_safe;
+    char *cmd = getenv("CMD5");
+    r.exec(cmd);
+}
+"#,
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["-I", proj.to_str().unwrap()]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let findings = json["findings"].as_array().unwrap();
+    // 3 cross-file calls to `helper.c::exec_shell` (distinct sources CMD1/CMD2/CMD3) + 1 local `r.exec = system` (CMD4).
+    assert_eq!(
+        findings.len(),
+        4,
+        "expected 4 findings (3 cross-file fn-ptr + 1 local sink fn-ptr), got {findings:?}"
+    );
+    let helper_hits: Vec<&Value> = findings
+        .iter()
+        .filter(|f| f["file"] == "helper.c")
+        .collect();
+    assert_eq!(helper_hits.len(), 3, "got {helper_hits:?}");
+    let local_hits: Vec<&Value> = findings.iter().filter(|f| f["file"] == "main.c").collect();
+    assert_eq!(local_hits.len(), 1, "got {local_hits:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn static_linkage_is_isolated_between_translation_units() {
+    let dir = make_temp_dir("static_isolation");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    // `a.c` has vulnerable `static handle`, called via `run_a`.
+    fs::write(
+        proj.join("a.c"),
+        r#"
+static int handle(const char *c) {
+    return system(c);
+}
+int run_a(const char *c) {
+    return handle(c);
+}
+"#,
+    )
+    .unwrap();
+    // `b.c` has SAFE `static handle`, called with tainted data. Must NEVER resolve to `a.c::handle`!
+    fs::write(
+        proj.join("b.c"),
+        r#"
+static int handle(const char *c) {
+    return puts(c);
+}
+void entry_b(void) {
+    char *cmd = getenv("CMD_B");
+    handle(cmd);
+}
+"#,
+    )
+    .unwrap();
+    // `c.c` calls `handle(cmd)` with NO local `static handle`: must NEVER see `a.c`'s `static handle`!
+    fs::write(
+        proj.join("c.c"),
+        r#"
+int handle(const char *c);
+void entry_c(void) {
+    char *cmd = getenv("CMD_C");
+    handle(cmd);
+}
+"#,
+    )
+    .unwrap();
+    // `main.c` calls `run_a` through struct fn-ptr (exercises external `run_a` -> TU-local `static handle`).
+    fs::write(
+        proj.join("main.c"),
+        r#"
+struct Dispatch {
+    int (*call)(const char *);
+};
+int run_a(const char *c);
+int main(void) {
+    struct Dispatch d;
+    d.call = run_a;
+    char *cmd = getenv("CMD_A");
+    return d.call(cmd);
+}
+"#,
+    )
+    .unwrap();
+
+    let rules = write_cmdi_rule(&dir);
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["-I", proj.to_str().unwrap()]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        1,
+        "ONLY main.c -> a.c::run_a -> a.c::handle should fire (b.c and c.c must be isolated): {findings:?}"
+    );
+    assert_eq!(findings[0]["file"], "a.c");
+    let trace_files: Vec<&str> = findings[0]["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["file"].as_str().unwrap())
+        .collect();
+    assert!(trace_files.contains(&"main.c"));
+    assert!(trace_files.contains(&"a.c"));
+    assert!(!trace_files.contains(&"b.c"));
+    assert!(!trace_files.contains(&"c.c"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_external_definitions_are_flagged_as_ambiguous_precision_gap() {
+    let dir = make_temp_dir("dup_ext");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    fs::write(
+        proj.join("bin1.c"),
+        "int run_cmd(const char *c) { return puts(c); }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("bin2.c"),
+        "int run_cmd(const char *c) { return system(c); }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("caller.c"),
+        "int run_cmd(const char *c);\nint main(void) { return run_cmd(getenv(\"CMD\")); }\n",
+    )
+    .unwrap();
+
+    let rules = write_cmdi_rule(&dir);
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["-I", proj.to_str().unwrap()]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+
+    // Must flag AMBIGUOUS_EXTERNAL_DEFINITION AND still surface the vulnerable duplicate via PolymorphicMayTaint.
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "got {findings:?}");
+    assert_eq!(findings[0]["file"], "bin2.c");
+
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "AMBIGUOUS_EXTERNAL_DEFINITION"
+                && d["class"] == "precision_tier_gap"),
+        "expected AMBIGUOUS_EXTERNAL_DEFINITION precision gap: {diags:?}"
+    );
+    assert_eq!(json["completeness"]["has_degradation"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opaque_callbacks_emit_precision_tier_gap_and_honor_strict_complete() {
+    let dir = make_temp_dir("opaque_cb");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    fs::write(
+        proj.join("cb.c"),
+        r#"
+struct Hooks {
+    void (*on_cmd)(const char *);
+};
+
+void invoke_param_cb(void (*cb)(const char *), const char *x) {
+    cb(x);
+}
+
+void invoke_field_cb(struct Hooks *h, const char *x) {
+    h->on_cmd(x);
+}
+"#,
+    )
+    .unwrap();
+
+    let rules = write_cmdi_rule(&dir);
+    let (code0, json0, stderr) = run_scan_json(&rules, &proj, &["-I", proj.to_str().unwrap()]);
+    assert_eq!(code0, 0, "stderr: {stderr}");
+    assert_eq!(json0["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(json0["completeness"]["complete"], false);
+    assert_eq!(json0["completeness"]["has_degradation"], false);
+
+    let diags = json0["completeness"]["diagnostics"].as_array().unwrap();
+    let dyn_count = diags
+        .iter()
+        .filter(|d| {
+            d["code"] == "DYNAMIC_DISPATCH_OR_REFLECTION" && d["class"] == "precision_tier_gap"
+        })
+        .count();
+    assert_eq!(dyn_count, 2, "expected 2 opaque callback gaps: {diags:?}");
+
+    let (code_strict, _, _) = run_scan_json(
+        &rules,
+        &proj,
+        &["-I", proj.to_str().unwrap(), "--strict-complete"],
+    );
+    assert_eq!(code_strict, 3);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_file_field_sensitivity_out_param_and_sanitizer_negatives() {
+    let dir = make_temp_dir("field_san_neg");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    fs::write(
+        proj.join("types.h"),
+        r#"
+#ifndef TYPES_H
+#define TYPES_H
+struct Req {
+    char *cmd;
+    char *safe;
+};
+void run_safe_field(struct Req *r);
+void run_vuln_field(struct Req *r);
+void set_cmd_out(struct Req *r, char *s);
+char *clean_wrapper(char *s);
+void sink_wrapper(char *s);
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("helpers.c"),
+        r#"
+#include "types.h"
+void run_safe_field(struct Req *r) {
+    system(r->safe);
+}
+void run_vuln_field(struct Req *r) {
+    system(r->cmd);
+}
+void set_cmd_out(struct Req *r, char *s) {
+    r->cmd = s;
+}
+char *clean_wrapper(char *s) {
+    return sanitize_cmd(s);
+}
+void sink_wrapper(char *s) {
+    system(s);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.c"),
+        r#"
+#include "types.h"
+void test_fields(void) {
+    struct Req r;
+    r.cmd = getenv("CMD_FIELD");
+    r.safe = "constant";
+    run_safe_field(&r);
+    run_vuln_field(&r);
+}
+
+void test_out_param(void) {
+    struct Req r;
+    r.cmd = "clean";
+    r.safe = "clean";
+    set_cmd_out(&r, getenv("CMD_OUT"));
+    system(r.safe);
+    system(r.cmd);
+}
+
+void test_sanitizer(void) {
+    char *raw = getenv("CMD_SAN");
+    char *clean = clean_wrapper(raw);
+    sink_wrapper(clean);
+}
+"#,
+    )
+    .unwrap();
+
+    let rules = write_cmdi_rule(&dir);
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["-I", proj.to_str().unwrap()]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+
+    let findings = json["findings"].as_array().unwrap();
+    // Expected ONLY 2 findings:
+    // 1. `run_vuln_field(&r)` -> `helpers.c` line 7 (`system(r->cmd)`) — NOT `run_safe_field` line 4!
+    // 2. `test_out_param` -> `main.c` line 17 (`system(r.cmd)`) — NOT line 16 (`r.safe`)!
+    // And ZERO findings from `test_sanitizer`!
+    let locs: Vec<(&str, u64)> = findings
+        .iter()
+        .map(|f| {
+            (
+                f["file"].as_str().unwrap(),
+                f["start_line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        locs,
+        vec![("helpers.c", 7), ("main.c", 17)],
+        "unexpected findings: {findings:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_explicit_compile_commands_or_define_flag_fails_closed_with_exit_2() {
+    let dir = make_temp_dir("fail_closed");
+    let c_file = dir.join("a.c");
+    fs::write(&c_file, "int main(void) { return 0; }\n").unwrap();
+    let rules = write_cmdi_rule(&dir);
+
+    let missing_db = dir.join("missing_db.json");
+    let (code_miss, _, stderr_miss) = run_scan_raw(
+        &rules,
+        &c_file,
+        "json",
+        &["--compile-commands", missing_db.to_str().unwrap()],
+    );
+    assert_eq!(code_miss, 2, "stderr: {stderr_miss}");
+
+    let bad_db = dir.join("bad_db.json");
+    fs::write(&bad_db, "{ not valid json").unwrap();
+    let (code_bad, _, stderr_bad) = run_scan_raw(
+        &rules,
+        &c_file,
+        "json",
+        &["--compile-commands", bad_db.to_str().unwrap()],
+    );
+    assert_eq!(code_bad, 2, "stderr: {stderr_bad}");
+
+    let (code_def, _, stderr_def) = run_scan_raw(&rules, &c_file, "json", &["-D", "123BAD=1"]);
+    assert_eq!(code_def, 2, "stderr: {stderr_def}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

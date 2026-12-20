@@ -1,0 +1,1146 @@
+//! Standalone C `ProgramIndex` / `LanguageIndexAdapter`, `compile_commands.json` /
+//! `compile_flags.txt` data ingestion, TU linkage resolution, and local function-pointer
+//! cross-file binding per ADR 0002, ADR 0004, and ADR 0005.
+//!
+//! Never invokes an external compiler or preprocessor.
+
+use crate::c_preproc::PreprocConfig;
+use crate::python_index::IndexedFileInput;
+use octo_core::{
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
+    CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
+    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan,
+    PathExistenceProbe, ProgramModel,
+};
+use rustc_hash::FxHashSet;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Parsed C preprocessor flags (`-I`/`-isystem`/`-iquote`, `-D`, `-U`) resolved against a base dir.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CFlagSet {
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<(String, Option<String>)>,
+    pub undefines: Vec<String>,
+}
+
+/// One parsed entry from a Clang JSON Compilation Database (`compile_commands.json`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileCommandEntry {
+    pub directory: PathBuf,
+    pub file: PathBuf,
+    pub flags: CFlagSet,
+}
+
+/// Loaded C build metadata from `compile_commands.json` / `compile_flags.txt` and CLI overrides.
+#[derive(Clone, Debug)]
+pub struct CBuildMetadata {
+    entries_by_canon: BTreeMap<PathBuf, Vec<CompileCommandEntry>>,
+    entries_by_norm: BTreeMap<String, Vec<CompileCommandEntry>>,
+    default_flags: CFlagSet,
+    cli_include_dirs: Vec<PathBuf>,
+    cli_defines: Vec<(String, Option<String>)>,
+    fallback_root: PathBuf,
+    /// True when `compile_commands.json` / `compile_flags.txt` was loaded or explicit `-I`/`-D` were supplied.
+    pub has_metadata_or_overrides: bool,
+    /// Metadata paths probed during auto-discovery that did not exist (ADR 0005).
+    pub probed_missing_paths: BTreeSet<String>,
+}
+
+impl CBuildMetadata {
+    /// Creates an empty fallback metadata configuration rooted at `fallback_root`.
+    pub fn fallback(fallback_root: PathBuf) -> Self {
+        Self {
+            entries_by_canon: BTreeMap::new(),
+            entries_by_norm: BTreeMap::new(),
+            default_flags: CFlagSet::default(),
+            cli_include_dirs: Vec::new(),
+            cli_defines: Vec::new(),
+            fallback_root,
+            has_metadata_or_overrides: false,
+            probed_missing_paths: BTreeSet::new(),
+        }
+    }
+
+    /// Computes the [`PreprocConfig`] for a specific C translation unit path, merging
+    /// matching `compile_commands.json` entry (or `compile_flags.txt` defaults), fallback
+    /// project root, and CLI `-I` / `-D` overrides.
+    pub fn preproc_config_for(&self, file_abs: &Path) -> PreprocConfig {
+        let matched = self.lookup_entry(file_abs);
+        let base_flags = matched.map(|e| &e.flags).unwrap_or(&self.default_flags);
+
+        // CLI `-I` overrides take precedence, followed by build-DB include dirs, then fallback root.
+        let mut include_dirs = Vec::new();
+        for dir in &self.cli_include_dirs {
+            push_unique_path(&mut include_dirs, dir.clone());
+        }
+        for dir in &base_flags.include_dirs {
+            push_unique_path(&mut include_dirs, dir.clone());
+        }
+        if !self.fallback_root.as_os_str().is_empty() {
+            push_unique_path(&mut include_dirs, self.fallback_root.clone());
+        }
+
+        // Apply build-DB defines/undefines first, then CLI `-D` overrides (last flag wins).
+        let mut defines_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut undefines_set: BTreeSet<String> = BTreeSet::new();
+        for u in &base_flags.undefines {
+            undefines_set.insert(u.clone());
+        }
+        for (name, val) in &base_flags.defines {
+            undefines_set.remove(name);
+            defines_map.insert(name.clone(), val.clone());
+        }
+        for (name, val) in &self.cli_defines {
+            undefines_set.remove(name);
+            defines_map.insert(name.clone(), val.clone());
+        }
+
+        PreprocConfig {
+            include_dirs,
+            defines: defines_map.into_iter().collect(),
+            undefines: undefines_set.into_iter().collect(),
+            ..PreprocConfig::default()
+        }
+    }
+
+    fn lookup_entry(&self, file_abs: &Path) -> Option<&CompileCommandEntry> {
+        let canon = fs::canonicalize(file_abs).unwrap_or_else(|_| file_abs.to_path_buf());
+        if let Some(entries) = self.entries_by_canon.get(&canon)
+            && let Some(first) = entries.first()
+        {
+            return Some(first);
+        }
+        let norm = normalize_path_key(file_abs);
+        if let Some(entries) = self.entries_by_norm.get(&norm)
+            && let Some(first) = entries.first()
+        {
+            return Some(first);
+        }
+        if let Ok(rel) = canon.strip_prefix(&self.fallback_root) {
+            let rel_key = normalize_path_key(rel);
+            if let Some(entries) = self.entries_by_norm.get(&rel_key)
+                && let Some(first) = entries.first()
+            {
+                return Some(first);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Deserialize)]
+struct RawCompileCommand {
+    directory: String,
+    file: String,
+    #[serde(default)]
+    arguments: Option<Vec<String>>,
+    #[serde(default)]
+    command: Option<String>,
+}
+
+/// Parses a `-D` / `--define` argument (`NAME` or `NAME=VALUE`) failing closed on invalid names.
+pub fn parse_define_flag(spec: &str) -> Result<(String, Option<String>), String> {
+    let (name, val) = match spec.split_once('=') {
+        Some((k, v)) => (k.trim(), Some(v.to_string())),
+        None => (spec.trim(), None),
+    };
+    if !is_valid_c_ident(name) {
+        return Err(format!(
+            "invalid macro definition `{spec}`: expected `NAME` or `NAME=VALUE` with a valid C identifier"
+        ));
+    }
+    Ok((name.to_string(), val))
+}
+
+fn is_valid_c_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Splits a POSIX shell-escaped `command` string from `compile_commands.json` into argv tokens.
+///
+/// Handles single quotes `'...'`, double quotes `"..."` (with `\"`, `\\`, `\$`, `` \` `` escapes),
+/// and backslash escaping outside quotes without invoking a shell.
+pub fn split_shell_command(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_token {
+                    args.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    cur.push(c);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\' {
+                        if let Some(&next) = chars.peek()
+                            && matches!(next, '"' | '\\' | '$' | '`' | '\n')
+                        {
+                            chars.next();
+                            if next != '\n' {
+                                cur.push(next);
+                            }
+                            continue;
+                        }
+                        cur.push('\\');
+                    } else {
+                        cur.push(c);
+                    }
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
+                    cur.push(next);
+                }
+            }
+            _ => {
+                in_token = true;
+                cur.push(ch);
+            }
+        }
+    }
+
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
+
+/// Extracts `-I`, `-isystem`, `-iquote`, `--include-directory`, `-D`, and `-U` flags from a
+/// compiler argument vector, preserving left-to-right override order.
+pub fn parse_c_compiler_flags(args: &[String], base_dir: &Path) -> CFlagSet {
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    let mut defines_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut undefines_set: BTreeSet<String> = BTreeSet::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-I" | "-isystem" | "-iquote" | "--include-directory") {
+            if let Some(dir) = args.get(i + 1) {
+                push_unique_path(&mut include_dirs, resolve_against(base_dir, dir));
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-I")
+            && !rest.is_empty()
+        {
+            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            i += 1;
+            continue;
+        } else if let Some(rest) = arg.strip_prefix("-isystem")
+            && !rest.is_empty()
+        {
+            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            i += 1;
+            continue;
+        } else if let Some(rest) = arg.strip_prefix("-iquote")
+            && !rest.is_empty()
+        {
+            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            i += 1;
+            continue;
+        } else if let Some(rest) = arg.strip_prefix("--include-directory=")
+            && !rest.is_empty()
+        {
+            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            i += 1;
+            continue;
+        } else if arg == "-D" {
+            if let Some(spec) = args.get(i + 1)
+                && let Ok((name, val)) = parse_define_flag(spec)
+            {
+                undefines_set.remove(&name);
+                defines_map.insert(name, val);
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-D")
+            && !rest.is_empty()
+        {
+            if let Ok((name, val)) = parse_define_flag(rest) {
+                undefines_set.remove(&name);
+                defines_map.insert(name, val);
+            }
+            i += 1;
+            continue;
+        } else if arg == "-U" {
+            if let Some(name) = args.get(i + 1) {
+                let n = name.trim();
+                if is_valid_c_ident(n) {
+                    defines_map.remove(n);
+                    undefines_set.insert(n.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-U")
+            && !rest.is_empty()
+        {
+            let n = rest.trim();
+            if is_valid_c_ident(n) {
+                defines_map.remove(n);
+                undefines_set.insert(n.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    CFlagSet {
+        include_dirs,
+        defines: defines_map.into_iter().collect(),
+        undefines: undefines_set.into_iter().collect(),
+    }
+}
+
+/// Parses Clang's `compile_commands.json` directly as data (never invoking a compiler).
+pub fn parse_compile_commands_json(content: &str) -> Result<Vec<CompileCommandEntry>, String> {
+    let raw_entries: Vec<RawCompileCommand> = serde_json::from_str(content)
+        .map_err(|err| format!("failed to parse compile_commands.json: {err}"))?;
+    let mut out = Vec::with_capacity(raw_entries.len());
+
+    for (idx, raw) in raw_entries.into_iter().enumerate() {
+        let dir = PathBuf::from(&raw.directory);
+        let args = if let Some(args) = raw.arguments {
+            args
+        } else if let Some(cmd) = raw.command {
+            split_shell_command(&cmd)
+        } else {
+            return Err(format!(
+                "compile_commands.json entry #{idx} for `{}` is missing both `arguments` and `command`",
+                raw.file
+            ));
+        };
+        let file = resolve_against(&dir, &raw.file);
+        let flags = parse_c_compiler_flags(&args, &dir);
+        out.push(CompileCommandEntry {
+            directory: dir,
+            file,
+            flags,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses `compile_flags.txt` (one flag per line, ignoring blank and `#` comment lines).
+pub fn parse_compile_flags_txt(content: &str, base_dir: &Path) -> CFlagSet {
+    let lines: Vec<String> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    parse_c_compiler_flags(&lines, base_dir)
+}
+
+/// Loads C build metadata from an explicit `--compile-commands` path or via auto-discovery
+/// (`compile_commands.json`, `build/compile_commands.json`, `compile_flags.txt` at `probe_root`),
+/// combined with repeatable CLI `-I` / `-D` overrides.
+///
+/// Fails closed (`Err`) if an explicitly specified `--compile-commands` path is unreadable or malformed.
+pub fn load_c_build_metadata(
+    probe_root: &Path,
+    explicit_compile_commands: Option<&Path>,
+    cli_include_dirs: &[PathBuf],
+    cli_defines: &[(String, Option<String>)],
+    probe: &mut dyn PathExistenceProbe,
+) -> Result<CBuildMetadata, String> {
+    let mut meta = CBuildMetadata::fallback(probe_root.to_path_buf());
+    for inc in cli_include_dirs {
+        let resolved = if inc.is_absolute() {
+            inc.clone()
+        } else {
+            resolve_against(probe_root, &inc.to_string_lossy())
+        };
+        push_unique_path(&mut meta.cli_include_dirs, resolved);
+    }
+    meta.cli_defines = cli_defines.to_vec();
+
+    if let Some(explicit_path) = explicit_compile_commands {
+        let content = fs::read_to_string(explicit_path).map_err(|err| {
+            format!(
+                "failed to read `--compile-commands` file `{}`: {err}",
+                explicit_path.display()
+            )
+        })?;
+        let entries = parse_compile_commands_json(&content)?;
+        register_entries(&mut meta, entries);
+        meta.has_metadata_or_overrides = true;
+        return Ok(meta);
+    }
+
+    // Auto-discover standard build metadata files via `PathExistenceProbe` for ADR 0005 tracking.
+    let candidates = [
+        ("compile_commands.json", true),
+        ("build/compile_commands.json", true),
+        ("compile_flags.txt", false),
+    ];
+    let mut loaded_file = false;
+    for (rel, is_json_db) in candidates {
+        if probe.exists(rel) {
+            let full = join_rel(probe_root, rel);
+            if let Ok(content) = fs::read_to_string(&full) {
+                if is_json_db {
+                    if let Ok(entries) = parse_compile_commands_json(&content) {
+                        register_entries(&mut meta, entries);
+                        loaded_file = true;
+                        break;
+                    }
+                } else {
+                    let base = full.parent().unwrap_or(probe_root);
+                    meta.default_flags = parse_compile_flags_txt(&content, base);
+                    loaded_file = true;
+                    break;
+                }
+            }
+        } else {
+            meta.probed_missing_paths.insert(rel.to_string());
+        }
+    }
+
+    meta.has_metadata_or_overrides =
+        loaded_file || !meta.cli_include_dirs.is_empty() || !meta.cli_defines.is_empty();
+    Ok(meta)
+}
+
+fn register_entries(meta: &mut CBuildMetadata, entries: Vec<CompileCommandEntry>) {
+    for entry in entries {
+        let canon = fs::canonicalize(&entry.file).unwrap_or_else(|_| entry.file.clone());
+        let norm = normalize_path_key(&entry.file);
+        meta.entries_by_canon
+            .entry(canon)
+            .or_default()
+            .push(entry.clone());
+        meta.entries_by_norm.entry(norm).or_default().push(entry);
+    }
+}
+
+fn resolve_against(base_dir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn join_rel(root: &Path, rel: &str) -> PathBuf {
+    let mut full = root.to_path_buf();
+    for seg in rel.split('/') {
+        if !seg.is_empty() && seg != "." {
+            full.push(seg);
+        }
+    }
+    full
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if !list
+        .iter()
+        .any(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon)
+    {
+        list.push(path);
+    }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let s = if std::path::MAIN_SEPARATOR == '\\' {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    };
+    s.trim_start_matches("./").to_string()
+}
+
+// =============================================================================
+// C FileIndexSummary, Zero-Offset CFileExportSummary (ADR 0005), and Indexing
+// =============================================================================
+
+/// Zero-offset semantic export summary for a C translation unit (ADR 0005 Early Cutoff #1).
+///
+/// In-body edits that do not change function names, `static` vs external linkage,
+/// parameter counts, or external declarations compare equal and skip `ProgramIndex` rebuilds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CFileExportSummary {
+    pub rel_path: String,
+    /// Sorted external (non-`static`) function definitions: `(name, param_count)`.
+    pub external_funcs: Vec<(String, usize)>,
+    /// Sorted internal (`static`) function definitions: `(name, param_count)`.
+    pub static_funcs: Vec<(String, usize)>,
+    /// Sorted external prototype declarations visible in this TU.
+    pub extern_decls: Vec<String>,
+}
+
+/// Lightweight per-call hint extracted from a C `FunctionCfg`.
+#[derive(Clone, Debug)]
+pub struct CCallHint {
+    pub instr: IlNodeId,
+    /// Bare direct identifier name (e.g. `run_cmd`), `None` for field/dynamic calls.
+    pub direct_name: Option<String>,
+    /// Locally tracked direct/struct-field function-pointer targets from `c_cfg`.
+    pub bound_fn_ptr_targets: Option<Vec<String>>,
+    /// True when the call invokes an unbound local/parameter fn-ptr, unbound struct-field
+    /// fn-ptr, unbound global fn-ptr variable, or arbitrary dynamic callee expression.
+    pub is_opaque_indirect: bool,
+    pub origin: OriginSpan,
+}
+
+/// Lightweight per-callable summary extracted from a C translation unit.
+#[derive(Clone, Debug)]
+pub struct CFuncSummary {
+    pub callable: CallableId,
+    pub name: Option<String>,
+    pub param_count: usize,
+    pub param_names: Vec<String>,
+    /// True when the function has internal (`static`) linkage.
+    pub is_static: bool,
+    pub origin: OriginSpan,
+    pub calls: Vec<CCallHint>,
+}
+
+/// Lightweight per-file C export & call-hint summary.
+///
+/// Extracted before dropping `NormalizedAst` to preserve ADR 0005 batch memory discipline.
+#[derive(Clone, Debug)]
+pub struct CFileIndexSummary {
+    pub file_id: FileId,
+    pub rel_path: String,
+    pub funcs: Vec<CFuncSummary>,
+    pub extern_decls: Vec<String>,
+    pub incomplete: Vec<IncompleteSiteKey>,
+}
+
+impl CFileIndexSummary {
+    /// Extracts the zero-offset [`CFileExportSummary`] for ADR 0005 Early Cutoff #1.
+    pub fn export_summary(&self) -> CFileExportSummary {
+        let mut external_funcs: Vec<(String, usize)> = Vec::new();
+        let mut static_funcs: Vec<(String, usize)> = Vec::new();
+        for f in &self.funcs {
+            let Some(name) = &f.name else { continue };
+            if f.is_static {
+                static_funcs.push((name.clone(), f.param_count));
+            } else {
+                external_funcs.push((name.clone(), f.param_count));
+            }
+        }
+        external_funcs.sort();
+        static_funcs.sort();
+        let mut extern_decls = self.extern_decls.clone();
+        extern_decls.sort();
+        extern_decls.dedup();
+        CFileExportSummary {
+            rel_path: self.rel_path.clone(),
+            external_funcs,
+            static_funcs,
+            extern_decls,
+        }
+    }
+
+    /// Remaps embedded header [`FileId`]s in `OriginSpan`s and incomplete diagnostics
+    /// to canonical project-wide [`FileId`]s while keeping `self.file_id` as the TU ID.
+    pub fn remap_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
+        for f in &mut self.funcs {
+            f.origin.file = map_file(f.origin.file);
+            for c in &mut f.calls {
+                c.origin.file = map_file(c.origin.file);
+            }
+        }
+        for site in &mut self.incomplete {
+            site.file = map_file(site.file);
+        }
+    }
+}
+
+/// Extracts a lightweight [`CFileIndexSummary`] from a preprocessed C `NormalizedAst` + `FileCfgs`.
+pub fn extract_c_file_index_summary(
+    file_id: FileId,
+    rel_path: &str,
+    ast: &NormalizedAst,
+    file_cfgs: &FileCfgs,
+) -> CFileIndexSummary {
+    // 1. Scan top-level declarations for `static` forward prototypes, external prototypes,
+    //    and file-scope function-pointer variables (e.g. `void (*g_cb)(char *);`).
+    let mut static_prototypes: FxHashSet<String> = FxHashSet::default();
+    let mut extern_decls: BTreeSet<String> = BTreeSet::new();
+    let mut global_fn_ptr_vars: FxHashSet<String> = FxHashSet::default();
+
+    for &child_id in ast.child_ids(ast.root) {
+        if ast.node(child_id).kind != AstNodeKind::Declaration {
+            continue;
+        }
+        let is_static = has_static_specifier(ast, child_id);
+        for &item in ast.child_ids(child_id) {
+            if ast.node(item).kind == AstNodeKind::Operator {
+                continue;
+            }
+            if is_fn_ptr_declarator(ast, item) {
+                if let Some(name) = extract_decl_name(ast, item) {
+                    global_fn_ptr_vars.insert(name);
+                }
+                continue;
+            }
+            if let Some(proto_name) = extract_fn_prototype_name(ast, item) {
+                if is_static {
+                    static_prototypes.insert(proto_name);
+                } else {
+                    extern_decls.insert(proto_name);
+                }
+            }
+        }
+    }
+
+    // 2. Summarize each lowered `FunctionCfg` and its call sites.
+    let mut funcs = Vec::with_capacity(file_cfgs.cfgs.len());
+    for cfg in &file_cfgs.cfgs {
+        let is_static = cfg
+            .origin_ast
+            .is_some_and(|fn_ast| has_static_specifier(ast, fn_ast))
+            || cfg
+                .name
+                .as_ref()
+                .is_some_and(|n| static_prototypes.contains(n));
+
+        let param_names: Vec<String> = cfg
+            .params
+            .iter()
+            .map(|sym| {
+                file_cfgs
+                    .symbols
+                    .symbols
+                    .get(sym.0 as usize)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        let mut calls = Vec::new();
+        for bb in &cfg.blocks {
+            for instr in &bb.instrs {
+                let IlInstrKind::Call { callee, .. } = &instr.kind else {
+                    continue;
+                };
+                let bound_fn_ptr_targets = cfg.indirect_call_targets.get(&instr.id).cloned();
+                let (direct_name, is_opaque_indirect) = match callee {
+                    CallTarget::Direct {
+                        name, origin_ast, ..
+                    } => {
+                        let is_field = name.contains('.') || name.contains("->");
+                        if is_field {
+                            (None, bound_fn_ptr_targets.is_none())
+                        } else {
+                            let is_local_var = origin_ast.is_some_and(|nid| {
+                                file_cfgs
+                                    .symbols
+                                    .node_symbols
+                                    .get(&nid)
+                                    .and_then(|sid| file_cfgs.symbols.symbols.get(sid.0 as usize))
+                                    .is_some_and(|info| !info.is_global)
+                            });
+                            let is_global_fp = global_fn_ptr_vars.contains(name);
+                            let opaque =
+                                bound_fn_ptr_targets.is_none() && (is_local_var || is_global_fp);
+                            (Some(name.clone()), opaque)
+                        }
+                    }
+                    CallTarget::Dynamic(_) => (None, bound_fn_ptr_targets.is_none()),
+                };
+
+                calls.push(CCallHint {
+                    instr: instr.id,
+                    direct_name,
+                    bound_fn_ptr_targets,
+                    is_opaque_indirect,
+                    origin: instr.origin,
+                });
+            }
+        }
+
+        funcs.push(CFuncSummary {
+            callable: cfg.callable,
+            name: cfg.name.clone(),
+            param_count: cfg.params.len(),
+            param_names,
+            is_static,
+            origin: cfg.origin,
+            calls,
+        });
+    }
+
+    CFileIndexSummary {
+        file_id,
+        rel_path: rel_path.to_string(),
+        funcs,
+        extern_decls: extern_decls.into_iter().collect(),
+        incomplete: file_cfgs.incomplete.clone(),
+    }
+}
+
+fn has_static_specifier(ast: &NormalizedAst, node_id: AstNodeId) -> bool {
+    ast.child_ids(node_id)
+        .iter()
+        .any(|&c| ast.node(c).kind == AstNodeKind::Operator && ast.node_text(c).trim() == "static")
+}
+
+/// Returns true when `id` is a function-pointer declarator (`(*name)(...)` or `(*name)(...) = ...`),
+/// NOT an ordinary function prototype `int foo(char *)`.
+fn is_fn_ptr_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = ast.node(id);
+    if node.kind == AstNodeKind::Assign {
+        return ast
+            .child_ids(id)
+            .first()
+            .is_some_and(|&lhs| is_fn_ptr_declarator(ast, lhs));
+    }
+    if node.kind == AstNodeKind::Container
+        && node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    {
+        return ast.child_ids(id).first().is_some_and(|&first| {
+            let n = ast.node(first);
+            n.kind == AstNodeKind::Container
+                && n.detail == AstNodeDetail::Container(ContainerKind::DeclParen)
+        });
+    }
+    if node.kind == AstNodeKind::Container
+        && node.detail == AstNodeDetail::Container(ContainerKind::DeclPointer)
+    {
+        return ast
+            .child_ids(id)
+            .iter()
+            .any(|&c| is_fn_ptr_declarator(ast, c));
+    }
+    false
+}
+
+fn extract_fn_prototype_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
+    let node = ast.node(id);
+    if node.kind == AstNodeKind::Container
+        && node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    {
+        let first = ast.child_ids(id).first().copied()?;
+        if ast.node(first).kind == AstNodeKind::Identifier {
+            return Some(ast.node_text(first).to_string());
+        }
+        return None;
+    }
+    if node.kind == AstNodeKind::Container
+        && matches!(
+            node.detail,
+            AstNodeDetail::Container(ContainerKind::DeclPointer | ContainerKind::DeclParen)
+        )
+    {
+        for &c in ast.child_ids(id) {
+            if let Some(found) = extract_fn_prototype_name(ast, c) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn extract_decl_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
+    let node = ast.node(id);
+    match node.kind {
+        AstNodeKind::Identifier => Some(ast.node_text(id).to_string()),
+        AstNodeKind::Assign => {
+            let &lhs = ast.child_ids(id).first()?;
+            extract_decl_name(ast, lhs)
+        }
+        AstNodeKind::Container => {
+            if node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+                || node.detail == AstNodeDetail::Container(ContainerKind::DeclArray)
+            {
+                let &first = ast.child_ids(id).first()?;
+                return extract_decl_name(ast, first);
+            }
+            for &c in ast.child_ids(id) {
+                if ast.node(c).kind != AstNodeKind::Operator
+                    && let Some(found) = extract_decl_name(ast, c)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Configuration options controlling C project indexing and build-metadata diagnostics.
+#[derive(Clone, Debug)]
+pub struct CIndexConfig {
+    /// Maximum targets retained on a `PolymorphicMayTaint` call site (default `32`).
+    pub max_polymorphic_targets: u32,
+    /// True when `compile_commands.json` / `compile_flags.txt` or CLI `-I`/`-D` were supplied.
+    pub has_build_metadata_or_overrides: bool,
+    /// When true and `!has_build_metadata_or_overrides`, probe default metadata filenames via
+    /// [`PathExistenceProbe`] to populate `probed_missing_paths`.
+    pub probe_build_metadata: bool,
+    /// Pre-recorded missing metadata paths (e.g. from `load_c_build_metadata`).
+    pub probed_missing_paths: BTreeSet<String>,
+}
+
+impl Default for CIndexConfig {
+    fn default() -> Self {
+        Self {
+            max_polymorphic_targets: 32,
+            has_build_metadata_or_overrides: false,
+            probe_build_metadata: true,
+            probed_missing_paths: BTreeSet::new(),
+        }
+    }
+}
+
+/// Convenience helper extracting C file summaries and building a [`ProgramModel`].
+pub fn build_c_program_model(
+    inputs: &[IndexedFileInput<'_>],
+    config: &CIndexConfig,
+    probe: &mut dyn PathExistenceProbe,
+) -> ProgramModel {
+    let summaries: Vec<CFileIndexSummary> = inputs
+        .iter()
+        .map(|inp| extract_c_file_index_summary(inp.file_id, inp.rel_path, inp.ast, inp.cfgs))
+        .collect();
+    build_c_program_model_from_summaries(&summaries, config, probe)
+}
+
+/// Builds an immutable cross-file C [`ProgramModel`] honoring C linkage rules:
+/// - `static` functions resolve strictly within their own translation unit (`FileId`).
+/// - External definitions match declarations across `.c` files.
+/// - Duplicate external definitions across different translation units are flagged as
+///   ambiguous (`PolymorphicMayTaint` + `IncompleteCode::AmbiguousExternalDefinition`)
+///   rather than silently picking one.
+/// - Locally bound direct & struct-field function pointers resolve to project callees
+///   using the same linkage rules.
+/// - Opaque callbacks / unbound indirect calls resolve to
+///   `CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection)` and emit
+///   a site-deduplicated **Precision-tier gap** diagnostic.
+pub fn build_c_program_model_from_summaries(
+    summaries: &[CFileIndexSummary],
+    config: &CIndexConfig,
+    probe: &mut dyn PathExistenceProbe,
+) -> ProgramModel {
+    let mut sorted: Vec<&CFileIndexSummary> = summaries.iter().collect();
+    sorted.sort_unstable_by_key(|s| s.file_id);
+
+    let mut probed_missing_paths = config.probed_missing_paths.clone();
+    let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
+
+    let mut has_metadata = config.has_build_metadata_or_overrides;
+    if !has_metadata && config.probe_build_metadata {
+        for cand in [
+            "compile_commands.json",
+            "build/compile_commands.json",
+            "compile_flags.txt",
+        ] {
+            if probe.exists(cand) {
+                has_metadata = true;
+                break;
+            }
+            probed_missing_paths.insert(cand.to_string());
+        }
+    }
+    if !has_metadata && let Some(first) = sorted.first() {
+        incomplete_set.insert(IncompleteSiteKey::new(
+            first.file_id,
+            ByteSpan::new(0, 0),
+            IncompleteCode::MissingBuildMetadata,
+            None,
+        ));
+    }
+
+    // 1. Register every callable as a project-wide `FuncId` and index by linkage.
+    let mut funcs: Vec<FuncMeta> = Vec::new();
+    let mut local_to_func: BTreeMap<(FileId, CallableId), FuncId> = BTreeMap::new();
+    let mut tu_static: BTreeMap<(FileId, String), Vec<FuncId>> = BTreeMap::new();
+    let mut global_external: BTreeMap<String, Vec<(FileId, OriginSpan, FuncId)>> = BTreeMap::new();
+
+    for summary in &sorted {
+        for inc in &summary.incomplete {
+            incomplete_set.insert(*inc);
+        }
+        for f in &summary.funcs {
+            let fid = FuncId(funcs.len() as u32);
+            let qualified = f.name.as_ref().map(|n| {
+                if f.is_static {
+                    format!("{}::static::{n}", summary.rel_path)
+                } else {
+                    format!("{}::{n}", summary.rel_path)
+                }
+            });
+            funcs.push(FuncMeta {
+                id: fid,
+                file: summary.file_id,
+                callable: f.callable,
+                name: f.name.clone(),
+                qualified_name: qualified,
+                class_name: None,
+                param_count: f.param_count,
+                param_names: f.param_names.clone(),
+                is_method: false,
+                is_decorated: false,
+                is_module: false,
+                origin: f.origin,
+            });
+            local_to_func.insert((summary.file_id, f.callable), fid);
+
+            if let Some(name) = &f.name {
+                if f.is_static {
+                    tu_static
+                        .entry((summary.file_id, name.clone()))
+                        .or_default()
+                        .push(fid);
+                } else {
+                    global_external.entry(name.clone()).or_default().push((
+                        summary.file_id,
+                        f.origin,
+                        fid,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Detect true duplicate external definitions across distinct translation units
+    //    (ignoring identical header-originated inline definitions at the same `(origin.file, origin.range)`
+    //    and ignoring same-TU dual-branch `#ifdef` definitions which already emit `AmbiguousPreprocessorBranch`).
+    let mut ambiguous_external_names: FxHashSet<String> = FxHashSet::default();
+    for (name, defs) in &global_external {
+        let mut distinct_origin_tus: BTreeMap<(FileId, ByteSpan), BTreeSet<FileId>> =
+            BTreeMap::new();
+        for &(tu_file, origin, _fid) in defs {
+            distinct_origin_tus
+                .entry((origin.file, origin.range))
+                .or_default()
+                .insert(tu_file);
+        }
+        if distinct_origin_tus.len() > 1 {
+            // Check whether the distinct definitions come from more than one TU.
+            let unique_tus: BTreeSet<FileId> = defs.iter().map(|&(tu, _, _)| tu).collect();
+            if unique_tus.len() > 1 {
+                ambiguous_external_names.insert(name.clone());
+                for &(_tu, origin, _fid) in defs {
+                    incomplete_set.insert(IncompleteSiteKey::new(
+                        origin.file,
+                        origin.range,
+                        IncompleteCode::AmbiguousExternalDefinition,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    let max_poly = config.max_polymorphic_targets.max(1) as usize;
+    let mut call_graph = CallGraph::new();
+
+    // Helper closure to resolve a C function name from `tu_file` honoring C linkage.
+    let resolve_c_name = |tu_file: FileId,
+                          name: &str,
+                          call_origin: OriginSpan,
+                          incomplete: &mut BTreeSet<IncompleteSiteKey>|
+     -> Option<CallResolution> {
+        // Step 1: Strictly TU-local `static` internal linkage (never visible across `.c` files!).
+        if let Some(static_fids) = tu_static.get(&(tu_file, name.to_string())) {
+            let mut targets = static_fids.clone();
+            targets.sort_unstable();
+            targets.dedup();
+            return Some(if targets.len() == 1 {
+                CallResolution::Resolved(targets)
+            } else {
+                CallResolution::PolymorphicMayTaint(targets)
+            });
+        }
+
+        // Step 2: Project-wide external linkage.
+        if let Some(ext_defs) = global_external.get(name) {
+            // Deduplicate identical definitions sharing `(origin.file, origin.range)` (e.g. header
+            // inline included in multiple TUs), preferring the caller's own TU instance if present.
+            let mut by_origin: BTreeMap<(FileId, ByteSpan), FuncId> = BTreeMap::new();
+            for &(def_tu, origin, fid) in ext_defs {
+                let key = (origin.file, origin.range);
+                match by_origin.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(fid);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if def_tu == tu_file {
+                            o.insert(fid);
+                        }
+                    }
+                }
+            }
+
+            let mut targets: Vec<FuncId> = by_origin.into_values().collect();
+            targets.sort_unstable();
+            targets.dedup();
+
+            if ambiguous_external_names.contains(name) {
+                incomplete.insert(IncompleteSiteKey::new(
+                    call_origin.file,
+                    call_origin.range,
+                    IncompleteCode::AmbiguousExternalDefinition,
+                    None,
+                ));
+                return Some(CallResolution::PolymorphicMayTaint(targets));
+            }
+            return Some(if targets.len() == 1 {
+                CallResolution::Resolved(targets)
+            } else {
+                CallResolution::PolymorphicMayTaint(targets)
+            });
+        }
+
+        None
+    };
+
+    // 3. Populate call graph edges across all translation units.
+    for summary in &sorted {
+        for f in &summary.funcs {
+            let Some(&caller_fid) = local_to_func.get(&(summary.file_id, f.callable)) else {
+                continue;
+            };
+            for call in &f.calls {
+                let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
+
+                // Case A: Locally tracked direct or struct-field function pointer (`fn = helper; fn(x)` / `o.exec = helper; o.exec(x)`).
+                if let Some(bound_names) = &call.bound_fn_ptr_targets {
+                    let mut all_targets: Vec<FuncId> = Vec::new();
+                    let mut is_poly = bound_names.len() > 1;
+                    for target_name in bound_names {
+                        if let Some(res) = resolve_c_name(
+                            summary.file_id,
+                            target_name,
+                            call.origin,
+                            &mut incomplete_set,
+                        ) {
+                            if matches!(res, CallResolution::PolymorphicMayTaint(_)) {
+                                is_poly = true;
+                            }
+                            all_targets.extend_from_slice(res.targets());
+                        }
+                    }
+                    all_targets.sort_unstable();
+                    all_targets.dedup();
+                    if !all_targets.is_empty() {
+                        if all_targets.len() > max_poly {
+                            all_targets.truncate(max_poly);
+                            incomplete_set.insert(IncompleteSiteKey::new(
+                                call.origin.file,
+                                call.origin.range,
+                                IncompleteCode::PolymorphicTargetBudgetExceeded,
+                                None,
+                            ));
+                        }
+                        let resolution = if all_targets.len() == 1 && !is_poly {
+                            CallResolution::Resolved(all_targets)
+                        } else {
+                            CallResolution::PolymorphicMayTaint(all_targets)
+                        };
+                        call_graph.insert_site(
+                            site_key,
+                            CallSiteMeta {
+                                caller: caller_fid,
+                                resolution,
+                                receiver_binds_self: false,
+                                origin: call.origin,
+                            },
+                        );
+                    }
+                    // If `all_targets` is empty (e.g. `o.exec = system;`), leave unresolved without
+                    // emitting `DynamicDispatchOrReflection` so indirect sink hints & library models apply.
+                    continue;
+                }
+
+                // Case B: Opaque callback / unbound function pointer (`cb(x)`, `o.exec(x)`, `(*fp)(x)`).
+                if call.is_opaque_indirect {
+                    incomplete_set.insert(IncompleteSiteKey::new(
+                        call.origin.file,
+                        call.origin.range,
+                        IncompleteCode::DynamicDispatchOrReflection,
+                        None,
+                    ));
+                    call_graph.insert_site(
+                        site_key,
+                        CallSiteMeta {
+                            caller: caller_fid,
+                            resolution: CallResolution::Unresolved(
+                                IncompleteCode::DynamicDispatchOrReflection,
+                            ),
+                            receiver_binds_self: false,
+                            origin: call.origin,
+                        },
+                    );
+                    continue;
+                }
+
+                // Case C: Direct named function call (`run_cmd(x)`).
+                if let Some(name) = &call.direct_name
+                    && let Some(mut resolution) =
+                        resolve_c_name(summary.file_id, name, call.origin, &mut incomplete_set)
+                {
+                    if let CallResolution::PolymorphicMayTaint(ref mut ts) = resolution
+                        && ts.len() > max_poly
+                    {
+                        ts.truncate(max_poly);
+                        incomplete_set.insert(IncompleteSiteKey::new(
+                            call.origin.file,
+                            call.origin.range,
+                            IncompleteCode::PolymorphicTargetBudgetExceeded,
+                            None,
+                        ));
+                    }
+                    call_graph.insert_site(
+                        site_key,
+                        CallSiteMeta {
+                            caller: caller_fid,
+                            resolution,
+                            receiver_binds_self: false,
+                            origin: call.origin,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    ProgramModel {
+        funcs,
+        local_to_func,
+        call_graph,
+        probed_missing_paths,
+        resolved_roots: Vec::new(),
+        incomplete: incomplete_set.into_iter().collect(),
+    }
+}

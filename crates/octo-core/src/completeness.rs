@@ -56,6 +56,9 @@ pub enum IncompleteCode {
     ExcludedByIgnoreOrVendor,
     UnsupportedLanguageConstruct,
     MissingHeader,
+    MissingBuildMetadata,
+    AmbiguousPreprocessorBranch,
+    AmbiguousExternalDefinition,
     DynamicDispatchOrReflection,
     DecoratorIndirection,
 }
@@ -80,6 +83,9 @@ impl IncompleteCode {
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
             Self::UnsupportedLanguageConstruct
             | Self::MissingHeader
+            | Self::MissingBuildMetadata
+            | Self::AmbiguousPreprocessorBranch
+            | Self::AmbiguousExternalDefinition
             | Self::DynamicDispatchOrReflection
             | Self::DecoratorIndirection => IncompleteClass::PrecisionTierGap,
             Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
@@ -105,6 +111,9 @@ impl IncompleteCode {
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
             Self::MissingHeader => "MISSING_HEADER",
+            Self::MissingBuildMetadata => "MISSING_BUILD_METADATA",
+            Self::AmbiguousPreprocessorBranch => "AMBIGUOUS_PREPROCESSOR_BRANCH",
+            Self::AmbiguousExternalDefinition => "AMBIGUOUS_EXTERNAL_DEFINITION",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
             Self::DecoratorIndirection => "DECORATOR_INDIRECTION",
         }
@@ -133,6 +142,15 @@ impl IncompleteCode {
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
             Self::MissingHeader => "included header file could not be resolved",
+            Self::MissingBuildMetadata => {
+                "project build metadata file not found; using fallback defaults"
+            }
+            Self::AmbiguousPreprocessorBranch => {
+                "preprocessor conditional depends on unknown macro; analyzing branches conservatively"
+            }
+            Self::AmbiguousExternalDefinition => {
+                "duplicate external symbol definitions across translation units"
+            }
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"
             }

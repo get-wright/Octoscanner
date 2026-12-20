@@ -23,10 +23,11 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let mod_scope = resolver.push_scope(None, true, None);
     let root_children = ast.child_ids(ast.root).to_vec();
 
-    // Collect top-level global variable declarations so functions can reference them.
+    // Collect top-level global variable declarations (and file-scope function-pointer initializers).
+    let mut global_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>> = FxHashMap::default();
     for &id in &root_children {
         if ast.node(id).kind == AstNodeKind::Declaration {
-            collect_decl_symbols(ast, id, mod_scope, &mut resolver);
+            collect_decl_symbols(ast, id, mod_scope, &mut resolver, &mut global_fn_ptrs);
         }
     }
 
@@ -45,6 +46,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
                 callable,
                 id,
                 mod_scope,
+                &global_fn_ptrs,
                 &mut resolver,
                 &mut incomplete,
             );
@@ -76,12 +78,14 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_c_function<'a>(
     ast: &'a NormalizedAst,
     file_id: FileId,
     callable: CallableId,
     fn_id: AstNodeId,
     mod_scope: ScopeId,
+    global_fn_ptrs: &FxHashMap<FnPtrKey, Vec<String>>,
     resolver: &mut CSymbolResolver<'a>,
     incomplete: &mut Vec<IncompleteSiteKey>,
 ) -> FunctionCfg {
@@ -126,6 +130,7 @@ fn lower_c_function<'a>(
         Some(fn_id),
         param_syms,
         fn_scope,
+        global_fn_ptrs.clone(),
         resolver,
         incomplete,
     );
@@ -227,11 +232,31 @@ fn extract_declarator_ident(
     }
 }
 
+fn extract_fn_ptr_init_target(ast: &NormalizedAst, rhs_node: AstNodeId) -> Option<String> {
+    match ast.node(rhs_node).kind {
+        AstNodeKind::Identifier => Some(ast.node_text(rhs_node).to_string()),
+        AstNodeKind::UnaryOp if ast.op_text(rhs_node) == "&" => {
+            let &inner = ast.child_ids(rhs_node).first()?;
+            if ast.node(inner).kind == AstNodeKind::Identifier {
+                Some(ast.node_text(inner).to_string())
+            } else {
+                None
+            }
+        }
+        AstNodeKind::Cast => {
+            let &val = ast.child_ids(rhs_node).last()?;
+            extract_fn_ptr_init_target(ast, val)
+        }
+        _ => None,
+    }
+}
+
 fn collect_decl_symbols(
     ast: &NormalizedAst,
     decl_id: AstNodeId,
     scope: ScopeId,
     resolver: &mut CSymbolResolver<'_>,
+    global_fn_ptrs: &mut FxHashMap<FnPtrKey, Vec<String>>,
 ) {
     let kids: Vec<AstNodeId> = ast
         .child_ids(decl_id)
@@ -246,10 +271,20 @@ fn collect_decl_symbols(
     for &item in &kids[1..] {
         let node = ast.node(item);
         if node.kind == AstNodeKind::Assign {
-            if let Some(&lhs) = ast.child_ids(item).first()
+            let ak = ast.child_ids(item);
+            if let Some(&lhs) = ak.first()
                 && let Some(ident) = extract_declarator_ident(ast, lhs, false)
             {
-                resolver.define_local(scope, ident, false);
+                let sym = resolver.define_local(scope, ident, false);
+                if let Some(&rhs) = ak.get(1)
+                    && let Some(target) = extract_fn_ptr_init_target(ast, rhs)
+                {
+                    let key = FnPtrKey {
+                        base: VarBase::Global(sym),
+                        offsets: Vec::new(),
+                    };
+                    global_fn_ptrs.insert(key, vec![target]);
+                }
             }
         } else if node.kind == AstNodeKind::Container
             && node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
@@ -331,6 +366,20 @@ impl<'a> CSymbolResolver<'a> {
         id
     }
 
+    fn is_non_module_local(&self, scope: ScopeId, name: &str) -> bool {
+        let mut cur = Some(scope);
+        while let Some(sc) = cur {
+            if self.symbols.scopes[sc.0 as usize].is_module {
+                break;
+            }
+            if self.frames[sc.0 as usize].locals.contains_key(name) {
+                return true;
+            }
+            cur = self.symbols.scopes[sc.0 as usize].parent;
+        }
+        false
+    }
+
     fn resolve_name(&mut self, scope: ScopeId, ident_node: AstNodeId) -> (SymbolId, VarBase) {
         let name = self.ast.node_text(ident_node);
         let mut cur = Some(scope);
@@ -401,6 +450,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         origin_ast: Option<AstNodeId>,
         params: Vec<SymbolId>,
         scope: ScopeId,
+        initial_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>>,
         resolver: &'r mut CSymbolResolver<'a>,
         incomplete: &'r mut Vec<IncompleteSiteKey>,
     ) -> Self {
@@ -434,7 +484,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             next_temp_id: 0,
             loop_stack: Vec::new(),
             label_blocks: FxHashMap::default(),
-            fn_ptrs: FxHashMap::default(),
+            fn_ptrs: initial_fn_ptrs,
             addr_of: FxHashMap::default(),
             indirect_call_targets: BTreeMap::new(),
         }
@@ -818,9 +868,28 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let rhs_kind = self.ast.node(rhs_node).kind;
         match rhs_kind {
             AstNodeKind::Identifier => {
-                let name = self.ast.node_text(rhs_node).to_string();
-                self.fn_ptrs.insert(fp_key, vec![name]);
+                if let Some(existing) = self.resolve_fn_ptr_targets(rhs_node) {
+                    self.fn_ptrs.insert(fp_key, existing);
+                } else {
+                    let name = self.ast.node_text(rhs_node).to_string();
+                    if self.resolver.is_non_module_local(self.scope, &name) {
+                        // Assigning an unbound local/parameter (e.g., callback param `cb`) clears any known target.
+                        self.fn_ptrs.remove(&fp_key);
+                    } else {
+                        self.fn_ptrs.insert(fp_key, vec![name]);
+                    }
+                }
                 self.addr_of.remove(&dst.base);
+            }
+            AstNodeKind::Attribute => {
+                if let Some(existing) = self.resolve_fn_ptr_targets(rhs_node) {
+                    self.fn_ptrs.insert(fp_key, existing);
+                } else {
+                    self.fn_ptrs.remove(&fp_key);
+                }
+                if dst.offsets.is_empty() {
+                    self.addr_of.remove(&dst.base);
+                }
             }
             AstNodeKind::UnaryOp if self.ast.op_text(rhs_node) == "&" => {
                 if let Some(&inner) = self.ast.child_ids(rhs_node).first() {
@@ -830,9 +899,11 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                         self.addr_of.insert(dst.base, target_lval);
                     }
                     if self.ast.node(inner).kind == AstNodeKind::Identifier {
-                        // `&sink_fn` is also a function pointer binding in C.
                         let name = self.ast.node_text(inner).to_string();
-                        self.fn_ptrs.insert(fp_key, vec![name]);
+                        if !self.resolver.is_non_module_local(self.scope, &name) {
+                            // `&sink_fn` / `&helper` is a function pointer binding in C.
+                            self.fn_ptrs.insert(fp_key, vec![name]);
+                        }
                     }
                 }
             }

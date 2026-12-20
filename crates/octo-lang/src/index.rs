@@ -1,12 +1,20 @@
 //! Minimal `ProgramIndex` / `LanguageIndexAdapter` seam inside `octo-lang` (ADR 0004).
 //!
-//! Python implements [`LanguageIndexAdapter`] today; future Go (#11), C (#13), and C++
-//! adapters plug into [`ProgramIndex`] without changing `octo-taint`.
+//! Python and C implement [`LanguageIndexAdapter`] today; future Go and C++ adapters
+//! plug into [`ProgramIndex`] without changing `octo-taint`.
 
+use crate::c_index::{CFileIndexSummary, CIndexConfig, build_c_program_model_from_summaries};
 use crate::python_index::{
     FileIndexSummary, PythonIndexConfig, build_program_model_from_summaries,
 };
 use octo_core::{LanguageId, PathExistenceProbe, ProgramModel};
+
+/// Language-tagged lightweight file summary fed into [`ProgramIndex`].
+#[derive(Clone, Debug)]
+pub enum LanguageFileSummary {
+    Python(FileIndexSummary),
+    C(CFileIndexSummary),
+}
 
 /// Per-language adapter producing an immutable [`ProgramModel`] from lightweight file summaries.
 pub trait LanguageIndexAdapter {
@@ -16,7 +24,7 @@ pub trait LanguageIndexAdapter {
     /// Builds a [`ProgramModel`] for the given summaries using the injected [`PathExistenceProbe`].
     fn build_model(
         &self,
-        summaries: &[FileIndexSummary],
+        summaries: &[LanguageFileSummary],
         probe: &mut dyn PathExistenceProbe,
     ) -> ProgramModel;
 }
@@ -40,10 +48,50 @@ impl LanguageIndexAdapter for PythonIndexAdapter {
 
     fn build_model(
         &self,
-        summaries: &[FileIndexSummary],
+        summaries: &[LanguageFileSummary],
         probe: &mut dyn PathExistenceProbe,
     ) -> ProgramModel {
-        build_program_model_from_summaries(summaries, &self.config, probe)
+        let py_summaries: Vec<FileIndexSummary> = summaries
+            .iter()
+            .filter_map(|s| match s {
+                LanguageFileSummary::Python(p) => Some(p.clone()),
+                LanguageFileSummary::C(_) => None,
+            })
+            .collect();
+        build_program_model_from_summaries(&py_summaries, &self.config, probe)
+    }
+}
+
+/// Concrete C [`LanguageIndexAdapter`].
+#[derive(Clone, Debug, Default)]
+pub struct CIndexAdapter {
+    pub config: CIndexConfig,
+}
+
+impl CIndexAdapter {
+    pub fn new(config: CIndexConfig) -> Self {
+        Self { config }
+    }
+}
+
+impl LanguageIndexAdapter for CIndexAdapter {
+    fn language(&self) -> LanguageId {
+        LanguageId::C
+    }
+
+    fn build_model(
+        &self,
+        summaries: &[LanguageFileSummary],
+        probe: &mut dyn PathExistenceProbe,
+    ) -> ProgramModel {
+        let c_summaries: Vec<CFileIndexSummary> = summaries
+            .iter()
+            .filter_map(|s| match s {
+                LanguageFileSummary::C(c) => Some(c.clone()),
+                LanguageFileSummary::Python(_) => None,
+            })
+            .collect();
+        build_c_program_model_from_summaries(&c_summaries, &self.config, probe)
     }
 }
 
@@ -58,16 +106,21 @@ impl ProgramIndex {
         Self { adapters }
     }
 
-    /// Creates a default index configured with [`PythonIndexAdapter`].
+    /// Creates an index configured with [`PythonIndexAdapter`].
     pub fn python_only(config: PythonIndexConfig) -> Self {
         Self::new(vec![Box::new(PythonIndexAdapter::new(config))])
     }
 
-    /// Builds an immutable [`ProgramModel`] for `language` using the injected [`PathExistenceProbe`].
-    pub fn build_program_model(
+    /// Creates an index configured with [`CIndexAdapter`].
+    pub fn c_only(config: CIndexConfig) -> Self {
+        Self::new(vec![Box::new(CIndexAdapter::new(config))])
+    }
+
+    /// Builds an immutable [`ProgramModel`] for `language` from language-tagged summaries.
+    pub fn build_model(
         &self,
         language: LanguageId,
-        summaries: &[FileIndexSummary],
+        summaries: &[LanguageFileSummary],
         probe: &mut dyn PathExistenceProbe,
     ) -> ProgramModel {
         for adapter in &self.adapters {
@@ -76,5 +129,20 @@ impl ProgramIndex {
             }
         }
         ProgramModel::default()
+    }
+
+    /// Builds an immutable Python [`ProgramModel`] using the injected [`PathExistenceProbe`].
+    pub fn build_program_model(
+        &self,
+        language: LanguageId,
+        summaries: &[FileIndexSummary],
+        probe: &mut dyn PathExistenceProbe,
+    ) -> ProgramModel {
+        let wrapped: Vec<LanguageFileSummary> = summaries
+            .iter()
+            .cloned()
+            .map(LanguageFileSummary::Python)
+            .collect();
+        self.build_model(language, &wrapped, probe)
     }
 }

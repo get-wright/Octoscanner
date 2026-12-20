@@ -21,6 +21,8 @@ pub struct PreprocConfig {
     pub include_dirs: Vec<PathBuf>,
     /// Predefined macros (`-D NAME` as `None`, `-D NAME=VALUE` as `Some(value)`).
     pub defines: Vec<(String, Option<String>)>,
+    /// Explicitly undefined macros (`-U NAME`), distinguished from unknown build flags.
+    pub undefines: Vec<String>,
     /// Maximum nested macro expansion depth (default `32`).
     pub max_macro_depth: u32,
     /// Maximum nested `#include` depth (default `16`).
@@ -36,6 +38,7 @@ impl Default for PreprocConfig {
         Self {
             include_dirs: Vec::new(),
             defines: Vec::new(),
+            undefines: Vec::new(),
             max_macro_depth: 32,
             max_include_depth: 16,
             max_expanded_bytes: 4 * 1024 * 1024,
@@ -71,6 +74,27 @@ enum TokKind {
     CharLit,
     Punct,
     Newline,
+    /// Sentinel produced inside `#if` / `#elif` for `defined(UNKNOWN_MACRO)`.
+    UnknownSym,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum CondVal {
+    True,
+    False,
+    Unknown,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum IfVal {
+    Known(i64),
+    Unknown,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum BraceKind {
+    StmtBlock,
+    TypeOrInit,
 }
 
 #[derive(Clone, Debug)]
@@ -92,12 +116,19 @@ struct MacroDef {
     has_token_paste: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct CondFrame {
     parent_active: bool,
     branch_active: bool,
-    any_taken: bool,
+    definitely_taken: bool,
+    ambiguous: bool,
+    wrapped_in_if: bool,
+    emitted_branches: u32,
     seen_else: bool,
+    split_brace: bool,
+    saved_macros: Option<FxHashMap<String, MacroDef>>,
+    saved_undefines: Option<FxHashSet<String>>,
+    merged_branch_macros: FxHashMap<String, MacroDef>,
 }
 
 pub(crate) fn preprocess_c(
@@ -109,6 +140,7 @@ pub(crate) fn preprocess_c(
     let mut pp = Preprocessor {
         config,
         macros: FxHashMap::default(),
+        undefines: FxHashSet::default(),
         include_stack: Vec::new(),
         next_header_file_id: root_file_id.0.saturating_add(100_000),
         included_headers: Vec::new(),
@@ -117,6 +149,9 @@ pub(crate) fn preprocess_c(
         span_entries: Vec::new(),
         last_tok_kind: None,
         last_tok_text: String::new(),
+        last_sig_text: String::new(),
+        prev_sig_text: String::new(),
+        brace_stack: Vec::new(),
         at_line_start: true,
         emitted_tokens: 0,
         budget_exceeded: false,
@@ -124,9 +159,15 @@ pub(crate) fn preprocess_c(
         reported_sites: FxHashSet::default(),
     };
 
+    // Seed explicit `-U` undefines first, then `-D` definitions (defines win if also listed).
+    for name in &config.undefines {
+        pp.undefines.insert(name.clone());
+    }
+
     // Seed command-line `-D` definitions with synthetic origin at file start.
     let cli_origin = OriginSpan::direct(root_file_id, ByteSpan::new(0, 0));
     for (name, val) in &config.defines {
+        pp.undefines.remove(name);
         let body_text = val.as_deref().unwrap_or("1");
         let raw_toks = tokenize(root_file_id, body_text);
         let body: Vec<PpToken> = raw_toks
@@ -170,6 +211,7 @@ pub(crate) fn preprocess_c(
 struct Preprocessor<'c> {
     config: &'c PreprocConfig,
     macros: FxHashMap<String, MacroDef>,
+    undefines: FxHashSet<String>,
     include_stack: Vec<PathBuf>,
     next_header_file_id: u32,
     included_headers: Vec<IncludedHeader>,
@@ -178,6 +220,9 @@ struct Preprocessor<'c> {
     span_entries: Vec<SpanMapEntry>,
     last_tok_kind: Option<TokKind>,
     last_tok_text: String,
+    last_sig_text: String,
+    prev_sig_text: String,
+    brace_stack: Vec<BraceKind>,
     at_line_start: bool,
     emitted_tokens: usize,
     budget_exceeded: bool,
@@ -244,6 +289,24 @@ impl<'c> Preprocessor<'c> {
         self.last_tok_text.clear();
         self.last_tok_text.push_str(&tok.text);
 
+        if tok.kind == TokKind::Punct && tok.text == "{" {
+            let bkind = if matches!(
+                self.last_sig_text.as_str(),
+                "=" | "," | "[" | "(" | "struct" | "union" | "enum"
+            ) || matches!(self.prev_sig_text.as_str(), "struct" | "union" | "enum")
+            {
+                BraceKind::TypeOrInit
+            } else {
+                BraceKind::StmtBlock
+            };
+            self.brace_stack.push(bkind);
+        } else if tok.kind == TokKind::Punct && tok.text == "}" {
+            self.brace_stack.pop();
+        }
+        std::mem::swap(&mut self.prev_sig_text, &mut self.last_sig_text);
+        self.last_sig_text.clear();
+        self.last_sig_text.push_str(&tok.text);
+
         // Coalesce adjacent verbatim unexpanded tokens from the same file to keep SpanMap compact.
         if let Some(last) = self.span_entries.last_mut()
             && last.origin.file == tok.origin.file
@@ -307,64 +370,193 @@ impl<'c> Preprocessor<'c> {
                 match dir_name {
                     "ifdef" | "ifndef" => {
                         let parent_active = active;
-                        if parent_active {
-                            check_split_braces_in_group(&lines, line_idx, dir_origin, self);
-                        }
-                        let is_def = args.first().is_some_and(|t| {
-                            t.kind == TokKind::Ident && self.macros.contains_key(&t.text)
-                        });
-                        let cond = if dir_name == "ifdef" { is_def } else { !is_def };
-                        let take = parent_active && cond;
-                        cond_stack.push(CondFrame {
+                        let split_brace = if parent_active {
+                            check_split_braces_in_group(&lines, line_idx, dir_origin, self)
+                        } else {
+                            false
+                        };
+                        let cond = if !parent_active {
+                            CondVal::False
+                        } else if let Some(name_tok) =
+                            args.first().filter(|t| t.kind == TokKind::Ident)
+                        {
+                            let name = name_tok.text.as_str();
+                            let raw = if self.macros.contains_key(name) {
+                                CondVal::True
+                            } else if self.undefines.contains(name) {
+                                CondVal::False
+                            } else if dir_name == "ifndef"
+                                && self.brace_stack.is_empty()
+                                && is_include_guard(&lines, line_idx, name)
+                            {
+                                // Standard header include guard (`#ifndef H\n#define H\n...#endif`):
+                                // take body cleanly without emitting false ambiguity.
+                                CondVal::False
+                            } else {
+                                CondVal::Unknown
+                            };
+                            if dir_name == "ifdef" {
+                                raw
+                            } else {
+                                match raw {
+                                    CondVal::True => CondVal::False,
+                                    CondVal::False => CondVal::True,
+                                    CondVal::Unknown => CondVal::Unknown,
+                                }
+                            }
+                        } else {
+                            CondVal::False
+                        };
+                        let frame = self.open_cond_frame(
                             parent_active,
-                            branch_active: take,
-                            any_taken: take,
-                            seen_else: false,
-                        });
+                            cond,
+                            split_brace,
+                            &lines,
+                            line_idx,
+                            dir_origin,
+                        );
+                        cond_stack.push(frame);
                     }
                     "if" => {
                         let parent_active = active;
-                        if parent_active {
-                            check_split_braces_in_group(&lines, line_idx, dir_origin, self);
-                        }
-                        let take = parent_active && self.eval_if_expr(args, dir_origin);
-                        cond_stack.push(CondFrame {
+                        let split_brace = if parent_active {
+                            check_split_braces_in_group(&lines, line_idx, dir_origin, self)
+                        } else {
+                            false
+                        };
+                        let cond = if !parent_active {
+                            CondVal::False
+                        } else if self.brace_stack.is_empty()
+                            && is_if_not_defined_guard(&lines, line_idx, args, &self.macros)
+                        {
+                            CondVal::True
+                        } else {
+                            self.eval_if_expr(args, dir_origin)
+                        };
+                        let frame = self.open_cond_frame(
                             parent_active,
-                            branch_active: take,
-                            any_taken: take,
-                            seen_else: false,
-                        });
+                            cond,
+                            split_brace,
+                            &lines,
+                            line_idx,
+                            dir_origin,
+                        );
+                        cond_stack.push(frame);
                     }
                     "elif" => {
-                        if let Some(frame) = cond_stack.last().copied() {
+                        if let Some(mut frame) = cond_stack.pop() {
                             if frame.seen_else {
                                 self.record(dir_origin, IncompleteCode::SyntaxParseError);
                             }
-                            let take = frame.parent_active
-                                && !frame.any_taken
-                                && self.eval_if_expr(args, dir_origin);
-                            if let Some(f) = cond_stack.last_mut() {
-                                f.branch_active = take;
-                                f.any_taken |= take;
+                            if !frame.parent_active || frame.definitely_taken {
+                                frame.branch_active = false;
+                            } else {
+                                // Record any macros defined during the previous active ambiguous branch.
+                                if frame.ambiguous && frame.branch_active {
+                                    self.capture_branch_macros(&mut frame);
+                                }
+                                let cond = self.eval_if_expr(args, dir_origin);
+                                match cond {
+                                    CondVal::False => {
+                                        frame.branch_active = false;
+                                    }
+                                    CondVal::True => {
+                                        if frame.ambiguous {
+                                            self.restore_saved_macros(&frame);
+                                            if frame.wrapped_in_if {
+                                                self.emit_synthetic_raw(
+                                                    "\n} else if (1) {\n",
+                                                    dir_origin,
+                                                );
+                                            }
+                                            frame.emitted_branches += 1;
+                                        }
+                                        frame.branch_active = true;
+                                        frame.definitely_taken = true;
+                                    }
+                                    CondVal::Unknown => {
+                                        self.record(
+                                            dir_origin,
+                                            IncompleteCode::AmbiguousPreprocessorBranch,
+                                        );
+                                        if frame.split_brace {
+                                            frame.branch_active = false;
+                                        } else {
+                                            if !frame.ambiguous {
+                                                frame.ambiguous = true;
+                                                frame.saved_macros = Some(self.macros.clone());
+                                                frame.saved_undefines =
+                                                    Some(self.undefines.clone());
+                                                frame.wrapped_in_if =
+                                                    self.can_wrap_cond_in_if(&lines, line_idx);
+                                                if frame.wrapped_in_if {
+                                                    self.emit_synthetic_raw(
+                                                        "\nif (1) {\n",
+                                                        dir_origin,
+                                                    );
+                                                }
+                                            } else {
+                                                self.restore_saved_macros(&frame);
+                                                if frame.wrapped_in_if {
+                                                    self.emit_synthetic_raw(
+                                                        "\n} else if (1) {\n",
+                                                        dir_origin,
+                                                    );
+                                                }
+                                            }
+                                            frame.emitted_branches += 1;
+                                            frame.branch_active = true;
+                                        }
+                                    }
+                                }
                             }
+                            cond_stack.push(frame);
                         } else {
                             self.record(dir_origin, IncompleteCode::SyntaxParseError);
                         }
                     }
                     "else" => {
-                        if let Some(frame) = cond_stack.last_mut() {
+                        if let Some(mut frame) = cond_stack.pop() {
                             if frame.seen_else {
                                 self.record(dir_origin, IncompleteCode::SyntaxParseError);
                             }
                             frame.seen_else = true;
-                            frame.branch_active = frame.parent_active && !frame.any_taken;
-                            frame.any_taken = true;
+                            if !frame.parent_active || frame.definitely_taken {
+                                frame.branch_active = false;
+                            } else if frame.ambiguous {
+                                if frame.branch_active {
+                                    self.capture_branch_macros(&mut frame);
+                                }
+                                self.restore_saved_macros(&frame);
+                                if frame.wrapped_in_if {
+                                    self.emit_synthetic_raw("\n} else {\n", dir_origin);
+                                }
+                                frame.emitted_branches += 1;
+                                frame.branch_active = true;
+                            } else {
+                                frame.branch_active = true;
+                                frame.definitely_taken = true;
+                            }
+                            cond_stack.push(frame);
                         } else {
                             self.record(dir_origin, IncompleteCode::SyntaxParseError);
                         }
                     }
                     "endif" => {
-                        if cond_stack.pop().is_none() {
+                        if let Some(mut frame) = cond_stack.pop() {
+                            if frame.ambiguous {
+                                if frame.branch_active {
+                                    self.capture_branch_macros(&mut frame);
+                                }
+                                if frame.wrapped_in_if {
+                                    self.emit_synthetic_raw("\n}\n", dir_origin);
+                                }
+                                // Keep macros defined in any analyzed branch so subsequent code can expand them.
+                                for (k, v) in frame.merged_branch_macros {
+                                    self.macros.entry(k).or_insert(v);
+                                }
+                            }
+                        } else {
                             self.record(dir_origin, IncompleteCode::SyntaxParseError);
                         }
                     }
@@ -376,6 +568,7 @@ impl<'c> Preprocessor<'c> {
                             && name_tok.kind == TokKind::Ident
                         {
                             self.macros.remove(&name_tok.text);
+                            self.undefines.insert(name_tok.text.clone());
                         }
                     }
                     "include" if active => {
@@ -507,6 +700,7 @@ impl<'c> Preprocessor<'c> {
             name_tok.origin
         };
 
+        self.undefines.remove(&name);
         self.macros.insert(
             name.clone(),
             MacroDef {
@@ -518,6 +712,160 @@ impl<'c> Preprocessor<'c> {
                 has_token_paste,
             },
         );
+    }
+
+    fn emit_synthetic_raw(&mut self, text: &str, origin: OriginSpan) {
+        if !self.check_output_budget(origin, text.len()) {
+            return;
+        }
+        self.out_buf.push_str(text);
+        self.at_line_start = text.ends_with('\n');
+        self.last_tok_kind = Some(TokKind::Newline);
+        self.last_tok_text.clear();
+    }
+
+    fn can_wrap_cond_in_if(&self, lines: &[Vec<PpToken>], start_idx: usize) -> bool {
+        if self.brace_stack.last() != Some(&BraceKind::StmtBlock) {
+            return false;
+        }
+        if !matches!(self.last_sig_text.as_str(), "{" | "}" | ";" | "") {
+            return false;
+        }
+        // Do not wrap if any branch contains top-level `case`/`default` switch labels.
+        let mut depth = 1usize;
+        for line in &lines[start_idx + 1..] {
+            if is_directive_line(line) {
+                let name = line.get(1).map(|t| t.text.as_str()).unwrap_or("");
+                match name {
+                    "if" | "ifdef" | "ifndef" => depth += 1,
+                    "endif" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if depth == 1
+                && let Some(first) = line.first()
+                && first.kind == TokKind::Ident
+                && matches!(first.text.as_str(), "case" | "default")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn open_cond_frame(
+        &mut self,
+        parent_active: bool,
+        cond: CondVal,
+        split_brace: bool,
+        lines: &[Vec<PpToken>],
+        line_idx: usize,
+        dir_origin: OriginSpan,
+    ) -> CondFrame {
+        if !parent_active {
+            return CondFrame {
+                parent_active: false,
+                branch_active: false,
+                definitely_taken: true,
+                ambiguous: false,
+                wrapped_in_if: false,
+                emitted_branches: 0,
+                seen_else: false,
+                split_brace: false,
+                saved_macros: None,
+                saved_undefines: None,
+                merged_branch_macros: FxHashMap::default(),
+            };
+        }
+        match cond {
+            CondVal::True => CondFrame {
+                parent_active: true,
+                branch_active: true,
+                definitely_taken: true,
+                ambiguous: false,
+                wrapped_in_if: false,
+                emitted_branches: 1,
+                seen_else: false,
+                split_brace,
+                saved_macros: None,
+                saved_undefines: None,
+                merged_branch_macros: FxHashMap::default(),
+            },
+            CondVal::False => CondFrame {
+                parent_active: true,
+                branch_active: false,
+                definitely_taken: false,
+                ambiguous: false,
+                wrapped_in_if: false,
+                emitted_branches: 0,
+                seen_else: false,
+                split_brace,
+                saved_macros: None,
+                saved_undefines: None,
+                merged_branch_macros: FxHashMap::default(),
+            },
+            CondVal::Unknown => {
+                self.record(dir_origin, IncompleteCode::AmbiguousPreprocessorBranch);
+                if split_brace {
+                    // Split-brace conditional: fall back to single-branch (`#else`) so syntax stays valid.
+                    return CondFrame {
+                        parent_active: true,
+                        branch_active: false,
+                        definitely_taken: false,
+                        ambiguous: false,
+                        wrapped_in_if: false,
+                        emitted_branches: 0,
+                        seen_else: false,
+                        split_brace: true,
+                        saved_macros: None,
+                        saved_undefines: None,
+                        merged_branch_macros: FxHashMap::default(),
+                    };
+                }
+                let saved_macros = Some(self.macros.clone());
+                let saved_undefines = Some(self.undefines.clone());
+                let wrapped_in_if = self.can_wrap_cond_in_if(lines, line_idx);
+                if wrapped_in_if {
+                    self.emit_synthetic_raw("\nif (1) {\n", dir_origin);
+                }
+                CondFrame {
+                    parent_active: true,
+                    branch_active: true,
+                    definitely_taken: false,
+                    ambiguous: true,
+                    wrapped_in_if,
+                    emitted_branches: 1,
+                    seen_else: false,
+                    split_brace: false,
+                    saved_macros,
+                    saved_undefines,
+                    merged_branch_macros: FxHashMap::default(),
+                }
+            }
+        }
+    }
+
+    fn capture_branch_macros(&self, frame: &mut CondFrame) {
+        if let Some(saved) = &frame.saved_macros {
+            for (k, v) in &self.macros {
+                if !saved.contains_key(k) {
+                    frame.merged_branch_macros.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    fn restore_saved_macros(&mut self, frame: &CondFrame) {
+        if let Some(saved) = &frame.saved_macros {
+            self.macros = saved.clone();
+        }
+        if let Some(saved_u) = &frame.saved_undefines {
+            self.undefines = saved_u.clone();
+        }
     }
 
     fn handle_include(
@@ -754,7 +1102,7 @@ impl<'c> Preprocessor<'c> {
         out
     }
 
-    fn eval_if_expr(&mut self, args: &[PpToken], origin: OriginSpan) -> bool {
+    fn eval_if_expr(&mut self, args: &[PpToken], origin: OriginSpan) -> CondVal {
         // Resolve `defined(X)` and `defined X` before macro expansion.
         let mut pre: Vec<PpToken> = Vec::with_capacity(args.len());
         let mut i = 0usize;
@@ -778,17 +1126,40 @@ impl<'c> Preprocessor<'c> {
                         .map(|t| t.text.as_str());
                     (n, i + 2)
                 };
-                let val = if name.is_some_and(|n| self.macros.contains_key(n)) {
-                    "1"
-                } else {
-                    "0"
-                };
-                pre.push(PpToken {
-                    kind: TokKind::Number,
-                    text: val.to_string(),
-                    origin,
-                    leading_space: true,
-                });
+                match name {
+                    Some(n) if self.macros.contains_key(n) => {
+                        pre.push(PpToken {
+                            kind: TokKind::Number,
+                            text: "1".to_string(),
+                            origin,
+                            leading_space: true,
+                        });
+                    }
+                    Some(n) if self.undefines.contains(n) => {
+                        pre.push(PpToken {
+                            kind: TokKind::Number,
+                            text: "0".to_string(),
+                            origin,
+                            leading_space: true,
+                        });
+                    }
+                    Some(_) => {
+                        pre.push(PpToken {
+                            kind: TokKind::UnknownSym,
+                            text: String::new(),
+                            origin,
+                            leading_space: true,
+                        });
+                    }
+                    None => {
+                        pre.push(PpToken {
+                            kind: TokKind::Number,
+                            text: "0".to_string(),
+                            origin,
+                            leading_space: true,
+                        });
+                    }
+                }
                 i = next_i;
                 continue;
             }
@@ -801,8 +1172,13 @@ impl<'c> Preprocessor<'c> {
         let mut parser = IfExprParser {
             tokens: &expanded,
             pos: 0,
+            undefines: &self.undefines,
         };
-        parser.parse_ternary() != 0
+        match parser.parse_ternary() {
+            IfVal::Known(0) => CondVal::False,
+            IfVal::Known(_) => CondVal::True,
+            IfVal::Unknown => CondVal::Unknown,
+        }
     }
 }
 
@@ -1031,7 +1407,7 @@ fn check_split_braces_in_group(
     start_idx: usize,
     dir_origin: OriginSpan,
     pp: &mut Preprocessor<'_>,
-) {
+) -> bool {
     let mut depth = 1usize;
     let mut branch_delta = 0i32;
     let mut split = false;
@@ -1075,6 +1451,68 @@ fn check_split_braces_in_group(
     if split {
         pp.record(dir_origin, IncompleteCode::UnsupportedLanguageConstruct);
     }
+    split
+}
+
+/// Detects the standard C header include-guard idiom:
+/// `#ifndef GUARD\n#define GUARD ...\n...\n#endif` with no `#elif`/`#else`.
+fn is_include_guard(lines: &[Vec<PpToken>], start_idx: usize, guard_name: &str) -> bool {
+    let Some(next_line) = lines.get(start_idx + 1) else {
+        return false;
+    };
+    let defines_guard = is_directive_line(next_line)
+        && next_line.get(1).is_some_and(|t| t.text == "define")
+        && next_line
+            .get(2)
+            .is_some_and(|t| t.kind == TokKind::Ident && t.text == guard_name);
+    if !defines_guard {
+        return false;
+    }
+    let mut depth = 1usize;
+    for line in &lines[start_idx + 1..] {
+        if is_directive_line(line) {
+            let name = line.get(1).map(|t| t.text.as_str()).unwrap_or("");
+            match name {
+                "if" | "ifdef" | "ifndef" => depth += 1,
+                "elif" | "else" if depth == 1 => return false,
+                "endif" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Detects `#if !defined(GUARD)\n#define GUARD\n...\n#endif` include guards.
+fn is_if_not_defined_guard(
+    lines: &[Vec<PpToken>],
+    start_idx: usize,
+    args: &[PpToken],
+    macros: &FxHashMap<String, MacroDef>,
+) -> bool {
+    let guard_name = match args {
+        [bang, def, lp, name, rp]
+            if bang.text == "!"
+                && def.text == "defined"
+                && lp.text == "("
+                && name.kind == TokKind::Ident
+                && rp.text == ")" =>
+        {
+            name.text.as_str()
+        }
+        [bang, def, name]
+            if bang.text == "!" && def.text == "defined" && name.kind == TokKind::Ident =>
+        {
+            name.text.as_str()
+        }
+        _ => return false,
+    };
+    !macros.contains_key(guard_name) && is_include_guard(lines, start_idx, guard_name)
 }
 
 fn is_directive_line(line: &[PpToken]) -> bool {
@@ -1367,10 +1805,11 @@ fn match_punct_len(rest: &[u8]) -> usize {
     1
 }
 
-/// Integer constant expression evaluator for `#if` / `#elif`.
+/// Tri-state integer constant expression evaluator for `#if` / `#elif`.
 struct IfExprParser<'a> {
     tokens: &'a [PpToken],
     pos: usize,
+    undefines: &'a FxHashSet<String>,
 }
 
 impl<'a> IfExprParser<'a> {
@@ -1382,7 +1821,7 @@ impl<'a> IfExprParser<'a> {
         self.tokens.get(self.pos)
     }
 
-    fn parse_ternary(&mut self) -> i64 {
+    fn parse_ternary(&mut self) -> IfVal {
         let cond = self.parse_log_or();
         if self.peek() == Some("?") {
             self.pos += 1;
@@ -1391,70 +1830,109 @@ impl<'a> IfExprParser<'a> {
                 self.pos += 1;
             }
             let fval = self.parse_ternary();
-            if cond != 0 { tval } else { fval }
+            match cond {
+                IfVal::Known(c) if c != 0 => tval,
+                IfVal::Known(_) => fval,
+                IfVal::Unknown => {
+                    if tval == fval {
+                        tval
+                    } else {
+                        IfVal::Unknown
+                    }
+                }
+            }
         } else {
             cond
         }
     }
 
-    fn parse_log_or(&mut self) -> i64 {
+    fn parse_log_or(&mut self) -> IfVal {
         let mut v = self.parse_log_and();
         while self.peek() == Some("||") {
             self.pos += 1;
             let r = self.parse_log_and();
-            v = i64::from(v != 0 || r != 0);
+            v = match (v, r) {
+                (IfVal::Known(a), _) if a != 0 => IfVal::Known(1),
+                (_, IfVal::Known(b)) if b != 0 => IfVal::Known(1),
+                (IfVal::Known(0), IfVal::Known(0)) => IfVal::Known(0),
+                _ => IfVal::Unknown,
+            };
         }
         v
     }
 
-    fn parse_log_and(&mut self) -> i64 {
+    fn parse_log_and(&mut self) -> IfVal {
         let mut v = self.parse_bit_or();
         while self.peek() == Some("&&") {
             self.pos += 1;
             let r = self.parse_bit_or();
-            v = i64::from(v != 0 && r != 0);
+            v = match (v, r) {
+                (IfVal::Known(0), _) | (_, IfVal::Known(0)) => IfVal::Known(0),
+                (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(i64::from(a != 0 && b != 0)),
+                _ => IfVal::Unknown,
+            };
         }
         v
     }
 
-    fn parse_bit_or(&mut self) -> i64 {
+    fn parse_bit_or(&mut self) -> IfVal {
         let mut v = self.parse_bit_xor();
         while self.peek() == Some("|") {
             self.pos += 1;
-            v |= self.parse_bit_xor();
+            let r = self.parse_bit_xor();
+            v = match (v, r) {
+                (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(a | b),
+                _ => IfVal::Unknown,
+            };
         }
         v
     }
 
-    fn parse_bit_xor(&mut self) -> i64 {
+    fn parse_bit_xor(&mut self) -> IfVal {
         let mut v = self.parse_bit_and();
         while self.peek() == Some("^") {
             self.pos += 1;
-            v ^= self.parse_bit_and();
+            let r = self.parse_bit_and();
+            v = match (v, r) {
+                (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(a ^ b),
+                _ => IfVal::Unknown,
+            };
         }
         v
     }
 
-    fn parse_bit_and(&mut self) -> i64 {
+    fn parse_bit_and(&mut self) -> IfVal {
         let mut v = self.parse_eq();
         while self.peek() == Some("&") {
             self.pos += 1;
-            v &= self.parse_eq();
+            let r = self.parse_eq();
+            v = match (v, r) {
+                (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(a & b),
+                _ => IfVal::Unknown,
+            };
         }
         v
     }
 
-    fn parse_eq(&mut self) -> i64 {
+    fn parse_eq(&mut self) -> IfVal {
         let mut v = self.parse_rel();
         while let Some(op) = self.peek() {
             match op {
                 "==" => {
                     self.pos += 1;
-                    v = i64::from(v == self.parse_rel());
+                    let r = self.parse_rel();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(i64::from(a == b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 "!=" => {
                     self.pos += 1;
-                    v = i64::from(v != self.parse_rel());
+                    let r = self.parse_rel();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(i64::from(a != b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 _ => break,
             }
@@ -1462,25 +1940,41 @@ impl<'a> IfExprParser<'a> {
         v
     }
 
-    fn parse_rel(&mut self) -> i64 {
+    fn parse_rel(&mut self) -> IfVal {
         let mut v = self.parse_shift();
         while let Some(op) = self.peek() {
             match op {
                 "<" => {
                     self.pos += 1;
-                    v = i64::from(v < self.parse_shift());
+                    let r = self.parse_shift();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(i64::from(a < b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 "<=" => {
                     self.pos += 1;
-                    v = i64::from(v <= self.parse_shift());
+                    let r = self.parse_shift();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(i64::from(a <= b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 ">" => {
                     self.pos += 1;
-                    v = i64::from(v > self.parse_shift());
+                    let r = self.parse_shift();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(i64::from(a > b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 ">=" => {
                     self.pos += 1;
-                    v = i64::from(v >= self.parse_shift());
+                    let r = self.parse_shift();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(i64::from(a >= b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 _ => break,
             }
@@ -1488,19 +1982,29 @@ impl<'a> IfExprParser<'a> {
         v
     }
 
-    fn parse_shift(&mut self) -> i64 {
+    fn parse_shift(&mut self) -> IfVal {
         let mut v = self.parse_add();
         while let Some(op) = self.peek() {
             match op {
                 "<<" => {
                     self.pos += 1;
-                    let r = self.parse_add().clamp(0, 63) as u32;
-                    v = v.wrapping_shl(r);
+                    let r = self.parse_add();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => {
+                            IfVal::Known(a.wrapping_shl(b.clamp(0, 63) as u32))
+                        }
+                        _ => IfVal::Unknown,
+                    };
                 }
                 ">>" => {
                     self.pos += 1;
-                    let r = self.parse_add().clamp(0, 63) as u32;
-                    v = v.wrapping_shr(r);
+                    let r = self.parse_add();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => {
+                            IfVal::Known(a.wrapping_shr(b.clamp(0, 63) as u32))
+                        }
+                        _ => IfVal::Unknown,
+                    };
                 }
                 _ => break,
             }
@@ -1508,17 +2012,25 @@ impl<'a> IfExprParser<'a> {
         v
     }
 
-    fn parse_add(&mut self) -> i64 {
+    fn parse_add(&mut self) -> IfVal {
         let mut v = self.parse_mul();
         while let Some(op) = self.peek() {
             match op {
                 "+" => {
                     self.pos += 1;
-                    v = v.wrapping_add(self.parse_mul());
+                    let r = self.parse_mul();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(a.wrapping_add(b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 "-" => {
                     self.pos += 1;
-                    v = v.wrapping_sub(self.parse_mul());
+                    let r = self.parse_mul();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(a.wrapping_sub(b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 _ => break,
             }
@@ -1526,23 +2038,37 @@ impl<'a> IfExprParser<'a> {
         v
     }
 
-    fn parse_mul(&mut self) -> i64 {
+    fn parse_mul(&mut self) -> IfVal {
         let mut v = self.parse_unary();
         while let Some(op) = self.peek() {
             match op {
                 "*" => {
                     self.pos += 1;
-                    v = v.wrapping_mul(self.parse_unary());
+                    let r = self.parse_unary();
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => IfVal::Known(a.wrapping_mul(b)),
+                        _ => IfVal::Unknown,
+                    };
                 }
                 "/" => {
                     self.pos += 1;
                     let r = self.parse_unary();
-                    v = if r == 0 { 0 } else { v.wrapping_div(r) };
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => {
+                            IfVal::Known(if b == 0 { 0 } else { a.wrapping_div(b) })
+                        }
+                        _ => IfVal::Unknown,
+                    };
                 }
                 "%" => {
                     self.pos += 1;
                     let r = self.parse_unary();
-                    v = if r == 0 { 0 } else { v.wrapping_rem(r) };
+                    v = match (v, r) {
+                        (IfVal::Known(a), IfVal::Known(b)) => {
+                            IfVal::Known(if b == 0 { 0 } else { a.wrapping_rem(b) })
+                        }
+                        _ => IfVal::Unknown,
+                    };
                 }
                 _ => break,
             }
@@ -1550,19 +2076,28 @@ impl<'a> IfExprParser<'a> {
         v
     }
 
-    fn parse_unary(&mut self) -> i64 {
+    fn parse_unary(&mut self) -> IfVal {
         match self.peek() {
             Some("!") => {
                 self.pos += 1;
-                i64::from(self.parse_unary() == 0)
+                match self.parse_unary() {
+                    IfVal::Known(a) => IfVal::Known(i64::from(a == 0)),
+                    IfVal::Unknown => IfVal::Unknown,
+                }
             }
             Some("~") => {
                 self.pos += 1;
-                !self.parse_unary()
+                match self.parse_unary() {
+                    IfVal::Known(a) => IfVal::Known(!a),
+                    IfVal::Unknown => IfVal::Unknown,
+                }
             }
             Some("-") => {
                 self.pos += 1;
-                self.parse_unary().wrapping_neg()
+                match self.parse_unary() {
+                    IfVal::Known(a) => IfVal::Known(a.wrapping_neg()),
+                    IfVal::Unknown => IfVal::Unknown,
+                }
             }
             Some("+") => {
                 self.pos += 1;
@@ -1572,9 +2107,9 @@ impl<'a> IfExprParser<'a> {
         }
     }
 
-    fn parse_primary(&mut self) -> i64 {
+    fn parse_primary(&mut self) -> IfVal {
         let Some(tok) = self.peek_tok() else {
-            return 0;
+            return IfVal::Known(0);
         };
         if tok.text == "(" {
             self.pos += 1;
@@ -1588,10 +2123,17 @@ impl<'a> IfExprParser<'a> {
         let text = tok.text.clone();
         self.pos += 1;
         match kind {
-            TokKind::Number => parse_c_int(&text),
-            TokKind::CharLit => parse_c_char(&text),
-            TokKind::Ident => 0, // Remaining undefined identifiers evaluate to 0 per ISO C.
-            _ => 0,
+            TokKind::Number => IfVal::Known(parse_c_int(&text)),
+            TokKind::CharLit => IfVal::Known(parse_c_char(&text)),
+            TokKind::UnknownSym => IfVal::Unknown,
+            TokKind::Ident => {
+                if self.undefines.contains(&text) {
+                    IfVal::Known(0)
+                } else {
+                    IfVal::Unknown
+                }
+            }
+            _ => IfVal::Known(0),
         }
     }
 }
