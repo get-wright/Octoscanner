@@ -1817,7 +1817,7 @@ fn dotted_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
 }
 
 /// Computes backward temporary liveness (`live_out`) bitsets for every basic block.
-fn compute_temp_liveness(
+pub(crate) fn compute_temp_liveness(
     blocks: &[BasicBlock],
     edges: &[(BasicBlockId, BasicBlockId, EdgeKind)],
     temp_count: u32,

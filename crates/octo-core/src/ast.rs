@@ -37,6 +37,7 @@ pub enum ContainerKind {
     AsTarget,
     ListSplat,
     DictSplat,
+    TypeAssertion,
     Other,
 }
 
@@ -48,6 +49,8 @@ pub enum JumpKind {
     Continue,
     Global,
     Nonlocal,
+    Fallthrough,
+    Goto,
 }
 
 /// Typed loop subtype discriminator.
@@ -64,6 +67,9 @@ pub enum ClauseKind {
     Elif,
     ForIn,
     IfFilter,
+    Case,
+    Default,
+    Range,
 }
 
 /// Compact typed subtype/role discriminator replacing raw `u16` magic constants on [`AstNode`].
@@ -79,6 +85,7 @@ pub enum AstNodeDetail {
     Loop(LoopKind),
     Clause(ClauseKind),
     Decorator,
+    VarDecl,
 }
 
 /// Language-agnostic structural AST node kind (Public IR Seam #1 per ADR 0004).
@@ -107,6 +114,14 @@ pub enum AstNodeKind {
     ControlJump,
     If,
     Else,
+    Switch,
+    Case,
+    Defer,
+    LabeledStmt,
+    Declaration,
+    /// Surface syntax that is ambiguous between a type conversion and a call without types
+    /// (e.g., Go `T(x)` or generic call `G[T](x)`), resolved once symbols are available.
+    AmbiguousCallOrCast,
     Loop,
     Try,
     Except,

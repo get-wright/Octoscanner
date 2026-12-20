@@ -391,7 +391,8 @@ pub fn run_scan(
         max_cfg_iters: config.max_cfg_iters,
         ..TaintLimits::default()
     };
-    let library_models = LibraryModelCatalog::default_python();
+    let python_library_models = LibraryModelCatalog::default_python();
+    let default_library_models = LibraryModelCatalog::empty();
 
     let mut file_paths: FxHashMap<FileId, String> = discovery
         .targets
@@ -511,11 +512,15 @@ pub fn run_scan(
                 let mut taint_findings = Vec::new();
                 if has_taint_rules {
                     let file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                    let models = match target.language {
+                        LanguageId::Python => &python_library_models,
+                        _ => &default_library_models,
+                    };
                     let taint_out = analyze_local_taint(
                         &file_cfgs,
                         &lowered.ast,
                         &match_out.raw_taint_specs,
-                        &library_models,
+                        models,
                         &taint_limits,
                     );
                     record_incomplete(&mut acc.incomplete, taint_out.incomplete, bounded_by_scan);

@@ -174,16 +174,16 @@ rules:
 
 #[test]
 fn rejects_unimplemented_language_tags_explicitly() {
-    let tmp_file = std::env::temp_dir().join(format!("octoscanner-go-{}.yaml", std::process::id()));
+    let tmp_file = std::env::temp_dir().join(format!("octoscanner-c-{}.yaml", std::process::id()));
     fs::write(
         &tmp_file,
         r#"
 rules:
-  - id: go-rule
-    languages: [go]
-    message: Go rule not yet implemented
+  - id: c-rule
+    languages: [c]
+    message: C rule not yet implemented
     severity: WARNING
-    pattern: exec.Command($CMD)
+    pattern: system($CMD)
 "#,
     )
     .unwrap();
@@ -202,7 +202,7 @@ rules:
         stderr.contains("E_UNSUPPORTED_OPERATOR"),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("go"), "stderr: {stderr}");
+    assert!(stderr.contains("c"), "stderr: {stderr}");
 }
 
 #[test]

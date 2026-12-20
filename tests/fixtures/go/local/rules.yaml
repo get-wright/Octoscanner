@@ -1,0 +1,53 @@
+rules:
+  - id: go-structural-weak-hash
+    languages: [go]
+    severity: WARNING
+    message: Avoid MD5 hashing for security-sensitive data
+    pattern-either:
+      - pattern: md5.New()
+      - pattern: md5.Sum($DATA)
+
+  - id: go-structural-insecure-exec-sh
+    languages: [go]
+    severity: WARNING
+    message: Avoid invoking a shell directly via exec.Command
+    patterns:
+      - pattern: exec.Command("sh", "-c", $CMD, ...)
+      - pattern-not: exec.Command("sh", "-c", "echo ok")
+      - focus-metavariable: $CMD
+
+  - id: go-taint-command-injection
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows to exec.Command
+    pattern-sources:
+      - pattern: $REQ.URL.Query().Get(...)
+    pattern-sanitizers:
+      - pattern: sanitizeCmd($X)
+    pattern-sinks:
+      - pattern: exec.Command(...)
+
+  - id: go-taint-sql-injection
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows into SQL query string
+    pattern-sources:
+      - pattern: $REQ.URL.Query().Get(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.Query($QUERY, ...)
+          - focus-metavariable: $QUERY
+
+  - id: go-taint-path-traversal
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows into os.ReadFile without filepath.Clean
+    pattern-sources:
+      - pattern: $REQ.URL.Query().Get(...)
+    pattern-sanitizers:
+      - pattern: filepath.Clean(...)
+    pattern-sinks:
+      - pattern: os.ReadFile($PATH)
