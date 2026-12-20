@@ -401,6 +401,7 @@ dependencies = [
  "ctrlc",
  "globset",
  "ignore",
+ "libc",
  "octo-core",
  "octo-lang",
  "octo-match",

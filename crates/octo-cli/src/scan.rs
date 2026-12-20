@@ -74,18 +74,18 @@ pub struct ScanConfig {
 }
 
 #[derive(Clone, Debug)]
-struct TargetFile {
-    file_id: FileId,
-    abs_path: PathBuf,
-    rel_path: String,
-    language: LanguageId,
+pub(crate) struct TargetFile {
+    pub(crate) file_id: FileId,
+    pub(crate) abs_path: PathBuf,
+    pub(crate) rel_path: String,
+    pub(crate) language: LanguageId,
 }
 
-struct DiscoveryOutput {
-    targets: Vec<TargetFile>,
-    skipped_paths: Vec<String>,
-    probe_root: PathBuf,
-    header_base_dir: Option<PathBuf>,
+pub(crate) struct DiscoveryOutput {
+    pub(crate) targets: Vec<TargetFile>,
+    pub(crate) skipped_paths: Vec<String>,
+    pub(crate) probe_root: PathBuf,
+    pub(crate) header_base_dir: Option<PathBuf>,
 }
 
 struct TaintFileData {
@@ -159,7 +159,7 @@ impl WorkerResult {
     }
 }
 
-fn parse_positive_timeout(secs: f64, flag: &str) -> Result<Duration, String> {
+pub(crate) fn parse_positive_timeout(secs: f64, flag: &str) -> Result<Duration, String> {
     if !secs.is_finite() || secs <= 0.0 {
         return Err(format!(
             "{flag} must be a positive finite number of seconds"
@@ -173,7 +173,7 @@ fn parse_positive_timeout(secs: f64, flag: &str) -> Result<Duration, String> {
     Ok(dur)
 }
 
-fn validate_output_path(path: &Path) -> Result<(), String> {
+pub(crate) fn validate_output_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("--output path must not be empty".to_string());
     }
@@ -201,7 +201,7 @@ fn validate_output_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-enum OutputWriteError {
+pub(crate) enum OutputWriteError {
     Cancelled,
     Io(io::Error),
 }
@@ -212,7 +212,7 @@ impl From<io::Error> for OutputWriteError {
     }
 }
 
-enum DiscoveryError {
+pub(crate) enum DiscoveryError {
     Cancelled,
     ScanTimedOut,
     Fatal(String),
@@ -365,7 +365,7 @@ fn compute_header_rel_path(
     normalize_slashes(&canon)
 }
 
-fn install_cancel_handler() -> Arc<AtomicBool> {
+pub(crate) fn install_cancel_handler() -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_cb = Arc::clone(&cancel);
     if let Err(err) = ctrlc::set_handler(move || {
@@ -376,7 +376,7 @@ fn install_cancel_handler() -> Arc<AtomicBool> {
     cancel
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
     let meta = fs::metadata(path)?;
     if meta.len() > max_bytes {
         return Ok(None);
@@ -393,7 +393,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn write_output_atomic(
+pub(crate) fn write_output_atomic(
     path: &Path,
     data: &[u8],
     cancel: &AtomicBool,
@@ -1527,16 +1527,16 @@ impl<'a> TargetRegistry<'a> {
     }
 }
 
-struct DiscoveryOptions<'a> {
-    include_set: Option<&'a GlobSet>,
-    exclude_set: Option<&'a GlobSet>,
-    no_gitignore: bool,
-    include_tests: bool,
-    scan_deadline: Option<Instant>,
-    cancel: &'a AtomicBool,
+pub(crate) struct DiscoveryOptions<'a> {
+    pub(crate) include_set: Option<&'a GlobSet>,
+    pub(crate) exclude_set: Option<&'a GlobSet>,
+    pub(crate) no_gitignore: bool,
+    pub(crate) include_tests: bool,
+    pub(crate) scan_deadline: Option<Instant>,
+    pub(crate) cancel: &'a AtomicBool,
 }
 
-fn discover_targets(
+pub(crate) fn discover_targets(
     roots: &[PathBuf],
     active_langs: &[LanguageId],
     opts: &DiscoveryOptions<'_>,
@@ -1799,7 +1799,7 @@ fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
     }
 }
 
-fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
+pub(crate) fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for r in roots {
         let norm = if r.is_absolute() {
@@ -2095,7 +2095,7 @@ fn solve_and_collect_interproc(
     acc.all_findings.extend(pending_taint_findings);
 }
 
-fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
+pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
     let mut metadata = GoWorkspaceMetadata::default();
     if !probe_root.is_dir() {
         return metadata;

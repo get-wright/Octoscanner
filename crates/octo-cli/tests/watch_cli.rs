@@ -1,0 +1,630 @@
+//! End-to-end integration tests for `octoscanner watch` and the OSI-permissive file watchers
+//! (Ticket 08 / Issue #9).
+
+use octo_cli::engine::{
+    CacheConfig, EngineConfig, FileWatchAdapter, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine,
+};
+use octo_cli::watcher::{PollingWatcher, RawFileWatcher, RawWatchEvent};
+use octo_match::RuleSource;
+use serde_json::Value;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_octoscanner")
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "octoscanner_watch_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.0.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spawn_line_reader<R: Read + Send + 'static>(stream: R) -> Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let reader = BufReader::new(stream);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn recv_line_timeout(rx: &Receiver<String>, timeout: Duration, label: &str) -> String {
+    rx.recv_timeout(timeout)
+        .unwrap_or_else(|e| panic!("timed out waiting for {label}: {e}"))
+}
+
+fn recv_json_matching(
+    rx: &Receiver<String>,
+    timeout: Duration,
+    label: &str,
+    mut pred: impl FnMut(&Value) -> bool,
+) -> (String, Value) {
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            panic!(
+                "timed out waiting for JSON matching `{label}`. Seen lines:\n{}",
+                seen.join("\n")
+            );
+        }
+        let rem = deadline - now;
+        match rx.recv_timeout(rem) {
+            Ok(line) => {
+                let parsed: Value = serde_json::from_str(&line).unwrap_or_else(|e| {
+                    panic!("invalid NDJSON line: {e}\nline={line:?}");
+                });
+                if pred(&parsed) {
+                    return (line, parsed);
+                }
+                seen.push(line);
+            }
+            Err(_) => {
+                panic!(
+                    "channel closed/timed out waiting for JSON matching `{label}`. Seen lines:\n{}",
+                    seen.join("\n")
+                );
+            }
+        }
+    }
+}
+
+fn recv_text_block(
+    rx: &Receiver<String>,
+    timeout: Duration,
+    label: &str,
+    mut pred: impl FnMut(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut all = String::new();
+    let mut current = String::new();
+    let mut in_block = false;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            panic!("timed out waiting for text block `{label}`. Output so far:\n{all}");
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(line) => {
+                all.push_str(&line);
+                all.push('\n');
+                if line.starts_with("=== octoscanner watch cycle ") {
+                    in_block = true;
+                    current.clear();
+                }
+                if in_block {
+                    current.push_str(&line);
+                    current.push('\n');
+                    if line.starts_with("=== end cycle ") {
+                        in_block = false;
+                        if pred(&current) {
+                            return current;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                panic!("channel closed/timed out waiting for text block `{label}`. Output:\n{all}");
+            }
+        }
+    }
+}
+
+fn wait_for_stderr_contains(rx: &Receiver<String>, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut collected = String::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            panic!("timed out waiting for stderr containing {needle:?}. Saw:\n{collected}");
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(line) => {
+                collected.push_str(&line);
+                collected.push('\n');
+                if line.contains(needle) {
+                    return collected;
+                }
+            }
+            Err(_) => {
+                panic!("stderr closed before seeing {needle:?}. Saw:\n{collected}");
+            }
+        }
+    }
+}
+
+fn send_sigterm_and_wait(child: &mut Child) -> std::process::ExitStatus {
+    let pid = child.id().to_string();
+    let status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("kill -TERM");
+    assert!(status.success(), "kill -TERM failed");
+
+    let start = Instant::now();
+    loop {
+        if let Some(exit) = child.try_wait().expect("try_wait") {
+            return exit;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("octoscanner watch did not exit promptly after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const EVAL_RULE: &str = r#"rules:
+  - id: py-eval
+    languages: [python]
+    severity: ERROR
+    message: avoid eval
+    pattern: eval($X)
+"#;
+
+const EXEC_RULE: &str = r#"rules:
+  - id: py-exec
+    languages: [python]
+    severity: ERROR
+    message: avoid exec
+    pattern: exec($X)
+"#;
+
+#[test]
+fn watch_fails_closed_exit_2_on_invalid_initial_rules_and_flags() {
+    let dir = TempDir::new("fail_closed");
+    let src = dir.write("src/app.py", "eval(x)\n");
+    let bad_rules = dir.write("bad.yaml", "rules: [not a valid rule\n");
+
+    // Invalid initial rules -> exit 2 before watching.
+    let out = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&bad_rules)
+        .arg(src.parent().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(!out.stderr.is_empty());
+
+    // Invalid CLI flag (`--jobs 0`) -> exit 2.
+    let good_rules = dir.write("good.yaml", EVAL_RULE);
+    let out2 = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&good_rules)
+        .args(["--jobs", "0"])
+        .arg(src.parent().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(2));
+    assert!(out2.stdout.is_empty());
+}
+
+#[test]
+fn watch_text_initial_edit_rename_and_sigterm() {
+    let dir = TempDir::new("text_rename");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let app = dir.write("src/app.py", "safe()\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "text", "--debounce-ms", "60"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    // Cycle 0: clean initial scan with delimited header/footer.
+    let block0 = recv_text_block(&stdout_rx, Duration::from_secs(5), "cycle 0", |b| {
+        b.contains("cycle 0") && b.contains("changed: initial scan") && b.contains("findings: 0")
+    });
+    assert!(block0.contains("degradation: 0"));
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    // Edit file to introduce finding.
+    fs::write(&app, "x = 1\neval(x)\n").unwrap();
+    let block1 = recv_text_block(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "finding after edit",
+        |b| b.contains("app.py:2:1") && b.contains("py-eval") && b.contains("findings: 1"),
+    );
+    assert!(block1.contains("changed: app.py"));
+
+    // Atomic rename updates reported file path cleanly.
+    let renamed = src_dir.join("renamed.py");
+    fs::rename(&app, &renamed).unwrap();
+    let block2 = recv_text_block(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "finding after rename",
+        |b| b.contains("renamed.py:2:1") && !b.contains("app.py:2:1") && b.contains("findings: 1"),
+    );
+    assert!(block2.contains("findings: 1"));
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+}
+
+#[test]
+fn watch_json_ndjson_edit_rule_reload_and_broken_rule_recovery() {
+    let dir = TempDir::new("json_rules");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    dir.write("src/app.py", "eval(a)\nexec(b)\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "60"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    // Initial NDJSON line: single-line JSON with `py-eval`.
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "initial NDJSON");
+    let json0: Value = serde_json::from_str(&line0).expect("valid single-line JSON");
+    assert_eq!(json0["schema_version"], "1.0");
+    assert_eq!(json0["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(json0["findings"][0]["rule"], "py-eval");
+    assert_eq!(json0["findings"][0]["start_byte"], 0);
+    assert_eq!(json0["findings"][0]["end_byte"], 7);
+
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    // Mid-watch valid rule reload: switch to `py-exec`.
+    fs::write(&rules, EXEC_RULE).unwrap();
+    let (_, json1) =
+        recv_json_matching(&stdout_rx, Duration::from_secs(5), "py-exec reload", |v| {
+            v["findings"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0]["rule"] == "py-exec")
+        });
+    assert_eq!(json1["findings"][0]["start_line"], 2);
+
+    // Mid-watch broken rule edit: must log error strictly on stderr without exiting!
+    fs::write(
+        &rules,
+        "rules: [\n  - id: broken\n    pattern-invalid: foo\n",
+    )
+    .unwrap();
+    let _ = wait_for_stderr_contains(&stderr_rx, "error", Duration::from_secs(5));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "watcher must stay alive after broken mid-watch rule edit"
+    );
+
+    // Recovery on next valid save: restore `py-eval` via atomic temp-file rename.
+    let tmp_rules = dir.path().join("rules.yaml.tmp");
+    fs::write(&tmp_rules, EVAL_RULE).unwrap();
+    fs::rename(&tmp_rules, &rules).unwrap();
+    let _ = recv_json_matching(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "py-eval recovery",
+        |v| {
+            v["findings"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0]["rule"] == "py-eval")
+        },
+    );
+
+    // SIGTERM cleanly stops the watcher; verify zero truncated JSON lines on stdout.
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+    while let Ok(extra) = stdout_rx.try_recv() {
+        let _: Value = serde_json::from_str(&extra)
+            .unwrap_or_else(|e| panic!("truncated NDJSON line on SIGTERM: {e}: {extra:?}"));
+    }
+}
+
+#[test]
+fn watch_sarif_ndjson_and_atomic_output_overwrite() {
+    // Part A: SARIF NDJSON on stdout.
+    let dir = TempDir::new("sarif_ndjson");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let app = dir.write("src/app.py", "clean()\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "sarif", "--debounce-ms", "60"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "initial SARIF NDJSON");
+    let sarif0: Value = serde_json::from_str(&line0).expect("valid single-line SARIF");
+    assert_eq!(sarif0["version"], "2.1.0");
+    assert_eq!(sarif0["runs"][0]["results"].as_array().unwrap().len(), 0);
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    fs::write(&app, "eval(user_input)\n").unwrap();
+    let (_, sarif1) =
+        recv_json_matching(&stdout_rx, Duration::from_secs(5), "SARIF finding", |v| {
+            v["runs"][0]["results"]
+                .as_array()
+                .is_some_and(|r| r.len() == 1 && r[0]["ruleId"] == "py-eval")
+        });
+    assert_eq!(sarif1["version"], "2.1.0");
+    assert_eq!(
+        sarif1["runs"][0]["invocations"][0]["executionSuccessful"],
+        true
+    );
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+
+    // Part B: `--output <path>` inside the watched directory atomically overwrites with zero loop.
+    let out_file = src_dir.join("report.json");
+    let mut child2 = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "60", "--output"])
+        .arg(&out_file)
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(&out_file)
+            && let Ok(v) = serde_json::from_str::<Value>(&text)
+            && v["findings"].as_array().is_some_and(|a| a.len() == 1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial --output file"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Mutate source -> `--output` must atomically update to 2 findings.
+    fs::write(&app, "eval(a)\neval(b)\n").unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(&out_file)
+            && let Ok(v) = serde_json::from_str::<Value>(&text)
+            && v["findings"].as_array().is_some_and(|a| a.len() == 2)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for updated --output file"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let exit2 = send_sigterm_and_wait(&mut child2);
+    assert_eq!(exit2.code(), Some(130));
+    let final_json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(final_json["findings"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn watch_polling_fallback_detects_edit_and_rename() {
+    let dir = TempDir::new("poll_cli");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let app = dir.write("src/app.py", "clean()\n");
+
+    let mut child = Command::new(bin())
+        .env("OCTOSCANNER_WATCH_POLL", "1")
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "50"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "poll initial");
+    let j0: Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(j0["findings"].as_array().unwrap().len(), 0);
+    let _ = wait_for_stderr_contains(&stderr_rx, "backend: poll", Duration::from_secs(5));
+
+    // Modify file -> detected by polling backend.
+    fs::write(&app, "eval(x)\n").unwrap();
+    let _ = recv_json_matching(&stdout_rx, Duration::from_secs(5), "poll edit", |v| {
+        v["findings"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0]["file"] == "app.py")
+    });
+
+    // Rename file -> detected by polling backend as Delete + Create in same cycle.
+    fs::rename(&app, src_dir.join("moved.py")).unwrap();
+    let _ = recv_json_matching(&stdout_rx, Duration::from_secs(5), "poll rename", |v| {
+        v["findings"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0]["file"] == "moved.py")
+    });
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+}
+
+#[test]
+fn watch_gitignore_and_metadata_error_recovery() {
+    let dir = TempDir::new("meta_gitignore");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    dir.write("src/app.py", "eval(a)\n");
+    dir.write("src/skip.py", "eval(b)\n");
+    let cc = dir.write("src/compile_commands.json", "[]\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "60"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "initial");
+    let j0: Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(j0["findings"].as_array().unwrap().len(), 2);
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    // Adding `.gitignore` removes ignored file from findings dynamically.
+    dir.write("src/.gitignore", "skip.py\n");
+    let _ = recv_json_matching(&stdout_rx, Duration::from_secs(5), "gitignore drop", |v| {
+        v["findings"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0]["file"] == "app.py")
+    });
+
+    // Corrupt `compile_commands.json` logs error strictly on stderr without crashing watcher.
+    fs::write(&cc, "{not valid json").unwrap();
+    let _ = wait_for_stderr_contains(&stderr_rx, "error:", Duration::from_secs(5));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "watcher must stay alive on corrupt compile_commands.json"
+    );
+
+    // Fix `compile_commands.json` -> recovers cleanly on next save.
+    fs::write(&cc, "[]\n").unwrap();
+    let _ = recv_json_matching(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "metadata recovery",
+        |v| v["findings"].as_array().is_some_and(|a| a.len() == 1),
+    );
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+}
+
+#[test]
+fn polling_watcher_detects_same_size_content_change_and_overflow_rescans() {
+    let dir = TempDir::new("unit_poll");
+    let a = dir.write("a.py", "foo()\n");
+    let mut poller = PollingWatcher::new(&[dir.path().to_path_buf()], Duration::from_millis(20));
+    let cancel = AtomicBool::new(false);
+
+    // Same byte length (`foo()` -> `bar()`): content hash catches change reliably.
+    fs::write(&a, "bar()\n").unwrap();
+    let evs = poller.wait_for_events(Duration::from_millis(500), &cancel);
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, RawWatchEvent::Modified(p) if p.ends_with("a.py"))),
+        "expected Modified event for same-size edit, got {evs:?}"
+    );
+
+    // Newly created file and deletion.
+    let b = dir.write("b.py", "eval(x)\n");
+    let evs2 = poller.poll_now();
+    assert!(
+        evs2.iter()
+            .any(|e| matches!(e, RawWatchEvent::Created(p) if p.ends_with("b.py"))),
+        "expected Created event, got {evs2:?}"
+    );
+    fs::remove_file(&b).unwrap();
+    let evs3 = poller.poll_now();
+    assert!(
+        evs3.iter()
+            .any(|e| matches!(e, RawWatchEvent::Deleted(p) if p.ends_with("b.py"))),
+        "expected Deleted event, got {evs3:?}"
+    );
+
+    // `WatchEvent::Overflow` forces full reconciliation in `WorkspaceEngine`.
+    let mut mem = InMemoryWatchAdapter::from_files([("a.py", "safe()\n")]);
+    let mut engine = WorkspaceEngine::initialize(
+        EngineConfig {
+            cache: CacheConfig::default(),
+            ..EngineConfig::default()
+        },
+        &[RuleSource {
+            file: "rules.yaml",
+            content: EVAL_RULE,
+        }],
+        &mem,
+    )
+    .unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 0);
+
+    // Mutate underlying store silently, then deliver only `WatchEvent::Overflow`.
+    mem.write("a.py", "eval(1)\n");
+    mem.write("c.py", "eval(2)\n");
+    let _ = mem.drain_events();
+    let res = engine.apply_events(&[WatchEvent::Overflow], &mem);
+    assert_eq!(res.report.findings.len(), 2);
+}
