@@ -1,14 +1,23 @@
-//! Library model catalog for known mutating/external methods.
+//! Library model catalog for known mutating/external methods and functions.
 //!
 //! Unknown calls default to conservative argument/receiver-to-return propagation
-//! unless overridden by a rule **Sanitizer**.
+//! unless overridden by a rule **Sanitizer** or an entry in [`LibraryModelCatalog`].
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+
+/// Modeled taint-transfer behavior for a known library function or method.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LibraryCallModel {
+    /// Whether call argument taint mutates the receiver container at container level.
+    pub mutates_receiver: bool,
+    /// Whether receiver/argument taint propagates to the return value.
+    pub return_propagates: bool,
+}
 
 /// Catalog of language-agnostic library behaviors consulted during local taint analysis.
 #[derive(Clone, Debug)]
 pub struct LibraryModelCatalog {
-    mutating_methods: BTreeSet<String>,
+    methods: BTreeMap<String, LibraryCallModel>,
 }
 
 impl Default for LibraryModelCatalog {
@@ -21,29 +30,47 @@ impl LibraryModelCatalog {
     /// Creates an empty catalog (pure conservative arg/receiver-to-return propagation).
     pub fn empty() -> Self {
         Self {
-            mutating_methods: BTreeSet::new(),
+            methods: BTreeMap::new(),
         }
     }
 
     /// Creates the default Python mutating-container method catalog.
+    ///
+    /// Mutating methods returning `None` (`append`, `extend`, `insert`, `update`,
+    /// `add`, `__setitem__`) taint their receiver container without tainting their
+    /// return value. `setdefault` mutates and also returns the element value.
     pub fn default_python() -> Self {
-        let methods = [
-            "append",
-            "extend",
-            "insert",
-            "update",
-            "add",
-            "setdefault",
-            "__setitem__",
-        ];
-        Self {
-            mutating_methods: methods.into_iter().map(str::to_string).collect(),
+        let mut catalog = Self::empty();
+        for name in ["append", "extend", "insert", "update", "add", "__setitem__"] {
+            catalog.register(
+                name,
+                LibraryCallModel {
+                    mutates_receiver: true,
+                    return_propagates: false,
+                },
+            );
         }
+        catalog.register(
+            "setdefault",
+            LibraryCallModel {
+                mutates_receiver: true,
+                return_propagates: true,
+            },
+        );
+        catalog
     }
 
-    /// Returns whether `callee_name` (or its final `.method` segment) mutates its receiver container.
-    pub fn is_mutating_receiver_method(&self, callee_name: &str) -> bool {
-        let method = callee_name.rsplit('.').next().unwrap_or(callee_name);
-        self.mutating_methods.contains(method)
+    /// Registers or overrides a library call model by full name or method suffix.
+    pub fn register(&mut self, name: impl Into<String>, model: LibraryCallModel) {
+        self.methods.insert(name.into(), model);
+    }
+
+    /// Looks up a model by exact `callee_name` first, then by its trailing `.method` segment.
+    pub fn model_for(&self, callee_name: &str) -> Option<LibraryCallModel> {
+        if let Some(&model) = self.methods.get(callee_name) {
+            return Some(model);
+        }
+        let method = callee_name.rsplit('.').next()?;
+        self.methods.get(method).copied()
     }
 }

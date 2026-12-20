@@ -17,7 +17,6 @@ pub struct SymbolInfo {
     pub scope: ScopeId,
     pub is_param: bool,
     pub is_global: bool,
-    pub is_nonlocal: bool,
     pub def_span: ByteSpan,
 }
 
@@ -62,7 +61,6 @@ pub enum EdgeKind {
     BranchTrue,
     BranchFalse,
     Exception,
-    Cleanup,
     BackEdge,
 }
 
@@ -253,6 +251,13 @@ pub struct FileCfgs {
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
+/// Focused sub-target produced by `focus-metavariable`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct FocusTarget {
+    pub node: AstNodeId,
+    pub span: ByteSpan,
+}
+
 /// Raw taint specification match emitted by `octo-match` for a `mode: taint` rule.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct RawSpecMatch {
@@ -261,7 +266,6 @@ pub struct RawSpecMatch {
     pub exact: bool,
     pub ast_node: AstNodeId,
     pub match_span: ByteSpan,
-    pub focus_node: Option<AstNodeId>,
-    pub focus_span: Option<ByteSpan>,
+    pub focus: Option<FocusTarget>,
     pub report_span: ByteSpan,
 }

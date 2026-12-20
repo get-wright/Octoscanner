@@ -5,7 +5,7 @@ use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::models::LibraryModelCatalog;
 use crate::shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};
 use octo_core::{
-    AstNodeId, BasicBlockId, ByteSpan, CallTarget, FileCfgs, FileId, FunctionCfg, IlInstr,
+    BasicBlockId, ByteSpan, CallTarget, FileCfgs, FileId, FocusTarget, FunctionCfg, IlInstr,
     IlInstrKind, IncompleteCode, IncompleteSiteKey, NormalizedAst, RawSpecMatch, RuleId,
     Terminator, TraceStepKind, VarBase,
 };
@@ -90,17 +90,7 @@ pub fn analyze_local_taint(
                 analyze_local_taint_with_rule(cfg, ast, rule_id, raw_specs, library_models, limits);
             output.incomplete.extend(res.incomplete);
             for finding in res.findings {
-                let key = (finding.rule_id, finding.source_span, finding.sink_span);
-                match dedup.get_mut(&key) {
-                    None => {
-                        dedup.insert(key, finding);
-                    }
-                    Some(existing) => {
-                        if finding.trace.len() < existing.trace.len() {
-                            *existing = finding;
-                        }
-                    }
-                }
+                insert_shortest_finding(&mut dedup, finding);
             }
         }
     }
@@ -119,10 +109,13 @@ pub fn analyze_local_taint_with_rule(
     limits: &TaintLimits,
 ) -> LocalTaintOutput {
     let specs = bind_taint_specs(cfg, raw_specs, rule_id);
-    if specs.sources.is_empty() && specs.nonexact_source_spans.is_empty() {
+    if specs.sources.is_empty()
+        && specs.exact_rval_sources.is_empty()
+        && specs.nonexact_source_spans.is_empty()
+    {
         return LocalTaintOutput::default();
     }
-    if specs.sinks.is_empty() {
+    if specs.sinks.is_empty() && specs.term_sinks.is_empty() {
         return LocalTaintOutput::default();
     }
 
@@ -177,13 +170,12 @@ pub fn analyze_local_taint_with_rule(
             ctx.transfer_instr(instr, &mut env);
         }
 
-        // Check return/throw/branch terminators for side-effect expressions containing nonexact sources.
+        // Check return/throw/branch terminators for side-effect expressions and terminator sinks.
         match &block.terminator {
-            Terminator::Branch { cond, .. } => {
-                let _ = ctx.eval_rval(cond, &env);
-            }
-            Terminator::Return(Some(rv)) | Terminator::Throw(Some(rv)) => {
-                let _ = ctx.eval_rval(rv, &env);
+            Terminator::Branch { cond, .. }
+            | Terminator::Return(Some(cond))
+            | Terminator::Throw(Some(cond)) => {
+                ctx.check_term_sinks(bb_id, cond, &env);
             }
             _ => {}
         }
@@ -235,6 +227,23 @@ pub fn analyze_local_taint_with_rule(
     LocalTaintOutput {
         findings: findings.into_values().collect(),
         incomplete,
+    }
+}
+
+fn insert_shortest_finding(
+    map: &mut BTreeMap<(RuleId, ByteSpan, ByteSpan), TaintFinding>,
+    finding: TaintFinding,
+) {
+    let key = (finding.rule_id, finding.source_span, finding.sink_span);
+    match map.get_mut(&key) {
+        None => {
+            map.insert(key, finding);
+        }
+        Some(existing) => {
+            if finding.trace.len() < existing.trace.len() {
+                *existing = finding;
+            }
+        }
     }
 }
 
@@ -294,15 +303,19 @@ impl<'a> TransferCtx<'a> {
     }
 
     fn eval_rval(&self, rv: &octo_core::Rval, env: &Env) -> TaintShape {
-        // Nonexact sanitizer strictly covering this subexpression suppresses taint inside it.
-        if self.specs.is_in_nonexact_sanitizer(rv.origin.range) {
+        // Exact or nonexact sanitizer covering this expression suppresses taint.
+        if self.specs.is_exact_rval_sanitized(rv)
+            || self.specs.is_in_nonexact_sanitizer(rv.origin.range)
+        {
             return TaintShape::bot();
         }
 
         let mut shape = match &rv.kind {
-            octo_core::RvalKind::Var(lval) => env
-                .get(&lval.base)
-                .map_or_else(TaintShape::bot, |s| s.read_shape(&lval.offsets)),
+            octo_core::RvalKind::Var(lval) => {
+                env.get(&lval.base).map_or_else(TaintShape::bot, |s| {
+                    s.read_shape(&lval.offsets, self.max_shape_depth)
+                })
+            }
             octo_core::RvalKind::Literal => TaintShape::bot(),
             octo_core::RvalKind::Unary(inner) => self.eval_rval(inner, env),
             octo_core::RvalKind::Binary(l, r) => {
@@ -321,6 +334,13 @@ impl<'a> TransferCtx<'a> {
             }
         };
 
+        // Exact non-call source bound directly to this Rval (e.g., `request.GET`, `d[k]`).
+        if let Some(srcs) = self.specs.exact_sources_for_rval(rv) {
+            for s in srcs {
+                shape.join(&self.make_source_shape(s.span), self.max_shape_depth);
+            }
+        }
+
         // Nonexact source covering this subexpression adds its source taint.
         if let Some(src_span) = self.specs.enclosing_nonexact_source(rv.origin.range) {
             shape.join(&self.make_source_shape(src_span), self.max_shape_depth);
@@ -332,26 +352,20 @@ impl<'a> TransferCtx<'a> {
     fn eval_focused_in_rval(
         &self,
         rv: &octo_core::Rval,
-        focus_node: Option<AstNodeId>,
-        focus_span: Option<ByteSpan>,
+        focus: FocusTarget,
         env: &Env,
     ) -> Option<TaintSet> {
-        let matches_node = focus_node.is_some() && rv.origin_ast == focus_node;
-        let matches_span = focus_span.is_some_and(|fs| rv.origin.range == fs);
-        if matches_node || matches_span {
+        if rv.origin_ast == Some(focus.node) || rv.origin.range == focus.span {
             return Some(self.eval_rval(rv, env).flatten_all());
         }
         match &rv.kind {
-            octo_core::RvalKind::Unary(inner) => {
-                self.eval_focused_in_rval(inner, focus_node, focus_span, env)
-            }
+            octo_core::RvalKind::Unary(inner) => self.eval_focused_in_rval(inner, focus, env),
             octo_core::RvalKind::Binary(l, r) => self
-                .eval_focused_in_rval(l, focus_node, focus_span, env)
-                .or_else(|| self.eval_focused_in_rval(r, focus_node, focus_span, env)),
+                .eval_focused_in_rval(l, focus, env)
+                .or_else(|| self.eval_focused_in_rval(r, focus, env)),
             octo_core::RvalKind::Container(items) | octo_core::RvalKind::Format(items) => {
                 for item in items {
-                    if let Some(hit) = self.eval_focused_in_rval(item, focus_node, focus_span, env)
-                    {
+                    if let Some(hit) = self.eval_focused_in_rval(item, focus, env) {
                         return Some(hit);
                     }
                 }
@@ -381,24 +395,35 @@ impl<'a> TransferCtx<'a> {
                 span: sink.report_span,
                 message: self.snippet(sink.report_span),
             });
-            let finding = TaintFinding {
-                rule_id: self.rule_id,
-                file: self.file_id,
-                source_span: origin.span,
-                sink_span: sink.report_span,
-                trace,
-            };
-            let key = (self.rule_id, origin.span, sink.report_span);
-            match self.findings.get_mut(&key) {
-                None => {
-                    self.findings.insert(key, finding);
-                }
-                Some(existing) => {
-                    if finding.trace.len() < existing.trace.len() {
-                        *existing = finding;
-                    }
-                }
+            insert_shortest_finding(
+                self.findings,
+                TaintFinding {
+                    rule_id: self.rule_id,
+                    file: self.file_id,
+                    source_span: origin.span,
+                    sink_span: sink.report_span,
+                    trace,
+                },
+            );
+        }
+    }
+
+    fn check_term_sinks(&mut self, bb_id: BasicBlockId, rv: &octo_core::Rval, env: &Env) {
+        let Some(sinks) = self.specs.term_sinks.get(&bb_id) else {
+            return;
+        };
+        let sinks_cloned = sinks.clone();
+        for sink in &sinks_cloned {
+            if self.specs.is_in_nonexact_sanitizer(rv.origin.range) {
+                continue;
             }
+            let taint = if let Some(focus) = sink.focus {
+                self.eval_focused_in_rval(rv, focus, env)
+                    .unwrap_or_else(|| self.eval_rval(rv, env).flatten_all())
+            } else {
+                self.eval_rval(rv, env).flatten_all()
+            };
+            self.record_sink_findings(sink, &taint);
         }
     }
 
@@ -421,24 +446,13 @@ impl<'a> TransferCtx<'a> {
                     callee,
                     ..
                 } => {
-                    if sink.focus_node.is_some() || sink.focus_span.is_some() {
-                        let mut found = None;
-                        if let Some(recv) = receiver {
-                            found = self.eval_focused_in_rval(
-                                recv,
-                                sink.focus_node,
-                                sink.focus_span,
-                                env,
-                            );
-                        }
+                    if let Some(focus) = sink.focus {
+                        let mut found = receiver
+                            .as_ref()
+                            .and_then(|recv| self.eval_focused_in_rval(recv, focus, env));
                         if found.is_none() {
                             for arg in args {
-                                if let Some(hit) = self.eval_focused_in_rval(
-                                    arg,
-                                    sink.focus_node,
-                                    sink.focus_span,
-                                    env,
-                                ) {
+                                if let Some(hit) = self.eval_focused_in_rval(arg, focus, env) {
                                     found = Some(hit);
                                     break;
                                 }
@@ -446,12 +460,7 @@ impl<'a> TransferCtx<'a> {
                         }
                         if found.is_none() {
                             for (_, val) in kwargs {
-                                if let Some(hit) = self.eval_focused_in_rval(
-                                    val,
-                                    sink.focus_node,
-                                    sink.focus_span,
-                                    env,
-                                ) {
+                                if let Some(hit) = self.eval_focused_in_rval(val, focus, env) {
                                     found = Some(hit);
                                     break;
                                 }
@@ -460,12 +469,7 @@ impl<'a> TransferCtx<'a> {
                         if found.is_none()
                             && let CallTarget::Dynamic(rv) = callee
                         {
-                            found = self.eval_focused_in_rval(
-                                rv,
-                                sink.focus_node,
-                                sink.focus_span,
-                                env,
-                            );
+                            found = self.eval_focused_in_rval(rv, focus, env);
                         }
                         found.unwrap_or_default()
                     } else {
@@ -483,8 +487,8 @@ impl<'a> TransferCtx<'a> {
                     }
                 }
                 IlInstrKind::Assign { src, .. } => {
-                    if sink.focus_node.is_some() || sink.focus_span.is_some() {
-                        self.eval_focused_in_rval(src, sink.focus_node, sink.focus_span, env)
+                    if let Some(focus) = sink.focus {
+                        self.eval_focused_in_rval(src, focus, env)
                             .unwrap_or_else(|| self.eval_rval(src, env).flatten_all())
                     } else {
                         self.eval_rval(src, env).flatten_all()
@@ -559,11 +563,15 @@ impl<'a> TransferCtx<'a> {
                     arg_shape.join(&self.eval_rval(val, env), self.max_shape_depth);
                 }
 
+                let call_model = match callee {
+                    CallTarget::Direct { name, .. } => self.library_models.model_for(name),
+                    CallTarget::Dynamic(_) => None,
+                };
+
                 // Mutating receiver method (e.g., `lst.append(src)`):
                 // taint receiver at container level ONLY — never contaminate unrelated locals.
                 if !is_sanitized
-                    && let CallTarget::Direct { name, .. } = callee
-                    && self.library_models.is_mutating_receiver_method(name)
+                    && call_model.is_some_and(|m| m.mutates_receiver)
                     && let Some(octo_core::Rval {
                         kind: octo_core::RvalKind::Var(recv_lval),
                         ..
@@ -576,7 +584,8 @@ impl<'a> TransferCtx<'a> {
                         if recv_lval.offsets.is_empty() {
                             entry.taint_container(&flat_args, self.max_shape_depth);
                         } else {
-                            let mut sub = entry.read_shape(&recv_lval.offsets);
+                            let mut sub =
+                                entry.read_shape(&recv_lval.offsets, self.max_shape_depth);
                             sub.taint_container(&flat_args, self.max_shape_depth);
                             entry.write(&recv_lval.offsets, sub, self.max_shape_depth);
                         }
@@ -591,6 +600,9 @@ impl<'a> TransferCtx<'a> {
                         out.join(&self.make_source_shape(s.span), self.max_shape_depth);
                     }
                     out
+                } else if call_model.is_some_and(|m| !m.return_propagates) {
+                    // Modeled library call returns a clean value (e.g., `list.append` -> None).
+                    TaintShape::bot()
                 } else {
                     // Conservative unknown-call propagation: receiver + args + kwargs -> return.
                     let mut out = arg_shape;

@@ -7,8 +7,8 @@ mod models;
 mod shape;
 mod solver;
 
-pub use bind::{BoundSink, BoundSource, BoundTaintSpecs, bind_taint_specs};
-pub use models::LibraryModelCatalog;
+pub use bind::{BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs};
+pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;
 pub use shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};
 pub use solver::{

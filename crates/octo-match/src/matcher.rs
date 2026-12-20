@@ -1,7 +1,7 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, FileId, HoleKind, IncompleteCode, IncompleteSiteKey,
-    NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
+    AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
+    IncompleteSiteKey, NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
 };
 use rustc_hash::FxHashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,8 +87,7 @@ impl BindingEnv {
 struct MatchHit {
     node: AstNodeId,
     span: ByteSpan,
-    focus_node: Option<AstNodeId>,
-    focus_span: Option<ByteSpan>,
+    focus: Option<FocusTarget>,
     env: BindingEnv,
 }
 
@@ -201,8 +200,7 @@ impl<'a> RuleMatcher<'a> {
                                         joined.push(MatchHit {
                                             node: p.node,
                                             span: p.span,
-                                            focus_node: p.focus_node.or(h.focus_node),
-                                            focus_span: p.focus_span.or(h.focus_span),
+                                            focus: p.focus.or(h.focus),
                                             env,
                                         });
                                     }
@@ -241,8 +239,7 @@ impl<'a> RuleMatcher<'a> {
                                 next.push(MatchHit {
                                     node: m.node,
                                     span: m.span,
-                                    focus_node: m.focus_node,
-                                    focus_span: m.focus_span,
+                                    focus: m.focus,
                                     env,
                                 });
                             }
@@ -295,8 +292,10 @@ impl<'a> RuleMatcher<'a> {
                             focused.push(MatchHit {
                                 node: m.node,
                                 span: m.span,
-                                focus_node: Some(target_id),
-                                focus_span: Some(fspan),
+                                focus: Some(FocusTarget {
+                                    node: target_id,
+                                    span: fspan,
+                                }),
                                 env: m.env,
                             });
                         }
@@ -350,8 +349,7 @@ impl<'a> RuleMatcher<'a> {
                     hits.push(MatchHit {
                         node: src_id,
                         span: self.ast.node(src_id).span,
-                        focus_node: None,
-                        focus_span: None,
+                        focus: None,
                         env,
                     });
                 }
@@ -388,8 +386,7 @@ impl<'a> RuleMatcher<'a> {
                         hits.push(MatchHit {
                             node: src_stmts[start_si],
                             span: ByteSpan::new(start_byte, end_byte),
-                            focus_node: None,
-                            focus_span: None,
+                            focus: None,
                             env,
                         });
                     }
@@ -809,9 +806,9 @@ pub fn match_file_with_control(
             continue;
         }
 
+        let mut matcher = RuleMatcher::new(ast, limits.max_states, deadline, cancel);
         match compiled {
             CompiledRule::Search { formula } => {
-                let mut matcher = RuleMatcher::new(ast, limits.max_states, deadline, cancel);
                 let hits = matcher.eval_formula(formula);
                 if matcher.cancelled {
                     output.cancelled = true;
@@ -819,7 +816,7 @@ pub fn match_file_with_control(
                 }
                 // Retain findings already discovered before a timeout or match-state budget hit.
                 for hit in hits {
-                    let report_span = hit.focus_span.unwrap_or(hit.span);
+                    let report_span = hit.focus.map_or(hit.span, |f| f.span);
                     if seen.insert((meta.id, report_span)) {
                         output.findings.push(StructuralMatch {
                             rule_id: meta.id,
@@ -828,31 +825,12 @@ pub fn match_file_with_control(
                         });
                     }
                 }
-                if matcher.timed_out {
-                    output.timed_out = true;
-                    output.incomplete.push(IncompleteSiteKey::new(
-                        file_id,
-                        root_span,
-                        IncompleteCode::FileTimeoutExceeded,
-                        Some(meta.id),
-                    ));
-                    return output;
-                }
-                if matcher.budget_exceeded {
-                    output.incomplete.push(IncompleteSiteKey::new(
-                        file_id,
-                        root_span,
-                        IncompleteCode::MatchStateBudgetExceeded,
-                        Some(meta.id),
-                    ));
-                }
             }
             CompiledRule::Taint {
                 sources,
                 sanitizers,
                 sinks,
             } => {
-                let mut matcher = RuleMatcher::new(ast, limits.max_states, deadline, cancel);
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
                     // Each taint clause evaluates in its own independent binding environment.
                     let hits = matcher.eval_formula(&clause.formula);
@@ -861,15 +839,14 @@ pub fn match_file_with_control(
                         return output;
                     }
                     for hit in hits {
-                        let report_span = hit.focus_span.unwrap_or(hit.span);
+                        let report_span = hit.focus.map_or(hit.span, |f| f.span);
                         let spec = RawSpecMatch {
                             rule_id: meta.id,
                             role: clause.kind,
                             exact: clause.exact,
                             ast_node: hit.node,
                             match_span: hit.span,
-                            focus_node: hit.focus_node,
-                            focus_span: hit.focus_span,
+                            focus: hit.focus,
                             report_span,
                         };
                         if seen_specs.insert(spec) {
@@ -880,25 +857,25 @@ pub fn match_file_with_control(
                         break;
                     }
                 }
-                if matcher.timed_out {
-                    output.timed_out = true;
-                    output.incomplete.push(IncompleteSiteKey::new(
-                        file_id,
-                        root_span,
-                        IncompleteCode::FileTimeoutExceeded,
-                        Some(meta.id),
-                    ));
-                    return output;
-                }
-                if matcher.budget_exceeded {
-                    output.incomplete.push(IncompleteSiteKey::new(
-                        file_id,
-                        root_span,
-                        IncompleteCode::MatchStateBudgetExceeded,
-                        Some(meta.id),
-                    ));
-                }
             }
+        }
+        if matcher.timed_out {
+            output.timed_out = true;
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::FileTimeoutExceeded,
+                Some(meta.id),
+            ));
+            return output;
+        }
+        if matcher.budget_exceeded {
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::MatchStateBudgetExceeded,
+                Some(meta.id),
+            ));
         }
     }
 

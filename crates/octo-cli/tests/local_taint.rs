@@ -378,3 +378,232 @@ fn oss_taint_json_and_sarif_are_deterministic_across_worker_counts() {
         assert_eq!(j1.stdout, j4.stdout);
     }
 }
+
+#[test]
+fn oss_all_four_taint_findings_verify_required_source_anchors() {
+    let root = workspace_root();
+    let oss_base = root.join("tests/fixtures/python/oss");
+    let oss_rules = oss_base.join("rules.yaml");
+    let expected: Value =
+        serde_json::from_str(&fs::read_to_string(oss_base.join("expected.json")).unwrap()).unwrap();
+
+    let (code, val) = scan_json(&oss_rules, &oss_base, &[]);
+    assert_eq!(code, Some(1));
+    let findings = val["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 7);
+
+    for exp in expected["findings"].as_array().unwrap() {
+        let rule = exp["rule"].as_str().unwrap();
+        let file = exp["file"].as_str().unwrap();
+        let mut required: Vec<&str> = Vec::new();
+        if let Some(one) = exp.get("required_source_anchor").and_then(Value::as_str) {
+            required.push(one);
+        }
+        if let Some(many) = exp.get("required_source_anchors").and_then(Value::as_array) {
+            required.extend(many.iter().filter_map(Value::as_str));
+        }
+        if required.is_empty() {
+            continue;
+        }
+        let actual = findings
+            .iter()
+            .find(|f| f["rule"] == rule && f["file"] == file)
+            .unwrap_or_else(|| panic!("missing finding for ({rule}, {file})"));
+        let file_text = fs::read_to_string(oss_base.join(file)).unwrap();
+        let source_slices: BTreeSet<&str> = actual["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["kind"] == "source")
+            .map(|s| {
+                let st = s["start_byte"].as_u64().unwrap() as usize;
+                let en = s["end_byte"].as_u64().unwrap() as usize;
+                &file_text[st..en]
+            })
+            .collect();
+        for anchor in required {
+            assert!(
+                source_slices.contains(anchor),
+                "missing required source anchor {anchor:?} for ({rule}, {file}); got {source_slices:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn handles_comprehensions_dict_comprehensions_and_sanitizer_inside_comp() {
+    let dir = TempDir::new("comprehensions");
+    let rules = dir.write("rules.yaml", BASIC_TAINT_RULES);
+    let target = dir.write(
+        "comp.py",
+        r#"
+def comp_sink():
+    return [sink(x) for x in src()]
+
+def comp_sanitized():
+    res = [exact_sanitize(x) for x in src()]
+    sink(res)
+
+def dict_comp_sink():
+    return {k: sink(v) for k, v in src()}
+"#,
+    );
+
+    let (code, val) = scan_json(&rules, &target, &[]);
+    assert_eq!(code, Some(1));
+    let src_text = fs::read_to_string(&target).unwrap();
+    let hit_texts: Vec<&str> = val["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let s = f["start_byte"].as_u64().unwrap() as usize;
+            let e = f["end_byte"].as_u64().unwrap() as usize;
+            &src_text[s..e]
+        })
+        .collect();
+    assert_eq!(hit_texts, vec!["x", "v"]);
+}
+
+#[test]
+fn handles_exact_non_call_expressions_and_return_terminator_sinks() {
+    let dir = TempDir::new("exact_non_call");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: exact-non-call
+    languages: [python]
+    mode: taint
+    message: Exact non-call source to sink or return
+    severity: ERROR
+    pattern-sources:
+      - pattern: request.GET
+        exact: true
+      - pattern: request.POST[$KEY]
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: sink($X)
+          - focus-metavariable: $X
+      - pattern: return $X
+"#,
+    );
+    let target = dir.write(
+        "non_call.py",
+        r#"
+def attr_source(request):
+    a = request.GET
+    sink(a)
+
+def subscript_source(request):
+    b = request.POST["k"]
+    return b
+
+def clean_return(request):
+    c = "safe"
+    return c
+"#,
+    );
+
+    let (code, val) = scan_json(&rules, &target, &[]);
+    assert_eq!(code, Some(1));
+    let src_text = fs::read_to_string(&target).unwrap();
+    let hit_texts: Vec<&str> = val["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let s = f["start_byte"].as_u64().unwrap() as usize;
+            let e = f["end_byte"].as_u64().unwrap() as usize;
+            &src_text[s..e]
+        })
+        .collect();
+    assert_eq!(hit_texts, vec!["a", "return b"]);
+}
+
+#[test]
+fn handles_try_raise_finally_mutating_return_model_and_wrong_context_sanitizer() {
+    let dir = TempDir::new("extra_regressions");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"
+rules:
+  - id: sql-not-html
+    languages: [python]
+    mode: taint
+    message: Untrusted input reaches SQL sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: sql_sink($X)
+          - focus-metavariable: $X
+    pattern-sanitizers:
+      - pattern: sql_escape(...)
+        exact: true
+"#,
+    );
+    let target = dir.write(
+        "regressions.py",
+        r#"
+def try_raise_finally():
+    x = src()
+    try:
+        raise ValueError("boom")
+    finally:
+        sql_sink(x)
+
+def mutating_return_is_clean(lst):
+    res = lst.append(src())
+    sql_sink(res)   # clean: list.append returns None
+    sql_sink(lst)   # finding: receiver lst is tainted
+
+def wrong_context_html_escape():
+    escaped = html.escape(src())
+    sql_sink(escaped)   # finding: html.escape is not a SQL sanitizer
+"#,
+    );
+
+    let (code, val) = scan_json(&rules, &target, &[]);
+    assert_eq!(code, Some(1));
+    let src_text = fs::read_to_string(&target).unwrap();
+    let hit_texts: Vec<&str> = val["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let s = f["start_byte"].as_u64().unwrap() as usize;
+            let e = f["end_byte"].as_u64().unwrap() as usize;
+            &src_text[s..e]
+        })
+        .collect();
+    assert_eq!(hit_texts, vec!["x", "lst", "escaped"]);
+}
+
+#[test]
+fn emits_precision_tier_gap_for_lambda_and_dynamic_call_instead_of_silent_fallback() {
+    let dir = TempDir::new("dynamic_gap");
+    let rules = dir.write("rules.yaml", BASIC_TAINT_RULES);
+    let target = dir.write(
+        "dyn.py",
+        r#"
+def dyn_case(handlers):
+    fn = lambda x: x
+    handlers[0](src())
+    return fn
+"#,
+    );
+
+    let (code, val) = scan_json(&rules, &target, &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(val["completeness"]["has_degradation"], false);
+    assert!(
+        val["completeness"]["summary"]["precision_gap"]["DYNAMIC_DISPATCH_OR_REFLECTION"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+}

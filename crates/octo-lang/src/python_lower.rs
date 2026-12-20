@@ -716,9 +716,15 @@ fn classify_python_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         "list_comprehension"
         | "dictionary_comprehension"
         | "set_comprehension"
-        | "generator_expression"
-        | "for_in_clause"
-        | "if_clause" => (AstNodeKind::Comprehension, AstNodeDetail::None),
+        | "generator_expression" => (AstNodeKind::Comprehension, AstNodeDetail::None),
+        "for_in_clause" => (
+            AstNodeKind::Comprehension,
+            AstNodeDetail::Clause(ClauseKind::ForIn),
+        ),
+        "if_clause" => (
+            AstNodeKind::Comprehension,
+            AstNodeDetail::Clause(ClauseKind::IfFilter),
+        ),
         "interpolation" | "format_specifier" | "type_conversion" => {
             (AstNodeKind::FormatInterpolation, AstNodeDetail::None)
         }

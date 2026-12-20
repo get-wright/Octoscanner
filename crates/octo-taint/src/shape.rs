@@ -163,42 +163,8 @@ impl TaintShape {
         }
     }
 
-    /// Reads the [`TaintSet`] reachable at `offsets`.
-    pub fn read(&self, offsets: &[LvalOffset]) -> TaintSet {
-        match (self, offsets.split_first()) {
-            (Self::Bot, _) => TaintSet::empty(),
-            (_, None) => self.flatten_all(),
-            (
-                Self::Obj {
-                    own,
-                    fields,
-                    dynamic_index,
-                    clean_fields,
-                },
-                Some((head, tail)),
-            ) => match head {
-                LvalOffset::Field(name) => {
-                    if let Some(fshape) = fields.get(name) {
-                        fshape.read(tail)
-                    } else if clean_fields.contains(name) {
-                        TaintSet::empty()
-                    } else {
-                        own.clone()
-                    }
-                }
-                LvalOffset::DynamicIndex => {
-                    let mut out = own.clone();
-                    if let Some(dyn_shape) = dynamic_index {
-                        out.union_from(&dyn_shape.read(tail));
-                    }
-                    out
-                }
-            },
-        }
-    }
-
     /// Reads a sub-shape at `offsets` preserving distinct child fields on copies (`y = x`).
-    pub fn read_shape(&self, offsets: &[LvalOffset]) -> Self {
+    pub fn read_shape(&self, offsets: &[LvalOffset], max_depth: usize) -> Self {
         match (self, offsets.split_first()) {
             (Self::Bot, _) => Self::Bot,
             (_, None) => self.clone(),
@@ -213,7 +179,7 @@ impl TaintShape {
             ) => match head {
                 LvalOffset::Field(name) => {
                     if let Some(fshape) = fields.get(name) {
-                        fshape.read_shape(tail)
+                        fshape.read_shape(tail, max_depth)
                     } else if clean_fields.contains(name) {
                         Self::Bot
                     } else {
@@ -222,9 +188,9 @@ impl TaintShape {
                 }
                 LvalOffset::DynamicIndex => match dynamic_index {
                     Some(dyn_shape) => {
-                        let mut s = dyn_shape.read_shape(tail);
+                        let mut s = dyn_shape.read_shape(tail, max_depth);
                         if !own.is_empty() {
-                            s.join(&Self::from_set(own.clone()), 8);
+                            s.join(&Self::from_set(own.clone()), max_depth);
                         }
                         s
                     }
@@ -372,10 +338,16 @@ impl TaintShape {
 
         let mut changed = own.union_from(o_own);
         // A field is definitely clean only when clean on all joined paths.
+        let before_clean = clean_fields.len();
         clean_fields.retain(|k| o_clean.contains(k) && !o_fields.contains_key(k));
+        if clean_fields.len() != before_clean {
+            changed = true;
+        }
 
         for (k, v) in o_fields {
-            clean_fields.remove(k);
+            if !v.is_empty() && clean_fields.remove(k) {
+                changed = true;
+            }
             let entry = fields.entry(k.clone()).or_insert_with(Self::bot);
             changed |= entry.join(v, max_depth - 1);
         }
@@ -404,5 +376,47 @@ impl TaintShape {
         if self.is_empty() {
             *self = Self::Bot;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_reports_changed_when_clean_field_is_removed_with_same_own_origin() {
+        let origin = TaintOrigin::new(ByteSpan::new(0, 3));
+        let own = TaintSet::single(
+            origin,
+            TraceStepEntry {
+                kind: TraceStepKind::Source,
+                span: ByteSpan::new(0, 3),
+                message: "src".to_string(),
+            },
+        );
+
+        let mut dst = TaintShape::Obj {
+            own: own.clone(),
+            fields: BTreeMap::new(),
+            dynamic_index: None,
+            clean_fields: BTreeSet::from(["safe".to_string()]),
+        };
+        let src = TaintShape::Obj {
+            own,
+            fields: BTreeMap::new(),
+            dynamic_index: None,
+            clean_fields: BTreeSet::new(),
+        };
+
+        assert!(
+            dst.join(&src, 8),
+            "un-cleaning `safe` must report changed=true even when `own` origins are identical"
+        );
+        let TaintShape::Obj { clean_fields, .. } = &dst else {
+            panic!("expected Obj");
+        };
+        assert!(!clean_fields.contains("safe"));
+        // Joining again is now a fixed point.
+        assert!(!dst.join(&src, 8));
     }
 }

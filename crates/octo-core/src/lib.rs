@@ -21,8 +21,9 @@ pub use ids::{
     ScopeId, SymbolId, TempId,
 };
 pub use ir::{
-    BasicBlock, CallTarget, EdgeKind, FileCfgs, FileSymbols, FunctionCfg, IlInstr, IlInstrKind,
-    Lval, LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator, VarBase,
+    BasicBlock, CallTarget, EdgeKind, FileCfgs, FileSymbols, FocusTarget, FunctionCfg, IlInstr,
+    IlInstrKind, Lval, LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator,
+    VarBase,
 };
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,

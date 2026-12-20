@@ -10,6 +10,14 @@ use octo_core::{
 };
 use rustc_hash::FxHashMap;
 
+struct LoweringCtx<'a> {
+    ast: &'a NormalizedAst,
+    file_id: FileId,
+    next_callable: u32,
+    incomplete: Vec<IncompleteSiteKey>,
+    cfgs: Vec<FunctionCfg>,
+}
+
 /// Lowers a file's module top-level code and every `FunctionDef` (including methods
 /// and nested/decorated functions) into immutable [`FileSymbols`] and [`FunctionCfg`]s.
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
@@ -20,136 +28,90 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let root_children = ast.child_ids(ast.root).to_vec();
     resolver.collect_scope_decls(mod_scope, &root_children);
 
-    let mut cfgs = Vec::new();
-    let mut incomplete = Vec::new();
-    let mut next_callable = 0u32;
+    let mut ctx = LoweringCtx {
+        ast,
+        file_id,
+        next_callable: 0,
+        incomplete: Vec::new(),
+        cfgs: Vec::new(),
+    };
 
     // 1. Lower module top-level statements into its own CFG.
-    let mod_callable = CallableId(next_callable);
-    next_callable += 1;
+    let mod_callable = CallableId(ctx.next_callable);
+    ctx.next_callable += 1;
     resolver.symbols.scopes[mod_scope.0 as usize].callable = Some(mod_callable);
     let mod_cfg = {
         let mut builder = CfgBuilder::new(
+            FnHeader {
+                callable: mod_callable,
+                name: None,
+                origin: ast.origin_span(ast.root),
+                params: Vec::new(),
+                scope: mod_scope,
+            },
             ast,
             file_id,
-            mod_callable,
-            None,
-            ast.origin_span(ast.root),
-            Vec::new(),
-            mod_scope,
             &mut resolver,
+            &mut ctx.incomplete,
         );
         builder.lower_block_stmts(&root_children);
         builder.finish()
     };
-    cfgs.push(mod_cfg);
+    ctx.cfgs.push(mod_cfg);
 
     // 2. Recursively discover and lower all FunctionDef bodies (preserving enclosing lexical scopes).
-    lower_nested_function_defs(
-        ast,
-        file_id,
-        &root_children,
-        mod_scope,
-        &mut resolver,
-        &mut next_callable,
-        &mut incomplete,
-        &mut cfgs,
-    );
+    lower_nested_function_defs(&mut ctx, &root_children, mod_scope, &mut resolver);
 
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
-        cfgs,
-        incomplete,
+        cfgs: ctx.cfgs,
+        incomplete: ctx.incomplete,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_nested_function_defs<'a>(
-    ast: &'a NormalizedAst,
-    file_id: FileId,
+    ctx: &mut LoweringCtx<'a>,
     stmts: &[AstNodeId],
     enclosing_scope: ScopeId,
     resolver: &mut SymbolResolver<'a>,
-    next_callable: &mut u32,
-    incomplete: &mut Vec<IncompleteSiteKey>,
-    cfgs: &mut Vec<FunctionCfg>,
 ) {
+    let ast = ctx.ast;
     for &id in stmts {
         let node = ast.node(id);
         match node.kind {
             AstNodeKind::FunctionDef => {
-                let callable = CallableId(*next_callable);
-                *next_callable += 1;
-                let (cfg, fn_scope, body_stmts) =
-                    lower_function_def(ast, file_id, callable, id, enclosing_scope, resolver);
-                cfgs.push(cfg);
-                lower_nested_function_defs(
-                    ast,
-                    file_id,
-                    &body_stmts,
-                    fn_scope,
+                let callable = CallableId(ctx.next_callable);
+                ctx.next_callable += 1;
+                let (cfg, fn_scope, body_stmts) = lower_function_def(
+                    ctx.ast,
+                    ctx.file_id,
+                    callable,
+                    id,
+                    enclosing_scope,
                     resolver,
-                    next_callable,
-                    incomplete,
-                    cfgs,
+                    &mut ctx.incomplete,
                 );
+                ctx.cfgs.push(cfg);
+                lower_nested_function_defs(ctx, &body_stmts, fn_scope, resolver);
             }
             AstNodeKind::Decorated => {
-                let mut has_func = false;
+                // Analyze underlying decorated function/class bodies conservatively (decorator
+                // indirection diagnostics are scoped to cross-file precision tier in Ticket 06).
                 let kids = ast.child_ids(id).to_vec();
                 for child in kids {
-                    match ast.node(child).kind {
-                        AstNodeKind::FunctionDef => {
-                            has_func = true;
-                            lower_nested_function_defs(
-                                ast,
-                                file_id,
-                                &[child],
-                                enclosing_scope,
-                                resolver,
-                                next_callable,
-                                incomplete,
-                                cfgs,
-                            );
-                        }
-                        AstNodeKind::ClassDef => {
-                            lower_nested_function_defs(
-                                ast,
-                                file_id,
-                                &[child],
-                                enclosing_scope,
-                                resolver,
-                                next_callable,
-                                incomplete,
-                                cfgs,
-                            );
-                        }
-                        _ => {}
+                    if matches!(
+                        ast.node(child).kind,
+                        AstNodeKind::FunctionDef | AstNodeKind::ClassDef
+                    ) {
+                        lower_nested_function_defs(ctx, &[child], enclosing_scope, resolver);
                     }
-                }
-                if has_func {
-                    incomplete.push(IncompleteSiteKey::new(
-                        ast.file,
-                        node.span,
-                        IncompleteCode::DecoratorIndirection,
-                        None,
-                    ));
                 }
             }
             AstNodeKind::ClassDef => {
                 if let Some(body) = find_last_block(ast, id) {
                     let body_stmts = ast.child_ids(body).to_vec();
-                    lower_nested_function_defs(
-                        ast,
-                        file_id,
-                        &body_stmts,
-                        enclosing_scope,
-                        resolver,
-                        next_callable,
-                        incomplete,
-                        cfgs,
-                    );
+                    lower_nested_function_defs(ctx, &body_stmts, enclosing_scope, resolver);
                 }
             }
             _ => {
@@ -167,16 +129,7 @@ fn lower_nested_function_defs<'a>(
                             | AstNodeKind::Block
                     )
                 {
-                    lower_nested_function_defs(
-                        ast,
-                        file_id,
-                        &kids,
-                        enclosing_scope,
-                        resolver,
-                        next_callable,
-                        incomplete,
-                        cfgs,
-                    );
+                    lower_nested_function_defs(ctx, &kids, enclosing_scope, resolver);
                 }
             }
         }
@@ -198,6 +151,7 @@ fn lower_function_def<'a>(
     fn_id: AstNodeId,
     parent_scope: ScopeId,
     resolver: &mut SymbolResolver<'a>,
+    incomplete: &mut Vec<IncompleteSiteKey>,
 ) -> (FunctionCfg, ScopeId, Vec<AstNodeId>) {
     let fn_scope = resolver.push_scope(Some(parent_scope), false, Some(callable));
     let kids = ast.child_ids(fn_id);
@@ -231,14 +185,17 @@ fn lower_function_def<'a>(
     resolver.collect_scope_decls(fn_scope, &body_stmts);
 
     let mut builder = CfgBuilder::new(
+        FnHeader {
+            callable,
+            name,
+            origin: ast.origin_span(fn_id),
+            params: param_syms,
+            scope: fn_scope,
+        },
         ast,
         file_id,
-        callable,
-        name,
-        ast.origin_span(fn_id),
-        param_syms,
-        fn_scope,
         resolver,
+        incomplete,
     );
     builder.lower_block_stmts(&body_stmts);
     (builder.finish(), fn_scope, body_stmts)
@@ -339,7 +296,6 @@ impl<'a> SymbolResolver<'a> {
             scope,
             is_param,
             is_global: is_module,
-            is_nonlocal: false,
             def_span,
         });
         frame.locals.insert(name, id);
@@ -437,7 +393,8 @@ impl<'a> SymbolResolver<'a> {
             AstNodeKind::FunctionDef
             | AstNodeKind::ClassDef
             | AstNodeKind::Decorated
-            | AstNodeKind::Lambda => {}
+            | AstNodeKind::Lambda
+            | AstNodeKind::Comprehension => {}
             AstNodeKind::ControlJump => {
                 if node.detail == AstNodeDetail::Jump(JumpKind::Global) {
                     for &c in self.ast.child_ids(id) {
@@ -553,6 +510,14 @@ struct TryTargets {
     finally_node: Option<AstNodeId>,
 }
 
+struct FnHeader {
+    callable: CallableId,
+    name: Option<String>,
+    origin: OriginSpan,
+    params: Vec<SymbolId>,
+    scope: ScopeId,
+}
+
 struct CfgBuilder<'a, 'r> {
     ast: &'a NormalizedAst,
     file_id: FileId,
@@ -562,6 +527,7 @@ struct CfgBuilder<'a, 'r> {
     params: Vec<SymbolId>,
     scope: ScopeId,
     resolver: &'r mut SymbolResolver<'a>,
+    incomplete: &'r mut Vec<IncompleteSiteKey>,
     blocks: Vec<BasicBlock>,
     edges: Vec<(BasicBlockId, BasicBlockId, EdgeKind)>,
     current_bb: BasicBlockId,
@@ -574,16 +540,12 @@ struct CfgBuilder<'a, 'r> {
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
-    #[allow(clippy::too_many_arguments)]
     fn new(
+        header: FnHeader,
         ast: &'a NormalizedAst,
         file_id: FileId,
-        callable: CallableId,
-        name: Option<String>,
-        origin: OriginSpan,
-        params: Vec<SymbolId>,
-        scope: ScopeId,
         resolver: &'r mut SymbolResolver<'a>,
+        incomplete: &'r mut Vec<IncompleteSiteKey>,
     ) -> Self {
         let entry = BasicBlock {
             id: BasicBlockId(0),
@@ -598,12 +560,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         Self {
             ast,
             file_id,
-            callable,
-            name,
-            origin,
-            params,
-            scope,
+            callable: header.callable,
+            name: header.name,
+            origin: header.origin,
+            params: header.params,
+            scope: header.scope,
             resolver,
+            incomplete,
             blocks: vec![entry, exit],
             edges: Vec::new(),
             current_bb: BasicBlockId(0),
@@ -777,11 +740,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     let _ = self.lower_expr(k, is_last);
                 }
             }
-            AstNodeKind::Return => {
+            AstNodeKind::Return | AstNodeKind::Raise => {
+                let is_return = node.kind == AstNodeKind::Return;
                 let kids = self.ast.child_ids(id).to_vec();
                 let rv = kids.first().map(|&k| self.lower_expr(k, false));
-                // Execute any enclosing `finally` cleanup bodies once before returning
-                // so `try: return x finally: sink(x)` sees `sink(x)`.
+                // Execute any enclosing `finally` cleanup bodies once before returning or
+                // raising so `try: return x finally: sink(x)` and `try: raise E finally: sink(x)`
+                // both reach `sink(x)`.
                 let fin_nodes: Vec<AstNodeId> = self
                     .try_stack
                     .iter()
@@ -791,7 +756,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 if !fin_nodes.is_empty() {
                     let saved_try = self.try_stack.clone();
                     self.try_stack.clear();
-                    let ret_tmp = rv.as_ref().map(|r| {
+                    let saved_rv = rv.as_ref().map(|r| {
                         let t = self.fresh_temp();
                         self.push_instr(
                             Some(id),
@@ -817,16 +782,21 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     }
                     self.try_stack = saved_try;
                     if !self.terminated {
-                        self.terminate(Terminator::Return(ret_tmp));
+                        let term = if is_return {
+                            Terminator::Return(saved_rv)
+                        } else {
+                            Terminator::Throw(saved_rv)
+                        };
+                        self.terminate(term);
                     }
                 } else {
-                    self.terminate(Terminator::Return(rv));
+                    let term = if is_return {
+                        Terminator::Return(rv)
+                    } else {
+                        Terminator::Throw(rv)
+                    };
+                    self.terminate(term);
                 }
-            }
-            AstNodeKind::Raise => {
-                let kids = self.ast.child_ids(id).to_vec();
-                let rv = kids.first().map(|&k| self.lower_expr(k, false));
-                self.terminate(Terminator::Throw(rv));
             }
             AstNodeKind::Assert => {
                 let kids = self.ast.child_ids(id).to_vec();
@@ -948,44 +918,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let else_clause = kids.get(3).copied();
 
         let iter_rv = self.lower_expr(iterable, false);
-        let header_bb = self.new_block();
-        let body_bb = self.new_block();
-        let after_bb = self.new_block();
-        let else_bb = else_clause.map(|_| self.new_block());
-
-        self.terminate(Terminator::Goto(header_bb));
-        self.switch_to(header_bb);
-
         let origin = self.ast.origin_span(for_id);
-        self.assign_target(target, iter_rv, for_id, origin);
-        let cond = Rval::new(Some(for_id), origin, RvalKind::Literal);
-        self.terminate(Terminator::Branch {
-            cond,
-            then_bb: body_bb,
-            else_bb: else_bb.unwrap_or(after_bb),
+        self.lower_loop_common(for_id, body, else_clause, |b| {
+            b.assign_target(target, iter_rv.clone(), for_id, origin);
+            Rval::new(Some(for_id), origin, RvalKind::Literal)
         });
-
-        self.loop_stack.push(LoopTargets {
-            continue_bb: header_bb,
-            break_bb: after_bb,
-        });
-        self.switch_to(body_bb);
-        self.lower_stmt(body);
-        if !self.terminated {
-            self.emit_back_edge(header_bb);
-        }
-        self.loop_stack.pop();
-
-        if let (Some(ec), Some(ebb)) = (else_clause, else_bb) {
-            self.switch_to(ebb);
-            let ekids = self.ast.child_ids(ec).to_vec();
-            self.lower_block_stmts(&ekids);
-            if !self.terminated {
-                self.terminate(Terminator::Goto(after_bb));
-            }
-        }
-
-        self.switch_to(after_bb);
     }
 
     fn lower_while(&mut self, while_id: AstNodeId) {
@@ -997,6 +934,18 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let body = kids[1];
         let else_clause = kids.get(2).copied();
 
+        self.lower_loop_common(while_id, body, else_clause, |b| {
+            b.lower_expr(cond_node, false)
+        });
+    }
+
+    fn lower_loop_common(
+        &mut self,
+        _loop_id: AstNodeId,
+        body: AstNodeId,
+        else_clause: Option<AstNodeId>,
+        header_fn: impl FnOnce(&mut Self) -> Rval,
+    ) {
         let header_bb = self.new_block();
         let body_bb = self.new_block();
         let after_bb = self.new_block();
@@ -1005,7 +954,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.terminate(Terminator::Goto(header_bb));
         self.switch_to(header_bb);
 
-        let cond = self.lower_expr(cond_node, false);
+        let cond = header_fn(self);
         self.terminate(Terminator::Branch {
             cond,
             then_bb: body_bb,
@@ -1089,6 +1038,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         // Also allow early-exception path from mid-try into except/finally conservatively.
         if let Some(ebb) = exc_entry_bb {
             self.edges.push((try_end_bb, ebb, EdgeKind::Exception));
+        } else if let Some(fbb) = finally_bb {
+            self.edges.push((try_end_bb, fbb, EdgeKind::Exception));
         }
 
         if try_fell_through {
@@ -1133,27 +1084,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     let src = Rval::new(Some(exc), origin, RvalKind::Literal);
                     if block_pos >= 1 {
                         let before = ekids[block_pos - 1];
-                        let bnode = self.ast.node(before);
-                        if bnode.kind == AstNodeKind::Container
-                            && bnode.detail == AstNodeDetail::Container(ContainerKind::AsPattern)
+                        if let Some((_val, target)) = self.unwrap_as_pattern(before) {
+                            self.assign_target(target, src, exc, origin);
+                        } else if block_pos >= 2
+                            && self.ast.node(before).kind == AstNodeKind::Identifier
                         {
-                            let akids = self.ast.child_ids(before).to_vec();
-                            if akids.len() >= 2 {
-                                let target_wrap = akids[1];
-                                let target = if self.ast.node(target_wrap).detail
-                                    == AstNodeDetail::Container(ContainerKind::AsTarget)
-                                {
-                                    self.ast
-                                        .child_ids(target_wrap)
-                                        .first()
-                                        .copied()
-                                        .unwrap_or(target_wrap)
-                                } else {
-                                    target_wrap
-                                };
-                                self.assign_target(target, src, exc, origin);
-                            }
-                        } else if block_pos >= 2 && bnode.kind == AstNodeKind::Identifier {
                             self.assign_target(before, src, exc, origin);
                         }
                     }
@@ -1203,30 +1138,39 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let knode = self.ast.node(kid);
             if knode.kind == AstNodeKind::With {
                 self.lower_with_items(kid);
-            } else if knode.kind == AstNodeKind::Container
-                && knode.detail == AstNodeDetail::Container(ContainerKind::AsPattern)
-            {
-                let akids = self.ast.child_ids(kid).to_vec();
-                if akids.len() >= 2 {
-                    let val = self.lower_expr(akids[0], false);
-                    let target_wrap = akids[1];
-                    let target = if self.ast.node(target_wrap).detail
-                        == AstNodeDetail::Container(ContainerKind::AsTarget)
-                    {
-                        self.ast
-                            .child_ids(target_wrap)
-                            .first()
-                            .copied()
-                            .unwrap_or(target_wrap)
-                    } else {
-                        target_wrap
-                    };
-                    self.assign_target(target, val, kid, self.ast.origin_span(kid));
-                }
+            } else if let Some((val_node, target)) = self.unwrap_as_pattern(kid) {
+                let val = self.lower_expr(val_node, false);
+                self.assign_target(target, val, kid, self.ast.origin_span(kid));
             } else {
                 let _ = self.lower_expr(kid, false);
             }
         }
+    }
+
+    fn unwrap_as_pattern(&self, id: AstNodeId) -> Option<(AstNodeId, AstNodeId)> {
+        let node = self.ast.node(id);
+        if node.kind != AstNodeKind::Container
+            || node.detail != AstNodeDetail::Container(ContainerKind::AsPattern)
+        {
+            return None;
+        }
+        let akids = self.ast.child_ids(id);
+        if akids.len() < 2 {
+            return None;
+        }
+        let target_wrap = akids[1];
+        let target = if self.ast.node(target_wrap).detail
+            == AstNodeDetail::Container(ContainerKind::AsTarget)
+        {
+            self.ast
+                .child_ids(target_wrap)
+                .first()
+                .copied()
+                .unwrap_or(target_wrap)
+        } else {
+            target_wrap
+        };
+        Some((akids[0], target))
     }
 
     fn assign_target(
@@ -1570,15 +1514,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     .collect();
                 Rval::new(Some(id), origin, RvalKind::Container(parts))
             }
-            AstNodeKind::Comprehension => {
-                let kids = self.ast.child_ids(id).to_vec();
-                let parts: Vec<Rval> = kids
-                    .into_iter()
-                    .map(|k| self.lower_expr(k, false))
-                    .collect();
-                Rval::new(Some(id), origin, RvalKind::Container(parts))
-            }
-            AstNodeKind::Lambda => Rval::new(Some(id), origin, RvalKind::Literal),
+            AstNodeKind::Comprehension => self.lower_comprehension(id, origin),
+            AstNodeKind::Lambda => self.emit_opaque_expr(
+                id,
+                origin,
+                IncompleteCode::DynamicDispatchOrReflection,
+                Vec::new(),
+            ),
             AstNodeKind::Opaque(code) => {
                 let kids = self.ast.child_ids(id).to_vec();
                 let inputs: Vec<Rval> = kids
@@ -1603,8 +1545,145 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     RvalKind::Var(Lval::temp(t, Some(id), origin)),
                 )
             }
-            _ => Rval::new(Some(id), origin, RvalKind::Literal),
+            _ => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let inputs: Vec<Rval> = kids
+                    .into_iter()
+                    .map(|k| self.lower_expr(k, false))
+                    .collect();
+                self.emit_opaque_expr(
+                    id,
+                    origin,
+                    IncompleteCode::UnsupportedLanguageConstruct,
+                    inputs,
+                )
+            }
         }
+    }
+
+    fn emit_opaque_expr(
+        &mut self,
+        id: AstNodeId,
+        origin: OriginSpan,
+        code: IncompleteCode,
+        inputs: Vec<Rval>,
+    ) -> Rval {
+        self.incomplete.push(IncompleteSiteKey::new(
+            self.file_id,
+            origin.range,
+            code,
+            None,
+        ));
+        let t = self.fresh_temp();
+        self.push_instr(
+            Some(id),
+            origin,
+            false,
+            false,
+            IlInstrKind::Opaque {
+                code,
+                inputs,
+                dst: Some(Lval::temp(t, Some(id), origin)),
+            },
+        );
+        Rval::new(
+            Some(id),
+            origin,
+            RvalKind::Var(Lval::temp(t, Some(id), origin)),
+        )
+    }
+
+    /// Lowers Python list/set/dict comprehensions and generator expressions in Python
+    /// execution order: evaluate `for_in_clause` iterables in enclosing scope, bind target(s)
+    /// in a fresh comprehension scope, branch on any `if_clause`, and evaluate only the
+    /// element / key+value body expression(s) into the resulting container temp.
+    fn lower_comprehension(&mut self, comp_id: AstNodeId, origin: OriginSpan) -> Rval {
+        let kids = self.ast.child_ids(comp_id).to_vec();
+        let mut body_nodes = Vec::new();
+        let mut clauses = Vec::new();
+        for k in kids {
+            let knode = self.ast.node(k);
+            if knode.kind == AstNodeKind::Comprehension
+                && matches!(
+                    knode.detail,
+                    AstNodeDetail::Clause(ClauseKind::ForIn | ClauseKind::IfFilter)
+                )
+            {
+                clauses.push(k);
+            } else {
+                body_nodes.push(k);
+            }
+        }
+
+        let saved_scope = self.scope;
+        let comp_scope = self.resolver.push_scope(Some(saved_scope), false, None);
+        let result_tmp = self.fresh_temp();
+        let result_lval = Lval::temp(result_tmp, Some(comp_id), origin);
+        // Initialize result conservatively to empty container/literal before conditional body.
+        self.push_instr(
+            Some(comp_id),
+            origin,
+            false,
+            true,
+            IlInstrKind::Assign {
+                dst: result_lval.clone(),
+                src: Rval::new(Some(comp_id), origin, RvalKind::Literal),
+            },
+        );
+
+        let join_bb = self.new_block();
+        let body_bb = self.new_block();
+        self.terminate(Terminator::Goto(body_bb));
+        self.switch_to(body_bb);
+
+        for clause in clauses {
+            let cdetail = self.ast.node(clause).detail;
+            let ckids = self.ast.child_ids(clause).to_vec();
+            match cdetail {
+                AstNodeDetail::Clause(ClauseKind::ForIn) if ckids.len() >= 2 => {
+                    let target = ckids[0];
+                    let iter_node = ckids[1];
+                    // Evaluate iterable in the currently active scope before binding target.
+                    let iter_rv = self.lower_expr(iter_node, false);
+                    self.scope = comp_scope;
+                    self.resolver.collect_target_idents(comp_scope, target);
+                    self.assign_target(target, iter_rv, clause, self.ast.origin_span(clause));
+                }
+                AstNodeDetail::Clause(ClauseKind::IfFilter) if !ckids.is_empty() => {
+                    let cond = self.lower_expr(ckids[0], false);
+                    let then_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond,
+                        then_bb,
+                        else_bb: join_bb,
+                    });
+                    self.switch_to(then_bb);
+                }
+                _ => {}
+            }
+        }
+
+        let body_rvs: Vec<Rval> = body_nodes
+            .into_iter()
+            .map(|k| self.lower_expr(k, false))
+            .collect();
+        self.push_instr(
+            Some(comp_id),
+            origin,
+            false,
+            true,
+            IlInstrKind::Assign {
+                dst: result_lval.clone(),
+                src: Rval::new(Some(comp_id), origin, RvalKind::Container(body_rvs)),
+            },
+        );
+        if !self.terminated {
+            self.terminate(Terminator::Goto(join_bb));
+        }
+
+        self.scope = saved_scope;
+        self.switch_to(join_bb);
+        Rval::new(Some(comp_id), origin, RvalKind::Var(result_lval))
     }
 
     fn lower_call(&mut self, call_id: AstNodeId, as_stmt_step: bool) -> Rval {
@@ -1650,11 +1729,23 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         Some(recv),
                     )
                 } else {
+                    self.incomplete.push(IncompleteSiteKey::new(
+                        self.file_id,
+                        origin.range,
+                        IncompleteCode::DynamicDispatchOrReflection,
+                        None,
+                    ));
                     let rv = self.lower_expr(callee_node, false);
                     (CallTarget::Dynamic(rv), None)
                 }
             }
             _ => {
+                self.incomplete.push(IncompleteSiteKey::new(
+                    self.file_id,
+                    origin.range,
+                    IncompleteCode::DynamicDispatchOrReflection,
+                    None,
+                ));
                 let rv = self.lower_expr(callee_node, false);
                 (CallTarget::Dynamic(rv), None)
             }
@@ -1745,14 +1836,14 @@ fn compute_temp_liveness(
             match &instr.kind {
                 IlInstrKind::Assign { dst, src } => {
                     record_rval_temps(src, &defs[bi], &mut uses[bi]);
-                    if let VarBase::Temp(t) = dst.base {
-                        set_bit(&mut defs[bi], t.0 as usize);
-                    }
-                    // Field/index write reads the base temp.
+                    // Field/index write reads the base temp BEFORE defining (overwriting) it.
                     if !dst.offsets.is_empty()
                         && let VarBase::Temp(t) = dst.base
                     {
                         record_temp_use(t, &defs[bi], &mut uses[bi]);
+                    }
+                    if let VarBase::Temp(t) = dst.base {
+                        set_bit(&mut defs[bi], t.0 as usize);
                     }
                 }
                 IlInstrKind::Call {
@@ -1871,5 +1962,59 @@ fn record_rval_temps(rv: &Rval, defs: &[u64], uses: &mut [u64]) {
                 record_rval_temps(item, defs, uses);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octo_core::ByteSpan;
+
+    #[test]
+    fn compute_temp_liveness_marks_field_write_base_temp_live_out() {
+        let origin = OriginSpan::direct(FileId(0), ByteSpan::new(0, 1));
+        let t0 = TempId(0);
+        // Block 0 defines t0; Block 1 performs `t0.body = "safe"`.
+        let blocks = vec![
+            BasicBlock {
+                id: BasicBlockId(0),
+                instrs: vec![IlInstr {
+                    id: IlNodeId(0),
+                    origin_ast: None,
+                    origin,
+                    is_statement_step: false,
+                    is_synthetic: true,
+                    kind: IlInstrKind::Assign {
+                        dst: Lval::temp(t0, None, origin),
+                        src: Rval::new(None, origin, RvalKind::Literal),
+                    },
+                }],
+                terminator: Terminator::Goto(BasicBlockId(1)),
+            },
+            BasicBlock {
+                id: BasicBlockId(1),
+                instrs: vec![IlInstr {
+                    id: IlNodeId(1),
+                    origin_ast: None,
+                    origin,
+                    is_statement_step: false,
+                    is_synthetic: false,
+                    kind: IlInstrKind::Assign {
+                        dst: Lval {
+                            base: VarBase::Temp(t0),
+                            offsets: vec![LvalOffset::Field("body".to_string())],
+                            origin_ast: None,
+                            origin,
+                        },
+                        src: Rval::new(None, origin, RvalKind::Literal),
+                    },
+                }],
+                terminator: Terminator::Return(None),
+            },
+        ];
+        let edges = vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)];
+        let live_out = compute_temp_liveness(&blocks, &edges, 1);
+        assert_eq!(live_out[0][0] & 1, 1, "t0 must be live-out of block 0");
+        assert_eq!(live_out[1][0] & 1, 0, "t0 must not be live-out of block 1");
     }
 }

@@ -50,9 +50,7 @@ pub enum IncompleteCode {
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
     UnsupportedLanguageConstruct,
-    DecoratorIndirection,
     DynamicDispatchOrReflection,
-    UnmodeledAliasingOrHeap,
 }
 
 impl IncompleteCode {
@@ -68,10 +66,9 @@ impl IncompleteCode {
             | Self::LocalFixpointBudgetExceeded
             | Self::FileTimeoutExceeded
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
-            Self::UnsupportedLanguageConstruct
-            | Self::DecoratorIndirection
-            | Self::DynamicDispatchOrReflection
-            | Self::UnmodeledAliasingOrHeap => IncompleteClass::PrecisionTierGap,
+            Self::UnsupportedLanguageConstruct | Self::DynamicDispatchOrReflection => {
+                IncompleteClass::PrecisionTierGap
+            }
             Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
         }
     }
@@ -89,9 +86,7 @@ impl IncompleteCode {
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
-            Self::DecoratorIndirection => "DECORATOR_INDIRECTION",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
-            Self::UnmodeledAliasingOrHeap => "UNMODELED_ALIASING_OR_HEAP",
         }
     }
 
@@ -110,14 +105,8 @@ impl IncompleteCode {
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
-            Self::DecoratorIndirection => {
-                "decorator indirection not executed; underlying body analyzed conservatively"
-            }
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"
-            }
-            Self::UnmodeledAliasingOrHeap => {
-                "unmodeled aliasing or heap mutation outside precision tier"
             }
         }
     }
