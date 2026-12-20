@@ -6,9 +6,9 @@ use crate::engine::{
     WorkspaceSource,
 };
 use crate::scan::{
-    DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, build_glob_set,
-    discover_targets, install_cancel_handler, language_for_path, normalize_slashes,
-    parse_positive_timeout, read_bounded_utf8, resolve_explicit_python_roots, validate_output_path,
+    DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, ScanConfig,
+    ValidatedScanConfig, discover_targets, install_cancel_handler, language_for_path,
+    normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots, validate_scan_config,
     write_output_atomic,
 };
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
@@ -44,33 +44,7 @@ const ALL_LANGUAGES: [LanguageId; 4] = [
 #[derive(Debug)]
 pub struct WatchConfig {
     pub rules: Vec<PathBuf>,
-    pub paths: Vec<PathBuf>,
-    pub format: OutputFormat,
-    pub output: Option<PathBuf>,
-    pub jobs: usize,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub no_gitignore: bool,
-    pub include_tests: bool,
-    pub verbose_incomplete: bool,
-    pub strict_complete: bool,
-    pub max_file_bytes: u64,
-    pub max_syntax_depth: u32,
-    pub max_syntax_nodes: u32,
-    pub max_match_states: u64,
-    pub max_cfg_iters: u32,
-    pub python_roots: Vec<PathBuf>,
-    pub goos: Option<String>,
-    pub goarch: Option<String>,
-    pub compile_commands: Option<PathBuf>,
-    pub include_dirs: Vec<PathBuf>,
-    pub defines: Vec<String>,
-    pub max_scc_rounds: u32,
-    pub max_shape_depth: u32,
-    pub max_polymorphic_targets: u32,
-    pub max_trace_hops: u32,
-    pub file_timeout: f64,
-    pub timeout: Option<f64>,
+    pub scan: ScanConfig,
     pub debounce_ms: u64,
 }
 
@@ -181,7 +155,7 @@ struct FsWorkspaceSource {
     rel_to_abs: Mutex<FxHashMap<String, PathBuf>>,
     abs_to_rel: Mutex<FxHashMap<PathBuf, String>>,
     single_file_roots: BTreeSet<PathBuf>,
-    cancel: std::sync::Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl FsWorkspaceSource {
@@ -192,7 +166,7 @@ impl FsWorkspaceSource {
         exclude_set: Option<GlobSet>,
         no_gitignore: bool,
         include_tests: bool,
-        cancel: std::sync::Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
     ) -> Self {
         let mut single_file_roots = BTreeSet::new();
         for r in &roots {
@@ -253,15 +227,14 @@ impl FsWorkspaceSource {
 
     fn rel_for_abs(&self, abs: &Path) -> Option<String> {
         let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-        if !self.single_file_roots.is_empty() && !self.single_file_roots.contains(&canon) {
-            // If all roots are explicit single files, ignore sibling files in the same dir.
-            if self
+        if !self.single_file_roots.is_empty()
+            && !self.single_file_roots.contains(&canon)
+            && self
                 .roots
                 .iter()
                 .all(|r| fs::metadata(r).is_ok_and(|m| m.is_file()))
-            {
-                return None;
-            }
+        {
+            return None;
         }
         if let Ok(guard) = self.abs_to_rel.lock()
             && let Some(rel) = guard.get(&canon)
@@ -295,11 +268,25 @@ impl FsWorkspaceSource {
 
     /// Returns `true` if `abs_path` is ignored by `.gitignore` or `.octoscannerignore`
     /// under the active discovery configuration.
+    ///
+    /// Walks from the enclosing root directory (`depth >= 1`) with `filter_entry` pruning
+    /// unrelated siblings so `ignore` evaluates ignore rules against ancestors and `abs_path`.
     fn is_ignored_by_ignore_files(&self, abs_path: &Path) -> bool {
         if !abs_path.exists() {
             return false;
         }
-        let mut builder = WalkBuilder::new(abs_path);
+        let target = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
+        let walk_root = if target.starts_with(&self.probe_root) && target != self.probe_root {
+            self.probe_root.clone()
+        } else {
+            let Some(parent) = target.parent() else {
+                return false;
+            };
+            parent.to_path_buf()
+        };
+        let target_cmp = target.clone();
+        let root_cmp = walk_root.clone();
+        let mut builder = WalkBuilder::new(&walk_root);
         builder
             .standard_filters(false)
             .hidden(false)
@@ -309,8 +296,15 @@ impl FsWorkspaceSource {
             .git_ignore(!self.no_gitignore)
             .git_global(!self.no_gitignore)
             .git_exclude(!self.no_gitignore)
-            .require_git(false);
-        builder.build().next().is_none()
+            .require_git(false)
+            .filter_entry(move |entry| {
+                let p = entry.path();
+                p == root_cmp || p == target_cmp || target_cmp.starts_with(p)
+            });
+        !builder
+            .build()
+            .flatten()
+            .any(|entry| entry.path() == target)
     }
 }
 
@@ -359,10 +353,11 @@ impl WatchClassifier {
             }
         }
         let explicit_compile_commands = config
+            .scan
             .compile_commands
             .as_ref()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
-        let output_file = config.output.as_ref().map(|p| {
+        let output_file = config.scan.output.as_ref().map(|p| {
             let abs = if p.is_absolute() {
                 p.clone()
             } else {
@@ -447,18 +442,18 @@ impl WatchClassifier {
 
 fn collect_watch_roots(config: &WatchConfig, probe_root: &Path) -> Vec<PathBuf> {
     let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for p in &config.paths {
+    for p in &config.scan.paths {
         roots.insert(p.clone());
     }
     for p in &config.rules {
         roots.insert(p.clone());
     }
-    if let Some(ref cc) = config.compile_commands {
+    if let Some(ref cc) = config.scan.compile_commands {
         roots.insert(cc.clone());
     }
     // Watch any ancestor `.gitignore`/`.octoscannerignore` files discovered via `parents(true)`.
     for anc in probe_root.ancestors() {
-        if !config.no_gitignore {
+        if !config.scan.no_gitignore {
             let gi = anc.join(".gitignore");
             if gi.is_file() {
                 roots.insert(gi);
@@ -475,26 +470,184 @@ fn collect_watch_roots(config: &WatchConfig, probe_root: &Path) -> Vec<PathBuf> 
     roots.into_iter().collect()
 }
 
+fn strip_go_line_comment(raw_line: &str) -> &str {
+    let bytes = raw_line.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_quote {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return &raw_line[..i];
+        }
+        i += 1;
+    }
+    raw_line
+}
+
+fn validate_go_directives(content: &str, allowed_keywords: &[&str]) -> Result<(), String> {
+    let mut depth = 0usize;
+    for (line_no, raw_line) in content.lines().enumerate() {
+        let line = strip_go_line_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if depth == 0 {
+            let kw = line.split_whitespace().next().unwrap_or("");
+            if !allowed_keywords.contains(&kw) {
+                return Err(format!(
+                    "line {}: unrecognized directive `{kw}`",
+                    line_no + 1
+                ));
+            }
+        }
+        let mut in_q = false;
+        let mut esc = false;
+        for ch in line.chars() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if in_q {
+                if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_q = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_q = true,
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        return Err(format!("line {}: unexpected `)`", line_no + 1));
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if in_q {
+            return Err(format!("line {}: unterminated string literal", line_no + 1));
+        }
+    }
+    if depth != 0 {
+        return Err("unclosed `(` block".to_string());
+    }
+    Ok(())
+}
+
+fn validate_compile_flags(content: &str) -> Result<(), String> {
+    for (line_no, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("-D") {
+            let def = rest.trim();
+            if def.is_empty() {
+                return Err(format!("line {}: empty `-D` macro definition", line_no + 1));
+            }
+            if let Err(msg) = parse_define_flag(def) {
+                return Err(format!("line {}: {msg}", line_no + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates edited language metadata files without crashing the watcher.
-/// Returns `true` if all inspected metadata files are valid (or deleted cleanly).
+/// Returns `(all_ok, affected_languages)`.
 fn validate_metadata_files(
     paths: &BTreeSet<PathBuf>,
     probe_root: &Path,
     config: &WatchConfig,
     parsed_defines: &[(String, Option<String>)],
-) -> bool {
+) -> (bool, BTreeSet<LanguageId>) {
     let mut all_ok = true;
+    let mut affected_langs = BTreeSet::new();
     for path in paths {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        match name {
+            "go.mod" | "go.work" => {
+                affected_langs.insert(LanguageId::Go);
+            }
+            _ => {
+                affected_langs.insert(LanguageId::C);
+                affected_langs.insert(LanguageId::Cpp);
+            }
+        }
         if !path.exists() {
             continue;
         }
         match name {
             "go.mod" => match fs::read_to_string(path) {
                 Ok(content) => {
-                    if !content.trim().is_empty() && parse_go_mod("", &content).is_none() {
+                    if !content.trim().is_empty() {
+                        if let Err(msg) = validate_go_directives(
+                            &content,
+                            &[
+                                "module",
+                                "go",
+                                "require",
+                                "replace",
+                                "exclude",
+                                "retract",
+                                "toolchain",
+                                "godebug",
+                            ],
+                        ) {
+                            eprintln!(
+                                "error: invalid go.mod metadata in `{}`: {msg}",
+                                path.display()
+                            );
+                            all_ok = false;
+                        } else if parse_go_mod("", &content).is_none() {
+                            eprintln!(
+                                "error: invalid go.mod metadata in `{}`: missing valid `module` directive",
+                                path.display()
+                            );
+                            all_ok = false;
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: failed to read `{}`: {err}", path.display());
+                    all_ok = false;
+                }
+            },
+            "go.work" => match fs::read_to_string(path) {
+                Ok(content) => {
+                    if !content.trim().is_empty() {
+                        if let Err(msg) = validate_go_directives(
+                            &content,
+                            &["go", "use", "replace", "toolchain", "godebug"],
+                        ) {
+                            eprintln!(
+                                "error: invalid go.work metadata in `{}`: {msg}",
+                                path.display()
+                            );
+                            all_ok = false;
+                        } else {
+                            let _ = parse_go_work("", &content);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: failed to read `{}`: {err}", path.display());
+                    all_ok = false;
+                }
+            },
+            "compile_flags.txt" => match fs::read_to_string(path) {
+                Ok(content) => {
+                    if let Err(msg) = validate_compile_flags(&content) {
                         eprintln!(
-                            "error: invalid go.mod metadata in `{}`: missing valid `module` directive",
+                            "error: invalid compile_flags.txt metadata in `{}`: {msg}",
                             path.display()
                         );
                         all_ok = false;
@@ -505,37 +658,22 @@ fn validate_metadata_files(
                     all_ok = false;
                 }
             },
-            "go.work" => match fs::read_to_string(path) {
-                Ok(content) => {
-                    let _ = parse_go_work("", &content);
-                }
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {err}", path.display());
-                    all_ok = false;
-                }
-            },
-            "compile_flags.txt" => {
-                if let Err(err) = fs::read_to_string(path) {
-                    eprintln!("error: failed to read `{}`: {err}", path.display());
-                    all_ok = false;
-                }
-            }
             _ => {
                 // `compile_commands.json` or explicit `--compile-commands` path.
-                let is_explicit = config.compile_commands.as_ref().is_some_and(|p| {
+                let is_explicit = config.scan.compile_commands.as_ref().is_some_and(|p| {
                     fs::canonicalize(p).unwrap_or_else(|_| p.clone())
                         == fs::canonicalize(path).unwrap_or_else(|_| path.clone())
                 });
                 let explicit_opt = if is_explicit || name == "compile_commands.json" {
                     Some(path.as_path())
                 } else {
-                    config.compile_commands.as_deref()
+                    config.scan.compile_commands.as_deref()
                 };
                 let mut probe = FsPathProbe::new(probe_root.to_path_buf());
                 let meta = load_c_build_metadata(
                     probe_root,
                     explicit_opt,
-                    &config.include_dirs,
+                    &config.scan.include_dirs,
                     parsed_defines,
                     &mut probe,
                 );
@@ -548,7 +686,7 @@ fn validate_metadata_files(
             }
         }
     }
-    all_ok
+    (all_ok, affected_langs)
 }
 
 // =============================================================================
@@ -583,7 +721,7 @@ fn emit_cycle_output(
     }
 
     let mut buf = Vec::new();
-    match (config.format, config.output.is_some()) {
+    match (config.scan.format, config.scan.output.is_some()) {
         (OutputFormat::Text, _) => {
             let elapsed_ms = elapsed.as_millis();
             let deg = report.completeness.summary.degradation_total();
@@ -594,7 +732,7 @@ fn emit_cycle_output(
                     "=== octoscanner watch cycle {cycle} ({elapsed_ms} ms) ==="
                 )?;
                 writeln!(buf, "changed: {}", format_changed_summary(changed))?;
-                render_human(report, config.verbose_incomplete, &mut buf)?;
+                render_human(report, config.scan.verbose_incomplete, &mut buf)?;
                 writeln!(
                     buf,
                     "findings: {} | degradation: {deg} | precision-tier gaps: {gap}",
@@ -611,10 +749,10 @@ fn emit_cycle_output(
             render_json(report, &mut buf)?;
         }
         (OutputFormat::Sarif, false) => {
-            render_sarif_compact(report, config.verbose_incomplete, &mut buf)?;
+            render_sarif_compact(report, config.scan.verbose_incomplete, &mut buf)?;
         }
         (OutputFormat::Sarif, true) => {
-            render_sarif(report, config.verbose_incomplete, &mut buf)?;
+            render_sarif(report, config.scan.verbose_incomplete, &mut buf)?;
         }
     }
 
@@ -622,7 +760,7 @@ fn emit_cycle_output(
         return Err(OutputWriteError::Cancelled);
     }
 
-    match &config.output {
+    match &config.scan.output {
         Some(path) => write_output_atomic(path, &buf, cancel),
         None => {
             let stdout = io::stdout();
@@ -683,46 +821,53 @@ impl PendingBatch {
                     self.changed_labels.insert("full rescan".to_string());
                 }
                 RawWatchEvent::Created(p) => {
-                    self.classify_single(&p, Kind::Created, classifier, fs_source)
+                    self.classify_single(&p, FileEventKind::Created, classifier, fs_source);
                 }
                 RawWatchEvent::Modified(p) => {
-                    self.classify_single(&p, Kind::Modified, classifier, fs_source)
+                    self.classify_single(&p, FileEventKind::Modified, classifier, fs_source);
                 }
                 RawWatchEvent::Deleted(p) => {
-                    self.classify_single(&p, Kind::Deleted, classifier, fs_source)
+                    self.classify_single(&p, FileEventKind::Deleted, classifier, fs_source);
                 }
                 RawWatchEvent::Renamed { from, to } => {
-                    if classifier.is_self_output(&from) && classifier.is_self_output(&to) {
+                    let from_self = classifier.is_self_output(&from);
+                    let to_self = classifier.is_self_output(&to);
+                    if from_self && to_self {
                         continue;
                     }
-                    if classifier.is_rule_path(&from) || classifier.is_rule_path(&to) {
-                        self.rules_dirty = true;
-                        self.changed_labels.insert("rules".to_string());
-                        continue;
-                    }
-                    if classifier.is_ignore_file(&from) || classifier.is_ignore_file(&to) {
-                        self.ignore_dirty = true;
-                        self.changed_labels.insert(
-                            to.file_name()
-                                .or_else(|| from.file_name())
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| ".gitignore".to_string()),
-                        );
-                        continue;
-                    }
-                    if classifier.is_metadata_file(&from) || classifier.is_metadata_file(&to) {
-                        self.metadata_paths.insert(to.clone());
-                        if let Some(n) = to.file_name().and_then(|s| s.to_str()) {
-                            self.changed_labels.insert(n.to_string());
+                    let from_special = !from_self
+                        && (classifier.is_rule_path(&from)
+                            || classifier.is_ignore_file(&from)
+                            || classifier.is_metadata_file(&from));
+                    let to_special = !to_self
+                        && (classifier.is_rule_path(&to)
+                            || classifier.is_ignore_file(&to)
+                            || classifier.is_metadata_file(&to));
+                    if from_special || to_special {
+                        if !from_self {
+                            self.classify_single(
+                                &from,
+                                FileEventKind::Deleted,
+                                classifier,
+                                fs_source,
+                            );
+                        }
+                        if !to_self {
+                            self.classify_single(
+                                &to,
+                                FileEventKind::Created,
+                                classifier,
+                                fs_source,
+                            );
                         }
                         continue;
                     }
-                    let from_rel = if classifier.is_self_output(&from) {
+                    let from_rel = if from_self {
                         None
                     } else {
                         fs_source.rel_for_abs(&from)
                     };
-                    let to_rel = if classifier.is_self_output(&to) {
+                    let to_rel = if to_self {
                         None
                     } else {
                         fs_source.rel_for_abs(&to)
@@ -731,16 +876,14 @@ impl PendingBatch {
                         (Some(f), Some(t)) => {
                             let f_is_src = language_for_path(Path::new(&f)).is_some();
                             let t_is_src = language_for_path(Path::new(&t)).is_some();
-                            if f_is_src || t_is_src {
-                                if t_is_src && !fs_source.is_ignored_by_ignore_files(&to) {
-                                    self.changed_labels.insert(f.clone());
-                                    self.changed_labels.insert(t.clone());
-                                    self.source_events
-                                        .push(WatchEvent::Renamed { from: f, to: t });
-                                } else if f_is_src {
-                                    self.changed_labels.insert(f.clone());
-                                    self.source_events.push(WatchEvent::Deleted(f));
-                                }
+                            if t_is_src && !fs_source.is_ignored_by_ignore_files(&to) {
+                                self.changed_labels.insert(f.clone());
+                                self.changed_labels.insert(t.clone());
+                                self.source_events
+                                    .push(WatchEvent::Renamed { from: f, to: t });
+                            } else if f_is_src {
+                                self.changed_labels.insert(f.clone());
+                                self.source_events.push(WatchEvent::Deleted(f));
                             }
                         }
                         (Some(f), None) => {
@@ -767,7 +910,7 @@ impl PendingBatch {
     fn classify_single(
         &mut self,
         path: &Path,
-        kind: Kind,
+        kind: FileEventKind,
         classifier: &WatchClassifier,
         fs_source: &FsWorkspaceSource,
     ) {
@@ -804,19 +947,19 @@ impl PendingBatch {
             return;
         }
         match kind {
-            Kind::Created => {
+            FileEventKind::Created => {
                 if !fs_source.is_ignored_by_ignore_files(path) {
                     self.changed_labels.insert(rel.clone());
                     self.source_events.push(WatchEvent::Created(rel));
                 }
             }
-            Kind::Modified => {
+            FileEventKind::Modified => {
                 if !fs_source.is_ignored_by_ignore_files(path) {
                     self.changed_labels.insert(rel.clone());
                     self.source_events.push(WatchEvent::Modified(rel));
                 }
             }
-            Kind::Deleted => {
+            FileEventKind::Deleted => {
                 self.changed_labels.insert(rel.clone());
                 self.source_events.push(WatchEvent::Deleted(rel));
             }
@@ -825,7 +968,7 @@ impl PendingBatch {
 }
 
 #[derive(Copy, Clone)]
-enum Kind {
+enum FileEventKind {
     Created,
     Modified,
     Deleted,
@@ -834,85 +977,19 @@ enum Kind {
 /// Validates CLI arguments/rules, initializes `WorkspaceEngine` and the OSI-permissive OS
 /// watcher, emits the initial scan cycle, and loops until `SIGINT`/`SIGTERM` (or `--timeout`).
 pub fn run_watch(config: WatchConfig) -> ExitCode {
-    if config.jobs == 0 {
-        eprintln!("error: --jobs must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_syntax_nodes == 0 {
-        eprintln!("error: --max-syntax-nodes must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_cfg_iters == 0 {
-        eprintln!("error: --max-cfg-iters must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_scc_rounds == 0 {
-        eprintln!("error: --max-scc-rounds must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_shape_depth == 0 {
-        eprintln!("error: --max-shape-depth must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_polymorphic_targets == 0 {
-        eprintln!("error: --max-polymorphic-targets must be at least 1");
-        return ExitCode::from(2);
-    }
-    if config.max_trace_hops == 0 {
-        eprintln!("error: --max-trace-hops must be at least 1");
-        return ExitCode::from(2);
-    }
-    if let Err(msg) = parse_positive_timeout(config.file_timeout, "--file-timeout") {
-        eprintln!("error: {msg}");
-        return ExitCode::from(2);
-    }
-    let watch_deadline = match config.timeout {
-        Some(secs) => match parse_positive_timeout(secs, "--timeout") {
-            Ok(d) => match Instant::now().checked_add(d) {
-                Some(dl) => Some(dl),
-                None => {
-                    eprintln!("error: --timeout value {secs} overflows platform clock");
-                    return ExitCode::from(2);
-                }
-            },
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return ExitCode::from(2);
-            }
-        },
-        None => None,
-    };
-    if let Some(out_path) = &config.output
-        && let Err(msg) = validate_output_path(out_path)
-    {
-        eprintln!("error: {msg}");
-        return ExitCode::from(2);
-    }
-    let include_set = match build_glob_set(&config.include, "--include") {
-        Ok(set) => set,
+    let ValidatedScanConfig {
+        file_timeout,
+        scan_deadline: watch_deadline,
+        include_set,
+        exclude_set,
+        parsed_c_defines,
+    } = match validate_scan_config(&config.scan) {
+        Ok(v) => v,
         Err(msg) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
         }
     };
-    let exclude_set = match build_glob_set(&config.exclude, "--exclude") {
-        Ok(set) => set,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::from(2);
-        }
-    };
-    let mut parsed_c_defines: Vec<(String, Option<String>)> =
-        Vec::with_capacity(config.defines.len());
-    for raw_def in &config.defines {
-        match parse_define_flag(raw_def) {
-            Ok(pair) => parsed_c_defines.push(pair),
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return ExitCode::from(2);
-            }
-        }
-    }
 
     // Fail closed on invalid initial rules BEFORE starting the watcher.
     let initial_loaded = match read_rule_files(&config.rules) {
@@ -935,55 +1012,57 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
     let initial_opts = DiscoveryOptions {
         include_set: include_set.as_ref(),
         exclude_set: exclude_set.as_ref(),
-        no_gitignore: config.no_gitignore,
-        include_tests: config.include_tests,
+        no_gitignore: config.scan.no_gitignore,
+        include_tests: config.scan.include_tests,
         scan_deadline: None,
         cancel: cancel.as_ref(),
     };
-    let initial_discovery = match discover_targets(&config.paths, &ALL_LANGUAGES, &initial_opts) {
-        Ok(d) => d,
-        Err(DiscoveryError::Cancelled) => {
-            eprintln!("cancelled: watch interrupted by signal");
-            return ExitCode::from(130);
-        }
-        Err(DiscoveryError::ScanTimedOut) => {
-            eprintln!("error: initial discovery timed out");
-            return ExitCode::from(2);
-        }
-        Err(DiscoveryError::Fatal(msg)) => {
-            eprintln!("error: {msg}");
-            return ExitCode::from(2);
-        }
-    };
+    let initial_discovery =
+        match discover_targets(&config.scan.paths, &ALL_LANGUAGES, &initial_opts) {
+            Ok(d) => d,
+            Err(DiscoveryError::Cancelled) => {
+                eprintln!("cancelled: watch interrupted by signal");
+                return ExitCode::from(130);
+            }
+            Err(DiscoveryError::ScanTimedOut) => {
+                eprintln!("error: initial discovery timed out");
+                return ExitCode::from(2);
+            }
+            Err(DiscoveryError::Fatal(msg)) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(2);
+            }
+        };
 
     let probe_root = initial_discovery.probe_root;
-    let python_roots = resolve_explicit_python_roots(&config.python_roots, &probe_root);
+    let python_roots = resolve_explicit_python_roots(&config.scan.python_roots, &probe_root);
     let engine_config = EngineConfig {
-        include: config.include.clone(),
-        exclude: config.exclude.clone(),
-        include_tests: config.include_tests,
-        strict_complete: config.strict_complete,
-        jobs: config.jobs,
-        max_file_bytes: config.max_file_bytes,
-        max_syntax_depth: config.max_syntax_depth,
-        max_syntax_nodes: config.max_syntax_nodes,
-        max_match_states: config.max_match_states,
-        max_cfg_iters: config.max_cfg_iters,
-        max_scc_rounds: config.max_scc_rounds,
-        max_shape_depth: config.max_shape_depth,
-        max_polymorphic_targets: config.max_polymorphic_targets,
-        max_trace_hops: config.max_trace_hops,
+        include: config.scan.include.clone(),
+        exclude: config.scan.exclude.clone(),
+        include_tests: config.scan.include_tests,
+        strict_complete: config.scan.strict_complete,
+        jobs: config.scan.jobs,
+        max_file_bytes: config.scan.max_file_bytes,
+        max_syntax_depth: config.scan.max_syntax_depth,
+        max_syntax_nodes: config.scan.max_syntax_nodes,
+        max_match_states: config.scan.max_match_states,
+        max_cfg_iters: config.scan.max_cfg_iters,
+        max_scc_rounds: config.scan.max_scc_rounds,
+        max_shape_depth: config.scan.max_shape_depth,
+        max_polymorphic_targets: config.scan.max_polymorphic_targets,
+        max_trace_hops: config.scan.max_trace_hops,
+        file_timeout: Some(file_timeout),
         python_roots,
         cache: CacheConfig::default(),
     };
 
     let fs_source = FsWorkspaceSource::new(
-        config.paths.clone(),
+        config.scan.paths.clone(),
         probe_root.clone(),
         include_set,
         exclude_set,
-        config.no_gitignore,
-        config.include_tests,
+        config.scan.no_gitignore,
+        config.scan.include_tests,
         Arc::clone(&cancel),
     );
 
@@ -1047,7 +1126,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
 
     eprintln!(
         "watching {} path(s) (backend: {backend}, debounce: {} ms)",
-        config.paths.len(),
+        config.scan.paths.len(),
         config.debounce_ms
     );
 
@@ -1098,29 +1177,34 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         let mut latest_result: Option<RevisionResult> = None;
 
         // 1. Validate metadata edits without exiting on corrupt metadata.
-        let mut metadata_valid = true;
-        if !batch.metadata_paths.is_empty() {
-            metadata_valid = validate_metadata_files(
+        let (metadata_valid, metadata_langs) = if !batch.metadata_paths.is_empty() {
+            validate_metadata_files(
                 &batch.metadata_paths,
                 &probe_root,
                 &config,
                 &parsed_c_defines,
-            );
-        }
+            )
+        } else {
+            (false, BTreeSet::new())
+        };
 
         // 2. Apply ignore / overflow / source events.
         let mut events_to_apply = batch.source_events;
-        if batch.overflow
-            || batch.ignore_dirty
-            || (!batch.metadata_paths.is_empty() && metadata_valid)
-        {
+        if batch.overflow || batch.ignore_dirty {
             events_to_apply.push(WatchEvent::Overflow);
         }
         if !events_to_apply.is_empty() {
             latest_result = Some(engine.apply_events(&events_to_apply, &fs_source));
         }
 
-        // 3. Apply rule reloads without exiting on invalid mid-watch rule edits.
+        // 3. On valid metadata changes, force re-analysis for the affected languages so
+        // unchanged source digests do not short-circuit metadata reload.
+        if metadata_valid && !metadata_langs.is_empty() {
+            let langs: Vec<LanguageId> = metadata_langs.into_iter().collect();
+            latest_result = Some(engine.invalidate_metadata(&langs, &fs_source));
+        }
+
+        // 4. Apply rule reloads without exiting on invalid mid-watch rule edits.
         if batch.rules_dirty {
             match read_rule_files(&config.rules) {
                 Ok(loaded) => {

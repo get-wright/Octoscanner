@@ -4,7 +4,7 @@
 use octo_cli::engine::{
     CacheConfig, EngineConfig, FileWatchAdapter, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine,
 };
-use octo_cli::watcher::{PollingWatcher, RawFileWatcher, RawWatchEvent};
+use octo_cli::watcher::{OsWatchAdapter, PollingWatcher, RawFileWatcher, RawWatchEvent};
 use octo_match::RuleSource;
 use serde_json::Value;
 use std::fs;
@@ -627,4 +627,179 @@ fn polling_watcher_detects_same_size_content_change_and_overflow_rescans() {
     let _ = mem.drain_events();
     let res = engine.apply_events(&[WatchEvent::Overflow], &mem);
     assert_eq!(res.report.findings.len(), 2);
+}
+
+#[test]
+fn watch_respects_preexisting_gitignore_on_midwatch_create_edit_and_rename() {
+    let dir = TempDir::new("preexisting_gitignore");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    dir.write("src/.gitignore", "ignored.py\nignored_dir/\n");
+    let app = dir.write("src/app.py", "eval(a)\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "50"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "initial");
+    let j0: Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(j0["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(j0["findings"][0]["file"], "app.py");
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    // Create and modify ignored files mid-watch, plus a file under an ignored dir.
+    let ignored = dir.write("src/ignored.py", "eval(b)\n");
+    fs::write(&ignored, "eval(b)\neval(c)\n").unwrap();
+    dir.write("src/ignored_dir/secret.py", "eval(secret)\n");
+
+    // Create a non-ignored file, then rename it onto `ignored.py` after settling.
+    let other = dir.write("src/other.py", "eval(o)\n");
+    let _ = recv_json_matching(&stdout_rx, Duration::from_secs(5), "other.py added", |v| {
+        v["findings"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2 && a.iter().all(|f| f["file"] != "ignored.py"))
+    });
+    fs::rename(&other, &ignored).unwrap();
+    let _ = recv_json_matching(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "other.py renamed to ignored.py",
+        |v| {
+            v["findings"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0]["file"] == "app.py")
+        },
+    );
+
+    // Trigger a visible cycle via `app.py` and confirm ZERO ignored-file findings leaked.
+    fs::write(&app, "eval(a)\neval(d)\n").unwrap();
+    let (_, j_final) = recv_json_matching(&stdout_rx, Duration::from_secs(5), "app.py edit", |v| {
+        v["findings"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2 && a.iter().all(|f| f["file"] == "app.py"))
+    });
+    assert!(
+        j_final["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["file"] == "app.py")
+    );
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+}
+
+#[test]
+fn watch_go_work_compile_flags_recovery_and_metadata_rename_away() {
+    let dir = TempDir::new("meta_validation");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    dir.write("src/app.py", "eval(a)\n");
+    let go_work = dir.write("src/go.work", "go 1.22\n");
+    let compile_flags = dir.write("src/compile_flags.txt", "-DFOO=1\n");
+    let cc = dir.write("src/compile_commands.json", "[]\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "50"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "initial");
+    let j0: Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(j0["findings"].as_array().unwrap().len(), 1);
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    // Malformed `go.work` logs error on stderr without exiting, then recovers.
+    fs::write(&go_work, "use (\n").unwrap();
+    let _ = wait_for_stderr_contains(&stderr_rx, "invalid go.work", Duration::from_secs(5));
+    assert!(child.try_wait().unwrap().is_none());
+    fs::write(&go_work, "go 1.22\n").unwrap();
+    let _ = recv_json_matching(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "go.work recovery",
+        |v| v["findings"].as_array().is_some_and(|a| a.len() == 1),
+    );
+
+    // Malformed `compile_flags.txt` logs error on stderr without exiting, then recovers.
+    fs::write(&compile_flags, "-D\n").unwrap();
+    let _ = wait_for_stderr_contains(
+        &stderr_rx,
+        "invalid compile_flags.txt",
+        Duration::from_secs(5),
+    );
+    assert!(child.try_wait().unwrap().is_none());
+    fs::write(&compile_flags, "-DBAR=2\n").unwrap();
+    let _ = recv_json_matching(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "compile_flags recovery",
+        |v| v["findings"].as_array().is_some_and(|a| a.len() == 1),
+    );
+
+    // Rename `compile_commands.json` away to a non-metadata file `notes.txt` with non-JSON text:
+    // must NOT misvalidate `notes.txt` as `compile_commands.json`.
+    let notes = src_dir.join("notes.txt");
+    fs::rename(&cc, &notes).unwrap();
+    let _ = recv_json_matching(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "metadata renamed away",
+        |v| v["findings"].as_array().is_some_and(|a| a.len() == 1),
+    );
+    fs::write(&notes, "this is plain text, not json").unwrap();
+    thread::sleep(Duration::from_millis(120));
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+    while let Ok(line) = stderr_rx.try_recv() {
+        assert!(
+            !line.contains("notes.txt"),
+            "unexpected metadata error mentioning notes.txt: {line}"
+        );
+    }
+}
+
+#[test]
+fn os_watch_adapter_maps_relative_paths_and_drains_events() {
+    let dir = TempDir::new("os_adapter");
+    let a = dir.write("sub/a.py", "foo()\n");
+    let poller = PollingWatcher::new(&[dir.path().to_path_buf()], Duration::from_millis(15));
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut adapter = OsWatchAdapter::new(
+        Box::new(poller),
+        vec![dir.path().to_path_buf()],
+        dir.path().to_path_buf(),
+        Duration::from_millis(15),
+        Duration::from_millis(200),
+        cancel,
+    );
+    assert_eq!(adapter.backend_name(), "poll");
+    fs::write(&a, "bar()\n").unwrap();
+    let evs = adapter.drain_events();
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, WatchEvent::Modified(p) if p == "sub/a.py")),
+        "expected Modified(sub/a.py), got {evs:?}"
+    );
 }

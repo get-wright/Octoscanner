@@ -22,7 +22,7 @@ rustc-hash.workspace = true
 ctrlc.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
 octo-match = { workspace = true, features = ["naive-reference"] }

@@ -128,116 +128,63 @@ struct ScanArgs {
     timeout: Option<f64>,
 }
 
+fn build_scan_config(args: ScanArgs) -> (Vec<PathBuf>, ScanConfig) {
+    let default_jobs = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let rules = args.rules;
+    let config = ScanConfig {
+        paths: args.paths,
+        format: args.format,
+        output: args.output,
+        jobs: args.jobs.unwrap_or(default_jobs),
+        include: args.include,
+        exclude: args.exclude,
+        no_gitignore: args.no_gitignore,
+        include_tests: args.include_tests,
+        verbose_incomplete: args.verbose_incomplete,
+        strict_complete: args.strict_complete,
+        max_file_bytes: args.max_file_bytes,
+        max_syntax_depth: args.max_syntax_depth,
+        max_syntax_nodes: args.max_syntax_nodes,
+        max_match_states: args.max_match_states,
+        max_cfg_iters: args.max_cfg_iters,
+        python_roots: args.python_roots,
+        goos: args.goos,
+        goarch: args.goarch,
+        compile_commands: args.compile_commands,
+        include_dirs: args.include_dirs,
+        defines: args.defines,
+        max_scc_rounds: args.max_scc_rounds,
+        max_shape_depth: args.max_shape_depth,
+        max_polymorphic_targets: args.max_polymorphic_targets,
+        max_trace_hops: args.max_trace_hops,
+        file_timeout: args.file_timeout,
+        timeout: args.timeout,
+    };
+    (rules, config)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::ValidateRules { rules } => run_validate_rules(&rules),
         Command::Scan(args) => {
-            let ScanArgs {
-                rules,
-                paths,
-                format,
-                output,
-                jobs,
-                include,
-                exclude,
-                no_gitignore,
-                include_tests,
-                verbose_incomplete,
-                strict_complete,
-                max_file_bytes,
-                max_syntax_depth,
-                max_syntax_nodes,
-                max_match_states,
-                max_cfg_iters,
-                python_roots,
-                goos,
-                goarch,
-                compile_commands,
-                include_dirs,
-                defines,
-                max_scc_rounds,
-                max_shape_depth,
-                max_polymorphic_targets,
-                max_trace_hops,
-                file_timeout,
-                timeout,
-            } = *args;
+            let (rules, config) = build_scan_config(*args);
             let host = LanguageRegistry::new();
             // Fail closed: compile all rules atomically before discovering or reading any target source file.
             let compiled = match load_and_compile_rules(&rules, &host) {
                 Ok((compiled, _)) => compiled,
                 Err(code) => return code,
             };
-            let default_jobs =
-                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            let config = ScanConfig {
-                paths,
-                format,
-                output,
-                jobs: jobs.unwrap_or(default_jobs),
-                include,
-                exclude,
-                no_gitignore,
-                include_tests,
-                verbose_incomplete,
-                strict_complete,
-                max_file_bytes,
-                max_syntax_depth,
-                max_syntax_nodes,
-                max_match_states,
-                max_cfg_iters,
-                python_roots,
-                goos,
-                goarch,
-                compile_commands,
-                include_dirs,
-                defines,
-                max_scc_rounds,
-                max_shape_depth,
-                max_polymorphic_targets,
-                max_trace_hops,
-                file_timeout,
-                timeout,
-            };
             run_scan(config, compiled, &host)
         }
         Command::Watch(args) => {
             let WatchArgs { scan, debounce_ms } = *args;
-            let default_jobs =
-                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            let config = WatchConfig {
-                rules: scan.rules,
-                paths: scan.paths,
-                format: scan.format,
-                output: scan.output,
-                jobs: scan.jobs.unwrap_or(default_jobs),
-                include: scan.include,
-                exclude: scan.exclude,
-                no_gitignore: scan.no_gitignore,
-                include_tests: scan.include_tests,
-                verbose_incomplete: scan.verbose_incomplete,
-                strict_complete: scan.strict_complete,
-                max_file_bytes: scan.max_file_bytes,
-                max_syntax_depth: scan.max_syntax_depth,
-                max_syntax_nodes: scan.max_syntax_nodes,
-                max_match_states: scan.max_match_states,
-                max_cfg_iters: scan.max_cfg_iters,
-                python_roots: scan.python_roots,
-                goos: scan.goos,
-                goarch: scan.goarch,
-                compile_commands: scan.compile_commands,
-                include_dirs: scan.include_dirs,
-                defines: scan.defines,
-                max_scc_rounds: scan.max_scc_rounds,
-                max_shape_depth: scan.max_shape_depth,
-                max_polymorphic_targets: scan.max_polymorphic_targets,
-                max_trace_hops: scan.max_trace_hops,
-                file_timeout: scan.file_timeout,
-                timeout: scan.timeout,
+            let (rules, scan_config) = build_scan_config(scan);
+            run_watch(WatchConfig {
+                rules,
+                scan: scan_config,
                 debounce_ms,
-            };
-            run_watch(config)
+            })
         }
     }
 }

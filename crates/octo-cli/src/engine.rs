@@ -407,6 +407,7 @@ pub struct EngineConfig {
     pub max_shape_depth: u32,
     pub max_polymorphic_targets: u32,
     pub max_trace_hops: u32,
+    pub file_timeout: Option<std::time::Duration>,
     pub python_roots: Vec<String>,
     pub cache: CacheConfig,
 }
@@ -428,6 +429,7 @@ impl Default for EngineConfig {
             max_shape_depth: 8,
             max_polymorphic_targets: 32,
             max_trace_hops: 32,
+            file_timeout: Some(std::time::Duration::from_secs(30)),
             python_roots: Vec::new(),
             cache: CacheConfig::default(),
         }
@@ -1051,6 +1053,27 @@ impl WorkspaceEngine {
         Ok(res)
     }
 
+    /// Forces re-analysis of all files belonging to `langs` (e.g., after a valid language
+    /// metadata edit to `go.mod`, `go.work`, `compile_commands.json`, or `compile_flags.txt`)
+    /// so files are not skipped by unchanged source content digests.
+    pub fn invalidate_metadata(
+        &mut self,
+        langs: &[LanguageId],
+        source: &dyn WorkspaceSource,
+    ) -> RevisionResult {
+        let mut dirty_files = BTreeSet::new();
+        for (&fid, rec) in &mut self.files {
+            if langs.contains(&rec.language) {
+                rec.digest = None;
+                dirty_files.insert(fid);
+            }
+        }
+        let mut stats = EngineStats::default();
+        let res = self.run_revision(dirty_files, None, true, source, &mut stats);
+        self.last_result = Some(res.clone());
+        res
+    }
+
     // -------------------------------------------------------------------------
     // Core 5-stage incremental pipeline
     // -------------------------------------------------------------------------
@@ -1081,10 +1104,11 @@ impl WorkspaceEngine {
         source: &dyn WorkspaceSource,
         stats: &mut EngineStats,
     ) -> RevisionResult {
+        let file_timeout = self.config.file_timeout;
         let parse_limits = ParseLimits {
             max_syntax_depth: self.config.max_syntax_depth,
             max_syntax_nodes: self.config.max_syntax_nodes,
-            deadline: None,
+            deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
             cancel: None,
         };
         let match_limits = MatchLimits {
@@ -1162,10 +1186,22 @@ impl WorkspaceEngine {
             Arc<str>,
             ContentDigest,
         )| {
+            let file_limits = ParseLimits {
+                max_syntax_depth: parse_limits.max_syntax_depth,
+                max_syntax_nodes: parse_limits.max_syntax_nodes,
+                deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
+                cancel: None,
+            };
             let lowered =
-                parse_and_lower_file_with_limits(fid, language, Arc::clone(&text), &parse_limits);
-            let match_out =
-                match_file_with_control(compiled_ref, &lowered.ast, fid, &match_limits, None, None);
+                parse_and_lower_file_with_limits(fid, language, Arc::clone(&text), &file_limits);
+            let match_out = match_file_with_control(
+                compiled_ref,
+                &lowered.ast,
+                fid,
+                &match_limits,
+                file_limits.deadline,
+                None,
+            );
 
             let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> = BTreeMap::new();
             for m in match_out.findings {
