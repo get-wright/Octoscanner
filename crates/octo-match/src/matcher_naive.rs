@@ -417,14 +417,17 @@ impl<'a> RuleMatcher<'a> {
             };
         }
 
-        let call_kinds_compatible = matches!(
+        let kinds_compatible = matches!(
             (pnode.kind, snode.kind),
             (
                 AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast,
                 AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast
+            ) | (
+                AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor,
+                AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
             )
         );
-        if (pnode.kind != snode.kind && !call_kinds_compatible) || pnode.detail != snode.detail {
+        if (pnode.kind != snode.kind && !kinds_compatible) || pnode.detail != snode.detail {
             return Vec::new();
         }
 

@@ -41,7 +41,13 @@ pub(crate) fn preprocess_and_lower_c(
     config: &PreprocConfig,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    let pp = preprocess_c(file_id, file_path, text, config);
+    let mut c_cfg = config.clone();
+    let user_set_cplusplus = c_cfg.defines.iter().any(|(k, _)| k == "__cplusplus")
+        || c_cfg.undefines.iter().any(|u| u == "__cplusplus");
+    if !user_set_cplusplus {
+        c_cfg.undefines.push("__cplusplus".to_string());
+    }
+    let pp = preprocess_c(file_id, file_path, text, &c_cfg);
     let mut lowered = parse_and_lower_c_buffer(
         file_id,
         pp.expanded,

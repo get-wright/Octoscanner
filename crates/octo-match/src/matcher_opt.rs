@@ -139,6 +139,14 @@ fn is_call_node(kind: AstNodeKind) -> bool {
     matches!(kind, AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast)
 }
 
+#[inline]
+fn is_decl_node(kind: AstNodeKind) -> bool {
+    matches!(
+        kind,
+        AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
+    )
+}
+
 impl FileIndex {
     fn build(
         ast: &NormalizedAst,
@@ -946,9 +954,9 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
-        if (pnode.kind != snode.kind && !(is_call_node(pnode.kind) && is_call_node(snode.kind)))
-            || pnode.detail != snode.detail
-        {
+        let compat = (is_call_node(pnode.kind) && is_call_node(snode.kind))
+            || (is_decl_node(pnode.kind) && is_decl_node(snode.kind));
+        if (pnode.kind != snode.kind && !compat) || pnode.detail != snode.detail {
             return;
         }
 

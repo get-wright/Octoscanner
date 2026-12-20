@@ -175,16 +175,16 @@ rules:
 #[test]
 fn rejects_unimplemented_language_tags_explicitly() {
     let tmp_file =
-        std::env::temp_dir().join(format!("octoscanner-cpp-{}.yaml", std::process::id()));
+        std::env::temp_dir().join(format!("octoscanner-rust-{}.yaml", std::process::id()));
     fs::write(
         &tmp_file,
         r#"
 rules:
-  - id: cpp-rule
-    languages: [cpp]
-    message: C++ rule not yet implemented
+  - id: rust-rule
+    languages: [rust]
+    message: Rust rule not supported in v1
     severity: WARNING
-    pattern: system($CMD)
+    pattern: foo($X)
 "#,
     )
     .unwrap();
@@ -199,11 +199,8 @@ rules:
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("E_UNSUPPORTED_OPERATOR"),
-        "stderr: {stderr}"
-    );
-    assert!(stderr.contains("cpp"), "stderr: {stderr}");
+    assert!(stderr.contains("E_RULE_SHAPE"), "stderr: {stderr}");
+    assert!(stderr.contains("rust"), "stderr: {stderr}");
 }
 
 #[test]

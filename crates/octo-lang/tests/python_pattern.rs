@@ -2,24 +2,23 @@ use octo_core::{LanguageId, PatternHoleKind, PatternLanguageHost};
 use octo_lang::LanguageRegistry;
 
 #[test]
-fn supports_python_go_and_c_today() {
+fn supports_all_four_v1_languages() {
     let host = LanguageRegistry::new();
     assert!(host.supports_language(LanguageId::Python));
     assert!(host.supports_language(LanguageId::Go));
     assert!(host.supports_language(LanguageId::C));
-    assert!(!host.supports_language(LanguageId::Cpp));
+    assert!(host.supports_language(LanguageId::Cpp));
 
     assert_eq!(host.grammar_abi_version(LanguageId::Python), 15);
     assert_eq!(host.grammar_abi_version(LanguageId::Go), 15);
     assert_eq!(host.grammar_abi_version(LanguageId::C), 15);
     assert_eq!(host.grammar_abi_version(LanguageId::Cpp), 14);
 
-    let err = host.parse_pattern(LanguageId::Cpp, "foo()").unwrap_err();
-    assert!(
-        err.message.contains("cpp"),
-        "expected language tag `cpp` in error: {}",
-        err.message
-    );
+    let parsed = host
+        .parse_pattern(LanguageId::Cpp, "std::system($CMD)")
+        .unwrap();
+    assert_eq!(parsed.language, LanguageId::Cpp);
+    assert_eq!(parsed.bound_metavars, vec!["$CMD".to_string()]);
 }
 
 #[test]

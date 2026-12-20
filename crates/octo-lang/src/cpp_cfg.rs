@@ -1,0 +1,2787 @@
+//! C++ `FileSymbols` side-table overlay and `NormalizedAst -> FunctionCfg` lowering
+//! (Public IR Seam #2 per ADR 0004).
+//!
+//! Models:
+//! - Namespaces (`namespace a::b { ... }`, anonymous `namespace { ... }`, `using namespace ...`, `using ns::f;`)
+//! - Classes & structs (inheritance bases, member fields, implicit `this` param 0 on methods/ctors/dtors,
+//!   out-of-line definitions `void Widget::run(...)`, member initializer lists `: cmd(s)`)
+//! - `AmbiguousDeclOrCtor` nodes (`Widget w(src);`) disambiguated against known project type names
+//! - RAII scope-exit destructors (`~T(&var)`) emitted in reverse LIFO order on block exit, `return`,
+//!   `break`, `continue`, and `throw`
+//! - `try` / `catch` control flow with catch parameter binding
+//! - Templates (one generic callable summary per template definition)
+//! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
+
+use octo_core::{
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallTarget, CallableId,
+    ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg, IlInstr,
+    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval, LvalOffset,
+    NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
+    Terminator,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
+
+/// Project-wide C++ class/type knowledge supplied before IL/CFG lowering to disambiguate
+/// `AmbiguousDeclOrCtor` (`Widget w(src);`) and gate RAII scope-exit destructor emission.
+#[derive(Clone, Debug, Default)]
+pub struct CppProjectTypes {
+    /// All known class/struct names (both short `Widget` and qualified `ns::Widget`).
+    pub class_names: FxHashSet<String>,
+    /// Class/struct names that actually declare a destructor `~T`.
+    pub dtor_classes: FxHashSet<String>,
+    /// Known member field names per class/struct name.
+    pub class_fields: FxHashMap<String, FxHashSet<String>>,
+    /// Known member method names per class/struct name (for implicit-`this` calls).
+    pub class_methods: FxHashMap<String, FxHashSet<String>>,
+    /// Direct base class names per class/struct name (for inherited fields/methods).
+    pub class_bases: FxHashMap<String, Vec<String>>,
+}
+
+impl CppProjectTypes {
+    /// Merges another [`CppProjectTypes`] table into `self`.
+    pub fn merge(&mut self, other: &CppProjectTypes) {
+        self.class_names.extend(other.class_names.iter().cloned());
+        self.dtor_classes.extend(other.dtor_classes.iter().cloned());
+        for (cls, fields) in &other.class_fields {
+            self.class_fields
+                .entry(cls.clone())
+                .or_default()
+                .extend(fields.iter().cloned());
+        }
+        for (cls, methods) in &other.class_methods {
+            self.class_methods
+                .entry(cls.clone())
+                .or_default()
+                .extend(methods.iter().cloned());
+        }
+        for (cls, bases) in &other.class_bases {
+            let entry = self.class_bases.entry(cls.clone()).or_default();
+            for b in bases {
+                if !entry.contains(b) {
+                    entry.push(b.clone());
+                }
+            }
+        }
+    }
+
+    pub fn is_known_class(&self, ty: &str) -> bool {
+        let norm_owned = normalize_cpp_type(ty);
+        let norm = strip_template_args(&norm_owned);
+        let base = strip_ptr(norm);
+        if self.class_names.contains(base) {
+            return true;
+        }
+        let short = short_cpp_name(base);
+        self.class_names.contains(short)
+    }
+
+    /// Resolves whether `ty` names a known class visible from `(ns_stack, using_namespaces)`
+    /// without blind global short-name matching across unrelated namespaces.
+    pub(crate) fn is_known_class_in_scope(
+        &self,
+        ty: &str,
+        ns_stack: &[String],
+        using_namespaces: &[String],
+    ) -> bool {
+        let norm_owned = normalize_cpp_type(ty);
+        let norm = strip_template_args(&norm_owned);
+        let base = strip_ptr(norm).trim_start_matches("::");
+        if base.contains("::") {
+            if self.class_names.contains(base) {
+                return true;
+            }
+            for i in (1..=ns_stack.len()).rev() {
+                let candidate = format!("{}::{base}", ns_stack[..i].join("::"));
+                if self.class_names.contains(&candidate) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Unqualified type name: enclosing namespaces (innermost -> outermost), `using namespace`, global.
+        for i in (1..=ns_stack.len()).rev() {
+            let candidate = format!("{}::{base}", ns_stack[..i].join("::"));
+            if self.class_names.contains(&candidate) {
+                return true;
+            }
+        }
+        for un in using_namespaces {
+            let candidate = format!("{un}::{base}");
+            if self.class_names.contains(&candidate) {
+                return true;
+            }
+        }
+        self.class_names.contains(base)
+    }
+
+    pub fn has_dtor(&self, ty: &str) -> bool {
+        let norm_owned = normalize_cpp_type(ty);
+        let norm = strip_template_args(&norm_owned);
+        let base = strip_ptr(norm);
+        if self.dtor_classes.contains(base) {
+            return true;
+        }
+        let short = short_cpp_name(base);
+        self.dtor_classes.contains(short)
+    }
+
+    pub fn fields_of(&self, class_name: &str) -> Option<&FxHashSet<String>> {
+        let norm = strip_template_args(class_name);
+        self.class_fields
+            .get(norm)
+            .or_else(|| self.class_fields.get(short_cpp_name(norm)))
+    }
+
+    /// Collects all known member methods of `class_name` including inherited base class methods.
+    pub(crate) fn methods_in_hierarchy(&self, class_name: &str) -> FxHashSet<String> {
+        let mut methods = FxHashSet::default();
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![strip_template_args(class_name).to_string()];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(ms) = self
+                .class_methods
+                .get(&cur)
+                .or_else(|| self.class_methods.get(short_cpp_name(&cur)))
+            {
+                methods.extend(ms.iter().cloned());
+            }
+            if let Some(bases) = self
+                .class_bases
+                .get(&cur)
+                .or_else(|| self.class_bases.get(short_cpp_name(&cur)))
+            {
+                for b in bases {
+                    stack.push(strip_template_args(b).to_string());
+                }
+            }
+        }
+        methods
+    }
+}
+
+/// Named output struct returned by [`CppCfgBuilder::finish`].
+struct BuiltCppCfg {
+    cfg: FunctionCfg,
+    call_arg_types: FxHashMap<IlNodeId, Vec<Option<String>>>,
+    call_receiver_types: FxHashMap<IlNodeId, String>,
+    call_kind: FxHashMap<IlNodeId, CppCallKind>,
+    local_using_ns: Vec<String>,
+    local_using_decls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CppCallableMeta {
+    pub namespace: String,
+    pub in_anon_namespace: bool,
+    pub class_name: Option<String>,
+    pub short_name: Option<String>,
+    pub param_types: Vec<String>,
+    pub is_method: bool,
+    pub is_ctor: bool,
+    pub is_dtor: bool,
+    pub is_virtual: bool,
+    pub is_override: bool,
+    pub is_template: bool,
+    pub is_static: bool,
+    pub using_namespaces: Vec<String>,
+    pub using_decls: Vec<String>,
+    pub call_arg_types: FxHashMap<IlNodeId, Vec<Option<String>>>,
+    pub call_receiver_types: FxHashMap<IlNodeId, String>,
+    pub call_kind: FxHashMap<IlNodeId, CppCallKind>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CppCallKind {
+    FreeOrQualified,
+    Method { is_this_or_arrow: bool },
+    Ctor,
+    Dtor,
+}
+
+/// Output of C++ CFG lowering including private callable metadata used by `cpp_index`.
+#[derive(Clone, Debug)]
+pub(crate) struct CppFileCfgs {
+    pub file_cfgs: FileCfgs,
+    pub callable_metas: Vec<CppCallableMeta>,
+}
+
+/// Extracts known C++ class/struct names, destructor-bearing classes, and field sets
+/// from a lowered C++ `NormalizedAst`.
+pub fn extract_cpp_known_types(ast: &NormalizedAst) -> CppProjectTypes {
+    let mut out = CppProjectTypes::default();
+    let ns_stack: Vec<String> = Vec::new();
+    let mut cur_ns = ns_stack;
+    collect_known_types_walk(ast, ast.root, &mut cur_ns, &mut out);
+    out
+}
+
+fn collect_known_types_walk(
+    ast: &NormalizedAst,
+    node_id: AstNodeId,
+    ns_stack: &mut Vec<String>,
+    out: &mut CppProjectTypes,
+) {
+    let node = ast.node(node_id);
+    if node.kind == AstNodeKind::Container
+        && node.detail == AstNodeDetail::Container(ContainerKind::Other)
+        && let Some((ns_name, body_id)) = as_namespace_def(ast, node_id)
+    {
+        let pushed = if let Some(n) = ns_name {
+            ns_stack.push(n);
+            true
+        } else {
+            false
+        };
+        collect_known_types_walk(ast, body_id, ns_stack, out);
+        if pushed {
+            ns_stack.pop();
+        }
+        return;
+    }
+
+    if node.kind == AstNodeKind::ClassDef {
+        if let Some(short) = extract_class_name(ast, node_id) {
+            let qual = join_ns(ns_stack, &short);
+            // Store qualified name (and bare short name when in the global namespace) so
+            // namespace-scoped type disambiguation avoids cross-namespace collisions.
+            out.class_names.insert(qual.clone());
+            if ns_stack.is_empty() {
+                out.class_names.insert(short.clone());
+            }
+
+            let mut bases = Vec::new();
+            for &kid in ast.child_ids(node_id) {
+                if ast.node(kid).kind == AstNodeKind::Container
+                    && ast.node(kid).detail == AstNodeDetail::Container(ContainerKind::Other)
+                    && ast.node_text(kid).trim_start().starts_with(':')
+                {
+                    for &bk in ast.child_ids(kid) {
+                        if is_cpp_name_node(ast, bk) {
+                            let bname = strip_template_args(ast.node_text(bk).trim()).to_string();
+                            if !bname.is_empty() {
+                                let full_base = if !ns_stack.is_empty() && !bname.contains("::") {
+                                    join_ns(ns_stack, &bname)
+                                } else {
+                                    bname
+                                };
+                                bases.push(full_base);
+                            }
+                        }
+                    }
+                }
+            }
+            if !bases.is_empty() {
+                out.class_bases.insert(qual.clone(), bases.clone());
+                if ns_stack.is_empty() {
+                    out.class_bases.insert(short.clone(), bases);
+                }
+            }
+
+            let fields = out.class_fields.entry(qual.clone()).or_default();
+            let mut methods = FxHashSet::default();
+            let mut has_dtor = false;
+            if let Some(body_id) = find_class_body(ast, node_id) {
+                for &member in ast.child_ids(body_id) {
+                    let mk = ast.node(member).kind;
+                    if mk == AstNodeKind::Container
+                        && ast.node(member).detail
+                            == AstNodeDetail::Container(ContainerKind::StructField)
+                    {
+                        // Field or method prototype.
+                        if is_member_dtor_decl(ast, member) {
+                            has_dtor = true;
+                        } else if is_member_method_proto(ast, member) {
+                            if let Some((Some(nm), _, _)) = find_func_def_header(ast, member) {
+                                methods
+                                    .insert(strip_template_args(short_cpp_name(&nm)).to_string());
+                            }
+                        } else if let Some(fname) = extract_field_decl_name(ast, member) {
+                            fields.insert(fname);
+                        }
+                    } else if mk == AstNodeKind::FunctionDef {
+                        if is_func_def_dtor(ast, member) {
+                            has_dtor = true;
+                        }
+                        if let Some((Some(nm), _, _)) = find_func_def_header(ast, member) {
+                            let sn = strip_template_args(short_cpp_name(&nm));
+                            if sn != short && !sn.starts_with('~') {
+                                methods.insert(sn.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let fields_copy = fields.clone();
+            out.class_fields
+                .entry(short.clone())
+                .or_default()
+                .extend(fields_copy);
+            if !methods.is_empty() {
+                out.class_methods
+                    .entry(qual.clone())
+                    .or_default()
+                    .extend(methods.iter().cloned());
+                out.class_methods
+                    .entry(short.clone())
+                    .or_default()
+                    .extend(methods);
+            }
+            if has_dtor {
+                out.dtor_classes.insert(qual);
+                if ns_stack.is_empty() {
+                    out.dtor_classes.insert(short);
+                }
+            }
+        }
+        // Recurse into class body for nested classes.
+        if let Some(body_id) = find_class_body(ast, node_id) {
+            for &kid in ast.child_ids(body_id) {
+                if ast.node(kid).kind == AstNodeKind::ClassDef
+                    || ast.node(kid).kind == AstNodeKind::Container
+                {
+                    collect_known_types_walk(ast, kid, ns_stack, out);
+                }
+            }
+        }
+        return;
+    }
+
+    // Check out-of-line destructor definitions (`Guard::~Guard() { ... }`).
+    if node.kind == AstNodeKind::FunctionDef
+        && let Some((full_name, _, _)) = find_func_def_header(ast, node_id)
+        && let Some(name) = full_name
+        && let Some((scope, fn_short)) = name.rsplit_once("::")
+        && fn_short.starts_with('~')
+    {
+        let cls = strip_template_args(scope);
+        let cls_short = short_cpp_name(cls);
+        out.dtor_classes.insert(cls.to_string());
+        out.dtor_classes.insert(cls_short.to_string());
+    }
+
+    for &kid in ast.child_ids(node_id) {
+        collect_known_types_walk(ast, kid, ns_stack, out);
+    }
+}
+
+/// Public entry point lowering a C++ `NormalizedAst` using only types discovered inside the file.
+pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
+    let local_types = extract_cpp_known_types(ast);
+    lower_cpp_file_with_types(ast, file_id, &local_types).file_cfgs
+}
+
+/// Internal entry point lowering a C++ `NormalizedAst` with project-wide known class/type names.
+#[allow(dead_code)]
+pub(crate) fn lower_cpp_file_to_cfgs_with_types(
+    ast: &NormalizedAst,
+    file_id: FileId,
+    project_types: &CppProjectTypes,
+) -> FileCfgs {
+    lower_cpp_file_with_types(ast, file_id, project_types).file_cfgs
+}
+
+/// Internal entry point returning both [`FileCfgs`] and private [`CppCallableMeta`]s.
+pub(crate) fn lower_cpp_file_with_types(
+    ast: &NormalizedAst,
+    file_id: FileId,
+    project_types: &CppProjectTypes,
+) -> CppFileCfgs {
+    let mut known_types = extract_cpp_known_types(ast);
+    known_types.merge(project_types);
+
+    let mut resolver = CppSymbolResolver::new(file_id, ast);
+    let mod_scope = resolver.push_scope(None, true, None);
+    let mut ctx = WalkCtx {
+        ns_stack: Vec::new(),
+        in_anon_ns: false,
+        using_namespaces: Vec::new(),
+        using_decls: Vec::new(),
+        global_var_types: FxHashMap::default(),
+        class_name: None,
+        is_template: false,
+        next_callable: 0,
+        cfgs: Vec::new(),
+        metas: Vec::new(),
+        incomplete: Vec::new(),
+    };
+
+    lower_scope_items(
+        ast,
+        ast.root,
+        file_id,
+        mod_scope,
+        &known_types,
+        &mut resolver,
+        &mut ctx,
+    );
+
+    CppFileCfgs {
+        file_cfgs: FileCfgs {
+            file: file_id,
+            symbols: resolver.symbols,
+            cfgs: ctx.cfgs,
+            incomplete: ctx.incomplete,
+        },
+        callable_metas: ctx.metas,
+    }
+}
+
+struct WalkCtx {
+    ns_stack: Vec<String>,
+    in_anon_ns: bool,
+    using_namespaces: Vec<String>,
+    using_decls: Vec<String>,
+    global_var_types: FxHashMap<String, String>,
+    class_name: Option<String>,
+    is_template: bool,
+    next_callable: u32,
+    cfgs: Vec<FunctionCfg>,
+    metas: Vec<CppCallableMeta>,
+    incomplete: Vec<IncompleteSiteKey>,
+}
+
+fn lower_scope_items<'a>(
+    ast: &'a NormalizedAst,
+    container_id: AstNodeId,
+    file_id: FileId,
+    parent_scope: ScopeId,
+    known_types: &CppProjectTypes,
+    resolver: &mut CppSymbolResolver<'a>,
+    ctx: &mut WalkCtx,
+) {
+    let saved_ns_len = ctx.using_namespaces.len();
+    let saved_decl_len = ctx.using_decls.len();
+    let kids = ast.child_ids(container_id).to_vec();
+
+    for kid in kids {
+        let node = ast.node(kid);
+        match node.kind {
+            AstNodeKind::Import => {
+                record_using_declaration(ast, kid, &mut ctx.using_namespaces, &mut ctx.using_decls);
+            }
+            AstNodeKind::Declaration => {
+                collect_global_decl(ast, kid, parent_scope, resolver, &mut ctx.global_var_types);
+            }
+            AstNodeKind::ClassDef => {
+                let prev_class = ctx.class_name.take();
+                let prev_tpl = ctx.is_template;
+                if let Some(short) = extract_class_name(ast, kid) {
+                    let qual = join_ns(&ctx.ns_stack, &short);
+                    ctx.class_name = Some(qual);
+                }
+                // Preserve `ctx.is_template` so methods/ctors declared inside a class template
+                // (`template<typename T> class Box { T get(T x) { ... } };`) stay generic templates.
+                if let Some(body) = find_class_body(ast, kid) {
+                    lower_scope_items(ast, body, file_id, parent_scope, known_types, resolver, ctx);
+                }
+                ctx.class_name = prev_class;
+                ctx.is_template = prev_tpl;
+            }
+            AstNodeKind::FunctionDef => {
+                lower_cpp_function(ast, file_id, kid, parent_scope, known_types, resolver, ctx);
+            }
+            AstNodeKind::Container
+                if node.detail == AstNodeDetail::Container(ContainerKind::Other) =>
+            {
+                if let Some((ns_name, body_id)) = as_namespace_def(ast, kid) {
+                    let prev_anon = ctx.in_anon_ns;
+                    let pushed = if let Some(n) = ns_name {
+                        ctx.ns_stack.push(n);
+                        true
+                    } else {
+                        ctx.in_anon_ns = true;
+                        false
+                    };
+                    lower_scope_items(
+                        ast,
+                        body_id,
+                        file_id,
+                        parent_scope,
+                        known_types,
+                        resolver,
+                        ctx,
+                    );
+                    if pushed {
+                        ctx.ns_stack.pop();
+                    }
+                    ctx.in_anon_ns = prev_anon;
+                } else if is_template_decl(ast, kid) {
+                    let prev_tpl = ctx.is_template;
+                    ctx.is_template = true;
+                    lower_scope_items(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
+                    ctx.is_template = prev_tpl;
+                } else if is_linkage_spec(ast, kid) {
+                    lower_scope_items(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
+                }
+            }
+            AstNodeKind::Opaque(code) => {
+                let origin = ast.origin_span(kid);
+                ctx.incomplete.push(IncompleteSiteKey::new(
+                    origin.file,
+                    origin.range,
+                    code,
+                    None,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    ctx.using_namespaces.truncate(saved_ns_len);
+    ctx.using_decls.truncate(saved_decl_len);
+}
+
+fn lower_cpp_function<'a>(
+    ast: &'a NormalizedAst,
+    file_id: FileId,
+    fn_id: AstNodeId,
+    mod_scope: ScopeId,
+    known_types: &CppProjectTypes,
+    resolver: &mut CppSymbolResolver<'a>,
+    ctx: &mut WalkCtx,
+) {
+    let callable = CallableId(ctx.next_callable);
+    ctx.next_callable += 1;
+
+    let fn_scope = resolver.push_scope(Some(mod_scope), false, Some(callable));
+    let kids = ast.child_ids(fn_id);
+
+    let mut raw_name: Option<String> = None;
+    let mut params_node: Option<AstNodeId> = None;
+    let mut body_node: Option<AstNodeId> = None;
+    let mut init_list_node: Option<AstNodeId> = None;
+    let mut return_type: Option<String> = None;
+    let mut is_static = false;
+    let mut is_virtual = false;
+    let mut is_override = false;
+
+    for &kid in kids {
+        let kn = ast.node(kid);
+        let text = ast.node_text(kid).trim();
+        match kn.kind {
+            AstNodeKind::Block => {
+                body_node = Some(kid);
+            }
+            AstNodeKind::Operator => match text {
+                "static" => is_static = true,
+                "virtual" => is_virtual = true,
+                "override" | "final" => is_override = true,
+                _ => {}
+            },
+            AstNodeKind::Container
+                if kn.detail == AstNodeDetail::Container(ContainerKind::Other)
+                    && text.starts_with(':') =>
+            {
+                // `field_initializer_list`: `: cmd(s), len(n)`
+                init_list_node = Some(kid);
+            }
+            _ => {
+                if let Some((nm, pnode, ovr)) = find_fn_declarator_cpp(ast, kid) {
+                    raw_name = nm;
+                    params_node = pnode;
+                    if ovr {
+                        is_override = true;
+                    }
+                } else if kn.kind == AstNodeKind::Identifier
+                    && raw_name.is_none()
+                    && return_type.is_none()
+                {
+                    return_type = Some(normalize_cpp_type(text));
+                }
+            }
+        }
+    }
+
+    // Determine namespace, class, short name, and whether this is a method/ctor/dtor.
+    let current_ns = ctx.ns_stack.join("::");
+    let mut class_name = ctx.class_name.clone();
+    let mut short_name = raw_name.clone();
+    let mut is_method = class_name.is_some() && !is_static;
+    let mut is_ctor = false;
+    let mut is_dtor = false;
+
+    if let Some(ref full) = raw_name
+        && let Some((scope, fn_short)) = full.rsplit_once("::")
+        && class_name.is_none()
+    {
+        let clean_scope = strip_template_args(scope);
+        let full_cls = if !current_ns.is_empty() && !clean_scope.contains("::") {
+            format!("{current_ns}::{clean_scope}")
+        } else {
+            clean_scope.to_string()
+        };
+        class_name = Some(full_cls);
+        short_name = Some(strip_template_args(fn_short).to_string());
+        is_method = true;
+    } else if let Some(ref s) = short_name {
+        short_name = Some(strip_template_args(s).to_string());
+    }
+
+    if let (Some(cls), Some(sn)) = (&class_name, &short_name) {
+        let cls_short = short_cpp_name(cls);
+        if sn == cls_short {
+            is_ctor = true;
+            is_method = true;
+        } else if sn.starts_with('~') && &sn[1..] == cls_short {
+            is_dtor = true;
+            is_method = true;
+        }
+    }
+
+    let cfg_name = match (&class_name, &short_name) {
+        (Some(cls), Some(sn)) => Some(format!("{cls}::{sn}")),
+        (None, Some(sn)) if !current_ns.is_empty() => Some(format!("{current_ns}::{sn}")),
+        (None, Some(sn)) => Some(sn.clone()),
+        _ => None,
+    };
+
+    // Build parameter list (with implicit `this` at param 0 for methods/ctors/dtors).
+    let mut param_syms = Vec::new();
+    let mut param_types = Vec::new();
+    let mut var_types: FxHashMap<SymbolId, String> = FxHashMap::default();
+    let mut this_sym = None;
+    let mut class_fields: FxHashSet<String> = FxHashSet::default();
+
+    if is_method {
+        let this_id = resolver.define_synthetic(fn_scope, "this", true);
+        param_syms.push(this_id);
+        let cls_ref = class_name.clone().unwrap_or_default();
+        var_types.insert(this_id, format!("{cls_ref}*"));
+        this_sym = Some(this_id);
+        if let Some(fields) = known_types.fields_of(&cls_ref) {
+            class_fields = fields.clone();
+        }
+    }
+
+    if let Some(pnode) = params_node {
+        for &p in ast.child_ids(pnode) {
+            if ast.node(p).kind == AstNodeKind::Parameter {
+                let p_ty = extract_param_type(ast, p);
+                let sym = if let Some(ident) = extract_declarator_ident(ast, p, true) {
+                    resolver.define_local(fn_scope, ident, true)
+                } else {
+                    resolver.define_synthetic(fn_scope, "_arg", true)
+                };
+                if let Some(ref ty) = p_ty {
+                    var_types.insert(sym, ty.clone());
+                }
+                param_types.push(p_ty.unwrap_or_default());
+                param_syms.push(sym);
+            }
+        }
+    }
+
+    resolver
+        .symbols
+        .callable_params
+        .insert(callable, param_syms.clone());
+
+    let class_methods = class_name
+        .as_deref()
+        .map(|cls| known_types.methods_in_hierarchy(cls))
+        .unwrap_or_default();
+
+    let mut builder = CppCfgBuilder::new(
+        CppCfgInit {
+            ast,
+            file_id,
+            callable,
+            name: cfg_name,
+            origin: ast.origin_span(fn_id),
+            origin_ast: Some(fn_id),
+            params: param_syms,
+            cur_scope: fn_scope,
+            this_sym,
+            class_name: class_name.clone(),
+            class_fields,
+            class_methods,
+            ns_stack: &ctx.ns_stack,
+            base_using_ns: &ctx.using_namespaces,
+            var_types,
+            global_var_types: &ctx.global_var_types,
+            known_types,
+        },
+        resolver,
+        &mut ctx.incomplete,
+    );
+
+    // Lower constructor member initializer list (`: cmd(s), len(n)`) as `this->field = expr;`.
+    if is_ctor && let Some(ilist) = init_list_node {
+        builder.lower_member_initializers(ilist);
+    }
+
+    if let Some(body) = body_node {
+        builder.lower_block_stmts(ast.child_ids(body), true);
+    }
+
+    let built = builder.finish();
+
+    let mut using_namespaces = ctx.using_namespaces.clone();
+    using_namespaces.extend(built.local_using_ns);
+    let mut using_decls = ctx.using_decls.clone();
+    using_decls.extend(built.local_using_decls);
+
+    ctx.metas.push(CppCallableMeta {
+        namespace: current_ns,
+        in_anon_namespace: ctx.in_anon_ns,
+        class_name,
+        short_name,
+        param_types,
+        is_method,
+        is_ctor,
+        is_dtor,
+        is_virtual,
+        is_override,
+        is_template: ctx.is_template,
+        is_static,
+        using_namespaces,
+        using_decls,
+        call_arg_types: built.call_arg_types,
+        call_receiver_types: built.call_receiver_types,
+        call_kind: built.call_kind,
+    });
+    ctx.cfgs.push(built.cfg);
+}
+
+// =============================================================================
+// Symbol resolver
+// =============================================================================
+
+struct CppSymbolResolver<'a> {
+    ast: &'a NormalizedAst,
+    symbols: FileSymbols,
+    scope_bindings: Vec<FxHashMap<String, SymbolId>>,
+    next_sym: u32,
+}
+
+impl<'a> CppSymbolResolver<'a> {
+    fn new(file: FileId, ast: &'a NormalizedAst) -> Self {
+        Self {
+            ast,
+            symbols: FileSymbols {
+                file,
+                ..FileSymbols::default()
+            },
+            scope_bindings: Vec::new(),
+            next_sym: 0,
+        }
+    }
+
+    fn push_scope(
+        &mut self,
+        parent: Option<ScopeId>,
+        is_module: bool,
+        callable: Option<CallableId>,
+    ) -> ScopeId {
+        let id = ScopeId(self.symbols.scopes.len() as u32);
+        self.symbols.scopes.push(ScopeInfo {
+            id,
+            parent,
+            is_module,
+            callable,
+        });
+        self.scope_bindings.push(FxHashMap::default());
+        id
+    }
+
+    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId, is_param: bool) -> SymbolId {
+        let name = self.ast.node_text(ident_node).to_string();
+        let is_global = self.symbols.scopes[scope.0 as usize].is_module;
+        let sym = SymbolId(self.next_sym);
+        self.next_sym += 1;
+        self.symbols.symbols.push(SymbolInfo {
+            id: sym,
+            name: name.clone(),
+            scope,
+            is_param,
+            is_global,
+            def_span: self.ast.node(ident_node).span,
+        });
+        self.scope_bindings[scope.0 as usize].insert(name, sym);
+        self.symbols.node_symbols.insert(ident_node, sym);
+        sym
+    }
+
+    fn define_synthetic(&mut self, scope: ScopeId, name: &str, is_param: bool) -> SymbolId {
+        let is_global = self.symbols.scopes[scope.0 as usize].is_module;
+        let sym = SymbolId(self.next_sym);
+        self.next_sym += 1;
+        self.symbols.symbols.push(SymbolInfo {
+            id: sym,
+            name: name.to_string(),
+            scope,
+            is_param,
+            is_global,
+            def_span: octo_core::ByteSpan::new(0, 0),
+        });
+        self.scope_bindings[scope.0 as usize].insert(name.to_string(), sym);
+        sym
+    }
+
+    fn lookup(&self, start_scope: ScopeId, name: &str) -> Option<SymbolId> {
+        let mut cur = Some(start_scope);
+        while let Some(s) = cur {
+            if let Some(&sym) = self.scope_bindings[s.0 as usize].get(name) {
+                return Some(sym);
+            }
+            cur = self.symbols.scopes[s.0 as usize].parent;
+        }
+        None
+    }
+
+    fn resolve_use(&mut self, scope: ScopeId, ident_node: AstNodeId) -> Option<SymbolId> {
+        let name = self.ast.node_text(ident_node);
+        if let Some(sym) = self.lookup(scope, name) {
+            self.symbols.node_symbols.insert(ident_node, sym);
+            return Some(sym);
+        }
+        None
+    }
+}
+
+// =============================================================================
+// CFG Builder
+// =============================================================================
+
+struct LoopTarget {
+    continue_bb: BasicBlockId,
+    break_bb: BasicBlockId,
+    raii_depth: usize,
+}
+
+struct TryTarget {
+    catch_bbs: Vec<BasicBlockId>,
+    raii_depth: usize,
+}
+
+struct CppCfgInit<'a, 't> {
+    ast: &'a NormalizedAst,
+    file_id: FileId,
+    callable: CallableId,
+    name: Option<String>,
+    origin: OriginSpan,
+    origin_ast: Option<AstNodeId>,
+    params: Vec<SymbolId>,
+    cur_scope: ScopeId,
+    this_sym: Option<SymbolId>,
+    class_name: Option<String>,
+    class_fields: FxHashSet<String>,
+    class_methods: FxHashSet<String>,
+    ns_stack: &'t [String],
+    base_using_ns: &'t [String],
+    var_types: FxHashMap<SymbolId, String>,
+    global_var_types: &'t FxHashMap<String, String>,
+    known_types: &'t CppProjectTypes,
+}
+
+struct CppCfgBuilder<'a, 'r, 'i, 't> {
+    ast: &'a NormalizedAst,
+    file_id: FileId,
+    callable: CallableId,
+    name: Option<String>,
+    origin: OriginSpan,
+    origin_ast: Option<AstNodeId>,
+    params: Vec<SymbolId>,
+    cur_scope: ScopeId,
+    this_sym: Option<SymbolId>,
+    class_name: Option<String>,
+    class_fields: FxHashSet<String>,
+    class_methods: FxHashSet<String>,
+    ns_stack: &'t [String],
+    base_using_ns: &'t [String],
+    var_types: FxHashMap<SymbolId, String>,
+    global_var_types: &'t FxHashMap<String, String>,
+    known_types: &'t CppProjectTypes,
+    resolver: &'r mut CppSymbolResolver<'a>,
+    incomplete: &'i mut Vec<IncompleteSiteKey>,
+
+    blocks: Vec<BasicBlock>,
+    edges: Vec<(BasicBlockId, BasicBlockId, EdgeKind)>,
+    terminated: Vec<bool>,
+    cur_bb: BasicBlockId,
+    next_instr: u32,
+    next_temp: u32,
+
+    /// Stack of lexical scopes holding `(local_var, class_type)` for LIFO RAII destructors.
+    raii_scopes: Vec<Vec<(SymbolId, String)>>,
+    loop_stack: Vec<LoopTarget>,
+    try_stack: Vec<TryTarget>,
+    labels: BTreeMap<String, BasicBlockId>,
+    pending_gotos: Vec<(BasicBlockId, String, OriginSpan)>,
+
+    call_arg_types: FxHashMap<IlNodeId, Vec<Option<String>>>,
+    call_receiver_types: FxHashMap<IlNodeId, String>,
+    call_kind: FxHashMap<IlNodeId, CppCallKind>,
+    local_using_ns: Vec<String>,
+    local_using_decls: Vec<String>,
+}
+
+impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
+    fn new(
+        init: CppCfgInit<'a, 't>,
+        resolver: &'r mut CppSymbolResolver<'a>,
+        incomplete: &'i mut Vec<IncompleteSiteKey>,
+    ) -> Self {
+        let entry = BasicBlock {
+            id: BasicBlockId(0),
+            instrs: Vec::new(),
+            terminator: Terminator::Unreachable,
+        };
+        Self {
+            ast: init.ast,
+            file_id: init.file_id,
+            callable: init.callable,
+            name: init.name,
+            origin: init.origin,
+            origin_ast: init.origin_ast,
+            params: init.params,
+            cur_scope: init.cur_scope,
+            this_sym: init.this_sym,
+            class_name: init.class_name,
+            class_fields: init.class_fields,
+            class_methods: init.class_methods,
+            ns_stack: init.ns_stack,
+            base_using_ns: init.base_using_ns,
+            var_types: init.var_types,
+            global_var_types: init.global_var_types,
+            known_types: init.known_types,
+            resolver,
+            incomplete,
+            blocks: vec![entry],
+            edges: Vec::new(),
+            terminated: vec![false],
+            cur_bb: BasicBlockId(0),
+            next_instr: 0,
+            next_temp: 0,
+            raii_scopes: Vec::new(),
+            loop_stack: Vec::new(),
+            try_stack: Vec::new(),
+            labels: BTreeMap::new(),
+            pending_gotos: Vec::new(),
+            call_arg_types: FxHashMap::default(),
+            call_receiver_types: FxHashMap::default(),
+            call_kind: FxHashMap::default(),
+            local_using_ns: Vec::new(),
+            local_using_decls: Vec::new(),
+        }
+    }
+
+    fn new_block(&mut self) -> BasicBlockId {
+        let id = BasicBlockId(self.blocks.len() as u32);
+        self.blocks.push(BasicBlock {
+            id,
+            instrs: Vec::new(),
+            terminator: Terminator::Unreachable,
+        });
+        self.terminated.push(false);
+        id
+    }
+
+    fn fresh_temp(&mut self) -> TempId {
+        let id = TempId(self.next_temp);
+        self.next_temp += 1;
+        id
+    }
+
+    fn push_instr(
+        &mut self,
+        origin_ast: Option<AstNodeId>,
+        origin: OriginSpan,
+        kind: IlInstrKind,
+    ) -> IlNodeId {
+        self.push_instr_flags(origin_ast, origin, true, false, kind)
+    }
+
+    fn push_instr_flags(
+        &mut self,
+        origin_ast: Option<AstNodeId>,
+        origin: OriginSpan,
+        is_statement_step: bool,
+        is_synthetic: bool,
+        kind: IlInstrKind,
+    ) -> IlNodeId {
+        let id = IlNodeId(self.next_instr);
+        self.next_instr += 1;
+        self.blocks[self.cur_bb.0 as usize].instrs.push(IlInstr {
+            id,
+            origin_ast,
+            origin,
+            is_statement_step,
+            is_synthetic,
+            kind,
+        });
+        id
+    }
+
+    #[inline]
+    fn bb_is_terminated(&self, bb: BasicBlockId) -> bool {
+        self.terminated[bb.0 as usize]
+    }
+
+    fn emit_jump(&mut self, target: BasicBlockId, kind: EdgeKind) {
+        let idx = self.cur_bb.0 as usize;
+        if !self.terminated[idx] {
+            self.blocks[idx].terminator = Terminator::Goto(target);
+            self.edges.push((self.cur_bb, target, kind));
+            self.terminated[idx] = true;
+        }
+    }
+
+    fn emit_branch(&mut self, cond: Rval, then_bb: BasicBlockId, else_bb: BasicBlockId) {
+        let idx = self.cur_bb.0 as usize;
+        if !self.terminated[idx] {
+            self.blocks[idx].terminator = Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            };
+            self.edges
+                .push((self.cur_bb, then_bb, EdgeKind::BranchTrue));
+            self.edges
+                .push((self.cur_bb, else_bb, EdgeKind::BranchFalse));
+            self.terminated[idx] = true;
+        }
+    }
+
+    fn emit_return(&mut self, val: Option<Rval>) {
+        let idx = self.cur_bb.0 as usize;
+        if !self.terminated[idx] {
+            self.blocks[idx].terminator = Terminator::Return(val);
+            self.terminated[idx] = true;
+        }
+    }
+
+    fn emit_unreachable(&mut self) {
+        let idx = self.cur_bb.0 as usize;
+        self.blocks[idx].terminator = Terminator::Unreachable;
+        self.terminated[idx] = true;
+    }
+
+    fn emit_dtor_calls_down_to(&mut self, target_depth: usize, origin: OriginSpan) {
+        // Collect variables in reverse LIFO order across active scopes down to `target_depth`.
+        let mut to_destroy: Vec<(SymbolId, String)> = Vec::new();
+        for scope in self.raii_scopes.iter().skip(target_depth).rev() {
+            for item in scope.iter().rev() {
+                to_destroy.push(item.clone());
+            }
+        }
+        for (sym, cls_ty) in to_destroy {
+            let short = short_cpp_name(&cls_ty);
+            let dtor_name = format!("{cls_ty}::~{short}");
+            let recv_lv = Lval::local(sym, None, origin);
+            let recv_rv = Rval::new(None, origin, RvalKind::Var(recv_lv));
+            let instr_id = self.push_instr_flags(
+                None,
+                origin,
+                false,
+                true,
+                IlInstrKind::Call {
+                    dst: None,
+                    callee: CallTarget::Direct {
+                        name: dtor_name,
+                        origin_ast: None,
+                        origin,
+                    },
+                    receiver: Some(recv_rv),
+                    args: Vec::new(),
+                    kwargs: Vec::new(),
+                },
+            );
+            self.call_receiver_types.insert(instr_id, cls_ty);
+            self.call_kind.insert(instr_id, CppCallKind::Dtor);
+        }
+    }
+
+    fn lower_member_initializers(&mut self, init_list_id: AstNodeId) {
+        let Some(this_sym) = self.this_sym else {
+            return;
+        };
+        let kids = self.ast.child_ids(init_list_id).to_vec();
+        for init in kids {
+            let ik = self.ast.child_ids(init).to_vec();
+            if ik.len() < 2 {
+                continue;
+            }
+            let field_name = self.ast.node_text(ik[0]).trim().to_string();
+            let val_rv = self.lower_expr(ik[1]);
+            let origin = self.ast.origin_span(init);
+            let mut lv = Lval::local(this_sym, Some(ik[0]), origin);
+            lv.offsets.push(LvalOffset::Field(field_name));
+            self.push_instr(
+                Some(init),
+                origin,
+                IlInstrKind::Assign {
+                    dst: lv,
+                    src: val_rv,
+                },
+            );
+        }
+    }
+
+    fn lower_block_stmts(&mut self, stmts: &[AstNodeId], push_scope: bool) {
+        let prev_scope = self.cur_scope;
+        let saved_depth = self.raii_scopes.len();
+        if push_scope {
+            self.cur_scope = self
+                .resolver
+                .push_scope(Some(prev_scope), false, Some(self.callable));
+            self.raii_scopes.push(Vec::new());
+        }
+        for &stmt in stmts {
+            if self.bb_is_terminated(self.cur_bb) {
+                // Still allow labeled statements inside dead code to become reachable via goto.
+                if self.ast.node(stmt).kind == AstNodeKind::Label {
+                    self.lower_stmt(stmt);
+                }
+                continue;
+            }
+            self.lower_stmt(stmt);
+        }
+        if push_scope {
+            if !self.bb_is_terminated(self.cur_bb) {
+                self.emit_dtor_calls_down_to(saved_depth, self.origin);
+            }
+            self.raii_scopes.pop();
+            self.cur_scope = prev_scope;
+        }
+    }
+
+    fn lower_stmt(&mut self, id: AstNodeId) {
+        let node = self.ast.node(id);
+        let origin = self.ast.origin_span(id);
+
+        match node.kind {
+            AstNodeKind::Block => {
+                let stmts = self.ast.child_ids(id).to_vec();
+                self.lower_block_stmts(&stmts, true);
+            }
+            AstNodeKind::ExprStmt => {
+                let kids = self.ast.child_ids(id).to_vec();
+                for k in kids {
+                    self.lower_expr(k);
+                }
+            }
+            AstNodeKind::Assign | AstNodeKind::AugAssign => {
+                self.lower_assign_expr(id);
+            }
+            AstNodeKind::AmbiguousDeclOrCtor => {
+                self.lower_ambiguous_decl_or_ctor(id);
+            }
+            AstNodeKind::Declaration => {
+                self.lower_declaration(id);
+            }
+            AstNodeKind::Return => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let val = kids.first().map(|&k| self.lower_expr(k));
+                // Save return value in a temp before running RAII destructors so destructors
+                // cannot interfere with the returned expression's evaluation order.
+                let ret_val = val.map(|rv| {
+                    let t = self.fresh_temp();
+                    let lv = Lval::temp(t, Some(id), origin);
+                    self.push_instr(
+                        Some(id),
+                        origin,
+                        IlInstrKind::Assign {
+                            dst: lv.clone(),
+                            src: rv,
+                        },
+                    );
+                    Rval::new(Some(id), origin, RvalKind::Var(lv))
+                });
+                self.emit_dtor_calls_down_to(0, origin);
+                self.emit_return(ret_val);
+            }
+            AstNodeKind::Raise => {
+                // C++ `throw expr;`
+                let kids = self.ast.child_ids(id).to_vec();
+                if let Some(&k) = kids.first() {
+                    let _ = self.lower_expr(k);
+                }
+                if let Some(try_tgt) = self.try_stack.last() {
+                    let depth = try_tgt.raii_depth;
+                    let first_catch = try_tgt.catch_bbs.first().copied();
+                    self.emit_dtor_calls_down_to(depth, origin);
+                    if let Some(cbb) = first_catch {
+                        self.emit_jump(cbb, EdgeKind::Exception);
+                    } else {
+                        self.emit_unreachable();
+                    }
+                } else {
+                    self.emit_dtor_calls_down_to(0, origin);
+                    self.emit_return(None);
+                }
+            }
+            AstNodeKind::Try => {
+                self.lower_try_catch(id);
+            }
+            AstNodeKind::If => {
+                self.lower_if(id);
+            }
+            AstNodeKind::Loop => {
+                self.lower_loop(id);
+            }
+            AstNodeKind::Switch => {
+                self.lower_switch(id);
+            }
+            AstNodeKind::ControlJump => match node.detail {
+                AstNodeDetail::Jump(JumpKind::Break) => {
+                    if let Some(lt) = self.loop_stack.last() {
+                        let depth = lt.raii_depth;
+                        let target = lt.break_bb;
+                        self.emit_dtor_calls_down_to(depth, origin);
+                        self.emit_jump(target, EdgeKind::Normal);
+                    }
+                }
+                AstNodeDetail::Jump(JumpKind::Continue) => {
+                    if let Some(lt) = self.loop_stack.last() {
+                        let depth = lt.raii_depth;
+                        let target = lt.continue_bb;
+                        self.emit_dtor_calls_down_to(depth, origin);
+                        self.emit_jump(target, EdgeKind::BackEdge);
+                    }
+                }
+                _ => {}
+            },
+            AstNodeKind::Label => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if let Some(&lbl_node) = kids.first() {
+                    let lbl_name = self.ast.node_text(lbl_node).trim().to_string();
+                    let bb = self.new_block();
+                    if !self.bb_is_terminated(self.cur_bb) {
+                        self.emit_jump(bb, EdgeKind::Normal);
+                    }
+                    self.cur_bb = bb;
+                    self.labels.insert(lbl_name, bb);
+                    for &rest in &kids[1..] {
+                        self.lower_stmt(rest);
+                    }
+                }
+            }
+            AstNodeKind::Goto => {
+                if let Some(&lbl_node) = self.ast.child_ids(id).first() {
+                    let lbl_name = self.ast.node_text(lbl_node).trim().to_string();
+                    let from_bb = self.cur_bb;
+                    self.pending_gotos.push((from_bb, lbl_name, origin));
+                    self.emit_unreachable();
+                }
+            }
+            AstNodeKind::Delete => {
+                for &k in self.ast.child_ids(id).to_vec().iter() {
+                    let _ = self.lower_expr(k);
+                }
+            }
+            AstNodeKind::Opaque(code) => {
+                self.incomplete.push(IncompleteSiteKey::new(
+                    origin.file,
+                    origin.range,
+                    code,
+                    None,
+                ));
+                self.push_instr(
+                    Some(id),
+                    origin,
+                    IlInstrKind::Opaque {
+                        code,
+                        inputs: Vec::new(),
+                        dst: None,
+                    },
+                );
+            }
+            AstNodeKind::Lambda => {
+                self.incomplete.push(IncompleteSiteKey::new(
+                    origin.file,
+                    origin.range,
+                    IncompleteCode::UnsupportedLanguageConstruct,
+                    None,
+                ));
+                self.push_instr(
+                    Some(id),
+                    origin,
+                    IlInstrKind::Opaque {
+                        code: IncompleteCode::UnsupportedLanguageConstruct,
+                        inputs: Vec::new(),
+                        dst: None,
+                    },
+                );
+            }
+            AstNodeKind::Import => {
+                record_using_declaration(
+                    self.ast,
+                    id,
+                    &mut self.local_using_ns,
+                    &mut self.local_using_decls,
+                );
+            }
+            _ => {
+                let _ = self.lower_expr(id);
+            }
+        }
+
+        // Inside an active `try` block, split a conservative exception edge after each
+        // non-block statement so taint assigned BEFORE a throwing call reaches `catch`.
+        if !matches!(
+            node.kind,
+            AstNodeKind::Block | AstNodeKind::Try | AstNodeKind::Import | AstNodeKind::Label
+        ) && !self.bb_is_terminated(self.cur_bb)
+            && let Some(first_catch) = self
+                .try_stack
+                .last()
+                .and_then(|t| t.catch_bbs.first().copied())
+        {
+            let next_bb = self.new_block();
+            self.emit_branch(
+                Rval::new(None, origin, RvalKind::Literal),
+                next_bb,
+                first_catch,
+            );
+            self.cur_bb = next_bb;
+        }
+    }
+
+    fn lower_try_catch(&mut self, try_id: AstNodeId) {
+        let kids = self.ast.child_ids(try_id).to_vec();
+        let mut try_body = None;
+        let mut catches = Vec::new();
+        for k in kids {
+            match self.ast.node(k).kind {
+                AstNodeKind::Block => try_body = Some(k),
+                AstNodeKind::Except => catches.push(k),
+                _ => {}
+            }
+        }
+
+        let after_bb = self.new_block();
+        let catch_bbs: Vec<BasicBlockId> = catches.iter().map(|_| self.new_block()).collect();
+
+        // Conservative exception edge from try entry to every catch handler.
+        if !catch_bbs.is_empty() {
+            let try_bb = self.new_block();
+            self.emit_branch(
+                Rval::new(None, self.ast.origin_span(try_id), RvalKind::Literal),
+                try_bb,
+                catch_bbs[0],
+            );
+            self.cur_bb = try_bb;
+        }
+
+        self.try_stack.push(TryTarget {
+            catch_bbs: catch_bbs.clone(),
+            raii_depth: self.raii_scopes.len(),
+        });
+        if let Some(body) = try_body {
+            self.lower_block_stmts(self.ast.child_ids(body), true);
+        }
+        self.try_stack.pop();
+
+        if !self.bb_is_terminated(self.cur_bb) {
+            self.emit_jump(after_bb, EdgeKind::Normal);
+        }
+
+        // Chain catch handlers so multiple catch clauses remain conservatively reachable.
+        for (idx, (&catch_id, &cbb)) in catches.iter().zip(catch_bbs.iter()).enumerate() {
+            self.cur_bb = cbb;
+            let prev_scope = self.cur_scope;
+            let saved_depth = self.raii_scopes.len();
+            self.cur_scope = self
+                .resolver
+                .push_scope(Some(prev_scope), false, Some(self.callable));
+            self.raii_scopes.push(Vec::new());
+
+            let ck = self.ast.child_ids(catch_id).to_vec();
+            let mut cbody = None;
+            for k in ck {
+                match self.ast.node(k).kind {
+                    AstNodeKind::Parameters => {
+                        for &p in self.ast.child_ids(k) {
+                            if self.ast.node(p).kind == AstNodeKind::Parameter
+                                && let Some(ident) = extract_declarator_ident(self.ast, p, true)
+                            {
+                                let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                                if let Some(ty) = extract_param_type(self.ast, p) {
+                                    self.var_types.insert(sym, ty);
+                                }
+                            }
+                        }
+                    }
+                    AstNodeKind::Block => cbody = Some(k),
+                    _ => {}
+                }
+            }
+            if let Some(next_cbb) = catch_bbs.get(idx + 1).copied() {
+                let body_bb = self.new_block();
+                self.emit_branch(
+                    Rval::new(None, self.ast.origin_span(catch_id), RvalKind::Literal),
+                    body_bb,
+                    next_cbb,
+                );
+                self.cur_bb = body_bb;
+            }
+            if let Some(body) = cbody {
+                self.lower_block_stmts(self.ast.child_ids(body), false);
+            }
+            if !self.bb_is_terminated(self.cur_bb) {
+                self.emit_dtor_calls_down_to(saved_depth, self.ast.origin_span(catch_id));
+                self.emit_jump(after_bb, EdgeKind::Normal);
+            }
+            self.raii_scopes.pop();
+            self.cur_scope = prev_scope;
+        }
+
+        self.cur_bb = after_bb;
+    }
+
+    fn lower_if(&mut self, if_id: AstNodeId) {
+        let kids = self.ast.child_ids(if_id).to_vec();
+        if kids.len() < 2 {
+            return;
+        }
+        let cond_rv = self.lower_expr(kids[0]);
+        let then_bb = self.new_block();
+        let has_else = kids.len() >= 3;
+        let else_bb = self.new_block();
+        let join_bb = if has_else { self.new_block() } else { else_bb };
+
+        self.emit_branch(cond_rv, then_bb, else_bb);
+
+        self.cur_bb = then_bb;
+        self.lower_stmt(kids[1]);
+        if !self.bb_is_terminated(self.cur_bb) {
+            self.emit_jump(join_bb, EdgeKind::Normal);
+        }
+
+        if has_else {
+            self.cur_bb = else_bb;
+            let else_node = kids[2];
+            if self.ast.node(else_node).kind == AstNodeKind::Else {
+                for &ek in self.ast.child_ids(else_node).to_vec().iter() {
+                    self.lower_stmt(ek);
+                }
+            } else {
+                self.lower_stmt(else_node);
+            }
+            if !self.bb_is_terminated(self.cur_bb) {
+                self.emit_jump(join_bb, EdgeKind::Normal);
+            }
+        }
+
+        self.cur_bb = join_bb;
+    }
+
+    fn lower_loop(&mut self, loop_id: AstNodeId) {
+        let detail = self.ast.node(loop_id).detail;
+        let kids = self.ast.child_ids(loop_id).to_vec();
+        let saved_depth = self.raii_scopes.len();
+
+        match detail {
+            AstNodeDetail::Loop(LoopKind::While) if kids.len() >= 2 => {
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.emit_jump(cond_bb, EdgeKind::Normal);
+
+                self.cur_bb = cond_bb;
+                let cond_rv = self.lower_expr(kids[0]);
+                self.emit_branch(cond_rv, body_bb, exit_bb);
+
+                self.loop_stack.push(LoopTarget {
+                    continue_bb: cond_bb,
+                    break_bb: exit_bb,
+                    raii_depth: saved_depth,
+                });
+                self.cur_bb = body_bb;
+                self.lower_stmt(kids[1]);
+                if !self.bb_is_terminated(self.cur_bb) {
+                    self.emit_jump(cond_bb, EdgeKind::BackEdge);
+                }
+                self.loop_stack.pop();
+                self.cur_bb = exit_bb;
+            }
+            AstNodeDetail::Loop(LoopKind::DoWhile) if kids.len() >= 2 => {
+                let body_bb = self.new_block();
+                let cond_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.emit_jump(body_bb, EdgeKind::Normal);
+
+                self.loop_stack.push(LoopTarget {
+                    continue_bb: cond_bb,
+                    break_bb: exit_bb,
+                    raii_depth: saved_depth,
+                });
+                self.cur_bb = body_bb;
+                self.lower_stmt(kids[0]);
+                if !self.bb_is_terminated(self.cur_bb) {
+                    self.emit_jump(cond_bb, EdgeKind::Normal);
+                }
+                self.loop_stack.pop();
+
+                self.cur_bb = cond_bb;
+                let cond_rv = self.lower_expr(kids[1]);
+                self.emit_branch(cond_rv, body_bb, exit_bb);
+                self.cur_bb = exit_bb;
+            }
+            AstNodeDetail::Loop(LoopKind::For) if kids.len() == 4 => {
+                // Standard 4-slot C/C++ `for (init; cond; update) body`.
+                if self.ast.node(kids[0]).kind != AstNodeKind::ControlJump {
+                    self.lower_stmt(kids[0]);
+                }
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let upd_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.emit_jump(cond_bb, EdgeKind::Normal);
+
+                self.cur_bb = cond_bb;
+                if self.ast.node(kids[1]).kind != AstNodeKind::ControlJump {
+                    let cond_rv = self.lower_expr(kids[1]);
+                    self.emit_branch(cond_rv, body_bb, exit_bb);
+                } else {
+                    self.emit_jump(body_bb, EdgeKind::Normal);
+                }
+
+                self.loop_stack.push(LoopTarget {
+                    continue_bb: upd_bb,
+                    break_bb: exit_bb,
+                    raii_depth: saved_depth,
+                });
+                self.cur_bb = body_bb;
+                if self.ast.node(kids[3]).kind != AstNodeKind::ControlJump {
+                    self.lower_stmt(kids[3]);
+                }
+                if !self.bb_is_terminated(self.cur_bb) {
+                    self.emit_jump(upd_bb, EdgeKind::Normal);
+                }
+                self.loop_stack.pop();
+
+                self.cur_bb = upd_bb;
+                if self.ast.node(kids[2]).kind != AstNodeKind::ControlJump {
+                    let _ = self.lower_expr(kids[2]);
+                }
+                self.emit_jump(cond_bb, EdgeKind::BackEdge);
+                self.cur_bb = exit_bb;
+            }
+            _ => {
+                // Range-for (`for (auto &x : container) body`).
+                if kids.len() >= 3 {
+                    let body_id = kids[kids.len() - 1];
+                    let right_id = kids[kids.len() - 2];
+                    let decl_id = kids[kids.len() - 3];
+                    let right_rv = self.lower_expr(right_id);
+                    let cond_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let exit_bb = self.new_block();
+                    self.emit_jump(cond_bb, EdgeKind::Normal);
+                    self.cur_bb = cond_bb;
+                    self.emit_branch(
+                        Rval::new(None, self.ast.origin_span(loop_id), RvalKind::Literal),
+                        body_bb,
+                        exit_bb,
+                    );
+                    self.loop_stack.push(LoopTarget {
+                        continue_bb: cond_bb,
+                        break_bb: exit_bb,
+                        raii_depth: saved_depth,
+                    });
+                    self.cur_bb = body_bb;
+                    if let Some(ident) = extract_declarator_ident(self.ast, decl_id, false) {
+                        let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                        let elem_lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
+                        self.push_instr(
+                            Some(loop_id),
+                            self.ast.origin_span(loop_id),
+                            IlInstrKind::Assign {
+                                dst: elem_lv,
+                                src: right_rv,
+                            },
+                        );
+                    }
+                    self.lower_stmt(body_id);
+                    if !self.bb_is_terminated(self.cur_bb) {
+                        self.emit_jump(cond_bb, EdgeKind::BackEdge);
+                    }
+                    self.loop_stack.pop();
+                    self.cur_bb = exit_bb;
+                }
+            }
+        }
+    }
+
+    fn lower_switch(&mut self, sw_id: AstNodeId) {
+        let kids = self.ast.child_ids(sw_id).to_vec();
+        if kids.len() < 2 {
+            return;
+        }
+        let _ = self.lower_expr(kids[0]);
+        let body = kids[1];
+        let exit_bb = self.new_block();
+        let saved_depth = self.raii_scopes.len();
+
+        let case_nodes: Vec<AstNodeId> = self.ast.child_ids(body).to_vec();
+        let case_bbs: Vec<BasicBlockId> = case_nodes.iter().map(|_| self.new_block()).collect();
+        if case_bbs.is_empty() {
+            self.emit_jump(exit_bb, EdgeKind::Normal);
+        } else {
+            // Dispatch conservatively from the switch header to EVERY `case`/`default` block
+            // so cases after an earlier `break;` remain reachable in the CFG.
+            for (i, &cbb) in case_bbs.iter().enumerate() {
+                let next_dispatch = if i + 1 < case_bbs.len() {
+                    self.new_block()
+                } else {
+                    exit_bb
+                };
+                self.emit_branch(
+                    Rval::new(None, self.ast.origin_span(sw_id), RvalKind::Literal),
+                    cbb,
+                    next_dispatch,
+                );
+                if i + 1 < case_bbs.len() {
+                    self.cur_bb = next_dispatch;
+                }
+            }
+        }
+
+        self.loop_stack.push(LoopTarget {
+            continue_bb: exit_bb,
+            break_bb: exit_bb,
+            raii_depth: saved_depth,
+        });
+        for (idx, (&cid, &cbb)) in case_nodes.iter().zip(case_bbs.iter()).enumerate() {
+            self.cur_bb = cbb;
+            let c_kids = self.ast.child_ids(cid).to_vec();
+            let start = if self.ast.node(cid).detail == AstNodeDetail::Clause(ClauseKind::Case) {
+                1
+            } else {
+                0
+            };
+            for &st in &c_kids[start.min(c_kids.len())..] {
+                if !self.bb_is_terminated(self.cur_bb) {
+                    self.lower_stmt(st);
+                }
+            }
+            if !self.bb_is_terminated(self.cur_bb) {
+                let next_bb = case_bbs.get(idx + 1).copied().unwrap_or(exit_bb);
+                self.emit_jump(next_bb, EdgeKind::Normal);
+            }
+        }
+        self.loop_stack.pop();
+        self.cur_bb = exit_bb;
+    }
+
+    fn lower_ambiguous_decl_or_ctor(&mut self, decl_id: AstNodeId) {
+        let kids = self.ast.child_ids(decl_id).to_vec();
+        let origin = self.ast.origin_span(decl_id);
+
+        // Extract type name skipping qualifiers (`const`, `static`, etc.).
+        let non_op: Vec<AstNodeId> = kids
+            .into_iter()
+            .filter(|&c| self.ast.node(c).kind != AstNodeKind::Operator)
+            .collect();
+        if non_op.len() < 2 {
+            return;
+        }
+        let type_node = non_op[0];
+        let decl_node = non_op[1];
+        let raw_type = self.ast.node_text(type_node).trim();
+        let norm_owned = normalize_cpp_type(raw_type);
+        let norm_type = strip_template_args(&norm_owned);
+
+        let mut active_using_ns: Vec<String> = self.base_using_ns.to_vec();
+        active_using_ns.extend(self.local_using_ns.iter().cloned());
+        if !self
+            .known_types
+            .is_known_class_in_scope(norm_type, self.ns_stack, &active_using_ns)
+        {
+            // External/stdlib class construction like `std::ifstream ifs(p);`: emit a direct
+            // call ONLY for known stdlib constructors so ordinary function prototypes like
+            // `int helper(int x);` or `Widget make_widget(int x);` never become spurious calls.
+            if is_known_cpp_stdlib_ctor(norm_type) {
+                let (var_ident, arg_exprs) = extract_ctor_var_and_args(self.ast, decl_node);
+                if let Some(ident_node) = var_ident {
+                    let sym = self
+                        .resolver
+                        .define_local(self.cur_scope, ident_node, false);
+                    self.var_types.insert(sym, norm_type.to_string());
+                    let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
+                    let mut arg_types = Vec::with_capacity(arg_exprs.len());
+                    for a in arg_exprs {
+                        arg_types.push(self.infer_expr_type(a));
+                        arg_rvals.push(self.lower_expr(a));
+                    }
+                    let dst_lv = Lval::local(sym, Some(ident_node), origin);
+                    let instr_id = self.push_instr(
+                        Some(decl_id),
+                        origin,
+                        IlInstrKind::Call {
+                            dst: Some(dst_lv),
+                            callee: CallTarget::Direct {
+                                name: norm_type.to_string(),
+                                origin_ast: Some(type_node),
+                                origin: self.ast.origin_span(type_node),
+                            },
+                            receiver: None,
+                            args: arg_rvals,
+                            kwargs: Vec::new(),
+                        },
+                    );
+                    self.call_arg_types.insert(instr_id, arg_types);
+                    self.call_kind
+                        .insert(instr_id, CppCallKind::FreeOrQualified);
+                    return;
+                }
+            }
+            self.lower_declaration(decl_id);
+            return;
+        }
+
+        // Disambiguated as a constructor invocation: `Widget w(args...);` or `Widget w{args...};`.
+        let (var_ident, arg_exprs) = extract_ctor_var_and_args(self.ast, decl_node);
+
+        let Some(ident_node) = var_ident else {
+            return;
+        };
+        let sym = self
+            .resolver
+            .define_local(self.cur_scope, ident_node, false);
+        self.var_types.insert(sym, norm_type.to_string());
+
+        let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
+        let mut arg_types = Vec::with_capacity(arg_exprs.len());
+        for a in arg_exprs {
+            arg_types.push(self.infer_expr_type(a));
+            arg_rvals.push(self.lower_expr(a));
+        }
+
+        let short = short_cpp_name(norm_type);
+        let ctor_name = format!("{norm_type}::{short}");
+        let dst_lv = Lval::local(sym, Some(ident_node), origin);
+        let instr_id = self.push_instr(
+            Some(decl_id),
+            origin,
+            IlInstrKind::Call {
+                dst: Some(dst_lv),
+                callee: CallTarget::Direct {
+                    name: ctor_name,
+                    origin_ast: Some(type_node),
+                    origin: self.ast.origin_span(type_node),
+                },
+                receiver: None,
+                args: arg_rvals,
+                kwargs: Vec::new(),
+            },
+        );
+        self.call_arg_types.insert(instr_id, arg_types);
+        self.call_receiver_types
+            .insert(instr_id, norm_type.to_string());
+        self.call_kind.insert(instr_id, CppCallKind::Ctor);
+
+        if self.known_types.has_dtor(norm_type)
+            && let Some(scope) = self.raii_scopes.last_mut()
+        {
+            scope.push((sym, norm_type.to_string()));
+        }
+    }
+
+    fn lower_declaration(&mut self, decl_id: AstNodeId) {
+        let kids = self.ast.child_ids(decl_id).to_vec();
+        let non_op: Vec<AstNodeId> = kids
+            .into_iter()
+            .filter(|&c| self.ast.node(c).kind != AstNodeKind::Operator)
+            .collect();
+        if non_op.len() < 2 {
+            return;
+        }
+        let base_type = normalize_cpp_type(self.ast.node_text(non_op[0]));
+
+        for &item in &non_op[1..] {
+            let item_node = self.ast.node(item);
+            let origin = self.ast.origin_span(item);
+            let decl_type = full_decl_type(&base_type, self.ast, item);
+
+            if item_node.kind == AstNodeKind::Assign {
+                let ak = self.ast.child_ids(item).to_vec();
+                if ak.len() < 2 {
+                    continue;
+                }
+                let lhs = ak[0];
+                let rhs = ak[1];
+                let decl_type = full_decl_type(&base_type, self.ast, lhs);
+                let rhs_rv = self.lower_expr(rhs);
+                if let Some(ident) = extract_declarator_ident(self.ast, lhs, false) {
+                    let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                    let final_ty = if base_type == "auto" {
+                        self.infer_expr_type(rhs).unwrap_or(decl_type)
+                    } else {
+                        decl_type
+                    };
+                    self.var_types.insert(sym, final_ty.clone());
+                    let lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
+                    self.push_instr(
+                        Some(item),
+                        origin,
+                        IlInstrKind::Assign {
+                            dst: lv,
+                            src: rhs_rv,
+                        },
+                    );
+                    let cls = strip_template_args(strip_ptr(&final_ty));
+                    if !final_ty.ends_with('*')
+                        && self.known_types.is_known_class(cls)
+                        && self.known_types.has_dtor(cls)
+                        && let Some(scope) = self.raii_scopes.last_mut()
+                    {
+                        scope.push((sym, cls.to_string()));
+                    }
+                }
+            } else if !is_fn_proto(self.ast, item)
+                && let Some(ident) = extract_declarator_ident(self.ast, item, false)
+            {
+                let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                self.var_types.insert(sym, decl_type.clone());
+                let cls = strip_template_args(strip_ptr(&decl_type));
+                if !decl_type.ends_with('*')
+                    && self.known_types.is_known_class(cls)
+                    && self.known_types.has_dtor(cls)
+                    && let Some(scope) = self.raii_scopes.last_mut()
+                {
+                    scope.push((sym, cls.to_string()));
+                }
+            }
+        }
+    }
+
+    fn lower_assign_expr(&mut self, id: AstNodeId) -> Rval {
+        let kids = self.ast.child_ids(id).to_vec();
+        let origin = self.ast.origin_span(id);
+        if kids.len() < 2 {
+            return Rval::new(Some(id), origin, RvalKind::Literal);
+        }
+        let rhs_rv = self.lower_expr(kids[1]);
+        if let Some(dst_lv) = self.lower_lval(kids[0]) {
+            self.push_instr(
+                Some(id),
+                origin,
+                IlInstrKind::Assign {
+                    dst: dst_lv.clone(),
+                    src: rhs_rv.clone(),
+                },
+            );
+            return Rval::new(Some(id), origin, RvalKind::Var(dst_lv));
+        }
+        rhs_rv
+    }
+
+    fn lower_lval(&mut self, id: AstNodeId) -> Option<Lval> {
+        let node = self.ast.node(id);
+        let origin = self.ast.origin_span(id);
+        match node.kind {
+            AstNodeKind::Identifier => {
+                let text = self.ast.node_text(id).trim();
+                if text == "this" {
+                    return self.this_sym.map(|s| Lval::local(s, Some(id), origin));
+                }
+                if let Some(sym) = self.resolver.resolve_use(self.cur_scope, id) {
+                    let is_global = self.resolver.symbols.symbol(sym).is_global;
+                    return Some(if is_global {
+                        Lval::global(sym, Some(id), origin)
+                    } else {
+                        Lval::local(sym, Some(id), origin)
+                    });
+                }
+                // Implicit member field access (`cmd = s;` inside a method/ctor).
+                if let Some(this_sym) = self.this_sym
+                    && self.class_fields.contains(text)
+                {
+                    let mut lv = Lval::local(this_sym, Some(id), origin);
+                    lv.offsets.push(LvalOffset::Field(text.to_string()));
+                    return Some(lv);
+                }
+                None
+            }
+            AstNodeKind::Attribute => {
+                if self.ast.op_text(id).trim() == "::" {
+                    if let Some(sym) = self.resolver.resolve_use(self.cur_scope, id) {
+                        let is_global = self.resolver.symbols.symbol(sym).is_global;
+                        return Some(if is_global {
+                            Lval::global(sym, Some(id), origin)
+                        } else {
+                            Lval::local(sym, Some(id), origin)
+                        });
+                    }
+                    return None;
+                }
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() != 2 {
+                    return None;
+                }
+                let mut base = self.lower_lval(kids[0])?;
+                let field = self.ast.node_text(kids[1]).trim().to_string();
+                base.offsets.push(LvalOffset::Field(field));
+                base.origin_ast = Some(id);
+                base.origin = origin;
+                Some(base)
+            }
+            AstNodeKind::Subscript => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let mut base = self.lower_lval(*kids.first()?)?;
+                base.offsets.push(LvalOffset::DynamicIndex);
+                base.origin_ast = Some(id);
+                base.origin = origin;
+                Some(base)
+            }
+            AstNodeKind::UnaryOp => {
+                let op = self.ast.op_text(id).trim();
+                if (op == "*" || op == "&")
+                    && let Some(&inner) = self.ast.child_ids(id).first()
+                {
+                    return self.lower_lval(inner);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_expr(&mut self, id: AstNodeId) -> Rval {
+        let node = self.ast.node(id);
+        let origin = self.ast.origin_span(id);
+
+        match node.kind {
+            AstNodeKind::Literal => Rval::new(Some(id), origin, RvalKind::Literal),
+            AstNodeKind::Identifier => {
+                if let Some(lv) = self.lower_lval(id) {
+                    Rval::new(Some(id), origin, RvalKind::Var(lv))
+                } else {
+                    Rval::new(Some(id), origin, RvalKind::Literal)
+                }
+            }
+            AstNodeKind::Attribute => {
+                if let Some(lv) = self.lower_lval(id) {
+                    Rval::new(Some(id), origin, RvalKind::Var(lv))
+                } else {
+                    let kids = self.ast.child_ids(id).to_vec();
+                    if let Some(&obj) = kids.first() {
+                        let base_rv = self.lower_expr(obj);
+                        if let RvalKind::Var(mut lv) = base_rv.kind
+                            && let Some(&fld) = kids.get(1)
+                        {
+                            lv.offsets.push(LvalOffset::Field(
+                                self.ast.node_text(fld).trim().to_string(),
+                            ));
+                            return Rval::new(Some(id), origin, RvalKind::Var(lv));
+                        }
+                    }
+                    Rval::new(Some(id), origin, RvalKind::Literal)
+                }
+            }
+            AstNodeKind::Subscript => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let _ = self.lower_expr(kids[1]);
+                }
+                if let Some(lv) = self.lower_lval(id) {
+                    Rval::new(Some(id), origin, RvalKind::Var(lv))
+                } else {
+                    Rval::new(Some(id), origin, RvalKind::Literal)
+                }
+            }
+            AstNodeKind::Call => self.lower_call(id),
+            AstNodeKind::Assign | AstNodeKind::AugAssign => self.lower_assign_expr(id),
+            AstNodeKind::UnaryOp => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if let Some(&inner) = kids.first() {
+                    let op = self.ast.op_text(id).trim();
+                    if op == "&" || op == "*" {
+                        return self.lower_expr(inner);
+                    }
+                    let rv = self.lower_expr(inner);
+                    return Rval::new(Some(id), origin, RvalKind::Unary(Box::new(rv)));
+                }
+                Rval::new(Some(id), origin, RvalKind::Literal)
+            }
+            AstNodeKind::BinaryOp => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 2 {
+                    let l = self.lower_expr(kids[0]);
+                    let r = self.lower_expr(kids[1]);
+                    return Rval::new(Some(id), origin, RvalKind::Binary(Box::new(l), Box::new(r)));
+                }
+                Rval::new(Some(id), origin, RvalKind::Literal)
+            }
+            AstNodeKind::Cast => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if let Some(&inner) = kids.last() {
+                    return self.lower_expr(inner);
+                }
+                Rval::new(Some(id), origin, RvalKind::Literal)
+            }
+            AstNodeKind::Conditional => {
+                let kids = self.ast.child_ids(id).to_vec();
+                if kids.len() >= 3 {
+                    let _ = self.lower_expr(kids[0]);
+                    let a = self.lower_expr(kids[1]);
+                    let b = self.lower_expr(kids[2]);
+                    return Rval::new(Some(id), origin, RvalKind::Binary(Box::new(a), Box::new(b)));
+                }
+                Rval::new(Some(id), origin, RvalKind::Literal)
+            }
+            AstNodeKind::Container => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let mut elems = Vec::with_capacity(kids.len());
+                for k in kids {
+                    elems.push(self.lower_expr(k));
+                }
+                Rval::new(Some(id), origin, RvalKind::Container(elems))
+            }
+            AstNodeKind::Lambda => {
+                self.incomplete.push(IncompleteSiteKey::new(
+                    origin.file,
+                    origin.range,
+                    IncompleteCode::UnsupportedLanguageConstruct,
+                    None,
+                ));
+                self.push_instr(
+                    Some(id),
+                    origin,
+                    IlInstrKind::Opaque {
+                        code: IncompleteCode::UnsupportedLanguageConstruct,
+                        inputs: Vec::new(),
+                        dst: None,
+                    },
+                );
+                Rval::new(Some(id), origin, RvalKind::Literal)
+            }
+            AstNodeKind::Opaque(code) => {
+                self.incomplete.push(IncompleteSiteKey::new(
+                    origin.file,
+                    origin.range,
+                    code,
+                    None,
+                ));
+                self.push_instr(
+                    Some(id),
+                    origin,
+                    IlInstrKind::Opaque {
+                        code,
+                        inputs: Vec::new(),
+                        dst: None,
+                    },
+                );
+                Rval::new(Some(id), origin, RvalKind::Literal)
+            }
+            _ => Rval::new(Some(id), origin, RvalKind::Literal),
+        }
+    }
+
+    fn lower_call(&mut self, call_id: AstNodeId) -> Rval {
+        let kids = self.ast.child_ids(call_id).to_vec();
+        let origin = self.ast.origin_span(call_id);
+        let Some(&callee_node) = kids.first() else {
+            return Rval::new(Some(call_id), origin, RvalKind::Literal);
+        };
+        let arg_nodes = &kids[1..];
+
+        let mut arg_rvals = Vec::with_capacity(arg_nodes.len());
+        let mut arg_types = Vec::with_capacity(arg_nodes.len());
+        for &a in arg_nodes {
+            arg_types.push(self.infer_expr_type(a));
+            arg_rvals.push(self.lower_expr(a));
+        }
+
+        let ck = self.ast.node(callee_node).kind;
+        let callee_origin = self.ast.origin_span(callee_node);
+
+        let (target, receiver, recv_type, kind) =
+            if ck == AstNodeKind::Attribute && self.ast.op_text(callee_node).trim() == "::" {
+                let raw = self.ast.node_text(callee_node).trim();
+                let clean = strip_template_args(raw).to_string();
+                (
+                    CallTarget::Direct {
+                        name: clean,
+                        origin_ast: Some(callee_node),
+                        origin: callee_origin,
+                    },
+                    None,
+                    None,
+                    CppCallKind::FreeOrQualified,
+                )
+            } else if ck == AstNodeKind::Attribute {
+                let ak = self.ast.child_ids(callee_node).to_vec();
+                if ak.len() == 2 {
+                    let obj_node = ak[0];
+                    let method_node = ak[1];
+                    let method_name =
+                        strip_template_args(self.ast.node_text(method_node).trim()).to_string();
+                    let op = self.ast.op_text(callee_node).trim();
+                    let recv_rv = self.lower_expr(obj_node);
+                    let rtype = self.infer_expr_type(obj_node);
+                    let is_arrow = op == "->";
+                    (
+                        CallTarget::Direct {
+                            name: method_name,
+                            origin_ast: Some(method_node),
+                            origin: self.ast.origin_span(method_node),
+                        },
+                        Some(recv_rv),
+                        rtype,
+                        CppCallKind::Method {
+                            is_this_or_arrow: is_arrow,
+                        },
+                    )
+                } else {
+                    let rv = self.lower_expr(callee_node);
+                    (
+                        CallTarget::Dynamic(rv),
+                        None,
+                        None,
+                        CppCallKind::FreeOrQualified,
+                    )
+                }
+            } else if ck == AstNodeKind::Identifier {
+                let raw = self.ast.node_text(callee_node).trim();
+                let clean = strip_template_args(raw).to_string();
+                // Handle `new Widget(args)` or `Widget(args)` constructor expressions if callee is a known class!
+                if !clean.contains("::") && self.known_types.is_known_class(&clean) {
+                    let short = short_cpp_name(&clean);
+                    (
+                        CallTarget::Direct {
+                            name: format!("{clean}::{short}"),
+                            origin_ast: Some(callee_node),
+                            origin: callee_origin,
+                        },
+                        None,
+                        Some(clean),
+                        CppCallKind::Ctor,
+                    )
+                } else if let Some(this_sym) = self.this_sym
+                    && !clean.contains("::")
+                    && self.class_methods.contains(&clean)
+                {
+                    // Implicit-`this` method call inside a class method (`run(x);` -> `this->run(x);`).
+                    let this_rv = Rval::new(
+                        Some(callee_node),
+                        callee_origin,
+                        RvalKind::Var(Lval::local(this_sym, Some(callee_node), callee_origin)),
+                    );
+                    (
+                        CallTarget::Direct {
+                            name: clean,
+                            origin_ast: Some(callee_node),
+                            origin: callee_origin,
+                        },
+                        Some(this_rv),
+                        self.class_name.clone(),
+                        CppCallKind::Method {
+                            is_this_or_arrow: true,
+                        },
+                    )
+                } else if !clean.contains("::")
+                    && self.resolver.lookup(self.cur_scope, &clean).is_some()
+                {
+                    // Call through a local/parameter variable (e.g., function pointer callback `cb(src)`):
+                    // emit `CallTarget::Dynamic` so `cpp_index` emits an explicit Precision-tier gap.
+                    let rv = self.lower_expr(callee_node);
+                    (
+                        CallTarget::Dynamic(rv),
+                        None,
+                        None,
+                        CppCallKind::FreeOrQualified,
+                    )
+                } else {
+                    (
+                        CallTarget::Direct {
+                            name: clean,
+                            origin_ast: Some(callee_node),
+                            origin: callee_origin,
+                        },
+                        None,
+                        None,
+                        CppCallKind::FreeOrQualified,
+                    )
+                }
+            } else {
+                let rv = self.lower_expr(callee_node);
+                (
+                    CallTarget::Dynamic(rv),
+                    None,
+                    None,
+                    CppCallKind::FreeOrQualified,
+                )
+            };
+
+        let dst_temp = self.fresh_temp();
+        let dst_lv = Lval::temp(dst_temp, Some(call_id), origin);
+        let instr_id = self.push_instr(
+            Some(call_id),
+            origin,
+            IlInstrKind::Call {
+                dst: Some(dst_lv.clone()),
+                callee: target,
+                receiver,
+                args: arg_rvals,
+                kwargs: Vec::new(),
+            },
+        );
+        self.call_arg_types.insert(instr_id, arg_types);
+        if let Some(rt) = recv_type {
+            self.call_receiver_types.insert(instr_id, rt);
+        }
+        self.call_kind.insert(instr_id, kind);
+        Rval::new(Some(call_id), origin, RvalKind::Var(dst_lv))
+    }
+
+    fn infer_expr_type(&self, id: AstNodeId) -> Option<String> {
+        let node = self.ast.node(id);
+        match node.kind {
+            AstNodeKind::Literal => match node.detail {
+                AstNodeDetail::Literal(octo_core::LiteralKind::String) => Some("char*".to_string()),
+                AstNodeDetail::Literal(octo_core::LiteralKind::Number) => {
+                    let t = self.ast.node_text(id);
+                    if t.contains('.') || t.contains('e') || t.contains('E') {
+                        Some("double".to_string())
+                    } else {
+                        Some("int".to_string())
+                    }
+                }
+                AstNodeDetail::Literal(octo_core::LiteralKind::Bool) => Some("bool".to_string()),
+                AstNodeDetail::Literal(octo_core::LiteralKind::None) => {
+                    Some("std::nullptr_t".to_string())
+                }
+                _ => None,
+            },
+            AstNodeKind::Identifier => {
+                let text = self.ast.node_text(id).trim();
+                if text == "this" {
+                    return self.this_sym.and_then(|s| self.var_types.get(&s).cloned());
+                }
+                if let Some(sym) = self.resolver.lookup(self.cur_scope, text) {
+                    return self.var_types.get(&sym).cloned();
+                }
+                self.global_var_types.get(text).cloned()
+            }
+            AstNodeKind::UnaryOp => {
+                let op = self.ast.op_text(id).trim();
+                let inner = self.ast.child_ids(id).first().copied()?;
+                let inner_ty = self.infer_expr_type(inner)?;
+                if op == "&" {
+                    Some(format!("{inner_ty}*"))
+                } else if op == "*" {
+                    Some(strip_ptr(&inner_ty).to_string())
+                } else {
+                    Some(inner_ty)
+                }
+            }
+            AstNodeKind::Cast => {
+                let type_node = self.ast.child_ids(id).first().copied()?;
+                Some(normalize_cpp_type(self.ast.node_text(type_node)))
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(mut self) -> BuiltCppCfg {
+        // Resolve pending `goto` jumps.
+        for (from_bb, lbl, _origin) in std::mem::take(&mut self.pending_gotos) {
+            if let Some(&target_bb) = self.labels.get(&lbl) {
+                self.blocks[from_bb.0 as usize].terminator = Terminator::Goto(target_bb);
+                self.edges.push((from_bb, target_bb, EdgeKind::Normal));
+                self.terminated[from_bb.0 as usize] = true;
+            }
+        }
+        // Ensure exit block is terminated cleanly.
+        if !self.bb_is_terminated(self.cur_bb) {
+            self.emit_return(None);
+        }
+
+        let live_out = vec![Vec::new(); self.blocks.len()];
+        let exit = self.cur_bb;
+        let cfg = FunctionCfg {
+            callable: self.callable,
+            file: self.file_id,
+            name: self.name,
+            origin: self.origin,
+            origin_ast: self.origin_ast,
+            params: self.params,
+            entry: BasicBlockId(0),
+            exit,
+            blocks: self.blocks,
+            edges: self.edges,
+            temp_count: self.next_temp,
+            live_out,
+            indirect_call_targets: BTreeMap::new(),
+        };
+        BuiltCppCfg {
+            cfg,
+            call_arg_types: self.call_arg_types,
+            call_receiver_types: self.call_receiver_types,
+            call_kind: self.call_kind,
+            local_using_ns: self.local_using_ns,
+            local_using_decls: self.local_using_decls,
+        }
+    }
+}
+
+fn extract_ctor_var_and_args(
+    ast: &NormalizedAst,
+    decl_node: AstNodeId,
+) -> (Option<AstNodeId>, Vec<AstNodeId>) {
+    match ast.node(decl_node).kind {
+        AstNodeKind::Container
+            if ast.node(decl_node).detail == AstNodeDetail::Container(ContainerKind::DeclFn) =>
+        {
+            let dk = ast.child_ids(decl_node).to_vec();
+            let ident = dk
+                .first()
+                .copied()
+                .and_then(|c| extract_declarator_ident(ast, c, false));
+            let mut args = Vec::new();
+            if let Some(&params) = dk
+                .iter()
+                .find(|&&c| ast.node(c).kind == AstNodeKind::Parameters)
+            {
+                for &p in ast.child_ids(params) {
+                    if ast.node(p).kind == AstNodeKind::Parameter {
+                        for &pk in ast.child_ids(p) {
+                            if ast.node(pk).kind != AstNodeKind::Operator {
+                                args.push(pk);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            (ident, args)
+        }
+        AstNodeKind::Assign => {
+            let ak = ast.child_ids(decl_node).to_vec();
+            let ident = ak
+                .first()
+                .copied()
+                .and_then(|c| extract_declarator_ident(ast, c, false));
+            let args = if let Some(&val) = ak.get(1) {
+                if ast.node(val).kind == AstNodeKind::Container
+                    && ast.node(val).detail == AstNodeDetail::Container(ContainerKind::List)
+                {
+                    ast.child_ids(val).to_vec()
+                } else {
+                    vec![val]
+                }
+            } else {
+                Vec::new()
+            };
+            (ident, args)
+        }
+        _ => (extract_declarator_ident(ast, decl_node, false), Vec::new()),
+    }
+}
+
+// =============================================================================
+// C++ Type & Declarator Helpers
+// =============================================================================
+
+/// Normalizes a C++ type string for declared-type overload resolution:
+/// strips cv-qualifiers (`const`, `volatile`), reference qualifiers (`&`/`&&`),
+/// and collapses whitespace around `*`.
+pub(crate) fn normalize_cpp_type(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let spaced = raw
+        .replace('*', " * ")
+        .replace('&', " & ")
+        .replace('<', " < ")
+        .replace('>', " > ")
+        .replace(',', " , ");
+    for tok in spaced.split_whitespace() {
+        if matches!(
+            tok,
+            "const"
+                | "volatile"
+                | "mutable"
+                | "restrict"
+                | "constexpr"
+                | "inline"
+                | "static"
+                | "extern"
+                | "&"
+                | "&&"
+        ) {
+            continue;
+        }
+        parts.push(tok);
+    }
+    let mut out = String::new();
+    for (i, tok) in parts.iter().enumerate() {
+        if i > 0
+            && *tok != "*"
+            && *tok != "<"
+            && *tok != ">"
+            && *tok != ","
+            && !matches!(parts[i - 1], "<")
+        {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+pub(crate) fn strip_ptr(ty: &str) -> &str {
+    ty.trim_end_matches('*').trim()
+}
+
+pub(crate) fn strip_template_args(name: &str) -> &str {
+    if let Some(lt) = name.find('<') {
+        name[..lt].trim()
+    } else {
+        name.trim()
+    }
+}
+
+pub(crate) fn short_cpp_name(qualified: &str) -> &str {
+    qualified
+        .rsplit_once("::")
+        .map_or(qualified, |(_, short)| short)
+}
+
+#[inline]
+pub(crate) fn is_cpp_name_node(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let kind = ast.node(id).kind;
+    kind == AstNodeKind::Identifier
+        || (kind == AstNodeKind::Attribute && ast.op_text(id).trim() == "::")
+}
+
+fn is_known_cpp_stdlib_ctor(norm_type: &str) -> bool {
+    matches!(
+        norm_type,
+        "std::ifstream"
+            | "std::ofstream"
+            | "std::fstream"
+            | "std::istringstream"
+            | "std::ostringstream"
+            | "std::stringstream"
+            | "std::string"
+            | "std::filesystem::path"
+            | "std::runtime_error"
+            | "std::invalid_argument"
+            | "std::logic_error"
+            | "std::vector"
+            | "std::unique_ptr"
+            | "std::shared_ptr"
+    )
+}
+
+fn join_ns(ns: &[String], name: &str) -> String {
+    if ns.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}::{name}", ns.join("::"))
+    }
+}
+
+pub(crate) fn as_namespace_def(
+    ast: &NormalizedAst,
+    node_id: AstNodeId,
+) -> Option<(Option<String>, AstNodeId)> {
+    let text = ast.node_text(node_id).trim_start();
+    if !text.starts_with("namespace") {
+        return None;
+    }
+    let after = text["namespace".len()..].chars().next()?;
+    if !after.is_ascii_whitespace() && after != '{' {
+        return None;
+    }
+    let kids = ast.child_ids(node_id);
+    let body = kids
+        .iter()
+        .copied()
+        .find(|&k| ast.node(k).kind == AstNodeKind::Block)?;
+    let name = kids
+        .iter()
+        .copied()
+        .find(|&k| ast.node(k).kind == AstNodeKind::Identifier)
+        .map(|k| ast.node_text(k).trim().to_string());
+    Some((name, body))
+}
+
+pub(crate) fn is_template_decl(ast: &NormalizedAst, node_id: AstNodeId) -> bool {
+    let text = ast.node_text(node_id).trim_start();
+    text.starts_with("template")
+        && text["template".len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace() || c == '<')
+}
+
+pub(crate) fn is_linkage_spec(ast: &NormalizedAst, node_id: AstNodeId) -> bool {
+    ast.node_text(node_id).trim_start().starts_with("extern")
+}
+
+pub(crate) fn extract_class_name(ast: &NormalizedAst, class_id: AstNodeId) -> Option<String> {
+    ast.child_ids(class_id)
+        .iter()
+        .copied()
+        .find(|&k| ast.node(k).kind == AstNodeKind::Identifier)
+        .map(|k| strip_template_args(ast.node_text(k)).to_string())
+}
+
+pub(crate) fn find_class_body(ast: &NormalizedAst, class_id: AstNodeId) -> Option<AstNodeId> {
+    ast.child_ids(class_id)
+        .iter()
+        .copied()
+        .find(|&k| ast.node(k).kind == AstNodeKind::Block)
+}
+
+pub(crate) fn record_using_declaration(
+    ast: &NormalizedAst,
+    node_id: AstNodeId,
+    using_ns: &mut Vec<String>,
+    using_decls: &mut Vec<String>,
+) {
+    let kids = ast.child_ids(node_id);
+    let is_ns = kids.iter().any(|&k| {
+        ast.node(k).kind == AstNodeKind::Operator && ast.node_text(k).trim() == "namespace"
+    });
+    if let Some(&target) = kids.iter().find(|&&k| is_cpp_name_node(ast, k)) {
+        let name = ast.node_text(target).trim().to_string();
+        if is_ns {
+            using_ns.push(name);
+        } else {
+            using_decls.push(name);
+        }
+    }
+}
+
+fn collect_global_decl<'a>(
+    ast: &'a NormalizedAst,
+    decl_id: AstNodeId,
+    scope: ScopeId,
+    resolver: &mut CppSymbolResolver<'a>,
+    global_var_types: &mut FxHashMap<String, String>,
+) {
+    let non_op: Vec<AstNodeId> = ast
+        .child_ids(decl_id)
+        .iter()
+        .copied()
+        .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
+        .collect();
+    if non_op.len() < 2 {
+        return;
+    }
+    let base_ty = normalize_cpp_type(ast.node_text(non_op[0]));
+    for &item in &non_op[1..] {
+        if is_fn_proto(ast, item) {
+            continue;
+        }
+        let target = if ast.node(item).kind == AstNodeKind::Assign {
+            ast.child_ids(item).first().copied()
+        } else {
+            Some(item)
+        };
+        if let Some(t) = target
+            && let Some(ident) = extract_declarator_ident(ast, t, false)
+        {
+            let name = ast.node_text(ident).trim().to_string();
+            resolver.define_local(scope, ident, false);
+            global_var_types.insert(name, full_decl_type(&base_ty, ast, t));
+        }
+    }
+}
+
+fn is_member_dtor_decl(ast: &NormalizedAst, field_id: AstNodeId) -> bool {
+    ast.node_text(field_id).contains('~')
+}
+
+fn is_member_method_proto(ast: &NormalizedAst, field_id: AstNodeId) -> bool {
+    ast.child_ids(field_id).iter().any(|&c| {
+        ast.node(c).kind == AstNodeKind::Container
+            && ast.node(c).detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    })
+}
+
+fn extract_field_decl_name(ast: &NormalizedAst, field_id: AstNodeId) -> Option<String> {
+    let non_op: Vec<AstNodeId> = ast
+        .child_ids(field_id)
+        .iter()
+        .copied()
+        .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
+        .collect();
+    if non_op.len() < 2 {
+        return None;
+    }
+    let decl = non_op[1];
+    let target = if ast.node(decl).kind == AstNodeKind::Assign {
+        ast.child_ids(decl).first().copied()?
+    } else {
+        decl
+    };
+    extract_declarator_ident(ast, target, false).map(|n| ast.node_text(n).trim().to_string())
+}
+
+fn is_func_def_dtor(ast: &NormalizedAst, fn_id: AstNodeId) -> bool {
+    find_func_def_header(ast, fn_id)
+        .and_then(|(nm, _, _)| nm)
+        .is_some_and(|n| short_cpp_name(&n).starts_with('~'))
+}
+
+pub(crate) fn find_func_def_header(
+    ast: &NormalizedAst,
+    fn_id: AstNodeId,
+) -> Option<(Option<String>, Option<AstNodeId>, bool)> {
+    for &kid in ast.child_ids(fn_id) {
+        if let Some(res) = find_fn_declarator_cpp(ast, kid) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+fn find_fn_declarator_cpp(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> Option<(Option<String>, Option<AstNodeId>, bool)> {
+    let node = ast.node(id);
+    if node.kind == AstNodeKind::Container
+        && node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    {
+        let kids = ast.child_ids(id);
+        let name = kids
+            .first()
+            .and_then(|&c| extract_declarator_ident(ast, c, false))
+            .map(|nid| ast.node_text(nid).trim().to_string());
+        let params = kids
+            .iter()
+            .copied()
+            .find(|&c| ast.node(c).kind == AstNodeKind::Parameters);
+        let is_override = kids.iter().any(|&c| {
+            ast.node(c).kind == AstNodeKind::Operator
+                && matches!(ast.node_text(c).trim(), "override" | "final")
+        });
+        return Some((name, params, is_override));
+    }
+    if node.kind == AstNodeKind::Container
+        && matches!(
+            node.detail,
+            AstNodeDetail::Container(ContainerKind::DeclPointer | ContainerKind::DeclParen)
+        )
+    {
+        for &c in ast.child_ids(id) {
+            if let Some(found) = find_fn_declarator_cpp(ast, c) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_param_type(ast: &NormalizedAst, param_id: AstNodeId) -> Option<String> {
+    let non_op: Vec<AstNodeId> = ast
+        .child_ids(param_id)
+        .iter()
+        .copied()
+        .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
+        .collect();
+    let first = *non_op.first()?;
+    let base = normalize_cpp_type(ast.node_text(first));
+    if let Some(&decl) = non_op.get(1) {
+        Some(full_decl_type(&base, ast, decl))
+    } else {
+        Some(base)
+    }
+}
+
+fn full_decl_type(base: &str, ast: &NormalizedAst, decl_id: AstNodeId) -> String {
+    let mut ptr_depth = 0usize;
+    let mut cur = decl_id;
+    loop {
+        let n = ast.node(cur);
+        if n.kind == AstNodeKind::Container
+            && n.detail == AstNodeDetail::Container(ContainerKind::DeclPointer)
+        {
+            let text = ast.node_text(cur).trim_start();
+            if text.starts_with('*') {
+                ptr_depth += 1;
+            }
+            if let Some(&next) = ast
+                .child_ids(cur)
+                .iter()
+                .find(|&&c| ast.node(c).kind != AstNodeKind::Operator)
+            {
+                cur = next;
+                continue;
+            }
+        }
+        break;
+    }
+    let mut out = base.to_string();
+    for _ in 0..ptr_depth {
+        out.push('*');
+    }
+    out
+}
+
+fn is_fn_proto(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let n = ast.node(id);
+    if n.kind == AstNodeKind::Container
+        && n.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    {
+        return true;
+    }
+    if n.kind == AstNodeKind::Container
+        && matches!(
+            n.detail,
+            AstNodeDetail::Container(ContainerKind::DeclPointer | ContainerKind::DeclParen)
+        )
+    {
+        return ast.child_ids(id).iter().any(|&c| is_fn_proto(ast, c));
+    }
+    false
+}
+
+pub(crate) fn extract_declarator_ident(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+    skip_type_prefix: bool,
+) -> Option<AstNodeId> {
+    if is_cpp_name_node(ast, id) {
+        return Some(id);
+    }
+    let node = ast.node(id);
+    if node.kind == AstNodeKind::Parameter {
+        let non_op: Vec<AstNodeId> = ast
+            .child_ids(id)
+            .iter()
+            .copied()
+            .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
+            .collect();
+        let target = if skip_type_prefix {
+            if non_op.len() < 2 {
+                return None;
+            }
+            non_op[1]
+        } else {
+            *non_op.first()?
+        };
+        return extract_declarator_ident(ast, target, false);
+    }
+    if node.kind == AstNodeKind::Container
+        && matches!(
+            node.detail,
+            AstNodeDetail::Container(
+                ContainerKind::DeclPointer
+                    | ContainerKind::DeclArray
+                    | ContainerKind::DeclFn
+                    | ContainerKind::DeclParen
+            )
+        )
+    {
+        for &c in ast.child_ids(id) {
+            if ast.node(c).kind != AstNodeKind::Operator
+                && let Some(found) = extract_declarator_ident(ast, c, false)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
