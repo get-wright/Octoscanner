@@ -199,6 +199,107 @@ impl FileIndexSummary {
             top_funcs,
         }
     }
+
+    /// Returns `true` when two summaries of the same file have identical callable structure,
+    /// local imports, nested functions, type hints, local bindings, and call-site instructions
+    /// ignoring all source byte offsets.
+    ///
+    /// Combined with `export_summary() == other.export_summary()`, this allows refreshing
+    /// origin spans in place without rebuilding `ProgramIndex` or `CallGraph` (ADR 0005).
+    pub fn call_topology_eq(&self, other: &FileIndexSummary) -> bool {
+        if self.classes.len() != other.classes.len()
+            || self.top_classes != other.top_classes
+            || self.top_funcs != other.top_funcs
+            || self.funcs.len() != other.funcs.len()
+            || self.incomplete.len() != other.incomplete.len()
+        {
+            return false;
+        }
+        for (a, b) in self.classes.iter().zip(other.classes.iter()) {
+            if a.name != b.name
+                || a.bases != b.bases
+                || a.methods != b.methods
+                || a.is_decorated != b.is_decorated
+            {
+                return false;
+            }
+        }
+        for (a, b) in self.incomplete.iter().zip(other.incomplete.iter()) {
+            if a.code != b.code || a.rule != b.rule {
+                return false;
+            }
+        }
+        for (a, b) in self.funcs.iter().zip(other.funcs.iter()) {
+            if a.callable != b.callable
+                || a.name != b.name
+                || a.class_idx != b.class_idx
+                || a.class_name != b.class_name
+                || a.param_count != b.param_count
+                || a.param_names != b.param_names
+                || a.is_method != b.is_method
+                || a.is_decorated != b.is_decorated
+                || a.is_module != b.is_module
+                || a.has_closure_mutation != b.has_closure_mutation
+                || a.nested_funcs != b.nested_funcs
+                || a.param_type_hints != b.param_type_hints
+                || a.local_bindings != b.local_bindings
+                || a.local_imports.len() != b.local_imports.len()
+                || a.calls.len() != b.calls.len()
+            {
+                return false;
+            }
+            for (ia, ib) in a.local_imports.iter().zip(b.local_imports.iter()) {
+                let eq = match (ia, ib) {
+                    (
+                        PyImport::Module {
+                            module: m1,
+                            alias: a1,
+                            ..
+                        },
+                        PyImport::Module {
+                            module: m2,
+                            alias: a2,
+                            ..
+                        },
+                    ) => m1 == m2 && a1 == a2,
+                    (
+                        PyImport::From {
+                            level: l1,
+                            module: m1,
+                            name: n1,
+                            alias: a1,
+                            ..
+                        },
+                        PyImport::From {
+                            level: l2,
+                            module: m2,
+                            name: n2,
+                            alias: a2,
+                            ..
+                        },
+                    ) => l1 == l2 && m1 == m2 && n1 == n2 && a1 == a2,
+                    _ => false,
+                };
+                if !eq {
+                    return false;
+                }
+            }
+            for (ca, cb) in a.calls.iter().zip(b.calls.iter()) {
+                if ca.instr != cb.instr
+                    || ca.callee_name != cb.callee_name
+                    || ca.is_dynamic != cb.is_dynamic
+                    || ca.receiver_var != cb.receiver_var
+                    || ca.receiver_is_super != cb.receiver_is_super
+                    || ca.receiver_is_self_attr != cb.receiver_is_self_attr
+                    || ca.receiver_dotted != cb.receiver_dotted
+                    || ca.method_name != cb.method_name
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -235,7 +336,7 @@ pub struct PyFuncSummary {
     pub calls: Vec<PyCallHint>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalBindingFact {
     /// `var = Callee(...)` (constructor call or function call).
     AssignCall {
@@ -1469,6 +1570,61 @@ pub fn build_program_model_from_summaries(
 
     model.incomplete = incomplete_set.into_iter().collect();
     model
+}
+
+/// Refreshes `FuncMeta.origin`, `CallSiteMeta.origin`, and per-file `incomplete` spans in place
+/// after an edit where both `FileExportSummary` and `FileIndexSummary::call_topology_eq` match.
+///
+/// Avoids rebuilding `ProgramIndex` or `CallGraph` while preserving exact UTF-8 spans (ADR 0005).
+pub fn refresh_file_spans_in_model(
+    model: &mut ProgramModel,
+    old_summary: &FileIndexSummary,
+    new_summary: &FileIndexSummary,
+) {
+    let file_id = new_summary.file_id;
+    let mut span_map: FxHashMap<ByteSpan, ByteSpan> = FxHashMap::default();
+    for (oc, nc) in old_summary.classes.iter().zip(new_summary.classes.iter()) {
+        span_map.insert(oc.origin.range, nc.origin.range);
+    }
+    for (of, nf) in old_summary.funcs.iter().zip(new_summary.funcs.iter()) {
+        span_map.insert(of.origin.range, nf.origin.range);
+        if let Some(&fid) = model.local_to_func.get(&(file_id, nf.callable)) {
+            model.funcs[fid.0 as usize].origin = nf.origin;
+        }
+        for (oc, nc) in of.calls.iter().zip(nf.calls.iter()) {
+            span_map.insert(oc.origin.range, nc.origin.range);
+            let key = CallSiteKey::new(file_id, nf.callable, nc.instr);
+            if let Some(site) = model.call_graph.sites.get_mut(&key) {
+                site.origin = nc.origin;
+            }
+        }
+    }
+    for (oi, ni) in old_summary
+        .incomplete
+        .iter()
+        .zip(new_summary.incomplete.iter())
+    {
+        span_map.insert(oi.span, ni.span);
+    }
+
+    let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
+    for inc in model.incomplete.drain(..) {
+        if inc.file == file_id {
+            if let Some(&new_span) = span_map.get(&inc.span) {
+                incomplete_set.insert(IncompleteSiteKey::new(
+                    inc.file, new_span, inc.code, inc.rule,
+                ));
+            } else {
+                incomplete_set.insert(inc);
+            }
+        } else {
+            incomplete_set.insert(inc);
+        }
+    }
+    for &ni in &new_summary.incomplete {
+        incomplete_set.insert(ni);
+    }
+    model.incomplete = incomplete_set.into_iter().collect();
 }
 
 fn build_local_import_map(imports: &[PyImport]) -> BTreeMap<String, ModuleBinding> {

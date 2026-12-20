@@ -1,9 +1,7 @@
-mod scan;
-
 use clap::{Parser, Subcommand};
+use octo_cli::scan::{OutputFormat, ScanConfig, run_scan};
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
-use scan::{OutputFormat, ScanConfig, run_scan};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -10,8 +10,9 @@ mod solver;
 
 pub use bind::{BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs};
 pub use interproc::{
-    AccessPath, FunctionSummary, InterprocFinding, InterprocOutput, compute_tarjan_sccs,
-    solve_taint_rule,
+    AccessPath, FileSpanMap, FunctionSummary, IncrementalRuleCache, IncrementalSolveStats,
+    InterprocFinding, InterprocOutput, compute_tarjan_sccs, solve_taint_rule,
+    solve_taint_rule_incremental,
 };
 pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;

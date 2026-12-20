@@ -10,9 +10,10 @@ use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::models::LibraryModelCatalog;
 use crate::solver::{TaintLimits, TaintTraceStep};
 use octo_core::{
-    BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, FileId, FocusTarget, FuncId,
-    FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey, LvalOffset, ProgramModel,
-    RawSpecMatch, RuleId, Rval, RvalKind, Terminator, TraceStepKind, VarBase,
+    BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
+    FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey,
+    LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator, TraceStepKind,
+    VarBase,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -913,6 +914,757 @@ pub fn solve_taint_rule(
         incomplete: incomplete_set.into_iter().collect(),
         scc_order,
     }
+}
+
+// =============================================================================
+// Incremental summary solver with Early Cutoff #2 and FileSpanMap (ADR 0005)
+// =============================================================================
+
+/// Per-file span table mapping stable file-local IR keys to current UTF-8 [`ByteSpan`]s.
+///
+/// Paired with span-decoupled [`FunctionSummary`] equality so whitespace and sibling edits
+/// halt caller re-solving cascades while Stage 5 materializes exact updated spans (ADR 0005).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FileSpanMap {
+    pub callable_spans: BTreeMap<CallableId, ByteSpan>,
+    pub instr_spans: BTreeMap<(CallableId, octo_core::IlNodeId), ByteSpan>,
+    pub term_spans: BTreeMap<(CallableId, BasicBlockId), ByteSpan>,
+}
+
+impl FileSpanMap {
+    /// Builds a [`FileSpanMap`] directly from a file's lowered CFGs.
+    pub fn from_file_cfgs(cfgs: &FileCfgs) -> Self {
+        let mut map = Self::default();
+        for cfg in &cfgs.cfgs {
+            map.callable_spans.insert(cfg.callable, cfg.origin.range);
+            for block in &cfg.blocks {
+                if let Some(span) = terminator_span(&block.terminator) {
+                    map.term_spans.insert((cfg.callable, block.id), span);
+                }
+                for instr in &block.instrs {
+                    map.instr_spans
+                        .insert((cfg.callable, instr.id), instr.origin.range);
+                }
+            }
+        }
+        map
+    }
+
+    /// Computes a best-effort `old_span -> new_span` map between two revisions of the same file.
+    pub fn diff_spans(&self, next: &FileSpanMap, out: &mut BTreeMap<ByteSpan, ByteSpan>) {
+        for (cid, &old_sp) in &self.callable_spans {
+            if let Some(&new_sp) = next.callable_spans.get(cid)
+                && old_sp != new_sp
+            {
+                out.insert(old_sp, new_sp);
+            }
+        }
+        for (k, &old_sp) in &self.instr_spans {
+            if let Some(&new_sp) = next.instr_spans.get(k)
+                && old_sp != new_sp
+            {
+                out.insert(old_sp, new_sp);
+            }
+        }
+        for (k, &old_sp) in &self.term_spans {
+            if let Some(&new_sp) = next.term_spans.get(k)
+                && old_sp != new_sp
+            {
+                out.insert(old_sp, new_sp);
+            }
+        }
+    }
+}
+
+fn terminator_span(term: &Terminator) -> Option<ByteSpan> {
+    match term {
+        Terminator::Branch { cond, .. } => Some(cond.origin.range),
+        Terminator::Return(Some(rv)) | Terminator::Throw(Some(rv)) => Some(rv.origin.range),
+        _ => None,
+    }
+}
+
+/// Observability counters returned by [`solve_taint_rule_incremental`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct IncrementalSolveStats {
+    pub scc_solves: usize,
+    pub functions_solved: usize,
+    pub early_cutoffs: usize,
+    pub spans_rematerialized: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CallResolutionKeys {
+    Resolved(Vec<(FileId, CallableId)>),
+    PolymorphicMayTaint(Vec<(FileId, CallableId)>),
+    Unresolved(IncompleteCode),
+}
+
+/// Persistent per-rule cache enabling incremental SCC re-solving and Early Cutoff #2 (ADR 0005).
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalRuleCache {
+    initialized: bool,
+    summaries: BTreeMap<(FileId, CallableId), FunctionSummary>,
+    trace_data: BTreeMap<(FileId, CallableId), SummaryTraceData>,
+    fn_findings: BTreeMap<(FileId, CallableId), Vec<InterprocFinding>>,
+    fn_incomplete: BTreeMap<(FileId, CallableId), Vec<IncompleteSiteKey>>,
+    scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>>,
+    prev_func_keys: BTreeMap<FuncId, (FileId, CallableId)>,
+    prev_call_targets:
+        BTreeMap<(FileId, CallableId), BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>>,
+    prev_param_names: BTreeMap<(FileId, CallableId), Vec<String>>,
+    prev_is_cyclic: BTreeMap<(FileId, CallableId), bool>,
+}
+
+impl IncrementalRuleCache {
+    /// Creates an empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether the cache has been populated by at least one solve pass.
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Clears all cached state so the next solve runs cold.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn translate_call_resolution(
+    res: &CallResolution,
+    cur_keys: &BTreeMap<FuncId, (FileId, CallableId)>,
+) -> CallResolutionKeys {
+    match res {
+        CallResolution::Resolved(ts) => CallResolutionKeys::Resolved(
+            ts.iter()
+                .filter_map(|fid| cur_keys.get(fid).copied())
+                .collect(),
+        ),
+        CallResolution::PolymorphicMayTaint(ts) => CallResolutionKeys::PolymorphicMayTaint(
+            ts.iter()
+                .filter_map(|fid| cur_keys.get(fid).copied())
+                .collect(),
+        ),
+        CallResolution::Unresolved(code) => CallResolutionKeys::Unresolved(*code),
+    }
+}
+
+fn remap_summary_fids(
+    summary: &FunctionSummary,
+    old_to_new: &BTreeMap<FuncId, FuncId>,
+) -> Option<FunctionSummary> {
+    let mut param_to_sink = BTreeSet::new();
+    for (ap, old_sf, sink_id) in &summary.param_to_sink {
+        let &new_sf = old_to_new.get(old_sf)?;
+        param_to_sink.insert((ap.clone(), new_sf, *sink_id));
+    }
+    Some(FunctionSummary {
+        param_to_return: summary.param_to_return.clone(),
+        internal_source_to_return: summary.internal_source_to_return.clone(),
+        param_to_sink,
+        param_to_param_mutation: summary.param_to_param_mutation.clone(),
+        internal_source_to_param_mutation: summary.internal_source_to_param_mutation.clone(),
+    })
+}
+
+fn remap_trace_data_fids(
+    td: &SummaryTraceData,
+    old_to_new: &BTreeMap<FuncId, FuncId>,
+) -> Option<SummaryTraceData> {
+    let mut param_sink_traces = BTreeMap::new();
+    for ((ap, old_sf, sink_id), steps) in &td.param_sink_traces {
+        let &new_sf = old_to_new.get(old_sf)?;
+        param_sink_traces.insert((ap.clone(), new_sf, *sink_id), steps.clone());
+    }
+    Some(SummaryTraceData {
+        source_meta: td.source_meta.clone(),
+        sink_meta: td.sink_meta.clone(),
+        source_id_by_loc: td.source_id_by_loc.clone(),
+        sink_id_by_loc: td.sink_id_by_loc.clone(),
+        internal_src_ret_traces: td.internal_src_ret_traces.clone(),
+        param_ret_traces: td.param_ret_traces.clone(),
+        param_sink_traces,
+        internal_src_mut_traces: td.internal_src_mut_traces.clone(),
+        param_mut_traces: td.param_mut_traces.clone(),
+    })
+}
+
+fn record_step_span_remaps(
+    old_steps: &[TaintTraceStep],
+    new_steps: &[TaintTraceStep],
+    out: &mut BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> bool {
+    if old_steps.len() != new_steps.len() {
+        return false;
+    }
+    for (o, n) in old_steps.iter().zip(new_steps.iter()) {
+        if o.file != n.file || o.kind != n.kind {
+            return false;
+        }
+        if o.span != n.span {
+            out.entry(o.file).or_default().insert(o.span, n.span);
+        }
+    }
+    true
+}
+
+/// Computes `old_span -> new_span` mappings between two semantically equivalent revisions of a
+/// callable's `SummaryTraceData`. Returns `None` if trace step structure or counts changed,
+/// signaling that callers should be re-solved to keep stitched traces exact.
+fn diff_trace_data_spans(
+    old_td: &SummaryTraceData,
+    new_td: &SummaryTraceData,
+    out: &mut BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> bool {
+    if old_td.source_meta.len() != new_td.source_meta.len()
+        || old_td.sink_meta.len() != new_td.sink_meta.len()
+        || old_td.internal_src_ret_traces.len() != new_td.internal_src_ret_traces.len()
+        || old_td.param_ret_traces.len() != new_td.param_ret_traces.len()
+        || old_td.param_sink_traces.len() != new_td.param_sink_traces.len()
+        || old_td.internal_src_mut_traces.len() != new_td.internal_src_mut_traces.len()
+        || old_td.param_mut_traces.len() != new_td.param_mut_traces.len()
+    {
+        return false;
+    }
+    for ((of, os, _), (nf, ns, _)) in old_td.source_meta.iter().zip(new_td.source_meta.iter()) {
+        if of != nf {
+            return false;
+        }
+        if os != ns {
+            out.entry(*of).or_default().insert(*os, *ns);
+        }
+    }
+    for ((of, os, _), (nf, ns, _)) in old_td.sink_meta.iter().zip(new_td.sink_meta.iter()) {
+        if of != nf {
+            return false;
+        }
+        if os != ns {
+            out.entry(*of).or_default().insert(*os, *ns);
+        }
+    }
+    for ((ok, ov), (nk, nv)) in old_td
+        .internal_src_ret_traces
+        .iter()
+        .zip(new_td.internal_src_ret_traces.iter())
+    {
+        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+            return false;
+        }
+    }
+    for ((ok, ov), (nk, nv)) in old_td
+        .param_ret_traces
+        .iter()
+        .zip(new_td.param_ret_traces.iter())
+    {
+        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+            return false;
+        }
+    }
+    for ((ok, ov), (nk, nv)) in old_td
+        .param_sink_traces
+        .iter()
+        .zip(new_td.param_sink_traces.iter())
+    {
+        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+            return false;
+        }
+    }
+    for ((ok, ov), (nk, nv)) in old_td
+        .internal_src_mut_traces
+        .iter()
+        .zip(new_td.internal_src_mut_traces.iter())
+    {
+        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+            return false;
+        }
+    }
+    for ((ok, ov), (nk, nv)) in old_td
+        .param_mut_traces
+        .iter()
+        .zip(new_td.param_mut_traces.iter())
+    {
+        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+            return false;
+        }
+    }
+    true
+}
+
+fn remap_span(
+    file: FileId,
+    span: ByteSpan,
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> (ByteSpan, bool) {
+    if let Some(fmap) = remaps.get(&file)
+        && let Some(&next) = fmap.get(&span)
+        && next != span
+    {
+        return (next, true);
+    }
+    (span, false)
+}
+
+fn apply_remaps_to_trace_data(
+    td: &mut SummaryTraceData,
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> usize {
+    let mut updated = 0usize;
+    let mut rebuild_src_idx = false;
+    for (file, span, _) in &mut td.source_meta {
+        let (next, changed) = remap_span(*file, *span, remaps);
+        if changed {
+            *span = next;
+            rebuild_src_idx = true;
+            updated += 1;
+        }
+    }
+    if rebuild_src_idx {
+        td.source_id_by_loc.clear();
+        for (idx, &(file, span, _)) in td.source_meta.iter().enumerate() {
+            td.source_id_by_loc.insert((file, span), idx as u32);
+        }
+    }
+    let mut rebuild_sink_idx = false;
+    for (file, span, _) in &mut td.sink_meta {
+        let (next, changed) = remap_span(*file, *span, remaps);
+        if changed {
+            *span = next;
+            rebuild_sink_idx = true;
+            updated += 1;
+        }
+    }
+    if rebuild_sink_idx {
+        td.sink_id_by_loc.clear();
+        for (idx, &(file, span, _)) in td.sink_meta.iter().enumerate() {
+            td.sink_id_by_loc.insert((file, span), idx as u32);
+        }
+    }
+    for steps in td
+        .internal_src_ret_traces
+        .values_mut()
+        .chain(td.param_ret_traces.values_mut())
+        .chain(td.param_sink_traces.values_mut())
+        .chain(td.internal_src_mut_traces.values_mut())
+        .chain(td.param_mut_traces.values_mut())
+    {
+        for step in steps {
+            let (next, changed) = remap_span(step.file, step.span, remaps);
+            if changed {
+                step.span = next;
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
+/// Incrementally solves context-sensitive interprocedural taint for one rule, reusing cached
+/// span-decoupled [`FunctionSummary`]s across revisions and enforcing Early Cutoff #2 (ADR 0005).
+///
+/// Produces findings, summaries, and completeness diagnostics identical to [`solve_taint_rule`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_taint_rule_incremental(
+    model: &ProgramModel,
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
+    file_texts: &BTreeMap<FileId, &str>,
+    rule_id: RuleId,
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+    dirty_files: &BTreeSet<FileId>,
+    cache: &mut IncrementalRuleCache,
+) -> (InterprocOutput, IncrementalSolveStats) {
+    let mut stats = IncrementalSolveStats::default();
+    let scc_order = compute_tarjan_sccs(model);
+
+    // Map current FuncId <-> stable (FileId, CallableId) keys.
+    let mut cur_keys: BTreeMap<FuncId, (FileId, CallableId)> = BTreeMap::new();
+    let mut key_to_cur_fid: BTreeMap<(FileId, CallableId), FuncId> = BTreeMap::new();
+    for meta in &model.funcs {
+        let key = (meta.file, meta.callable);
+        cur_keys.insert(meta.id, key);
+        key_to_cur_fid.insert(key, meta.id);
+    }
+
+    let mut old_to_new_fid: BTreeMap<FuncId, FuncId> = BTreeMap::new();
+    if cache.initialized {
+        for (&old_fid, &key) in &cache.prev_func_keys {
+            if let Some(&new_fid) = key_to_cur_fid.get(&key) {
+                old_to_new_fid.insert(old_fid, new_fid);
+            }
+        }
+    }
+
+    // Build current call-target snapshots per callable.
+    let mut cur_call_targets: BTreeMap<
+        (FileId, CallableId),
+        BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>,
+    > = BTreeMap::new();
+    for (site_key, site_meta) in &model.call_graph.sites {
+        cur_call_targets
+            .entry((site_key.file, site_key.callable))
+            .or_default()
+            .insert(
+                site_key.instr,
+                (
+                    translate_call_resolution(&site_meta.resolution, &cur_keys),
+                    site_meta.receiver_binds_self,
+                ),
+            );
+    }
+
+    // Determine reverse caller adjacency for Early Cutoff #2 propagation.
+    let mut reverse_callers: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
+    for (&caller, callees) in &model.call_graph.caller_callees {
+        for &callee in callees {
+            let list = reverse_callers.entry(callee).or_default();
+            if !list.contains(&caller) {
+                list.push(caller);
+            }
+        }
+    }
+
+    // Identify cyclic SCC membership and seed active summaries/trace_data in the new FuncId space.
+    let mut cur_is_cyclic: BTreeMap<(FileId, CallableId), bool> = BTreeMap::new();
+    for scc in &scc_order {
+        let is_cyclic = scc.len() > 1
+            || scc
+                .first()
+                .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
+        for &fid in scc {
+            if let Some(&key) = cur_keys.get(&fid) {
+                cur_is_cyclic.insert(key, is_cyclic);
+            }
+        }
+    }
+
+    let mut summaries: BTreeMap<FuncId, FunctionSummary> = BTreeMap::new();
+    let mut trace_data: BTreeMap<FuncId, SummaryTraceData> = BTreeMap::new();
+    let mut dirty_fids: BTreeSet<FuncId> = BTreeSet::new();
+
+    for meta in &model.funcs {
+        let key = (meta.file, meta.callable);
+        let fid = meta.id;
+        if !cache.initialized {
+            dirty_fids.insert(fid);
+            continue;
+        }
+        let mut needs_solve = dirty_files.contains(&meta.file);
+        if !needs_solve {
+            let same_params = cache
+                .prev_param_names
+                .get(&key)
+                .is_some_and(|p| p == &meta.param_names);
+            let same_calls = cache
+                .prev_call_targets
+                .get(&key)
+                .unwrap_or(&BTreeMap::new())
+                == cur_call_targets.get(&key).unwrap_or(&BTreeMap::new());
+            let same_cyclic = cache.prev_is_cyclic.get(&key) == cur_is_cyclic.get(&key);
+            if !same_params || !same_calls || !same_cyclic {
+                needs_solve = true;
+            }
+        }
+        if let Some(old_sum) = cache.summaries.get(&key)
+            && let Some(remapped_sum) = remap_summary_fids(old_sum, &old_to_new_fid)
+            && let Some(old_td) = cache.trace_data.get(&key)
+            && let Some(remapped_td) = remap_trace_data_fids(old_td, &old_to_new_fid)
+        {
+            summaries.insert(fid, remapped_sum);
+            trace_data.insert(fid, remapped_td);
+        } else {
+            needs_solve = true;
+        }
+        if needs_solve {
+            dirty_fids.insert(fid);
+        }
+    }
+
+    // Drop stale entries for removed files/callables.
+    if cache.initialized {
+        cache
+            .summaries
+            .retain(|k, _| key_to_cur_fid.contains_key(k));
+        cache
+            .trace_data
+            .retain(|k, _| key_to_cur_fid.contains_key(k));
+        cache
+            .fn_findings
+            .retain(|k, _| key_to_cur_fid.contains_key(k));
+        cache
+            .fn_incomplete
+            .retain(|k, _| key_to_cur_fid.contains_key(k));
+    } else {
+        cache.clear();
+    }
+
+    let max_scc_rounds = limits.max_scc_rounds.max(1);
+    let mut solved_fids: BTreeSet<FuncId> = BTreeSet::new();
+    let mut file_span_remaps: BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>> = BTreeMap::new();
+    let mut new_scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>> =
+        BTreeMap::new();
+
+    for scc in &scc_order {
+        let scc_keys: Vec<(FileId, CallableId)> = scc.iter().map(|fid| cur_keys[fid]).collect();
+        let is_cyclic = scc.len() > 1
+            || scc
+                .first()
+                .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
+        let has_dirty = scc.iter().any(|fid| dirty_fids.contains(fid));
+        let has_cached_scc_inc = !is_cyclic || cache.scc_incomplete.contains_key(&scc_keys);
+
+        if !has_dirty && has_cached_scc_inc {
+            for &fid in scc {
+                let key = cur_keys[&fid];
+                if let Some(s) = summaries.get(&fid) {
+                    cache.summaries.insert(key, s.clone());
+                }
+                if let Some(td) = trace_data.get(&fid) {
+                    cache.trace_data.insert(key, td.clone());
+                }
+            }
+            if let Some(inc) = cache.scc_incomplete.get(&scc_keys) {
+                new_scc_incomplete.insert(scc_keys, inc.clone());
+            }
+            continue;
+        }
+
+        stats.scc_solves += 1;
+
+        // Pre-bind taint specs only for callables in this dirty SCC.
+        let mut scc_bound_specs: BTreeMap<FuncId, BoundTaintSpecs> = BTreeMap::new();
+        for &fid in scc {
+            if let Some(&cfg) = cfgs.get(&fid) {
+                let specs = raw_specs_by_file
+                    .get(&cfg.file)
+                    .map_or_else(BoundTaintSpecs::default, |s| {
+                        bind_taint_specs(cfg, s, rule_id)
+                    });
+                scc_bound_specs.insert(fid, specs);
+            }
+        }
+
+        // Snapshot previous summaries and trace data before solving this SCC from scratch
+        // (so removed flows inside edited functions or cyclic SCCs are never retained).
+        let mut old_summaries: BTreeMap<FuncId, FunctionSummary> = BTreeMap::new();
+        let mut old_trace_data: BTreeMap<FuncId, SummaryTraceData> = BTreeMap::new();
+        for &fid in scc {
+            if let Some(s) = summaries.remove(&fid) {
+                old_summaries.insert(fid, s);
+            }
+            if let Some(td) = trace_data.remove(&fid) {
+                old_trace_data.insert(fid, td);
+            }
+        }
+
+        let round_cap = if is_cyclic { max_scc_rounds } else { 1 };
+        let mut converged = false;
+        let mut scc_findings: BTreeMap<FuncId, Vec<InterprocFinding>> = BTreeMap::new();
+        let mut scc_incomplete_map: BTreeMap<FuncId, Vec<IncompleteSiteKey>> = BTreeMap::new();
+
+        for _round in 0..round_cap {
+            let mut scc_changed = false;
+            for &fid in scc {
+                let Some(&cfg) = cfgs.get(&fid) else {
+                    continue;
+                };
+                let specs = scc_bound_specs
+                    .get(&fid)
+                    .expect("bound specs populated for dirty SCC");
+                let env = FnSolveEnv {
+                    model,
+                    summaries: &summaries,
+                    trace_data_map: &trace_data,
+                    file_texts,
+                    rule_id,
+                    library_models,
+                    limits,
+                };
+                let mut fn_res = analyze_function_summary(fid, cfg, specs, &env);
+                stats.functions_solved += 1;
+
+                // Replace per-callable findings and incomplete diagnostics with latest round results
+                // (retaining discovered findings across rounds for cyclic SCCs).
+                let f_entry = scc_findings.entry(fid).or_default();
+                let mut merged_findings: BTreeMap<
+                    (RuleId, FileId, ByteSpan, FileId, ByteSpan),
+                    InterprocFinding,
+                > = f_entry
+                    .drain(..)
+                    .map(|f| {
+                        (
+                            (
+                                f.rule_id,
+                                f.source_file,
+                                f.source_span,
+                                f.sink_file,
+                                f.sink_span,
+                            ),
+                            f,
+                        )
+                    })
+                    .collect();
+                for finding in fn_res.findings {
+                    insert_shortest_interproc_finding(&mut merged_findings, finding);
+                }
+                *f_entry = merged_findings.into_values().collect();
+
+                let inc_entry = scc_incomplete_map.entry(fid).or_default();
+                let mut inc_set: BTreeSet<IncompleteSiteKey> = inc_entry.drain(..).collect();
+                inc_set.extend(fn_res.incomplete);
+                *inc_entry = inc_set.into_iter().collect();
+
+                let td = trace_data.entry(fid).or_default();
+                let (src_remap, sink_remap) = merge_trace_data(fid, td, &mut fn_res.trace_data);
+                let remapped_summary =
+                    remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
+
+                let existing = summaries.entry(fid).or_default();
+                let changed = existing.join_from(&remapped_summary);
+                scc_changed |= changed;
+            }
+            if !scc_changed {
+                converged = true;
+                break;
+            }
+        }
+
+        if is_cyclic && !converged {
+            let mut inc = Vec::new();
+            for &fid in scc {
+                let meta = model.func(fid);
+                inc.push(IncompleteSiteKey::new(
+                    meta.file,
+                    meta.origin.range,
+                    IncompleteCode::SccFixpointBudgetExceeded,
+                    Some(rule_id),
+                ));
+            }
+            new_scc_incomplete.insert(scc_keys, inc);
+        }
+
+        // Apply Early Cutoff #2: compare new span-decoupled `FunctionSummary` against cached.
+        let scc_set: BTreeSet<FuncId> = scc.iter().copied().collect();
+        for &fid in scc {
+            solved_fids.insert(fid);
+            let key = cur_keys[&fid];
+            let new_sum = summaries.get(&fid).cloned().unwrap_or_default();
+            let new_td = trace_data.get(&fid).cloned().unwrap_or_default();
+
+            let mut propagate_to_callers = true;
+            if cache.initialized
+                && let Some(old_sum) = old_summaries.get(&fid)
+                && old_sum == &new_sum
+            {
+                let old_td = old_trace_data.get(&fid).cloned().unwrap_or_default();
+                if diff_trace_data_spans(&old_td, &new_td, &mut file_span_remaps) {
+                    propagate_to_callers = false;
+                    stats.early_cutoffs += 1;
+                }
+            }
+
+            if propagate_to_callers && let Some(callers) = reverse_callers.get(&fid) {
+                for &caller in callers {
+                    if !scc_set.contains(&caller) {
+                        dirty_fids.insert(caller);
+                    }
+                }
+            }
+
+            cache.summaries.insert(key, new_sum);
+            cache.trace_data.insert(key, new_td);
+            cache
+                .fn_findings
+                .insert(key, scc_findings.remove(&fid).unwrap_or_default());
+            cache
+                .fn_incomplete
+                .insert(key, scc_incomplete_map.remove(&fid).unwrap_or_default());
+        }
+    }
+
+    // Materialize updated UTF-8 byte spans for un-solved cached callers via FileSpanMap remaps.
+    if !file_span_remaps.is_empty() {
+        for (&fid, &key) in &cur_keys {
+            if solved_fids.contains(&fid) {
+                continue;
+            }
+            if let Some(findings) = cache.fn_findings.get_mut(&key) {
+                for f in findings.iter_mut() {
+                    let (ns, c1) = remap_span(f.source_file, f.source_span, &file_span_remaps);
+                    if c1 {
+                        f.source_span = ns;
+                        stats.spans_rematerialized += 1;
+                    }
+                    let (nk, c2) = remap_span(f.sink_file, f.sink_span, &file_span_remaps);
+                    if c2 {
+                        f.sink_span = nk;
+                        stats.spans_rematerialized += 1;
+                    }
+                    for step in &mut f.trace {
+                        let (ns, c) = remap_span(step.file, step.span, &file_span_remaps);
+                        if c {
+                            step.span = ns;
+                            stats.spans_rematerialized += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(td) = cache.trace_data.get_mut(&key) {
+                stats.spans_rematerialized += apply_remaps_to_trace_data(td, &file_span_remaps);
+            }
+        }
+    }
+
+    // Ensure rule_id on cached findings/incomplete matches the active compiled RuleId.
+    let mut all_findings: BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding> =
+        BTreeMap::new();
+    let mut all_incomplete: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
+
+    for key in key_to_cur_fid.keys() {
+        if let Some(findings) = cache.fn_findings.get_mut(key) {
+            for f in findings.iter_mut() {
+                f.rule_id = rule_id;
+                insert_shortest_interproc_finding(&mut all_findings, f.clone());
+            }
+        }
+        if let Some(incs) = cache.fn_incomplete.get_mut(key) {
+            for inc in incs.iter_mut() {
+                inc.rule = Some(rule_id);
+                all_incomplete.insert(*inc);
+            }
+        }
+    }
+    for incs in new_scc_incomplete.values_mut() {
+        for inc in incs.iter_mut() {
+            inc.rule = Some(rule_id);
+            all_incomplete.insert(*inc);
+        }
+    }
+
+    // Update cache snapshots for the next revision.
+    cache.initialized = true;
+    cache.scc_incomplete = new_scc_incomplete;
+    cache.prev_func_keys = cur_keys;
+    cache.prev_call_targets = cur_call_targets;
+    cache.prev_param_names = model
+        .funcs
+        .iter()
+        .map(|m| ((m.file, m.callable), m.param_names.clone()))
+        .collect();
+    cache.prev_is_cyclic = cur_is_cyclic;
+
+    (
+        InterprocOutput {
+            findings: all_findings.into_values().collect(),
+            summaries,
+            incomplete: all_incomplete.into_iter().collect(),
+            scc_order,
+        },
+        stats,
+    )
 }
 
 fn insert_shortest_interproc_finding(

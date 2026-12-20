@@ -175,7 +175,7 @@ impl From<String> for DiscoveryError {
     }
 }
 
-fn record_incomplete(
+pub(crate) fn record_incomplete(
     acc: &mut IncompleteCollector,
     sites: impl IntoIterator<Item = IncompleteSiteKey>,
     bounded_by_scan: bool,
@@ -199,7 +199,7 @@ fn install_cancel_handler() -> Arc<AtomicBool> {
     cancel
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
     let meta = fs::metadata(path)?;
     if meta.len() > max_bytes {
         return Ok(None);
@@ -848,7 +848,7 @@ pub fn run_scan(
     }
 }
 
-fn build_glob_set(patterns: &[String], flag: &str) -> Result<Option<GlobSet>, String> {
+pub(crate) fn build_glob_set(patterns: &[String], flag: &str) -> Result<Option<GlobSet>, String> {
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -1111,7 +1111,7 @@ fn discover_targets(
     })
 }
 
-fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
+pub(crate) fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
     let s = span.start as usize;
     let e = span.end as usize;
     if s > e || e > text.len() {
@@ -1129,7 +1129,7 @@ fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
     }
 }
 
-fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
+pub(crate) fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for r in roots {
         let norm = if r.is_absolute() {
@@ -1202,7 +1202,7 @@ fn longest_common_ancestor(dirs: &[&Path]) -> Option<PathBuf> {
 
 /// Returns `Some(true)` for `.git` (silent skip), `Some(false)` for vendor/site-packages/testdata/system headers
 /// (recorded as `SkippedScope`), or `None` if the directory should be scanned.
-fn classify_excluded_dir(path: &Path, include_tests: bool) -> Option<bool> {
+pub(crate) fn classify_excluded_dir(path: &Path, include_tests: bool) -> Option<bool> {
     let name = path.file_name().and_then(|s| s.to_str())?;
     if name == ".git" {
         return Some(true);
@@ -1219,7 +1219,7 @@ fn classify_excluded_dir(path: &Path, include_tests: bool) -> Option<bool> {
     None
 }
 
-fn is_default_excluded_file(path: &Path, include_tests: bool) -> bool {
+pub(crate) fn is_default_excluded_file(path: &Path, include_tests: bool) -> bool {
     if is_system_header_path(path) {
         return true;
     }
@@ -1244,7 +1244,7 @@ fn is_system_header_path(path: &Path) -> bool {
     }
 }
 
-fn language_for_path(path: &Path) -> Option<LanguageId> {
+pub(crate) fn language_for_path(path: &Path) -> Option<LanguageId> {
     let ext = path.extension().and_then(|s| s.to_str())?;
     match ext {
         "py" | "pyi" => Some(LanguageId::Python),
@@ -1255,7 +1255,7 @@ fn language_for_path(path: &Path) -> Option<LanguageId> {
     }
 }
 
-fn normalize_slashes(path: &Path) -> String {
+pub(crate) fn normalize_slashes(path: &Path) -> String {
     let s = path.to_string_lossy();
     if std::path::MAIN_SEPARATOR == '\\' {
         s.replace('\\', "/")

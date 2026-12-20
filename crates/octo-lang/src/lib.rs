@@ -36,7 +36,7 @@ pub use index::{LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter};
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
     build_program_model, build_program_model_from_summaries, extract_file_index_summary,
-    normalize_rel_path,
+    normalize_rel_path, refresh_file_spans_in_model,
 };
 
 /// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
