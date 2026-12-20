@@ -46,6 +46,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
                 callable: mod_callable,
                 name: None,
                 origin: ast.origin_span(ast.root),
+                origin_ast: Some(ast.root),
                 params: Vec::new(),
                 scope: mod_scope,
             },
@@ -189,6 +190,7 @@ fn lower_function_def<'a>(
             callable,
             name,
             origin: ast.origin_span(fn_id),
+            origin_ast: Some(fn_id),
             params: param_syms,
             scope: fn_scope,
         },
@@ -514,6 +516,7 @@ struct FnHeader {
     callable: CallableId,
     name: Option<String>,
     origin: OriginSpan,
+    origin_ast: Option<AstNodeId>,
     params: Vec<SymbolId>,
     scope: ScopeId,
 }
@@ -524,6 +527,7 @@ struct CfgBuilder<'a, 'r> {
     callable: CallableId,
     name: Option<String>,
     origin: OriginSpan,
+    origin_ast: Option<AstNodeId>,
     params: Vec<SymbolId>,
     scope: ScopeId,
     resolver: &'r mut SymbolResolver<'a>,
@@ -563,6 +567,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             callable: header.callable,
             name: header.name,
             origin: header.origin,
+            origin_ast: header.origin_ast,
             params: header.params,
             scope: header.scope,
             resolver,
@@ -670,6 +675,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             file: self.file_id,
             name: self.name,
             origin: self.origin,
+            origin_ast: self.origin_ast,
             params: self.params,
             entry: BasicBlockId(0),
             exit: self.exit_bb,
@@ -677,6 +683,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             edges: self.edges,
             temp_count: self.next_temp_id,
             live_out,
+            indirect_call_targets: std::collections::BTreeMap::new(),
         }
     }
 

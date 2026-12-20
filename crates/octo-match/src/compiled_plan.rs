@@ -1,7 +1,10 @@
-use crate::compiler::{CompiledFormula, CompiledRule, CompiledTaintClause};
+use crate::compiler::{
+    CompiledFormula, CompiledRule, CompiledRuleMeta, CompiledTaintClause,
+    collect_raw_indirect_sink_hints,
+};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, HoleKind, LanguageId, NormalizedAst, ParsedPattern,
-    PatternHoleKind, TaintClauseKind,
+    AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
+    NormalizedAst, ParsedPattern, PatternHoleKind, TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -47,6 +50,16 @@ pub(crate) struct CompiledTaintClausePlan {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct CompiledIndirectHint {
+    pub(crate) language: LanguageId,
+    pub(crate) call: DirectCallPatternSpec,
+    pub(crate) focus_arg_index: Option<usize>,
+    pub(crate) exact: bool,
+    pub(crate) excluded_calls: Vec<DirectCallPatternSpec>,
+    pub(crate) inside_groups: Vec<PatternId>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum CompiledRulePlan {
     Search {
         formula: CompiledFormulaPlan,
@@ -55,6 +68,7 @@ pub(crate) enum CompiledRulePlan {
         sources: Vec<CompiledTaintClausePlan>,
         sanitizers: Vec<CompiledTaintClausePlan>,
         sinks: Vec<CompiledTaintClausePlan>,
+        indirect_hints: Vec<CompiledIndirectHint>,
     },
 }
 
@@ -218,7 +232,7 @@ pub(crate) struct CompiledPlan {
     pub(crate) needs_any_kind_index: bool,
 }
 
-pub(crate) const AST_KIND_COUNT: usize = 51;
+pub(crate) const AST_KIND_COUNT: usize = 55;
 
 /// Maps every [`AstNodeKind`] variant exhaustively to a dense bit index `< 64`.
 #[inline]
@@ -275,6 +289,10 @@ pub(crate) const fn ast_kind_index(kind: AstNodeKind) -> usize {
         AstNodeKind::Defer => 48,
         AstNodeKind::LabeledStmt => 49,
         AstNodeKind::Declaration => 50,
+        AstNodeKind::Label => 51,
+        AstNodeKind::Goto => 52,
+        AstNodeKind::Cast => 53,
+        AstNodeKind::PreprocDirective => 54,
     }
 }
 
@@ -918,7 +936,11 @@ fn canonicalize_node(
     };
     let op = if matches!(
         node.kind,
-        AstNodeKind::BinaryOp | AstNodeKind::UnaryOp | AstNodeKind::BoolOp | AstNodeKind::AugAssign
+        AstNodeKind::BinaryOp
+            | AstNodeKind::UnaryOp
+            | AstNodeKind::BoolOp
+            | AstNodeKind::AugAssign
+            | AstNodeKind::Attribute
     ) {
         Some(pat.ast.op_text(node_id).to_string())
     } else {
@@ -938,10 +960,10 @@ fn canonicalize_node(
 }
 
 impl CompiledPlan {
-    pub(crate) fn build(compiled_rules: &[CompiledRule]) -> Self {
+    pub(crate) fn build(metas: &[CompiledRuleMeta], compiled_rules: &[CompiledRule]) -> Self {
         let mut builder = PlanBuilder::new();
         let mut rule_plans = Vec::with_capacity(compiled_rules.len());
-        for rule in compiled_rules {
+        for (meta, rule) in metas.iter().zip(compiled_rules.iter()) {
             match rule {
                 CompiledRule::Search { formula } => {
                     let (fplan, _) = builder.compile_formula(formula);
@@ -968,10 +990,42 @@ impl CompiledPlan {
                     let srcs = compile_clauses(&mut builder, sources);
                     let sans = compile_clauses(&mut builder, sanitizers);
                     let snks = compile_clauses(&mut builder, sinks);
+                    let mut indirect_hints = Vec::new();
+                    for &lang in &meta.languages {
+                        for sink in sinks {
+                            let mut raw_hints = Vec::new();
+                            collect_raw_indirect_sink_hints(
+                                sink.exact,
+                                &sink.formula,
+                                lang,
+                                &mut raw_hints,
+                            );
+                            for rh in raw_hints {
+                                let mut inside_groups = Vec::new();
+                                for inside_group in rh.insides {
+                                    if let Some(pat) =
+                                        inside_group.iter().find(|p| p.language == lang)
+                                    {
+                                        let (pat_id, _) = builder.intern_pattern(pat);
+                                        inside_groups.push(pat_id);
+                                    }
+                                }
+                                indirect_hints.push(CompiledIndirectHint {
+                                    language: lang,
+                                    call: rh.call,
+                                    focus_arg_index: rh.focus_arg_index,
+                                    exact: rh.exact,
+                                    excluded_calls: rh.excluded_calls,
+                                    inside_groups,
+                                });
+                            }
+                        }
+                    }
                     rule_plans.push(CompiledRulePlan::Taint {
                         sources: srcs,
                         sanitizers: sans,
                         sinks: snks,
+                        indirect_hints,
                     });
                 }
             }

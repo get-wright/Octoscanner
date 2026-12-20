@@ -174,14 +174,15 @@ rules:
 
 #[test]
 fn rejects_unimplemented_language_tags_explicitly() {
-    let tmp_file = std::env::temp_dir().join(format!("octoscanner-c-{}.yaml", std::process::id()));
+    let tmp_file =
+        std::env::temp_dir().join(format!("octoscanner-cpp-{}.yaml", std::process::id()));
     fs::write(
         &tmp_file,
         r#"
 rules:
-  - id: c-rule
-    languages: [c]
-    message: C rule not yet implemented
+  - id: cpp-rule
+    languages: [cpp]
+    message: C++ rule not yet implemented
     severity: WARNING
     pattern: system($CMD)
 "#,
@@ -202,7 +203,7 @@ rules:
         stderr.contains("E_UNSUPPORTED_OPERATOR"),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("c"), "stderr: {stderr}");
+    assert!(stderr.contains("cpp"), "stderr: {stderr}");
 }
 
 #[test]

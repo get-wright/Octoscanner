@@ -74,6 +74,7 @@ pub(crate) fn parse_and_lower_go(
             LoweredFile {
                 ast: NormalizedAst::empty(file_id, LanguageId::Go, text),
                 incomplete,
+                included_headers: Vec::new(),
                 cancelled,
                 timed_out,
             }
@@ -1080,8 +1081,11 @@ fn lower_go_tree(
             nodes,
             children: children_buf,
             root: root_id,
+            span_map: None,
+            expansions: None,
         },
         incomplete,
+        included_headers: Vec::new(),
         cancelled,
         timed_out,
     }

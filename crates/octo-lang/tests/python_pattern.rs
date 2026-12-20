@@ -2,11 +2,11 @@ use octo_core::{LanguageId, PatternHoleKind, PatternLanguageHost};
 use octo_lang::LanguageRegistry;
 
 #[test]
-fn supports_python_and_go_today() {
+fn supports_python_go_and_c_today() {
     let host = LanguageRegistry::new();
     assert!(host.supports_language(LanguageId::Python));
     assert!(host.supports_language(LanguageId::Go));
-    assert!(!host.supports_language(LanguageId::C));
+    assert!(host.supports_language(LanguageId::C));
     assert!(!host.supports_language(LanguageId::Cpp));
 
     assert_eq!(host.grammar_abi_version(LanguageId::Python), 15);
@@ -14,14 +14,12 @@ fn supports_python_and_go_today() {
     assert_eq!(host.grammar_abi_version(LanguageId::C), 15);
     assert_eq!(host.grammar_abi_version(LanguageId::Cpp), 14);
 
-    for (lang, tag) in [(LanguageId::C, "c"), (LanguageId::Cpp, "cpp")] {
-        let err = host.parse_pattern(lang, "foo()").unwrap_err();
-        assert!(
-            err.message.contains(tag),
-            "expected language tag `{tag}` in error: {}",
-            err.message
-        );
-    }
+    let err = host.parse_pattern(LanguageId::Cpp, "foo()").unwrap_err();
+    assert!(
+        err.message.contains("cpp"),
+        "expected language tag `cpp` in error: {}",
+        err.message
+    );
 }
 
 #[test]

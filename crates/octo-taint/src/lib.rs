@@ -8,7 +8,10 @@ mod models;
 mod shape;
 mod solver;
 
-pub use bind::{BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs};
+pub use bind::{
+    BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_with_ast,
+    bind_taint_specs_with_hints,
+};
 pub use interproc::{
     AccessPath, FunctionSummary, InterprocFinding, InterprocOutput, compute_tarjan_sccs,
     solve_taint_rule,
@@ -18,5 +21,5 @@ pub use octo_core::ExactnessDefaults;
 pub use shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};
 pub use solver::{
     LocalTaintOutput, TaintFinding, TaintLimits, TaintTraceStep, analyze_local_taint,
-    analyze_local_taint_with_rule,
+    analyze_local_taint_with_hints, analyze_local_taint_with_rule,
 };

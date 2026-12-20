@@ -682,6 +682,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             edges: self.edges,
             temp_count: self.next_temp,
             live_out,
+            indirect_call_targets: std::collections::BTreeMap::new(),
+            origin_ast: None,
         }
     }
 

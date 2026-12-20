@@ -3,6 +3,10 @@
 //! `tree_sitter::Tree`, `Node<'tree>`, `TreeCursor<'tree>`, and grammar `u16` IDs
 //! never leave this crate.
 
+mod c_cfg;
+mod c_lower;
+mod c_pattern;
+mod c_preproc;
 mod go_cfg;
 mod go_lower;
 mod go_pattern;
@@ -17,6 +21,7 @@ use octo_core::{
     ByteSpan, FileCfgs, FileId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
     ParsedPattern, PatternLanguageHost, PatternParseError,
 };
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -28,10 +33,12 @@ use std::time::Instant;
 pub struct LoweredFile {
     pub ast: NormalizedAst,
     pub incomplete: Vec<IncompleteSiteKey>,
+    pub included_headers: Vec<IncludedHeader>,
     pub cancelled: bool,
     pub timed_out: bool,
 }
 
+pub use c_preproc::{IncludedHeader, PreprocConfig};
 pub use index::{LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter};
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
@@ -44,11 +51,51 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     match ast.language {
         LanguageId::Python => python_cfg::lower_file_to_cfgs(ast, file_id),
         LanguageId::Go => go_cfg::lower_file_to_cfgs(ast, file_id),
-        LanguageId::C | LanguageId::Cpp => FileCfgs {
+        LanguageId::C => c_cfg::lower_file_to_cfgs(ast, file_id),
+        LanguageId::Cpp => FileCfgs {
             file: file_id,
             ..FileCfgs::default()
         },
     }
+}
+
+/// Runs the bounded C preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
+/// the expanded buffer into a [`NormalizedAst`] with `SpanMap` + `ExpansionTable` provenance.
+///
+/// The `tree_sitter::Tree` is dropped before returning. Downstream taint analysis resolves every
+/// finding, trace step, and incomplete diagnostic back to original UTF-8 `OriginSpan`s.
+pub fn preprocess_and_lower_c_file(
+    file_id: FileId,
+    file_path: Option<&Path>,
+    text: Arc<str>,
+    preproc: &PreprocConfig,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
+    if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return LoweredFile {
+            ast: NormalizedAst::empty(file_id, LanguageId::C, text),
+            incomplete: Vec::new(),
+            included_headers: Vec::new(),
+            cancelled: true,
+            timed_out: false,
+        };
+    }
+    if limits.deadline.is_some_and(|d| Instant::now() >= d) {
+        let len = text.len().min(u32::MAX as usize) as u32;
+        return LoweredFile {
+            ast: NormalizedAst::empty(file_id, LanguageId::C, text),
+            incomplete: vec![IncompleteSiteKey::new(
+                file_id,
+                ByteSpan::new(0, len),
+                IncompleteCode::FileTimeoutExceeded,
+                None,
+            )],
+            included_headers: Vec::new(),
+            cancelled: false,
+            timed_out: true,
+        };
+    }
+    c_lower::preprocess_and_lower_c(file_id, file_path, &text, preproc, limits)
 }
 
 /// Resource limits and cooperative cancellation controls for parsing and lowering.
@@ -93,6 +140,7 @@ pub fn parse_and_lower_file_with_limits(
         return LoweredFile {
             ast: NormalizedAst::empty(file_id, language, text),
             incomplete: Vec::new(),
+            included_headers: Vec::new(),
             cancelled: true,
             timed_out: false,
         };
@@ -107,6 +155,7 @@ pub fn parse_and_lower_file_with_limits(
                 IncompleteCode::FileTimeoutExceeded,
                 None,
             )],
+            included_headers: Vec::new(),
             cancelled: false,
             timed_out: true,
         };
@@ -114,7 +163,8 @@ pub fn parse_and_lower_file_with_limits(
     match language {
         LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
         LanguageId::Go => go_lower::parse_and_lower_go(file_id, text, limits),
-        LanguageId::C | LanguageId::Cpp => {
+        LanguageId::C => c_lower::parse_and_lower_c_original(file_id, text, limits),
+        LanguageId::Cpp => {
             let len = text.len().min(u32::MAX as usize) as u32;
             LoweredFile {
                 ast: NormalizedAst::empty(file_id, language, text),
@@ -124,6 +174,7 @@ pub fn parse_and_lower_file_with_limits(
                     IncompleteCode::UnsupportedLanguageConstruct,
                     None,
                 )],
+                included_headers: Vec::new(),
                 cancelled: false,
                 timed_out: false,
             }
@@ -151,7 +202,10 @@ impl LanguageRegistry {
 
 impl PatternLanguageHost for LanguageRegistry {
     fn supports_language(&self, language: LanguageId) -> bool {
-        matches!(language, LanguageId::Python | LanguageId::Go)
+        matches!(
+            language,
+            LanguageId::Python | LanguageId::Go | LanguageId::C
+        )
     }
 
     fn parse_pattern(
@@ -162,10 +216,7 @@ impl PatternLanguageHost for LanguageRegistry {
         match language {
             LanguageId::Python => python_pattern::parse_python_pattern(source),
             LanguageId::Go => go_pattern::parse_go_pattern(source),
-            LanguageId::C => Err(PatternParseError::new(
-                "language 'c' adapter is not yet implemented (planned for Ticket 11)",
-                ByteSpan::new(0, source.len() as u32),
-            )),
+            LanguageId::C => c_pattern::parse_c_pattern(source),
             LanguageId::Cpp => Err(PatternParseError::new(
                 "language 'cpp' adapter is not yet implemented (planned for Ticket 13)",
                 ByteSpan::new(0, source.len() as u32),

@@ -49,6 +49,207 @@ impl OriginSpan {
     }
 }
 
+/// Provenance entry recording a macro expansion's call site and definition site (ADR 0004).
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ExpansionEntry {
+    pub call_site: OriginSpan,
+    pub def_site: OriginSpan,
+    pub macro_name: String,
+}
+
+/// Table of macro expansions indexed by [`ExpansionId`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExpansionTable {
+    entries: Vec<ExpansionEntry>,
+}
+
+impl ExpansionTable {
+    /// Creates an empty expansion table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts an expansion record and returns its [`ExpansionId`].
+    pub fn push(&mut self, entry: ExpansionEntry) -> ExpansionId {
+        let id = ExpansionId(self.entries.len() as u32);
+        self.entries.push(entry);
+        id
+    }
+
+    /// Returns the expansion entry for `id`.
+    #[inline]
+    pub fn get(&self, id: ExpansionId) -> Option<&ExpansionEntry> {
+        self.entries.get(id.0 as usize)
+    }
+
+    /// Returns the number of recorded expansions.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns whether no expansions have been recorded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Single sorted interval mapping an expanded-buffer UTF-8 byte range to its [`OriginSpan`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct SpanMapEntry {
+    pub expanded_start: u32,
+    pub expanded_end: u32,
+    pub origin: OriginSpan,
+}
+
+/// Binary-searchable mapping from expanded UTF-8 byte spans back to original [`OriginSpan`]s.
+///
+/// Empty maps act as the identity mapping for unpreprocessed languages (Python/Go).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SpanMap {
+    entries: Vec<SpanMapEntry>,
+}
+
+impl SpanMap {
+    /// Creates a new `SpanMap` from entries sorted by `expanded_start`.
+    pub fn new(mut entries: Vec<SpanMapEntry>) -> Self {
+        entries.sort_by_key(|e| (e.expanded_start, e.expanded_end));
+        Self { entries }
+    }
+
+    /// Returns whether this map has no intervals (identity mapping).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the underlying sorted entries.
+    #[inline]
+    pub fn entries(&self) -> &[SpanMapEntry] {
+        &self.entries
+    }
+
+    /// Maps an expanded UTF-8 [`ByteSpan`] back to its original [`OriginSpan`].
+    ///
+    /// - For verbatim unexpanded intervals (`expanded_len == origin_len`), interpolates exact sub-spans.
+    /// - For macro-expanded tokens (`expansion.is_some()`), returns the recorded call-site/argument span.
+    /// - When a span covers multiple intervals from the same file and expansion, merges their range.
+    pub fn resolve_span(&self, span: ByteSpan, fallback_file: FileId) -> OriginSpan {
+        if self.entries.is_empty() {
+            return OriginSpan::direct(fallback_file, span);
+        }
+        let start_idx = self.find_entry_index(span.start);
+        let Some(si) = start_idx else {
+            return OriginSpan::direct(fallback_file, span);
+        };
+        let first = &self.entries[si];
+        let end_probe = if span.end > span.start {
+            span.end - 1
+        } else {
+            span.start
+        };
+        let ei = self.find_entry_index(end_probe).unwrap_or(si);
+        let last = &self.entries[ei];
+
+        // Exact sub-range inside one verbatim (non-resized) segment.
+        if si == ei
+            && first.origin.expansion.is_none()
+            && first.expanded_end.saturating_sub(first.expanded_start) == first.origin.range.len()
+        {
+            let s_delta = span.start.saturating_sub(first.expanded_start);
+            let e_delta = span.end.saturating_sub(first.expanded_start);
+            let orig_start = first
+                .origin
+                .range
+                .start
+                .saturating_add(s_delta)
+                .min(first.origin.range.end);
+            let orig_end = first
+                .origin
+                .range
+                .start
+                .saturating_add(e_delta)
+                .min(first.origin.range.end)
+                .max(orig_start);
+            return OriginSpan::direct(first.origin.file, ByteSpan::new(orig_start, orig_end));
+        }
+
+        // Single macro-expanded segment (e.g., `RUN(cmd)` -> `system(cmd)` or substituted arg `cmd`).
+        if si == ei {
+            return first.origin;
+        }
+
+        // Multi-segment span originating from the exact same file & expansion.
+        if first.origin.file == last.origin.file && first.origin.expansion == last.origin.expansion
+        {
+            let first_verbatim = first.origin.expansion.is_none()
+                && first.expanded_end.saturating_sub(first.expanded_start)
+                    == first.origin.range.len();
+            let last_verbatim = last.origin.expansion.is_none()
+                && last.expanded_end.saturating_sub(last.expanded_start) == last.origin.range.len();
+            let orig_start = if first_verbatim {
+                let delta = span.start.saturating_sub(first.expanded_start);
+                first
+                    .origin
+                    .range
+                    .start
+                    .saturating_add(delta)
+                    .min(first.origin.range.end)
+            } else {
+                first.origin.range.start
+            };
+            let orig_end = if last_verbatim {
+                let delta = span.end.saturating_sub(last.expanded_start);
+                last.origin
+                    .range
+                    .start
+                    .saturating_add(delta)
+                    .min(last.origin.range.end)
+            } else {
+                last.origin.range.end
+            };
+            let (lo, hi) = if orig_start <= orig_end {
+                (orig_start, orig_end)
+            } else {
+                (
+                    first.origin.range.start.min(last.origin.range.start),
+                    first.origin.range.end.max(last.origin.range.end),
+                )
+            };
+            return OriginSpan {
+                file: first.origin.file,
+                range: ByteSpan::new(lo, hi),
+                expansion: first.origin.expansion,
+            };
+        }
+
+        // Macro call spanning body + argument tokens: prefer the outermost expansion call-site origin
+        // if `first` or `last` carries an expansion from the same call.
+        if let Some(exp_id) = first.origin.expansion
+            && last.origin.file == first.origin.file
+        {
+            let min_s = first.origin.range.start.min(last.origin.range.start);
+            let max_e = first.origin.range.end.max(last.origin.range.end);
+            return OriginSpan {
+                file: first.origin.file,
+                range: ByteSpan::new(min_s, max_e),
+                expansion: Some(exp_id),
+            };
+        }
+
+        first.origin
+    }
+
+    fn find_entry_index(&self, offset: u32) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let idx = self.entries.partition_point(|e| e.expanded_start <= offset);
+        Some(idx.saturating_sub(1))
+    }
+}
+
 /// Compact line-start index mapping UTF-8 byte offsets to 1-based `(line, column)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LineIndex {

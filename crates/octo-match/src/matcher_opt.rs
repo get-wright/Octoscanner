@@ -7,7 +7,7 @@ use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
-    IncompleteSiteKey, NormalizedAst, RawSpecMatch, RuleId,
+    IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch, RuleId, RuleMode,
 };
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
@@ -971,7 +971,8 @@ impl<'a> OptRuleMatcher<'a> {
             AstNodeKind::BinaryOp
             | AstNodeKind::UnaryOp
             | AstNodeKind::BoolOp
-            | AstNodeKind::AugAssign => {
+            | AstNodeKind::AugAssign
+            | AstNodeKind::Attribute => {
                 if pat.ast.op_text(pat_id) != self.ast.op_text(src_id) {
                     return;
                 }
@@ -1458,19 +1459,21 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
-        | AstNodeKind::AugAssign => {
+        | AstNodeKind::AugAssign
+        | AstNodeKind::Attribute => {
             ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
         }
         _ => children_structurally_equal(ast, a, b),
     }
 }
 
-/// Executes compiled optimized rule matching against `ast`.
-pub(crate) fn match_file_opt_with_control(
+/// Executes compiled optimized rule matching against `ast`, optionally restricted to `mode_filter`.
+pub(crate) fn match_file_opt_with_mode(
     rules: &CompiledRuleSet,
     ast: &NormalizedAst,
     file_id: FileId,
     limits: &MatchLimits,
+    mode_filter: Option<RuleMode>,
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> FileMatchOutput {
@@ -1539,6 +1542,11 @@ pub(crate) fn match_file_opt_with_control(
         if !meta.languages.contains(&ast.language) {
             continue;
         }
+        if let Some(filter) = mode_filter
+            && meta.mode != filter
+        {
+            continue;
+        }
 
         let mut matcher = OptRuleMatcher::new(
             ast,
@@ -1573,6 +1581,7 @@ pub(crate) fn match_file_opt_with_control(
                 sources,
                 sanitizers,
                 sinks,
+                indirect_hints,
             } => {
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
                     let hits = matcher.eval_formula(&clause.formula);
@@ -1597,6 +1606,43 @@ pub(crate) fn match_file_opt_with_control(
                     }
                     if matcher.timed_out || matcher.budget_exceeded {
                         break;
+                    }
+                }
+                if !matcher.timed_out && !matcher.budget_exceeded {
+                    for ih in indirect_hints {
+                        if ih.language != ast.language {
+                            continue;
+                        }
+                        let mut inside_spans = Vec::new();
+                        if !ih.inside_groups.is_empty() {
+                            let mut first = true;
+                            for &pat_id in &ih.inside_groups {
+                                let cur_spans: Vec<ByteSpan> = matcher
+                                    .match_compiled_pattern(pat_id)
+                                    .iter()
+                                    .map(|h| h.span)
+                                    .collect();
+                                if first {
+                                    inside_spans = cur_spans;
+                                    first = false;
+                                } else {
+                                    inside_spans.retain(|s| {
+                                        cur_spans
+                                            .iter()
+                                            .any(|o| o.start <= s.start && s.end <= o.end)
+                                    });
+                                }
+                            }
+                        }
+                        output.indirect_sink_hints.push(IndirectSinkHint {
+                            rule_id: meta.id,
+                            call: ih.call.clone(),
+                            focus_arg_index: ih.focus_arg_index,
+                            exact: ih.exact,
+                            excluded_calls: ih.excluded_calls.clone(),
+                            requires_inside: !ih.inside_groups.is_empty(),
+                            inside_spans,
+                        });
                     }
                 }
             }

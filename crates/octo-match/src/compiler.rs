@@ -1,8 +1,9 @@
 use crate::compiled_plan::CompiledPlan;
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    ExactnessDefaults, LanguageId, ParsedPattern, PatternLanguageHost, RuleConfigError,
-    RuleConfigErrorCode, RuleId, RuleMode, Severity, TaintClauseKind,
+    AstNodeKind, DirectCallPatternSpec, ExactnessDefaults, HoleKind, IndirectArgConstraint,
+    IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind, PatternLanguageHost,
+    RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity, TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -63,6 +64,33 @@ impl CompiledRuleSet {
         &self.active_languages
     }
 
+    /// Extracts direct-call sink hints for `language` so local function-pointer bindings
+    /// (e.g., C `void (*fn)(char *) = system; fn(user);`) can match direct-call taint sinks.
+    pub fn indirect_sink_hints(&self, language: LanguageId) -> Vec<IndirectSinkHint> {
+        let mut hints = Vec::new();
+        for (meta, plan) in self.meta.iter().zip(self.plan.rules.iter()) {
+            if !meta.languages.contains(&language) {
+                continue;
+            }
+            if let crate::compiled_plan::CompiledRulePlan::Taint { indirect_hints, .. } = plan {
+                for ih in indirect_hints {
+                    if ih.language == language {
+                        hints.push(IndirectSinkHint {
+                            rule_id: meta.id,
+                            call: ih.call.clone(),
+                            focus_arg_index: ih.focus_arg_index,
+                            exact: ih.exact,
+                            excluded_calls: ih.excluded_calls.clone(),
+                            requires_inside: !ih.inside_groups.is_empty(),
+                            inside_spans: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        hints
+    }
+
     #[cfg(feature = "naive-reference")]
     pub(crate) fn compiled_rules(&self) -> &[CompiledRule] {
         &self.compiled_rules
@@ -71,6 +99,178 @@ impl CompiledRuleSet {
     pub(crate) fn plan(&self) -> &CompiledPlan {
         &self.plan
     }
+}
+
+pub(crate) struct RawIndirectSinkHint<'a> {
+    pub(crate) call: DirectCallPatternSpec,
+    pub(crate) focus_arg_index: Option<usize>,
+    pub(crate) exact: bool,
+    pub(crate) excluded_calls: Vec<DirectCallPatternSpec>,
+    pub(crate) insides: &'a [Vec<ParsedPattern>],
+}
+
+pub(crate) fn collect_raw_indirect_sink_hints<'a>(
+    exact: bool,
+    formula: &'a CompiledFormula,
+    language: LanguageId,
+    out: &mut Vec<RawIndirectSinkHint<'a>>,
+) {
+    match formula {
+        CompiledFormula::Pattern { patterns } => {
+            if let Some(pat) = patterns.iter().find(|p| p.language == language)
+                && let Some((call, focus_arg_index)) = extract_direct_call_hint(pat, None)
+            {
+                out.push(RawIndirectSinkHint {
+                    call,
+                    focus_arg_index,
+                    exact,
+                    excluded_calls: Vec::new(),
+                    insides: &[],
+                });
+            }
+        }
+        CompiledFormula::Either { alternatives } => {
+            for alt in alternatives {
+                collect_raw_indirect_sink_hints(exact, alt, language, out);
+            }
+        }
+        CompiledFormula::Conjunction {
+            positives,
+            insides,
+            nots,
+            focus_metavariable,
+        } => {
+            if positives.len() != 1 {
+                return;
+            }
+            // Extract direct-call `pattern-not` exclusions; bail if any `pattern-not` is not a direct call
+            // so we never violate a complex exclusion.
+            let mut excluded_calls = Vec::new();
+            for not_group in nots {
+                let Some(not_pat) = not_group.iter().find(|p| p.language == language) else {
+                    continue;
+                };
+                let Some((excl, _)) = extract_direct_call_hint(not_pat, None) else {
+                    return;
+                };
+                excluded_calls.push(excl);
+            }
+            match &positives[0] {
+                CompiledFormula::Pattern { patterns } => {
+                    if let Some(pat) = patterns.iter().find(|p| p.language == language)
+                        && let Some((call, focus_arg_index)) =
+                            extract_direct_call_hint(pat, focus_metavariable.as_deref())
+                    {
+                        out.push(RawIndirectSinkHint {
+                            call,
+                            focus_arg_index,
+                            exact,
+                            excluded_calls,
+                            insides: insides.as_slice(),
+                        });
+                    }
+                }
+                other => {
+                    let start = out.len();
+                    collect_raw_indirect_sink_hints(exact, other, language, out);
+                    for hint in &mut out[start..] {
+                        hint.excluded_calls.extend(excluded_calls.iter().cloned());
+                        if !insides.is_empty() && hint.insides.is_empty() {
+                            hint.insides = insides.as_slice();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_direct_call_hint(
+    pat: &ParsedPattern,
+    focus_mv: Option<&str>,
+) -> Option<(DirectCallPatternSpec, Option<usize>)> {
+    let root_kids = pat.ast.child_ids(pat.ast.root);
+    if root_kids.len() != 1 {
+        return None;
+    }
+    let mut target = root_kids[0];
+    if pat.ast.node(target).kind == AstNodeKind::ExprStmt {
+        let sk = pat.ast.child_ids(target);
+        if sk.len() == 1 {
+            target = sk[0];
+        }
+    }
+    if pat.ast.node(target).kind != AstNodeKind::Call {
+        return None;
+    }
+    let call_kids = pat.ast.child_ids(target);
+    let &callee_id = call_kids.first()?;
+    if pat.ast.node(callee_id).kind != AstNodeKind::Identifier {
+        return None;
+    }
+    let callee_name = pat.ast.node_text(callee_id).to_string();
+
+    let mut args = Vec::new();
+    let mut has_arg_ellipsis = false;
+    let mut focus_arg_index = None;
+    let mut arg_pos = 0usize;
+
+    for &arg_id in &call_kids[1..] {
+        let node = pat.ast.node(arg_id);
+        match node.kind {
+            AstNodeKind::Hole {
+                kind: HoleKind::ArgumentEllipsis,
+                ..
+            } => {
+                has_arg_ellipsis = true;
+            }
+            AstNodeKind::Hole {
+                kind: HoleKind::Metavariable,
+                index,
+            } => {
+                if let Some(mv_name) = focus_mv
+                    && let Some(hole) = pat.holes.get(index as usize)
+                    && let PatternHoleKind::Metavariable { name } = &hole.kind
+                    && name == mv_name
+                {
+                    focus_arg_index = Some(arg_pos);
+                }
+                args.push(IndirectArgConstraint::Any);
+                arg_pos += 1;
+            }
+            AstNodeKind::Hole {
+                kind: HoleKind::Ellipsis,
+                ..
+            } => {
+                args.push(IndirectArgConstraint::Any);
+                arg_pos += 1;
+            }
+            AstNodeKind::Literal => {
+                args.push(IndirectArgConstraint::Literal(
+                    pat.ast.node_text(arg_id).trim().to_string(),
+                ));
+                arg_pos += 1;
+            }
+            _ => {
+                args.push(IndirectArgConstraint::Any);
+                arg_pos += 1;
+            }
+        }
+    }
+
+    // If a focus metavariable was specified but did not match a direct argument slot, skip hint extraction.
+    if focus_mv.is_some() && focus_arg_index.is_none() {
+        return None;
+    }
+
+    Some((
+        DirectCallPatternSpec {
+            callee_name,
+            args,
+            has_arg_ellipsis,
+        },
+        focus_arg_index,
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -281,7 +481,7 @@ pub fn compile_rules(
         return Err(errors);
     }
 
-    let plan = CompiledPlan::build(&compiled_rules);
+    let plan = CompiledPlan::build(&meta, &compiled_rules);
 
     Ok(CompiledRuleSet {
         meta,

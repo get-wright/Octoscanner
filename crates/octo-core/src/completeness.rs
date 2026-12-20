@@ -50,10 +50,12 @@ pub enum IncompleteCode {
     ShapeDepthBudgetExceeded,
     PolymorphicTargetBudgetExceeded,
     TraceHopBudgetExceeded,
+    PreprocBudgetExceeded,
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
     UnsupportedLanguageConstruct,
+    MissingHeader,
     DynamicDispatchOrReflection,
     DecoratorIndirection,
 }
@@ -73,9 +75,11 @@ impl IncompleteCode {
             | Self::ShapeDepthBudgetExceeded
             | Self::PolymorphicTargetBudgetExceeded
             | Self::TraceHopBudgetExceeded
+            | Self::PreprocBudgetExceeded
             | Self::FileTimeoutExceeded
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
             Self::UnsupportedLanguageConstruct
+            | Self::MissingHeader
             | Self::DynamicDispatchOrReflection
             | Self::DecoratorIndirection => IncompleteClass::PrecisionTierGap,
             Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
@@ -95,10 +99,12 @@ impl IncompleteCode {
             Self::ShapeDepthBudgetExceeded => "SHAPE_DEPTH_BUDGET_EXCEEDED",
             Self::PolymorphicTargetBudgetExceeded => "POLYMORPHIC_TARGET_BUDGET_EXCEEDED",
             Self::TraceHopBudgetExceeded => "TRACE_HOP_BUDGET_EXCEEDED",
+            Self::PreprocBudgetExceeded => "PREPROC_BUDGET_EXCEEDED",
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
+            Self::MissingHeader => "MISSING_HEADER",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
             Self::DecoratorIndirection => "DECORATOR_INDIRECTION",
         }
@@ -119,10 +125,14 @@ impl IncompleteCode {
             Self::ShapeDepthBudgetExceeded => "taint shape depth limit exceeded (folded)",
             Self::PolymorphicTargetBudgetExceeded => "polymorphic call target limit exceeded",
             Self::TraceHopBudgetExceeded => "taint trace hop limit exceeded",
+            Self::PreprocBudgetExceeded => {
+                "preprocessor macro recursion or expansion budget exceeded"
+            }
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
+            Self::MissingHeader => "included header file could not be resolved",
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"
             }

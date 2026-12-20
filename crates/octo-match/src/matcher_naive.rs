@@ -453,7 +453,8 @@ impl<'a> RuleMatcher<'a> {
             AstNodeKind::BinaryOp
             | AstNodeKind::UnaryOp
             | AstNodeKind::BoolOp
-            | AstNodeKind::AugAssign => {
+            | AstNodeKind::AugAssign
+            | AstNodeKind::Attribute => {
                 if pat.ast.op_text(pat_id) != self.ast.op_text(src_id) {
                     return Vec::new();
                 }
@@ -728,7 +729,8 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
-        | AstNodeKind::AugAssign => {
+        | AstNodeKind::AugAssign
+        | AstNodeKind::Attribute => {
             ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
         }
         _ => children_structurally_equal(ast, a, b),

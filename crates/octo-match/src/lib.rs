@@ -13,6 +13,7 @@ pub use compiler::{
 };
 pub use matcher::{
     FileMatchOutput, MatchLimits, StructuralMatch, match_file, match_file_with_control,
+    match_file_with_mode,
 };
 #[cfg(feature = "naive-reference")]
 pub use matcher_naive::match_file_naive;

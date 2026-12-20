@@ -74,6 +74,8 @@ fn mk_cfg(
         edges: vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)],
         temp_count: 16,
         live_out: Vec::new(),
+        indirect_call_targets: BTreeMap::new(),
+        origin_ast: None,
     }
 }
 
@@ -1310,6 +1312,8 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         ],
         temp_count: 4,
         live_out: Vec::new(),
+        indirect_call_targets: BTreeMap::new(),
+        origin_ast: None,
     };
     let mut cg = CallGraph::new();
     cg.insert_site(
