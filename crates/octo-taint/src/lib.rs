@@ -8,7 +8,8 @@ mod shape;
 mod solver;
 
 pub use bind::{
-    BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_with_hints,
+    BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_with_ast,
+    bind_taint_specs_with_hints,
 };
 pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;

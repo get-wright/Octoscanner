@@ -1,7 +1,7 @@
 //! Intraprocedural forward CFG worklist fixpoint with field/container taint shapes,
 //! bounded loop convergence, ADR 0001 exactness, and collapsed statement-level traces.
 
-use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs_with_hints};
+use crate::bind::{BoundSink, BoundTaintSpecs, ast_span_of, bind_taint_specs_with_ast};
 use crate::models::LibraryModelCatalog;
 use crate::shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};
 use octo_core::{
@@ -151,7 +151,7 @@ fn analyze_local_taint_with_rule_and_hints(
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
 ) -> LocalTaintOutput {
-    let specs = bind_taint_specs_with_hints(cfg, raw_specs, rule_id, indirect_sink_hints);
+    let specs = bind_taint_specs_with_ast(cfg, Some(ast), raw_specs, rule_id, indirect_sink_hints);
     if specs.sources.is_empty()
         && specs.exact_rval_sources.is_empty()
         && specs.nonexact_source_spans.is_empty()
@@ -259,10 +259,9 @@ fn analyze_local_taint_with_rule_and_hints(
 
     let mut incomplete = Vec::new();
     if budget_exceeded {
-        let origin = ast.resolve_origin(cfg.origin.range);
         incomplete.push(IncompleteSiteKey::new(
-            origin.file,
-            origin.range,
+            cfg.origin.file,
+            cfg.origin.range,
             IncompleteCode::LocalFixpointBudgetExceeded,
             Some(rule_id),
         ));
@@ -368,9 +367,10 @@ impl<'a> TransferCtx<'a> {
     }
 
     fn eval_rval(&self, rv: &octo_core::Rval, env: &Env) -> TaintShape {
+        let rv_ast_span = ast_span_of(Some(self.ast), rv.origin_ast, rv.origin.range);
         // Exact or nonexact sanitizer covering this expression suppresses taint.
-        if self.specs.is_exact_rval_sanitized(rv)
-            || self.specs.is_in_nonexact_sanitizer(rv.origin.range)
+        if self.specs.is_exact_rval_sanitized(rv, rv_ast_span)
+            || self.specs.is_in_nonexact_sanitizer(rv_ast_span)
         {
             return TaintShape::bot();
         }
@@ -400,14 +400,14 @@ impl<'a> TransferCtx<'a> {
         };
 
         // Exact non-call source bound directly to this Rval (e.g., `request.GET`, `d[k]`).
-        if let Some(srcs) = self.specs.exact_sources_for_rval(rv) {
+        if let Some(srcs) = self.specs.exact_sources_for_rval(rv, rv_ast_span) {
             for s in srcs {
                 shape.join(&self.make_source_shape(s.span), self.max_shape_depth);
             }
         }
 
         // Nonexact source covering this subexpression adds its source taint.
-        if let Some(src_span) = self.specs.enclosing_nonexact_source(rv.origin.range) {
+        if let Some(src_span) = self.specs.enclosing_nonexact_source(rv_ast_span) {
             shape.join(&self.make_source_shape(src_span), self.max_shape_depth);
         }
 
@@ -420,7 +420,8 @@ impl<'a> TransferCtx<'a> {
         focus: FocusTarget,
         env: &Env,
     ) -> Option<TaintSet> {
-        if rv.origin_ast == Some(focus.node) || rv.origin.range == focus.span {
+        let rv_ast_span = ast_span_of(Some(self.ast), rv.origin_ast, rv.origin.range);
+        if rv.origin_ast == Some(focus.node) || rv_ast_span == focus.span {
             return Some(self.eval_rval(rv, env).flatten_all());
         }
         match &rv.kind {
@@ -479,7 +480,8 @@ impl<'a> TransferCtx<'a> {
         };
         let sinks_cloned = sinks.clone();
         for sink in &sinks_cloned {
-            if self.specs.is_in_nonexact_sanitizer(rv.origin.range) {
+            let rv_ast_span = ast_span_of(Some(self.ast), rv.origin_ast, rv.origin.range);
+            if self.specs.is_in_nonexact_sanitizer(rv_ast_span) {
                 continue;
             }
             let taint = if let Some(focus) = sink.focus {
@@ -593,17 +595,19 @@ impl<'a> TransferCtx<'a> {
                 };
 
                 if instr.is_statement_step && !instr.is_synthetic && !val.is_empty() {
+                    let instr_ast_span =
+                        ast_span_of(Some(self.ast), instr.origin_ast, instr.origin.range);
                     let step = TraceStepEntry {
                         kind: TraceStepKind::Propagation,
-                        span: instr.origin.range,
-                        message: self.snippet(instr.origin.range),
+                        span: instr_ast_span,
+                        message: self.snippet(instr_ast_span),
                     };
                     // Avoid redundant propagation step when the statement IS the exact source span.
                     let is_same_as_source = self
                         .specs
                         .sources
                         .get(&instr.id)
-                        .is_some_and(|s| s.iter().any(|b| b.span == instr.origin.range));
+                        .is_some_and(|s| s.iter().any(|b| b.span == instr_ast_span));
                     if !is_same_as_source {
                         val = val.with_step(&step, self.max_trace_hops);
                     }

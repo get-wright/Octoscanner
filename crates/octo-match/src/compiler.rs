@@ -1,8 +1,8 @@
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    AstNodeKind, ExactnessDefaults, HoleKind, IndirectSinkHint, LanguageId, ParsedPattern,
-    PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode,
-    Severity, TaintClauseKind,
+    AstNodeKind, DirectCallPatternSpec, ExactnessDefaults, HoleKind, IndirectArgConstraint,
+    IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind, PatternLanguageHost,
+    RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity, TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -90,29 +90,40 @@ impl CompiledRuleSet {
     }
 }
 
-fn extract_indirect_sink_hints(
+pub(crate) struct RawIndirectSinkHint<'a> {
+    pub(crate) rule_id: RuleId,
+    pub(crate) call: DirectCallPatternSpec,
+    pub(crate) focus_arg_index: Option<usize>,
+    pub(crate) exact: bool,
+    pub(crate) excluded_calls: Vec<DirectCallPatternSpec>,
+    pub(crate) insides: &'a [Vec<ParsedPattern>],
+}
+
+pub(crate) fn collect_raw_indirect_sink_hints<'a>(
     rule_id: RuleId,
     exact: bool,
-    formula: &CompiledFormula,
+    formula: &'a CompiledFormula,
     language: LanguageId,
-    out: &mut Vec<IndirectSinkHint>,
+    out: &mut Vec<RawIndirectSinkHint<'a>>,
 ) {
     match formula {
         CompiledFormula::Pattern { patterns } => {
             if let Some(pat) = patterns.iter().find(|p| p.language == language)
-                && let Some((callee_name, focus_arg_index)) = extract_direct_call_hint(pat, None)
+                && let Some((call, focus_arg_index)) = extract_direct_call_hint(pat, None)
             {
-                out.push(IndirectSinkHint {
+                out.push(RawIndirectSinkHint {
                     rule_id,
-                    callee_name,
+                    call,
                     focus_arg_index,
                     exact,
+                    excluded_calls: Vec::new(),
+                    insides: &[],
                 });
             }
         }
         CompiledFormula::Either { alternatives } => {
             for alt in alternatives {
-                extract_indirect_sink_hints(rule_id, exact, alt, language, out);
+                collect_raw_indirect_sink_hints(rule_id, exact, alt, language, out);
             }
         }
         CompiledFormula::Conjunction {
@@ -121,23 +132,45 @@ fn extract_indirect_sink_hints(
             nots,
             focus_metavariable,
         } => {
-            if insides.is_empty() && nots.is_empty() && positives.len() == 1 {
-                match &positives[0] {
-                    CompiledFormula::Pattern { patterns } => {
-                        if let Some(pat) = patterns.iter().find(|p| p.language == language)
-                            && let Some((callee_name, focus_arg_index)) =
-                                extract_direct_call_hint(pat, focus_metavariable.as_deref())
-                        {
-                            out.push(IndirectSinkHint {
-                                rule_id,
-                                callee_name,
-                                focus_arg_index,
-                                exact,
-                            });
-                        }
+            if positives.len() != 1 {
+                return;
+            }
+            // Extract direct-call `pattern-not` exclusions; bail if any `pattern-not` is not a direct call
+            // so we never violate a complex exclusion.
+            let mut excluded_calls = Vec::new();
+            for not_group in nots {
+                let Some(not_pat) = not_group.iter().find(|p| p.language == language) else {
+                    continue;
+                };
+                let Some((excl, _)) = extract_direct_call_hint(not_pat, None) else {
+                    return;
+                };
+                excluded_calls.push(excl);
+            }
+            match &positives[0] {
+                CompiledFormula::Pattern { patterns } => {
+                    if let Some(pat) = patterns.iter().find(|p| p.language == language)
+                        && let Some((call, focus_arg_index)) =
+                            extract_direct_call_hint(pat, focus_metavariable.as_deref())
+                    {
+                        out.push(RawIndirectSinkHint {
+                            rule_id,
+                            call,
+                            focus_arg_index,
+                            exact,
+                            excluded_calls,
+                            insides: insides.as_slice(),
+                        });
                     }
-                    other => {
-                        extract_indirect_sink_hints(rule_id, exact, other, language, out);
+                }
+                other => {
+                    let start = out.len();
+                    collect_raw_indirect_sink_hints(rule_id, exact, other, language, out);
+                    for hint in &mut out[start..] {
+                        hint.excluded_calls.extend(excluded_calls.iter().cloned());
+                        if !insides.is_empty() && hint.insides.is_empty() {
+                            hint.insides = insides.as_slice();
+                        }
                     }
                 }
             }
@@ -145,10 +178,32 @@ fn extract_indirect_sink_hints(
     }
 }
 
+fn extract_indirect_sink_hints(
+    rule_id: RuleId,
+    exact: bool,
+    formula: &CompiledFormula,
+    language: LanguageId,
+    out: &mut Vec<IndirectSinkHint>,
+) {
+    let mut raw = Vec::new();
+    collect_raw_indirect_sink_hints(rule_id, exact, formula, language, &mut raw);
+    for r in raw {
+        out.push(IndirectSinkHint {
+            rule_id: r.rule_id,
+            call: r.call,
+            focus_arg_index: r.focus_arg_index,
+            exact: r.exact,
+            excluded_calls: r.excluded_calls,
+            requires_inside: !r.insides.is_empty(),
+            inside_spans: Vec::new(),
+        });
+    }
+}
+
 fn extract_direct_call_hint(
     pat: &ParsedPattern,
     focus_mv: Option<&str>,
-) -> Option<(String, Option<usize>)> {
+) -> Option<(DirectCallPatternSpec, Option<usize>)> {
     let root_kids = pat.ast.child_ids(pat.ast.root);
     if root_kids.len() != 1 {
         return None;
@@ -169,24 +224,68 @@ fn extract_direct_call_hint(
         return None;
     }
     let callee_name = pat.ast.node_text(callee_id).to_string();
-    let focus_arg_index = if let Some(mv_name) = focus_mv {
-        call_kids[1..].iter().position(|&arg_id| {
-            if let AstNodeKind::Hole {
+
+    let mut args = Vec::new();
+    let mut has_arg_ellipsis = false;
+    let mut focus_arg_index = None;
+    let mut arg_pos = 0usize;
+
+    for &arg_id in &call_kids[1..] {
+        let node = pat.ast.node(arg_id);
+        match node.kind {
+            AstNodeKind::Hole {
+                kind: HoleKind::ArgumentEllipsis,
+                ..
+            } => {
+                has_arg_ellipsis = true;
+            }
+            AstNodeKind::Hole {
                 kind: HoleKind::Metavariable,
                 index,
-            } = pat.ast.node(arg_id).kind
-                && let Some(hole) = pat.holes.get(index as usize)
-                && let PatternHoleKind::Metavariable { name } = &hole.kind
-            {
-                name == mv_name
-            } else {
-                false
+            } => {
+                if let Some(mv_name) = focus_mv
+                    && let Some(hole) = pat.holes.get(index as usize)
+                    && let PatternHoleKind::Metavariable { name } = &hole.kind
+                    && name == mv_name
+                {
+                    focus_arg_index = Some(arg_pos);
+                }
+                args.push(IndirectArgConstraint::Any);
+                arg_pos += 1;
             }
-        })
-    } else {
-        None
-    };
-    Some((callee_name, focus_arg_index))
+            AstNodeKind::Hole {
+                kind: HoleKind::Ellipsis,
+                ..
+            } => {
+                args.push(IndirectArgConstraint::Any);
+                arg_pos += 1;
+            }
+            AstNodeKind::Literal => {
+                args.push(IndirectArgConstraint::Literal(
+                    pat.ast.node_text(arg_id).trim().to_string(),
+                ));
+                arg_pos += 1;
+            }
+            _ => {
+                args.push(IndirectArgConstraint::Any);
+                arg_pos += 1;
+            }
+        }
+    }
+
+    // If a focus metavariable was specified but did not match a direct argument slot, skip hint extraction.
+    if focus_mv.is_some() && focus_arg_index.is_none() {
+        return None;
+    }
+
+    Some((
+        DirectCallPatternSpec {
+            callee_name,
+            args,
+            has_arg_ellipsis,
+        },
+        focus_arg_index,
+    ))
 }
 
 #[derive(Clone, Debug)]

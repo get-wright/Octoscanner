@@ -5,8 +5,9 @@
 //! plus largest-contained-non-synthetic-node selection when `exact == true`.
 
 use octo_core::{
-    AstNodeId, BasicBlockId, ByteSpan, CallTarget, FocusTarget, FunctionCfg, IlInstrKind, IlNodeId,
-    IndirectSinkHint, RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
+    AstNodeId, BasicBlockId, ByteSpan, CallTarget, DirectCallPatternSpec, FocusTarget, FunctionCfg,
+    IlInstrKind, IlNodeId, IndirectArgConstraint, IndirectSinkHint, NormalizedAst, RawSpecMatch,
+    RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,24 +72,39 @@ impl BoundTaintSpecs {
     }
 
     /// Checks whether a specific `Rval` is hit by an `exact: true` source.
-    pub fn exact_sources_for_rval(&self, rv: &Rval) -> Option<&[BoundSource]> {
+    pub fn exact_sources_for_rval(&self, rv: &Rval, ast_span: ByteSpan) -> Option<&[BoundSource]> {
         let key = RvalKey {
             origin_ast: rv.origin_ast,
-            span: rv.origin.range,
+            span: ast_span,
         };
-        if let Some(list) = self.exact_rval_sources.get(&key) {
-            return Some(list.as_slice());
-        }
-        None
+        self.exact_rval_sources.get(&key).map(Vec::as_slice)
     }
 
     /// Checks whether a specific `Rval` is hit by an `exact: true` sanitizer.
-    pub fn is_exact_rval_sanitized(&self, rv: &Rval) -> bool {
+    pub fn is_exact_rval_sanitized(&self, rv: &Rval, ast_span: ByteSpan) -> bool {
         self.exact_rval_sanitizers.contains(&RvalKey {
             origin_ast: rv.origin_ast,
-            span: rv.origin.range,
+            span: ast_span,
         })
     }
+}
+
+/// Returns the coordinate-space byte span matching `NormalizedAst` / `RawSpecMatch`.
+///
+/// For preprocessed C/C++ CFGs whose `origin` already carries resolved original UTF-8 spans,
+/// uses `ast.node(origin_ast).span` so containment matches stay in one consistent space.
+#[inline]
+pub(crate) fn ast_span_of(
+    ast: Option<&NormalizedAst>,
+    origin_ast: Option<AstNodeId>,
+    origin_range: ByteSpan,
+) -> ByteSpan {
+    if let (Some(a), Some(nid)) = (ast, origin_ast)
+        && let Some(node) = a.nodes.get(nid.0 as usize)
+    {
+        return node.span;
+    }
+    origin_range
 }
 
 struct InstrSite {
@@ -114,25 +130,63 @@ fn span_contains(outer: ByteSpan, inner: ByteSpan) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 
-fn collect_rval_sites(owner: RvalOwner, rv: &Rval, out: &mut Vec<RvalSite>) {
+fn collect_rval_sites(
+    ast: Option<&NormalizedAst>,
+    owner: RvalOwner,
+    rv: &Rval,
+    out: &mut Vec<RvalSite>,
+) {
     out.push(RvalSite {
         owner,
         origin_ast: rv.origin_ast,
-        span: rv.origin.range,
+        span: ast_span_of(ast, rv.origin_ast, rv.origin.range),
     });
     match &rv.kind {
         RvalKind::Var(_) | RvalKind::Literal => {}
-        RvalKind::Unary(inner) => collect_rval_sites(owner, inner, out),
+        RvalKind::Unary(inner) => collect_rval_sites(ast, owner, inner, out),
         RvalKind::Binary(l, r) => {
-            collect_rval_sites(owner, l, out);
-            collect_rval_sites(owner, r, out);
+            collect_rval_sites(ast, owner, l, out);
+            collect_rval_sites(ast, owner, r, out);
         }
         RvalKind::Container(items) | RvalKind::Format(items) => {
             for item in items {
-                collect_rval_sites(owner, item, out);
+                collect_rval_sites(ast, owner, item, out);
             }
         }
     }
+}
+
+fn direct_call_spec_matches(
+    spec: &DirectCallPatternSpec,
+    callee_name: &str,
+    args: &[Rval],
+    ast: Option<&NormalizedAst>,
+) -> bool {
+    if spec.callee_name != callee_name {
+        return false;
+    }
+    if spec.has_arg_ellipsis {
+        if args.len() < spec.args.len() {
+            return false;
+        }
+    } else if args.len() != spec.args.len() {
+        return false;
+    }
+    for (constraint, arg) in spec.args.iter().zip(args.iter()) {
+        if let IndirectArgConstraint::Literal(expected) = constraint {
+            if !matches!(arg.kind, RvalKind::Literal) {
+                return false;
+            }
+            let Some(a) = ast else {
+                return false;
+            };
+            let arg_span = ast_span_of(Some(a), arg.origin_ast, arg.origin.range);
+            if a.slice(arg_span).trim() != expected {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Binds `RawSpecMatch`es for `rule_id` onto `cfg`'s non-synthetic `IlNodeId`s,
@@ -142,7 +196,7 @@ pub fn bind_taint_specs(
     specs: &[RawSpecMatch],
     rule_id: RuleId,
 ) -> BoundTaintSpecs {
-    bind_taint_specs_with_hints(cfg, specs, rule_id, &[])
+    bind_taint_specs_with_ast(cfg, None, specs, rule_id, &[])
 }
 
 /// Binds `RawSpecMatch`es plus optional indirect function-pointer sink hints for `rule_id`.
@@ -152,8 +206,20 @@ pub fn bind_taint_specs_with_hints(
     rule_id: RuleId,
     indirect_sink_hints: &[IndirectSinkHint],
 ) -> BoundTaintSpecs {
+    bind_taint_specs_with_ast(cfg, None, specs, rule_id, indirect_sink_hints)
+}
+
+/// Binds `RawSpecMatch`es using `ast` node spans when `cfg` carries resolved `OriginSpan`s
+/// (preprocessed C/C++ dual view).
+pub fn bind_taint_specs_with_ast(
+    cfg: &FunctionCfg,
+    ast: Option<&NormalizedAst>,
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    indirect_sink_hints: &[IndirectSinkHint],
+) -> BoundTaintSpecs {
     let mut bound = BoundTaintSpecs::default();
-    let cfg_span = cfg.origin.range;
+    let cfg_span = ast_span_of(ast, cfg.origin_ast, cfg.origin.range);
 
     let mut sites: Vec<InstrSite> = Vec::new();
     let mut rval_sites: Vec<RvalSite> = Vec::new();
@@ -164,12 +230,14 @@ pub fn bind_taint_specs_with_hints(
                 sites.push(InstrSite {
                     id: instr.id,
                     origin_ast: instr.origin_ast,
-                    span: instr.origin.range,
+                    span: ast_span_of(ast, instr.origin_ast, instr.origin.range),
                 });
             }
             let owner = RvalOwner::Instr(instr.id);
             match &instr.kind {
-                IlInstrKind::Assign { src, .. } => collect_rval_sites(owner, src, &mut rval_sites),
+                IlInstrKind::Assign { src, .. } => {
+                    collect_rval_sites(ast, owner, src, &mut rval_sites)
+                }
                 IlInstrKind::Call {
                     callee,
                     receiver,
@@ -178,21 +246,21 @@ pub fn bind_taint_specs_with_hints(
                     ..
                 } => {
                     if let CallTarget::Dynamic(rv) = callee {
-                        collect_rval_sites(owner, rv, &mut rval_sites);
+                        collect_rval_sites(ast, owner, rv, &mut rval_sites);
                     }
                     if let Some(recv) = receiver {
-                        collect_rval_sites(owner, recv, &mut rval_sites);
+                        collect_rval_sites(ast, owner, recv, &mut rval_sites);
                     }
                     for a in args {
-                        collect_rval_sites(owner, a, &mut rval_sites);
+                        collect_rval_sites(ast, owner, a, &mut rval_sites);
                     }
                     for (_, v) in kwargs {
-                        collect_rval_sites(owner, v, &mut rval_sites);
+                        collect_rval_sites(ast, owner, v, &mut rval_sites);
                     }
                 }
                 IlInstrKind::Opaque { inputs, .. } => {
                     for inp in inputs {
-                        collect_rval_sites(owner, inp, &mut rval_sites);
+                        collect_rval_sites(ast, owner, inp, &mut rval_sites);
                     }
                 }
             }
@@ -200,10 +268,10 @@ pub fn bind_taint_specs_with_hints(
         let term_owner = RvalOwner::Terminator(bb.id);
         match &bb.terminator {
             Terminator::Branch { cond, .. } => {
-                collect_rval_sites(term_owner, cond, &mut rval_sites)
+                collect_rval_sites(ast, term_owner, cond, &mut rval_sites)
             }
             Terminator::Return(Some(rv)) | Terminator::Throw(Some(rv)) => {
-                collect_rval_sites(term_owner, rv, &mut rval_sites);
+                collect_rval_sites(ast, term_owner, rv, &mut rval_sites);
             }
             _ => {}
         }
@@ -312,7 +380,9 @@ pub fn bind_taint_specs_with_hints(
                             let term_span = match &bb.terminator {
                                 Terminator::Return(Some(rv))
                                 | Terminator::Throw(Some(rv))
-                                | Terminator::Branch { cond: rv, .. } => Some(rv.origin.range),
+                                | Terminator::Branch { cond: rv, .. } => {
+                                    Some(ast_span_of(ast, rv.origin_ast, rv.origin.range))
+                                }
                                 _ => None,
                             };
                             if let Some(ts) = term_span
@@ -332,7 +402,9 @@ pub fn bind_taint_specs_with_hints(
                         let term_span = match &bb.terminator {
                             Terminator::Return(Some(rv))
                             | Terminator::Throw(Some(rv))
-                            | Terminator::Branch { cond: rv, .. } => Some(rv.origin.range),
+                            | Terminator::Branch { cond: rv, .. } => {
+                                Some(ast_span_of(ast, rv.origin_ast, rv.origin.range))
+                            }
                             _ => None,
                         };
                         if let Some(ts) = term_span
@@ -346,8 +418,8 @@ pub fn bind_taint_specs_with_hints(
         }
     }
 
-    // Bind locally resolved indirect function-pointer calls (e.g. C `fn = system; fn(user);`)
-    // against direct-call sink hints for this rule.
+    // Bind locally resolved indirect function-pointer calls (e.g. C `fn = popen; fn(user, "r");`)
+    // against direct-call sink hints while honoring arity, literal args, `pattern-not`, and `pattern-inside`.
     if !cfg.indirect_call_targets.is_empty() && !indirect_sink_hints.is_empty() {
         for bb in &cfg.blocks {
             for instr in &bb.instrs {
@@ -357,25 +429,42 @@ pub fn bind_taint_specs_with_hints(
                 let IlInstrKind::Call { args, .. } = &instr.kind else {
                     continue;
                 };
+                let call_ast_span = ast_span_of(ast, instr.origin_ast, instr.origin.range);
                 for hint in indirect_sink_hints {
                     if hint.rule_id != rule_id {
                         continue;
                     }
-                    if !targets.iter().any(|t| t == &hint.callee_name) {
+                    if hint.requires_inside
+                        && !hint
+                            .inside_spans
+                            .iter()
+                            .any(|&s| span_contains(s, call_ast_span))
+                    {
+                        continue;
+                    }
+                    let matched_target = targets.iter().find(|t| {
+                        direct_call_spec_matches(&hint.call, t, args, ast)
+                            && !hint
+                                .excluded_calls
+                                .iter()
+                                .any(|ex| direct_call_spec_matches(ex, t, args, ast))
+                    });
+                    if matched_target.is_none() {
                         continue;
                     }
                     let (focus, report_span) = if let Some(idx) = hint.focus_arg_index {
                         if let Some(arg) = args.get(idx) {
+                            let arg_span = ast_span_of(ast, arg.origin_ast, arg.origin.range);
                             let ft = FocusTarget {
                                 node: arg.origin_ast.unwrap_or(AstNodeId(0)),
-                                span: arg.origin.range,
+                                span: arg_span,
                             };
-                            (Some(ft), arg.origin.range)
+                            (Some(ft), arg_span)
                         } else {
                             continue;
                         }
                     } else {
-                        (None, instr.origin.range)
+                        (None, call_ast_span)
                     };
                     bound.sinks.entry(instr.id).or_default().push(BoundSink {
                         rule_id,

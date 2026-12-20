@@ -87,12 +87,6 @@ struct ScanArgs {
     /// Optional overall scan timeout in seconds (supports fractional values).
     #[arg(long = "timeout")]
     timeout: Option<f64>,
-    /// Additional header search directory for C/C++ preprocessing (repeatable).
-    #[arg(short = 'I', long = "include-dir")]
-    include_dirs: Vec<PathBuf>,
-    /// Predefined macro for C/C++ preprocessing (`NAME` or `NAME=VALUE`, repeatable).
-    #[arg(short = 'D', long = "define")]
-    defines: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -119,8 +113,6 @@ fn main() -> ExitCode {
                 max_cfg_iters,
                 file_timeout,
                 timeout,
-                include_dirs,
-                defines,
             } = *args;
             let host = LanguageRegistry::new();
             // Fail closed: compile all rules atomically before discovering or reading any target source file.
@@ -148,8 +140,6 @@ fn main() -> ExitCode {
                 max_cfg_iters,
                 file_timeout,
                 timeout,
-                include_dirs,
-                defines,
             };
             run_scan(config, compiled, &host)
         }

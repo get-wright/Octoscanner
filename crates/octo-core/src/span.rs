@@ -130,26 +130,6 @@ impl SpanMap {
         &self.entries
     }
 
-    /// Resolves a single expanded UTF-8 byte offset via binary search.
-    pub fn resolve_offset(&self, offset: u32) -> Option<OriginSpan> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let idx = self.entries.partition_point(|e| e.expanded_start <= offset);
-        if idx > 0 {
-            let entry = &self.entries[idx - 1];
-            if offset < entry.expanded_end
-                || (offset == entry.expanded_end && entry.expanded_start == entry.expanded_end)
-            {
-                return Some(entry.origin);
-            }
-            if offset == entry.expanded_end {
-                return Some(entry.origin);
-            }
-        }
-        self.entries.get(idx).map(|e| e.origin)
-    }
-
     /// Maps an expanded UTF-8 [`ByteSpan`] back to its original [`OriginSpan`].
     ///
     /// - For verbatim unexpanded intervals (`expanded_len == origin_len`), interpolates exact sub-spans.
@@ -262,23 +242,11 @@ impl SpanMap {
     }
 
     fn find_entry_index(&self, offset: u32) -> Option<usize> {
-        let idx = self.entries.partition_point(|e| e.expanded_start <= offset);
-        if idx > 0 {
-            let candidate = idx - 1;
-            let entry = &self.entries[candidate];
-            if offset < entry.expanded_end || entry.expanded_start == entry.expanded_end {
-                return Some(candidate);
-            }
-            if offset == entry.expanded_end {
-                return Some(candidate);
-            }
-            return Some(candidate);
-        }
         if self.entries.is_empty() {
-            None
-        } else {
-            Some(0)
+            return None;
         }
+        let idx = self.entries.partition_point(|e| e.expanded_start <= offset);
+        Some(idx.saturating_sub(1))
     }
 }
 

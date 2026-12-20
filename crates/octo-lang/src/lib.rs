@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub use c_preproc::PreprocConfig;
+pub use c_preproc::{IncludedHeader, PreprocConfig};
 pub use python_lower::LoweredFile;
 
 /// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
@@ -52,6 +52,7 @@ pub fn preprocess_and_lower_c_file(
         return LoweredFile {
             ast: NormalizedAst::empty(file_id, LanguageId::C, text),
             incomplete: Vec::new(),
+            included_headers: Vec::new(),
             cancelled: true,
             timed_out: false,
         };
@@ -66,6 +67,7 @@ pub fn preprocess_and_lower_c_file(
                 IncompleteCode::FileTimeoutExceeded,
                 None,
             )],
+            included_headers: Vec::new(),
             cancelled: false,
             timed_out: true,
         };
@@ -115,6 +117,7 @@ pub fn parse_and_lower_file_with_limits(
         return LoweredFile {
             ast: NormalizedAst::empty(file_id, language, text),
             incomplete: Vec::new(),
+            included_headers: Vec::new(),
             cancelled: true,
             timed_out: false,
         };
@@ -129,6 +132,7 @@ pub fn parse_and_lower_file_with_limits(
                 IncompleteCode::FileTimeoutExceeded,
                 None,
             )],
+            included_headers: Vec::new(),
             cancelled: false,
             timed_out: true,
         };
@@ -146,6 +150,7 @@ pub fn parse_and_lower_file_with_limits(
                     IncompleteCode::UnsupportedLanguageConstruct,
                     None,
                 )],
+                included_headers: Vec::new(),
                 cancelled: false,
                 timed_out: false,
             }

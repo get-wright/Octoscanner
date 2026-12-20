@@ -224,6 +224,7 @@ pub struct FunctionCfg {
     pub file: FileId,
     pub name: Option<String>,
     pub origin: OriginSpan,
+    pub origin_ast: Option<AstNodeId>,
     pub params: Vec<SymbolId>,
     pub entry: BasicBlockId,
     pub exit: BasicBlockId,
@@ -272,12 +273,31 @@ pub struct RawSpecMatch {
     pub report_span: ByteSpan,
 }
 
+/// Argument constraint for a direct-call sink hint used to match indirect function-pointer calls.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum IndirectArgConstraint {
+    Any,
+    Literal(String),
+}
+
+/// Extracted direct-call pattern constraint (`callee(arg0, ...)`).
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct DirectCallPatternSpec {
+    pub callee_name: String,
+    pub args: Vec<IndirectArgConstraint>,
+    pub has_arg_ellipsis: bool,
+}
+
 /// Extracted direct-call sink hint allowing local function-pointer bindings (e.g. C `fn = system; fn(x)`)
-/// to match direct-call sink patterns such as `system($CMD)` without rewriting original ASTs.
+/// to match direct-call sink patterns such as `popen($CMD, "r")` without rewriting original ASTs.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct IndirectSinkHint {
     pub rule_id: RuleId,
-    pub callee_name: String,
+    pub call: DirectCallPatternSpec,
     pub focus_arg_index: Option<usize>,
     pub exact: bool,
+    pub excluded_calls: Vec<DirectCallPatternSpec>,
+    /// When `true`, `inside_spans` must contain the call site (derived from `pattern-inside` clauses).
+    pub requires_inside: bool,
+    pub inside_spans: Vec<ByteSpan>,
 }

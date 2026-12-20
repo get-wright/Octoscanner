@@ -1,7 +1,10 @@
-use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
+use crate::compiler::{
+    CompiledFormula, CompiledRule, CompiledRuleSet, collect_raw_indirect_sink_hints,
+};
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
-    IncompleteSiteKey, NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
+    IncompleteSiteKey, IndirectSinkHint, NormalizedAst, ParsedPattern, PatternHoleKind,
+    RawSpecMatch, RuleId, RuleMode,
 };
 use rustc_hash::FxHashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +38,7 @@ pub struct StructuralMatch {
 pub struct FileMatchOutput {
     pub findings: Vec<StructuralMatch>,
     pub raw_taint_specs: Vec<RawSpecMatch>,
+    pub indirect_sink_hints: Vec<IndirectSinkHint>,
     pub incomplete: Vec<IncompleteSiteKey>,
     pub cancelled: bool,
     pub timed_out: bool,
@@ -784,6 +788,19 @@ pub fn match_file_with_control(
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> FileMatchOutput {
+    match_file_with_mode(rules, ast, file_id, limits, None, deadline, cancel)
+}
+
+/// Runs rules filtered by optional `mode_filter` (used for strict ADR 0002 / ADR 0004 dual-view C matching).
+pub fn match_file_with_mode(
+    rules: &CompiledRuleSet,
+    ast: &NormalizedAst,
+    file_id: FileId,
+    limits: &MatchLimits,
+    mode_filter: Option<RuleMode>,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> FileMatchOutput {
     let mut output = FileMatchOutput::default();
     let mut seen: FxHashSet<(RuleId, ByteSpan)> = FxHashSet::default();
     let mut seen_specs: FxHashSet<RawSpecMatch> = FxHashSet::default();
@@ -805,6 +822,9 @@ pub fn match_file_with_control(
             return output;
         }
         if !meta.languages.contains(&ast.language) {
+            continue;
+        }
+        if mode_filter.is_some_and(|m| meta.mode != m) {
             continue;
         }
 
@@ -857,6 +877,55 @@ pub fn match_file_with_control(
                     }
                     if matcher.timed_out || matcher.budget_exceeded {
                         break;
+                    }
+                }
+                // Collect direct-call indirect sink hints (with resolved `pattern-inside` spans)
+                // so local C function-pointer bindings honor arity, literals, `pattern-not`, and `pattern-inside`.
+                if !matcher.timed_out && !matcher.budget_exceeded {
+                    for sink in sinks {
+                        let mut raw_hints = Vec::new();
+                        collect_raw_indirect_sink_hints(
+                            meta.id,
+                            sink.exact,
+                            &sink.formula,
+                            ast.language,
+                            &mut raw_hints,
+                        );
+                        for rh in raw_hints {
+                            let mut inside_spans = Vec::new();
+                            if !rh.insides.is_empty() {
+                                let mut first = true;
+                                for inside_group in rh.insides {
+                                    let mut cur_spans = Vec::new();
+                                    if let Some(pat) =
+                                        inside_group.iter().find(|p| p.language == ast.language)
+                                    {
+                                        for hit in matcher.match_pattern(pat) {
+                                            cur_spans.push(hit.span);
+                                        }
+                                    }
+                                    if first {
+                                        inside_spans = cur_spans;
+                                        first = false;
+                                    } else {
+                                        inside_spans.retain(|s| {
+                                            cur_spans
+                                                .iter()
+                                                .any(|o| o.start <= s.start && s.end <= o.end)
+                                        });
+                                    }
+                                }
+                            }
+                            output.indirect_sink_hints.push(IndirectSinkHint {
+                                rule_id: rh.rule_id,
+                                call: rh.call,
+                                focus_arg_index: rh.focus_arg_index,
+                                exact: rh.exact,
+                                excluded_calls: rh.excluded_calls,
+                                requires_inside: !rh.insides.is_empty(),
+                                inside_spans,
+                            });
+                        }
                     }
                 }
             }

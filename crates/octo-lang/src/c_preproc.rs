@@ -44,6 +44,14 @@ impl Default for PreprocConfig {
     }
 }
 
+/// Header file read and expanded during bounded C preprocessing.
+#[derive(Clone, Debug)]
+pub struct IncludedHeader {
+    pub file_id: FileId,
+    pub path: PathBuf,
+    pub text: Arc<str>,
+}
+
 /// Output of bounded C preprocessing, ready to be parsed by `tree-sitter-c` and dropped
 /// once lowered to `NormalizedAst`.
 #[derive(Clone, Debug)]
@@ -51,6 +59,7 @@ pub(crate) struct PreprocOutput {
     pub expanded: Arc<str>,
     pub span_map: Arc<SpanMap>,
     pub expansions: Arc<ExpansionTable>,
+    pub included_headers: Vec<IncludedHeader>,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -102,6 +111,7 @@ pub(crate) fn preprocess_c(
         macros: FxHashMap::default(),
         include_stack: Vec::new(),
         next_header_file_id: root_file_id.0.saturating_add(100_000),
+        included_headers: Vec::new(),
         expansions: ExpansionTable::new(),
         out_buf: String::with_capacity(root_text.len()),
         span_entries: Vec::new(),
@@ -152,6 +162,7 @@ pub(crate) fn preprocess_c(
         expanded: Arc::from(pp.out_buf),
         span_map: Arc::new(SpanMap::new(pp.span_entries)),
         expansions: Arc::new(pp.expansions),
+        included_headers: pp.included_headers,
         incomplete: pp.incomplete,
     }
 }
@@ -161,6 +172,7 @@ struct Preprocessor<'c> {
     macros: FxHashMap<String, MacroDef>,
     include_stack: Vec<PathBuf>,
     next_header_file_id: u32,
+    included_headers: Vec<IncludedHeader>,
     expansions: ExpansionTable,
     out_buf: String,
     span_entries: Vec<SpanMapEntry>,
@@ -545,10 +557,16 @@ impl<'c> Preprocessor<'c> {
 
         let header_id = FileId(self.next_header_file_id);
         self.next_header_file_id = self.next_header_file_id.saturating_add(1);
+        let content_arc: Arc<str> = Arc::from(content);
+        self.included_headers.push(IncludedHeader {
+            file_id: header_id,
+            path: path.clone(),
+            text: Arc::clone(&content_arc),
+        });
 
         self.include_stack.push(canon);
         let header_dir = path.parent();
-        self.process_source(header_id, header_dir, &content, include_depth + 1);
+        self.process_source(header_id, header_dir, &content_arc, include_depth + 1);
         self.include_stack.pop();
     }
 

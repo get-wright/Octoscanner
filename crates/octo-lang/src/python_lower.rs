@@ -19,6 +19,7 @@ use tree_sitter::{Node, ParseOptions, ParseState, Point, TreeCursor};
 pub struct LoweredFile {
     pub ast: NormalizedAst,
     pub incomplete: Vec<IncompleteSiteKey>,
+    pub included_headers: Vec<crate::c_preproc::IncludedHeader>,
     pub cancelled: bool,
     pub timed_out: bool,
 }
@@ -80,6 +81,7 @@ pub(crate) fn parse_and_lower_python(
             LoweredFile {
                 ast: NormalizedAst::empty(file_id, LanguageId::Python, text),
                 incomplete,
+                included_headers: Vec::new(),
                 cancelled,
                 timed_out,
             }
@@ -637,6 +639,7 @@ fn lower_python_tree(
             expansions: None,
         },
         incomplete: lowerer.incomplete,
+        included_headers: Vec::new(),
         cancelled: lowerer.cancelled,
         timed_out: lowerer.timed_out,
     }

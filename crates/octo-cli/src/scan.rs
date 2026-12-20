@@ -10,7 +10,7 @@ use octo_lang::{
     LanguageRegistry, ParseLimits, PreprocConfig, lower_file_to_cfgs,
     parse_and_lower_file_with_limits, preprocess_and_lower_c_file,
 };
-use octo_match::{CompiledRuleSet, MatchLimits, match_file_with_control};
+use octo_match::{CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint_with_hints};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -51,8 +51,6 @@ pub struct ScanConfig {
     pub max_cfg_iters: u32,
     pub file_timeout: f64,
     pub timeout: Option<f64>,
-    pub include_dirs: Vec<PathBuf>,
-    pub defines: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,11 +64,21 @@ struct TargetFile {
 struct DiscoveryOutput {
     targets: Vec<TargetFile>,
     skipped_paths: Vec<String>,
+    header_base_dir: Option<PathBuf>,
+}
+
+struct HeaderIncomplete {
+    rel_path: String,
+    span: ByteSpan,
+    code: IncompleteCode,
+    rule: Option<RuleId>,
 }
 
 struct WorkerResult {
     findings: Vec<RawFinding>,
     incomplete: IncompleteCollector,
+    header_incomplete: Vec<HeaderIncomplete>,
+    header_texts: Vec<(String, Arc<str>)>,
     finding_texts: Vec<(FileId, Arc<str>)>,
     cancelled: bool,
 }
@@ -80,6 +88,8 @@ impl WorkerResult {
         Self {
             findings: Vec::new(),
             incomplete: IncompleteCollector::new(),
+            header_incomplete: Vec::new(),
+            header_texts: Vec::new(),
             finding_texts: Vec::new(),
             cancelled: false,
         }
@@ -88,6 +98,8 @@ impl WorkerResult {
     fn merge(mut self, other: Self) -> Self {
         self.findings.extend(other.findings);
         self.incomplete.merge(other.incomplete);
+        self.header_incomplete.extend(other.header_incomplete);
+        self.header_texts.extend(other.header_texts);
         self.finding_texts.extend(other.finding_texts);
         self.cancelled |= other.cancelled;
         self
@@ -170,6 +182,56 @@ fn record_incomplete(
         }
         acc.record(site);
     }
+}
+
+fn record_incomplete_with_headers(
+    acc: &mut WorkerResult,
+    sites: impl IntoIterator<Item = IncompleteSiteKey>,
+    tu_file_id: FileId,
+    header_map: &FxHashMap<FileId, (String, Arc<str>)>,
+    bounded_by_scan: bool,
+) {
+    for mut site in sites {
+        if bounded_by_scan && site.code == IncompleteCode::FileTimeoutExceeded {
+            site.code = IncompleteCode::ScanTimeoutExceeded;
+        }
+        if site.file != tu_file_id
+            && let Some((hrel, _)) = header_map.get(&site.file)
+        {
+            acc.header_incomplete.push(HeaderIncomplete {
+                rel_path: hrel.clone(),
+                span: site.span,
+                code: site.code,
+                rule: site.rule,
+            });
+        } else {
+            acc.incomplete.record(site);
+        }
+    }
+}
+
+fn compute_header_rel_path(
+    header_path: &Path,
+    header_base_dir: Option<&Path>,
+    tu_dir: Option<&Path>,
+) -> String {
+    let canon = fs::canonicalize(header_path).unwrap_or_else(|_| header_path.to_path_buf());
+    if let Some(base) = header_base_dir
+        && let Ok(rel) = canon.strip_prefix(base)
+    {
+        return normalize_slashes(rel);
+    }
+    if let Some(base) = header_base_dir
+        && let Ok(rel) = header_path.strip_prefix(base)
+    {
+        return normalize_slashes(rel);
+    }
+    if let Some(dir) = tu_dir
+        && let Ok(rel) = header_path.strip_prefix(dir)
+    {
+        return normalize_slashes(rel);
+    }
+    normalize_slashes(&canon)
 }
 
 fn install_cancel_handler() -> Arc<AtomicBool> {
@@ -346,6 +408,7 @@ pub fn run_scan(
                 DiscoveryOutput {
                     targets: Vec::new(),
                     skipped_paths: Vec::new(),
+                    header_base_dir: None,
                 },
                 true,
             ),
@@ -372,24 +435,14 @@ pub fn run_scan(
     };
 
     let rule_meta: Vec<_> = compiled.rules().to_vec();
-    let has_search_rules = rule_meta.iter().any(|r| r.mode == RuleMode::Search);
     let has_taint_rules = rule_meta.iter().any(|r| r.mode == RuleMode::Taint);
+    let has_c_search_rules = rule_meta
+        .iter()
+        .any(|r| r.mode == RuleMode::Search && r.languages.contains(&LanguageId::C));
     let has_c_taint_rules = rule_meta
         .iter()
         .any(|r| r.mode == RuleMode::Taint && r.languages.contains(&LanguageId::C));
-    let c_indirect_hints = compiled.indirect_sink_hints(LanguageId::C);
-    let preproc_config = PreprocConfig {
-        include_dirs: config.include_dirs.clone(),
-        defines: config
-            .defines
-            .iter()
-            .map(|raw| match raw.split_once('=') {
-                Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                None => (raw.clone(), None),
-            })
-            .collect(),
-        ..PreprocConfig::default()
-    };
+    let preproc_config = PreprocConfig::default();
     let rule_descriptors: Vec<RuleDescriptor> = rule_meta
         .iter()
         .map(|r| RuleDescriptor {
@@ -419,6 +472,11 @@ pub fn run_scan(
         .iter()
         .map(|t| (t.file_id, t.rel_path.clone()))
         .collect();
+    let target_id_by_rel: FxHashMap<String, FileId> = discovery
+        .targets
+        .iter()
+        .map(|t| (t.rel_path.clone(), t.file_id))
+        .collect();
 
     // Record default vendor/site-packages/testdata/system-header exclusions as SkippedScope.
     let mut skipped_collector = IncompleteCollector::new();
@@ -433,6 +491,7 @@ pub fn run_scan(
         ));
     }
     let skipped_offset = base_skipped_id + u32::from(discovery_timed_out);
+    let skipped_count = discovery.skipped_paths.len() as u32;
     for (idx, rel) in discovery.skipped_paths.into_iter().enumerate() {
         let fid = FileId(skipped_offset + idx as u32);
         file_paths.insert(fid, rel);
@@ -443,6 +502,8 @@ pub fn run_scan(
             None,
         ));
     }
+    let next_header_id_base = skipped_offset + skipped_count;
+    let header_base_dir = discovery.header_base_dir.clone();
 
     let worker_result = pool.install(|| {
         discovery
@@ -502,11 +563,13 @@ pub fn run_scan(
 
                 let mut search_findings = Vec::new();
                 let mut taint_findings = Vec::new();
+                let mut local_header_map: FxHashMap<FileId, (String, Arc<str>)> =
+                    FxHashMap::default();
 
                 if target.language == LanguageId::C {
-                    // ADR 0002 & ADR 0004 Dual-View Matching:
-                    // 1. `mode: search` structural rules match the ORIGINAL unpreprocessed NormalizedAst.
-                    if has_search_rules {
+                    // ADR 0002 & ADR 0004 Strict Dual-View Matching:
+                    // 1. ONLY `mode: search` rules run on the ORIGINAL unpreprocessed NormalizedAst.
+                    if has_c_search_rules {
                         let lowered_orig = parse_and_lower_file_with_limits(
                             target.file_id,
                             target.language,
@@ -525,11 +588,12 @@ pub fn run_scan(
                         if lowered_orig.timed_out {
                             return acc;
                         }
-                        let orig_match = match_file_with_control(
+                        let orig_match = match_file_with_mode(
                             &compiled,
                             &lowered_orig.ast,
                             target.file_id,
                             &match_limits,
+                            Some(RuleMode::Search),
                             effective_deadline,
                             Some(cancel.as_ref()),
                         );
@@ -546,8 +610,8 @@ pub fn run_scan(
                         drop(lowered_orig.ast);
                     }
 
-                    // 2. C `mode: taint` specs and FunctionCfg lowering run on the bounded expanded view,
-                    // mapping every finding/trace/diagnostic back to original UTF-8 OriginSpans.
+                    // 2. ONLY `mode: taint` rules run on the bounded expanded view, keeping true
+                    // OriginSpan provenance for both the TU file and any `#include`d headers.
                     if has_c_taint_rules {
                         let lowered_exp = preprocess_and_lower_c_file(
                             target.file_id,
@@ -560,19 +624,30 @@ pub fn run_scan(
                             acc.cancelled = true;
                             return acc;
                         }
-                        record_incomplete(
-                            &mut acc.incomplete,
+                        for hdr in lowered_exp.included_headers {
+                            let rel = compute_header_rel_path(
+                                &hdr.path,
+                                header_base_dir.as_deref(),
+                                target.abs_path.parent(),
+                            );
+                            local_header_map.insert(hdr.file_id, (rel, hdr.text));
+                        }
+                        record_incomplete_with_headers(
+                            &mut acc,
                             lowered_exp.incomplete,
+                            target.file_id,
+                            &local_header_map,
                             bounded_by_scan,
                         );
                         if lowered_exp.timed_out {
                             return acc;
                         }
-                        let exp_match = match_file_with_control(
+                        let exp_match = match_file_with_mode(
                             &compiled,
                             &lowered_exp.ast,
                             target.file_id,
                             &match_limits,
+                            Some(RuleMode::Taint),
                             effective_deadline,
                             Some(cancel.as_ref()),
                         );
@@ -580,17 +655,18 @@ pub fn run_scan(
                             acc.cancelled = true;
                             return acc;
                         }
-                        // Remap any matcher incomplete diagnostics from expanded buffer to original spans.
                         let mapped_match_incomplete =
                             exp_match.incomplete.into_iter().map(|mut key| {
                                 let orig = lowered_exp.ast.resolve_origin(key.span);
-                                key.file = target.file_id;
+                                key.file = orig.file;
                                 key.span = orig.range;
                                 key
                             });
-                        record_incomplete(
-                            &mut acc.incomplete,
+                        record_incomplete_with_headers(
+                            &mut acc,
                             mapped_match_incomplete,
+                            target.file_id,
+                            &local_header_map,
                             bounded_by_scan,
                         );
                         let file_cfgs = lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
@@ -598,20 +674,15 @@ pub fn run_scan(
                             &file_cfgs,
                             &lowered_exp.ast,
                             &exp_match.raw_taint_specs,
-                            &c_indirect_hints,
+                            &exp_match.indirect_sink_hints,
                             &c_models,
                             &taint_limits,
                         );
-                        let mapped_taint_incomplete =
-                            taint_out.incomplete.into_iter().map(|mut key| {
-                                if key.file != target.file_id {
-                                    key.file = target.file_id;
-                                }
-                                key
-                            });
-                        record_incomplete(
-                            &mut acc.incomplete,
-                            mapped_taint_incomplete,
+                        record_incomplete_with_headers(
+                            &mut acc,
+                            taint_out.incomplete,
+                            target.file_id,
+                            &local_header_map,
                             bounded_by_scan,
                         );
                         taint_findings = taint_out.findings;
@@ -633,11 +704,12 @@ pub fn run_scan(
                         return acc;
                     }
 
-                    let match_out = match_file_with_control(
+                    let match_out = match_file_with_mode(
                         &compiled,
                         &lowered.ast,
                         target.file_id,
                         &match_limits,
+                        None,
                         effective_deadline,
                         Some(cancel.as_ref()),
                     );
@@ -671,9 +743,16 @@ pub fn run_scan(
                 }
 
                 if !search_findings.is_empty() || !taint_findings.is_empty() {
-                    acc.finding_texts.push((target.file_id, text));
+                    let mut pushed_tu_text = false;
+                    let mut ensure_tu_text = |acc: &mut WorkerResult| {
+                        if !pushed_tu_text {
+                            acc.finding_texts.push((target.file_id, Arc::clone(&text)));
+                            pushed_tu_text = true;
+                        }
+                    };
                     for m in search_findings {
                         if let Some(meta) = rule_meta_map.get(&m.rule_id) {
+                            ensure_tu_text(&mut acc);
                             acc.findings.push(RawFinding {
                                 rule_id: m.rule_id,
                                 rule_name: meta.rule_id.clone(),
@@ -688,15 +767,39 @@ pub fn run_scan(
                     }
                     for tf in taint_findings {
                         if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
+                            let (sink_file, sink_rel) = if tf.file == target.file_id {
+                                ensure_tu_text(&mut acc);
+                                (target.file_id, target.rel_path.clone())
+                            } else if let Some((hrel, htext)) = local_header_map.get(&tf.file) {
+                                acc.header_texts.push((hrel.clone(), Arc::clone(htext)));
+                                (tf.file, hrel.clone())
+                            } else {
+                                ensure_tu_text(&mut acc);
+                                (target.file_id, target.rel_path.clone())
+                            };
                             let trace = tf
                                 .trace
                                 .into_iter()
-                                .map(|step| RawTraceStep {
-                                    kind: step.kind,
-                                    file: target.file_id,
-                                    rel_path: target.rel_path.clone(),
-                                    span: step.span,
-                                    message: step.message,
+                                .map(|step| {
+                                    let (sfile, srel) = if step.file == target.file_id {
+                                        ensure_tu_text(&mut acc);
+                                        (target.file_id, target.rel_path.clone())
+                                    } else if let Some((hrel, htext)) =
+                                        local_header_map.get(&step.file)
+                                    {
+                                        acc.header_texts.push((hrel.clone(), Arc::clone(htext)));
+                                        (step.file, hrel.clone())
+                                    } else {
+                                        ensure_tu_text(&mut acc);
+                                        (target.file_id, target.rel_path.clone())
+                                    };
+                                    RawTraceStep {
+                                        kind: step.kind,
+                                        file: sfile,
+                                        rel_path: srel,
+                                        span: step.span,
+                                        message: step.message,
+                                    }
                                 })
                                 .collect();
                             acc.findings.push(RawFinding {
@@ -704,8 +807,8 @@ pub fn run_scan(
                                 rule_name: meta.rule_id.clone(),
                                 severity: meta.severity,
                                 message: meta.message.clone(),
-                                file: target.file_id,
-                                rel_path: target.rel_path.clone(),
+                                file: sink_file,
+                                rel_path: sink_rel,
                                 span: tf.sink_span,
                                 trace,
                             });
@@ -723,6 +826,68 @@ pub fn run_scan(
         return ExitCode::from(130);
     }
 
+    // Deterministically assign canonical `FileId`s to any `#include`d headers referenced by
+    // findings, trace steps, or incomplete diagnostics (reusing matching target FileIds).
+    let mut header_paths: BTreeSet<String> = BTreeSet::new();
+    for f in &worker_result.findings {
+        if !target_id_by_rel.contains_key(&f.rel_path) {
+            header_paths.insert(f.rel_path.clone());
+        }
+        for step in &f.trace {
+            if !target_id_by_rel.contains_key(&step.rel_path) {
+                header_paths.insert(step.rel_path.clone());
+            }
+        }
+    }
+    for hi in &worker_result.header_incomplete {
+        if !target_id_by_rel.contains_key(&hi.rel_path) {
+            header_paths.insert(hi.rel_path.clone());
+        }
+    }
+    let mut canonical_header_ids: FxHashMap<String, FileId> = FxHashMap::default();
+    for (idx, rel) in header_paths.into_iter().enumerate() {
+        let fid = FileId(next_header_id_base + idx as u32);
+        file_paths.insert(fid, rel.clone());
+        canonical_header_ids.insert(rel, fid);
+    }
+    let resolve_fid = |rel: &str, fallback: FileId| -> FileId {
+        target_id_by_rel
+            .get(rel)
+            .copied()
+            .or_else(|| canonical_header_ids.get(rel).copied())
+            .unwrap_or(fallback)
+    };
+
+    let mut incomplete_collector = worker_result.incomplete;
+    for hi in worker_result.header_incomplete {
+        let fid = resolve_fid(&hi.rel_path, FileId(0));
+        incomplete_collector.record(IncompleteSiteKey::new(fid, hi.span, hi.code, hi.rule));
+    }
+
+    let mut text_store: FxHashMap<FileId, Arc<str>> =
+        worker_result.finding_texts.into_iter().collect();
+    for (hrel, htext) in worker_result.header_texts {
+        if let Some(fid) = target_id_by_rel
+            .get(&hrel)
+            .copied()
+            .or_else(|| canonical_header_ids.get(&hrel).copied())
+        {
+            text_store.entry(fid).or_insert(htext);
+        }
+    }
+
+    let findings: Vec<RawFinding> = worker_result
+        .findings
+        .into_iter()
+        .map(|mut f| {
+            f.file = resolve_fid(&f.rel_path, f.file);
+            for step in &mut f.trace {
+                step.file = resolve_fid(&step.rel_path, step.file);
+            }
+            f
+        })
+        .collect();
+
     let mut grammar_versions = BTreeMap::new();
     for &lang in compiled.active_languages() {
         grammar_versions.insert(lang.as_tag().to_string(), host.grammar_abi_version(lang));
@@ -735,7 +900,6 @@ pub fn run_scan(
         rules: rule_descriptors,
     };
 
-    let text_store: FxHashMap<FileId, Arc<str>> = worker_result.finding_texts.into_iter().collect();
     let text_refs: FxHashMap<FileId, &str> = text_store
         .iter()
         .map(|(&fid, s)| (fid, s.as_ref()))
@@ -743,8 +907,8 @@ pub fn run_scan(
 
     let report = build_scan_report(
         header,
-        worker_result.findings,
-        vec![worker_result.incomplete, skipped_collector],
+        findings,
+        vec![incomplete_collector, skipped_collector],
         &file_paths,
         &text_refs,
         &rule_names,
@@ -1033,9 +1197,23 @@ fn discover_targets(
         })
         .collect();
 
+    let header_base_dir = if let Some(ref common) = registry.common_root {
+        Some(common.clone())
+    } else if resolved_roots.len() == 1 {
+        let (_, canon, is_dir) = &resolved_roots[0];
+        Some(if *is_dir {
+            canon.clone()
+        } else {
+            canon.parent().unwrap_or(canon.as_path()).to_path_buf()
+        })
+    } else {
+        None
+    };
+
     Ok(DiscoveryOutput {
         targets,
         skipped_paths: registry.skipped.into_iter().collect(),
+        header_base_dir,
     })
 }
 

@@ -122,7 +122,8 @@ fn lower_c_function<'a>(
         file_id,
         callable,
         fn_name,
-        OriginSpan::direct(file_id, ast.node(fn_id).span),
+        ast.origin_span(fn_id),
+        Some(fn_id),
         param_syms,
         fn_scope,
         resolver,
@@ -368,6 +369,7 @@ struct CCfgBuilder<'a, 'r> {
     callable: CallableId,
     name: Option<String>,
     origin: OriginSpan,
+    origin_ast: Option<AstNodeId>,
     params: Vec<SymbolId>,
     scope: ScopeId,
     resolver: &'r mut CSymbolResolver<'a>,
@@ -396,6 +398,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         callable: CallableId,
         name: Option<String>,
         origin: OriginSpan,
+        origin_ast: Option<AstNodeId>,
         params: Vec<SymbolId>,
         scope: ScopeId,
         resolver: &'r mut CSymbolResolver<'a>,
@@ -417,6 +420,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             callable,
             name,
             origin,
+            origin_ast,
             params,
             scope,
             resolver,
@@ -495,9 +499,11 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         id
     }
 
+    /// Returns the resolved original UTF-8 [`OriginSpan`] (including macro `ExpansionId`)
+    /// directly via `SpanMap` (ADR 0004).
     #[inline]
     fn node_origin(&self, id: AstNodeId) -> OriginSpan {
-        OriginSpan::direct(self.file_id, self.ast.node(id).span)
+        self.ast.origin_span(id)
     }
 
     fn record_incomplete(&mut self, span: octo_core::ByteSpan, code: IncompleteCode) {
@@ -542,12 +548,14 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if !self.terminated {
             self.terminate(Terminator::Return(None));
         }
-        let live_out = compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
+        let live_out =
+            crate::python_cfg::compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
         FunctionCfg {
             callable: self.callable,
             file: self.file_id,
             name: self.name,
             origin: self.origin,
+            origin_ast: self.origin_ast,
             params: self.params,
             entry: BasicBlockId(0),
             exit: self.exit_bb,
@@ -561,11 +569,37 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
 
     fn lower_block_stmts(&mut self, stmts: &[AstNodeId]) {
         for &stmt in stmts {
-            // Labels can be jumped into via `goto` even after a preceding `return`/`goto`/`break`!
-            if self.terminated && !starts_with_label(self.ast, stmt) {
-                break;
+            // After an unconditional jump (`goto`/`return`/`break`), skip unreachable non-label
+            // statements but NEVER abandon subsequent reachable labels in the same block or nested blocks.
+            if self.terminated {
+                if starts_with_label(self.ast, stmt) {
+                    self.lower_stmt(stmt);
+                } else if contains_label(self.ast, stmt) {
+                    self.lower_reachable_labels_in(stmt);
+                }
+                continue;
             }
             self.lower_stmt(stmt);
+        }
+    }
+
+    fn lower_reachable_labels_in(&mut self, id: AstNodeId) {
+        let node = self.ast.node(id);
+        if node.kind == AstNodeKind::Label {
+            self.lower_stmt(id);
+            return;
+        }
+        let kids = self.ast.child_ids(id).to_vec();
+        for k in kids {
+            if self.terminated {
+                if starts_with_label(self.ast, k) {
+                    self.lower_stmt(k);
+                } else if contains_label(self.ast, k) {
+                    self.lower_reachable_labels_in(k);
+                }
+            } else {
+                self.lower_stmt(k);
+            }
         }
     }
 
@@ -1293,7 +1327,26 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 );
                 Rval::new(Some(id), origin, RvalKind::Var(dst))
             }
-            _ => Rval::new(Some(id), origin, RvalKind::Literal),
+            _ => {
+                // Unmodeled C expression: emit structured `Opaque` + explicit `PrecisionTierGap` (ADR 0002).
+                self.record_incomplete(node.span, IncompleteCode::UnsupportedLanguageConstruct);
+                let kids = self.ast.child_ids(id).to_vec();
+                let inputs: Vec<Rval> = kids.iter().map(|&k| self.lower_expr(k)).collect();
+                let tmp = self.fresh_temp();
+                let dst = Lval::temp(tmp, Some(id), origin);
+                self.push_instr(
+                    Some(id),
+                    origin,
+                    false,
+                    false,
+                    IlInstrKind::Opaque {
+                        code: IncompleteCode::UnsupportedLanguageConstruct,
+                        inputs,
+                        dst: Some(dst.clone()),
+                    },
+                );
+                Rval::new(Some(id), origin, RvalKind::Var(dst))
+            }
         }
     }
 
@@ -1318,6 +1371,12 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 origin: self.node_origin(callee_id),
             }
         } else {
+            if bound_targets.is_none() {
+                self.record_incomplete(
+                    self.ast.node(id).span,
+                    IncompleteCode::DynamicDispatchOrReflection,
+                );
+            }
             CallTarget::Dynamic(self.lower_expr(callee_id))
         };
 
@@ -1387,6 +1446,13 @@ fn starts_with_label(ast: &NormalizedAst, id: AstNodeId) -> bool {
     false
 }
 
+fn contains_label(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    if ast.node(id).kind == AstNodeKind::Label {
+        return true;
+    }
+    ast.child_ids(id).iter().any(|&c| contains_label(ast, c))
+}
+
 fn merge_fn_ptrs(
     a: &FxHashMap<FnPtrKey, Vec<String>>,
     b: &FxHashMap<FnPtrKey, Vec<String>>,
@@ -1401,149 +1467,4 @@ fn merge_fn_ptrs(
         }
     }
     out
-}
-
-fn compute_temp_liveness(
-    blocks: &[BasicBlock],
-    edges: &[(BasicBlockId, BasicBlockId, EdgeKind)],
-    temp_count: u32,
-) -> Vec<Vec<u64>> {
-    let n = blocks.len();
-    let words = (temp_count as usize).div_ceil(64);
-    if words == 0 || n == 0 {
-        return vec![Vec::new(); n];
-    }
-
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &(from, to, _) in edges {
-        succs[from.0 as usize].push(to.0 as usize);
-    }
-
-    let mut uses: Vec<Vec<u64>> = vec![vec![0; words]; n];
-    let mut defs: Vec<Vec<u64>> = vec![vec![0; words]; n];
-
-    for (bi, bb) in blocks.iter().enumerate() {
-        for instr in &bb.instrs {
-            match &instr.kind {
-                IlInstrKind::Assign { dst, src } => {
-                    mark_rval_temps(src, &defs[bi], &mut uses[bi]);
-                    if let VarBase::Temp(t) = dst.base
-                        && dst.offsets.is_empty()
-                    {
-                        set_bit(&mut defs[bi], t.0 as usize);
-                    }
-                }
-                IlInstrKind::Call {
-                    dst,
-                    callee,
-                    receiver,
-                    args,
-                    kwargs,
-                } => {
-                    if let CallTarget::Dynamic(rv) = callee {
-                        mark_rval_temps(rv, &defs[bi], &mut uses[bi]);
-                    }
-                    if let Some(recv) = receiver {
-                        mark_rval_temps(recv, &defs[bi], &mut uses[bi]);
-                    }
-                    for a in args {
-                        mark_rval_temps(a, &defs[bi], &mut uses[bi]);
-                    }
-                    for (_, v) in kwargs {
-                        mark_rval_temps(v, &defs[bi], &mut uses[bi]);
-                    }
-                    if let Some(d) = dst
-                        && let VarBase::Temp(t) = d.base
-                        && d.offsets.is_empty()
-                    {
-                        set_bit(&mut defs[bi], t.0 as usize);
-                    }
-                }
-                IlInstrKind::Opaque { inputs, dst, .. } => {
-                    for inp in inputs {
-                        mark_rval_temps(inp, &defs[bi], &mut uses[bi]);
-                    }
-                    if let Some(d) = dst
-                        && let VarBase::Temp(t) = d.base
-                        && d.offsets.is_empty()
-                    {
-                        set_bit(&mut defs[bi], t.0 as usize);
-                    }
-                }
-            }
-        }
-        match &bb.terminator {
-            Terminator::Branch { cond, .. }
-            | Terminator::Return(Some(cond))
-            | Terminator::Throw(Some(cond)) => {
-                mark_rval_temps(cond, &defs[bi], &mut uses[bi]);
-            }
-            _ => {}
-        }
-    }
-
-    let mut live_in: Vec<Vec<u64>> = vec![vec![0; words]; n];
-    let mut live_out: Vec<Vec<u64>> = vec![vec![0; words]; n];
-    let mut changed = true;
-
-    while changed {
-        changed = false;
-        for bi in (0..n).rev() {
-            for &si in &succs[bi] {
-                for w in 0..words {
-                    let before = live_out[bi][w];
-                    live_out[bi][w] |= live_in[si][w];
-                    if live_out[bi][w] != before {
-                        changed = true;
-                    }
-                }
-            }
-            for w in 0..words {
-                let next_in = uses[bi][w] | (live_out[bi][w] & !defs[bi][w]);
-                if next_in != live_in[bi][w] {
-                    live_in[bi][w] = next_in;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    live_out
-}
-
-#[inline]
-fn set_bit(bits: &mut [u64], idx: usize) {
-    let w = idx / 64;
-    if w < bits.len() {
-        bits[w] |= 1u64 << (idx % 64);
-    }
-}
-
-#[inline]
-fn get_bit(bits: &[u64], idx: usize) -> bool {
-    let w = idx / 64;
-    w < bits.len() && (bits[w] & (1u64 << (idx % 64))) != 0
-}
-
-fn mark_rval_temps(rv: &Rval, defs: &[u64], uses: &mut [u64]) {
-    match &rv.kind {
-        RvalKind::Var(lval) => {
-            if let VarBase::Temp(t) = lval.base
-                && !get_bit(defs, t.0 as usize)
-            {
-                set_bit(uses, t.0 as usize);
-            }
-        }
-        RvalKind::Literal => {}
-        RvalKind::Unary(inner) => mark_rval_temps(inner, defs, uses),
-        RvalKind::Binary(l, r) => {
-            mark_rval_temps(l, defs, uses);
-            mark_rval_temps(r, defs, uses);
-        }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
-            for item in items {
-                mark_rval_temps(item, defs, uses);
-            }
-        }
-    }
 }

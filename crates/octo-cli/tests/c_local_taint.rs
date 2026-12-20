@@ -213,7 +213,7 @@ rules:
 }
 
 #[test]
-fn c_discovers_headers_and_respects_ifdef_defines() {
+fn c_discovers_headers_and_selects_default_ifdef_branch() {
     let dir = make_temp_dir("ifdef");
     fs::write(
         dir.join("helper.h"),
@@ -248,15 +248,296 @@ rules:
     )
     .unwrap();
 
-    // Without `-D USE_SAFE`, `#else` branch reaches `system(cmd)`.
+    // Without `USE_SAFE` defined, `#else` branch reaches `system(cmd)` inside discovered `helper.h`.
     let (code_vuln, json_vuln, _) = run_scan_json(&rules, &dir, &[]);
     assert_eq!(code_vuln, 1);
-    assert_eq!(json_vuln["findings"].as_array().unwrap().len(), 1);
+    let findings = json_vuln["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["file"], "helper.h");
 
-    // With `-D USE_SAFE`, `#ifdef USE_SAFE` branch calls `safe_exec(cmd)` -> clean!
-    let (code_safe, json_safe, _) = run_scan_json(&rules, &dir, &["-D", "USE_SAFE"]);
+    // When `helper.h` defines `USE_SAFE`, `#ifdef USE_SAFE` branch calls `safe_exec(cmd)` -> clean!
+    fs::write(
+        dir.join("helper.h"),
+        r#"
+#define USE_SAFE 1
+static inline void run_user(void) {
+    char *cmd = getenv("CMD");
+#ifdef USE_SAFE
+    safe_exec(cmd);
+#else
+    system(cmd);
+#endif
+}
+"#,
+    )
+    .unwrap();
+    let (code_safe, json_safe, _) = run_scan_json(&rules, &dir, &[]);
     assert_eq!(code_safe, 0);
     assert_eq!(json_safe["findings"].as_array().unwrap().len(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_included_header_reports_true_header_file_span_and_incomplete_diagnostics() {
+    let dir = make_temp_dir("header_provenance");
+    let helper_src = "#include \"missing_nested.h\"\nstatic inline void h_vuln(void) {\n    char *c = getenv(\"CMD\");\n    system(c);\n}\n";
+    fs::write(dir.join("helper.h"), helper_src).unwrap();
+    let main_c = dir.join("main.c");
+    fs::write(
+        &main_c,
+        "#include \"helper.h\"\nint main(void) { return 0; }\n",
+    )
+    .unwrap();
+
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        r#"
+rules:
+  - id: c-cmdi
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Command injection
+    pattern-sources:
+      - pattern: getenv($K)
+    pattern-sinks:
+      - pattern: system($CMD)
+"#,
+    )
+    .unwrap();
+
+    // Scan ONLY `main.c` so `helper.h` is reached strictly via `#include "helper.h"`.
+    let (code, json, stderr) = run_scan_json(&rules, &main_c, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+
+    // 1. Finding inside `helper.h` reports `file: "helper.h"` and exact UTF-8 byte span / line 4.
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "got {findings:?}");
+    let f = &findings[0];
+    assert_eq!(f["file"], "helper.h", "finding misattributed: {f:?}");
+    let expected_start = helper_src.find("system(c)").unwrap() as u64;
+    assert_eq!(f["start_byte"], expected_start);
+    assert_eq!(f["end_byte"], expected_start + "system(c)".len() as u64);
+    assert_eq!(f["start_line"], 4);
+
+    // 2. Trace steps inside `helper.h` also carry `file: "helper.h"`.
+    for step in f["trace"].as_array().unwrap() {
+        assert_eq!(
+            step["file"], "helper.h",
+            "trace step misattributed: {step:?}"
+        );
+    }
+
+    // 3. `MISSING_HEADER` diagnostic from `#include "missing_nested.h"` inside `helper.h` reports `helper.h`.
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    let miss_diag = diags
+        .iter()
+        .find(|d| d["code"] == "MISSING_HEADER")
+        .expect("expected MISSING_HEADER diagnostic");
+    assert_eq!(
+        miss_diag["file"], "helper.h",
+        "diagnostic misattributed: {miss_diag:?}"
+    );
+    let expected_inc_start = helper_src.find("#include \"missing_nested.h\"").unwrap() as u64;
+    assert_eq!(miss_diag["start_byte"], expected_inc_start);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_goto_reaches_label_after_dead_statement_and_dual_view_does_not_leak() {
+    let dir = make_temp_dir("goto_dead_and_dual_filter");
+    let src = r#"#define RUN(x) system(x)
+
+void goto_after_dead(void) {
+    char *cmd = getenv("CMD");
+    goto err;
+    int dead = 1;
+    dead = dead + 1;
+err:
+    RUN(cmd);
+}
+"#;
+    let main_c = dir.join("main.c");
+    fs::write(&main_c, src).unwrap();
+
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        r#"
+rules:
+  - id: c-search-system
+    languages: [c]
+    severity: INFO
+    message: Direct call to system
+    pattern: system($X)
+  - id: c-taint-cmdi
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Command injection
+    pattern-sources:
+      - pattern: getenv($K)
+    pattern-sinks:
+      - pattern: system($CMD)
+"#,
+    )
+    .unwrap();
+
+    let (code, json, stderr) = run_scan_json(&rules, &main_c, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let findings = json["findings"].as_array().unwrap();
+
+    // Taint rule MUST reach `err: RUN(cmd);` across the dead intervening statements.
+    let taint_hits: Vec<&Value> = findings
+        .iter()
+        .filter(|f| f["rule"] == "c-taint-cmdi")
+        .collect();
+    assert_eq!(
+        taint_hits.len(),
+        1,
+        "expected 1 taint hit after dead stmt, got {findings:?}"
+    );
+    assert_eq!(taint_hits[0]["start_line"], 9);
+
+    // Structural search rule `system($X)` runs ONLY on unpreprocessed source — must NOT match `RUN(cmd)`!
+    let search_hits: Vec<&Value> = findings
+        .iter()
+        .filter(|f| f["rule"] == "c-search-system")
+        .collect();
+    assert_eq!(
+        search_hits.len(),
+        0,
+        "mode: search must NOT match expanded view, got {search_hits:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_indirect_fn_ptr_honors_arity_literals_pattern_not_and_pattern_inside() {
+    let dir = make_temp_dir("fn_ptr_constraints");
+    let src = r#"
+void popen_read_vuln(void) {
+    char *cmd = getenv("CMD");
+    FILE *(*fp)(const char *, const char *) = popen;
+    fp(cmd, "r");
+}
+
+void popen_write_safe(void) {
+    char *cmd = getenv("CMD");
+    FILE *(*fp)(const char *, const char *) = popen;
+    fp(cmd, "w");
+}
+
+void popen_wrong_arity_safe(void) {
+    char *cmd = getenv("CMD");
+    FILE *(*fp)(const char *) = popen;
+    fp(cmd);
+}
+
+void inside_only_target(void) {
+    char *cmd = getenv("CMD");
+    FILE *(*fp)(const char *, const char *) = popen;
+    fp(cmd, "r");
+}
+
+void outside_target_safe(void) {
+    char *cmd = getenv("CMD");
+    FILE *(*fp)(const char *, const char *) = popen;
+    fp(cmd, "r");
+}
+"#;
+    let c_file = dir.join("fp_args.c");
+    fs::write(&c_file, src).unwrap();
+
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        r#"
+rules:
+  - id: c-popen-read-only
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: popen read mode command injection
+    pattern-sources:
+      - pattern: getenv($K)
+    pattern-sinks:
+      - patterns:
+          - pattern: popen($CMD, "r")
+          - focus-metavariable: $CMD
+  - id: c-popen-inside-target
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: popen inside target function only
+    pattern-sources:
+      - pattern: getenv($K)
+    pattern-sinks:
+      - patterns:
+          - pattern-inside: |
+              void inside_only_target(void) {
+                ...
+              }
+          - pattern: popen($CMD, "r")
+          - focus-metavariable: $CMD
+  - id: c-popen-excluded
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: popen excluded by pattern-not
+    pattern-sources:
+      - pattern: getenv($K)
+    pattern-sinks:
+      - patterns:
+          - pattern: popen($CMD, "r")
+          - pattern-not: popen($CMD, "r")
+          - focus-metavariable: $CMD
+"#,
+    )
+    .unwrap();
+
+    let (code, json, stderr) = run_scan_json(&rules, &c_file, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let findings = json["findings"].as_array().unwrap();
+    let pairs: Vec<(&str, u64)> = findings
+        .iter()
+        .map(|f| {
+            (
+                f["rule"].as_str().unwrap(),
+                f["start_line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+
+    assert!(pairs.contains(&("c-popen-read-only", 5)), "got {pairs:?}");
+    assert!(pairs.contains(&("c-popen-read-only", 23)), "got {pairs:?}");
+    assert!(pairs.contains(&("c-popen-read-only", 29)), "got {pairs:?}");
+    assert!(
+        !pairs
+            .iter()
+            .any(|(r, l)| *r == "c-popen-read-only" && (*l == 11 || *l == 17)),
+        "write mode / wrong arity must NOT fire: {pairs:?}"
+    );
+
+    assert!(
+        pairs.contains(&("c-popen-inside-target", 23)),
+        "got {pairs:?}"
+    );
+    assert!(
+        !pairs
+            .iter()
+            .any(|(r, l)| *r == "c-popen-inside-target" && *l != 23),
+        "pattern-inside must restrict indirect fn-ptr matches: {pairs:?}"
+    );
+
+    assert!(
+        !pairs.iter().any(|(r, _)| *r == "c-popen-excluded"),
+        "pattern-not must suppress indirect fn-ptr matches: {pairs:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
