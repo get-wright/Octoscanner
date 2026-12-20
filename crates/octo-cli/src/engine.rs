@@ -8,34 +8,45 @@
 //! watching plugs in behind [`FileWatchAdapter`] (Ticket 08 / `#9`).
 
 use crate::scan::{
-    build_glob_set, classify_excluded_dir, filter_spec_covered_incomplete, hydrate_trace_snippets,
-    is_default_excluded_file, language_for_path, local_taint_finding_to_raw, normalize_slashes,
-    record_incomplete,
+    bind_tu_taint_specs, build_glob_set, classify_excluded_dir, compute_header_rel_path,
+    discover_go_metadata, filter_spec_covered_incomplete, hydrate_trace_snippets,
+    is_active_target_language, is_default_excluded_file, language_for_path, normalize_slashes,
+    record_incomplete, remap_tu_headers,
 };
 use octo_core::{
-    ByteSpan, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode, IncompleteCollector,
-    IncompleteSiteKey, LanguageId, PathExistenceProbe, ProgramModel, RawFinding, RawSpecMatch,
-    RawTraceStep, ReportHeader, RuleConfigError, RuleDescriptor, RuleId, RuleMode, ScanReport,
-    build_scan_report, classify_exit_code,
+    ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
+    IncompleteCollector, IncompleteSiteKey, LanguageId, PathExistenceProbe, ProgramModel,
+    RawFinding, RawSpecMatch, RawTraceStep, ReportHeader, RuleConfigError, RuleDescriptor, RuleId,
+    RuleMode, ScanReport, build_scan_report, classify_exit_code,
 };
 use octo_lang::{
-    FileIndexSummary, LanguageRegistry, ParseLimits, PythonIndexConfig, PythonIndexState,
-    build_program_model_with_state, extract_file_index_summary, lower_file_to_cfgs,
-    normalize_rel_path, parse_and_lower_file_with_limits,
+    CBuildMetadata, CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig,
+    FileIndexSummary, FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig,
+    GoWorkspaceMetadata, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
+    PythonIndexConfig, PythonIndexState, build_program_model_with_state,
+    eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
+    extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
+    lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
+    parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod, parse_go_work,
+    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
-    match_file_with_control,
+    match_file_with_control, match_file_with_mode,
 };
 use octo_taint::{
-    FileSpanMap, IncrementalRuleCache, IncrementalSolveInput, LibraryModelCatalog, TaintLimits,
-    analyze_local_taint, solve_taint_rule_incremental,
+    BoundTaintSpecs, FileSpanMap, IncrementalRuleCache, IncrementalSolveInput, InterprocOutput,
+    LibraryModelCatalog, TaintLimits, solve_taint_rule, solve_taint_rule_incremental,
+    solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // =============================================================================
 // File-watch adapter seam (Ticket 08 plugs OS watcher behind this trait)
@@ -161,6 +172,116 @@ pub trait WorkspaceSource {
 
     /// Checks whether a normalized relative path exists for `ProgramIndex` probing.
     fn path_exists(&self, rel_path: &str) -> bool;
+
+    /// Returns the backing workspace directory on disk when this source is filesystem-backed.
+    ///
+    /// Pure in-memory sources return `None`, allowing `WorkspaceEngine` to mirror only
+    /// C/C++ preprocessing and build metadata files when needed.
+    fn root_dir(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Resolves a normalized relative path to its on-disk location for filesystem-backed sources.
+    fn abs_path(&self, rel_path: &str) -> Option<PathBuf> {
+        self.root_dir()
+            .map(|d| d.join(normalize_rel_path(rel_path)))
+    }
+}
+
+static SHADOW_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Private scratch directory used only when an in-memory `WorkspaceSource` needs disk-backed
+/// C/C++ `#include` preprocessing or `compile_commands.json` / `compile_flags.txt` loading.
+struct ShadowWorkspaceDir {
+    root: PathBuf,
+    digests: BTreeMap<String, ContentDigest>,
+}
+
+fn is_safe_relative_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || Path::new(rel).is_absolute() {
+        return false;
+    }
+    Path::new(rel).components().all(|c| {
+        !matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+impl ShadowWorkspaceDir {
+    fn new() -> Result<Self, String> {
+        let root = loop {
+            let seq = SHADOW_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                std::env::temp_dir().join(format!("octo_ws_shadow_{}_{seq}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!("failed to create shadow workspace dir: {err}"));
+                }
+            }
+        };
+        let canon = fs::canonicalize(&root).unwrap_or(root);
+        Ok(Self {
+            root: canon,
+            digests: BTreeMap::new(),
+        })
+    }
+
+    fn sync_from(&mut self, source: &dyn WorkspaceSource, max_file_bytes: u64) {
+        let current: BTreeSet<String> = source
+            .list_files()
+            .into_iter()
+            .map(|p| normalize_rel_path(&p))
+            .filter(|rel| is_safe_relative_path(rel))
+            .collect();
+        let removed: Vec<String> = self
+            .digests
+            .keys()
+            .filter(|k| !current.contains(*k))
+            .cloned()
+            .collect();
+        for rel in removed {
+            self.digests.remove(&rel);
+            let _ = fs::remove_file(self.root.join(&rel));
+        }
+        let read_cap = max_file_bytes.max(16 * 1024 * 1024);
+        for rel in current {
+            let dest = self.root.join(&rel);
+            let content = match source.read_file(&rel, read_cap) {
+                Ok(Some(content)) => content,
+                _ => {
+                    // Unlink stale file on read failure or size-limit skip.
+                    if self.digests.remove(&rel).is_some() {
+                        let _ = fs::remove_file(&dest);
+                    }
+                    continue;
+                }
+            };
+            let digest = ContentDigest::of_bytes(content.as_bytes());
+            if self.digests.get(&rel) == Some(&digest) {
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::write(&dest, content.as_bytes()).is_ok() {
+                self.digests.insert(rel, digest);
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for ShadowWorkspaceDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 impl WorkspaceSource for InMemoryWatchAdapter {
@@ -340,7 +461,7 @@ impl<K: Ord + Clone + Eq + std::hash::Hash, V> ByteLruCache<K, V> {
         self.map.len()
     }
 
-    /// Mutates cached values in place and adjusts tracked byte estimates via `size_fn`.
+    /// Mutates cached values in place, adjusts tracked byte estimates, and enforces `max_bytes`.
     fn mutate_values(&mut self, mut f: impl FnMut(&mut V) -> Option<usize>) {
         for entry in self.map.values_mut() {
             if let Some(new_bytes) = f(&mut entry.value) {
@@ -351,6 +472,11 @@ impl<K: Ord + Clone + Eq + std::hash::Hash, V> ByteLruCache<K, V> {
                 entry.bytes = new_bytes;
             }
         }
+        while self.cur_bytes > self.max_bytes {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
     }
 }
 
@@ -359,12 +485,32 @@ enum ArtifactKey {
     Text(FileId),
     Cfgs(FileId),
     RawSpecs(FileId),
+    BoundSpecs(FileId),
 }
+
+type BoundSpecsMap = BTreeMap<(CallableId, RuleId), BoundTaintSpecs>;
+type FileToProcess = (
+    FileId,
+    String,
+    LanguageId,
+    Arc<str>,
+    ContentDigest,
+    Option<PathBuf>,
+);
 
 enum CachedArtifact {
     Text(Arc<str>),
     Cfgs(Arc<FileCfgs>),
     RawSpecs(Arc<BTreeMap<String, Vec<RawSpecMatch>>>),
+    BoundSpecs(Arc<BoundSpecsMap>),
+}
+
+fn estimate_bound_specs_bytes(specs: &BTreeMap<(CallableId, RuleId), BoundTaintSpecs>) -> usize {
+    let mut bytes = 64;
+    for b in specs.values() {
+        bytes += 64 + (b.sources.len() + b.sinks.len() + b.sanitizers.len()) * 32;
+    }
+    bytes
 }
 
 fn estimate_cfgs_bytes(cfgs: &FileCfgs) -> usize {
@@ -409,6 +555,11 @@ pub struct EngineConfig {
     pub max_trace_hops: u32,
     pub file_timeout: Option<std::time::Duration>,
     pub python_roots: Vec<String>,
+    pub goos: Option<String>,
+    pub goarch: Option<String>,
+    pub compile_commands: Option<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<String>,
     pub cache: CacheConfig,
 }
 
@@ -431,6 +582,11 @@ impl Default for EngineConfig {
             max_trace_hops: 32,
             file_timeout: Some(std::time::Duration::from_secs(30)),
             python_roots: Vec::new(),
+            goos: None,
+            goarch: None,
+            compile_commands: None,
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
             cache: CacheConfig::default(),
         }
     }
@@ -507,13 +663,149 @@ impl ContentDigest {
     }
 }
 
+fn is_c_header_rel(rel: &str) -> bool {
+    matches!(
+        Path::new(rel).extension().and_then(|s| s.to_str()),
+        Some("h" | "hh" | "hpp" | "hxx")
+    )
+}
+
+fn is_go_metadata_rel(rel: &str) -> bool {
+    matches!(
+        Path::new(rel).file_name().and_then(|s| s.to_str()),
+        Some("go.mod" | "go.work")
+    )
+}
+
+fn is_c_metadata_rel(rel: &str, explicit_cc: Option<&Path>) -> bool {
+    if let Some(exp) = explicit_cc {
+        let exp_norm = normalize_rel_path(&normalize_slashes(exp));
+        if exp_norm == rel
+            || exp_norm
+                .strip_suffix(rel)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+        {
+            return true;
+        }
+    }
+    matches!(
+        Path::new(rel).file_name().and_then(|s| s.to_str()),
+        Some("compile_commands.json" | "compile_flags.txt")
+    )
+}
+
+fn build_go_target(config: &EngineConfig) -> GoTargetConfig {
+    let mut target = GoTargetConfig::host_default();
+    if let Some(os) = &config.goos {
+        target.goos = os.clone();
+    }
+    if let Some(arch) = &config.goarch {
+        target.goarch = arch.clone();
+    }
+    target.include_tests = config.include_tests;
+    target
+}
+
+fn discover_go_metadata_from_source(
+    source: &dyn WorkspaceSource,
+    include_tests: bool,
+) -> GoWorkspaceMetadata {
+    if let Some(root) = source.root_dir() {
+        return discover_go_metadata(root, include_tests);
+    }
+    let mut metadata = GoWorkspaceMetadata::default();
+    let mut found: Vec<String> = source
+        .list_files()
+        .into_iter()
+        .map(|p| normalize_rel_path(&p))
+        .filter(|rel| {
+            let p = Path::new(rel);
+            if let Some(parent) = p.parent() {
+                for anc in parent.ancestors() {
+                    if !anc.as_os_str().is_empty()
+                        && classify_excluded_dir(anc, include_tests).is_some()
+                    {
+                        return false;
+                    }
+                }
+            }
+            is_go_metadata_rel(rel)
+        })
+        .collect();
+    found.sort();
+    let mut seen_mod_dirs: BTreeSet<String> = BTreeSet::new();
+    for rel in found {
+        let Ok(Some(content)) = source.read_file(&rel, 16 * 1024 * 1024) else {
+            continue;
+        };
+        let rel_dir = Path::new(&rel)
+            .parent()
+            .map(|p| normalize_rel_path(&normalize_slashes(p)))
+            .unwrap_or_default();
+        match Path::new(&rel).file_name().and_then(|n| n.to_str()) {
+            Some("go.mod") => {
+                if let Some(m) = parse_go_mod(&rel_dir, &content) {
+                    seen_mod_dirs.insert(m.dir.clone());
+                    metadata.modules.push(m);
+                }
+            }
+            Some("go.work") => {
+                metadata.workspaces.push(parse_go_work(&rel_dir, &content));
+            }
+            _ => {}
+        }
+    }
+    // Load member module `go.mod` files referenced by `go.work` `use` directives (matches `scan.rs`).
+    let use_dirs: Vec<String> = metadata
+        .workspaces
+        .iter()
+        .flat_map(|ws| ws.uses.iter().cloned())
+        .collect();
+    for use_dir in use_dirs {
+        if seen_mod_dirs.contains(&use_dir) {
+            continue;
+        }
+        let mod_rel = if use_dir.is_empty() {
+            "go.mod".to_string()
+        } else {
+            format!("{use_dir}/go.mod")
+        };
+        if let Ok(Some(content)) = source.read_file(&mod_rel, 16 * 1024 * 1024)
+            && let Some(m) = parse_go_mod(&use_dir, &content)
+        {
+            seen_mod_dirs.insert(m.dir.clone());
+            metadata.modules.push(m);
+        }
+    }
+    metadata
+}
+
+struct HeaderIncompleteRecord {
+    rel_path: String,
+    span: ByteSpan,
+    code: IncompleteCode,
+    rule: Option<RuleId>,
+}
+
 struct FileRecord {
     rel_path: String,
     language: LanguageId,
+    /// For `.h` headers, equals `Cpp` in C++-only projects and `C` otherwise (matches `scan.rs`).
+    effective_language: LanguageId,
     digest: Option<ContentDigest>,
+    /// Whether this Go file is active under the configured `GOOS`/`GOARCH` build constraints.
+    go_active: bool,
     /// Parse + match incomplete sites (independent of `ProgramIndex` and taint solving).
     parse_incomplete: Vec<IncompleteSiteKey>,
     match_incomplete: Vec<IncompleteSiteKey>,
+    /// Header-origin incomplete diagnostics emitted while preprocessing/matching a C/C++ TU.
+    header_incomplete: Vec<HeaderIncompleteRecord>,
+    /// Header `(rel_path, abs_path)` pairs discovered while preprocessing a C/C++ TU.
+    header_abs_paths: Vec<(String, PathBuf)>,
+    /// Normalized relative paths of all `#include`d headers for header-edit invalidation.
+    included_headers: BTreeSet<String>,
+    /// Mapping from TU-local preprocessor header `FileId` to normalized relative path.
+    local_header_rels: FxHashMap<FileId, String>,
     /// Per-rule structural matches keyed by stable rule name.
     structural_matches: BTreeMap<String, Vec<StructuralMatch>>,
     /// Compact matched taint-spec spans per rule name so spec-covered precision-gap filtering
@@ -521,26 +813,40 @@ struct FileRecord {
     spec_match_spans: BTreeMap<String, Vec<ByteSpan>>,
     /// Lightweight per-file Python index summary (kept resident for incremental `ProgramIndex`).
     py_summary: Option<FileIndexSummary>,
+    /// Lightweight per-file Go index summary.
+    go_summary: Option<GoFileIndexSummary>,
+    /// Lightweight per-file C index summary.
+    c_summary: Option<CFileIndexSummary>,
+    /// Lightweight per-file C++ index summary.
+    cpp_summary: Option<CppFileIndexSummary>,
+    /// Active taint rule IDs referenced by C/C++ bound specs for this TU.
+    c_rule_ids: BTreeSet<RuleId>,
     /// Per-file span table for Early Cutoff #2 span materialization (ADR 0005).
     span_map: Option<FileSpanMap>,
-    /// Cached local taint results for non-Python files (e.g. Go) keyed by rule name.
-    local_taint_findings: Vec<RawFinding>,
-    local_taint_incomplete: Vec<IncompleteSiteKey>,
 }
 
 struct ParsedFileUpdate {
     fid: FileId,
+    effective_language: LanguageId,
     digest: ContentDigest,
+    go_active: bool,
     text: Arc<str>,
     parse_incomplete: Vec<IncompleteSiteKey>,
     match_incomplete: Vec<IncompleteSiteKey>,
+    header_incomplete: Vec<HeaderIncompleteRecord>,
+    header_abs_paths: Vec<(String, PathBuf)>,
+    included_headers: BTreeSet<String>,
+    local_header_rels: FxHashMap<FileId, String>,
     structural_matches: BTreeMap<String, Vec<StructuralMatch>>,
     raw_specs: Option<Arc<BTreeMap<String, Vec<RawSpecMatch>>>>,
+    bound_specs: Option<Arc<BTreeMap<(CallableId, RuleId), BoundTaintSpecs>>>,
+    c_rule_ids: BTreeSet<RuleId>,
     py_summary: Option<FileIndexSummary>,
+    go_summary: Option<GoFileIndexSummary>,
+    c_summary: Option<CFileIndexSummary>,
+    cpp_summary: Option<CppFileIndexSummary>,
     span_map: Option<FileSpanMap>,
     cfgs: Option<Arc<FileCfgs>>,
-    local_taint_findings: Vec<RawFinding>,
-    local_taint_incomplete: Vec<IncompleteSiteKey>,
 }
 
 fn remap_incomplete_sites(
@@ -559,6 +865,49 @@ fn remap_incomplete_sites(
     });
 }
 
+fn collect_interproc_raw_findings(
+    outputs: Vec<InterprocOutput>,
+    rule_meta_by_id: &FxHashMap<RuleId, &CompiledRuleMeta>,
+    file_paths: &FxHashMap<FileId, String>,
+) -> (Vec<RawFinding>, Vec<IncompleteSiteKey>) {
+    let mut findings = Vec::new();
+    let mut incomplete = Vec::new();
+    for tout in outputs {
+        incomplete.extend(tout.incomplete);
+        for tf in tout.findings {
+            let Some(meta) = rule_meta_by_id.get(&tf.rule_id) else {
+                continue;
+            };
+            let rel_path = file_paths.get(&tf.sink_file).cloned().unwrap_or_default();
+            let trace = tf
+                .trace
+                .into_iter()
+                .map(|step| {
+                    let step_rel = file_paths.get(&step.file).cloned().unwrap_or_default();
+                    RawTraceStep {
+                        kind: step.kind,
+                        file: step.file,
+                        rel_path: step_rel,
+                        span: step.span,
+                        message: step.message,
+                    }
+                })
+                .collect();
+            findings.push(RawFinding {
+                rule_id: tf.rule_id,
+                rule_name: meta.rule_id.clone(),
+                severity: meta.severity,
+                message: meta.message.clone(),
+                file: tf.sink_file,
+                rel_path,
+                span: tf.sink_span,
+                trace,
+            });
+        }
+    }
+    (findings, incomplete)
+}
+
 // =============================================================================
 // WorkspaceEngine (5-stage handwritten incremental coordinator)
 // =============================================================================
@@ -566,20 +915,40 @@ fn remap_incomplete_sites(
 /// Resident in-memory 5-stage incremental scanner coordinator (ADR 0005).
 pub struct WorkspaceEngine {
     config: EngineConfig,
+    parsed_c_defines: Vec<(String, Option<String>)>,
     include_set: Option<globset::GlobSet>,
     exclude_set: Option<globset::GlobSet>,
     host: LanguageRegistry,
     compiled: CompiledRuleSet,
     rule_meta_by_name: BTreeMap<String, CompiledRuleMeta>,
     library_models_py: LibraryModelCatalog,
+    library_models_c: LibraryModelCatalog,
     library_models_empty: LibraryModelCatalog,
     next_file_id: u32,
     path_to_id: BTreeMap<String, FileId>,
     files: BTreeMap<FileId, FileRecord>,
     skipped_paths: BTreeSet<String>,
     artifacts: ByteLruCache<ArtifactKey, CachedArtifact>,
+    shadow_dir: Option<ShadowWorkspaceDir>,
+    cpp_header_mode: bool,
     program_model: ProgramModel,
     python_index_state: Option<PythonIndexState>,
+    go_metadata: GoWorkspaceMetadata,
+    go_metadata_dirty: bool,
+    go_program_model: ProgramModel,
+    go_dirty: bool,
+    cached_go_findings: Vec<RawFinding>,
+    cached_go_incomplete: Vec<IncompleteSiteKey>,
+    c_build_metadata: Option<CBuildMetadata>,
+    c_metadata_dirty: bool,
+    c_program_model: ProgramModel,
+    c_dirty: bool,
+    cached_c_findings: Vec<RawFinding>,
+    cached_c_incomplete: Vec<HeaderIncompleteRecord>,
+    cpp_program_model: ProgramModel,
+    cpp_dirty: bool,
+    cached_cpp_findings: Vec<RawFinding>,
+    cached_cpp_incomplete: Vec<HeaderIncompleteRecord>,
     taint_caches: BTreeMap<String, IncrementalRuleCache>,
     cached_taint_findings: BTreeMap<String, Vec<RawFinding>>,
     cached_taint_incomplete: BTreeMap<String, Vec<IncompleteSiteKey>>,
@@ -600,6 +969,11 @@ impl WorkspaceEngine {
             .map_err(EngineUpdateError::InvalidMetadata)?;
         let exclude_set = build_glob_set(&config.exclude, "--exclude")
             .map_err(EngineUpdateError::InvalidMetadata)?;
+        let mut parsed_c_defines = Vec::with_capacity(config.defines.len());
+        for raw in &config.defines {
+            parsed_c_defines
+                .push(parse_define_flag(raw).map_err(EngineUpdateError::InvalidMetadata)?);
+        }
 
         let rule_meta_by_name: BTreeMap<String, CompiledRuleMeta> = compiled
             .rules()
@@ -610,20 +984,40 @@ impl WorkspaceEngine {
 
         let mut engine = Self {
             config,
+            parsed_c_defines,
             include_set,
             exclude_set,
             host,
             compiled,
             rule_meta_by_name,
             library_models_py: LibraryModelCatalog::default_python(),
+            library_models_c: LibraryModelCatalog::default_c(),
             library_models_empty: LibraryModelCatalog::empty(),
             next_file_id: 0,
             path_to_id: BTreeMap::new(),
             files: BTreeMap::new(),
             skipped_paths: BTreeSet::new(),
             artifacts: ByteLruCache::new(cache_cap),
+            shadow_dir: None,
+            cpp_header_mode: false,
             program_model: ProgramModel::default(),
             python_index_state: None,
+            go_metadata: GoWorkspaceMetadata::default(),
+            go_metadata_dirty: true,
+            go_program_model: ProgramModel::default(),
+            go_dirty: true,
+            cached_go_findings: Vec::new(),
+            cached_go_incomplete: Vec::new(),
+            c_build_metadata: None,
+            c_metadata_dirty: true,
+            c_program_model: ProgramModel::default(),
+            c_dirty: true,
+            cached_c_findings: Vec::new(),
+            cached_c_incomplete: Vec::new(),
+            cpp_program_model: ProgramModel::default(),
+            cpp_dirty: true,
+            cached_cpp_findings: Vec::new(),
+            cached_cpp_incomplete: Vec::new(),
             taint_caches: BTreeMap::new(),
             cached_taint_findings: BTreeMap::new(),
             cached_taint_incomplete: BTreeMap::new(),
@@ -641,11 +1035,24 @@ impl WorkspaceEngine {
             let Some(lang) = language_for_path(Path::new(&rel)) else {
                 continue;
             };
-            if !engine.compiled.active_languages().contains(&lang) {
+            if !is_active_target_language(lang, engine.compiled.active_languages()) {
                 continue;
             }
             let fid = engine.intern_file_id(&rel);
             dirty_files.insert(fid);
+        }
+        engine.refresh_cpp_header_mode();
+
+        let need_shadow = source.root_dir().is_none()
+            && (engine.config.compile_commands.is_some()
+                || engine.compiled.rules().iter().any(|r| {
+                    r.mode == RuleMode::Taint
+                        && (r.languages.contains(&LanguageId::C)
+                            || r.languages.contains(&LanguageId::Cpp))
+                }));
+        if need_shadow {
+            engine.shadow_dir =
+                Some(ShadowWorkspaceDir::new().map_err(EngineUpdateError::InvalidMetadata)?);
         }
 
         let res = engine.run_revision(dirty_files, None, true, source, &mut stats);
@@ -762,10 +1169,58 @@ impl WorkspaceEngine {
         }
 
         // Check negative-existence path tracking (`probed_missing_paths`) for created/renamed files.
+        let mut go_meta_changed = overflow;
+        let mut c_meta_changed = overflow;
+        let mut header_structural_change = overflow;
+        let mut modified_any: BTreeSet<String> = BTreeSet::new();
+
         for path in &added_paths {
             if self.program_model.probed_missing_paths.contains(path) {
                 stats.shadowed_missing_path_invalidations += 1;
                 structure_changed = true;
+            }
+            if self.go_program_model.probed_missing_paths.contains(path) {
+                stats.shadowed_missing_path_invalidations += 1;
+                self.go_dirty = true;
+            }
+            if self.c_program_model.probed_missing_paths.contains(path)
+                || self.cpp_program_model.probed_missing_paths.contains(path)
+                || self
+                    .c_build_metadata
+                    .as_ref()
+                    .is_some_and(|m| m.probed_missing_paths.contains(path))
+            {
+                stats.shadowed_missing_path_invalidations += 1;
+                c_meta_changed = true;
+            }
+            if is_go_metadata_rel(path) {
+                go_meta_changed = true;
+            }
+            if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
+                c_meta_changed = true;
+            }
+            if is_c_header_rel(path) {
+                header_structural_change = true;
+            }
+        }
+        for path in &modified_paths {
+            if is_go_metadata_rel(path) {
+                go_meta_changed = true;
+            }
+            if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
+                c_meta_changed = true;
+            }
+            modified_any.insert(path.clone());
+        }
+        for path in &deleted_paths {
+            if is_go_metadata_rel(path) {
+                go_meta_changed = true;
+            }
+            if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
+                c_meta_changed = true;
+            }
+            if is_c_header_rel(path) {
+                header_structural_change = true;
             }
         }
 
@@ -773,10 +1228,18 @@ impl WorkspaceEngine {
         for rel in &deleted_paths {
             self.skipped_paths.remove(rel);
             if let Some(fid) = self.path_to_id.remove(rel) {
-                self.files.remove(&fid);
+                if let Some(removed) = self.files.remove(&fid) {
+                    match removed.effective_language {
+                        LanguageId::Go => self.go_dirty = true,
+                        LanguageId::C => self.c_dirty = true,
+                        LanguageId::Cpp => self.cpp_dirty = true,
+                        LanguageId::Python => {}
+                    }
+                }
                 self.artifacts.remove(&ArtifactKey::Text(fid));
                 self.artifacts.remove(&ArtifactKey::Cfgs(fid));
                 self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
+                self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
                 structure_changed = true;
             }
         }
@@ -790,11 +1253,17 @@ impl WorkspaceEngine {
                 // Non-code file (e.g. pyproject.toml / setup.py) may still shadow probed_missing_paths.
                 continue;
             };
-            if !self.compiled.active_languages().contains(&lang) {
+            if !is_active_target_language(lang, self.compiled.active_languages()) {
                 continue;
             }
             let fid = self.intern_file_id(rel);
             dirty_files.insert(fid);
+            match lang {
+                LanguageId::Go => self.go_dirty = true,
+                LanguageId::C => self.c_dirty = true,
+                LanguageId::Cpp => self.cpp_dirty = true,
+                LanguageId::Python => {}
+            }
             structure_changed = true;
         }
 
@@ -806,11 +1275,92 @@ impl WorkspaceEngine {
             let Some(lang) = language_for_path(Path::new(rel)) else {
                 continue;
             };
-            if !self.compiled.active_languages().contains(&lang) {
+            if !is_active_target_language(lang, self.compiled.active_languages()) {
                 continue;
             }
             let fid = self.intern_file_id(rel);
             dirty_files.insert(fid);
+        }
+
+        // Invalidate Go / C / C++ files affected by metadata, header-language mode, or `#include` edits.
+        if go_meta_changed {
+            self.go_metadata_dirty = true;
+            self.go_dirty = true;
+            for (&fid, rec) in &mut self.files {
+                if rec.effective_language == LanguageId::Go {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                }
+            }
+        }
+        if c_meta_changed {
+            self.c_metadata_dirty = true;
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+            for (&fid, rec) in &mut self.files {
+                if matches!(rec.effective_language, LanguageId::C | LanguageId::Cpp) {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                }
+            }
+        }
+        if header_structural_change {
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+            for (&fid, rec) in &mut self.files {
+                if matches!(rec.effective_language, LanguageId::C | LanguageId::Cpp) {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                }
+            }
+        } else if !modified_any.is_empty() {
+            for (&fid, rec) in &mut self.files {
+                if !matches!(rec.effective_language, LanguageId::C | LanguageId::Cpp) {
+                    continue;
+                }
+                let has_missing_or_budget_inc = rec.parse_incomplete.iter().any(|inc| {
+                    matches!(
+                        inc.code,
+                        IncompleteCode::MissingHeader | IncompleteCode::PreprocBudgetExceeded
+                    )
+                }) || rec.header_incomplete.iter().any(|inc| {
+                    matches!(
+                        inc.code,
+                        IncompleteCode::MissingHeader | IncompleteCode::PreprocBudgetExceeded
+                    )
+                });
+                let depends_on_modified = rec
+                    .included_headers
+                    .iter()
+                    .any(|h| modified_any.contains(h))
+                    || modified_any.contains(&rec.rel_path)
+                    || (has_missing_or_budget_inc
+                        && modified_any.iter().any(|p| is_c_header_rel(p)));
+                if depends_on_modified {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                    if rec.effective_language == LanguageId::C {
+                        self.c_dirty = true;
+                    } else {
+                        self.cpp_dirty = true;
+                    }
+                }
+            }
+        }
+
+        if self.refresh_cpp_header_mode() {
+            for (&fid, rec) in &mut self.files {
+                if Path::new(&rec.rel_path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    == Some("h")
+                {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                    self.c_dirty = true;
+                    self.cpp_dirty = true;
+                }
+            }
         }
 
         let res = self.run_revision(dirty_files, None, structure_changed, source, &mut stats);
@@ -912,6 +1462,25 @@ impl WorkspaceEngine {
         // If a new language became active, discover and parse those files too.
         let mut dirty_files = BTreeSet::new();
         let mut structure_changed = taint_newly_enabled;
+        let deactivated_langs: BTreeSet<LanguageId> =
+            old_active.difference(&new_active).copied().collect();
+        if !deactivated_langs.is_empty() {
+            let to_evict: Vec<(FileId, String)> = self
+                .files
+                .iter()
+                .filter(|(_, r)| deactivated_langs.contains(&r.language))
+                .map(|(&fid, r)| (fid, r.rel_path.clone()))
+                .collect();
+            for (fid, rel) in to_evict {
+                self.path_to_id.remove(&rel);
+                self.files.remove(&fid);
+                self.artifacts.remove(&ArtifactKey::Text(fid));
+                self.artifacts.remove(&ArtifactKey::Cfgs(fid));
+                self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
+                self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
+                structure_changed = true;
+            }
+        }
         if !newly_activated_langs.is_empty() {
             for raw_path in source.list_files() {
                 let rel = normalize_rel_path(&raw_path);
@@ -919,6 +1488,7 @@ impl WorkspaceEngine {
                     continue;
                 }
                 if let Some(lang) = language_for_path(Path::new(&rel))
+                    && is_active_target_language(lang, self.compiled.active_languages())
                     && newly_activated_langs.contains(&lang)
                 {
                     let fid = self.intern_file_id(&rel);
@@ -926,6 +1496,73 @@ impl WorkspaceEngine {
                     structure_changed = true;
                 }
             }
+        }
+        let header_mode_flipped = self.refresh_cpp_header_mode();
+        if header_mode_flipped {
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+            for (&fid, rec) in &mut self.files {
+                if Path::new(&rec.rel_path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    == Some("h")
+                {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                }
+            }
+        }
+
+        // For Go/C/C++ rule logic changes (or newly enabled taint / removals), mark affected
+        // language files dirty so dual-view matching / bound specs / ProgramIndex stay identical
+        // to cold `octoscanner scan`.
+        let affected_langs_from_rules: BTreeSet<LanguageId> = affected_names
+            .iter()
+            .filter_map(|n| self.rule_meta_by_name.get(n))
+            .flat_map(|m| m.languages.iter().copied())
+            .collect();
+        if affected_langs_from_rules.contains(&LanguageId::Go)
+            || newly_activated_langs.contains(&LanguageId::Go)
+            || taint_newly_enabled
+        {
+            self.go_dirty = true;
+            if taint_newly_enabled {
+                for (&fid, rec) in &mut self.files {
+                    if rec.effective_language == LanguageId::Go {
+                        rec.digest = None;
+                        dirty_files.insert(fid);
+                    }
+                }
+            }
+        }
+        if affected_langs_from_rules.contains(&LanguageId::C)
+            || newly_activated_langs.contains(&LanguageId::C)
+            || taint_newly_enabled
+            || !diff.removed.is_empty()
+        {
+            self.c_dirty = true;
+            for (&fid, rec) in &mut self.files {
+                if rec.effective_language == LanguageId::C {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                }
+            }
+        }
+        if affected_langs_from_rules.contains(&LanguageId::Cpp)
+            || newly_activated_langs.contains(&LanguageId::Cpp)
+            || taint_newly_enabled
+            || !diff.removed.is_empty()
+        {
+            self.cpp_dirty = true;
+            for (&fid, rec) in &mut self.files {
+                if rec.effective_language == LanguageId::Cpp {
+                    rec.digest = None;
+                    dirty_files.insert(fid);
+                }
+            }
+        }
+        if !diff.removed.is_empty() {
+            self.go_dirty = true;
         }
 
         // Invalidate taint caches ONLY for the affected rules.
@@ -968,21 +1605,26 @@ impl WorkspaceEngine {
                 }
             }
             remap_incomplete_sites(&mut rec.match_incomplete, old_to_new_id);
-            remap_incomplete_sites(&mut rec.local_taint_incomplete, old_to_new_id);
-            rec.local_taint_findings.retain_mut(|rf| {
-                let Some(meta) = self.rule_meta_by_name.get(&rf.rule_name) else {
-                    return false;
-                };
-                rf.rule_id = meta.id;
-                rf.severity = meta.severity;
-                rf.message = meta.message.clone();
-                true
+            rec.header_incomplete.retain_mut(|inc| match inc.rule {
+                None => true,
+                Some(old_id) => match old_to_new_id.get(&old_id) {
+                    Some(&new_id) => {
+                        inc.rule = Some(new_id);
+                        true
+                    }
+                    None => false,
+                },
             });
+            rec.c_rule_ids = rec
+                .c_rule_ids
+                .iter()
+                .filter_map(|old_id| old_to_new_id.get(old_id).copied())
+                .collect();
         }
 
         let meta_by_name = &self.rule_meta_by_name;
-        self.artifacts.mutate_values(|val| {
-            if let CachedArtifact::RawSpecs(specs_arc) = val {
+        self.artifacts.mutate_values(|val| match val {
+            CachedArtifact::RawSpecs(specs_arc) => {
                 let map = Arc::make_mut(specs_arc);
                 if !removed_set.is_empty() {
                     map.retain(|name, _| !removed_set.contains(name.as_str()));
@@ -994,10 +1636,51 @@ impl WorkspaceEngine {
                         }
                     }
                 }
-                return Some(estimate_raw_specs_bytes(map));
+                Some(estimate_raw_specs_bytes(map))
             }
-            None
+            CachedArtifact::BoundSpecs(bound_arc) => {
+                let map = Arc::make_mut(bound_arc);
+                let mut rebuilt = BTreeMap::new();
+                for ((cid, old_rid), val) in std::mem::take(map) {
+                    if let Some(&new_rid) = old_to_new_id.get(&old_rid) {
+                        rebuilt.insert((cid, new_rid), val);
+                    }
+                }
+                *map = rebuilt;
+                Some(estimate_bound_specs_bytes(map))
+            }
+            _ => None,
         });
+
+        let refresh_findings = |findings: &mut Vec<RawFinding>| {
+            findings.retain_mut(|rf| {
+                let Some(meta) = meta_by_name.get(&rf.rule_name) else {
+                    return false;
+                };
+                rf.rule_id = meta.id;
+                rf.severity = meta.severity;
+                rf.message = meta.message.clone();
+                true
+            });
+        };
+        let remap_header_incs = |incs: &mut Vec<HeaderIncompleteRecord>| {
+            incs.retain_mut(|inc| match inc.rule {
+                None => true,
+                Some(old_id) => match old_to_new_id.get(&old_id) {
+                    Some(&new_id) => {
+                        inc.rule = Some(new_id);
+                        true
+                    }
+                    None => false,
+                },
+            });
+        };
+        refresh_findings(&mut self.cached_go_findings);
+        remap_incomplete_sites(&mut self.cached_go_incomplete, old_to_new_id);
+        refresh_findings(&mut self.cached_c_findings);
+        remap_header_incs(&mut self.cached_c_incomplete);
+        refresh_findings(&mut self.cached_cpp_findings);
+        remap_header_incs(&mut self.cached_cpp_incomplete);
 
         for r in removed {
             self.taint_caches.remove(r);
@@ -1061,9 +1744,18 @@ impl WorkspaceEngine {
         langs: &[LanguageId],
         source: &dyn WorkspaceSource,
     ) -> RevisionResult {
+        if langs.contains(&LanguageId::Go) {
+            self.go_metadata_dirty = true;
+            self.go_dirty = true;
+        }
+        if langs.contains(&LanguageId::C) || langs.contains(&LanguageId::Cpp) {
+            self.c_metadata_dirty = true;
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+        }
         let mut dirty_files = BTreeSet::new();
         for (&fid, rec) in &mut self.files {
-            if langs.contains(&rec.language) {
+            if langs.contains(&rec.effective_language) || langs.contains(&rec.language) {
                 rec.digest = None;
                 dirty_files.insert(fid);
             }
@@ -1072,6 +1764,33 @@ impl WorkspaceEngine {
         let res = self.run_revision(dirty_files, None, true, source, &mut stats);
         self.last_result = Some(res.clone());
         res
+    }
+
+    /// Recomputes C++-only `.h` header classification to match cold `scan.rs`.
+    /// Returns `true` when the classification flipped.
+    fn refresh_cpp_header_mode(&mut self) -> bool {
+        let has_c_source_files = self.files.values().any(|r| {
+            r.language == LanguageId::C
+                && Path::new(&r.rel_path).extension().and_then(|e| e.to_str()) == Some("c")
+        });
+        let has_cpp_targets = self.files.values().any(|r| r.language == LanguageId::Cpp);
+        let new_mode = has_cpp_targets && !has_c_source_files;
+        let flipped = new_mode != self.cpp_header_mode;
+        self.cpp_header_mode = new_mode;
+        for rec in self.files.values_mut() {
+            rec.effective_language = if new_mode
+                && rec.language == LanguageId::C
+                && Path::new(&rec.rel_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    == Some("h")
+            {
+                LanguageId::Cpp
+            } else {
+                rec.language
+            };
+        }
+        flipped
     }
 
     // -------------------------------------------------------------------------
@@ -1084,16 +1803,23 @@ impl WorkspaceEngine {
             rec_mut.parse_incomplete =
                 vec![IncompleteSiteKey::new(fid, ByteSpan::new(0, 0), code, None)];
             rec_mut.match_incomplete.clear();
+            rec_mut.header_incomplete.clear();
+            rec_mut.header_abs_paths.clear();
+            rec_mut.included_headers.clear();
+            rec_mut.local_header_rels.clear();
             rec_mut.structural_matches.clear();
             rec_mut.spec_match_spans.clear();
             rec_mut.py_summary = None;
+            rec_mut.go_summary = None;
+            rec_mut.c_summary = None;
+            rec_mut.cpp_summary = None;
+            rec_mut.c_rule_ids.clear();
             rec_mut.span_map = None;
-            rec_mut.local_taint_findings.clear();
-            rec_mut.local_taint_incomplete.clear();
         }
         self.artifacts.remove(&ArtifactKey::Text(fid));
         self.artifacts.remove(&ArtifactKey::Cfgs(fid));
         self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
+        self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
     }
 
     fn run_revision(
@@ -1126,6 +1852,111 @@ impl WorkspaceEngine {
             .rules()
             .iter()
             .any(|r| r.mode == RuleMode::Taint);
+        let has_go_rules = self.compiled.active_languages().contains(&LanguageId::Go);
+        let has_c_search_rules = self
+            .compiled
+            .rules()
+            .iter()
+            .any(|r| r.mode == RuleMode::Search && r.languages.contains(&LanguageId::C));
+        let has_c_taint_rules = self
+            .compiled
+            .rules()
+            .iter()
+            .any(|r| r.mode == RuleMode::Taint && r.languages.contains(&LanguageId::C));
+        let has_cpp_search_rules = self
+            .compiled
+            .rules()
+            .iter()
+            .any(|r| r.mode == RuleMode::Search && r.languages.contains(&LanguageId::Cpp));
+        let has_cpp_taint_rules = self
+            .compiled
+            .rules()
+            .iter()
+            .any(|r| r.mode == RuleMode::Taint && r.languages.contains(&LanguageId::Cpp));
+
+        let go_target = build_go_target(&self.config);
+        if has_go_rules && self.go_metadata_dirty {
+            self.go_metadata = discover_go_metadata_from_source(source, self.config.include_tests);
+            self.go_metadata_dirty = false;
+            self.go_dirty = true;
+        } else if !has_go_rules {
+            self.go_metadata = GoWorkspaceMetadata::default();
+            self.go_metadata_dirty = true;
+        }
+
+        let has_c_targets = self
+            .files
+            .values()
+            .any(|r| r.effective_language == LanguageId::C);
+        let has_cpp_targets = self
+            .files
+            .values()
+            .any(|r| r.effective_language == LanguageId::Cpp);
+        let need_c_metadata = self.config.compile_commands.is_some()
+            || (has_c_taint_rules && has_c_targets)
+            || (has_cpp_taint_rules && has_cpp_targets);
+
+        let need_shadow = source.root_dir().is_none()
+            && (self.config.compile_commands.is_some()
+                || (has_c_taint_rules && has_c_targets)
+                || (has_cpp_taint_rules && has_cpp_targets));
+        if need_shadow {
+            if self.shadow_dir.is_none() {
+                match ShadowWorkspaceDir::new() {
+                    Ok(shadow) => self.shadow_dir = Some(shadow),
+                    Err(err) => {
+                        let mut meta = CBuildMetadata::fallback(PathBuf::from("."));
+                        let err_path = self
+                            .config
+                            .compile_commands
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("compile_commands.json"));
+                        meta.metadata_errors.push((err_path, err));
+                        self.c_build_metadata = Some(meta);
+                        self.c_metadata_dirty = false;
+                    }
+                }
+            }
+            if let Some(shadow) = self.shadow_dir.as_mut() {
+                shadow.sync_from(source, self.config.max_file_bytes);
+            }
+        }
+        let disk_root: Option<PathBuf> = source
+            .root_dir()
+            .map(Path::to_path_buf)
+            .or_else(|| self.shadow_dir.as_ref().map(|s| s.path().to_path_buf()));
+
+        if need_c_metadata && (self.c_metadata_dirty || self.c_build_metadata.is_none()) {
+            if let Some(ref root) = disk_root {
+                let mut meta_probe = FsPathProbe::new(root.clone());
+                self.c_build_metadata = Some(load_c_build_metadata(
+                    root,
+                    self.config.compile_commands.as_deref(),
+                    &self.config.include_dirs,
+                    &self.parsed_c_defines,
+                    &mut meta_probe,
+                ));
+            } else if self.config.compile_commands.is_some() {
+                let mut meta = CBuildMetadata::fallback(PathBuf::from("."));
+                let cc = self.config.compile_commands.clone().expect("checked");
+                meta.metadata_errors.push((
+                    cc.clone(),
+                    format!(
+                        "cannot load `--compile-commands` `{}` without a backing workspace directory",
+                        cc.display()
+                    ),
+                ));
+                self.c_build_metadata = Some(meta);
+            } else {
+                self.c_build_metadata = Some(CBuildMetadata::fallback(PathBuf::from(".")));
+            }
+            self.c_metadata_dirty = false;
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+        } else if !need_c_metadata {
+            self.c_build_metadata = None;
+            self.c_metadata_dirty = true;
+        }
 
         let mut actually_dirty_files: BTreeSet<FileId> = BTreeSet::new();
         let mut need_index_rebuild = force_index_rebuild;
@@ -1137,14 +1968,15 @@ impl WorkspaceEngine {
 
         // Stage 1-2: Re-parse, re-match, re-lower CFG, extract FileIndexSummary for changed files.
         // Always compare content digest (NEVER rely on empty tree-sitter `changed_ranges`).
-        let mut files_to_process: Vec<(FileId, String, LanguageId, Arc<str>, ContentDigest)> =
-            Vec::new();
+        let is_in_memory = source.root_dir().is_none();
+        let disk_root_ref = disk_root.as_deref();
+        let mut files_to_process: Vec<FileToProcess> = Vec::new();
         for fid in candidate_dirty_files {
             let Some(rec) = self.files.get(&fid) else {
                 continue;
             };
             let rel_path = rec.rel_path.clone();
-            let language = rec.language;
+            let language = rec.effective_language;
             let prev_digest = rec.digest;
 
             match source.read_file(&rel_path, self.config.max_file_bytes) {
@@ -1154,16 +1986,37 @@ impl WorkspaceEngine {
                         // Content identical; skip re-parse/re-match entirely.
                         continue;
                     }
-                    files_to_process.push((fid, rel_path, language, text, digest));
+                    let tu_abs = if matches!(language, LanguageId::C | LanguageId::Cpp) {
+                        if is_in_memory {
+                            disk_root_ref.map(|d| d.join(&rel_path))
+                        } else {
+                            source
+                                .abs_path(&rel_path)
+                                .or_else(|| disk_root_ref.map(|d| d.join(&rel_path)))
+                        }
+                    } else {
+                        None
+                    };
+                    files_to_process.push((fid, rel_path, language, text, digest, tu_abs));
                 }
                 Ok(None) => {
                     self.reset_unreadable_file(fid, IncompleteCode::FileSizeLimitExceeded);
-                    need_index_rebuild = true;
+                    match language {
+                        LanguageId::Go => self.go_dirty = true,
+                        LanguageId::C => self.c_dirty = true,
+                        LanguageId::Cpp => self.cpp_dirty = true,
+                        LanguageId::Python => need_index_rebuild = true,
+                    }
                     actually_dirty_files.insert(fid);
                 }
                 Err(_) => {
                     self.reset_unreadable_file(fid, IncompleteCode::SourceReadError);
-                    need_index_rebuild = true;
+                    match language {
+                        LanguageId::Go => self.go_dirty = true,
+                        LanguageId::C => self.c_dirty = true,
+                        LanguageId::Cpp => self.cpp_dirty = true,
+                        LanguageId::Python => need_index_rebuild = true,
+                    }
                     actually_dirty_files.insert(fid);
                 }
             }
@@ -1175,23 +2028,318 @@ impl WorkspaceEngine {
             .iter()
             .map(|r| (r.id, r.rule_id.clone()))
             .collect();
-        let rule_meta_map = &self.rule_meta_by_name;
-        let empty_models = &self.library_models_empty;
         let max_file_bytes = self.config.max_file_bytes;
+        let c_meta_ref = self.c_build_metadata.as_ref();
+        let go_target_ref = &go_target;
 
-        let parse_one = |(fid, rel_path, language, text, digest): (
-            FileId,
-            String,
-            LanguageId,
-            Arc<str>,
-            ContentDigest,
-        )| {
+        let parse_one = |(fid, rel_path, language, text, digest, tu_abs): FileToProcess| {
             let file_limits = ParseLimits {
                 max_syntax_depth: parse_limits.max_syntax_depth,
                 max_syntax_nodes: parse_limits.max_syntax_nodes,
                 deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
                 cancel: None,
             };
+
+            if language == LanguageId::Go {
+                let build_eval = eval_go_file_build_constraint(&rel_path, &text, go_target_ref);
+                let mut parse_incomplete = Vec::new();
+                if let Some(code) = build_eval.diagnostic {
+                    parse_incomplete.push(IncompleteSiteKey::new(
+                        fid,
+                        ByteSpan::new(0, 0),
+                        code,
+                        None,
+                    ));
+                }
+                if !build_eval.active {
+                    return ParsedFileUpdate {
+                        fid,
+                        effective_language: language,
+                        digest,
+                        go_active: false,
+                        text,
+                        parse_incomplete,
+                        match_incomplete: Vec::new(),
+                        header_incomplete: Vec::new(),
+                        header_abs_paths: Vec::new(),
+                        included_headers: BTreeSet::new(),
+                        local_header_rels: FxHashMap::default(),
+                        structural_matches: BTreeMap::new(),
+                        raw_specs: None,
+                        bound_specs: None,
+                        c_rule_ids: BTreeSet::new(),
+                        py_summary: None,
+                        go_summary: None,
+                        c_summary: None,
+                        cpp_summary: None,
+                        span_map: None,
+                        cfgs: None,
+                    };
+                }
+                let lowered = parse_and_lower_file_with_limits(
+                    fid,
+                    language,
+                    Arc::clone(&text),
+                    &file_limits,
+                );
+                parse_incomplete.extend(lowered.incomplete);
+                let match_out = match_file_with_control(
+                    compiled_ref,
+                    &lowered.ast,
+                    fid,
+                    &match_limits,
+                    file_limits.deadline,
+                    None,
+                );
+                let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> =
+                    BTreeMap::new();
+                for m in match_out.findings {
+                    if let Some(name) = rule_name_by_id.get(&m.rule_id) {
+                        structural_matches.entry(name.clone()).or_default().push(m);
+                    }
+                }
+                let mut raw_specs_map: BTreeMap<String, Vec<RawSpecMatch>> = BTreeMap::new();
+                let flat_specs = match_out.raw_taint_specs;
+                for &s in &flat_specs {
+                    if let Some(name) = rule_name_by_id.get(&s.rule_id) {
+                        raw_specs_map.entry(name.clone()).or_default().push(s);
+                    }
+                }
+                let (go_summary, cfgs_arc) = if has_taint_rules && !lowered.timed_out {
+                    let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    let summary =
+                        extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, go_target_ref);
+                    (Some(summary), Some(Arc::new(cfgs)))
+                } else {
+                    (None, None)
+                };
+                drop(lowered.ast);
+                return ParsedFileUpdate {
+                    fid,
+                    effective_language: language,
+                    digest,
+                    go_active: true,
+                    text,
+                    parse_incomplete,
+                    match_incomplete: match_out.incomplete,
+                    header_incomplete: Vec::new(),
+                    header_abs_paths: Vec::new(),
+                    included_headers: BTreeSet::new(),
+                    local_header_rels: FxHashMap::default(),
+                    structural_matches,
+                    raw_specs: if has_taint_rules {
+                        Some(Arc::new(raw_specs_map))
+                    } else {
+                        None
+                    },
+                    bound_specs: None,
+                    c_rule_ids: BTreeSet::new(),
+                    py_summary: None,
+                    go_summary,
+                    c_summary: None,
+                    cpp_summary: None,
+                    span_map: None,
+                    cfgs: cfgs_arc,
+                };
+            }
+
+            if language == LanguageId::C || language == LanguageId::Cpp {
+                let is_cpp = language == LanguageId::Cpp;
+                let has_lang_search = if is_cpp {
+                    has_cpp_search_rules
+                } else {
+                    has_c_search_rules
+                };
+                let has_lang_taint = if is_cpp {
+                    has_cpp_taint_rules
+                } else {
+                    has_c_taint_rules
+                };
+                let mut parse_incomplete = Vec::new();
+                let mut match_incomplete = Vec::new();
+                let mut header_incomplete = Vec::new();
+                let mut header_abs_paths = Vec::new();
+                let mut included_headers = BTreeSet::new();
+                let mut local_header_rels = FxHashMap::default();
+                let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> =
+                    BTreeMap::new();
+                let mut cfgs_arc = None;
+                let mut bound_specs_arc = None;
+                let mut c_rule_ids = BTreeSet::new();
+                let mut c_summary = None;
+                let mut cpp_summary = None;
+
+                // Dual View 1: ONLY `mode: search` rules run on original unpreprocessed source.
+                if has_lang_search {
+                    let lowered_orig = parse_and_lower_file_with_limits(
+                        fid,
+                        language,
+                        Arc::clone(&text),
+                        &file_limits,
+                    );
+                    parse_incomplete.extend(lowered_orig.incomplete);
+                    if !lowered_orig.timed_out {
+                        let orig_match = match_file_with_mode(
+                            compiled_ref,
+                            &lowered_orig.ast,
+                            fid,
+                            &match_limits,
+                            Some(RuleMode::Search),
+                            file_limits.deadline,
+                            None,
+                        );
+                        match_incomplete.extend(orig_match.incomplete);
+                        for m in orig_match.findings {
+                            if let Some(name) = rule_name_by_id.get(&m.rule_id) {
+                                structural_matches.entry(name.clone()).or_default().push(m);
+                            }
+                        }
+                    }
+                    drop(lowered_orig.ast);
+                }
+
+                // Dual View 2: ONLY `mode: taint` rules run on bounded expanded view.
+                if has_lang_taint {
+                    let tu_preproc_cfg = match (c_meta_ref, tu_abs.as_deref()) {
+                        (Some(meta), Some(abs)) => meta.preproc_config_for(abs),
+                        (Some(meta), None) => meta.preproc_config_for(Path::new(&rel_path)),
+                        _ => octo_lang::PreprocConfig::default(),
+                    };
+                    let lowered_exp = if is_cpp {
+                        preprocess_and_lower_cpp_file(
+                            fid,
+                            tu_abs.as_deref(),
+                            Arc::clone(&text),
+                            &tu_preproc_cfg,
+                            &file_limits,
+                        )
+                    } else {
+                        preprocess_and_lower_c_file(
+                            fid,
+                            tu_abs.as_deref(),
+                            Arc::clone(&text),
+                            &tu_preproc_cfg,
+                            &file_limits,
+                        )
+                    };
+                    let tu_parent = tu_abs.as_deref().and_then(Path::parent);
+                    for hdr in lowered_exp.included_headers {
+                        let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
+                        included_headers.insert(hrel.clone());
+                        header_abs_paths.push((hrel.clone(), hdr.path));
+                        local_header_rels.insert(hdr.file_id, hrel);
+                    }
+                    for site in lowered_exp.incomplete {
+                        if site.file != fid
+                            && let Some(hrel) = local_header_rels.get(&site.file)
+                        {
+                            header_incomplete.push(HeaderIncompleteRecord {
+                                rel_path: hrel.clone(),
+                                span: site.span,
+                                code: site.code,
+                                rule: site.rule,
+                            });
+                        } else {
+                            parse_incomplete.push(site);
+                        }
+                    }
+                    if !lowered_exp.timed_out {
+                        let exp_match = match_file_with_mode(
+                            compiled_ref,
+                            &lowered_exp.ast,
+                            fid,
+                            &match_limits,
+                            Some(RuleMode::Taint),
+                            file_limits.deadline,
+                            None,
+                        );
+                        for mut key in exp_match.incomplete {
+                            let orig = lowered_exp.ast.resolve_origin(key.span);
+                            key.file = orig.file;
+                            key.span = orig.range;
+                            if key.file != fid
+                                && let Some(hrel) = local_header_rels.get(&key.file)
+                            {
+                                header_incomplete.push(HeaderIncompleteRecord {
+                                    rel_path: hrel.clone(),
+                                    span: key.span,
+                                    code: key.code,
+                                    rule: key.rule,
+                                });
+                            } else {
+                                match_incomplete.push(key);
+                            }
+                        }
+
+                        if is_cpp {
+                            let local_types = extract_cpp_known_types(&lowered_exp.ast);
+                            let (file_cfgs, mut summary) = lower_cpp_file_and_extract_summary(
+                                fid,
+                                &rel_path,
+                                &lowered_exp.ast,
+                                &local_types,
+                            );
+                            let (bound_specs, rids) = bind_tu_taint_specs(
+                                &file_cfgs,
+                                &lowered_exp.ast,
+                                &exp_match.raw_taint_specs,
+                                &exp_match.indirect_sink_hints,
+                                &mut summary.matched_indirect_sites,
+                            );
+                            c_rule_ids = rids;
+                            cpp_summary = Some(summary);
+                            cfgs_arc = Some(Arc::new(file_cfgs));
+                            bound_specs_arc = Some(Arc::new(bound_specs));
+                        } else {
+                            let file_cfgs = lower_file_to_cfgs(&lowered_exp.ast, fid);
+                            let mut summary = extract_c_file_index_summary(
+                                fid,
+                                &rel_path,
+                                &lowered_exp.ast,
+                                &file_cfgs,
+                            );
+                            let (bound_specs, rids) = bind_tu_taint_specs(
+                                &file_cfgs,
+                                &lowered_exp.ast,
+                                &exp_match.raw_taint_specs,
+                                &exp_match.indirect_sink_hints,
+                                &mut summary.matched_indirect_sites,
+                            );
+                            c_rule_ids = rids;
+                            c_summary = Some(summary);
+                            cfgs_arc = Some(Arc::new(file_cfgs));
+                            bound_specs_arc = Some(Arc::new(bound_specs));
+                        }
+                    }
+                    drop(lowered_exp.ast);
+                }
+
+                return ParsedFileUpdate {
+                    fid,
+                    effective_language: language,
+                    digest,
+                    go_active: true,
+                    text,
+                    parse_incomplete,
+                    match_incomplete,
+                    header_incomplete,
+                    header_abs_paths,
+                    included_headers,
+                    local_header_rels,
+                    structural_matches,
+                    raw_specs: None,
+                    bound_specs: bound_specs_arc,
+                    c_rule_ids,
+                    py_summary: None,
+                    go_summary: None,
+                    c_summary,
+                    cpp_summary,
+                    span_map: None,
+                    cfgs: cfgs_arc,
+                };
+            }
+
+            // Python fast path (unchanged Early Cutoff #1/#2 incremental design).
             let lowered =
                 parse_and_lower_file_with_limits(fid, language, Arc::clone(&text), &file_limits);
             let match_out = match_file_with_control(
@@ -1219,8 +2367,6 @@ impl WorkspaceEngine {
             let mut py_summary = None;
             let mut span_map = None;
             let mut cfgs_arc = None;
-            let mut local_taint_findings = Vec::new();
-            let mut local_taint_incomplete = Vec::new();
             let raw_specs = if has_taint_rules {
                 Some(Arc::new(raw_specs_map))
             } else {
@@ -1229,36 +2375,10 @@ impl WorkspaceEngine {
 
             if has_taint_rules && !lowered.timed_out {
                 let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                if language == LanguageId::Python {
-                    let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
-                    span_map = Some(FileSpanMap::from_file_cfgs(&cfgs));
-                    py_summary = Some(summary);
-                    cfgs_arc = Some(Arc::new(cfgs));
-                } else {
-                    let flat_specs: Vec<RawSpecMatch> = raw_specs
-                        .as_deref()
-                        .into_iter()
-                        .flat_map(|m| m.values())
-                        .flat_map(|v| v.iter().copied())
-                        .collect();
-                    let tout = analyze_local_taint(
-                        &cfgs,
-                        &lowered.ast,
-                        &flat_specs,
-                        empty_models,
-                        &taint_limits,
-                    );
-                    local_taint_incomplete = tout.incomplete;
-                    for tf in tout.findings {
-                        if let Some(name) = rule_name_by_id.get(&tf.rule_id)
-                            && let Some(meta) = rule_meta_map.get(name)
-                        {
-                            local_taint_findings
-                                .push(local_taint_finding_to_raw(tf, meta, &rel_path));
-                        }
-                    }
-                    cfgs_arc = Some(Arc::new(cfgs));
-                }
+                let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
+                span_map = Some(FileSpanMap::from_file_cfgs(&cfgs));
+                py_summary = Some(summary);
+                cfgs_arc = Some(Arc::new(cfgs));
             }
 
             // Drop NormalizedAst immediately after matching & lowering (ADR 0005).
@@ -1266,17 +2386,26 @@ impl WorkspaceEngine {
 
             ParsedFileUpdate {
                 fid,
+                effective_language: language,
                 digest,
+                go_active: true,
                 text,
                 parse_incomplete: lowered.incomplete,
                 match_incomplete: match_out.incomplete,
+                header_incomplete: Vec::new(),
+                header_abs_paths: Vec::new(),
+                included_headers: BTreeSet::new(),
+                local_header_rels: FxHashMap::default(),
                 structural_matches,
                 raw_specs,
+                bound_specs: None,
+                c_rule_ids: BTreeSet::new(),
                 py_summary,
+                go_summary: None,
+                c_summary: None,
+                cpp_summary: None,
                 span_map,
                 cfgs: cfgs_arc,
-                local_taint_findings,
-                local_taint_incomplete,
             }
         };
 
@@ -1287,6 +2416,7 @@ impl WorkspaceEngine {
                 files_to_process.into_iter().map(parse_one).collect()
             };
 
+        let mut fresh_bound_specs: FxHashMap<FileId, Arc<BoundSpecsMap>> = FxHashMap::default();
         for parsed in parsed_results {
             let fid = parsed.fid;
             stats.files_reparsed += 1;
@@ -1294,17 +2424,24 @@ impl WorkspaceEngine {
             actually_dirty_files.insert(fid);
 
             if let Some(rec) = self.files.get_mut(&fid) {
-                // Early Cutoff #1: compare zero-offset export & callable structure (ADR 0005).
-                if !need_index_rebuild && rec.language == LanguageId::Python {
-                    match (&rec.py_summary, &parsed.py_summary) {
-                        (Some(old_sum), Some(new_sum))
-                            if self.python_index_state.is_some()
-                                && old_sum.callable_structure_eq(new_sum) =>
-                        {
-                            pending_file_patches.push(fid);
-                        }
-                        _ => {
-                            need_index_rebuild = true;
+                match parsed.effective_language {
+                    LanguageId::Go => self.go_dirty = true,
+                    LanguageId::C => self.c_dirty = true,
+                    LanguageId::Cpp => self.cpp_dirty = true,
+                    LanguageId::Python => {
+                        // Early Cutoff #1: compare zero-offset export & callable structure (ADR 0005).
+                        if !need_index_rebuild {
+                            match (&rec.py_summary, &parsed.py_summary) {
+                                (Some(old_sum), Some(new_sum))
+                                    if self.python_index_state.is_some()
+                                        && old_sum.callable_structure_eq(new_sum) =>
+                                {
+                                    pending_file_patches.push(fid);
+                                }
+                                _ => {
+                                    need_index_rebuild = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1314,9 +2451,15 @@ impl WorkspaceEngine {
                     changed_span_maps.insert(fid, (old_sm, new_sm));
                 }
 
+                rec.effective_language = parsed.effective_language;
                 rec.digest = Some(parsed.digest);
+                rec.go_active = parsed.go_active;
                 rec.parse_incomplete = parsed.parse_incomplete;
                 rec.match_incomplete = parsed.match_incomplete;
+                rec.header_incomplete = parsed.header_incomplete;
+                rec.header_abs_paths = parsed.header_abs_paths;
+                rec.included_headers = parsed.included_headers;
+                rec.local_header_rels = parsed.local_header_rels;
                 rec.structural_matches = parsed.structural_matches;
                 rec.spec_match_spans = parsed
                     .raw_specs
@@ -1328,9 +2471,11 @@ impl WorkspaceEngine {
                     })
                     .unwrap_or_default();
                 rec.py_summary = parsed.py_summary;
+                rec.go_summary = parsed.go_summary;
+                rec.c_summary = parsed.c_summary;
+                rec.cpp_summary = parsed.cpp_summary;
+                rec.c_rule_ids = parsed.c_rule_ids;
                 rec.span_map = parsed.span_map;
-                rec.local_taint_findings = parsed.local_taint_findings;
-                rec.local_taint_incomplete = parsed.local_taint_incomplete;
             }
 
             let text_bytes = parsed.text.len();
@@ -1358,6 +2503,17 @@ impl WorkspaceEngine {
             } else {
                 self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
             }
+            if let Some(bspecs) = parsed.bound_specs {
+                let bbytes = estimate_bound_specs_bytes(&bspecs);
+                fresh_bound_specs.insert(fid, Arc::clone(&bspecs));
+                self.artifacts.insert(
+                    ArtifactKey::BoundSpecs(fid),
+                    CachedArtifact::BoundSpecs(bspecs),
+                    bbytes,
+                );
+            } else {
+                self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
+            }
         }
 
         // If this revision targets a specific rule subset (pattern/exactness edit on one or more
@@ -1384,33 +2540,55 @@ impl WorkspaceEngine {
                 .collect();
 
             for fid in unchanged_fids {
-                let (rel_path, language, needs_py_summary) = {
+                let (rel_path, language, go_active, needs_py_summary, needs_go_summary) = {
                     let rec = &self.files[&fid];
-                    if !affected_langs.contains(&rec.language) {
+                    if !affected_langs.contains(&rec.effective_language) {
+                        continue;
+                    }
+                    // C/C++ files affected by rule updates are already marked dirty in `apply_rule_update`.
+                    if matches!(rec.effective_language, LanguageId::C | LanguageId::Cpp) {
+                        continue;
+                    }
+                    if rec.effective_language == LanguageId::Go && !rec.go_active {
                         continue;
                     }
                     (
                         rec.rel_path.clone(),
-                        rec.language,
+                        rec.effective_language,
+                        rec.go_active,
                         has_taint_rules
-                            && rec.language == LanguageId::Python
+                            && rec.effective_language == LanguageId::Python
                             && rec.digest.is_some()
                             && rec.py_summary.is_none(),
+                        has_taint_rules
+                            && rec.effective_language == LanguageId::Go
+                            && rec.go_active
+                            && rec.digest.is_some()
+                            && rec.go_summary.is_none(),
                     )
                 };
+                let _ = go_active;
 
                 let text = self.load_text_cached(fid, &rel_path, source, max_file_bytes);
                 let Some(text) = text else {
                     continue;
                 };
-                let lowered = parse_and_lower_file_with_limits(
+                let own_limits = ParseLimits {
+                    max_syntax_depth: self.config.max_syntax_depth,
+                    max_syntax_nodes: self.config.max_syntax_nodes,
+                    deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
+                    cancel: None,
+                };
+                let lowered =
+                    parse_and_lower_file_with_limits(fid, language, Arc::clone(&text), &own_limits);
+                let match_out = match_file_with_control(
+                    &subset,
+                    &lowered.ast,
                     fid,
-                    language,
-                    Arc::clone(&text),
-                    &parse_limits,
+                    &match_limits,
+                    own_limits.deadline,
+                    None,
                 );
-                let match_out =
-                    match_file_with_control(&subset, &lowered.ast, fid, &match_limits, None, None);
 
                 stats.files_rematched += 1;
                 stats.rules_rematched += affected_ids.len();
@@ -1429,36 +2607,19 @@ impl WorkspaceEngine {
                 }
 
                 let mut extracted_py = None;
+                let mut extracted_go = None;
                 if needs_py_summary && !lowered.timed_out {
                     let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                     let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
                     let sm = FileSpanMap::from_file_cfgs(&cfgs);
                     extracted_py = Some((summary, sm, Arc::new(cfgs)));
                     need_index_rebuild = true;
-                }
-
-                let mut new_local_findings = Vec::new();
-                let mut new_local_inc = Vec::new();
-                if subset_has_taint && language != LanguageId::Python && !lowered.timed_out {
+                } else if needs_go_summary && !lowered.timed_out {
                     let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                    let flat_specs: Vec<RawSpecMatch> =
-                        new_specs.values().flat_map(|v| v.iter().copied()).collect();
-                    let tout = analyze_local_taint(
-                        &cfgs,
-                        &lowered.ast,
-                        &flat_specs,
-                        &self.library_models_empty,
-                        &taint_limits,
-                    );
-                    new_local_inc = tout.incomplete;
-                    for tf in tout.findings {
-                        if let Some(name) = rule_name_by_id.get(&tf.rule_id)
-                            && let Some(meta) = self.rule_meta_by_name.get(name)
-                        {
-                            new_local_findings
-                                .push(local_taint_finding_to_raw(tf, meta, &rel_path));
-                        }
-                    }
+                    let summary =
+                        extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, &go_target);
+                    extracted_go = Some((summary, Arc::new(cfgs)));
+                    self.go_dirty = true;
                 }
                 drop(lowered.ast);
 
@@ -1466,6 +2627,18 @@ impl WorkspaceEngine {
                     if let Some(rec) = self.files.get_mut(&fid) {
                         rec.py_summary = Some(summary);
                         rec.span_map = Some(sm);
+                    }
+                    let cbytes = estimate_cfgs_bytes(&cfgs);
+                    fresh_cfgs.insert(fid, Arc::clone(&cfgs));
+                    self.artifacts.insert(
+                        ArtifactKey::Cfgs(fid),
+                        CachedArtifact::Cfgs(cfgs),
+                        cbytes,
+                    );
+                }
+                if let Some((summary, cfgs)) = extracted_go {
+                    if let Some(rec) = self.files.get_mut(&fid) {
+                        rec.go_summary = Some(summary);
                     }
                     let cbytes = estimate_cfgs_bytes(&cfgs);
                     fresh_cfgs.insert(fid, Arc::clone(&cfgs));
@@ -1534,19 +2707,8 @@ impl WorkspaceEngine {
                         !affected_names.contains(name)
                     });
                     rec.match_incomplete.extend(match_out.incomplete);
-
-                    if subset_has_taint && language != LanguageId::Python {
-                        rec.local_taint_findings
-                            .retain(|f| !affected_names.contains(&f.rule_name));
-                        rec.local_taint_findings.extend(new_local_findings);
-                        rec.local_taint_incomplete.retain(|inc| {
-                            let Some(rid) = inc.rule else { return true };
-                            let Some(name) = rule_name_by_id.get(&rid) else {
-                                return false;
-                            };
-                            !affected_names.contains(name)
-                        });
-                        rec.local_taint_incomplete.extend(new_local_inc);
+                    if subset_has_taint && language == LanguageId::Go {
+                        self.go_dirty = true;
                     }
                 }
             }
@@ -1565,13 +2727,24 @@ impl WorkspaceEngine {
                 .collect();
             for (fid, rel_path) in missing_py_fids {
                 if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes) {
+                    let own_limits = ParseLimits {
+                        max_syntax_depth: self.config.max_syntax_depth,
+                        max_syntax_nodes: self.config.max_syntax_nodes,
+                        deadline: file_timeout
+                            .and_then(|d| std::time::Instant::now().checked_add(d)),
+                        cancel: None,
+                    };
                     let lowered = parse_and_lower_file_with_limits(
                         fid,
                         LanguageId::Python,
                         Arc::clone(&text),
-                        &parse_limits,
+                        &own_limits,
                     );
-                    if !lowered.timed_out {
+                    if lowered.timed_out {
+                        if let Some(rec) = self.files.get_mut(&fid) {
+                            rec.parse_incomplete.extend(lowered.incomplete);
+                        }
+                    } else {
                         let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                         let summary =
                             extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
@@ -1644,6 +2817,12 @@ impl WorkspaceEngine {
                 .map(|r| r.rule_id.clone())
                 .collect();
 
+            let py_dirty = actually_dirty_files.iter().any(|fid| {
+                self.files
+                    .get(fid)
+                    .is_some_and(|r| r.effective_language == LanguageId::Python)
+            });
+
             // Determine which taint rules actually need solving this revision.
             let rules_to_solve: Vec<String> = taint_rule_names
                 .iter()
@@ -1652,11 +2831,9 @@ impl WorkspaceEngine {
                         return true;
                     }
                     if let Some((affected_names, _)) = rule_subset {
-                        affected_names.contains(*name)
-                            || need_index_rebuild
-                            || !actually_dirty_files.is_empty()
+                        affected_names.contains(*name) || need_index_rebuild || py_dirty
                     } else {
-                        need_index_rebuild || !actually_dirty_files.is_empty()
+                        need_index_rebuild || py_dirty
                     }
                 })
                 .cloned()
@@ -1745,12 +2922,26 @@ impl WorkspaceEngine {
                         if let Some(text) =
                             self.load_text_cached(fid, &rel_path, source, max_file_bytes)
                         {
+                            let own_limits = ParseLimits {
+                                max_syntax_depth: self.config.max_syntax_depth,
+                                max_syntax_nodes: self.config.max_syntax_nodes,
+                                deadline: file_timeout
+                                    .and_then(|d| std::time::Instant::now().checked_add(d)),
+                                cancel: None,
+                            };
                             let lowered = parse_and_lower_file_with_limits(
                                 fid,
                                 lang,
                                 Arc::clone(&text),
-                                &parse_limits,
+                                &own_limits,
                             );
+                            if lowered.timed_out {
+                                if let Some(rec) = self.files.get_mut(&fid) {
+                                    rec.parse_incomplete.extend(lowered.incomplete);
+                                }
+                                drop(lowered.ast);
+                                continue;
+                            }
                             if cfgs_opt.is_none() {
                                 let cfgs = Arc::new(lower_file_to_cfgs(&lowered.ast, fid));
                                 let cbytes = estimate_cfgs_bytes(&cfgs);
@@ -1904,8 +3095,608 @@ impl WorkspaceEngine {
             self.cached_taint_incomplete.clear();
         }
 
+        // Stage 3-4 (Go): build Go ProgramModel and solve Go taint rules whenever Go state is dirty.
+        if has_taint_rules && self.go_dirty {
+            self.go_dirty = false;
+            self.cached_go_findings.clear();
+            self.cached_go_incomplete.clear();
+            let go_fids: Vec<FileId> = self
+                .files
+                .iter()
+                .filter(|(_, r)| {
+                    r.effective_language == LanguageId::Go && r.go_active && r.go_summary.is_some()
+                })
+                .map(|(&fid, _)| fid)
+                .collect();
+            if go_fids.is_empty() {
+                self.go_program_model = ProgramModel::default();
+            } else {
+                let mut transient_cfgs: FxHashMap<FileId, Arc<FileCfgs>> = FxHashMap::default();
+                let mut transient_specs: FxHashMap<
+                    FileId,
+                    Arc<BTreeMap<String, Vec<RawSpecMatch>>>,
+                > = FxHashMap::default();
+                for &fid in &go_fids {
+                    let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
+                        match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
+                            Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
+                            _ => None,
+                        }
+                    });
+                    let mut specs_opt = fresh_raw_specs.get(&fid).cloned().or_else(|| {
+                        match self.artifacts.get(&ArtifactKey::RawSpecs(fid)) {
+                            Some(CachedArtifact::RawSpecs(s)) => Some(Arc::clone(s)),
+                            _ => None,
+                        }
+                    });
+                    if cfgs_opt.is_none() || specs_opt.is_none() {
+                        let rel_path = self.files[&fid].rel_path.clone();
+                        if let Some(text) =
+                            self.load_text_cached(fid, &rel_path, source, max_file_bytes)
+                        {
+                            let own_limits = ParseLimits {
+                                max_syntax_depth: self.config.max_syntax_depth,
+                                max_syntax_nodes: self.config.max_syntax_nodes,
+                                deadline: file_timeout
+                                    .and_then(|d| std::time::Instant::now().checked_add(d)),
+                                cancel: None,
+                            };
+                            let lowered = parse_and_lower_file_with_limits(
+                                fid,
+                                LanguageId::Go,
+                                Arc::clone(&text),
+                                &own_limits,
+                            );
+                            if lowered.timed_out {
+                                self.cached_go_incomplete.extend(lowered.incomplete);
+                            } else {
+                                if cfgs_opt.is_none() {
+                                    let cfgs = Arc::new(lower_file_to_cfgs(&lowered.ast, fid));
+                                    let cbytes = estimate_cfgs_bytes(&cfgs);
+                                    self.artifacts.insert(
+                                        ArtifactKey::Cfgs(fid),
+                                        CachedArtifact::Cfgs(Arc::clone(&cfgs)),
+                                        cbytes,
+                                    );
+                                    cfgs_opt = Some(cfgs);
+                                }
+                                if specs_opt.is_none() {
+                                    let match_out = match_file_with_control(
+                                        &self.compiled,
+                                        &lowered.ast,
+                                        fid,
+                                        &match_limits,
+                                        own_limits.deadline,
+                                        None,
+                                    );
+                                    let mut grouped: BTreeMap<String, Vec<RawSpecMatch>> =
+                                        BTreeMap::new();
+                                    for s in match_out.raw_taint_specs {
+                                        if let Some(name) = rule_name_by_id.get(&s.rule_id) {
+                                            grouped.entry(name.clone()).or_default().push(s);
+                                        }
+                                    }
+                                    let specs = Arc::new(grouped);
+                                    let sbytes = estimate_raw_specs_bytes(&specs);
+                                    self.artifacts.insert(
+                                        ArtifactKey::RawSpecs(fid),
+                                        CachedArtifact::RawSpecs(Arc::clone(&specs)),
+                                        sbytes,
+                                    );
+                                    specs_opt = Some(specs);
+                                }
+                            }
+                            drop(lowered.ast);
+                        }
+                    }
+                    if let Some(c) = cfgs_opt {
+                        transient_cfgs.insert(fid, c);
+                    }
+                    if let Some(s) = specs_opt {
+                        transient_specs.insert(fid, s);
+                    }
+                }
+
+                let summaries: Vec<IndexedFileSummary> = go_fids
+                    .iter()
+                    .filter_map(|fid| {
+                        self.files[fid]
+                            .go_summary
+                            .as_ref()
+                            .map(|s| IndexedFileSummary::Go(s.clone()))
+                    })
+                    .collect();
+                let go_config = GoIndexConfig {
+                    target: go_target.clone(),
+                    metadata: self.go_metadata.clone(),
+                    max_polymorphic_targets: self.config.max_polymorphic_targets,
+                };
+                let mut probe = SourceProbe { source };
+                self.go_program_model = ProgramIndex::go_only(go_config).build_program_model(
+                    LanguageId::Go,
+                    &summaries,
+                    &mut probe,
+                );
+                stats.index_rebuilds += 1;
+
+                let go_file_paths: FxHashMap<FileId, String> = go_fids
+                    .iter()
+                    .map(|&fid| (fid, self.files[&fid].rel_path.clone()))
+                    .collect();
+                let rule_meta_by_id: FxHashMap<RuleId, &CompiledRuleMeta> =
+                    self.rule_meta_by_name.values().map(|m| (m.id, m)).collect();
+                let mut flat_specs_store: BTreeMap<FileId, Vec<RawSpecMatch>> = BTreeMap::new();
+                let mut spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = FxHashMap::default();
+                let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
+                for &fid in &go_fids {
+                    if let Some(smap) = transient_specs.get(&fid) {
+                        let flat: Vec<RawSpecMatch> =
+                            smap.values().flat_map(|v| v.iter().copied()).collect();
+                        for s in &flat {
+                            rule_ids_set.insert(s.rule_id);
+                        }
+                        spec_spans_by_file.insert(fid, flat.iter().map(|s| s.match_span).collect());
+                        flat_specs_store.insert(fid, flat);
+                    } else {
+                        flat_specs_store.insert(fid, Vec::new());
+                    }
+                }
+                self.cached_go_incomplete
+                    .extend(filter_spec_covered_incomplete(
+                        self.go_program_model.incomplete.iter().copied(),
+                        &spec_spans_by_file,
+                    ));
+                let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
+                for (&fid, cfgs) in &transient_cfgs {
+                    for cfg in &cfgs.cfgs {
+                        if let Some(func_id) = self.go_program_model.func_id(fid, cfg.callable) {
+                            cfg_map.insert(func_id, cfg);
+                        }
+                    }
+                }
+                let raw_specs_by_file: BTreeMap<FileId, &[RawSpecMatch]> = flat_specs_store
+                    .iter()
+                    .map(|(&fid, v)| (fid, v.as_slice()))
+                    .collect();
+                let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
+                let outputs: Vec<InterprocOutput> = rule_ids_set
+                    .into_iter()
+                    .map(|rid| {
+                        solve_taint_rule(
+                            &self.go_program_model,
+                            &cfg_map,
+                            &raw_specs_by_file,
+                            &file_texts_map,
+                            rid,
+                            &self.library_models_empty,
+                            &taint_limits,
+                        )
+                    })
+                    .collect();
+                let (gf, gi) =
+                    collect_interproc_raw_findings(outputs, &rule_meta_by_id, &go_file_paths);
+                self.cached_go_findings = gf;
+                self.cached_go_incomplete.extend(gi);
+            }
+        } else if !has_taint_rules {
+            self.go_program_model = ProgramModel::default();
+            self.cached_go_findings.clear();
+            self.cached_go_incomplete.clear();
+            self.go_dirty = true;
+        }
+
+        // Stage 3-4 (C & C++): shared parameterized solver storing rel_path-keyed records
+        // so cached header/metadata diagnostics never bake ephemeral FileIds.
+        let mut extra_paths_for_c: BTreeSet<String> = BTreeSet::new();
+        for rec in self.files.values() {
+            if matches!(rec.effective_language, LanguageId::C | LanguageId::Cpp) {
+                for rel in rec.local_header_rels.values() {
+                    if !self.path_to_id.contains_key(rel) {
+                        extra_paths_for_c.insert(rel.clone());
+                    }
+                }
+                for hi in &rec.header_incomplete {
+                    if !self.path_to_id.contains_key(&hi.rel_path) {
+                        extra_paths_for_c.insert(hi.rel_path.clone());
+                    }
+                }
+            }
+        }
+        let mut solve_extra_ids: FxHashMap<String, FileId> = FxHashMap::default();
+        let solve_extra_base = self.next_file_id;
+        for (idx, rel) in extra_paths_for_c.iter().enumerate() {
+            solve_extra_ids.insert(rel.clone(), FileId(solve_extra_base + idx as u32));
+        }
+
+        if has_c_taint_rules && self.c_dirty {
+            self.c_dirty = false;
+            self.solve_c_family_taint(
+                LanguageId::C,
+                &fresh_cfgs,
+                &fresh_bound_specs,
+                &solve_extra_ids,
+                disk_root_ref,
+                is_in_memory,
+                &taint_limits,
+                &match_limits,
+                source,
+                stats,
+            );
+        } else if !has_c_taint_rules {
+            self.c_program_model = ProgramModel::default();
+            self.cached_c_findings.clear();
+            self.cached_c_incomplete.clear();
+            self.c_dirty = true;
+        }
+
+        if has_cpp_taint_rules && self.cpp_dirty {
+            self.cpp_dirty = false;
+            self.solve_c_family_taint(
+                LanguageId::Cpp,
+                &fresh_cfgs,
+                &fresh_bound_specs,
+                &solve_extra_ids,
+                disk_root_ref,
+                is_in_memory,
+                &taint_limits,
+                &match_limits,
+                source,
+                stats,
+            );
+        } else if !has_cpp_taint_rules {
+            self.cpp_program_model = ProgramModel::default();
+            self.cached_cpp_findings.clear();
+            self.cached_cpp_incomplete.clear();
+            self.cpp_dirty = true;
+        }
+
         // Stage 5: Materialize canonical report, snippets, line/col, and ADR 0003 exit code.
         self.materialize_report(source, *stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_c_family_taint(
+        &mut self,
+        lang: LanguageId,
+        fresh_cfgs: &FxHashMap<FileId, Arc<FileCfgs>>,
+        fresh_bound_specs: &FxHashMap<FileId, Arc<BoundSpecsMap>>,
+        solve_extra_ids: &FxHashMap<String, FileId>,
+        disk_root_ref: Option<&Path>,
+        is_in_memory: bool,
+        taint_limits: &TaintLimits,
+        match_limits: &MatchLimits,
+        source: &dyn WorkspaceSource,
+        stats: &mut EngineStats,
+    ) {
+        let is_cpp = lang == LanguageId::Cpp;
+        let max_file_bytes = self.config.max_file_bytes;
+        let file_timeout = self.config.file_timeout;
+        let fids: Vec<FileId> = self
+            .files
+            .iter()
+            .filter(|(_, r)| {
+                r.effective_language == lang
+                    && if is_cpp {
+                        r.cpp_summary.is_some()
+                    } else {
+                        r.c_summary.is_some()
+                    }
+            })
+            .map(|(&fid, _)| fid)
+            .collect();
+
+        if is_cpp {
+            self.cached_cpp_findings.clear();
+            self.cached_cpp_incomplete.clear();
+        } else {
+            self.cached_c_findings.clear();
+            self.cached_c_incomplete.clear();
+        }
+        if fids.is_empty() {
+            if is_cpp {
+                self.cpp_program_model = ProgramModel::default();
+            } else {
+                self.c_program_model = ProgramModel::default();
+            }
+            return;
+        }
+
+        let mut transient_cfgs: FxHashMap<FileId, FileCfgs> = FxHashMap::default();
+        let mut transient_bound: FxHashMap<FileId, BoundSpecsMap> = FxHashMap::default();
+        let mut transient_summaries: Vec<IndexedFileSummary> = Vec::new();
+        let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
+        let mut out_incomplete: Vec<HeaderIncompleteRecord> = Vec::new();
+
+        for &fid in &fids {
+            let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
+                match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
+                    Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
+                    _ => None,
+                }
+            });
+            let mut bound_opt = fresh_bound_specs.get(&fid).cloned().or_else(|| {
+                match self.artifacts.get(&ArtifactKey::BoundSpecs(fid)) {
+                    Some(CachedArtifact::BoundSpecs(b)) => Some(Arc::clone(b)),
+                    _ => None,
+                }
+            });
+            let rel_path = self.files[&fid].rel_path.clone();
+            let mut local_header_rels = self.files[&fid].local_header_rels.clone();
+            let mut rule_ids = self.files[&fid].c_rule_ids.clone();
+            let mut summary_opt = if is_cpp {
+                self.files[&fid]
+                    .cpp_summary
+                    .clone()
+                    .map(IndexedFileSummary::Cpp)
+            } else {
+                self.files[&fid]
+                    .c_summary
+                    .clone()
+                    .map(IndexedFileSummary::C)
+            };
+
+            if (cfgs_opt.is_none() || bound_opt.is_none())
+                && let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes)
+            {
+                let tu_abs = if is_in_memory {
+                    disk_root_ref.map(|d| d.join(&rel_path))
+                } else {
+                    source
+                        .abs_path(&rel_path)
+                        .or_else(|| disk_root_ref.map(|d| d.join(&rel_path)))
+                };
+                let tu_preproc_cfg = match (self.c_build_metadata.as_ref(), tu_abs.as_deref()) {
+                    (Some(meta), Some(abs)) => meta.preproc_config_for(abs),
+                    (Some(meta), None) => meta.preproc_config_for(Path::new(&rel_path)),
+                    _ => octo_lang::PreprocConfig::default(),
+                };
+                let own_limits = ParseLimits {
+                    max_syntax_depth: self.config.max_syntax_depth,
+                    max_syntax_nodes: self.config.max_syntax_nodes,
+                    deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
+                    cancel: None,
+                };
+                let lowered_exp = if is_cpp {
+                    preprocess_and_lower_cpp_file(
+                        fid,
+                        tu_abs.as_deref(),
+                        Arc::clone(&text),
+                        &tu_preproc_cfg,
+                        &own_limits,
+                    )
+                } else {
+                    preprocess_and_lower_c_file(
+                        fid,
+                        tu_abs.as_deref(),
+                        Arc::clone(&text),
+                        &tu_preproc_cfg,
+                        &own_limits,
+                    )
+                };
+                if lowered_exp.timed_out {
+                    for site in lowered_exp.incomplete {
+                        out_incomplete.push(HeaderIncompleteRecord {
+                            rel_path: rel_path.clone(),
+                            span: site.span,
+                            code: site.code,
+                            rule: site.rule,
+                        });
+                    }
+                } else {
+                    let tu_parent = tu_abs.as_deref().and_then(Path::parent);
+                    local_header_rels.clear();
+                    for hdr in lowered_exp.included_headers {
+                        let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
+                        local_header_rels.insert(hdr.file_id, hrel);
+                    }
+                    let exp_match = match_file_with_mode(
+                        &self.compiled,
+                        &lowered_exp.ast,
+                        fid,
+                        match_limits,
+                        Some(RuleMode::Taint),
+                        own_limits.deadline,
+                        None,
+                    );
+                    let (file_cfgs, bmap) = if is_cpp {
+                        let local_types = extract_cpp_known_types(&lowered_exp.ast);
+                        let (file_cfgs, mut new_summary) = lower_cpp_file_and_extract_summary(
+                            fid,
+                            &rel_path,
+                            &lowered_exp.ast,
+                            &local_types,
+                        );
+                        let (bmap, rids) = bind_tu_taint_specs(
+                            &file_cfgs,
+                            &lowered_exp.ast,
+                            &exp_match.raw_taint_specs,
+                            &exp_match.indirect_sink_hints,
+                            &mut new_summary.matched_indirect_sites,
+                        );
+                        rule_ids = rids;
+                        summary_opt = Some(IndexedFileSummary::Cpp(new_summary));
+                        (file_cfgs, bmap)
+                    } else {
+                        let file_cfgs = lower_file_to_cfgs(&lowered_exp.ast, fid);
+                        let mut new_summary = extract_c_file_index_summary(
+                            fid,
+                            &rel_path,
+                            &lowered_exp.ast,
+                            &file_cfgs,
+                        );
+                        let (bmap, rids) = bind_tu_taint_specs(
+                            &file_cfgs,
+                            &lowered_exp.ast,
+                            &exp_match.raw_taint_specs,
+                            &exp_match.indirect_sink_hints,
+                            &mut new_summary.matched_indirect_sites,
+                        );
+                        rule_ids = rids;
+                        summary_opt = Some(IndexedFileSummary::C(new_summary));
+                        (file_cfgs, bmap)
+                    };
+                    let cfgs_arc = Arc::new(file_cfgs);
+                    let b_arc = Arc::new(bmap);
+                    let cbytes = estimate_cfgs_bytes(&cfgs_arc);
+                    let bbytes = estimate_bound_specs_bytes(&b_arc);
+                    self.artifacts.insert(
+                        ArtifactKey::Cfgs(fid),
+                        CachedArtifact::Cfgs(Arc::clone(&cfgs_arc)),
+                        cbytes,
+                    );
+                    self.artifacts.insert(
+                        ArtifactKey::BoundSpecs(fid),
+                        CachedArtifact::BoundSpecs(Arc::clone(&b_arc)),
+                        bbytes,
+                    );
+                    cfgs_opt = Some(cfgs_arc);
+                    bound_opt = Some(b_arc);
+                }
+                drop(lowered_exp.ast);
+            }
+
+            if let (Some(cfgs_arc), Some(bound_arc), Some(mut summary)) =
+                (cfgs_opt, bound_opt, summary_opt)
+            {
+                let mut cfgs_owned = (*cfgs_arc).clone();
+                let mut bound_owned = (*bound_arc).clone();
+                let resolve_fid = |rel: &str, fallback: FileId| -> FileId {
+                    self.path_to_id
+                        .get(rel)
+                        .copied()
+                        .or_else(|| solve_extra_ids.get(rel).copied())
+                        .unwrap_or(fallback)
+                };
+                remap_tu_headers(
+                    &local_header_rels,
+                    &mut cfgs_owned,
+                    |f| match &mut summary {
+                        IndexedFileSummary::C(s) => s.remap_files(f),
+                        IndexedFileSummary::Cpp(s) => s.remap_files(f),
+                        _ => {}
+                    },
+                    &mut bound_owned,
+                    &resolve_fid,
+                );
+                rule_ids_set.extend(rule_ids);
+                transient_cfgs.insert(fid, cfgs_owned);
+                transient_bound.insert(fid, bound_owned);
+                transient_summaries.push(summary);
+            }
+        }
+
+        let (has_meta, probed_missing) = self
+            .c_build_metadata
+            .as_ref()
+            .map(|m| (m.has_metadata_or_overrides, m.probed_missing_paths.clone()))
+            .unwrap_or((false, BTreeSet::new()));
+        let mut probe = SourceProbe { source };
+        let model = if is_cpp {
+            let cfg = CppIndexConfig {
+                max_polymorphic_targets: self.config.max_polymorphic_targets,
+                has_build_metadata_or_overrides: has_meta,
+                probe_build_metadata: false,
+                probed_missing_paths: probed_missing,
+            };
+            ProgramIndex::cpp_only(cfg).build_program_model(
+                LanguageId::Cpp,
+                &transient_summaries,
+                &mut probe,
+            )
+        } else {
+            let cfg = CIndexConfig {
+                max_polymorphic_targets: self.config.max_polymorphic_targets,
+                has_build_metadata_or_overrides: has_meta,
+                probe_build_metadata: false,
+                probed_missing_paths: probed_missing,
+            };
+            ProgramIndex::c_only(cfg).build_program_model(
+                LanguageId::C,
+                &transient_summaries,
+                &mut probe,
+            )
+        };
+        stats.index_rebuilds += 1;
+
+        let mut file_paths_all: FxHashMap<FileId, String> = self
+            .files
+            .iter()
+            .map(|(&fid, r)| (fid, r.rel_path.clone()))
+            .collect();
+        for (rel, &fid) in solve_extra_ids {
+            file_paths_all.insert(fid, rel.clone());
+        }
+
+        for site in &model.incomplete {
+            let rel_path = file_paths_all.get(&site.file).cloned().unwrap_or_default();
+            out_incomplete.push(HeaderIncompleteRecord {
+                rel_path,
+                span: site.span,
+                code: site.code,
+                rule: site.rule,
+            });
+        }
+
+        let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
+        let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> =
+            BTreeMap::new();
+        for &fid in &fids {
+            if let (Some(cfgs), Some(bmap)) = (transient_cfgs.get(&fid), transient_bound.get(&fid))
+            {
+                for cfg in &cfgs.cfgs {
+                    if let Some(func_id) = model.func_id(fid, cfg.callable) {
+                        cfg_map.insert(func_id, cfg);
+                        for (&(cid, rid), bs) in bmap {
+                            if cid == cfg.callable {
+                                bound_by_rule.entry(rid).or_default().insert(func_id, bs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rule_meta_by_id: FxHashMap<RuleId, &CompiledRuleMeta> =
+            self.rule_meta_by_name.values().map(|m| (m.id, m)).collect();
+        let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
+        let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
+        let empty_bound: BTreeMap<FuncId, &BoundTaintSpecs> = BTreeMap::new();
+        let outputs: Vec<InterprocOutput> = rule_ids_set
+            .into_iter()
+            .map(|rid| {
+                let prebound = bound_by_rule.get(&rid).unwrap_or(&empty_bound);
+                solve_taint_rule_with_bound_specs(
+                    &model,
+                    &cfg_map,
+                    prebound,
+                    &empty_raw_specs,
+                    &file_texts_map,
+                    rid,
+                    &self.library_models_c,
+                    taint_limits,
+                )
+            })
+            .collect();
+        let (findings, incs) =
+            collect_interproc_raw_findings(outputs, &rule_meta_by_id, &file_paths_all);
+        for site in incs {
+            let rel_path = file_paths_all.get(&site.file).cloned().unwrap_or_default();
+            out_incomplete.push(HeaderIncompleteRecord {
+                rel_path,
+                span: site.span,
+                code: site.code,
+                rule: site.rule,
+            });
+        }
+
+        if is_cpp {
+            self.cpp_program_model = model;
+            self.cached_cpp_findings = findings;
+            self.cached_cpp_incomplete = out_incomplete;
+        } else {
+            self.c_program_model = model;
+            self.cached_c_findings = findings;
+            self.cached_c_incomplete = out_incomplete;
+        }
     }
 
     fn load_text_cached(
@@ -1936,10 +3727,58 @@ impl WorkspaceEngine {
         let mut all_findings: Vec<RawFinding> = Vec::new();
         let mut all_incomplete = IncompleteCollector::new();
         let mut file_paths: FxHashMap<FileId, String> = FxHashMap::default();
+        let mut header_abs_by_id: FxHashMap<FileId, PathBuf> = FxHashMap::default();
         let mut needed_texts: BTreeSet<FileId> = BTreeSet::new();
+
+        // Assign canonical FileIds for any `#include`d headers or build metadata error files
+        // not already tracked as target files (matches `scan.rs`).
+        let mut extra_paths: BTreeSet<String> = BTreeSet::new();
+        let disk_root = source
+            .root_dir()
+            .or_else(|| self.shadow_dir.as_ref().map(ShadowWorkspaceDir::path));
+        for rec in self.files.values() {
+            for rel in rec.local_header_rels.values() {
+                if !self.path_to_id.contains_key(rel) {
+                    extra_paths.insert(rel.clone());
+                }
+            }
+            for hi in &rec.header_incomplete {
+                if !self.path_to_id.contains_key(&hi.rel_path) {
+                    extra_paths.insert(hi.rel_path.clone());
+                }
+            }
+        }
+        let mut metadata_error_rels: Vec<String> = Vec::new();
+        if let Some(meta) = self.c_build_metadata.as_ref() {
+            for (err_path, _err_msg) in &meta.metadata_errors {
+                let rel = compute_header_rel_path(err_path, disk_root, disk_root);
+                if !self.path_to_id.contains_key(&rel) {
+                    extra_paths.insert(rel.clone());
+                }
+                metadata_error_rels.push(rel);
+            }
+        }
+        let extra_id_base = self.next_file_id + self.skipped_paths.len() as u32;
+        let mut canonical_extra_ids: FxHashMap<String, FileId> = FxHashMap::default();
+        for (idx, rel) in extra_paths.into_iter().enumerate() {
+            let fid = FileId(extra_id_base + idx as u32);
+            file_paths.insert(fid, rel.clone());
+            canonical_extra_ids.insert(rel, fid);
+        }
+        let resolve_fid = |rel: &str, fallback: FileId| -> FileId {
+            self.path_to_id
+                .get(rel)
+                .copied()
+                .or_else(|| canonical_extra_ids.get(rel).copied())
+                .unwrap_or(fallback)
+        };
 
         for (&fid, rec) in &self.files {
             file_paths.insert(fid, rec.rel_path.clone());
+            for (hrel, habs) in &rec.header_abs_paths {
+                let hfid = resolve_fid(hrel, fid);
+                header_abs_by_id.entry(hfid).or_insert_with(|| habs.clone());
+            }
             record_incomplete(
                 &mut all_incomplete,
                 rec.parse_incomplete.iter().copied(),
@@ -1950,11 +3789,10 @@ impl WorkspaceEngine {
                 rec.match_incomplete.iter().copied(),
                 false,
             );
-            record_incomplete(
-                &mut all_incomplete,
-                rec.local_taint_incomplete.iter().copied(),
-                false,
-            );
+            for hi in &rec.header_incomplete {
+                let hfid = resolve_fid(&hi.rel_path, fid);
+                all_incomplete.record(IncompleteSiteKey::new(hfid, hi.span, hi.code, hi.rule));
+            }
 
             for (rule_name, hits) in &rec.structural_matches {
                 if let Some(meta) = self.rule_meta_by_name.get(rule_name) {
@@ -1973,19 +3811,24 @@ impl WorkspaceEngine {
                     }
                 }
             }
-            for rf in &rec.local_taint_findings {
-                needed_texts.insert(rf.file);
-                for step in &rf.trace {
-                    needed_texts.insert(step.file);
-                }
-                all_findings.push(rf.clone());
-            }
+        }
+        for rel in metadata_error_rels {
+            let mfid = resolve_fid(&rel, FileId(0));
+            all_incomplete.record(IncompleteSiteKey::new(
+                mfid,
+                ByteSpan::new(0, 0),
+                IncompleteCode::BuildMetadataError,
+                None,
+            ));
         }
 
         let spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = self
             .files
             .iter()
             .filter_map(|(&fid, rec)| {
+                if rec.effective_language != LanguageId::Python {
+                    return None;
+                }
                 let spans: Vec<ByteSpan> = rec
                     .spec_match_spans
                     .values()
@@ -2010,7 +3853,25 @@ impl WorkspaceEngine {
         for incs in self.cached_taint_incomplete.values() {
             record_incomplete(&mut all_incomplete, incs.iter().copied(), false);
         }
-        for findings in self.cached_taint_findings.values() {
+        record_incomplete(
+            &mut all_incomplete,
+            self.cached_go_incomplete.iter().copied(),
+            false,
+        );
+        for rec in self
+            .cached_c_incomplete
+            .iter()
+            .chain(self.cached_cpp_incomplete.iter())
+        {
+            let fid = resolve_fid(&rec.rel_path, FileId(0));
+            all_incomplete.record(IncompleteSiteKey::new(fid, rec.span, rec.code, rec.rule));
+        }
+        for findings in self
+            .cached_taint_findings
+            .values()
+            .map(Vec::as_slice)
+            .chain(std::iter::once(self.cached_go_findings.as_slice()))
+        {
             for f in findings {
                 needed_texts.insert(f.file);
                 for step in &f.trace {
@@ -2019,8 +3880,22 @@ impl WorkspaceEngine {
                 all_findings.push(f.clone());
             }
         }
+        for f in self
+            .cached_c_findings
+            .iter()
+            .chain(self.cached_cpp_findings.iter())
+        {
+            let mut resolved = f.clone();
+            resolved.file = resolve_fid(&resolved.rel_path, resolved.file);
+            needed_texts.insert(resolved.file);
+            for step in &mut resolved.trace {
+                step.file = resolve_fid(&step.rel_path, step.file);
+                needed_texts.insert(step.file);
+            }
+            all_findings.push(resolved);
+        }
 
-        // Load text on demand only for files referenced by findings or traces (ADR 0005).
+        // Load source text on demand only for files referenced by findings or traces (ADR 0005).
         let mut text_store: FxHashMap<FileId, Arc<str>> = FxHashMap::default();
         let max_bytes = self.config.max_file_bytes;
         for fid in needed_texts {
@@ -2033,6 +3908,10 @@ impl WorkspaceEngine {
             }
             if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_bytes) {
                 text_store.insert(fid, text);
+            } else if let Some(abs) = header_abs_by_id.get(&fid)
+                && let Ok(Some(content)) = crate::scan::read_bounded_utf8(abs, max_bytes)
+            {
+                text_store.insert(fid, Arc::<str>::from(content));
             }
         }
 
@@ -2120,15 +3999,23 @@ impl WorkspaceEngine {
             FileRecord {
                 rel_path: rel_path.to_string(),
                 language: lang,
+                effective_language: lang,
                 digest: None,
+                go_active: true,
                 parse_incomplete: Vec::new(),
                 match_incomplete: Vec::new(),
+                header_incomplete: Vec::new(),
+                header_abs_paths: Vec::new(),
+                included_headers: BTreeSet::new(),
+                local_header_rels: FxHashMap::default(),
                 structural_matches: BTreeMap::new(),
                 spec_match_spans: BTreeMap::new(),
                 py_summary: None,
+                go_summary: None,
+                c_summary: None,
+                cpp_summary: None,
+                c_rule_ids: BTreeSet::new(),
                 span_map: None,
-                local_taint_findings: Vec::new(),
-                local_taint_incomplete: Vec::new(),
             },
         );
         fid

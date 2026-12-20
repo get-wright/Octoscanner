@@ -1191,12 +1191,14 @@ impl PythonIndexState {
         s: &FileIndexSummary,
         model: &mut ProgramModel,
         probe: &mut dyn PathExistenceProbe,
-        incomplete: &mut BTreeSet<IncompleteSiteKey>,
+        incomplete: &mut FxHashSet<IncompleteSiteKey>,
+        missing_modules: &mut FxHashSet<String>,
     ) {
         let mut resolver = PyResolver {
             roots: &self.roots,
             files_by_path: &self.files_by_path,
             module_to_file: &mut self.module_to_file,
+            missing_modules,
             file_to_module: &self.file_to_module,
             file_exports: &self.file_exports,
             file_top_classes: &self.file_top_classes,
@@ -1345,7 +1347,7 @@ impl PythonIndexState {
             }
         }
 
-        let mut file_incomplete: BTreeSet<IncompleteSiteKey> =
+        let mut file_incomplete: FxHashSet<IncompleteSiteKey> =
             new_summary.incomplete.iter().copied().collect();
         if let Some(cids) = self.file_class_ids.get(&file_id) {
             for &cid in cids {
@@ -1360,7 +1362,14 @@ impl PythonIndexState {
             }
         }
 
-        self.resolve_file_calls_into(new_summary, model, probe, &mut file_incomplete);
+        let mut missing_modules = FxHashSet::default();
+        self.resolve_file_calls_into(
+            new_summary,
+            model,
+            probe,
+            &mut file_incomplete,
+            &mut missing_modules,
+        );
 
         model.incomplete.retain(|inc| inc.file != file_id);
         model.incomplete.extend(file_incomplete);
@@ -1385,7 +1394,7 @@ pub fn build_program_model_with_state(
     probe: &mut dyn PathExistenceProbe,
 ) -> (ProgramModel, PythonIndexState) {
     let mut model = ProgramModel::default();
-    let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
+    let mut incomplete_set: FxHashSet<IncompleteSiteKey> = FxHashSet::default();
 
     // Index scanned files by normalized rel_path for deterministic lookups.
     let mut files_by_path: BTreeMap<String, FileId> = BTreeMap::new();
@@ -1416,13 +1425,35 @@ pub fn build_program_model_with_state(
     model.resolved_roots = roots.clone();
 
     // 2. Map files <-> dotted module names under the resolved roots.
+    // Packages (`pkg/__init__.py`) always shadow sibling modules (`pkg.py`) in Python.
     let mut module_to_file: BTreeMap<String, FileId> = BTreeMap::new();
+    let mut module_is_pkg: BTreeMap<String, bool> = BTreeMap::new();
     let mut file_to_module: FxHashMap<FileId, (String, bool)> = FxHashMap::default();
+    let insert_mod = |m2f: &mut BTreeMap<String, FileId>,
+                      mpkg: &mut BTreeMap<String, bool>,
+                      mod_name: &str,
+                      is_pkg: bool,
+                      fid: FileId| {
+        let should_insert = match mpkg.get(mod_name) {
+            None => true,
+            Some(&prev_is_pkg) => is_pkg && !prev_is_pkg,
+        };
+        if should_insert {
+            m2f.insert(mod_name.to_string(), fid);
+            mpkg.insert(mod_name.to_string(), is_pkg);
+        }
+    };
     for s in summaries {
         let mut assigned = false;
         for root in &roots {
             if let Some((mod_name, is_pkg)) = path_to_module_name(&s.rel_path, root) {
-                module_to_file.entry(mod_name.clone()).or_insert(s.file_id);
+                insert_mod(
+                    &mut module_to_file,
+                    &mut module_is_pkg,
+                    &mod_name,
+                    is_pkg,
+                    s.file_id,
+                );
                 if !assigned {
                     file_to_module.insert(s.file_id, (mod_name, is_pkg));
                     assigned = true;
@@ -1430,7 +1461,13 @@ pub fn build_program_model_with_state(
             }
         }
         if !assigned && let Some((mod_name, is_pkg)) = path_to_module_name(&s.rel_path, "") {
-            module_to_file.entry(mod_name.clone()).or_insert(s.file_id);
+            insert_mod(
+                &mut module_to_file,
+                &mut module_is_pkg,
+                &mod_name,
+                is_pkg,
+                s.file_id,
+            );
             file_to_module.insert(s.file_id, (mod_name, is_pkg));
         }
     }
@@ -1596,10 +1633,12 @@ pub fn build_program_model_with_state(
         file_wildcards.insert(s.file_id, wildcards);
     }
 
+    let mut missing_modules: FxHashSet<String> = FxHashSet::default();
     let mut resolver = PyResolver {
         roots: &roots,
         files_by_path: &files_by_path,
         module_to_file: &mut module_to_file,
+        missing_modules: &mut missing_modules,
         file_to_module: &file_to_module,
         file_exports: &file_exports,
         file_top_classes: &file_top_classes,
@@ -1669,10 +1708,17 @@ pub fn build_program_model_with_state(
         max_poly,
     };
     for s in &ordered_summaries {
-        state.resolve_file_calls_into(s, &mut model, probe, &mut incomplete_set);
+        state.resolve_file_calls_into(
+            s,
+            &mut model,
+            probe,
+            &mut incomplete_set,
+            &mut missing_modules,
+        );
     }
 
     model.incomplete = incomplete_set.into_iter().collect();
+    model.incomplete.sort_unstable();
     (model, state)
 }
 
@@ -2213,6 +2259,7 @@ struct PyResolver<'a> {
     roots: &'a [String],
     files_by_path: &'a BTreeMap<String, FileId>,
     module_to_file: &'a mut BTreeMap<String, FileId>,
+    missing_modules: &'a mut FxHashSet<String>,
     file_to_module: &'a FxHashMap<FileId, (String, bool)>,
     file_exports: &'a FxHashMap<FileId, PyFileExportTable>,
     file_top_classes: &'a FxHashMap<FileId, BTreeMap<String, ClassId>>,
@@ -2221,7 +2268,7 @@ struct PyResolver<'a> {
     file_wildcards: &'a FxHashMap<FileId, Vec<(usize, Option<String>)>>,
     probe: &'a mut dyn PathExistenceProbe,
     probed_missing_paths: &'a mut BTreeSet<String>,
-    incomplete: &'a mut BTreeSet<IncompleteSiteKey>,
+    incomplete: &'a mut FxHashSet<IncompleteSiteKey>,
 }
 
 const MAX_RESOLVE_DEPTH: u32 = 16;
@@ -2269,7 +2316,7 @@ impl<'a> PyResolver<'a> {
         if let Some(&fid) = self.module_to_file.get(mod_name) {
             return Some(fid);
         }
-        if mod_name.is_empty() {
+        if mod_name.is_empty() || self.missing_modules.contains(mod_name) {
             return None;
         }
         let rel = mod_name.replace('.', "/");
@@ -2279,9 +2326,10 @@ impl<'a> PyResolver<'a> {
             } else {
                 format!("{root}/")
             };
+            // In Python, packages (`pkg/__init__.py`) shadow sibling modules (`pkg.py`).
             for candidate in [
-                format!("{prefix}{rel}.py"),
                 format!("{prefix}{rel}/__init__.py"),
+                format!("{prefix}{rel}.py"),
             ] {
                 if let Some(&fid) = self.files_by_path.get(&candidate) {
                     self.module_to_file.insert(mod_name.to_string(), fid);
@@ -2292,6 +2340,7 @@ impl<'a> PyResolver<'a> {
                 }
             }
         }
+        self.missing_modules.insert(mod_name.to_string());
         None
     }
 

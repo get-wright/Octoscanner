@@ -2,10 +2,11 @@ use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use octo_core::{
-    ByteSpan, CallableId, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
-    IncompleteCollector, IncompleteSiteKey, LanguageId, ProgramModel, RawFinding, RawSpecMatch,
-    RawTraceStep, ReportHeader, RuleDescriptor, RuleId, RuleMode, TraceStepKind, build_scan_report,
-    classify_exit_code, render_human, render_json, render_sarif,
+    ByteSpan, CallableId, FileCfgs, FileId, FuncId, FunctionCfg, IlNodeId, IncompleteCode,
+    IncompleteCollector, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst,
+    ProgramModel, RawFinding, RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId,
+    RuleMode, TraceStepKind, build_scan_report, classify_exit_code, render_human, render_json,
+    render_sarif,
 };
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
@@ -19,12 +20,12 @@ use octo_lang::{
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintFinding, TaintLimits,
+    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits,
     analyze_local_taint_with_hints, bind_taint_specs_resolved, solve_taint_rule,
     solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -276,7 +277,50 @@ fn record_incomplete_with_headers(
     }
 }
 
-fn remap_tu_headers(
+pub(crate) fn is_active_target_language(lang: LanguageId, active_langs: &[LanguageId]) -> bool {
+    active_langs.contains(&lang)
+}
+
+pub(crate) fn bind_tu_taint_specs(
+    file_cfgs: &FileCfgs,
+    ast: &NormalizedAst,
+    raw_taint_specs: &[RawSpecMatch],
+    indirect_sink_hints: &[IndirectSinkHint],
+    matched_indirect_sites: &mut FxHashSet<IlNodeId>,
+) -> (
+    BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    BTreeSet<RuleId>,
+) {
+    let mut rule_ids: BTreeSet<RuleId> = BTreeSet::new();
+    for spec in raw_taint_specs {
+        rule_ids.insert(spec.rule_id);
+    }
+    for hint in indirect_sink_hints {
+        rule_ids.insert(hint.rule_id);
+    }
+    let mut bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs> = BTreeMap::new();
+    for &rid in &rule_ids {
+        for cfg in &file_cfgs.cfgs {
+            let bound =
+                bind_taint_specs_resolved(cfg, ast, raw_taint_specs, rid, indirect_sink_hints);
+            if !bound.is_empty() {
+                for &site in bound.sinks.keys() {
+                    matched_indirect_sites.insert(site);
+                }
+                for &site in bound.sources.keys() {
+                    matched_indirect_sites.insert(site);
+                }
+                for &site in &bound.sanitizers {
+                    matched_indirect_sites.insert(site);
+                }
+                bound_specs.insert((cfg.callable, rid), bound);
+            }
+        }
+    }
+    (bound_specs, rule_ids)
+}
+
+pub(crate) fn remap_tu_headers(
     local_header_rels: &FxHashMap<FileId, String>,
     cfgs: &mut FileCfgs,
     remap_summary: impl FnOnce(&dyn Fn(FileId) -> FileId),
@@ -460,7 +504,7 @@ fn materialize_interproc_findings(
     all_findings.extend(pending_findings);
 }
 
-fn compute_header_rel_path(
+pub(crate) fn compute_header_rel_path(
     header_path: &Path,
     header_base_dir: Option<&Path>,
     tu_dir: Option<&Path>,
@@ -1069,38 +1113,13 @@ pub fn run_scan(
                                 &lowered_exp.ast,
                                 &local_types,
                             );
-                            let mut cpp_rule_ids: BTreeSet<RuleId> = BTreeSet::new();
-                            for spec in &exp_match.raw_taint_specs {
-                                cpp_rule_ids.insert(spec.rule_id);
-                            }
-                            for hint in &exp_match.indirect_sink_hints {
-                                cpp_rule_ids.insert(hint.rule_id);
-                            }
-                            let mut bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs> =
-                                BTreeMap::new();
-                            for &rid in &cpp_rule_ids {
-                                for cfg in &file_cfgs.cfgs {
-                                    let bound = bind_taint_specs_resolved(
-                                        cfg,
-                                        &lowered_exp.ast,
-                                        &exp_match.raw_taint_specs,
-                                        rid,
-                                        &exp_match.indirect_sink_hints,
-                                    );
-                                    if !bound.is_empty() {
-                                        for &site in bound.sinks.keys() {
-                                            summary.matched_indirect_sites.insert(site);
-                                        }
-                                        for &site in bound.sources.keys() {
-                                            summary.matched_indirect_sites.insert(site);
-                                        }
-                                        for &site in &bound.sanitizers {
-                                            summary.matched_indirect_sites.insert(site);
-                                        }
-                                        bound_specs.insert((cfg.callable, rid), bound);
-                                    }
-                                }
-                            }
+                            let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
+                                &file_cfgs,
+                                &lowered_exp.ast,
+                                &exp_match.raw_taint_specs,
+                                &exp_match.indirect_sink_hints,
+                                &mut summary.matched_indirect_sites,
+                            );
                             cpp_taint_data = Some(CppTaintFileData {
                                 file_id: target.file_id,
                                 cfgs: file_cfgs,
@@ -1118,38 +1137,13 @@ pub fn run_scan(
                                 &lowered_exp.ast,
                                 &file_cfgs,
                             );
-                            let mut c_rule_ids: BTreeSet<RuleId> = BTreeSet::new();
-                            for spec in &exp_match.raw_taint_specs {
-                                c_rule_ids.insert(spec.rule_id);
-                            }
-                            for hint in &exp_match.indirect_sink_hints {
-                                c_rule_ids.insert(hint.rule_id);
-                            }
-                            let mut bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs> =
-                                BTreeMap::new();
-                            for &rid in &c_rule_ids {
-                                for cfg in &file_cfgs.cfgs {
-                                    let bound = bind_taint_specs_resolved(
-                                        cfg,
-                                        &lowered_exp.ast,
-                                        &exp_match.raw_taint_specs,
-                                        rid,
-                                        &exp_match.indirect_sink_hints,
-                                    );
-                                    if !bound.is_empty() {
-                                        for &site in bound.sinks.keys() {
-                                            summary.matched_indirect_sites.insert(site);
-                                        }
-                                        for &site in bound.sources.keys() {
-                                            summary.matched_indirect_sites.insert(site);
-                                        }
-                                        for &site in &bound.sanitizers {
-                                            summary.matched_indirect_sites.insert(site);
-                                        }
-                                        bound_specs.insert((cfg.callable, rid), bound);
-                                    }
-                                }
-                            }
+                            let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
+                                &file_cfgs,
+                                &lowered_exp.ast,
+                                &exp_match.raw_taint_specs,
+                                &exp_match.indirect_sink_hints,
+                                &mut summary.matched_indirect_sites,
+                            );
                             c_taint_data = Some(CTaintFileData {
                                 file_id: target.file_id,
                                 cfgs: file_cfgs,
@@ -1597,21 +1591,6 @@ pub fn run_scan(
         );
     }
 
-    // Load source text on demand for any file (e.g. an `#include`d header) referenced by an
-    // incomplete diagnostic with a non-zero byte span so line/column reporting stays accurate.
-    let incomplete_needed: BTreeSet<FileId> = all_incomplete
-        .iter()
-        .filter(|site| site.span.start > 0 || site.span.end > 0)
-        .map(|site| site.file)
-        .collect();
-    for fid in incomplete_needed {
-        if !text_store.contains_key(&fid)
-            && let Some(abs) = file_abs_paths.get(&fid)
-            && let Ok(Some(content)) = read_bounded_utf8(abs, config.max_file_bytes)
-        {
-            text_store.insert(fid, Arc::<str>::from(content));
-        }
-    }
     let mut grammar_versions = BTreeMap::new();
     for &lang in compiled.active_languages() {
         grammar_versions.insert(lang.as_tag().to_string(), host.grammar_abi_version(lang));
@@ -1955,34 +1934,6 @@ pub(crate) fn discover_targets(
     })
 }
 
-pub(crate) fn local_taint_finding_to_raw(
-    tf: TaintFinding,
-    meta: &CompiledRuleMeta,
-    rel_path: &str,
-) -> RawFinding {
-    let trace = tf
-        .trace
-        .into_iter()
-        .map(|step| RawTraceStep {
-            file: step.file,
-            rel_path: rel_path.to_string(),
-            span: step.span,
-            kind: step.kind,
-            message: step.message,
-        })
-        .collect();
-    RawFinding {
-        rule_id: tf.rule_id,
-        rule_name: meta.rule_id.clone(),
-        severity: meta.severity,
-        message: meta.message.clone(),
-        file: tf.file,
-        rel_path: rel_path.to_string(),
-        span: tf.sink_span,
-        trace,
-    }
-}
-
 pub(crate) fn hydrate_trace_snippets(
     findings: &mut [RawFinding],
     text_store: &FxHashMap<FileId, Arc<str>>,
@@ -2319,7 +2270,7 @@ fn solve_and_collect_interproc(
     acc.all_findings.extend(pending_taint_findings);
 }
 
-fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
+pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
     let mut metadata = GoWorkspaceMetadata::default();
     if !probe_root.is_dir() {
         return metadata;

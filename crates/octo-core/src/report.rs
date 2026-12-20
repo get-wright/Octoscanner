@@ -353,20 +353,22 @@ pub fn build_scan_report(
     }
 
     let mut summary = CompletenessSummary::default();
-    let mut diagnostics = Vec::new();
+    let mut deg_counts: FxHashMap<IncompleteCode, usize> = FxHashMap::default();
+    let mut gap_counts: FxHashMap<IncompleteCode, usize> = FxHashMap::default();
+    let mut skip_counts: FxHashMap<IncompleteCode, usize> = FxHashMap::default();
+    let mut diagnostics = Vec::with_capacity(merged.len());
 
-    for key in merged.into_sorted_vec() {
+    for &key in merged.iter() {
         let class = key.code.class();
-        let code_key = key.code.as_str().to_string();
         match class {
             IncompleteClass::AnalysisDegradation => {
-                *summary.degradation.entry(code_key).or_insert(0) += 1;
+                *deg_counts.entry(key.code).or_insert(0) += 1;
             }
             IncompleteClass::PrecisionTierGap => {
-                *summary.precision_gap.entry(code_key).or_insert(0) += 1;
+                *gap_counts.entry(key.code).or_insert(0) += 1;
             }
             IncompleteClass::SkippedScope => {
-                *summary.skipped_scope.entry(code_key).or_insert(0) += 1;
+                *skip_counts.entry(key.code).or_insert(0) += 1;
                 continue;
             }
         }
@@ -383,6 +385,19 @@ pub fn build_scan_report(
             end_byte: key.span.end,
             rule,
         });
+    }
+    for (code, count) in deg_counts {
+        summary.degradation.insert(code.as_str().to_string(), count);
+    }
+    for (code, count) in gap_counts {
+        summary
+            .precision_gap
+            .insert(code.as_str().to_string(), count);
+    }
+    for (code, count) in skip_counts {
+        summary
+            .skipped_scope
+            .insert(code.as_str().to_string(), count);
     }
 
     diagnostics.sort_unstable_by(|a, b| {
