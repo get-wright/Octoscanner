@@ -1226,6 +1226,7 @@ pub fn build_program_model_from_summaries(
                 param_count: f.param_count,
                 param_names: f.param_names.clone(),
                 is_method: f.is_method,
+                is_pointer_receiver: f.is_method,
                 is_decorated: f.is_decorated,
                 is_module: f.is_module,
                 origin: f.origin,

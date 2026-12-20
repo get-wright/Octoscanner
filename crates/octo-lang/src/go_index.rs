@@ -578,12 +578,9 @@ impl GoWorkspaceMetadata {
     }
 }
 
-/// Parses a `go.mod` file located at directory `mod_dir` (normalized relative to scan root).
-pub fn parse_go_mod(mod_dir: &str, content: &str) -> Option<GoModule> {
-    let dir = normalize_rel_dir(mod_dir);
-    let mut module_path: Option<String> = None;
-    let mut replaces = Vec::new();
-    let mut block: Option<&str> = None;
+/// Shared block/directive line parser for `go.mod` and `go.work` files.
+fn parse_go_directive_lines(content: &str, mut on_directive: impl FnMut(&str, &str)) {
+    let mut block: Option<String> = None;
 
     for raw in content.lines() {
         let stripped = strip_go_mod_comment(raw);
@@ -591,18 +588,15 @@ pub fn parse_go_mod(mod_dir: &str, content: &str) -> Option<GoModule> {
         if line.is_empty() {
             continue;
         }
-        if let Some(kind) = block {
+        if let Some(ref kind) = block {
             if line == ")" {
                 block = None;
                 continue;
             }
-            let inner = line.strip_suffix(')').map(|s| s.trim());
+            let inner = line.strip_suffix(')').map(str::trim);
             let body = inner.unwrap_or(line);
-            if kind == "replace"
-                && !body.is_empty()
-                && let Some(rep) = parse_replace_spec(&dir, body)
-            {
-                replaces.push(rep);
+            if !body.is_empty() {
+                on_directive(kind, body);
             }
             if inner.is_some() {
                 block = None;
@@ -614,26 +608,48 @@ pub fn parse_go_mod(mod_dir: &str, content: &str) -> Option<GoModule> {
         if tokens.is_empty() {
             continue;
         }
-        match tokens[0].as_str() {
-            "module" if tokens.len() >= 2 => {
-                module_path = Some(tokens[1].clone());
-            }
-            "replace" => {
-                if tokens.get(1).map(String::as_str) == Some("(") {
-                    block = Some("replace");
-                } else if let Some(rest) = line.strip_prefix("replace")
-                    && let Some(rep) = parse_replace_spec(&dir, rest.trim())
-                {
-                    replaces.push(rep);
+        let kw = tokens[0].as_str();
+        if tokens.get(1).map(String::as_str) == Some("(") {
+            if let Some(after_open) = line.find('(').map(|i| line[i + 1..].trim()) {
+                if let Some(inner) = after_open.strip_suffix(')').map(str::trim) {
+                    if !inner.is_empty() {
+                        on_directive(kw, inner);
+                    }
+                } else {
+                    if !after_open.is_empty() {
+                        on_directive(kw, after_open);
+                    }
+                    block = Some(kw.to_string());
                 }
             }
-            _ => {
-                if tokens.get(1).map(String::as_str) == Some("(") {
-                    block = Some("other");
-                }
+        } else if let Some(rest) = line.strip_prefix(kw) {
+            let body = rest.trim();
+            if !body.is_empty() {
+                on_directive(kw, body);
             }
         }
     }
+}
+
+/// Parses a `go.mod` file located at directory `mod_dir` (normalized relative to scan root).
+pub fn parse_go_mod(mod_dir: &str, content: &str) -> Option<GoModule> {
+    let dir = normalize_rel_dir(mod_dir);
+    let mut module_path: Option<String> = None;
+    let mut replaces = Vec::new();
+
+    parse_go_directive_lines(content, |kw, body| match kw {
+        "module" => {
+            if let Some(mp) = tokenize_go_mod_line(body).into_iter().next() {
+                module_path = Some(mp);
+            }
+        }
+        "replace" => {
+            if let Some(rep) = parse_replace_spec(&dir, body) {
+                replaces.push(rep);
+            }
+        }
+        _ => {}
+    });
 
     module_path.map(|mp| GoModule {
         dir,
@@ -647,71 +663,20 @@ pub fn parse_go_work(work_dir: &str, content: &str) -> GoWorkspace {
     let dir = normalize_rel_dir(work_dir);
     let mut uses = Vec::new();
     let mut replaces = Vec::new();
-    let mut block: Option<&str> = None;
 
-    for raw in content.lines() {
-        let stripped = strip_go_mod_comment(raw);
-        let line = stripped.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(kind) = block {
-            if line == ")" {
-                block = None;
-                continue;
-            }
-            let inner = line.strip_suffix(')').map(|s| s.trim());
-            let body = inner.unwrap_or(line);
-            if !body.is_empty() {
-                match kind {
-                    "use" => {
-                        let toks = tokenize_go_mod_line(body);
-                        if let Some(target) = toks.first() {
-                            uses.push(join_and_normalize_dir(&dir, target));
-                        }
-                    }
-                    "replace" => {
-                        if let Some(rep) = parse_replace_spec(&dir, body) {
-                            replaces.push(rep);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if inner.is_some() {
-                block = None;
-            }
-            continue;
-        }
-
-        let tokens = tokenize_go_mod_line(line);
-        if tokens.is_empty() {
-            continue;
-        }
-        match tokens[0].as_str() {
-            "use" => {
-                if tokens.get(1).map(String::as_str) == Some("(") {
-                    block = Some("use");
-                } else if tokens.len() >= 2 {
-                    uses.push(join_and_normalize_dir(&dir, &tokens[1]));
-                }
-            }
-            "replace" => {
-                if tokens.get(1).map(String::as_str) == Some("(") {
-                    block = Some("replace");
-                } else if let Some(rest) = line.strip_prefix("replace")
-                    && let Some(rep) = parse_replace_spec(&dir, rest.trim())
-                {
-                    replaces.push(rep);
-                }
-            }
-            _ => {
-                if tokens.get(1).map(String::as_str) == Some("(") {
-                    block = Some("other");
-                }
+    parse_go_directive_lines(content, |kw, body| match kw {
+        "use" => {
+            if let Some(target) = tokenize_go_mod_line(body).into_iter().next() {
+                uses.push(join_and_normalize_dir(&dir, &target));
             }
         }
-    }
+        "replace" => {
+            if let Some(rep) = parse_replace_spec(&dir, body) {
+                replaces.push(rep);
+            }
+        }
+        _ => {}
+    });
 
     GoWorkspace {
         dir,
@@ -863,7 +828,7 @@ fn parent_dir(rel_path: &str) -> String {
 }
 
 /// Strips a Go major-version suffix (`/v2`, `/v3`, ...) from a module path when present.
-fn has_major_version_suffix(module_path: &str) -> Option<&str> {
+fn strip_major_version_suffix(module_path: &str) -> Option<&str> {
     let idx = module_path.rfind("/v")?;
     let ver = &module_path[idx + 2..];
     if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) {
@@ -886,22 +851,14 @@ pub struct GoFileExportSummary {
     pub package_name: String,
     /// `(alias_kind, alias_or_empty, import_path)` — zero byte offsets.
     pub imports: Vec<(u8, String, String)>,
-    pub funcs: BTreeMap<String, (usize, Vec<String>)>,
-    pub types: BTreeMap<String, GoTypeExport>,
-    pub methods: BTreeMap<(String, String), usize>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum GoTypeExport {
-    Struct {
-        embeds: Vec<GoTypeRef>,
-        fields: BTreeMap<String, GoTypeRef>,
-    },
-    Interface {
-        embeds: Vec<GoTypeRef>,
-        methods: Vec<(String, Option<usize>)>,
-    },
-    Other,
+    /// Package-level function signatures: `(param_count, param_names, return_type)`.
+    pub funcs: BTreeMap<String, (usize, Vec<String>, Option<GoTypeRef>)>,
+    /// Package-level type declarations (structs, interfaces, other).
+    pub types: BTreeMap<String, GoTypeKindSummary>,
+    /// Method signatures keyed by `(receiver_type, method_name)`: `(param_count, is_pointer_receiver, return_type)`.
+    pub methods: BTreeMap<(String, String), (usize, bool, Option<GoTypeRef>)>,
+    /// Top-level package variables and their declared/inferred named types.
+    pub globals: BTreeMap<String, Option<GoTypeRef>>,
 }
 
 /// Parsed reference to a Go type name (unqualified or `qualifier.Name`).
@@ -998,6 +955,8 @@ pub struct GoFuncSummary {
     pub name: Option<String>,
     /// For methods: `(receiver_param_name, receiver_type_name)`.
     pub receiver: Option<(Option<String>, String)>,
+    /// True for pointer-receiver methods (`func (r *T) M(...)`), false for value receivers (`func (r T) M(...)`) and functions.
+    pub is_pointer_receiver: bool,
     pub param_count: usize,
     pub param_names: Vec<String>,
     /// Parameter name -> declared named type ref (excluding receiver, which is in `receiver`).
@@ -1045,30 +1004,27 @@ impl GoFileIndexSummary {
         for f in &self.funcs {
             if let Some(name) = &f.name {
                 if let Some((_, recv_ty)) = &f.receiver {
-                    methods.insert((recv_ty.clone(), name.clone()), f.param_count);
+                    methods.insert(
+                        (recv_ty.clone(), name.clone()),
+                        (f.param_count, f.is_pointer_receiver, f.return_type.clone()),
+                    );
                 } else if !f.is_module {
-                    funcs.insert(name.clone(), (f.param_count, f.param_names.clone()));
+                    funcs.insert(
+                        name.clone(),
+                        (f.param_count, f.param_names.clone(), f.return_type.clone()),
+                    );
                 }
             }
         }
         let types = self
             .types
             .iter()
-            .map(|t| {
-                let exp = match &t.kind {
-                    GoTypeKindSummary::Struct { embeds, fields } => GoTypeExport::Struct {
-                        embeds: embeds.clone(),
-                        fields: fields.clone(),
-                    },
-                    GoTypeKindSummary::Interface { embeds, methods } => GoTypeExport::Interface {
-                        embeds: embeds.clone(),
-                        methods: methods.clone(),
-                    },
-                    GoTypeKindSummary::Other => GoTypeExport::Other,
-                };
-                (t.name.clone(), exp)
-            })
+            .map(|t| (t.name.clone(), t.kind.clone()))
             .collect();
+        let mut globals = BTreeMap::new();
+        for (gname, gty) in &self.globals {
+            globals.entry(gname.clone()).or_insert_with(|| gty.clone());
+        }
         GoFileExportSummary {
             rel_path: self.rel_path.clone(),
             package_name: self.package_name.clone(),
@@ -1076,6 +1032,7 @@ impl GoFileIndexSummary {
             funcs,
             types,
             methods,
+            globals,
         }
     }
 }
@@ -1177,6 +1134,7 @@ pub fn extract_go_file_summary(
                 callable: cfg.callable,
                 name: cfg.name.clone(),
                 receiver: None,
+                is_pointer_receiver: false,
                 param_count: cfg.params.len(),
                 param_names: cfg
                     .params
@@ -1381,6 +1339,13 @@ fn extract_named_type_ref(ast: &NormalizedAst, node_id: AstNodeId) -> Option<GoT
                 let first = *ast.child_ids(node_id).first()?;
                 return extract_named_type_ref(ast, first);
             }
+            // Track inline `interface{}` / `interface { ... }` as external/empty interface `any`.
+            if text.starts_with("interface") {
+                return Some(GoTypeRef {
+                    qualifier: None,
+                    name: "any".to_string(),
+                });
+            }
             // Reject composite/builtin non-named types.
             if text.starts_with("[]")
                 || text.starts_with('[')
@@ -1389,7 +1354,6 @@ fn extract_named_type_ref(ast: &NormalizedAst, node_id: AstNodeId) -> Option<GoT
                 || text.starts_with("<-chan ")
                 || text.starts_with("func(")
                 || text.starts_with("struct")
-                || text.starts_with("interface")
             {
                 return None;
             }
@@ -1439,7 +1403,6 @@ fn is_builtin_scalar_type(name: &str) -> bool {
             | "uint32"
             | "uint64"
             | "uintptr"
-            | "any"
             | "comparable"
     )
 }
@@ -1549,27 +1512,30 @@ fn extract_go_func_summary(
         }
     }
 
-    // Extract receiver `(r *Req)` or `(*Req)`.
-    let receiver = recv_node.and_then(|rn| {
-        let first_param = ast
-            .child_ids(rn)
-            .iter()
-            .copied()
-            .find(|&c| ast.node(c).kind == AstNodeKind::Parameter)?;
-        let pk = ast.child_ids(first_param);
-        if pk.is_empty() {
-            return None;
-        }
-        let recv_var = if pk.len() >= 2 && ast.node(pk[0]).kind == AstNodeKind::Identifier {
-            let n = ast.node_text(pk[0]);
-            if n == "_" { None } else { Some(n.to_string()) }
-        } else {
-            None
-        };
-        let ty_node = pk[pk.len() - 1];
-        let ty = extract_named_type_ref(ast, ty_node)?;
-        Some((recv_var, ty.name))
-    });
+    // Extract receiver `(r *Req)`, `(*Req)`, or value receiver `(r Req)`.
+    let (receiver, is_pointer_receiver) = recv_node
+        .and_then(|rn| {
+            let first_param = ast
+                .child_ids(rn)
+                .iter()
+                .copied()
+                .find(|&c| ast.node(c).kind == AstNodeKind::Parameter)?;
+            let pk = ast.child_ids(first_param);
+            if pk.is_empty() {
+                return None;
+            }
+            let recv_var = if pk.len() >= 2 && ast.node(pk[0]).kind == AstNodeKind::Identifier {
+                let n = ast.node_text(pk[0]);
+                if n == "_" { None } else { Some(n.to_string()) }
+            } else {
+                None
+            };
+            let ty_node = pk[pk.len() - 1];
+            let is_ptr = ast.node_text(ty_node).trim_start().starts_with('*');
+            let ty = extract_named_type_ref(ast, ty_node)?;
+            Some((Some((recv_var, ty.name)), is_ptr))
+        })
+        .unwrap_or((None, false));
 
     // Extract formal parameter names & declared types (excluding receiver).
     let mut param_types = Vec::new();
@@ -1635,6 +1601,7 @@ fn extract_go_func_summary(
         callable: cfg.callable,
         name,
         receiver,
+        is_pointer_receiver,
         param_count,
         param_names: cfg
             .params
@@ -1832,24 +1799,39 @@ fn infer_expr_type_ref(ast: &NormalizedAst, rhs: AstNodeId) -> Option<GoTypeRef>
     }
 }
 
-fn is_inside_go_stmt(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> bool {
-    let Some(mut cur) = origin_ast else {
+fn is_direct_spawn_call(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> bool {
+    let Some(node_id) = origin_ast else {
         return false;
     };
-    while let Some(parent) = ast.node(cur).parent {
-        let p = ast.node(parent);
-        if matches!(p.kind, AstNodeKind::Opaque(_)) && p.detail == AstNodeDetail::GoStmt {
-            return true;
-        }
-        if matches!(
-            p.kind,
-            AstNodeKind::Block | AstNodeKind::FunctionDef | AstNodeKind::Module
-        ) {
-            break;
-        }
-        cur = parent;
+    let Some(parent) = ast.node(node_id).parent else {
+        return false;
+    };
+    let p = ast.node(parent);
+    matches!(p.kind, AstNodeKind::Opaque(_)) && p.detail == AstNodeDetail::Spawn
+}
+
+fn is_go_type_conversion_call(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> bool {
+    let Some(call_id) = origin_ast else {
+        return false;
+    };
+    if !matches!(
+        ast.node(call_id).kind,
+        AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast
+    ) {
+        return false;
     }
-    false
+    let Some(&fn_node) = ast.child_ids(call_id).first() else {
+        return false;
+    };
+    let txt = ast.node_text(fn_node).trim();
+    txt.starts_with("[]")
+        || txt.starts_with('[')
+        || txt.starts_with("map[")
+        || txt.starts_with("chan ")
+        || txt.starts_with("<-chan ")
+        || txt.starts_with("(*")
+        || txt.starts_with("interface")
+        || txt.starts_with("struct")
 }
 
 fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Vec<GoCallHint> {
@@ -1862,7 +1844,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
             else {
                 continue;
             };
-            let is_fire_and_forget = is_inside_go_stmt(ast, instr.origin_ast);
+            let is_fire_and_forget = is_direct_spawn_call(ast, instr.origin_ast);
             let has_receiver = receiver
                 .as_ref()
                 .is_some_and(|rv| !matches!(rv.kind, RvalKind::Literal));
@@ -1887,6 +1869,9 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                     });
                 }
                 CallTarget::Dynamic(_) => {
+                    if is_go_type_conversion_call(ast, instr.origin_ast) {
+                        continue;
+                    }
                     calls.push(GoCallHint {
                         instr: instr.id,
                         origin: instr.origin,
@@ -1915,6 +1900,7 @@ struct GoTypeId(u32);
 struct IndexedType {
     id: GoTypeId,
     pkg_dir: String,
+    file_id: Option<FileId>,
     kind: GoTypeKindSummary,
     methods: BTreeMap<String, (FuncId, usize)>,
 }
@@ -1923,7 +1909,6 @@ struct IndexedType {
 struct IndexedPackage {
     package_name: String,
     funcs: BTreeMap<String, FuncId>,
-    func_return_types: BTreeMap<String, (usize, GoTypeRef)>,
     types: BTreeMap<String, GoTypeId>,
     globals: BTreeMap<String, Option<GoTypeRef>>,
 }
@@ -1932,6 +1917,9 @@ struct IndexedPackage {
 enum VarType {
     Concrete(BTreeSet<GoTypeId>),
     Interface(GoTypeId),
+    /// External/imported or builtin interface / unresolved named type (e.g. `io.Writer`,
+    /// `ext.Store`, `any`, `interface{}`).
+    ExternalInterface,
 }
 
 const GO_BUILTINS: &[&str] = &[
@@ -2025,6 +2013,7 @@ pub fn build_go_program_model_from_summaries(
             all_types.push(IndexedType {
                 id: tid,
                 pkg_dir: s.pkg_dir.clone(),
+                file_id: Some(s.file_id),
                 kind: t.kind.clone(),
                 methods: BTreeMap::new(),
             });
@@ -2049,6 +2038,7 @@ pub fn build_go_program_model_from_summaries(
                 param_count: f.param_count + usize::from(is_method),
                 param_names: f.param_names.clone(),
                 is_method,
+                is_pointer_receiver: f.is_pointer_receiver,
                 is_decorated: false,
                 is_module: f.is_module,
                 origin: f.origin,
@@ -2059,10 +2049,6 @@ pub fn build_go_program_model_from_summaries(
                 && let Some(ref fname) = f.name
             {
                 pkg.funcs.insert(fname.clone(), fid);
-                if let Some(ref rt) = f.return_type {
-                    pkg.func_return_types
-                        .insert(fname.clone(), (s.file_id.0 as usize, rt.clone()));
-                }
             }
             func_summaries.push((s, f, fid));
         }
@@ -2081,6 +2067,7 @@ pub fn build_go_program_model_from_summaries(
                 all_types.push(IndexedType {
                     id,
                     pkg_dir: s.pkg_dir.clone(),
+                    file_id: None,
                     kind: GoTypeKindSummary::Other,
                     methods: BTreeMap::new(),
                 });
@@ -2123,7 +2110,7 @@ pub fn build_go_program_model_from_summaries(
             if matches!(imp.alias, GoImportAlias::Blank) {
                 continue;
             }
-            if let Some(target_dir) = resolve_import_to_dir(
+            match resolve_import_to_dir(
                 &imp.path,
                 &s.pkg_dir,
                 &config.metadata,
@@ -2131,15 +2118,13 @@ pub fn build_go_program_model_from_summaries(
                 probe,
                 &mut probed_missing,
             ) {
-                match &imp.alias {
+                ImportResolveResult::Local(target_dir) => match &imp.alias {
                     GoImportAlias::Default => {
                         let qual = pkg_names
                             .get(&target_dir)
                             .filter(|n| !n.is_empty())
                             .cloned()
-                            .unwrap_or_else(|| {
-                                imp.path.rsplit('/').next().unwrap_or(&imp.path).to_string()
-                            });
+                            .unwrap_or_else(|| default_import_qualifier(&imp.path));
                         env.named.insert(qual, target_dir);
                     }
                     GoImportAlias::Named(a) => {
@@ -2149,7 +2134,33 @@ pub fn build_go_program_model_from_summaries(
                         env.dot.push(target_dir);
                     }
                     GoImportAlias::Blank => {}
-                }
+                },
+                ImportResolveResult::MissingLocal => match &imp.alias {
+                    GoImportAlias::Default => {
+                        env.missing_local_named
+                            .insert(default_import_qualifier(&imp.path));
+                    }
+                    GoImportAlias::Named(a) => {
+                        env.missing_local_named.insert(a.clone());
+                    }
+                    GoImportAlias::Dot => {
+                        env.external_dot = true;
+                    }
+                    GoImportAlias::Blank => {}
+                },
+                ImportResolveResult::External => match &imp.alias {
+                    GoImportAlias::Default => {
+                        env.external_named
+                            .insert(default_import_qualifier(&imp.path));
+                    }
+                    GoImportAlias::Named(a) => {
+                        env.external_named.insert(a.clone());
+                    }
+                    GoImportAlias::Dot => {
+                        env.external_dot = true;
+                    }
+                    GoImportAlias::Blank => {}
+                },
             }
         }
         file_imports_map.insert(s.file_id, env);
@@ -2224,7 +2235,7 @@ pub fn build_go_program_model_from_summaries(
             };
 
             let (raw_resolution, receiver_binds_self, diag) =
-                resolver.resolve_call(s, &env, &var_types, call, full_name);
+                resolver.resolve_call(s, f, &env, &var_types, call, full_name);
 
             if let Some(code) = diag {
                 incomplete_set.insert(IncompleteSiteKey::new(
@@ -2272,45 +2283,38 @@ pub fn build_go_program_model_from_summaries(
 #[derive(Clone, Debug, Default)]
 struct FileImportEnv {
     named: BTreeMap<String, String>,
+    missing_local_named: BTreeSet<String>,
+    external_named: BTreeSet<String>,
     dot: Vec<String>,
+    external_dot: bool,
     cgo_aliases: BTreeSet<String>,
 }
 
-fn resolve_import_to_dir(
-    import_path: &str,
-    _from_pkg_dir: &str,
-    metadata: &GoWorkspaceMetadata,
-    pkg_dirs: &BTreeSet<String>,
-    probe: &mut dyn PathExistenceProbe,
-    probed_missing: &mut BTreeSet<String>,
-) -> Option<String> {
-    // 1. Check go.work replace directives first (override member go.mod replaces per Go spec).
-    if let Some(dir) = match_best_replace(
-        metadata.workspaces.iter().flat_map(|w| w.replaces.iter()),
-        import_path,
-    ) {
-        if pkg_dirs.contains(&dir) {
-            return Some(dir);
-        }
-        probe_dir(&dir, probe, probed_missing);
-        return None;
-    }
+enum ImportResolveResult {
+    Local(String),
+    MissingLocal,
+    External,
+}
 
-    // 2. Check go.mod replace directives.
-    if let Some(dir) = match_best_replace(
-        metadata.modules.iter().flat_map(|m| m.replaces.iter()),
-        import_path,
-    ) {
-        if pkg_dirs.contains(&dir) {
-            return Some(dir);
-        }
-        probe_dir(&dir, probe, probed_missing);
-        return None;
-    }
+fn default_import_qualifier(import_path: &str) -> String {
+    let base = strip_major_version_suffix(import_path).unwrap_or(import_path);
+    base.rsplit('/').next().unwrap_or(base).to_string()
+}
 
-    // 3. Match longest module path prefix across discovered go.mod modules (including go.work members).
+fn is_in_dir(pkg_dir: &str, base_dir: &str) -> bool {
+    base_dir.is_empty()
+        || pkg_dir == base_dir
+        || pkg_dir
+            .strip_prefix(base_dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn match_best_module<'a, 'b>(
+    modules: impl Iterator<Item = &'a GoModule>,
+    import_path: &'b str,
+) -> Option<(&'a GoModule, &'b str)> {
     let mut best_mod: Option<(&GoModule, &str)> = None;
-    for m in &metadata.modules {
+    for m in modules {
         let rest = if import_path == m.module_path {
             Some("")
         } else if let Some(r) = import_path
@@ -2318,7 +2322,7 @@ fn resolve_import_to_dir(
             .and_then(|s| s.strip_prefix('/'))
         {
             Some(r)
-        } else if let Some(base) = has_major_version_suffix(&m.module_path) {
+        } else if let Some(base) = strip_major_version_suffix(&m.module_path) {
             if import_path == base {
                 Some("")
             } else {
@@ -2339,6 +2343,84 @@ fn resolve_import_to_dir(
             }
         }
     }
+    best_mod
+}
+
+fn resolve_import_to_dir(
+    import_path: &str,
+    from_pkg_dir: &str,
+    metadata: &GoWorkspaceMetadata,
+    pkg_dirs: &BTreeSet<String>,
+    probe: &mut dyn PathExistenceProbe,
+    probed_missing: &mut BTreeSet<String>,
+) -> ImportResolveResult {
+    // Identify active go.work workspace(s) governing `from_pkg_dir` (via ws.dir or ws.uses).
+    let active_workspaces: Vec<&GoWorkspace> = metadata
+        .workspaces
+        .iter()
+        .filter(|ws| {
+            is_in_dir(from_pkg_dir, &ws.dir) || ws.uses.iter().any(|u| is_in_dir(from_pkg_dir, u))
+        })
+        .collect();
+    let active_use_dirs: BTreeSet<&str> = active_workspaces
+        .iter()
+        .flat_map(|ws| ws.uses.iter().map(String::as_str))
+        .collect();
+
+    // 1. Check active go.work replace directives first (override member go.mod replaces per Go spec).
+    if let Some(dir) = match_best_replace(
+        active_workspaces.iter().flat_map(|w| w.replaces.iter()),
+        import_path,
+    ) {
+        if pkg_dirs.contains(&dir) {
+            return ImportResolveResult::Local(dir);
+        }
+        probe_dir(&dir, probe, probed_missing);
+        return ImportResolveResult::MissingLocal;
+    }
+
+    // 2. Check go.mod replace directives (prioritizing modules listed in active go.work `use`).
+    if !active_use_dirs.is_empty()
+        && let Some(dir) = match_best_replace(
+            metadata
+                .modules
+                .iter()
+                .filter(|m| active_use_dirs.contains(m.dir.as_str()))
+                .flat_map(|m| m.replaces.iter()),
+            import_path,
+        )
+    {
+        if pkg_dirs.contains(&dir) {
+            return ImportResolveResult::Local(dir);
+        }
+        probe_dir(&dir, probe, probed_missing);
+        return ImportResolveResult::MissingLocal;
+    }
+    if let Some(dir) = match_best_replace(
+        metadata.modules.iter().flat_map(|m| m.replaces.iter()),
+        import_path,
+    ) {
+        if pkg_dirs.contains(&dir) {
+            return ImportResolveResult::Local(dir);
+        }
+        probe_dir(&dir, probe, probed_missing);
+        return ImportResolveResult::MissingLocal;
+    }
+
+    // 3. Match longest module path prefix: prioritize active go.work `use` member modules first,
+    //    then fall back to all discovered go.mod modules.
+    let best_mod = if !active_use_dirs.is_empty() {
+        match_best_module(
+            metadata
+                .modules
+                .iter()
+                .filter(|m| active_use_dirs.contains(m.dir.as_str())),
+            import_path,
+        )
+        .or_else(|| match_best_module(metadata.modules.iter(), import_path))
+    } else {
+        match_best_module(metadata.modules.iter(), import_path)
+    };
 
     if let Some((m, suffix)) = best_mod {
         let candidate = if suffix.is_empty() {
@@ -2347,12 +2429,13 @@ fn resolve_import_to_dir(
             join_and_normalize_dir(&m.dir, suffix)
         };
         if pkg_dirs.contains(&candidate) {
-            return Some(candidate);
+            return ImportResolveResult::Local(candidate);
         }
         probe_dir(&candidate, probe, probed_missing);
+        return ImportResolveResult::MissingLocal;
     }
 
-    None
+    ImportResolveResult::External
 }
 
 fn match_best_replace<'a>(
@@ -2402,6 +2485,12 @@ struct GoResolver<'a> {
 }
 
 impl<'a> GoResolver<'a> {
+    fn env_for_type(&self, ty: &IndexedType) -> Option<&'a FileImportEnv> {
+        ty.file_id
+            .and_then(|fid| self.file_imports.get(&fid))
+            .or_else(|| self.pkg_imports.get(&ty.pkg_dir))
+    }
+
     fn resolve_type_ref(
         &self,
         pkg_dir: &str,
@@ -2437,15 +2526,22 @@ impl<'a> GoResolver<'a> {
         env: &FileImportEnv,
         ty: &GoTypeRef,
     ) -> Option<VarType> {
-        let tid = self.resolve_type_ref(pkg_dir, env, ty)?;
-        match self.types[tid.0 as usize].kind {
-            GoTypeKindSummary::Interface { .. } => Some(VarType::Interface(tid)),
-            _ => {
-                let mut set = BTreeSet::new();
-                set.insert(tid);
-                Some(VarType::Concrete(set))
-            }
+        if ty.qualifier.is_none() && ty.name == "any" {
+            return Some(VarType::ExternalInterface);
         }
+        if let Some(tid) = self.resolve_type_ref(pkg_dir, env, ty) {
+            return match self.types[tid.0 as usize].kind {
+                GoTypeKindSummary::Interface { .. } => Some(VarType::Interface(tid)),
+                _ => {
+                    let mut set = BTreeSet::new();
+                    set.insert(tid);
+                    Some(VarType::Concrete(set))
+                }
+            };
+        }
+        // Preserve external / imported interface or unresolved named types (e.g. `io.Writer`,
+        // `ext.Store`) instead of dropping them so method calls emit a Precision-tier gap.
+        Some(VarType::ExternalInterface)
     }
 
     fn infer_local_var_types(
@@ -2455,6 +2551,7 @@ impl<'a> GoResolver<'a> {
         env: &FileImportEnv,
     ) -> BTreeMap<String, VarType> {
         let mut vars: BTreeMap<String, VarType> = BTreeMap::new();
+        let empty_env = FileImportEnv::default();
 
         // Seed package-level globals first (shadowed by params/locals below).
         if let Some(pkg) = self.packages.get(&file.pkg_dir) {
@@ -2541,14 +2638,15 @@ impl<'a> GoResolver<'a> {
                 GoBindingFact::CopyField { dst, base, field } => {
                     if let Some(VarType::Concrete(base_tids)) = vars.get(base).cloned() {
                         for tid in base_tids {
-                            if let Some(ft) = self.lookup_struct_field_type(tid, field)
-                                && let Some(vt) = self.type_ref_to_var_type(
-                                    &self.types[tid.0 as usize].pkg_dir,
-                                    env,
-                                    &ft,
-                                )
+                            if let Some((owner_tid, ft)) = self.lookup_struct_field_type(tid, field)
                             {
-                                merge_var_type(&mut vars, dst, vt);
+                                let owner = &self.types[owner_tid.0 as usize];
+                                let owner_env = self.env_for_type(owner).unwrap_or(&empty_env);
+                                if let Some(vt) =
+                                    self.type_ref_to_var_type(&owner.pkg_dir, owner_env, &ft)
+                                {
+                                    merge_var_type(&mut vars, dst, vt);
+                                }
                             }
                         }
                     }
@@ -2559,51 +2657,23 @@ impl<'a> GoResolver<'a> {
         vars
     }
 
-    fn lookup_struct_field_type(&self, tid: GoTypeId, field: &str) -> Option<GoTypeRef> {
-        let mut queue = VecDeque::new();
-        let mut visited = BTreeSet::new();
-        queue.push_back(tid);
-        visited.insert(tid);
-        while let Some(cur) = queue.pop_front() {
-            let ty = &self.types[cur.0 as usize];
-            if let GoTypeKindSummary::Struct { embeds, fields } = &ty.kind {
-                if let Some(f) = fields.get(field) {
-                    return Some(f.clone());
-                }
-                for emb in embeds {
-                    let next_opt = self.resolve_embedded_type(&ty.pkg_dir, emb);
-                    if let Some(next) = next_opt
-                        && visited.insert(next)
-                    {
-                        queue.push_back(next);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Resolves a method on concrete type `tid`, honoring Go's BFS embedded-field promotion.
-    fn lookup_method_with_promotion(&self, tid: GoTypeId, method: &str) -> Vec<FuncId> {
-        // Depth-layered BFS so outer methods always shadow embedded methods.
+    /// Walks concrete type `tid` and its embedded struct graph in depth-layered BFS order,
+    /// invoking `visit_level` with each depth layer. Stops early when `visit_level` returns `true`.
+    fn bfs_embedded_levels(&self, tid: GoTypeId, mut visit_level: impl FnMut(&[GoTypeId]) -> bool) {
         let mut frontier = vec![tid];
         let mut visited = BTreeSet::new();
         visited.insert(tid);
 
         while !frontier.is_empty() {
-            let mut found = Vec::new();
+            if visit_level(&frontier) {
+                break;
+            }
             let mut next_frontier = Vec::new();
             for cur in frontier {
                 let ty = &self.types[cur.0 as usize];
-                if let Some(&(fid, _)) = ty.methods.get(method) {
-                    if !found.contains(&fid) {
-                        found.push(fid);
-                    }
-                    continue;
-                }
                 if let GoTypeKindSummary::Struct { embeds, .. } = &ty.kind {
                     for emb in embeds {
-                        if let Some(next) = self.resolve_embedded_type(&ty.pkg_dir, emb)
+                        if let Some(next) = self.resolve_embedded_type(ty, emb)
                             && visited.insert(next)
                         {
                             next_frontier.push(next);
@@ -2611,19 +2681,52 @@ impl<'a> GoResolver<'a> {
                     }
                 }
             }
-            if !found.is_empty() {
-                found.sort_unstable();
-                return found;
-            }
             frontier = next_frontier;
         }
-        Vec::new()
     }
 
-    fn resolve_embedded_type(&self, pkg_dir: &str, emb: &GoTypeRef) -> Option<GoTypeId> {
+    fn lookup_struct_field_type(
+        &self,
+        tid: GoTypeId,
+        field: &str,
+    ) -> Option<(GoTypeId, GoTypeRef)> {
+        let mut found = None;
+        self.bfs_embedded_levels(tid, |level| {
+            for &cur in level {
+                if let GoTypeKindSummary::Struct { fields, .. } = &self.types[cur.0 as usize].kind
+                    && let Some(f) = fields.get(field)
+                {
+                    found = Some((cur, f.clone()));
+                    return true;
+                }
+            }
+            false
+        });
+        found
+    }
+
+    /// Resolves a method on concrete type `tid`, honoring Go's BFS embedded-field promotion.
+    fn lookup_method_with_promotion(&self, tid: GoTypeId, method: &str) -> Vec<FuncId> {
+        let mut found = Vec::new();
+        self.bfs_embedded_levels(tid, |level| {
+            for &cur in level {
+                if let Some(&(fid, _)) = self.types[cur.0 as usize].methods.get(method)
+                    && !found.contains(&fid)
+                {
+                    found.push(fid);
+                }
+            }
+            !found.is_empty()
+        });
+        found.sort_unstable();
+        found
+    }
+
+    fn resolve_embedded_type(&self, ty: &IndexedType, emb: &GoTypeRef) -> Option<GoTypeId> {
+        let env = self.env_for_type(ty);
         if let Some(ref qual) = emb.qualifier {
-            // First check the defining package's actual imports (handles import aliases accurately!).
-            if let Some(env) = self.pkg_imports.get(pkg_dir)
+            // First check the defining file/package's actual imports (handles import aliases accurately!).
+            if let Some(env) = env
                 && let Some(target_dir) = env.named.get(qual)
                 && let Some(&tid) = self
                     .packages
@@ -2652,12 +2755,12 @@ impl<'a> GoResolver<'a> {
         }
         if let Some(&tid) = self
             .packages
-            .get(pkg_dir)
+            .get(&ty.pkg_dir)
             .and_then(|p| p.types.get(&emb.name))
         {
             return Some(tid);
         }
-        if let Some(env) = self.pkg_imports.get(pkg_dir) {
+        if let Some(env) = env {
             for dot_dir in &env.dot {
                 if let Some(&tid) = self
                     .packages
@@ -2674,35 +2777,26 @@ impl<'a> GoResolver<'a> {
     /// Computes a concrete type's effective method set (direct + promoted embedded methods).
     fn effective_method_set(&self, tid: GoTypeId) -> BTreeMap<String, (FuncId, usize)> {
         let mut methods: BTreeMap<String, (FuncId, usize)> = BTreeMap::new();
-        let mut frontier = vec![tid];
-        let mut visited = BTreeSet::new();
-        visited.insert(tid);
-
-        while !frontier.is_empty() {
-            let mut next_frontier = Vec::new();
-            for cur in frontier {
-                let ty = &self.types[cur.0 as usize];
-                for (mname, &info) in &ty.methods {
+        self.bfs_embedded_levels(tid, |level| {
+            for &cur in level {
+                for (mname, &info) in &self.types[cur.0 as usize].methods {
                     methods.entry(mname.clone()).or_insert(info);
                 }
-                if let GoTypeKindSummary::Struct { embeds, .. } = &ty.kind {
-                    for emb in embeds {
-                        if let Some(next) = self.resolve_embedded_type(&ty.pkg_dir, emb)
-                            && visited.insert(next)
-                        {
-                            next_frontier.push(next);
-                        }
-                    }
-                }
             }
-            frontier = next_frontier;
-        }
+            false
+        });
         methods
     }
 
     /// Expands all required `(method_name, optional_arity)` pairs for interface `iface_id`.
-    fn required_interface_methods(&self, iface_id: GoTypeId) -> BTreeMap<String, Option<usize>> {
+    ///
+    /// Also reports whether any embedded interface could not be resolved locally (e.g. `io.Writer`).
+    fn required_interface_methods(
+        &self,
+        iface_id: GoTypeId,
+    ) -> (BTreeMap<String, Option<usize>>, bool) {
         let mut req: BTreeMap<String, Option<usize>> = BTreeMap::new();
+        let mut has_unresolved_embed = false;
         let mut queue = VecDeque::new();
         let mut visited = BTreeSet::new();
         queue.push_back(iface_id);
@@ -2715,15 +2809,20 @@ impl<'a> GoResolver<'a> {
                     req.entry(mname.clone()).or_insert(*arity);
                 }
                 for emb in embeds {
-                    if let Some(next) = self.resolve_embedded_type(&ty.pkg_dir, emb)
-                        && visited.insert(next)
-                    {
-                        queue.push_back(next);
+                    match self.resolve_embedded_type(ty, emb) {
+                        Some(next) => {
+                            if visited.insert(next) {
+                                queue.push_back(next);
+                            }
+                        }
+                        None => {
+                            has_unresolved_embed = true;
+                        }
                     }
                 }
             }
         }
-        req
+        (req, has_unresolved_embed)
     }
 
     /// Bounded structural method-set matching for a Go interface call `s.M(...)`.
@@ -2732,8 +2831,8 @@ impl<'a> GoResolver<'a> {
         iface_id: GoTypeId,
         method: &str,
     ) -> (CallResolution, Option<IncompleteCode>) {
-        let required = self.required_interface_methods(iface_id);
-        if required.is_empty() {
+        let (required, has_unresolved_embed) = self.required_interface_methods(iface_id);
+        if required.is_empty() || (has_unresolved_embed && !required.contains_key(method)) {
             return (
                 CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
                 Some(IncompleteCode::DynamicDispatchOrReflection),
@@ -2774,12 +2873,14 @@ impl<'a> GoResolver<'a> {
                 Some(IncompleteCode::PolymorphicTargetBudgetExceeded),
             );
         }
-        (CallResolution::PolymorphicMayTaint(candidates), None)
+        let diag = has_unresolved_embed.then_some(IncompleteCode::DynamicDispatchOrReflection);
+        (CallResolution::PolymorphicMayTaint(candidates), diag)
     }
 
     fn resolve_call(
         &self,
         file: &GoFileIndexSummary,
+        func: &GoFuncSummary,
         env: &FileImportEnv,
         var_types: &BTreeMap<String, VarType>,
         call: &GoCallHint,
@@ -2798,22 +2899,39 @@ impl<'a> GoResolver<'a> {
 
             // 1b. Cross-package call via import alias or default package name.
             if let Some(target_dir) = env.named.get(prefix) {
-                if let Some(&fid) = self
-                    .packages
-                    .get(target_dir)
-                    .and_then(|p| p.funcs.get(member))
-                {
-                    return (CallResolution::Resolved(vec![fid]), false, None);
+                if let Some(pkg) = self.packages.get(target_dir) {
+                    if let Some(&fid) = pkg.funcs.get(member) {
+                        return (CallResolution::Resolved(vec![fid]), false, None);
+                    }
+                    // Type conversion `pkg.MyType(x)` is not an unresolved call.
+                    if pkg.types.contains_key(member) {
+                        return (
+                            CallResolution::Unresolved(
+                                IncompleteCode::UnsupportedLanguageConstruct,
+                            ),
+                            false,
+                            None,
+                        );
+                    }
                 }
                 return (
                     CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
                     false,
-                    None,
+                    Some(IncompleteCode::UnsupportedLanguageConstruct),
+                );
+            }
+
+            // 1b2. Missing local workspace/module import (probed missing directory).
+            if env.missing_local_named.contains(prefix) {
+                return (
+                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                    false,
+                    Some(IncompleteCode::UnsupportedLanguageConstruct),
                 );
             }
 
             // 1c. Method call on a typed variable (or dotted field chain like `outer.inner`).
-            if let Some(vt) = self.resolve_expr_type(&file.pkg_dir, env, var_types, prefix) {
+            if let Some(vt) = self.resolve_expr_type(var_types, prefix) {
                 match vt {
                     VarType::Concrete(tids) => {
                         let mut targets = Vec::new();
@@ -2853,10 +2971,28 @@ impl<'a> GoResolver<'a> {
                         let (res, diag) = self.resolve_interface_call(iface_id, member);
                         return (res, call.has_receiver, diag);
                     }
+                    VarType::ExternalInterface => {
+                        return (
+                            CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
+                            call.has_receiver,
+                            Some(IncompleteCode::DynamicDispatchOrReflection),
+                        );
+                    }
                 }
             }
 
-            // 1d. External / stdlib call (`exec.Command`, `os.ReadFile`, `html.EscapeString`, `db.Query`, ...).
+            // 1d. Untyped/external receiver variable or field chain (e.g. `w.Write(x)` where `w`
+            //     is returned from an external call). Skip stdlib/external package function calls
+            //     like `exec.Command(...)` (`has_receiver == false`) and chained call expressions.
+            if call.has_receiver && !prefix.contains('(') && !env.external_named.contains(prefix) {
+                return (
+                    CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
+                    true,
+                    Some(IncompleteCode::DynamicDispatchOrReflection),
+                );
+            }
+
+            // External / stdlib package function call (`exec.Command`, `os.ReadFile`, `html.EscapeString`, ...).
             let _ = full_name;
             return (
                 CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
@@ -2866,7 +3002,10 @@ impl<'a> GoResolver<'a> {
         }
 
         // Case 2: Unqualified call `fn(...)`
-        if GO_BUILTINS.contains(&full_name) {
+        if GO_BUILTINS.contains(&full_name)
+            || is_builtin_scalar_type(full_name)
+            || full_name == "any"
+        {
             return (
                 CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
                 false,
@@ -2875,23 +3014,52 @@ impl<'a> GoResolver<'a> {
         }
 
         // Same-package function (including multi-file same-package calls).
-        if let Some(&fid) = self
-            .packages
-            .get(&file.pkg_dir)
-            .and_then(|p| p.funcs.get(full_name))
-        {
-            return (CallResolution::Resolved(vec![fid]), false, None);
+        if let Some(pkg) = self.packages.get(&file.pkg_dir) {
+            if let Some(&fid) = pkg.funcs.get(full_name) {
+                return (CallResolution::Resolved(vec![fid]), false, None);
+            }
+            // Local type conversion `MyType(x)`.
+            if pkg.types.contains_key(full_name) {
+                return (
+                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                    false,
+                    None,
+                );
+            }
         }
 
         // Dot-imported package function (`import . "mod/pkg"`).
         for dot_dir in &env.dot {
-            if let Some(&fid) = self
-                .packages
-                .get(dot_dir)
-                .and_then(|p| p.funcs.get(full_name))
-            {
-                return (CallResolution::Resolved(vec![fid]), false, None);
+            if let Some(pkg) = self.packages.get(dot_dir) {
+                if let Some(&fid) = pkg.funcs.get(full_name) {
+                    return (CallResolution::Resolved(vec![fid]), false, None);
+                }
+                if pkg.types.contains_key(full_name) {
+                    return (
+                        CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                        false,
+                        None,
+                    );
+                }
             }
+        }
+
+        // Calling a function-valued parameter (`func run(cb func(string)) { cb(x) }`).
+        if func.param_names.iter().any(|p| p == full_name) {
+            return (
+                CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
+                false,
+                Some(IncompleteCode::DynamicDispatchOrReflection),
+            );
+        }
+
+        // Unresolved unqualified call when an external/missing dot-import is in scope.
+        if env.external_dot {
+            return (
+                CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                false,
+                Some(IncompleteCode::UnsupportedLanguageConstruct),
+            );
         }
 
         (
@@ -2903,15 +3071,15 @@ impl<'a> GoResolver<'a> {
 
     fn resolve_expr_type(
         &self,
-        pkg_dir: &str,
-        env: &FileImportEnv,
         var_types: &BTreeMap<String, VarType>,
         expr: &str,
     ) -> Option<VarType> {
         if let Some(vt) = var_types.get(expr) {
             return Some(vt.clone());
         }
-        // Handle field chain `a.b` or `a.b.c`.
+        // Handle field chain `a.b` or `a.b.c`, resolving each field type in its defining
+        // struct's package/file import environment rather than the caller's.
+        let empty_env = FileImportEnv::default();
         let mut parts = expr.split('.');
         let root = parts.next()?;
         let mut cur = var_types.get(root)?.clone();
@@ -2920,31 +3088,38 @@ impl<'a> GoResolver<'a> {
                 VarType::Concrete(tids) => {
                     let mut next_set = BTreeSet::new();
                     let mut next_iface = None;
+                    let mut next_ext = false;
                     for tid in tids {
-                        if let Some(ft) = self.lookup_struct_field_type(tid, field)
-                            && let Some(vt) = self.type_ref_to_var_type(
-                                &self.types[tid.0 as usize].pkg_dir,
-                                env,
-                                &ft,
-                            )
-                        {
-                            match vt {
-                                VarType::Concrete(ts) => next_set.extend(ts),
-                                VarType::Interface(id) => next_iface = Some(id),
+                        if let Some((owner_tid, ft)) = self.lookup_struct_field_type(tid, field) {
+                            let owner = &self.types[owner_tid.0 as usize];
+                            let owner_env = self.env_for_type(owner).unwrap_or(&empty_env);
+                            if let Some(vt) =
+                                self.type_ref_to_var_type(&owner.pkg_dir, owner_env, &ft)
+                            {
+                                match vt {
+                                    VarType::Concrete(ts) => next_set.extend(ts),
+                                    VarType::Interface(id) => next_iface = Some(id),
+                                    VarType::ExternalInterface => next_ext = true,
+                                }
                             }
                         }
                     }
                     if !next_set.is_empty() {
                         cur = VarType::Concrete(next_set);
-                    } else {
-                        let id = next_iface?;
+                    } else if let Some(id) = next_iface {
                         cur = VarType::Interface(id);
+                    } else if next_ext {
+                        cur = VarType::ExternalInterface;
+                    } else {
+                        return None;
                     }
                 }
                 VarType::Interface(_) => return None,
+                VarType::ExternalInterface => {
+                    cur = VarType::ExternalInterface;
+                }
             }
         }
-        let _ = pkg_dir;
         Some(cur)
     }
 }
@@ -2954,6 +3129,7 @@ fn merge_var_type(vars: &mut BTreeMap<String, VarType>, name: &str, next: VarTyp
         (Some(VarType::Concrete(existing)), VarType::Concrete(added)) => {
             existing.extend(added);
         }
+        (Some(VarType::Concrete(_)), VarType::ExternalInterface) => {}
         (_, other) => {
             vars.insert(name.to_string(), other);
         }

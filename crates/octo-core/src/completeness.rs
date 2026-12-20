@@ -130,9 +130,11 @@ impl IncompleteCode {
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
             Self::ExcludedByBuildConstraint => {
-                "excluded by Go build constraint or platform filename suffix"
+                "excluded by build constraint or target platform filename suffix"
             }
-            Self::MissingBuildMetadata => "missing go.mod or go.work build metadata",
+            Self::MissingBuildMetadata => {
+                "missing build or project metadata (e.g. go.mod, go.work, compile_commands.json)"
+            }
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"

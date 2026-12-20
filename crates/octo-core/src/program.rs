@@ -81,6 +81,10 @@ pub struct FuncMeta {
     /// Formal parameter names in positional order (for keyword-argument binding).
     pub param_names: Vec<String>,
     pub is_method: bool,
+    /// True when a method's receiver (param 0) is passed by reference/pointer so receiver field
+    /// mutations propagate back to the caller (always true for Python methods; true for Go `*T`,
+    /// false for Go value receivers `T`).
+    pub is_pointer_receiver: bool,
     pub is_decorated: bool,
     pub is_module: bool,
     pub origin: OriginSpan,

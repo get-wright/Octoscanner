@@ -657,3 +657,362 @@ func Handle(r *http.Request) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_statement_nested_arg_call_propagates_return_value() {
+    let dir = tmp_dir("go-nested-arg");
+    let rules = dir.join("rules.yaml");
+    fs::write(&rules, common_cmd_rules()).unwrap();
+
+    write_file(&dir, "go.mod", "module example.com/nested\ngo 1.24\n");
+    write_file(
+        &dir,
+        "worker.go",
+        r#"package nested
+
+import "os/exec"
+
+func wrap(s string) string {
+    return "prefix-" + s
+}
+
+func worker(cmd string) {
+    _ = exec.Command("sh", "-c", cmd).Run()
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "main.go",
+        r#"package nested
+
+import "net/http"
+
+func Handle(r *http.Request) {
+    go worker(wrap(r.URL.Query().Get("cmd")))
+}
+"#,
+    );
+
+    let (code, report, _) = run_scan_json(&rules, &dir, &[]);
+    assert_eq!(code, Some(1), "expected finding: {report:#?}");
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        1,
+        "wrap(userInput) inside `go worker(wrap(...))` must propagate return value into worker: {findings:#?}"
+    );
+    assert_eq!(findings[0]["file"], "worker.go");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unnamed_and_blank_receivers_bind_method_arguments_correctly() {
+    let dir = tmp_dir("unnamed-recv");
+    let rules = dir.join("rules.yaml");
+    fs::write(&rules, common_cmd_rules()).unwrap();
+
+    write_file(&dir, "go.mod", "module example.com/recv\ngo 1.24\n");
+    write_file(
+        &dir,
+        "runner.go",
+        r#"package recv
+
+import "os/exec"
+
+type Runner struct{}
+
+func (*Runner) ExecUnnamed(cmd string) {
+    _ = exec.Command("sh", "-c", cmd).Run()
+}
+
+func (_ *Runner) ExecBlank(cmd string) {
+    _ = exec.Command("sh", "-c", cmd).Run()
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "handler.go",
+        r#"package recv
+
+import "net/http"
+
+func Handle(r *http.Request) {
+    cmd := r.URL.Query().Get("cmd")
+    t := &Runner{}
+    t.ExecUnnamed(cmd)
+    t.ExecBlank(cmd)
+}
+"#,
+    );
+
+    let (code, report, _) = run_scan_json(&rules, &dir, &[]);
+    assert_eq!(code, Some(1), "expected findings: {report:#?}");
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        2,
+        "both unnamed and `_` receiver methods must bind `cmd` at param 1: {findings:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn value_receiver_mutation_is_safe_while_pointer_receiver_taints_caller() {
+    let dir = tmp_dir("val-vs-ptr-recv");
+    let rules = dir.join("rules.yaml");
+    fs::write(&rules, common_cmd_rules()).unwrap();
+
+    write_file(&dir, "go.mod", "module example.com/valptr\ngo 1.24\n");
+    write_file(
+        &dir,
+        "req.go",
+        r#"package valptr
+
+type Req struct {
+    Body string
+}
+
+func (r Req) SetByValue(v string) {
+    r.Body = v
+}
+
+func (r *Req) SetByPointer(v string) {
+    r.Body = v
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "handler.go",
+        r#"package valptr
+
+import (
+    "net/http"
+    "os/exec"
+)
+
+func HandleValueSafe(httpReq *http.Request) {
+    r := Req{Body: "safe"}
+    r.SetByValue(httpReq.URL.Query().Get("cmd"))
+    _ = exec.Command("echo", r.Body).Run()
+}
+
+func HandlePointerTainted(httpReq *http.Request) {
+    r := &Req{Body: "safe"}
+    r.SetByPointer(httpReq.URL.Query().Get("cmd"))
+    _ = exec.Command("sh", "-c", r.Body).Run()
+}
+"#,
+    );
+
+    let (code, report, _) = run_scan_json(&rules, &dir, &[]);
+    assert_eq!(
+        code,
+        Some(1),
+        "expected pointer-receiver finding: {report:#?}"
+    );
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        1,
+        "value-receiver mutation must NOT taint caller while pointer-receiver mutation MUST: {findings:#?}"
+    );
+    assert_eq!(findings[0]["file"], "handler.go");
+    // Verify the single finding is on the pointer-receiver sink (`sh -c`), not `echo`.
+    let line = findings[0]["start_line"].as_u64().unwrap();
+    assert!(
+        line >= 15,
+        "expected finding inside HandlePointerTainted, got line {line}: {findings:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_package_field_chain_taint_uses_defining_package_imports() {
+    let dir = tmp_dir("xpkg-field-chain");
+    let rules = dir.join("rules.yaml");
+    fs::write(&rules, common_cmd_rules()).unwrap();
+
+    write_file(&dir, "go.mod", "module example.com/fc\ngo 1.24\n");
+    write_file(
+        &dir,
+        "runner/runner.go",
+        r#"package runner
+
+import "os/exec"
+
+type Runner struct{}
+
+func (r *Runner) Exec(cmd string) {
+    _ = exec.Command("sh", "-c", cmd).Run()
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "mid/holder.go",
+        r#"package mid
+
+import rn "example.com/fc/runner"
+
+type Holder struct {
+    R *rn.Runner
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "app/handler.go",
+        r#"package app
+
+import (
+    m "example.com/fc/mid"
+    "net/http"
+)
+
+func HandleDirect(httpReq *http.Request, h *m.Holder) {
+    h.R.Exec(httpReq.URL.Query().Get("cmd"))
+}
+
+func HandleCopied(httpReq *http.Request, h *m.Holder) {
+    x := h.R
+    x.Exec(httpReq.URL.Query().Get("cmd2"))
+}
+"#,
+    );
+
+    let (code, report, _) = run_scan_json(&rules, &dir, &[]);
+    assert_eq!(code, Some(1), "expected field-chain findings: {report:#?}");
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        2,
+        "expected both h.R.Exec and copied x := h.R; x.Exec findings: {findings:#?}"
+    );
+    for f in findings {
+        assert_eq!(f["file"], "runner/runner.go");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn go_work_use_resolves_sibling_module_without_replace() {
+    let dir = tmp_dir("gowork-use-sibling");
+    let rules = dir.join("rules.yaml");
+    fs::write(&rules, common_cmd_rules()).unwrap();
+
+    write_file(
+        &dir,
+        "app/go.work",
+        r#"go 1.24
+
+use (
+    .
+    ../sibling
+)
+"#,
+    );
+    write_file(&dir, "app/go.mod", "module example.com/app\ngo 1.24\n");
+    write_file(
+        &dir,
+        "sibling/go.mod",
+        "module example.com/sibling\ngo 1.24\n",
+    );
+    write_file(
+        &dir,
+        "sibling/exec.go",
+        r#"package sibling
+
+import "os/exec"
+
+func Run(cmd string) {
+    _ = exec.Command("sh", "-c", cmd).Run()
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "app/main.go",
+        r#"package main
+
+import (
+    "example.com/sibling"
+    "net/http"
+)
+
+func Handle(r *http.Request) {
+    sibling.Run(r.URL.Query().Get("cmd"))
+}
+"#,
+    );
+
+    let (code, report, _) = run_scan_json(&rules, &dir, &[]);
+    assert_eq!(code, Some(1), "expected sibling finding: {report:#?}");
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        1,
+        "go.work `use ../sibling` must resolve sibling module without replace: {findings:#?}"
+    );
+    assert_eq!(findings[0]["file"], "sibling/exec.go");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_interface_call_emits_precision_gap_without_builtin_spam() {
+    let dir = tmp_dir("ext-iface-gap");
+    let rules = dir.join("rules.yaml");
+    fs::write(&rules, common_cmd_rules()).unwrap();
+
+    write_file(&dir, "go.mod", "module example.com/extgap\ngo 1.24\n");
+    write_file(
+        &dir,
+        "handler.go",
+        r#"package extgap
+
+import (
+    "example.com/ext"
+    "io"
+    "net/http"
+)
+
+func Handle(r *http.Request, w io.Writer, s ext.Store) int {
+    cmd := r.URL.Query().Get("cmd")
+    b := []byte(cmd)
+    _ = string(b)
+    _, _ = w.Write(b)
+    s.Put(cmd)
+    return len(b)
+}
+"#,
+    );
+
+    let (code, report, _) = run_scan_json(&rules, &dir, &[]);
+    assert_eq!(
+        code,
+        Some(0),
+        "no sink hit, routine gap exits 0: {report:#?}"
+    );
+    assert_eq!(report["completeness"]["complete"], false);
+    let dyn_diags: Vec<_> = report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "DYNAMIC_DISPATCH_OR_REFLECTION")
+        .collect();
+    assert_eq!(
+        dyn_diags.len(),
+        2,
+        "expected exactly 2 external-interface gaps (w.Write and s.Put), no spam on builtins/conversions/sources: {:#?}",
+        report["completeness"]["diagnostics"]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

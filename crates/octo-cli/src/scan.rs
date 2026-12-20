@@ -9,10 +9,10 @@ use octo_core::{
 };
 use octo_lang::{
     FileIndexSummary, FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig,
-    GoWorkspaceMetadata, LanguageRegistry, ParseLimits, ProgramIndex, PythonIndexConfig,
-    eval_go_file_build_constraint, extract_file_index_summary, extract_go_file_summary,
-    lower_file_to_cfgs, normalize_rel_path, parse_and_lower_file_with_limits, parse_go_mod,
-    parse_go_work,
+    GoWorkspaceMetadata, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
+    PythonIndexConfig, eval_go_file_build_constraint, extract_file_index_summary,
+    extract_go_file_summary, lower_file_to_cfgs, normalize_rel_path,
+    parse_and_lower_file_with_limits, parse_go_mod, parse_go_work,
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_control};
 use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint, solve_taint_rule};
@@ -718,12 +718,28 @@ pub fn run_scan(
     let mut text_store: FxHashMap<FileId, Arc<str>> =
         worker_result.finding_texts.into_iter().collect();
 
+    let interproc_ctx = InterprocRunCtx {
+        pool: &pool,
+        taint_limits: &taint_limits,
+        rule_meta_map: &rule_meta_map,
+        file_paths: &file_paths,
+        file_abs_paths: &file_abs_paths,
+        max_file_bytes: config.max_file_bytes,
+    };
+    let mut interproc_acc = InterprocAccum {
+        text_store: &mut text_store,
+        all_findings: &mut all_findings,
+        all_incomplete: &mut all_incomplete,
+    };
+
     if has_taint_rules && !worker_result.taint_files.is_empty() {
         let mut taint_files = worker_result.taint_files;
         taint_files.sort_unstable_by_key(|f| f.file_id);
 
-        let summaries: Vec<FileIndexSummary> =
-            taint_files.iter().map(|f| f.summary.clone()).collect();
+        let summaries: Vec<IndexedFileSummary> = taint_files
+            .iter()
+            .map(|f| IndexedFileSummary::Python(f.summary.clone()))
+            .collect();
         let has_explicit_roots = !explicit_python_roots.is_empty();
         let py_config = PythonIndexConfig {
             explicit_roots: explicit_python_roots,
@@ -746,18 +762,11 @@ pub fn run_scan(
             .map(|tf| (tf.file_id, &tf.cfgs, tf.raw_specs.as_slice()))
             .collect();
         solve_and_collect_interproc(
-            &pool,
+            &interproc_ctx,
             &program_model,
             &entries,
             &library_models,
-            &taint_limits,
-            &rule_meta_map,
-            &file_paths,
-            &file_abs_paths,
-            config.max_file_bytes,
-            &mut text_store,
-            &mut all_findings,
-            &mut all_incomplete,
+            &mut interproc_acc,
         );
     }
 
@@ -765,8 +774,10 @@ pub fn run_scan(
         let mut go_files = worker_result.go_taint_files;
         go_files.sort_unstable_by_key(|f| f.file_id);
 
-        let summaries: Vec<GoFileIndexSummary> =
-            go_files.iter().map(|f| f.summary.clone()).collect();
+        let summaries: Vec<IndexedFileSummary> = go_files
+            .iter()
+            .map(|f| IndexedFileSummary::Go(f.summary.clone()))
+            .collect();
         let go_config = GoIndexConfig {
             target: go_target,
             metadata: go_metadata,
@@ -774,24 +785,18 @@ pub fn run_scan(
         };
         let mut probe = FsPathProbe::new(probe_root);
         let program_index = ProgramIndex::go_only(go_config);
-        let program_model = program_index.build_go_program_model(&summaries, &mut probe);
+        let program_model =
+            program_index.build_program_model(LanguageId::Go, &summaries, &mut probe);
         let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = go_files
             .iter()
             .map(|gf| (gf.file_id, &gf.cfgs, gf.raw_specs.as_slice()))
             .collect();
         solve_and_collect_interproc(
-            &pool,
+            &interproc_ctx,
             &program_model,
             &entries,
             &default_library_models,
-            &taint_limits,
-            &rule_meta_map,
-            &file_paths,
-            &file_abs_paths,
-            config.max_file_bytes,
-            &mut text_store,
-            &mut all_findings,
-            &mut all_incomplete,
+            &mut interproc_acc,
         );
     }
 
@@ -1278,22 +1283,50 @@ fn normalize_slashes(path: &Path) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct InterprocRunCtx<'a> {
+    pool: &'a rayon::ThreadPool,
+    taint_limits: &'a TaintLimits,
+    rule_meta_map: &'a FxHashMap<RuleId, CompiledRuleMeta>,
+    file_paths: &'a FxHashMap<FileId, String>,
+    file_abs_paths: &'a FxHashMap<FileId, PathBuf>,
+    max_file_bytes: u64,
+}
+
+struct InterprocAccum<'a> {
+    text_store: &'a mut FxHashMap<FileId, Arc<str>>,
+    all_findings: &'a mut Vec<RawFinding>,
+    all_incomplete: &'a mut IncompleteCollector,
+}
+
 fn solve_and_collect_interproc(
-    pool: &rayon::ThreadPool,
+    ctx: &InterprocRunCtx<'_>,
     program_model: &ProgramModel,
     entries: &[(FileId, &FileCfgs, &[RawSpecMatch])],
     library_models: &LibraryModelCatalog,
-    taint_limits: &TaintLimits,
-    rule_meta_map: &FxHashMap<RuleId, CompiledRuleMeta>,
-    file_paths: &FxHashMap<FileId, String>,
-    file_abs_paths: &FxHashMap<FileId, PathBuf>,
-    max_file_bytes: u64,
-    text_store: &mut FxHashMap<FileId, Arc<str>>,
-    all_findings: &mut Vec<RawFinding>,
-    all_incomplete: &mut IncompleteCollector,
+    acc: &mut InterprocAccum<'_>,
 ) {
-    record_incomplete(all_incomplete, program_model.incomplete.clone(), false);
+    // Suppress call-resolution precision-tier gaps at sites already explicitly matched by a
+    // rule source, sink, or sanitizer (e.g. `r.URL.Query().Get(...)`, `db.Query(...)`).
+    let spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = entries
+        .iter()
+        .map(|&(fid, _, specs)| (fid, specs.iter().map(|s| s.match_span).collect()))
+        .collect();
+    let filtered_incomplete = program_model.incomplete.iter().copied().filter(|site| {
+        if !matches!(
+            site.code,
+            IncompleteCode::DynamicDispatchOrReflection
+                | IncompleteCode::UnsupportedLanguageConstruct
+        ) {
+            return true;
+        }
+        let Some(spans) = spec_spans_by_file.get(&site.file) else {
+            return true;
+        };
+        !spans
+            .iter()
+            .any(|sp| sp.start <= site.span.start && site.span.end <= sp.end)
+    });
+    record_incomplete(acc.all_incomplete, filtered_incomplete, false);
 
     let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
     let mut raw_specs_by_file: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
@@ -1313,7 +1346,7 @@ fn solve_and_collect_interproc(
     }
 
     let rule_ids: Vec<RuleId> = rule_ids_set.into_iter().collect();
-    let taint_outputs: Vec<_> = pool.install(|| {
+    let taint_outputs: Vec<_> = ctx.pool.install(|| {
         rule_ids
             .par_iter()
             .map(|&rule_id| {
@@ -1324,7 +1357,7 @@ fn solve_and_collect_interproc(
                     &file_texts_map,
                     rule_id,
                     library_models,
-                    taint_limits,
+                    ctx.taint_limits,
                 )
             })
             .collect()
@@ -1333,19 +1366,23 @@ fn solve_and_collect_interproc(
     let mut needed_files: BTreeSet<FileId> = BTreeSet::new();
     let mut pending_taint_findings: Vec<RawFinding> = Vec::new();
     for tout in taint_outputs {
-        record_incomplete(all_incomplete, tout.incomplete, false);
+        record_incomplete(acc.all_incomplete, tout.incomplete, false);
         for tf in tout.findings {
-            let Some(meta) = rule_meta_map.get(&tf.rule_id) else {
+            let Some(meta) = ctx.rule_meta_map.get(&tf.rule_id) else {
                 continue;
             };
             needed_files.insert(tf.sink_file);
-            let rel_path = file_paths.get(&tf.sink_file).cloned().unwrap_or_default();
+            let rel_path = ctx
+                .file_paths
+                .get(&tf.sink_file)
+                .cloned()
+                .unwrap_or_default();
             let trace = tf
                 .trace
                 .into_iter()
                 .map(|step| {
                     needed_files.insert(step.file);
-                    let step_rel = file_paths.get(&step.file).cloned().unwrap_or_default();
+                    let step_rel = ctx.file_paths.get(&step.file).cloned().unwrap_or_default();
                     RawTraceStep {
                         kind: step.kind,
                         file: step.file,
@@ -1370,11 +1407,11 @@ fn solve_and_collect_interproc(
 
     // Load source text on demand ONLY for files referenced by taint findings or traces (ADR 0005).
     for fid in needed_files {
-        if !text_store.contains_key(&fid)
-            && let Some(abs) = file_abs_paths.get(&fid)
-            && let Ok(Some(content)) = read_bounded_utf8(abs, max_file_bytes)
+        if !acc.text_store.contains_key(&fid)
+            && let Some(abs) = ctx.file_abs_paths.get(&fid)
+            && let Ok(Some(content)) = read_bounded_utf8(abs, ctx.max_file_bytes)
         {
-            text_store.insert(fid, Arc::<str>::from(content));
+            acc.text_store.insert(fid, Arc::<str>::from(content));
         }
     }
     // Populate collapsed source snippets into trace steps from loaded texts.
@@ -1383,7 +1420,7 @@ fn solve_and_collect_interproc(
             let needs_snippet = step.message.is_empty()
                 || (step.kind == TraceStepKind::Return && step.message == "return ");
             if needs_snippet
-                && let Some(text) = text_store.get(&step.file)
+                && let Some(text) = acc.text_store.get(&step.file)
                 && let Some(snip) = collapsed_snippet(text, step.span)
             {
                 if step.kind == TraceStepKind::Return {
@@ -1394,7 +1431,7 @@ fn solve_and_collect_interproc(
             }
         }
     }
-    all_findings.extend(pending_taint_findings);
+    acc.all_findings.extend(pending_taint_findings);
 }
 
 fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
@@ -1436,6 +1473,7 @@ fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMe
     }
     found_files.sort();
 
+    let mut seen_mod_dirs: BTreeSet<String> = BTreeSet::new();
     for path in found_files {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
@@ -1448,6 +1486,7 @@ fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMe
         match path.file_name().and_then(|n| n.to_str()) {
             Some("go.mod") => {
                 if let Some(m) = parse_go_mod(&rel_dir, &content) {
+                    seen_mod_dirs.insert(m.dir.clone());
                     metadata.modules.push(m);
                 }
             }
@@ -1457,5 +1496,30 @@ fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMe
             _ => {}
         }
     }
+
+    // Load any member module `go.mod` files referenced by `go.work` `use` directives that were
+    // outside the walked tree (e.g., sibling `../mod` or excluded subtrees).
+    let use_dirs: Vec<String> = metadata
+        .workspaces
+        .iter()
+        .flat_map(|ws| ws.uses.iter().cloned())
+        .collect();
+    for use_dir in use_dirs {
+        if seen_mod_dirs.contains(&use_dir) {
+            continue;
+        }
+        let mod_path = if use_dir.is_empty() {
+            probe_root.join("go.mod")
+        } else {
+            probe_root.join(&use_dir).join("go.mod")
+        };
+        if let Ok(content) = fs::read_to_string(&mod_path)
+            && let Some(m) = parse_go_mod(&use_dir, &content)
+        {
+            seen_mod_dirs.insert(m.dir.clone());
+            metadata.modules.push(m);
+        }
+    }
+
     metadata
 }

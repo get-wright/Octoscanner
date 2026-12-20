@@ -1398,7 +1398,13 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     fn record_param_mutations(&mut self, env: &SymEnv) {
+        let func_meta = self.model.func(self.func_id);
         for (pidx, &sym) in self.cfg.params.iter().enumerate() {
+            // Value-receiver methods (e.g. Go `func (r Req) Set(v string)`) mutate only a
+            // local copy of param 0 and must not propagate mutations back to the caller.
+            if pidx == 0 && func_meta.is_method && !func_meta.is_pointer_receiver {
+                continue;
+            }
             let Some(shape) = env.get(&VarBase::Local(sym)) else {
                 continue;
             };

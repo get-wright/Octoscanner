@@ -652,7 +652,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             }
             self.record_unsupported(span);
             let detail = if kind_str == "go_statement" {
-                AstNodeDetail::GoStmt
+                AstNodeDetail::Spawn
             } else {
                 AstNodeDetail::None
             };

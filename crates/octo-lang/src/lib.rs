@@ -35,13 +35,15 @@ pub struct LoweredFile {
 
 pub use go_index::{
     GoBindingFact, GoBuildEval, GoCallHint, GoFileExportSummary, GoFileIndexSummary, GoFuncSummary,
-    GoImport, GoImportAlias, GoIndexConfig, GoModule, GoReplace, GoTargetConfig, GoTypeExport,
-    GoTypeKindSummary, GoTypeRef, GoTypeSummary, GoWorkspace, GoWorkspaceMetadata,
-    build_go_program_model, build_go_program_model_from_summaries, eval_go_build_expr,
-    eval_go_file_build_constraint, eval_plus_build_line, extract_go_file_summary,
-    matches_go_filename_constraints, parse_go_mod, parse_go_work,
+    GoImport, GoImportAlias, GoIndexConfig, GoModule, GoReplace, GoTargetConfig, GoTypeKindSummary,
+    GoTypeRef, GoTypeSummary, GoWorkspace, GoWorkspaceMetadata, build_go_program_model,
+    build_go_program_model_from_summaries, eval_go_build_expr, eval_go_file_build_constraint,
+    eval_plus_build_line, extract_go_file_summary, matches_go_filename_constraints, parse_go_mod,
+    parse_go_work,
 };
-pub use index::{GoIndexAdapter, LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter};
+pub use index::{
+    GoIndexAdapter, IndexedFileSummary, LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
+};
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
     build_program_model, build_program_model_from_summaries, extract_file_index_summary,

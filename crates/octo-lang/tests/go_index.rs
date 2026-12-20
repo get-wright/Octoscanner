@@ -1,9 +1,9 @@
 use octo_core::{CallResolution, FileId, IncompleteCode, LanguageId, PathExistenceProbe};
 use octo_lang::{
-    GoIndexConfig, GoTargetConfig, GoWorkspaceMetadata, ProgramIndex, eval_go_build_expr,
-    eval_go_file_build_constraint, eval_plus_build_line, extract_go_file_summary,
-    lower_file_to_cfgs, matches_go_filename_constraints, parse_and_lower_file, parse_go_mod,
-    parse_go_work,
+    GoIndexConfig, GoTargetConfig, GoWorkspaceMetadata, IndexedFileSummary, ProgramIndex,
+    eval_go_build_expr, eval_go_file_build_constraint, eval_plus_build_line,
+    extract_go_file_summary, lower_file_to_cfgs, matches_go_filename_constraints,
+    parse_and_lower_file, parse_go_mod, parse_go_work,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -197,6 +197,14 @@ type Service struct {
     Name string
 }
 
+type Other struct{}
+
+var DefaultSvc *Service
+
+func NewService() *Service {
+    return DefaultSvc
+}
+
 func (s *Service) Run(x string) {
     h.Log(x)
 }
@@ -210,6 +218,14 @@ import h "example.com/app/helpers"
 
 type Service struct {
     Name string
+}
+
+type Other struct{}
+
+var DefaultSvc *Service
+
+func NewService() *Service {
+    return DefaultSvc
 }
 
 func (s *Service) Run(x string) {
@@ -231,6 +247,30 @@ func (s *Service) Run(x string) {
         s1.export_summary(),
         s3.export_summary(),
         "signature change must invalidate GoFileExportSummary"
+    );
+
+    let v4 = v1.replace("func NewService() *Service", "func NewService() *Other");
+    let s4 = summarize(FileId(0), "app.go", &v4, &target);
+    assert_ne!(
+        s1.export_summary(),
+        s4.export_summary(),
+        "return-type change must invalidate GoFileExportSummary"
+    );
+
+    let v5 = v1.replace("var DefaultSvc *Service", "var DefaultSvc *Other");
+    let s5 = summarize(FileId(0), "app.go", &v5, &target);
+    assert_ne!(
+        s1.export_summary(),
+        s5.export_summary(),
+        "package global type change must invalidate GoFileExportSummary"
+    );
+
+    let v6 = v1.replace("func (s *Service) Run", "func (s Service) Run");
+    let s6 = summarize(FileId(0), "app.go", &v6, &target);
+    assert_ne!(
+        s1.export_summary(),
+        s6.export_summary(),
+        "pointer-vs-value receiver change must invalidate GoFileExportSummary"
     );
 }
 
@@ -261,7 +301,14 @@ func main() {
         metadata: GoWorkspaceMetadata::default(),
         max_polymorphic_targets: 32,
     })
-    .build_go_program_model(&[s0.clone(), s1.clone()], &mut probe);
+    .build_program_model(
+        LanguageId::Go,
+        &[
+            IndexedFileSummary::Go(s0.clone()),
+            IndexedFileSummary::Go(s1.clone()),
+        ],
+        &mut probe,
+    );
 
     assert!(
         no_mod_model
@@ -293,7 +340,11 @@ func main() {
         metadata,
         max_polymorphic_targets: 32,
     })
-    .build_go_program_model(&[s0, s1], &mut probe2);
+    .build_program_model(
+        LanguageId::Go,
+        &[IndexedFileSummary::Go(s0), IndexedFileSummary::Go(s1)],
+        &mut probe2,
+    );
 
     assert!(
         !with_mod_model
@@ -344,7 +395,7 @@ func run(s Store, e Empty) {
         metadata,
         max_polymorphic_targets: 2,
     })
-    .build_go_program_model(&[s], &mut probe);
+    .build_program_model(LanguageId::Go, &[IndexedFileSummary::Go(s)], &mut probe);
 
     assert!(
         model
@@ -407,7 +458,14 @@ func call(o *Outer) {
         metadata,
         max_polymorphic_targets: 32,
     })
-    .build_go_program_model(&[s_base, s_app], &mut probe);
+    .build_program_model(
+        LanguageId::Go,
+        &[
+            IndexedFileSummary::Go(s_base),
+            IndexedFileSummary::Go(s_app),
+        ],
+        &mut probe,
+    );
 
     let call_fid = model
         .funcs
@@ -425,5 +483,258 @@ func call(o *Outer) {
         callee_names,
         vec!["app.Outer.Shadow", "base.Base.Run"],
         "expected promoted base.Base.Run and shadowed app.Outer.Shadow"
+    );
+}
+
+#[test]
+fn external_interfaces_emit_incomplete_while_builtins_and_conversions_do_not() {
+    let target = GoTargetConfig::new("linux", "amd64");
+    let src = r#"package extgap
+
+import (
+    "io"
+    "example.com/ext"
+)
+
+type LocalWriter interface {
+    io.Writer
+    Flush()
+}
+
+func UseExternal(w io.Writer, s ext.Store, a any, lw LocalWriter, data string) int {
+    b := []byte(data)
+    n := len(b)
+    _ = string(b)
+    _, _ = w.Write(b)
+    s.Put(data)
+    _ = a.String()
+    _, _ = lw.Write(b)
+    return n
+}
+"#;
+    let mut metadata = GoWorkspaceMetadata::default();
+    metadata
+        .modules
+        .push(parse_go_mod("", "module example.com/extgap\n").unwrap());
+    let s = summarize(FileId(0), "ext.go", src, &target);
+    let mut probe = RecordingProbe::new([]);
+    let model = ProgramIndex::go_only(GoIndexConfig {
+        target,
+        metadata,
+        max_polymorphic_targets: 32,
+    })
+    .build_program_model(LanguageId::Go, &[IndexedFileSummary::Go(s)], &mut probe);
+
+    let dyn_gaps: Vec<_> = model
+        .incomplete
+        .iter()
+        .filter(|k| k.code == IncompleteCode::DynamicDispatchOrReflection)
+        .collect();
+    assert_eq!(
+        dyn_gaps.len(),
+        4,
+        "expected exactly 4 DynamicDispatchOrReflection gaps (io.Writer, ext.Store, any, embedded io.Writer) and zero on builtins/conversions: {:?}",
+        model.incomplete
+    );
+}
+
+#[test]
+fn go_stmt_only_marks_direct_call_fire_and_forget_not_nested_arg_calls() {
+    let target = GoTargetConfig::new("linux", "amd64");
+    let src = r#"package p
+
+func wrap(x string) string {
+    return x
+}
+
+func worker(x string) {
+    _ = x
+}
+
+func run(x string) {
+    go worker(wrap(x))
+}
+"#;
+    let mut metadata = GoWorkspaceMetadata::default();
+    metadata
+        .modules
+        .push(parse_go_mod("", "module example.com/p\n").unwrap());
+    let s = summarize(FileId(0), "p.go", src, &target);
+    let mut probe = RecordingProbe::new([]);
+    let model = ProgramIndex::go_only(GoIndexConfig {
+        target,
+        metadata,
+        max_polymorphic_targets: 32,
+    })
+    .build_program_model(LanguageId::Go, &[IndexedFileSummary::Go(s)], &mut probe);
+
+    let wrap_fid = model
+        .funcs
+        .iter()
+        .find(|f| f.name.as_deref() == Some("wrap"))
+        .unwrap()
+        .id;
+    let worker_fid = model
+        .funcs
+        .iter()
+        .find(|f| f.name.as_deref() == Some("worker"))
+        .unwrap()
+        .id;
+
+    let wrap_resolved = model
+        .call_graph
+        .sites
+        .values()
+        .any(|m| matches!(&m.resolution, CallResolution::Resolved(ts) if ts == &[wrap_fid]));
+    let worker_faf =
+        model.call_graph.sites.values().any(
+            |m| matches!(&m.resolution, CallResolution::FireAndForget(ts) if ts == &[worker_fid]),
+        );
+    assert!(
+        wrap_resolved,
+        "nested argument call wrap(x) inside `go worker(wrap(x))` must be CallResolution::Resolved"
+    );
+    assert!(
+        worker_faf,
+        "direct spawned call worker(...) inside `go worker(wrap(x))` must be CallResolution::FireAndForget"
+    );
+}
+
+#[test]
+fn go_work_use_prioritizes_sibling_workspace_module_over_non_member() {
+    let target = GoTargetConfig::new("linux", "amd64");
+    let app_src = r#"package app
+
+import "example.com/sibling"
+
+func Call(x string) {
+    sibling.Run(x)
+}
+"#;
+    let sib_src = "package sibling\nfunc Run(x string) { _ = x }\n";
+    let decoy_src = "package sibling\nfunc Run(x string) { _ = x }\n";
+
+    let mut metadata = GoWorkspaceMetadata::default();
+    metadata.workspaces.push(parse_go_work(
+        "app",
+        "go 1.24\nuse (\n  .\n  ../sibling\n)\n",
+    ));
+    metadata
+        .modules
+        .push(parse_go_mod("decoy", "module example.com/sibling\n").unwrap());
+    metadata
+        .modules
+        .push(parse_go_mod("app", "module example.com/app\n").unwrap());
+    metadata
+        .modules
+        .push(parse_go_mod("sibling", "module example.com/sibling\n").unwrap());
+
+    let s_app = summarize(FileId(0), "app/main.go", app_src, &target);
+    let s_sib = summarize(FileId(1), "sibling/run.go", sib_src, &target);
+    let s_decoy = summarize(FileId(2), "decoy/run.go", decoy_src, &target);
+    let mut probe = RecordingProbe::new(["app", "sibling", "decoy"]);
+    let model = ProgramIndex::go_only(GoIndexConfig {
+        target,
+        metadata,
+        max_polymorphic_targets: 32,
+    })
+    .build_program_model(
+        LanguageId::Go,
+        &[
+            IndexedFileSummary::Go(s_app),
+            IndexedFileSummary::Go(s_sib),
+            IndexedFileSummary::Go(s_decoy),
+        ],
+        &mut probe,
+    );
+
+    let call_fid = model
+        .funcs
+        .iter()
+        .find(|f| f.name.as_deref() == Some("Call"))
+        .unwrap()
+        .id;
+    let callees = model.call_graph.callees_of(call_fid);
+    assert_eq!(callees.len(), 1);
+    assert_eq!(
+        model.func(callees[0]).file,
+        FileId(1),
+        "must resolve to sibling module listed in go.work `use`, not decoy"
+    );
+}
+
+#[test]
+fn cross_package_field_chain_uses_defining_struct_package_imports() {
+    let target = GoTargetConfig::new("linux", "amd64");
+    let runner_src = r#"package runner
+
+type Runner struct{}
+func (r *Runner) Exec(cmd string) { _ = cmd }
+"#;
+    let mid_src = r#"package mid
+
+import r "example.com/root/runner"
+
+type Holder struct {
+    R *r.Runner
+}
+"#;
+    let app_src = r#"package app
+
+import m "example.com/root/mid"
+
+func Call(h *m.Holder, cmd string) {
+    h.R.Exec(cmd)
+    x := h.R
+    x.Exec(cmd)
+}
+"#;
+    let mut metadata = GoWorkspaceMetadata::default();
+    metadata
+        .modules
+        .push(parse_go_mod("", "module example.com/root\n").unwrap());
+    let s_runner = summarize(FileId(0), "runner/runner.go", runner_src, &target);
+    let s_mid = summarize(FileId(1), "mid/holder.go", mid_src, &target);
+    let s_app = summarize(FileId(2), "app/app.go", app_src, &target);
+    let mut probe = RecordingProbe::new(["runner", "mid", "app"]);
+    let model = ProgramIndex::go_only(GoIndexConfig {
+        target,
+        metadata,
+        max_polymorphic_targets: 32,
+    })
+    .build_program_model(
+        LanguageId::Go,
+        &[
+            IndexedFileSummary::Go(s_runner),
+            IndexedFileSummary::Go(s_mid),
+            IndexedFileSummary::Go(s_app),
+        ],
+        &mut probe,
+    );
+
+    let call_fid = model
+        .funcs
+        .iter()
+        .find(|f| f.name.as_deref() == Some("Call"))
+        .unwrap()
+        .id;
+    let exec_fid = model
+        .funcs
+        .iter()
+        .find(|f| f.qualified_name.as_deref() == Some("runner.Runner.Exec"))
+        .unwrap()
+        .id;
+    let resolved_exec_count = model
+        .call_graph
+        .sites
+        .values()
+        .filter(|m| {
+            m.caller == call_fid
+                && matches!(&m.resolution, CallResolution::Resolved(ts) if ts == &[exec_fid])
+        })
+        .count();
+    assert_eq!(
+        resolved_exec_count, 2,
+        "both h.R.Exec(cmd) and x := h.R; x.Exec(cmd) must resolve to runner.Runner.Exec"
     );
 }
