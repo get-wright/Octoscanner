@@ -127,7 +127,7 @@ rules:
     pattern-sources:
       - patterns:
           - pattern-inside: |
-              func $FN(payload string) {
+              func $FN($META interface{}, payload string) (data string, raw bool, err error) {
                 ...
               }
           - pattern: payload

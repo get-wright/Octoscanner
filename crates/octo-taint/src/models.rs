@@ -17,6 +17,17 @@ pub enum SourceOutArgs {
     From(usize),
 }
 
+impl SourceOutArgs {
+    /// Selects the out-parameter argument slice populated by a matched source call.
+    pub fn select<'a>(&self, args: &'a [Rval]) -> &'a [Rval] {
+        match *self {
+            Self::None => &[],
+            Self::Single(idx) => args.get(idx..=idx).unwrap_or(&[]),
+            Self::From(idx) => args.get(idx..).unwrap_or(&[]),
+        }
+    }
+}
+
 /// Modeled taint-transfer behavior for a known library function or method.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LibraryCallModel {

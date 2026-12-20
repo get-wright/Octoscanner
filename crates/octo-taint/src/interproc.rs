@@ -3352,16 +3352,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         CallTarget::Dynamic(_) => None,
                     };
                     if let Some(m) = call_model {
-                        let out_args: &[Rval] = match m.source_out_args {
-                            crate::models::SourceOutArgs::None => &[],
-                            crate::models::SourceOutArgs::Single(idx) => {
-                                args.get(idx..=idx).unwrap_or(&[])
-                            }
-                            crate::models::SourceOutArgs::From(idx) => {
-                                args.get(idx..).unwrap_or(&[])
-                            }
-                        };
-                        for arg in out_args {
+                        for arg in m.source_out_args.select(args) {
                             if let Some(buf_lval) = crate::models::extract_buffer_lval(arg)
                                 && !matches!(buf_lval.base, VarBase::Temp(_))
                             {

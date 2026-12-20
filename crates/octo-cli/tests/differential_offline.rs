@@ -1,3 +1,5 @@
+use serde_json::Value;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -16,22 +18,28 @@ fn bin_path() -> &'static str {
 #[test]
 fn track1_out_of_subset_rules_fail_closed_with_e_unsupported_operator() {
     let root = repo_root();
-    let probes = [
-        (
-            "tests/differential/rules/track1_out_of_subset/insecure-use-printf-fn.yaml",
-            "metavariable-comparison",
-        ),
-        (
-            "tests/differential/rules/track1_out_of_subset/avoid-mark-safe.yaml",
-            "pattern-not-inside",
-        ),
-        (
-            "tests/differential/rules/track1_out_of_subset/tainted-sql-string.yaml",
-            "metavariable-regex",
-        ),
-    ];
+    let exp_path = root.join("tests/differential/expectations.json");
+    let expectations: Value =
+        serde_json::from_str(&fs::read_to_string(&exp_path).expect("read expectations.json"))
+            .expect("parse expectations.json");
+    let probes = expectations["out_of_subset_probes"]
+        .as_array()
+        .expect("out_of_subset_probes array");
+    assert!(
+        !probes.is_empty(),
+        "expected at least one out-of-subset probe"
+    );
 
-    for (rel, op) in probes {
+    for probe in probes {
+        let rel = probe["rule_file"].as_str().expect("rule_file");
+        let expected_exit = probe["expected_exit_code"]
+            .as_i64()
+            .expect("expected_exit_code") as i32;
+        let expected_err = probe["expected_error_code"]
+            .as_str()
+            .expect("expected_error_code");
+        let op = probe["operator"].as_str().expect("operator");
+
         let out = Command::new(bin_path())
             .current_dir(&root)
             .args(["validate-rules", "--rules", rel])
@@ -40,12 +48,12 @@ fn track1_out_of_subset_rules_fail_closed_with_e_unsupported_operator() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
-            Some(2),
-            "expected exit 2 for {rel}, stderr: {stderr}"
+            Some(expected_exit),
+            "expected exit {expected_exit} for {rel}, stderr: {stderr}"
         );
         assert!(
-            stderr.contains("E_UNSUPPORTED_OPERATOR"),
-            "expected E_UNSUPPORTED_OPERATOR for {rel}, stderr: {stderr}"
+            stderr.contains(expected_err),
+            "expected {expected_err} for {rel}, stderr: {stderr}"
         );
         assert!(
             stderr.contains(op),
@@ -62,7 +70,7 @@ fn offline_differential_manifest_rules_and_buckets_pass() {
         .args([
             "scripts/run_three_way_differential.py",
             "--octoscanner-only",
-            "--octoscanner",
+            "--octoscanner-bin",
             bin_path(),
         ])
         .output()
