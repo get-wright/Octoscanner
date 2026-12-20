@@ -90,6 +90,15 @@ struct ScanArgs {
     /// Target Go architecture (`GOARCH`) for build-constraint filtering (defaults to host arch).
     #[arg(long = "goarch")]
     goarch: Option<String>,
+    /// Optional path to a Clang JSON Compilation Database (`compile_commands.json`).
+    #[arg(long = "compile-commands")]
+    compile_commands: Option<PathBuf>,
+    /// Additional C/C++ header include search directory (repeatable).
+    #[arg(short = 'I', long = "include-dir")]
+    include_dirs: Vec<PathBuf>,
+    /// Predefined C/C++ preprocessor macro `NAME` or `NAME=VALUE` (repeatable).
+    #[arg(short = 'D', long = "define")]
+    defines: Vec<String>,
     /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs.
     #[arg(long = "max-scc-rounds", default_value_t = 16)]
     max_scc_rounds: u32,
@@ -135,6 +144,9 @@ fn main() -> ExitCode {
                 python_roots,
                 goos,
                 goarch,
+                compile_commands,
+                include_dirs,
+                defines,
                 max_scc_rounds,
                 max_shape_depth,
                 max_polymorphic_targets,
@@ -169,6 +181,9 @@ fn main() -> ExitCode {
                 python_roots,
                 goos,
                 goarch,
+                compile_commands,
+                include_dirs,
+                defines,
                 max_scc_rounds,
                 max_shape_depth,
                 max_polymorphic_targets,

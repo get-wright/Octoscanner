@@ -814,10 +814,36 @@ pub fn compute_tarjan_sccs(model: &ProgramModel) -> Vec<Vec<FuncId>> {
 /// Solves context-sensitive, field-sensitive interprocedural taint across `model`
 /// for one `rule_id`.
 ///
-/// Works identically on parsed Python CFGs and parser-free synthetic unit tests.
+/// Works identically on parsed Python/C CFGs and parser-free synthetic unit tests.
 pub fn solve_taint_rule(
     model: &ProgramModel,
     cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
+    file_texts: &BTreeMap<FileId, &str>,
+    rule_id: RuleId,
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+) -> InterprocOutput {
+    let empty_prebound = BTreeMap::new();
+    solve_taint_rule_with_bound_specs(
+        model,
+        cfgs,
+        &empty_prebound,
+        raw_specs_by_file,
+        file_texts,
+        rule_id,
+        library_models,
+        limits,
+    )
+}
+
+/// Solves interprocedural taint using optional pre-bound [`BoundTaintSpecs`] (e.g. from
+/// `bind_taint_specs_resolved` for preprocessed C/C++ CFGs whose `NormalizedAst` was dropped).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_taint_rule_with_bound_specs(
+    model: &ProgramModel,
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    prebound_specs: &BTreeMap<FuncId, &BoundTaintSpecs>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
     file_texts: &BTreeMap<FileId, &str>,
     rule_id: RuleId,
@@ -832,12 +858,15 @@ pub fn solve_taint_rule(
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
 
     // Pre-bind taint specs once per callable (ADR 0001).
-    let mut bound_specs: BTreeMap<FuncId, BoundTaintSpecs> = BTreeMap::new();
+    let mut owned_bound_specs: BTreeMap<FuncId, BoundTaintSpecs> = BTreeMap::new();
     for (&fid, &cfg) in cfgs {
+        if prebound_specs.contains_key(&fid) {
+            continue;
+        }
         if let Some(specs) = raw_specs_by_file.get(&cfg.file) {
-            bound_specs.insert(fid, bind_taint_specs(cfg, specs, rule_id));
+            owned_bound_specs.insert(fid, bind_taint_specs(cfg, specs, rule_id));
         } else {
-            bound_specs.insert(fid, BoundTaintSpecs::default());
+            owned_bound_specs.insert(fid, BoundTaintSpecs::default());
         }
     }
 
@@ -857,8 +886,10 @@ pub fn solve_taint_rule(
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
                 };
-                let specs = bound_specs
+                let specs = prebound_specs
                     .get(&fid)
+                    .copied()
+                    .or_else(|| owned_bound_specs.get(&fid))
                     .expect("bound_specs populated for all cfgs");
                 let env = FnSolveEnv {
                     model,
@@ -898,7 +929,7 @@ pub fn solve_taint_rule(
             for &fid in scc {
                 let meta = model.func(fid);
                 incomplete_set.insert(IncompleteSiteKey::new(
-                    meta.file,
+                    meta.origin.file,
                     meta.origin.range,
                     IncompleteCode::SccFixpointBudgetExceeded,
                     Some(rule_id),
@@ -1078,7 +1109,7 @@ fn analyze_function_summary(
         };
         let step = TaintTraceStep {
             kind: TraceStepKind::Parameter,
-            file: cfg.file,
+            file: cfg.origin.file,
             span: cfg.origin.range,
             message: format!("parameter #{idx}"),
         };
@@ -1108,7 +1139,7 @@ fn analyze_function_summary(
     let mut cfg_budget_exceeded = false;
     let mut depth_exceeded = false;
     let mut trace_truncated = false;
-    let mut poly_exceeded: Vec<ByteSpan> = Vec::new();
+    let mut poly_exceeded: Vec<(FileId, ByteSpan)> = Vec::new();
 
     let mut summary = FunctionSummary::default();
     let mut local_td = SummaryTraceData::default();
@@ -1168,9 +1199,9 @@ fn analyze_function_summary(
                 if !rv_shape.is_empty() {
                     let ret_step = TaintTraceStep {
                         kind: TraceStepKind::Return,
-                        file: cfg.file,
+                        file: rv.origin.file,
                         span: rv.origin.range,
-                        message: format!("return {}", ctx.snippet(cfg.file, rv.origin.range)),
+                        message: format!("return {}", ctx.snippet(rv.origin.file, rv.origin.range)),
                     };
                     rv_shape =
                         rv_shape.with_step(&ret_step, ctx.max_trace_hops, ctx.trace_truncated);
@@ -1273,7 +1304,7 @@ fn analyze_function_summary(
     let mut incomplete = Vec::new();
     if cfg_budget_exceeded {
         incomplete.push(IncompleteSiteKey::new(
-            cfg.file,
+            cfg.origin.file,
             cfg.origin.range,
             IncompleteCode::LocalFixpointBudgetExceeded,
             Some(rule_id),
@@ -1281,7 +1312,7 @@ fn analyze_function_summary(
     }
     if depth_exceeded {
         incomplete.push(IncompleteSiteKey::new(
-            cfg.file,
+            cfg.origin.file,
             cfg.origin.range,
             IncompleteCode::ShapeDepthBudgetExceeded,
             Some(rule_id),
@@ -1289,15 +1320,15 @@ fn analyze_function_summary(
     }
     if trace_truncated {
         incomplete.push(IncompleteSiteKey::new(
-            cfg.file,
+            cfg.origin.file,
             cfg.origin.range,
             IncompleteCode::TraceHopBudgetExceeded,
             Some(rule_id),
         ));
     }
-    for sp in poly_exceeded {
+    for (pfile, sp) in poly_exceeded {
         incomplete.push(IncompleteSiteKey::new(
-            cfg.file,
+            pfile,
             sp,
             IncompleteCode::PolymorphicTargetBudgetExceeded,
             Some(rule_id),
@@ -1372,7 +1403,7 @@ struct InterprocTransferCtx<'a> {
     max_poly: usize,
     depth_exceeded: &'a mut bool,
     trace_truncated: &'a mut bool,
-    poly_exceeded: &'a mut Vec<ByteSpan>,
+    poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
     findings: &'a mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
@@ -1383,16 +1414,16 @@ impl<'a> InterprocTransferCtx<'a> {
         snippet_from_texts(self.file_texts, file, span)
     }
 
-    fn make_source_shape(&self, source_span: ByteSpan) -> SymShape {
+    fn make_source_shape(&self, source_file: FileId, source_span: ByteSpan) -> SymShape {
         let origin = SymOrigin::Source {
-            file: self.cfg.file,
+            file: source_file,
             span: source_span,
         };
         let step = TaintTraceStep {
             kind: TraceStepKind::Source,
-            file: self.cfg.file,
+            file: source_file,
             span: source_span,
-            message: self.snippet(self.cfg.file, source_span),
+            message: self.snippet(source_file, source_span),
         };
         SymShape::from_set(SymTaintSet::single(origin, vec![step]))
     }
@@ -1458,7 +1489,7 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     fn eval_rval(&mut self, rv: &Rval, env: &SymEnv) -> SymShape {
-        if self.specs.is_exact_rval_sanitized(rv, rv.origin.range)
+        if self.specs.is_rval_sanitized(rv, rv.origin.range)
             || self.specs.is_in_nonexact_sanitizer(rv.origin.range)
         {
             return SymShape::bot();
@@ -1485,10 +1516,10 @@ impl<'a> InterprocTransferCtx<'a> {
             }
         };
 
-        if let Some(srcs) = self.specs.exact_sources_for_rval(rv, rv.origin.range) {
+        if let Some(srcs) = self.specs.sources_for_rval(rv, rv.origin.range) {
             for s in srcs {
                 shape.join(
-                    &self.make_source_shape(s.span),
+                    &self.make_source_shape(s.file, s.span),
                     self.max_shape_depth,
                     self.depth_exceeded,
                 );
@@ -1496,7 +1527,7 @@ impl<'a> InterprocTransferCtx<'a> {
         }
         if let Some(src_span) = self.specs.enclosing_nonexact_source(rv.origin.range) {
             shape.join(
-                &self.make_source_shape(src_span),
+                &self.make_source_shape(rv.origin.file, src_span),
                 self.max_shape_depth,
                 self.depth_exceeded,
             );
@@ -1534,13 +1565,14 @@ impl<'a> InterprocTransferCtx<'a> {
         if taint.is_empty() {
             return;
         }
-        let sink_snip = self.snippet(self.cfg.file, sink.report_span);
+        let sink_file = sink.report_file;
+        let sink_snip = self.snippet(sink_file, sink.report_span);
         let sink_id = self
             .local_td
-            .intern_sink(self.cfg.file, sink.report_span, sink_snip.clone());
+            .intern_sink(sink_file, sink.report_span, sink_snip.clone());
         let sink_step = TaintTraceStep {
             kind: TraceStepKind::Sink,
-            file: self.cfg.file,
+            file: sink_file,
             span: sink.report_span,
             message: sink_snip,
         };
@@ -1556,7 +1588,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             rule_id: self.rule_id,
                             source_file: *file,
                             source_span: *span,
-                            sink_file: self.cfg.file,
+                            sink_file,
                             sink_span: sink.report_span,
                             trace: full_trace,
                         },
@@ -1690,7 +1722,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     if let Some(srcs) = self.specs.sources.get(&instr.id) {
                         for s in srcs {
                             v.join(
-                                &self.make_source_shape(s.span),
+                                &self.make_source_shape(s.file, s.span),
                                 self.max_shape_depth,
                                 self.depth_exceeded,
                             );
@@ -1708,9 +1740,9 @@ impl<'a> InterprocTransferCtx<'a> {
                     if !is_same_as_source {
                         let step = TaintTraceStep {
                             kind: TraceStepKind::Propagation,
-                            file: self.cfg.file,
+                            file: instr.origin.file,
                             span: instr.origin.range,
-                            message: self.snippet(self.cfg.file, instr.origin.range),
+                            message: self.snippet(instr.origin.file, instr.origin.range),
                         };
                         val = val.with_step(&step, self.max_trace_hops, self.trace_truncated);
                     }
@@ -1749,7 +1781,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     let mut out = SymShape::bot();
                     for s in srcs {
                         out.join(
-                            &self.make_source_shape(s.span),
+                            &self.make_source_shape(s.file, s.span),
                             self.max_shape_depth,
                             self.depth_exceeded,
                         );
@@ -1782,7 +1814,8 @@ impl<'a> InterprocTransferCtx<'a> {
                         {
                             targets.sort_unstable();
                             targets.truncate(self.max_poly);
-                            self.poly_exceeded.push(instr.origin.range);
+                            self.poly_exceeded
+                                .push((instr.origin.file, instr.origin.range));
                         }
 
                         // Build base positional actual-arg shapes (keyword args are mapped per-target below
@@ -1793,12 +1826,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         if site_meta.receiver_binds_self {
                             if let Some(rs) = &recv_shape {
                                 base_actual_shapes.push(rs.clone());
-                                base_actual_lvals.push(receiver.as_ref().and_then(
-                                    |r| match &r.kind {
-                                        RvalKind::Var(lv) => Some(lv.clone()),
-                                        _ => None,
-                                    },
-                                ));
+                                base_actual_lvals.push(receiver.as_ref().and_then(extract_lval));
                             } else {
                                 // Constructor call `MyClass(arg0, ...)` binds `dst` as `self` (param 0).
                                 base_actual_shapes.push(SymShape::bot());
@@ -1807,17 +1835,14 @@ impl<'a> InterprocTransferCtx<'a> {
                         }
                         for (i, ash) in arg_shapes.iter().enumerate() {
                             base_actual_shapes.push(ash.clone());
-                            base_actual_lvals.push(match &args[i].kind {
-                                RvalKind::Var(lv) => Some(lv.clone()),
-                                _ => None,
-                            });
+                            base_actual_lvals.push(extract_lval(&args[i]));
                         }
 
                         let call_step = TaintTraceStep {
                             kind: TraceStepKind::Call,
-                            file: self.cfg.file,
+                            file: instr.origin.file,
                             span: instr.origin.range,
-                            message: self.snippet(self.cfg.file, instr.origin.range),
+                            message: self.snippet(instr.origin.file, instr.origin.range),
                         };
 
                         let mut joined_ret = SymShape::bot();
@@ -2267,6 +2292,26 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
+                if call_model.is_some_and(|m| m.mutates_arg0_from_rest)
+                    && args.len() >= 2
+                    && let Some(dst_lval) = extract_lval(&args[0])
+                    && !matches!(dst_lval.base, VarBase::Temp(_))
+                {
+                    let mut src_shape = SymShape::bot();
+                    for ash in &arg_shapes[1..] {
+                        src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
+                    }
+                    if !src_shape.is_empty() {
+                        let entry = env.entry(dst_lval.base).or_insert_with(SymShape::bot);
+                        entry.write(
+                            &dst_lval.offsets,
+                            src_shape,
+                            self.max_shape_depth,
+                            self.depth_exceeded,
+                        );
+                    }
+                }
+
                 let ret_shape = if call_model.is_some_and(|m| !m.return_propagates) {
                     SymShape::bot()
                 } else {
@@ -2305,5 +2350,14 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
+    }
+}
+
+/// Extracts an assignable [`octo_core::Lval`] from a direct variable or unary address-of (`&x`) rval.
+fn extract_lval(rv: &Rval) -> Option<octo_core::Lval> {
+    match &rv.kind {
+        RvalKind::Var(lv) => Some(lv.clone()),
+        RvalKind::Unary(inner) => extract_lval(inner),
+        _ => None,
     }
 }

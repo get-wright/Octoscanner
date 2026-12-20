@@ -51,6 +51,7 @@ pub enum IncompleteCode {
     PolymorphicTargetBudgetExceeded,
     TraceHopBudgetExceeded,
     PreprocBudgetExceeded,
+    BuildMetadataError,
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
@@ -58,6 +59,8 @@ pub enum IncompleteCode {
     MissingBuildMetadata,
     UnsupportedLanguageConstruct,
     MissingHeader,
+    AmbiguousPreprocessorBranch,
+    AmbiguousExternalDefinition,
     DynamicDispatchOrReflection,
     DecoratorIndirection,
 }
@@ -78,13 +81,16 @@ impl IncompleteCode {
             | Self::PolymorphicTargetBudgetExceeded
             | Self::TraceHopBudgetExceeded
             | Self::PreprocBudgetExceeded
+            | Self::BuildMetadataError
             | Self::FileTimeoutExceeded
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
             Self::UnsupportedLanguageConstruct
             | Self::MissingHeader
+            | Self::MissingBuildMetadata
+            | Self::AmbiguousPreprocessorBranch
+            | Self::AmbiguousExternalDefinition
             | Self::DynamicDispatchOrReflection
-            | Self::DecoratorIndirection
-            | Self::MissingBuildMetadata => IncompleteClass::PrecisionTierGap,
+            | Self::DecoratorIndirection => IncompleteClass::PrecisionTierGap,
             Self::ExcludedByIgnoreOrVendor | Self::ExcludedByBuildConstraint => {
                 IncompleteClass::SkippedScope
             }
@@ -105,6 +111,7 @@ impl IncompleteCode {
             Self::PolymorphicTargetBudgetExceeded => "POLYMORPHIC_TARGET_BUDGET_EXCEEDED",
             Self::TraceHopBudgetExceeded => "TRACE_HOP_BUDGET_EXCEEDED",
             Self::PreprocBudgetExceeded => "PREPROC_BUDGET_EXCEEDED",
+            Self::BuildMetadataError => "BUILD_METADATA_ERROR",
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
@@ -112,6 +119,8 @@ impl IncompleteCode {
             Self::MissingBuildMetadata => "MISSING_BUILD_METADATA",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
             Self::MissingHeader => "MISSING_HEADER",
+            Self::AmbiguousPreprocessorBranch => "AMBIGUOUS_PREPROCESSOR_BRANCH",
+            Self::AmbiguousExternalDefinition => "AMBIGUOUS_EXTERNAL_DEFINITION",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
             Self::DecoratorIndirection => "DECORATOR_INDIRECTION",
         }
@@ -135,6 +144,7 @@ impl IncompleteCode {
             Self::PreprocBudgetExceeded => {
                 "preprocessor macro recursion or expansion budget exceeded"
             }
+            Self::BuildMetadataError => "failed to load or parse project build metadata",
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
@@ -146,6 +156,12 @@ impl IncompleteCode {
             }
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
             Self::MissingHeader => "included header file could not be resolved",
+            Self::AmbiguousPreprocessorBranch => {
+                "preprocessor conditional depends on unknown macro; analyzing branches conservatively"
+            }
+            Self::AmbiguousExternalDefinition => {
+                "duplicate external symbol definitions across translation units"
+            }
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"
             }

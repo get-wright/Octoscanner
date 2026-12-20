@@ -297,6 +297,7 @@ int f(void) { return 3; }
 
     let cfg_alt = PreprocConfig {
         defines: vec![("ALT".to_string(), None)],
+        undefines: vec!["USE_SAFE".to_string()],
         ..PreprocConfig::default()
     };
     let out_alt = preprocess_and_lower_c_file(
@@ -308,6 +309,41 @@ int f(void) { return 3; }
     );
     assert!(out_alt.ast.text.contains("return 2"));
     assert!(!out_alt.ast.text.contains("return 1"));
+    assert!(!out_alt.ast.text.contains("return 3"));
+    assert!(
+        !out_alt
+            .incomplete
+            .iter()
+            .any(|k| k.code == IncompleteCode::AmbiguousPreprocessorBranch),
+        "explicit -U USE_SAFE + -D ALT must not emit ambiguity: {:?}",
+        out_alt.incomplete
+    );
+
+    // When `USE_SAFE` is unknown (neither -D nor -U) and `ALT` is defined, analyze both
+    // the unknown `#if` branch and the definitely-true `#elif` branch conservatively.
+    let cfg_unknown = PreprocConfig {
+        defines: vec![("ALT".to_string(), None)],
+        ..PreprocConfig::default()
+    };
+    let out_unknown = preprocess_and_lower_c_file(
+        FileId(0),
+        None,
+        Arc::from(src),
+        &cfg_unknown,
+        &ParseLimits::default(),
+    );
+    assert!(out_unknown.ast.text.contains("return 1"));
+    assert!(out_unknown.ast.text.contains("return 2"));
+    assert!(!out_unknown.ast.text.contains("return 3"));
+    assert!(
+        out_unknown
+            .incomplete
+            .iter()
+            .any(|k| k.code == IncompleteCode::AmbiguousPreprocessorBranch
+                && k.code.class() == IncompleteClass::PrecisionTierGap),
+        "expected AmbiguousPreprocessorBranch, got {:?}",
+        out_unknown.incomplete
+    );
 }
 
 fn make_temp_dir(label: &str) -> PathBuf {

@@ -1,8 +1,9 @@
 //! Minimal `ProgramIndex` / `LanguageIndexAdapter` seam inside `octo-lang` (ADR 0004).
 //!
-//! Python and Go implement [`LanguageIndexAdapter`] today; future C (#13) and C++
-//! adapters plug into [`ProgramIndex`] without changing `octo-taint`.
+//! Python, Go, and C implement [`LanguageIndexAdapter`] today; C++ (#14) plugs into
+//! [`ProgramIndex`] without changing `octo-taint`.
 
+use crate::c_index::{CFileIndexSummary, CIndexConfig, build_c_program_model_from_summaries};
 use crate::go_index::{GoFileIndexSummary, GoIndexConfig, build_go_program_model_from_summaries};
 use crate::python_index::{
     FileIndexSummary, PythonIndexConfig, build_program_model_from_summaries,
@@ -14,6 +15,7 @@ use octo_core::{LanguageId, PathExistenceProbe, ProgramModel};
 pub enum IndexedFileSummary {
     Python(FileIndexSummary),
     Go(GoFileIndexSummary),
+    C(CFileIndexSummary),
 }
 
 impl IndexedFileSummary {
@@ -22,9 +24,13 @@ impl IndexedFileSummary {
         match self {
             Self::Python(_) => LanguageId::Python,
             Self::Go(_) => LanguageId::Go,
+            Self::C(_) => LanguageId::C,
         }
     }
 }
+
+/// Alias retained for callers referring to [`IndexedFileSummary`] as `LanguageFileSummary`.
+pub type LanguageFileSummary = IndexedFileSummary;
 
 /// Per-language adapter producing an immutable [`ProgramModel`] from lightweight file summaries.
 pub trait LanguageIndexAdapter {
@@ -105,6 +111,39 @@ impl LanguageIndexAdapter for GoIndexAdapter {
     }
 }
 
+/// Concrete C [`LanguageIndexAdapter`].
+#[derive(Clone, Debug, Default)]
+pub struct CIndexAdapter {
+    pub config: CIndexConfig,
+}
+
+impl CIndexAdapter {
+    pub fn new(config: CIndexConfig) -> Self {
+        Self { config }
+    }
+}
+
+impl LanguageIndexAdapter for CIndexAdapter {
+    fn language(&self) -> LanguageId {
+        LanguageId::C
+    }
+
+    fn build_model(
+        &self,
+        summaries: &[IndexedFileSummary],
+        probe: &mut dyn PathExistenceProbe,
+    ) -> ProgramModel {
+        let c_summaries: Vec<CFileIndexSummary> = summaries
+            .iter()
+            .filter_map(|s| match s {
+                IndexedFileSummary::C(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        build_c_program_model_from_summaries(&c_summaries, &self.config, probe)
+    }
+}
+
 /// Coordinator that dispatches lightweight file summaries to registered [`LanguageIndexAdapter`]s.
 pub struct ProgramIndex {
     adapters: Vec<Box<dyn LanguageIndexAdapter>>,
@@ -116,7 +155,7 @@ impl ProgramIndex {
         Self { adapters }
     }
 
-    /// Creates a default index configured with [`PythonIndexAdapter`].
+    /// Creates an index configured with [`PythonIndexAdapter`].
     pub fn python_only(config: PythonIndexConfig) -> Self {
         Self::new(vec![Box::new(PythonIndexAdapter::new(config))])
     }
@@ -124,6 +163,11 @@ impl ProgramIndex {
     /// Creates an index configured with [`GoIndexAdapter`].
     pub fn go_only(config: GoIndexConfig) -> Self {
         Self::new(vec![Box::new(GoIndexAdapter::new(config))])
+    }
+
+    /// Creates an index configured with [`CIndexAdapter`].
+    pub fn c_only(config: CIndexConfig) -> Self {
+        Self::new(vec![Box::new(CIndexAdapter::new(config))])
     }
 
     /// Builds an immutable [`ProgramModel`] for `language` using the injected [`PathExistenceProbe`].
@@ -139,5 +183,15 @@ impl ProgramIndex {
             }
         }
         ProgramModel::default()
+    }
+
+    /// Alias for [`Self::build_program_model`] accepting [`IndexedFileSummary`] slices.
+    pub fn build_model(
+        &self,
+        language: LanguageId,
+        summaries: &[IndexedFileSummary],
+        probe: &mut dyn PathExistenceProbe,
+    ) -> ProgramModel {
+        self.build_program_model(language, summaries, probe)
     }
 }

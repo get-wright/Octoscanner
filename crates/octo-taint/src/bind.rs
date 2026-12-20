@@ -5,9 +5,9 @@
 //! plus largest-contained-non-synthetic-node selection when `exact == true`.
 
 use octo_core::{
-    AstNodeId, BasicBlockId, ByteSpan, CallTarget, DirectCallPatternSpec, FocusTarget, FunctionCfg,
-    IlInstrKind, IlNodeId, IndirectArgConstraint, IndirectSinkHint, NormalizedAst, RawSpecMatch,
-    RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
+    AstNodeId, BasicBlockId, ByteSpan, CallTarget, DirectCallPatternSpec, FileId, FocusTarget,
+    FunctionCfg, IlInstrKind, IlNodeId, IndirectArgConstraint, IndirectSinkHint, NormalizedAst,
+    RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct BoundSink {
     pub rule_id: RuleId,
     pub focus: Option<FocusTarget>,
+    pub report_file: FileId,
     pub report_span: ByteSpan,
     pub exact: bool,
 }
@@ -24,6 +25,7 @@ pub struct BoundSink {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct BoundSource {
     pub rule_id: RuleId,
+    pub file: FileId,
     pub span: ByteSpan,
     pub exact: bool,
 }
@@ -45,10 +47,10 @@ pub struct BoundTaintSpecs {
     pub sinks: BTreeMap<IlNodeId, Vec<BoundSink>>,
     /// Sinks bound directly to a `Terminator::Return`/`Throw`/`Branch` expression.
     pub term_sinks: BTreeMap<BasicBlockId, Vec<BoundSink>>,
-    /// Exact sources bound to pure non-call `Rval`s (e.g., `request.GET`, `d[k]`, identifiers).
-    pub exact_rval_sources: BTreeMap<RvalKey, Vec<BoundSource>>,
-    /// Exact sanitizers bound to pure non-call `Rval`s.
-    pub exact_rval_sanitizers: BTreeSet<RvalKey>,
+    /// Sources bound directly to pure non-call `Rval`s (exact or resolved-origin non-exact).
+    pub rval_sources: BTreeMap<RvalKey, Vec<BoundSource>>,
+    /// Sanitizers bound directly to pure non-call `Rval`s (exact or resolved-origin non-exact).
+    pub rval_sanitizers: BTreeSet<RvalKey>,
     /// Source spans with `exact: false` so contained subexpression `Rval`s receive taint.
     pub nonexact_source_spans: Vec<ByteSpan>,
     /// Sanitizer spans with `exact: false` so contained subexpression `Rval`s are sanitized.
@@ -56,6 +58,18 @@ pub struct BoundTaintSpecs {
 }
 
 impl BoundTaintSpecs {
+    /// Returns true when no sources, sinks, or sanitizers are bound.
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+            && self.rval_sources.is_empty()
+            && self.nonexact_source_spans.is_empty()
+            && self.sinks.is_empty()
+            && self.term_sinks.is_empty()
+            && self.sanitizers.is_empty()
+            && self.rval_sanitizers.is_empty()
+            && self.nonexact_sanitizer_spans.is_empty()
+    }
+
     /// Checks if `span` lies strictly within any `nonexact` source span and returns that origin span.
     pub fn enclosing_nonexact_source(&self, span: ByteSpan) -> Option<ByteSpan> {
         self.nonexact_source_spans
@@ -71,21 +85,45 @@ impl BoundTaintSpecs {
             .any(|&s| span_contains(s, span))
     }
 
-    /// Checks whether a specific `Rval` is hit by an `exact: true` source.
-    pub fn exact_sources_for_rval(&self, rv: &Rval, ast_span: ByteSpan) -> Option<&[BoundSource]> {
+    /// Checks whether a specific `Rval` is hit by a bound source.
+    pub fn sources_for_rval(&self, rv: &Rval, ast_span: ByteSpan) -> Option<&[BoundSource]> {
         let key = RvalKey {
             origin_ast: rv.origin_ast,
             span: ast_span,
         };
-        self.exact_rval_sources.get(&key).map(Vec::as_slice)
+        self.rval_sources.get(&key).map(Vec::as_slice)
     }
 
-    /// Checks whether a specific `Rval` is hit by an `exact: true` sanitizer.
-    pub fn is_exact_rval_sanitized(&self, rv: &Rval, ast_span: ByteSpan) -> bool {
-        self.exact_rval_sanitizers.contains(&RvalKey {
+    /// Checks whether a specific `Rval` is hit by a bound sanitizer.
+    pub fn is_rval_sanitized(&self, rv: &Rval, ast_span: ByteSpan) -> bool {
+        self.rval_sanitizers.contains(&RvalKey {
             origin_ast: rv.origin_ast,
             span: ast_span,
         })
+    }
+
+    /// Remaps embedded header [`FileId`]s inside bound sources and sinks to canonical project [`FileId`]s.
+    pub fn remap_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
+        for srcs in self.sources.values_mut() {
+            for s in srcs {
+                s.file = map_file(s.file);
+            }
+        }
+        for srcs in self.rval_sources.values_mut() {
+            for s in srcs {
+                s.file = map_file(s.file);
+            }
+        }
+        for sinks in self.sinks.values_mut() {
+            for k in sinks {
+                k.report_file = map_file(k.report_file);
+            }
+        }
+        for sinks in self.term_sinks.values_mut() {
+            for k in sinks {
+                k.report_file = map_file(k.report_file);
+            }
+        }
     }
 }
 
@@ -123,6 +161,7 @@ struct RvalSite {
     owner: RvalOwner,
     origin_ast: Option<AstNodeId>,
     span: ByteSpan,
+    origin_range: ByteSpan,
 }
 
 #[inline]
@@ -140,6 +179,7 @@ fn collect_rval_sites(
         owner,
         origin_ast: rv.origin_ast,
         span: ast_span_of(ast, rv.origin_ast, rv.origin.range),
+        origin_range: rv.origin.range,
     });
     match &rv.kind {
         RvalKind::Var(_) | RvalKind::Literal => {}
@@ -209,6 +249,20 @@ pub fn bind_taint_specs_with_hints(
     bind_taint_specs_with_ast(cfg, None, specs, rule_id, indirect_sink_hints)
 }
 
+/// Binds `RawSpecMatch`es and indirect function-pointer sink hints against `ast`, then
+/// resolves every bound source/sink/Rval span through `ast`'s `SpanMap` back to original
+/// UTF-8 `(FileId, ByteSpan)` coordinates so `ast` can be dropped immediately before
+/// interprocedural solving (ADR 0004 & ADR 0005).
+pub fn bind_taint_specs_resolved(
+    cfg: &FunctionCfg,
+    ast: &NormalizedAst,
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    indirect_sink_hints: &[IndirectSinkHint],
+) -> BoundTaintSpecs {
+    bind_taint_specs_inner(cfg, Some(ast), specs, rule_id, indirect_sink_hints, true)
+}
+
 /// Binds `RawSpecMatch`es using `ast` node spans when `cfg` carries resolved `OriginSpan`s
 /// (preprocessed C/C++ dual view).
 pub fn bind_taint_specs_with_ast(
@@ -218,8 +272,27 @@ pub fn bind_taint_specs_with_ast(
     rule_id: RuleId,
     indirect_sink_hints: &[IndirectSinkHint],
 ) -> BoundTaintSpecs {
+    bind_taint_specs_inner(cfg, ast, specs, rule_id, indirect_sink_hints, false)
+}
+
+fn bind_taint_specs_inner(
+    cfg: &FunctionCfg,
+    ast: Option<&NormalizedAst>,
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    indirect_sink_hints: &[IndirectSinkHint],
+    resolve_origins: bool,
+) -> BoundTaintSpecs {
     let mut bound = BoundTaintSpecs::default();
     let cfg_span = ast_span_of(ast, cfg.origin_ast, cfg.origin.range);
+    let resolve_span = |sp: ByteSpan| -> (FileId, ByteSpan) {
+        if resolve_origins && let Some(a) = ast {
+            let orig = a.resolve_origin(sp);
+            (orig.file, orig.range)
+        } else {
+            (cfg.origin.file, sp)
+        }
+    };
 
     let mut sites: Vec<InstrSite> = Vec::new();
     let mut rval_sites: Vec<RvalSite> = Vec::new();
@@ -291,35 +364,64 @@ pub fn bind_taint_specs_with_ast(
                     Some(f) => (f.node, f.span),
                     None => (spec.ast_node, spec.match_span),
                 };
+                let (src_file, src_span) = resolve_span(target_span);
                 if spec.exact {
                     if let Some(il_id) = select_exact_instr(&sites, target_ast, target_span) {
                         bound.sources.entry(il_id).or_default().push(BoundSource {
                             rule_id,
-                            span: target_span,
+                            file: src_file,
+                            span: src_span,
                             exact: true,
                         });
                     } else if let Some(rs) = select_exact_rval(&rval_sites, target_ast, target_span)
                     {
+                        let rval_span = if resolve_origins {
+                            rs.origin_range
+                        } else {
+                            rs.span
+                        };
                         bound
-                            .exact_rval_sources
+                            .rval_sources
                             .entry(RvalKey {
                                 origin_ast: rs.origin_ast,
-                                span: rs.span,
+                                span: rval_span,
                             })
                             .or_default()
                             .push(BoundSource {
                                 rule_id,
-                                span: target_span,
+                                file: src_file,
+                                span: src_span,
                                 exact: true,
                             });
                     }
                 } else {
-                    bound.nonexact_source_spans.push(target_span);
+                    if resolve_origins {
+                        for rs in &rval_sites {
+                            if span_contains(target_span, rs.span) {
+                                bound
+                                    .rval_sources
+                                    .entry(RvalKey {
+                                        origin_ast: rs.origin_ast,
+                                        span: rs.origin_range,
+                                    })
+                                    .or_default()
+                                    .push(BoundSource {
+                                        rule_id,
+                                        file: src_file,
+                                        span: src_span,
+                                        exact: false,
+                                    });
+                            }
+                        }
+                    } else {
+                        bound.nonexact_source_spans.push(target_span);
+                    }
                     for site in &sites {
                         if span_contains(target_span, site.span) {
                             bound.sources.entry(site.id).or_default().push(BoundSource {
                                 rule_id,
-                                span: target_span,
+                                file: src_file,
+                                span: src_span,
                                 exact: false,
                             });
                         }
@@ -336,13 +438,29 @@ pub fn bind_taint_specs_with_ast(
                         bound.sanitizers.insert(il_id);
                     } else if let Some(rs) = select_exact_rval(&rval_sites, target_ast, target_span)
                     {
-                        bound.exact_rval_sanitizers.insert(RvalKey {
+                        let rval_span = if resolve_origins {
+                            rs.origin_range
+                        } else {
+                            rs.span
+                        };
+                        bound.rval_sanitizers.insert(RvalKey {
                             origin_ast: rs.origin_ast,
-                            span: rs.span,
+                            span: rval_span,
                         });
                     }
                 } else {
-                    bound.nonexact_sanitizer_spans.push(target_span);
+                    if resolve_origins {
+                        for rs in &rval_sites {
+                            if span_contains(target_span, rs.span) {
+                                bound.rval_sanitizers.insert(RvalKey {
+                                    origin_ast: rs.origin_ast,
+                                    span: rs.origin_range,
+                                });
+                            }
+                        }
+                    } else {
+                        bound.nonexact_sanitizer_spans.push(target_span);
+                    }
                     for site in &sites {
                         if span_contains(target_span, site.span) {
                             bound.sanitizers.insert(site.id);
@@ -352,10 +470,19 @@ pub fn bind_taint_specs_with_ast(
                 }
             }
             TaintClauseKind::Sink => {
+                let (report_file, report_span) = resolve_span(spec.report_span);
+                let focus = spec.focus.map(|f| {
+                    let (_, fspan) = resolve_span(f.span);
+                    FocusTarget {
+                        node: f.node,
+                        span: fspan,
+                    }
+                });
                 let entry = BoundSink {
                     rule_id,
-                    focus: spec.focus,
-                    report_span: spec.report_span,
+                    focus,
+                    report_file,
+                    report_span,
                     exact: spec.exact,
                 };
                 if spec.exact {
@@ -452,23 +579,27 @@ pub fn bind_taint_specs_with_ast(
                     if matched_target.is_none() {
                         continue;
                     }
-                    let (focus, report_span) = if let Some(idx) = hint.focus_arg_index {
+                    let (focus, report_file, report_span) = if let Some(idx) = hint.focus_arg_index
+                    {
                         if let Some(arg) = args.get(idx) {
                             let arg_span = ast_span_of(ast, arg.origin_ast, arg.origin.range);
+                            let (rfile, rspan) = resolve_span(arg_span);
                             let ft = FocusTarget {
                                 node: arg.origin_ast.unwrap_or(AstNodeId(0)),
-                                span: arg_span,
+                                span: rspan,
                             };
-                            (Some(ft), arg_span)
+                            (Some(ft), rfile, rspan)
                         } else {
                             continue;
                         }
                     } else {
-                        (None, call_ast_span)
+                        let (rfile, rspan) = resolve_span(call_ast_span);
+                        (None, rfile, rspan)
                     };
                     bound.sinks.entry(instr.id).or_default().push(BoundSink {
                         rule_id,
                         focus,
+                        report_file,
                         report_span,
                         exact: hint.exact,
                     });
