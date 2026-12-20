@@ -345,11 +345,12 @@ struct WatchClassifier {
     rule_files: BTreeSet<PathBuf>,
     rule_dirs: Vec<PathBuf>,
     explicit_compile_commands: Option<PathBuf>,
+    external_include_dirs: Vec<PathBuf>,
     output_file: Option<(PathBuf, String)>,
 }
 
 impl WatchClassifier {
-    fn new(config: &WatchConfig) -> Self {
+    fn new(config: &WatchConfig, probe_root: &Path) -> Self {
         let mut rule_files = BTreeSet::new();
         let mut rule_dirs = Vec::new();
         for p in &config.rules {
@@ -365,6 +366,25 @@ impl WatchClassifier {
             .compile_commands
             .as_ref()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+        let external_include_dirs = config
+            .scan
+            .include_dirs
+            .iter()
+            .filter_map(|inc| {
+                let resolved = if inc.is_absolute() {
+                    inc.clone()
+                } else {
+                    let rc = probe_root.join(inc);
+                    if rc.exists() { rc } else { inc.clone() }
+                };
+                let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
+                if canon.starts_with(probe_root) {
+                    None
+                } else {
+                    Some(canon)
+                }
+            })
+            .collect();
         let output_file = config.scan.output.as_ref().map(|p| {
             let abs = if p.is_absolute() {
                 p.clone()
@@ -388,8 +408,19 @@ impl WatchClassifier {
             rule_files,
             rule_dirs,
             explicit_compile_commands,
+            external_include_dirs,
             output_file,
         }
+    }
+
+    fn is_external_include_path(&self, path: &Path) -> bool {
+        if self.external_include_dirs.is_empty() {
+            return false;
+        }
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.external_include_dirs
+            .iter()
+            .any(|dir| canon.starts_with(dir))
     }
 
     fn is_self_output(&self, path: &Path) -> bool {
@@ -458,6 +489,21 @@ fn collect_watch_roots(config: &WatchConfig, probe_root: &Path) -> Vec<PathBuf> 
     }
     if let Some(ref cc) = config.scan.compile_commands {
         roots.insert(cc.clone());
+    }
+    for inc in &config.scan.include_dirs {
+        let resolved = if inc.is_absolute() {
+            inc.clone()
+        } else {
+            let root_candidate = probe_root.join(inc);
+            if root_candidate.exists() {
+                root_candidate
+            } else {
+                inc.clone()
+            }
+        };
+        if resolved.exists() {
+            roots.insert(resolved);
+        }
     }
     // Watch any ancestor `.gitignore`/`.octoscannerignore` files discovered via `parents(true)`.
     for anc in probe_root.ancestors() {
@@ -790,6 +836,7 @@ struct PendingBatch {
     changed_labels: BTreeSet<String>,
     rules_dirty: bool,
     ignore_dirty: bool,
+    external_include_dirty: bool,
     metadata_paths: BTreeSet<PathBuf>,
     overflow: bool,
 }
@@ -801,6 +848,7 @@ impl PendingBatch {
             changed_labels: BTreeSet::new(),
             rules_dirty: false,
             ignore_dirty: false,
+            external_include_dirty: false,
             metadata_paths: BTreeSet::new(),
             overflow: false,
         }
@@ -810,6 +858,7 @@ impl PendingBatch {
         self.source_events.is_empty()
             && !self.rules_dirty
             && !self.ignore_dirty
+            && !self.external_include_dirty
             && self.metadata_paths.is_empty()
             && !self.overflow
     }
@@ -949,9 +998,18 @@ impl PendingBatch {
             return;
         }
         let Some(rel) = fs_source.rel_for_abs(path) else {
+            if classifier.is_external_include_path(path) {
+                self.external_include_dirty = true;
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "include".to_string());
+                self.changed_labels.insert(name);
+            }
             return;
         };
-        if language_for_path(Path::new(&rel)).is_none() {
+        let is_pyproject = path.file_name().and_then(|s| s.to_str()) == Some("pyproject.toml");
+        if !is_pyproject && language_for_path(Path::new(&rel)).is_none() {
             return;
         }
         match kind {
@@ -1111,7 +1169,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         Duration::from_millis(200),
         Arc::clone(&cancel),
     );
-    let classifier = WatchClassifier::new(&config);
+    let classifier = WatchClassifier::new(&config, &probe_root);
 
     // Emit initial cycle (cycle 0).
     let mut cycle = 0usize;
@@ -1210,10 +1268,19 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             latest_result = Some(engine.apply_events(&events_to_apply, &fs_source));
         }
 
-        // 3. On valid metadata changes, force re-analysis for the affected languages so
-        // unchanged source digests do not short-circuit metadata reload.
-        if metadata_valid && !metadata_langs.is_empty() {
-            let langs: Vec<LanguageId> = metadata_langs.into_iter().collect();
+        // 3. On valid metadata changes (or external `-I` header edits), force re-analysis for
+        // the affected languages so unchanged source digests do not short-circuit reload.
+        let mut invalidate_langs: BTreeSet<LanguageId> = if metadata_valid {
+            metadata_langs
+        } else {
+            BTreeSet::new()
+        };
+        if batch.external_include_dirty {
+            invalidate_langs.insert(LanguageId::C);
+            invalidate_langs.insert(LanguageId::Cpp);
+        }
+        if !invalidate_langs.is_empty() {
+            let langs: Vec<LanguageId> = invalidate_langs.into_iter().collect();
             latest_result = Some(engine.invalidate_metadata(&langs, &fs_source));
         }
 

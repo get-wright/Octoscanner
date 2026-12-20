@@ -13,17 +13,20 @@
 //!    `SIGTERM` cancellation without truncated JSON/SARIF output.
 
 use octo_cli::engine::{
-    CacheConfig, EngineConfig, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine, WorkspaceSource,
+    CacheConfig, EngineConfig, FileWatchAdapter, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine,
+    WorkspaceSource,
 };
 use octo_core::{ExitCode, ScanReport, render_json};
 use octo_match::RuleSource;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -333,6 +336,7 @@ rules:
         "def transform(v):\n    return v\n",
     );
     let r2 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r2.report.findings.len(), 1);
     assert_mem_eq_cold(
         "py-shadow",
         &r2.report,
@@ -345,6 +349,7 @@ rules:
     // Atomic rename away and back.
     adapter.rename("app/helper.py", "app/helper_bak.py");
     let r3 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r3.report.findings.len(), 1);
     assert_mem_eq_cold(
         "py-rename-away",
         &r3.report,
@@ -357,6 +362,7 @@ rules:
     adapter.delete("app/helper/__init__.py");
     adapter.rename("app/helper_bak.py", "app/helper.py");
     let r4 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r4.report.findings.len(), 0);
     assert_mem_eq_cold(
         "py-restore",
         &r4.report,
@@ -470,6 +476,7 @@ rules:
         "module example.com/other\ngo 1.24\nreplace example.com/app => ./\n",
     );
     let r4 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r4.report.findings.len(), 1);
     assert_mem_eq_cold(
         "go-mod-replace",
         &r4.report,
@@ -486,6 +493,7 @@ rules:
         "package runner\n\nimport \"os/exec\"\n\ntype AltRunner struct{}\n\nfunc (AltRunner) Run(cmd string) {\n    _ = exec.Command(\"echo\", cmd).Run()\n}\n",
     );
     let r5 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r5.report.findings.len(), 1);
     assert_mem_eq_cold(
         "go-add-impl",
         &r5.report,
@@ -557,6 +565,14 @@ rules:
     let mut engine = WorkspaceEngine::initialize(cfg, &sources, &disk).unwrap();
     let r0 = engine.last_result().clone();
     assert_eq!(r0.report.findings.len(), 1);
+    assert!(
+        r0.stats.cache_evictions > 0,
+        "expected forced eviction on C init"
+    );
+    assert_eq!(
+        r0.stats.cache_entries, 0,
+        "expected 0 retained entries at max_bytes=0"
+    );
     assert_disk_eq_cold("c-init", &r0.report, r0.exit_code, dir.path(), rules, &[]);
 
     // 1. Edit `#include`d header `#define` to sanitize -> finding disappears.
@@ -692,11 +708,11 @@ rules:
     let dir = TempDir::new("cpp_watch_eq");
     dir.write(
         "runner.hpp",
-        "#define RUN_CMD(c) system(c)\nclass Runner {\npublic:\n    void exec(const char *c) { RUN_CMD(c); }\n};\n",
+        "#define RUN_CMD(c) system(c)\ntemplate <typename T>\nclass Runner {\npublic:\n    void exec(T c) { RUN_CMD(c); }\n};\n",
     );
     dir.write(
         "main.cpp",
-        "#include <cstdlib>\n#include \"runner.hpp\"\nint main() {\n    const char *s = getenv(\"CMD\");\n#ifdef SAFE_BUILD\n    s = sanitize(s);\n#endif\n    Runner r;\n    r.exec(s);\n    return 0;\n}\n",
+        "#include <cstdlib>\n#include \"runner.hpp\"\nint main() {\n    const char *s = getenv(\"CMD\");\n#ifdef SAFE_BUILD\n    s = sanitize(s);\n#endif\n    Runner<const char *> r;\n    r.exec(s);\n    return 0;\n}\n",
     );
     let cc_vuln = serde_json::json!([
         {
@@ -717,12 +733,20 @@ rules:
     let mut engine = WorkspaceEngine::initialize(cfg, &sources, &disk).unwrap();
     let r0 = engine.last_result().clone();
     assert_eq!(r0.report.findings.len(), 1);
+    assert!(
+        r0.stats.cache_evictions > 0,
+        "expected forced eviction on C++ init"
+    );
+    assert_eq!(
+        r0.stats.cache_entries, 0,
+        "expected 0 retained entries at max_bytes=0"
+    );
     assert_disk_eq_cold("cpp-init", &r0.report, r0.exit_code, dir.path(), rules, &[]);
 
     // 1. Edit header `#define` to sanitize -> finding disappears.
     dir.write(
         "runner.hpp",
-        "#define RUN_CMD(c) system(sanitize(c))\nclass Runner {\npublic:\n    void exec(const char *c) { RUN_CMD(c); }\n};\n",
+        "#define RUN_CMD(c) system(sanitize(c))\ntemplate <typename T>\nclass Runner {\npublic:\n    void exec(T c) { RUN_CMD(c); }\n};\n",
     );
     let r1 = engine.apply_events(&[WatchEvent::Modified("runner.hpp".to_string())], &disk);
     assert_eq!(r1.report.findings.len(), 0);
@@ -738,7 +762,7 @@ rules:
     // Restore unsafe header.
     dir.write(
         "runner.hpp",
-        "#define RUN_CMD(c) system(c)\nclass Runner {\npublic:\n    void exec(const char *c) { RUN_CMD(c); }\n};\n",
+        "#define RUN_CMD(c) system(c)\ntemplate <typename T>\nclass Runner {\npublic:\n    void exec(T c) { RUN_CMD(c); }\n};\n",
     );
     let r2 = engine.apply_events(&[WatchEvent::Modified("runner.hpp".to_string())], &disk);
     assert_eq!(r2.report.findings.len(), 1);
@@ -1134,8 +1158,11 @@ rules:
     // Exit 1: finding present (takes precedence over degradation).
     dir.write("finding/a.py", "eval(x)\n");
     dir.write("finding/broken.c", "int f( {\n"); // SyntaxParseError
-    let (code, _, _) = run_cli_raw(&rules, &dir.path().join("finding"), "json", &[]);
+    let (code, finding_out, _) = run_cli_raw(&rules, &dir.path().join("finding"), "json", &[]);
     assert_eq!(code, 1);
+    let finding_val = parse_json(&finding_out);
+    assert_eq!(finding_val["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(finding_val["completeness"]["has_degradation"], true);
 
     // Exit 2: invalid rule fails closed.
     dir.write(
@@ -1197,10 +1224,346 @@ rules:
     assert_eq!(code_strict, 3);
 }
 
+// =============================================================================
+// 4. Regression tests: floating FileId stability, ShadowWorkspaceDir, Overflow,
+//    and end-to-end `octoscanner watch` CLI parity for Go, C, and C++
+// =============================================================================
+
+#[test]
+fn cached_c_header_diagnostics_survive_midwatch_python_and_go_additions() {
+    let rules = r#"
+rules:
+  - id: py-eval
+    languages: [python]
+    mode: search
+    severity: ERROR
+    message: eval
+    pattern: eval($X)
+  - id: go-exec
+    languages: [go]
+    mode: search
+    severity: ERROR
+    message: exec
+    pattern: exec.Command(...)
+  - id: c-cmdi
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: C command injection
+    pattern-sources: [{ pattern: getenv($K) }]
+    pattern-sinks:
+      - patterns:
+          - pattern: system($CMD)
+          - focus-metavariable: $CMD
+"#;
+    let sources = [RuleSource {
+        file: "rules.yaml",
+        content: rules,
+    }];
+    let dir = TempDir::new("fileid_shift");
+    dir.write(
+        "inc/hdr.h",
+        "#include \"does_not_exist.h\"\nvoid run_h(const char *x);\n",
+    );
+    dir.write(
+        "main.c",
+        "#include <stdlib.h>\n#include \"inc/hdr.h\"\nint main(void) { system(getenv(\"A\")); return 0; }\n",
+    );
+    dir.write("compile_flags.txt", "-I.\n");
+
+    let disk = DiskSource::new(dir.path());
+    let mut engine = WorkspaceEngine::initialize(
+        EngineConfig {
+            jobs: 1,
+            ..Default::default()
+        },
+        &sources,
+        &disk,
+    )
+    .unwrap();
+    let r0 = engine.last_result().clone();
+    assert_eq!(r0.report.findings.len(), 1);
+    assert_disk_eq_cold(
+        "shift-init",
+        &r0.report,
+        r0.exit_code,
+        dir.path(),
+        rules,
+        &[],
+    );
+
+    // Add Python AND Go files mid-watch (shifts next_file_id without touching C/headers).
+    dir.write("added.py", "eval('1')\n");
+    dir.write(
+        "added.go",
+        "package main\nimport \"os/exec\"\nfunc f() { _ = exec.Command(\"ls\") }\n",
+    );
+    let r1 = engine.apply_events(
+        &[
+            WatchEvent::Created("added.py".to_string()),
+            WatchEvent::Created("added.go".to_string()),
+        ],
+        &disk,
+    );
+    assert_eq!(r1.report.findings.len(), 3);
+    assert_disk_eq_cold(
+        "shift-after-py-go",
+        &r1.report,
+        r1.exit_code,
+        dir.path(),
+        rules,
+        &[],
+    );
+}
+
+#[test]
+fn in_memory_c_header_shadow_dir_and_overflow_reload() {
+    let rules = r#"
+rules:
+  - id: c-cmdi
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: C command injection
+    pattern-sources: [{ pattern: getenv($K) }]
+    pattern-sinks:
+      - patterns:
+          - pattern: system($CMD)
+          - focus-metavariable: $CMD
+"#;
+    let sources = [RuleSource {
+        file: "rules.yaml",
+        content: rules,
+    }];
+    // Pure InMemoryWatchAdapter exercises ShadowWorkspaceDir for C header preprocessing.
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("sink.h", "#define DO_IT(x) system(x)\n"),
+        (
+            "main.c",
+            "#include <stdlib.h>\n#include \"sink.h\"\nint main(void) { DO_IT(getenv(\"X\")); return 0; }\n",
+        ),
+        ("compile_flags.txt", "-I.\n"),
+    ]);
+    let mut engine = WorkspaceEngine::initialize(
+        EngineConfig {
+            jobs: 1,
+            ..Default::default()
+        },
+        &sources,
+        &adapter,
+    )
+    .unwrap();
+    let r0 = engine.last_result().clone();
+    assert_eq!(r0.report.findings.len(), 1);
+    assert_mem_eq_cold(
+        "shadow-init",
+        &r0.report,
+        r0.exit_code,
+        &adapter,
+        rules,
+        &[],
+    );
+
+    // Silently mutate header + compile_flags.txt behind the scenes, then deliver only Overflow.
+    adapter.write("sink.h", "#define DO_IT(x) ((void)(x))\n");
+    adapter.write("compile_flags.txt", "-I.\n-DSAFE=1\n");
+    let _ = adapter.drain_events();
+    adapter.push_overflow();
+    let r1 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r1.report.findings.len(), 0);
+    assert_mem_eq_cold(
+        "shadow-overflow-reload",
+        &r1.report,
+        r1.exit_code,
+        &adapter,
+        rules,
+        &[],
+    );
+}
+
+struct WatchProc {
+    child: Child,
+    rx: mpsc::Receiver<String>,
+}
+
+impl WatchProc {
+    fn spawn(rules: &Path, target: &Path, format: &str, extra_args: &[&str]) -> Self {
+        let mut child = Command::new(bin())
+            .args(["watch", "--rules"])
+            .arg(rules)
+            .args(["--format", format, "--debounce-ms", "50"])
+            .args(extra_args)
+            .arg(target)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn octoscanner watch");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if !line.trim().is_empty() && tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, rx }
+    }
+
+    fn next_json(&mut self, timeout: Duration) -> Value {
+        match self.rx.recv_timeout(timeout) {
+            Ok(line) => serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("invalid watch NDJSON line: {e}\nline={line}")),
+            Err(err) => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("timed out waiting for watch cycle: {err}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn terminate_and_wait(mut self, sig: &str) -> (std::process::ExitStatus, Vec<String>) {
+        let pid = self.child.id();
+        let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if self.child.try_wait().unwrap().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            panic!("watch process did not exit promptly after {sig}");
+        }
+        let status = self.child.wait().unwrap();
+        let mut rest = Vec::new();
+        while let Ok(line) = self.rx.try_recv() {
+            rest.push(line);
+        }
+        (status, rest)
+    }
+}
+
+#[test]
+fn watch_cli_end_to_end_go_c_cpp_parity_with_cold_scan() {
+    let dir = TempDir::new("watch_cli_4lang");
+    let rules_yaml = r#"
+rules:
+  - id: go-cmdi
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Go command injection
+    pattern-sources: [{ pattern: $REQ.URL.Query().Get(...) }]
+    pattern-sinks: [{ pattern: exec.Command(...) }]
+  - id: c-cmdi
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: C command injection
+    pattern-sources: [{ pattern: getenv($K) }]
+    pattern-sanitizers: [{ pattern: sanitize($X) }]
+    pattern-sinks:
+      - patterns:
+          - pattern: system($CMD)
+          - focus-metavariable: $CMD
+  - id: cpp-cmdi
+    languages: [cpp]
+    mode: taint
+    severity: ERROR
+    message: C++ command injection
+    pattern-sources: [{ pattern: getenv($K) }]
+    pattern-sanitizers: [{ pattern: sanitize($X) }]
+    pattern-sinks:
+      - patterns:
+          - pattern: system($CMD)
+          - focus-metavariable: $CMD
+"#;
+    let rules_path = dir.path().join("rules.yaml");
+    fs::write(&rules_path, rules_yaml).unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    dir.write("src/go.mod", "module example.com/w\ngo 1.24\n");
+    dir.write(
+        "src/app.go",
+        "//go:build linux\npackage main\nimport (\"net/http\"; \"os/exec\")\nfunc h(r *http.Request) { _ = exec.Command(r.URL.Query().Get(\"c\")) }\n",
+    );
+    dir.write("src/c_hdr.h", "#define RUN_C(x) system(x)\n");
+    dir.write(
+        "src/app.c",
+        "#include <stdlib.h>\n#include \"c_hdr.h\"\nint main(void) {\n#ifdef SAFE_C\n    return 0;\n#else\n    RUN_C(getenv(\"X\"));\n    return 0;\n#endif\n}\n",
+    );
+    dir.write("src/cpp_hdr.hpp", "#define RUN_CPP(x) system(x)\n");
+    dir.write(
+        "src/app.cpp",
+        "#include <cstdlib>\n#include \"cpp_hdr.hpp\"\nint f() {\n#ifdef SAFE_CPP\n    return 0;\n#else\n    RUN_CPP(getenv(\"X\"));\n    return 0;\n#endif\n}\n",
+    );
+    let cc_vuln = serde_json::json!([
+        {"directory": &src, "file": "app.c", "arguments": ["cc", "-c", "app.c"]},
+        {"directory": &src, "file": "app.cpp", "arguments": ["c++", "-c", "app.cpp"]}
+    ])
+    .to_string();
+    dir.write("src/compile_commands.json", &cc_vuln);
+
+    let mut proc = WatchProc::spawn(
+        &rules_path,
+        &src,
+        "json",
+        &["--goos", "linux", "--goarch", "amd64"],
+    );
+    let t = Duration::from_secs(10);
+
+    // Cycle 0: all 3 languages vulnerable.
+    let c0 = proc.next_json(t);
+    assert_eq!(c0["findings"].as_array().unwrap().len(), 3);
+    let (_, cold0, _) = cold_scan_dir(&src, rules_yaml, &["--goos", "linux", "--goarch", "amd64"]);
+    assert_eq!(c0, parse_json(&cold0));
+
+    // Edit Go build tag to windows -> Go finding disappears.
+    dir.write(
+        "src/app.go",
+        "//go:build windows\npackage main\nimport (\"net/http\"; \"os/exec\")\nfunc h(r *http.Request) { _ = exec.Command(r.URL.Query().Get(\"c\")) }\n",
+    );
+    let c1 = proc.next_json(t);
+    assert_eq!(c1["findings"].as_array().unwrap().len(), 2);
+    let (_, cold1, _) = cold_scan_dir(&src, rules_yaml, &["--goos", "linux", "--goarch", "amd64"]);
+    assert_eq!(c1, parse_json(&cold1));
+
+    // Edit C header macro to sanitize -> C finding disappears.
+    dir.write("src/c_hdr.h", "#define RUN_C(x) system(sanitize(x))\n");
+    let c2 = proc.next_json(t);
+    assert_eq!(c2["findings"].as_array().unwrap().len(), 1);
+    let (_, cold2, _) = cold_scan_dir(&src, rules_yaml, &["--goos", "linux", "--goarch", "amd64"]);
+    assert_eq!(c2, parse_json(&cold2));
+
+    // Edit compile_commands.json to define SAFE_CPP=1 -> C++ finding disappears.
+    let cc_safe = serde_json::json!([
+        {"directory": &src, "file": "app.c", "arguments": ["cc", "-c", "app.c"]},
+        {"directory": &src, "file": "app.cpp", "arguments": ["c++", "-DSAFE_CPP=1", "-c", "app.cpp"]}
+    ])
+    .to_string();
+    dir.write("src/compile_commands.json", &cc_safe);
+    let c3 = proc.next_json(t);
+    assert_eq!(c3["findings"].as_array().unwrap().len(), 0);
+    let (_, cold3, _) = cold_scan_dir(&src, rules_yaml, &["--goos", "linux", "--goarch", "amd64"]);
+    assert_eq!(c3, parse_json(&cold3));
+
+    #[cfg(unix)]
+    {
+        let _ = proc.terminate_and_wait("-TERM");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = proc.child.kill();
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn sigterm_cancellation_produces_no_truncated_json_or_sarif() {
-    let dir = TempDir::new("sigterm");
+fn sigterm_and_sigint_cancellation_no_truncated_output_or_tmp_leftovers() {
+    let dir = TempDir::new("sig_cancel");
     dir.write(
         "rules.yaml",
         r#"
@@ -1214,48 +1577,54 @@ rules:
 "#,
     );
     dir.write("src/a.py", "def f():\n    return eval('1')\n");
+    let rules = dir.path().join("rules.yaml");
+    let src = dir.path().join("src");
 
-    for fmt in ["json", "sarif"] {
-        let mut child = Command::new(bin())
-            .args(["watch", "--rules"])
-            .arg(dir.path().join("rules.yaml"))
-            .args(["--format", fmt, "--debounce-ms", "50"])
-            .arg(dir.path().join("src"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        // Wait briefly for initial NDJSON line, then send SIGTERM.
-        std::thread::sleep(Duration::from_millis(250));
-        let pid = child.id();
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let output = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(
-            !stdout.trim().is_empty(),
-            "expected at least cycle 0 for {fmt}"
-        );
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let parsed: Value = serde_json::from_str(trimmed).unwrap_or_else(|e| {
-                panic!("truncated {fmt} line on SIGTERM: {e}\nline: {trimmed}")
-            });
+    for sig in ["-TERM", "-INT"] {
+        for fmt in ["json", "sarif"] {
+            let mut proc = WatchProc::spawn(&rules, &src, fmt, &[]);
+            let cycle0 = proc.next_json(Duration::from_secs(10));
             if fmt == "json" {
-                assert_eq!(parsed["schema_version"], "1.0");
+                assert_eq!(cycle0["schema_version"], "1.0");
             } else {
-                assert_eq!(parsed["version"], "2.1.0");
+                assert_eq!(cycle0["version"], "2.1.0");
+            }
+            let (status, trailing) = proc.terminate_and_wait(sig);
+            assert!(
+                status.code() == Some(130) || !status.success(),
+                "expected signal/130 exit after {sig}, got {status:?}"
+            );
+            for line in trailing {
+                let parsed: Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("truncated {fmt} line on {sig}: {e}\nline: {line}"));
+                if fmt == "json" {
+                    assert_eq!(parsed["schema_version"], "1.0");
+                } else {
+                    assert_eq!(parsed["version"], "2.1.0");
+                }
             }
         }
     }
+
+    // Verify atomic `--output` writes cleanly and leaves zero `.octoscanner-*.tmp` files.
+    let out_dir = TempDir::new("sig_out");
+    let out_file = out_dir.path().join("report.sarif");
+    let (code, _, stderr) = run_cli_raw(
+        &rules,
+        &src,
+        "sarif",
+        &["--output", out_file.to_str().unwrap()],
+    );
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let sarif: Value = serde_json::from_slice(&fs::read(&out_file).unwrap()).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    let leftovers: Vec<_> = fs::read_dir(out_dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".octoscanner-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "found leftover atomic temp files: {leftovers:?}"
+    );
 }
