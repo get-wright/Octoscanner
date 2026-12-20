@@ -1,3 +1,4 @@
+use crate::compiled_plan::CompiledPlan;
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
     ExactnessDefaults, LanguageId, ParsedPattern, PatternLanguageHost, RuleConfigError,
@@ -41,8 +42,9 @@ pub struct CompiledRuleMeta {
 pub struct CompiledRuleSet {
     meta: Vec<CompiledRuleMeta>,
     active_languages: Vec<LanguageId>,
-    #[allow(dead_code)]
+    #[cfg(feature = "naive-reference")]
     compiled_rules: Vec<CompiledRule>,
+    plan: CompiledPlan,
 }
 
 impl CompiledRuleSet {
@@ -61,8 +63,13 @@ impl CompiledRuleSet {
         &self.active_languages
     }
 
+    #[cfg(feature = "naive-reference")]
     pub(crate) fn compiled_rules(&self) -> &[CompiledRule] {
         &self.compiled_rules
+    }
+
+    pub(crate) fn plan(&self) -> &CompiledPlan {
+        &self.plan
     }
 }
 
@@ -274,10 +281,14 @@ pub fn compile_rules(
         return Err(errors);
     }
 
+    let plan = CompiledPlan::build(&compiled_rules);
+
     Ok(CompiledRuleSet {
         meta,
         active_languages: lang_set.into_iter().collect(),
+        #[cfg(feature = "naive-reference")]
         compiled_rules,
+        plan,
     })
 }
 

@@ -22,5 +22,6 @@ rustc-hash.workspace = true
 ctrlc.workspace = true
 
 [dev-dependencies]
+octo-match = { workspace = true, features = ["naive-reference"] }
 serde.workspace = true
 serde_json.workspace = true
