@@ -8,33 +8,32 @@
 //! watching plugs in behind [`FileWatchAdapter`] (Ticket 08 / `#9`).
 
 use crate::scan::{
-    build_glob_set, classify_excluded_dir, collapsed_snippet, is_default_excluded_file,
-    language_for_path, normalize_slashes, read_bounded_utf8, record_incomplete,
-    resolve_explicit_python_roots,
+    build_glob_set, classify_excluded_dir, hydrate_trace_snippets, is_default_excluded_file,
+    language_for_path, local_taint_finding_to_raw, normalize_slashes, record_incomplete,
 };
 use octo_core::{
     ByteSpan, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode, IncompleteCollector,
     IncompleteSiteKey, LanguageId, PathExistenceProbe, ProgramModel, RawFinding, RawSpecMatch,
     RawTraceStep, ReportHeader, RuleConfigError, RuleDescriptor, RuleId, RuleMode, ScanReport,
-    TraceStepKind, build_scan_report, classify_exit_code,
+    build_scan_report, classify_exit_code,
 };
 use octo_lang::{
-    FileExportSummary, FileIndexSummary, FsPathProbe, LanguageRegistry, ParseLimits, ProgramIndex,
-    PythonIndexConfig, extract_file_index_summary, lower_file_to_cfgs, normalize_rel_path,
-    parse_and_lower_file_with_limits, refresh_file_spans_in_model,
+    FileIndexSummary, LanguageRegistry, ParseLimits, PythonIndexConfig, PythonIndexState,
+    build_program_model_with_state, extract_file_index_summary, lower_file_to_cfgs,
+    normalize_rel_path, parse_and_lower_file_with_limits,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
     match_file_with_control,
 };
 use octo_taint::{
-    FileSpanMap, IncrementalRuleCache, LibraryModelCatalog, TaintLimits, analyze_local_taint,
-    solve_taint_rule_incremental,
+    FileSpanMap, IncrementalRuleCache, IncrementalSolveInput, LibraryModelCatalog, TaintLimits,
+    analyze_local_taint, solve_taint_rule_incremental,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 // =============================================================================
@@ -142,35 +141,11 @@ impl InMemoryWatchAdapter {
     pub fn files(&self) -> &BTreeMap<String, Arc<str>> {
         &self.files
     }
-
-    /// Builds a [`PathExistenceProbe`] backed by the current in-memory file map.
-    pub fn as_probe(&self) -> InMemoryPathProbe<'_> {
-        InMemoryPathProbe { files: &self.files }
-    }
 }
 
 impl FileWatchAdapter for InMemoryWatchAdapter {
     fn drain_events(&mut self) -> Vec<WatchEvent> {
         self.queue.drain(..).collect()
-    }
-}
-
-/// In-memory [`PathExistenceProbe`] backed by a file map.
-pub struct InMemoryPathProbe<'a> {
-    files: &'a BTreeMap<String, Arc<str>>,
-}
-
-impl PathExistenceProbe for InMemoryPathProbe<'_> {
-    fn exists(&mut self, path: &str) -> bool {
-        let norm = normalize_rel_path(path);
-        if norm.is_empty() {
-            return true;
-        }
-        if self.files.contains_key(&norm) {
-            return true;
-        }
-        let prefix = format!("{norm}/");
-        self.files.keys().any(|k| k.starts_with(&prefix))
     }
 }
 
@@ -213,70 +188,6 @@ impl WorkspaceSource for InMemoryWatchAdapter {
         }
         let prefix = format!("{norm}/");
         self.files.keys().any(|k| k.starts_with(&prefix))
-    }
-}
-
-/// Filesystem-backed [`WorkspaceSource`] rooted at a repository directory.
-#[derive(Clone, Debug)]
-pub struct FsWorkspaceSource {
-    root: PathBuf,
-}
-
-impl FsWorkspaceSource {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn full_path(&self, rel_path: &str) -> PathBuf {
-        let mut full = self.root.clone();
-        for seg in rel_path.split('/') {
-            if !seg.is_empty() && seg != "." {
-                full.push(seg);
-            }
-        }
-        full
-    }
-}
-
-impl WorkspaceSource for FsWorkspaceSource {
-    fn read_file(&self, rel_path: &str, max_bytes: u64) -> Result<Option<Arc<str>>, String> {
-        let full = self.full_path(rel_path);
-        read_bounded_utf8(&full, max_bytes)
-            .map(|opt| opt.map(Arc::from))
-            .map_err(|err| format!("failed to read `{rel_path}`: {err}"))
-    }
-
-    fn list_files(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let builder = ignore::WalkBuilder::new(&self.root)
-            .standard_filters(false)
-            .hidden(false)
-            .ignore(false)
-            .parents(true)
-            .add_custom_ignore_filename(".octoscannerignore")
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .require_git(false)
-            .build();
-        for entry in builder.flatten() {
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            if let Ok(rel) = entry.path().strip_prefix(&self.root) {
-                out.push(normalize_slashes(rel));
-            }
-        }
-        out.sort();
-        out
-    }
-
-    fn path_exists(&self, rel_path: &str) -> bool {
-        FsPathProbe::new(self.root.clone()).exists(rel_path)
     }
 }
 
@@ -427,17 +338,32 @@ impl<K: Ord + Clone + Eq + std::hash::Hash, V> ByteLruCache<K, V> {
     fn len(&self) -> usize {
         self.map.len()
     }
+
+    /// Mutates cached values in place and adjusts tracked byte estimates via `size_fn`.
+    fn mutate_values(&mut self, mut f: impl FnMut(&mut V) -> Option<usize>) {
+        for entry in self.map.values_mut() {
+            if let Some(new_bytes) = f(&mut entry.value) {
+                self.cur_bytes = self
+                    .cur_bytes
+                    .saturating_sub(entry.bytes)
+                    .saturating_add(new_bytes);
+                entry.bytes = new_bytes;
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 enum ArtifactKey {
     Text(FileId),
     Cfgs(FileId),
+    RawSpecs(FileId),
 }
 
 enum CachedArtifact {
     Text(Arc<str>),
     Cfgs(Arc<FileCfgs>),
+    RawSpecs(Arc<BTreeMap<String, Vec<RawSpecMatch>>>),
 }
 
 fn estimate_cfgs_bytes(cfgs: &FileCfgs) -> usize {
@@ -447,6 +373,14 @@ fn estimate_cfgs_bytes(cfgs: &FileCfgs) -> usize {
         for bb in &cfg.blocks {
             bytes += 64 + bb.instrs.len() * 96;
         }
+    }
+    bytes
+}
+
+fn estimate_raw_specs_bytes(specs: &BTreeMap<String, Vec<RawSpecMatch>>) -> usize {
+    let mut bytes = 64;
+    for (k, v) in specs {
+        bytes += 48 + k.len() + v.len() * std::mem::size_of::<RawSpecMatch>();
     }
     bytes
 }
@@ -529,7 +463,6 @@ pub struct RevisionResult {
     pub report: ScanReport,
     pub exit_code: ExitCode,
     pub stats: EngineStats,
-    pub diagnostics: Vec<String>,
 }
 
 /// Structured error returned when a mid-watch rule or metadata edit fails validation.
@@ -580,17 +513,44 @@ struct FileRecord {
     match_incomplete: Vec<IncompleteSiteKey>,
     /// Per-rule structural matches keyed by stable rule name.
     structural_matches: BTreeMap<String, Vec<StructuralMatch>>,
-    /// Per-rule raw taint specs keyed by stable rule name.
-    raw_specs: BTreeMap<String, Vec<RawSpecMatch>>,
     /// Lightweight per-file Python index summary (kept resident for incremental `ProgramIndex`).
     py_summary: Option<FileIndexSummary>,
-    /// Zero-offset export summary for Early Cutoff #1 (ADR 0005).
-    export_summary: Option<FileExportSummary>,
     /// Per-file span table for Early Cutoff #2 span materialization (ADR 0005).
     span_map: Option<FileSpanMap>,
     /// Cached local taint results for non-Python files (e.g. Go) keyed by rule name.
     local_taint_findings: Vec<RawFinding>,
     local_taint_incomplete: Vec<IncompleteSiteKey>,
+}
+
+struct ParsedFileUpdate {
+    fid: FileId,
+    digest: ContentDigest,
+    text: Arc<str>,
+    parse_incomplete: Vec<IncompleteSiteKey>,
+    match_incomplete: Vec<IncompleteSiteKey>,
+    structural_matches: BTreeMap<String, Vec<StructuralMatch>>,
+    raw_specs: Option<Arc<BTreeMap<String, Vec<RawSpecMatch>>>>,
+    py_summary: Option<FileIndexSummary>,
+    span_map: Option<FileSpanMap>,
+    cfgs: Option<Arc<FileCfgs>>,
+    local_taint_findings: Vec<RawFinding>,
+    local_taint_incomplete: Vec<IncompleteSiteKey>,
+}
+
+fn remap_incomplete_sites(
+    sites: &mut Vec<IncompleteSiteKey>,
+    old_to_new: &FxHashMap<RuleId, RuleId>,
+) {
+    sites.retain_mut(|inc| match inc.rule {
+        None => true,
+        Some(old_id) => match old_to_new.get(&old_id) {
+            Some(&new_id) => {
+                inc.rule = Some(new_id);
+                true
+            }
+            None => false,
+        },
+    });
 }
 
 // =============================================================================
@@ -613,6 +573,7 @@ pub struct WorkspaceEngine {
     skipped_paths: BTreeSet<String>,
     artifacts: ByteLruCache<ArtifactKey, CachedArtifact>,
     program_model: ProgramModel,
+    python_index_state: Option<PythonIndexState>,
     taint_caches: BTreeMap<String, IncrementalRuleCache>,
     cached_taint_findings: BTreeMap<String, Vec<RawFinding>>,
     cached_taint_incomplete: BTreeMap<String, Vec<IncompleteSiteKey>>,
@@ -656,6 +617,7 @@ impl WorkspaceEngine {
             skipped_paths: BTreeSet::new(),
             artifacts: ByteLruCache::new(cache_cap),
             program_model: ProgramModel::default(),
+            python_index_state: None,
             taint_caches: BTreeMap::new(),
             cached_taint_findings: BTreeMap::new(),
             cached_taint_incomplete: BTreeMap::new(),
@@ -700,13 +662,6 @@ impl WorkspaceEngine {
     /// Returns the current active [`CompiledRuleSet`].
     pub fn compiled_rules(&self) -> &CompiledRuleSet {
         &self.compiled
-    }
-
-    /// Returns the current per-file [`FileSpanMap`] for `rel_path`, if indexed.
-    pub fn span_map(&self, rel_path: &str) -> Option<&FileSpanMap> {
-        let norm = normalize_rel_path(rel_path);
-        let fid = self.path_to_id.get(&norm)?;
-        self.files.get(fid)?.span_map.as_ref()
     }
 
     /// Drains events from `adapter` and applies them as a single atomic revision.
@@ -815,6 +770,7 @@ impl WorkspaceEngine {
                 self.files.remove(&fid);
                 self.artifacts.remove(&ArtifactKey::Text(fid));
                 self.artifacts.remove(&ArtifactKey::Cfgs(fid));
+                self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
                 structure_changed = true;
             }
         }
@@ -887,6 +843,17 @@ impl WorkspaceEngine {
             new_compiled.active_languages().iter().copied().collect();
         let newly_activated_langs: BTreeSet<LanguageId> =
             new_active.difference(&old_active).copied().collect();
+        let had_taint_rules = self
+            .compiled
+            .rules()
+            .iter()
+            .any(|r| r.mode == RuleMode::Taint);
+        let old_id_to_name: FxHashMap<RuleId, String> = self
+            .compiled
+            .rules()
+            .iter()
+            .map(|r| (r.id, r.rule_id.clone()))
+            .collect();
 
         // Install the new compiled rule set atomically now that validation succeeded.
         self.compiled = new_compiled;
@@ -897,65 +864,34 @@ impl WorkspaceEngine {
             .map(|r| (r.rule_id.clone(), r.clone()))
             .collect();
 
+        let now_has_taint_rules = self
+            .compiled
+            .rules()
+            .iter()
+            .any(|r| r.mode == RuleMode::Taint);
+        let taint_newly_enabled = !had_taint_rules && now_has_taint_rules;
+
+        let old_to_new_id: FxHashMap<RuleId, RuleId> = old_id_to_name
+            .iter()
+            .filter_map(|(&old_id, name)| {
+                self.rule_meta_by_name
+                    .get(name)
+                    .map(|meta| (old_id, meta.id))
+            })
+            .collect();
+
+        // Remap RuleIds and refresh presentation metadata across ALL cached structures
+        // (including presentation-only reorders where `RuleId`s shift without logic edits).
+        self.remap_and_refresh_cached_rules(&old_to_new_id, &diff.removed);
+
         if diff.is_presentation_only() {
             stats.presentation_only_updates = diff.presentation_only.len();
-            // Refresh presentation fields inside cached local taint findings without re-matching.
-            for rec in self.files.values_mut() {
-                for rf in &mut rec.local_taint_findings {
-                    if let Some(meta) = self.rule_meta_by_name.get(&rf.rule_name) {
-                        rf.rule_id = meta.id;
-                        rf.severity = meta.severity;
-                        rf.message = meta.message.clone();
-                    }
-                }
-            }
-            for (rule_name, findings) in &mut self.cached_taint_findings {
-                if let Some(meta) = self.rule_meta_by_name.get(rule_name) {
-                    for rf in findings.iter_mut() {
-                        rf.rule_id = meta.id;
-                        rf.severity = meta.severity;
-                        rf.message = meta.message.clone();
-                    }
-                }
-            }
-            let res = self.materialize_report(source, stats, Vec::new());
+            let res = self.materialize_report(source, stats);
             self.last_result = Some(res.clone());
             return Ok(res);
         }
 
         stats.rules_recompiled = diff.logic_changed.len() + diff.added.len();
-
-        // Remove state for deleted rules.
-        for removed in &diff.removed {
-            for rec in self.files.values_mut() {
-                rec.structural_matches.remove(removed);
-                rec.raw_specs.remove(removed);
-                rec.local_taint_findings.retain(|f| f.rule_name != *removed);
-            }
-            self.taint_caches.remove(removed);
-            self.cached_taint_findings.remove(removed);
-            self.cached_taint_incomplete.remove(removed);
-        }
-
-        // Update presentation metadata on unchanged rules whose RuleId may have shifted.
-        for rec in self.files.values_mut() {
-            for rf in &mut rec.local_taint_findings {
-                if let Some(meta) = self.rule_meta_by_name.get(&rf.rule_name) {
-                    rf.rule_id = meta.id;
-                    rf.severity = meta.severity;
-                    rf.message = meta.message.clone();
-                }
-            }
-        }
-        for (rule_name, findings) in &mut self.cached_taint_findings {
-            if let Some(meta) = self.rule_meta_by_name.get(rule_name) {
-                for rf in findings.iter_mut() {
-                    rf.rule_id = meta.id;
-                    rf.severity = meta.severity;
-                    rf.message = meta.message.clone();
-                }
-            }
-        }
 
         // Determine which rules need re-matching & re-solving.
         let mut affected_names: BTreeSet<String> = BTreeSet::new();
@@ -969,7 +905,7 @@ impl WorkspaceEngine {
 
         // If a new language became active, discover and parse those files too.
         let mut dirty_files = BTreeSet::new();
-        let mut structure_changed = false;
+        let mut structure_changed = taint_newly_enabled;
         if !newly_activated_langs.is_empty() {
             for raw_path in source.list_files() {
                 let rel = normalize_rel_path(&raw_path);
@@ -1002,6 +938,77 @@ impl WorkspaceEngine {
         );
         self.last_result = Some(res.clone());
         Ok(res)
+    }
+
+    /// Remaps shifted `RuleId`s by stable rule name, drops removed rules, and refreshes
+    /// presentation metadata across all resident per-file and per-rule caches.
+    fn remap_and_refresh_cached_rules(
+        &mut self,
+        old_to_new_id: &FxHashMap<RuleId, RuleId>,
+        removed: &[String],
+    ) {
+        let removed_set: BTreeSet<&str> = removed.iter().map(String::as_str).collect();
+
+        for rec in self.files.values_mut() {
+            for r in removed {
+                rec.structural_matches.remove(r);
+            }
+            for (rule_name, hits) in &mut rec.structural_matches {
+                if let Some(meta) = self.rule_meta_by_name.get(rule_name) {
+                    for m in hits.iter_mut() {
+                        m.rule_id = meta.id;
+                    }
+                }
+            }
+            remap_incomplete_sites(&mut rec.match_incomplete, old_to_new_id);
+            remap_incomplete_sites(&mut rec.local_taint_incomplete, old_to_new_id);
+            rec.local_taint_findings.retain_mut(|rf| {
+                let Some(meta) = self.rule_meta_by_name.get(&rf.rule_name) else {
+                    return false;
+                };
+                rf.rule_id = meta.id;
+                rf.severity = meta.severity;
+                rf.message = meta.message.clone();
+                true
+            });
+        }
+
+        let meta_by_name = &self.rule_meta_by_name;
+        self.artifacts.mutate_values(|val| {
+            if let CachedArtifact::RawSpecs(specs_arc) = val {
+                let map = Arc::make_mut(specs_arc);
+                if !removed_set.is_empty() {
+                    map.retain(|name, _| !removed_set.contains(name.as_str()));
+                }
+                for (rule_name, specs) in map.iter_mut() {
+                    if let Some(meta) = meta_by_name.get(rule_name) {
+                        for spec in specs.iter_mut() {
+                            spec.rule_id = meta.id;
+                        }
+                    }
+                }
+                return Some(estimate_raw_specs_bytes(map));
+            }
+            None
+        });
+
+        for r in removed {
+            self.taint_caches.remove(r);
+            self.cached_taint_findings.remove(r);
+            self.cached_taint_incomplete.remove(r);
+        }
+        for (rule_name, findings) in &mut self.cached_taint_findings {
+            if let Some(meta) = self.rule_meta_by_name.get(rule_name) {
+                for rf in findings.iter_mut() {
+                    rf.rule_id = meta.id;
+                    rf.severity = meta.severity;
+                    rf.message = meta.message.clone();
+                }
+            }
+        }
+        for incs in self.cached_taint_incomplete.values_mut() {
+            remap_incomplete_sites(incs, old_to_new_id);
+        }
     }
 
     /// Atomically updates language/indexing metadata (e.g. Python import roots) and re-indexes.
@@ -1039,19 +1046,26 @@ impl WorkspaceEngine {
         Ok(res)
     }
 
-    /// Applies filesystem-rooted metadata update using [`resolve_explicit_python_roots`].
-    pub fn resolve_and_apply_fs_python_roots(
-        &mut self,
-        roots: &[PathBuf],
-        source: &FsWorkspaceSource,
-    ) -> Result<RevisionResult, EngineUpdateError> {
-        let resolved = resolve_explicit_python_roots(roots, source.root());
-        self.apply_metadata_update(resolved, source)
-    }
-
     // -------------------------------------------------------------------------
     // Core 5-stage incremental pipeline
     // -------------------------------------------------------------------------
+
+    fn reset_unreadable_file(&mut self, fid: FileId, code: IncompleteCode) {
+        if let Some(rec_mut) = self.files.get_mut(&fid) {
+            rec_mut.digest = None;
+            rec_mut.parse_incomplete =
+                vec![IncompleteSiteKey::new(fid, ByteSpan::new(0, 0), code, None)];
+            rec_mut.match_incomplete.clear();
+            rec_mut.structural_matches.clear();
+            rec_mut.py_summary = None;
+            rec_mut.span_map = None;
+            rec_mut.local_taint_findings.clear();
+            rec_mut.local_taint_incomplete.clear();
+        }
+        self.artifacts.remove(&ArtifactKey::Text(fid));
+        self.artifacts.remove(&ArtifactKey::Cfgs(fid));
+        self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
+    }
 
     fn run_revision(
         &mut self,
@@ -1085,10 +1099,11 @@ impl WorkspaceEngine {
 
         let mut actually_dirty_files: BTreeSet<FileId> = BTreeSet::new();
         let mut need_index_rebuild = force_index_rebuild;
-        let mut pending_span_refreshes: Vec<(FileId, FileIndexSummary, FileIndexSummary)> =
-            Vec::new();
-        let mut fresh_texts: FxHashMap<FileId, Arc<str>> = FxHashMap::default();
+        let mut pending_file_patches: Vec<FileId> = Vec::new();
+        let mut changed_span_maps: BTreeMap<FileId, (FileSpanMap, FileSpanMap)> = BTreeMap::new();
         let mut fresh_cfgs: FxHashMap<FileId, Arc<FileCfgs>> = FxHashMap::default();
+        let mut fresh_raw_specs: FxHashMap<FileId, Arc<BTreeMap<String, Vec<RawSpecMatch>>>> =
+            FxHashMap::default();
 
         // Stage 1-2: Re-parse, re-match, re-lower CFG, extract FileIndexSummary for changed files.
         // Always compare content digest (NEVER rely on empty tree-sitter `changed_ranges`).
@@ -1112,48 +1127,12 @@ impl WorkspaceEngine {
                     files_to_process.push((fid, rel_path, language, text, digest));
                 }
                 Ok(None) => {
-                    if let Some(rec_mut) = self.files.get_mut(&fid) {
-                        rec_mut.digest = None;
-                        rec_mut.parse_incomplete = vec![IncompleteSiteKey::new(
-                            fid,
-                            ByteSpan::new(0, 0),
-                            IncompleteCode::FileSizeLimitExceeded,
-                            None,
-                        )];
-                        rec_mut.match_incomplete.clear();
-                        rec_mut.structural_matches.clear();
-                        rec_mut.raw_specs.clear();
-                        rec_mut.py_summary = None;
-                        rec_mut.export_summary = None;
-                        rec_mut.span_map = None;
-                        rec_mut.local_taint_findings.clear();
-                        rec_mut.local_taint_incomplete.clear();
-                    }
-                    self.artifacts.remove(&ArtifactKey::Text(fid));
-                    self.artifacts.remove(&ArtifactKey::Cfgs(fid));
+                    self.reset_unreadable_file(fid, IncompleteCode::FileSizeLimitExceeded);
                     need_index_rebuild = true;
                     actually_dirty_files.insert(fid);
                 }
                 Err(_) => {
-                    if let Some(rec_mut) = self.files.get_mut(&fid) {
-                        rec_mut.digest = None;
-                        rec_mut.parse_incomplete = vec![IncompleteSiteKey::new(
-                            fid,
-                            ByteSpan::new(0, 0),
-                            IncompleteCode::SourceReadError,
-                            None,
-                        )];
-                        rec_mut.match_incomplete.clear();
-                        rec_mut.structural_matches.clear();
-                        rec_mut.raw_specs.clear();
-                        rec_mut.py_summary = None;
-                        rec_mut.export_summary = None;
-                        rec_mut.span_map = None;
-                        rec_mut.local_taint_findings.clear();
-                        rec_mut.local_taint_incomplete.clear();
-                    }
-                    self.artifacts.remove(&ArtifactKey::Text(fid));
-                    self.artifacts.remove(&ArtifactKey::Cfgs(fid));
+                    self.reset_unreadable_file(fid, IncompleteCode::SourceReadError);
                     need_index_rebuild = true;
                     actually_dirty_files.insert(fid);
                 }
@@ -1188,31 +1167,38 @@ impl WorkspaceEngine {
                     structural_matches.entry(name.clone()).or_default().push(m);
                 }
             }
-            let mut raw_specs: BTreeMap<String, Vec<RawSpecMatch>> = BTreeMap::new();
+            let mut raw_specs_map: BTreeMap<String, Vec<RawSpecMatch>> = BTreeMap::new();
             for s in match_out.raw_taint_specs {
                 if let Some(name) = rule_name_by_id.get(&s.rule_id) {
-                    raw_specs.entry(name.clone()).or_default().push(s);
+                    raw_specs_map.entry(name.clone()).or_default().push(s);
                 }
             }
 
             let mut py_summary = None;
-            let mut export_summary = None;
             let mut span_map = None;
             let mut cfgs_arc = None;
             let mut local_taint_findings = Vec::new();
             let mut local_taint_incomplete = Vec::new();
+            let raw_specs = if has_taint_rules {
+                Some(Arc::new(raw_specs_map))
+            } else {
+                None
+            };
 
             if has_taint_rules && !lowered.timed_out {
                 let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                 if language == LanguageId::Python {
                     let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
-                    export_summary = Some(summary.export_summary());
                     span_map = Some(FileSpanMap::from_file_cfgs(&cfgs));
                     py_summary = Some(summary);
                     cfgs_arc = Some(Arc::new(cfgs));
                 } else {
-                    let flat_specs: Vec<RawSpecMatch> =
-                        raw_specs.values().flat_map(|v| v.iter().copied()).collect();
+                    let flat_specs: Vec<RawSpecMatch> = raw_specs
+                        .as_deref()
+                        .into_iter()
+                        .flat_map(|m| m.values())
+                        .flat_map(|v| v.iter().copied())
+                        .collect();
                     let tout = analyze_local_taint(
                         &cfgs,
                         &lowered.ast,
@@ -1225,27 +1211,8 @@ impl WorkspaceEngine {
                         if let Some(name) = rule_name_by_id.get(&tf.rule_id)
                             && let Some(meta) = rule_meta_map.get(name)
                         {
-                            let trace = tf
-                                .trace
-                                .into_iter()
-                                .map(|st| RawTraceStep {
-                                    file: st.file,
-                                    rel_path: rel_path.clone(),
-                                    span: st.span,
-                                    kind: st.kind,
-                                    message: st.message,
-                                })
-                                .collect();
-                            local_taint_findings.push(RawFinding {
-                                rule_id: tf.rule_id,
-                                rule_name: meta.rule_id.clone(),
-                                severity: meta.severity,
-                                message: meta.message.clone(),
-                                file: tf.file,
-                                rel_path: rel_path.clone(),
-                                span: tf.sink_span,
-                                trace,
-                            });
+                            local_taint_findings
+                                .push(local_taint_finding_to_raw(tf, meta, &rel_path));
                         }
                     }
                     cfgs_arc = Some(Arc::new(cfgs));
@@ -1255,63 +1222,44 @@ impl WorkspaceEngine {
             // Drop NormalizedAst immediately after matching & lowering (ADR 0005).
             drop(lowered.ast);
 
-            (
+            ParsedFileUpdate {
                 fid,
                 digest,
                 text,
-                lowered.incomplete,
-                match_out.incomplete,
+                parse_incomplete: lowered.incomplete,
+                match_incomplete: match_out.incomplete,
                 structural_matches,
                 raw_specs,
                 py_summary,
-                export_summary,
                 span_map,
-                cfgs_arc,
+                cfgs: cfgs_arc,
                 local_taint_findings,
                 local_taint_incomplete,
-            )
+            }
         };
 
-        let parsed_results: Vec<_> = if files_to_process.len() > 1 && self.config.jobs > 1 {
-            files_to_process.into_par_iter().map(parse_one).collect()
-        } else {
-            files_to_process.into_iter().map(parse_one).collect()
-        };
+        let parsed_results: Vec<ParsedFileUpdate> =
+            if files_to_process.len() > 1 && self.config.jobs > 1 {
+                files_to_process.into_par_iter().map(parse_one).collect()
+            } else {
+                files_to_process.into_iter().map(parse_one).collect()
+            };
 
-        for (
-            fid,
-            digest,
-            text,
-            parse_inc,
-            match_inc,
-            structural_matches,
-            raw_specs,
-            py_summary,
-            export_summary,
-            span_map,
-            cfgs_arc,
-            local_taint_findings,
-            local_taint_incomplete,
-        ) in parsed_results
-        {
+        for parsed in parsed_results {
+            let fid = parsed.fid;
             stats.files_reparsed += 1;
             stats.files_rematched += 1;
             actually_dirty_files.insert(fid);
 
             if let Some(rec) = self.files.get_mut(&fid) {
-                // Early Cutoff #1: compare zero-offset `FileExportSummary` (ADR 0005).
+                // Early Cutoff #1: compare zero-offset export & callable structure (ADR 0005).
                 if !need_index_rebuild && rec.language == LanguageId::Python {
-                    match (
-                        &rec.export_summary,
-                        &export_summary,
-                        &rec.py_summary,
-                        &py_summary,
-                    ) {
-                        (Some(old_exp), Some(new_exp), Some(old_sum), Some(new_sum))
-                            if old_exp == new_exp && old_sum.call_topology_eq(new_sum) =>
+                    match (&rec.py_summary, &parsed.py_summary) {
+                        (Some(old_sum), Some(new_sum))
+                            if self.python_index_state.is_some()
+                                && old_sum.callable_structure_eq(new_sum) =>
                         {
-                            stats.early_cutoff_1_hits += 1;
-                            pending_span_refreshes.push((fid, old_sum.clone(), new_sum.clone()));
+                            pending_file_patches.push(fid);
                         }
                         _ => {
                             need_index_rebuild = true;
@@ -1319,32 +1267,45 @@ impl WorkspaceEngine {
                     }
                 }
 
-                rec.digest = Some(digest);
-                rec.parse_incomplete = parse_inc;
-                rec.match_incomplete = match_inc;
-                rec.structural_matches = structural_matches;
-                rec.raw_specs = raw_specs;
-                rec.py_summary = py_summary;
-                rec.export_summary = export_summary;
-                rec.span_map = span_map;
-                rec.local_taint_findings = local_taint_findings;
-                rec.local_taint_incomplete = local_taint_incomplete;
+                if let (Some(old_sm), Some(new_sm)) = (rec.span_map.take(), parsed.span_map.clone())
+                {
+                    changed_span_maps.insert(fid, (old_sm, new_sm));
+                }
+
+                rec.digest = Some(parsed.digest);
+                rec.parse_incomplete = parsed.parse_incomplete;
+                rec.match_incomplete = parsed.match_incomplete;
+                rec.structural_matches = parsed.structural_matches;
+                rec.py_summary = parsed.py_summary;
+                rec.span_map = parsed.span_map;
+                rec.local_taint_findings = parsed.local_taint_findings;
+                rec.local_taint_incomplete = parsed.local_taint_incomplete;
             }
 
-            let text_bytes = text.len();
-            fresh_texts.insert(fid, Arc::clone(&text));
+            let text_bytes = parsed.text.len();
             self.artifacts.insert(
                 ArtifactKey::Text(fid),
-                CachedArtifact::Text(text),
+                CachedArtifact::Text(parsed.text),
                 text_bytes,
             );
-            if let Some(cfgs) = cfgs_arc {
+            if let Some(cfgs) = parsed.cfgs {
                 let cbytes = estimate_cfgs_bytes(&cfgs);
                 fresh_cfgs.insert(fid, Arc::clone(&cfgs));
                 self.artifacts
                     .insert(ArtifactKey::Cfgs(fid), CachedArtifact::Cfgs(cfgs), cbytes);
             } else {
                 self.artifacts.remove(&ArtifactKey::Cfgs(fid));
+            }
+            if let Some(specs) = parsed.raw_specs {
+                let sbytes = estimate_raw_specs_bytes(&specs);
+                fresh_raw_specs.insert(fid, Arc::clone(&specs));
+                self.artifacts.insert(
+                    ArtifactKey::RawSpecs(fid),
+                    CachedArtifact::RawSpecs(specs),
+                    sbytes,
+                );
+            } else {
+                self.artifacts.remove(&ArtifactKey::RawSpecs(fid));
             }
         }
 
@@ -1357,6 +1318,12 @@ impl WorkspaceEngine {
             let affected_langs: BTreeSet<LanguageId> =
                 subset.active_languages().iter().copied().collect();
             let subset_has_taint = subset.rules().iter().any(|r| r.mode == RuleMode::Taint);
+            let subset_covers_all_taint = self
+                .compiled
+                .rules()
+                .iter()
+                .filter(|r| r.mode == RuleMode::Taint)
+                .all(|r| affected_names.contains(&r.rule_id));
 
             let unchanged_fids: Vec<FileId> = self
                 .files
@@ -1366,12 +1333,19 @@ impl WorkspaceEngine {
                 .collect();
 
             for fid in unchanged_fids {
-                let (rel_path, language) = {
+                let (rel_path, language, needs_py_summary) = {
                     let rec = &self.files[&fid];
                     if !affected_langs.contains(&rec.language) {
                         continue;
                     }
-                    (rec.rel_path.clone(), rec.language)
+                    (
+                        rec.rel_path.clone(),
+                        rec.language,
+                        has_taint_rules
+                            && rec.language == LanguageId::Python
+                            && rec.digest.is_some()
+                            && rec.py_summary.is_none(),
+                    )
                 };
 
                 let text = self.load_text_cached(fid, &rel_path, source, max_file_bytes);
@@ -1403,6 +1377,15 @@ impl WorkspaceEngine {
                     }
                 }
 
+                let mut extracted_py = None;
+                if needs_py_summary && !lowered.timed_out {
+                    let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
+                    let sm = FileSpanMap::from_file_cfgs(&cfgs);
+                    extracted_py = Some((summary, sm, Arc::new(cfgs)));
+                    need_index_rebuild = true;
+                }
+
                 let mut new_local_findings = Vec::new();
                 let mut new_local_inc = Vec::new();
                 if subset_has_taint && language != LanguageId::Python && !lowered.timed_out {
@@ -1421,42 +1404,66 @@ impl WorkspaceEngine {
                         if let Some(name) = rule_name_by_id.get(&tf.rule_id)
                             && let Some(meta) = self.rule_meta_by_name.get(name)
                         {
-                            let trace = tf
-                                .trace
-                                .into_iter()
-                                .map(|st| RawTraceStep {
-                                    file: st.file,
-                                    rel_path: rel_path.clone(),
-                                    span: st.span,
-                                    kind: st.kind,
-                                    message: st.message,
-                                })
-                                .collect();
-                            new_local_findings.push(RawFinding {
-                                rule_id: tf.rule_id,
-                                rule_name: meta.rule_id.clone(),
-                                severity: meta.severity,
-                                message: meta.message.clone(),
-                                file: tf.file,
-                                rel_path: rel_path.clone(),
-                                span: tf.sink_span,
-                                trace,
-                            });
+                            new_local_findings
+                                .push(local_taint_finding_to_raw(tf, meta, &rel_path));
                         }
                     }
                 }
                 drop(lowered.ast);
 
+                if let Some((summary, sm, cfgs)) = extracted_py {
+                    if let Some(rec) = self.files.get_mut(&fid) {
+                        rec.py_summary = Some(summary);
+                        rec.span_map = Some(sm);
+                    }
+                    let cbytes = estimate_cfgs_bytes(&cfgs);
+                    fresh_cfgs.insert(fid, Arc::clone(&cfgs));
+                    self.artifacts.insert(
+                        ArtifactKey::Cfgs(fid),
+                        CachedArtifact::Cfgs(cfgs),
+                        cbytes,
+                    );
+                }
+
+                // Update cached RawSpecs in place if present (or populate directly when the
+                // subset covers all active taint rules, e.g. newly enabled taint).
+                if has_taint_rules {
+                    if let Some(CachedArtifact::RawSpecs(prev_arc)) =
+                        self.artifacts.remove(&ArtifactKey::RawSpecs(fid))
+                    {
+                        let mut merged = (*prev_arc).clone();
+                        for name in affected_names {
+                            merged.remove(name);
+                        }
+                        for (name, hits) in new_specs {
+                            merged.insert(name, hits);
+                        }
+                        let merged_arc = Arc::new(merged);
+                        let sbytes = estimate_raw_specs_bytes(&merged_arc);
+                        fresh_raw_specs.insert(fid, Arc::clone(&merged_arc));
+                        self.artifacts.insert(
+                            ArtifactKey::RawSpecs(fid),
+                            CachedArtifact::RawSpecs(merged_arc),
+                            sbytes,
+                        );
+                    } else if subset_covers_all_taint {
+                        let specs_arc = Arc::new(new_specs);
+                        let sbytes = estimate_raw_specs_bytes(&specs_arc);
+                        fresh_raw_specs.insert(fid, Arc::clone(&specs_arc));
+                        self.artifacts.insert(
+                            ArtifactKey::RawSpecs(fid),
+                            CachedArtifact::RawSpecs(specs_arc),
+                            sbytes,
+                        );
+                    }
+                }
+
                 if let Some(rec) = self.files.get_mut(&fid) {
                     for name in affected_names {
                         rec.structural_matches.remove(name);
-                        rec.raw_specs.remove(name);
                     }
                     for (name, hits) in new_struct {
                         rec.structural_matches.insert(name, hits);
-                    }
-                    for (name, hits) in new_specs {
-                        rec.raw_specs.insert(name, hits);
                     }
                     // Replace match-incomplete entries strictly for the affected rules.
                     rec.match_incomplete.retain(|inc| {
@@ -1485,9 +1492,52 @@ impl WorkspaceEngine {
             }
         }
 
-        // Stage 3: ProgramIndex rebuild OR in-place Early Cutoff #1 span refresh.
+        // If taint was newly enabled (e.g. a Go taint rule added while Python search files exist),
+        // backfill any remaining Python files that have not yet extracted `py_summary`.
         if has_taint_rules {
-            if need_index_rebuild {
+            let missing_py_fids: Vec<(FileId, String)> = self
+                .files
+                .iter()
+                .filter(|(_, r)| {
+                    r.language == LanguageId::Python && r.digest.is_some() && r.py_summary.is_none()
+                })
+                .map(|(&fid, r)| (fid, r.rel_path.clone()))
+                .collect();
+            for (fid, rel_path) in missing_py_fids {
+                if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes) {
+                    let lowered = parse_and_lower_file_with_limits(
+                        fid,
+                        LanguageId::Python,
+                        Arc::clone(&text),
+                        &parse_limits,
+                    );
+                    if !lowered.timed_out {
+                        let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                        let summary =
+                            extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
+                        let sm = FileSpanMap::from_file_cfgs(&cfgs);
+                        drop(lowered.ast);
+                        let cfgs_arc = Arc::new(cfgs);
+                        let cbytes = estimate_cfgs_bytes(&cfgs_arc);
+                        fresh_cfgs.insert(fid, Arc::clone(&cfgs_arc));
+                        self.artifacts.insert(
+                            ArtifactKey::Cfgs(fid),
+                            CachedArtifact::Cfgs(cfgs_arc),
+                            cbytes,
+                        );
+                        if let Some(rec) = self.files.get_mut(&fid) {
+                            rec.py_summary = Some(summary);
+                            rec.span_map = Some(sm);
+                        }
+                        need_index_rebuild = true;
+                    }
+                }
+            }
+        }
+
+        // Stage 3: ProgramIndex rebuild OR in-place Early Cutoff #1 single-file CallGraph patch.
+        if has_taint_rules {
+            if need_index_rebuild || self.python_index_state.is_none() {
                 let summaries: Vec<FileIndexSummary> = self
                     .files
                     .values()
@@ -1496,24 +1546,32 @@ impl WorkspaceEngine {
                     .collect();
                 if summaries.is_empty() {
                     self.program_model = ProgramModel::default();
+                    self.python_index_state = None;
                 } else {
                     let py_config = PythonIndexConfig {
                         explicit_roots: self.config.python_roots.clone(),
                         max_polymorphic_targets: self.config.max_polymorphic_targets,
                     };
                     let mut probe = SourceProbe { source };
-                    let index = ProgramIndex::python_only(py_config);
-                    self.program_model =
-                        index.build_program_model(LanguageId::Python, &summaries, &mut probe);
+                    let (model, state) =
+                        build_program_model_with_state(&summaries, &py_config, &mut probe);
+                    self.program_model = model;
+                    self.python_index_state = Some(state);
                     stats.index_rebuilds += 1;
                 }
-            } else {
-                for (_, old_sum, new_sum) in &pending_span_refreshes {
-                    refresh_file_spans_in_model(&mut self.program_model, old_sum, new_sum);
+            } else if let Some(state) = self.python_index_state.as_mut() {
+                let mut probe = SourceProbe { source };
+                for &fid in &pending_file_patches {
+                    if let Some(new_sum) = self.files.get(&fid).and_then(|r| r.py_summary.as_ref())
+                    {
+                        state.patch_file_in_model(&mut self.program_model, new_sum, &mut probe);
+                        stats.early_cutoff_1_hits += 1;
+                    }
                 }
             }
         } else {
             self.program_model = ProgramModel::default();
+            self.python_index_state = None;
         }
 
         // Stage 4: Incremental interprocedural taint solving (Early Cutoff #2 + FileSpanMap).
@@ -1545,52 +1603,138 @@ impl WorkspaceEngine {
                 .collect();
 
             if !rules_to_solve.is_empty() {
-                // Ensure `FileCfgs` are available for every Python file that might be solved.
-                // Under normal cache caps (256 MiB) these are already hot cache hits; under
-                // `max_bytes = 0` or tiny caps we lazily re-lower only reachable files.
-                let needed_cfg_files = self.compute_needed_cfg_files(
-                    &actually_dirty_files,
-                    rule_subset.is_some()
-                        || need_index_rebuild
-                        || rules_to_solve
-                            .iter()
-                            .any(|n| !self.taint_caches.contains_key(n)),
-                );
+                // Determine the minimal set of Python files whose `FileCfgs` and `RawSpecMatch`es
+                // may be needed by Stage 4:
+                // - If any rule cache is uninitialized (cold load or newly edited/added rule),
+                //   all Python files are scanned once to index source/sink presence.
+                // - Otherwise (incremental file edits, including cross-file index rebuilds),
+                //   each rule cache updates source/sink presence strictly for `actually_dirty_files`
+                //   and plans only files participating in source-to-sink relevant call graphs.
+                let any_rule_fresh = rules_to_solve
+                    .iter()
+                    .any(|n| !self.taint_caches.contains_key(n));
+                let mut needed_cfg_files: BTreeSet<FileId> = BTreeSet::new();
+                if any_rule_fresh {
+                    for (&fid, rec) in &self.files {
+                        if rec.language == LanguageId::Python {
+                            needed_cfg_files.insert(fid);
+                        }
+                    }
+                } else {
+                    let mut dirty_cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
+                    for &fid in &actually_dirty_files {
+                        if let Some(cfgs) = fresh_cfgs.get(&fid) {
+                            for cfg in &cfgs.cfgs {
+                                if let Some(func_id) = self.program_model.func_id(fid, cfg.callable)
+                                {
+                                    dirty_cfg_map.insert(func_id, cfg);
+                                }
+                            }
+                        }
+                    }
+                    for rule_name in &rules_to_solve {
+                        let Some(meta) = self.rule_meta_by_name.get(rule_name) else {
+                            continue;
+                        };
+                        let mut dirty_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
+                        for &fid in &actually_dirty_files {
+                            if let Some(smap) = fresh_raw_specs.get(&fid)
+                                && let Some(specs) = smap.get(rule_name)
+                            {
+                                dirty_specs.insert(fid, specs.as_slice());
+                            }
+                        }
+                        if let Some(cache) = self.taint_caches.get_mut(rule_name) {
+                            let planned = cache.plan_needed_files(
+                                &self.program_model,
+                                &actually_dirty_files,
+                                &dirty_cfg_map,
+                                &dirty_specs,
+                                meta.id,
+                            );
+                            needed_cfg_files.extend(planned);
+                        }
+                    }
+                }
                 let mut transient_cfgs: FxHashMap<FileId, Arc<FileCfgs>> = FxHashMap::default();
+                let mut transient_raw_specs: FxHashMap<
+                    FileId,
+                    Arc<BTreeMap<String, Vec<RawSpecMatch>>>,
+                > = FxHashMap::default();
+
                 for fid in needed_cfg_files {
-                    if let Some(c) = fresh_cfgs.get(&fid) {
-                        transient_cfgs.insert(fid, Arc::clone(c));
-                        continue;
+                    let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
+                        match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
+                            Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
+                            _ => None,
+                        }
+                    });
+                    let mut specs_opt = fresh_raw_specs.get(&fid).cloned().or_else(|| {
+                        match self.artifacts.get(&ArtifactKey::RawSpecs(fid)) {
+                            Some(CachedArtifact::RawSpecs(s)) => Some(Arc::clone(s)),
+                            _ => None,
+                        }
+                    });
+
+                    if cfgs_opt.is_none() || specs_opt.is_none() {
+                        let Some(rec) = self.files.get(&fid) else {
+                            continue;
+                        };
+                        let rel_path = rec.rel_path.clone();
+                        let lang = rec.language;
+                        if let Some(text) =
+                            self.load_text_cached(fid, &rel_path, source, max_file_bytes)
+                        {
+                            let lowered = parse_and_lower_file_with_limits(
+                                fid,
+                                lang,
+                                Arc::clone(&text),
+                                &parse_limits,
+                            );
+                            if cfgs_opt.is_none() {
+                                let cfgs = Arc::new(lower_file_to_cfgs(&lowered.ast, fid));
+                                let cbytes = estimate_cfgs_bytes(&cfgs);
+                                self.artifacts.insert(
+                                    ArtifactKey::Cfgs(fid),
+                                    CachedArtifact::Cfgs(Arc::clone(&cfgs)),
+                                    cbytes,
+                                );
+                                cfgs_opt = Some(cfgs);
+                            }
+                            if specs_opt.is_none() {
+                                let match_out = match_file_with_control(
+                                    &self.compiled,
+                                    &lowered.ast,
+                                    fid,
+                                    &match_limits,
+                                    None,
+                                    None,
+                                );
+                                let mut grouped: BTreeMap<String, Vec<RawSpecMatch>> =
+                                    BTreeMap::new();
+                                for s in match_out.raw_taint_specs {
+                                    if let Some(name) = rule_name_by_id.get(&s.rule_id) {
+                                        grouped.entry(name.clone()).or_default().push(s);
+                                    }
+                                }
+                                let specs = Arc::new(grouped);
+                                let sbytes = estimate_raw_specs_bytes(&specs);
+                                self.artifacts.insert(
+                                    ArtifactKey::RawSpecs(fid),
+                                    CachedArtifact::RawSpecs(Arc::clone(&specs)),
+                                    sbytes,
+                                );
+                                specs_opt = Some(specs);
+                            }
+                            drop(lowered.ast);
+                        }
                     }
-                    if let Some(CachedArtifact::Cfgs(c)) =
-                        self.artifacts.get(&ArtifactKey::Cfgs(fid))
-                    {
-                        transient_cfgs.insert(fid, Arc::clone(c));
-                        continue;
-                    }
-                    let Some(rec) = self.files.get(&fid) else {
-                        continue;
-                    };
-                    let rel_path = rec.rel_path.clone();
-                    let lang = rec.language;
-                    if let Some(text) =
-                        self.load_text_cached(fid, &rel_path, source, max_file_bytes)
-                    {
-                        let lowered = parse_and_lower_file_with_limits(
-                            fid,
-                            lang,
-                            Arc::clone(&text),
-                            &parse_limits,
-                        );
-                        let cfgs = Arc::new(lower_file_to_cfgs(&lowered.ast, fid));
-                        drop(lowered.ast);
-                        let cbytes = estimate_cfgs_bytes(&cfgs);
-                        self.artifacts.insert(
-                            ArtifactKey::Cfgs(fid),
-                            CachedArtifact::Cfgs(Arc::clone(&cfgs)),
-                            cbytes,
-                        );
+
+                    if let Some(cfgs) = cfgs_opt {
                         transient_cfgs.insert(fid, cfgs);
+                    }
+                    if let Some(specs) = specs_opt {
+                        transient_raw_specs.insert(fid, specs);
                     }
                 }
 
@@ -1604,16 +1748,22 @@ impl WorkspaceEngine {
                 }
 
                 let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
+                let changed_span_refs: BTreeMap<FileId, (&FileSpanMap, &FileSpanMap)> =
+                    changed_span_maps
+                        .iter()
+                        .map(|(&fid, (old_sm, new_sm))| (fid, (old_sm, new_sm)))
+                        .collect();
+
                 for rule_name in rules_to_solve {
                     let Some(meta) = self.rule_meta_by_name.get(&rule_name) else {
                         continue;
                     };
                     let rule_id = meta.id;
 
-                    // Assemble per-file raw specs for this rule only.
+                    // Assemble per-file raw specs for this rule only from needed files.
                     let mut raw_specs_by_file: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-                    for (&fid, rec) in &self.files {
-                        if let Some(specs) = rec.raw_specs.get(&rule_name) {
+                    for (&fid, specs_map) in &transient_raw_specs {
+                        if let Some(specs) = specs_map.get(&rule_name) {
                             raw_specs_by_file.insert(fid, specs.as_slice());
                         }
                     }
@@ -1626,17 +1776,18 @@ impl WorkspaceEngine {
                     };
 
                     let cache = self.taint_caches.entry(rule_name.clone()).or_default();
-                    let (tout, sstats) = solve_taint_rule_incremental(
-                        &self.program_model,
-                        &cfg_map,
-                        &raw_specs_by_file,
-                        &file_texts_map,
+                    let solve_input = IncrementalSolveInput {
+                        model: &self.program_model,
+                        cfgs: &cfg_map,
+                        raw_specs_by_file: &raw_specs_by_file,
+                        file_texts: &file_texts_map,
                         rule_id,
-                        &self.library_models_py,
-                        &taint_limits,
-                        &dirty_for_rule,
-                        cache,
-                    );
+                        library_models: &self.library_models_py,
+                        limits: &taint_limits,
+                        dirty_files: &dirty_for_rule,
+                        changed_span_maps: &changed_span_refs,
+                    };
+                    let (tout, sstats) = solve_taint_rule_incremental(&solve_input, cache);
                     stats.scc_solves += sstats.scc_solves;
                     stats.functions_solved += sstats.functions_solved;
                     stats.early_cutoff_2_hits += sstats.early_cutoffs;
@@ -1694,53 +1845,7 @@ impl WorkspaceEngine {
         }
 
         // Stage 5: Materialize canonical report, snippets, line/col, and ADR 0003 exit code.
-        self.materialize_report(source, *stats, Vec::new())
-    }
-
-    fn compute_needed_cfg_files(
-        &self,
-        dirty_files: &BTreeSet<FileId>,
-        all_if_needed: bool,
-    ) -> BTreeSet<FileId> {
-        let mut needed: BTreeSet<FileId> = BTreeSet::new();
-        if all_if_needed {
-            for (&fid, rec) in &self.files {
-                if rec.language == LanguageId::Python {
-                    needed.insert(fid);
-                }
-            }
-            return needed;
-        }
-        // Start from dirty files and walk reverse caller edges so any caller that wakes up
-        // when a callee summary changes has its CFG ready even under `max_bytes = 0`.
-        let mut reverse_callers: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
-        for (&caller, callees) in &self.program_model.call_graph.caller_callees {
-            for &callee in callees {
-                reverse_callers.entry(callee).or_default().push(caller);
-            }
-        }
-        let mut queue: VecDeque<FuncId> = VecDeque::new();
-        let mut seen: BTreeSet<FuncId> = BTreeSet::new();
-        for meta in &self.program_model.funcs {
-            if dirty_files.contains(&meta.file) {
-                needed.insert(meta.file);
-                if seen.insert(meta.id) {
-                    queue.push_back(meta.id);
-                }
-            }
-        }
-        while let Some(fid) = queue.pop_front() {
-            if let Some(callers) = reverse_callers.get(&fid) {
-                for &caller in callers {
-                    let meta = self.program_model.func(caller);
-                    needed.insert(meta.file);
-                    if seen.insert(caller) {
-                        queue.push_back(caller);
-                    }
-                }
-            }
-        }
-        needed
+        self.materialize_report(source, *stats)
     }
 
     fn load_text_cached(
@@ -1767,7 +1872,6 @@ impl WorkspaceEngine {
         &mut self,
         source: &dyn WorkspaceSource,
         mut stats: EngineStats,
-        diagnostics: Vec<String>,
     ) -> RevisionResult {
         let mut all_findings: Vec<RawFinding> = Vec::new();
         let mut all_incomplete = IncompleteCollector::new();
@@ -1854,22 +1958,7 @@ impl WorkspaceEngine {
         }
 
         // Populate collapsed trace snippets matching cold `scan.rs`.
-        for finding in &mut all_findings {
-            for step in &mut finding.trace {
-                let needs_snippet = step.message.is_empty()
-                    || (step.kind == TraceStepKind::Return && step.message == "return ");
-                if needs_snippet
-                    && let Some(text) = text_store.get(&step.file)
-                    && let Some(snip) = collapsed_snippet(text, step.span)
-                {
-                    if step.kind == TraceStepKind::Return {
-                        step.message = format!("return {snip}");
-                    } else {
-                        step.message = snip;
-                    }
-                }
-            }
-        }
+        hydrate_trace_snippets(&mut all_findings, &text_store);
 
         // Record skipped vendor/site-packages/testdata/system-header exclusions as SkippedScope.
         let mut skipped_collector = IncompleteCollector::new();
@@ -1936,7 +2025,6 @@ impl WorkspaceEngine {
             report,
             exit_code,
             stats,
-            diagnostics,
         }
     }
 
@@ -1957,9 +2045,7 @@ impl WorkspaceEngine {
                 parse_incomplete: Vec::new(),
                 match_incomplete: Vec::new(),
                 structural_matches: BTreeMap::new(),
-                raw_specs: BTreeMap::new(),
                 py_summary: None,
-                export_summary: None,
                 span_map: None,
                 local_taint_findings: Vec::new(),
                 local_taint_incomplete: Vec::new(),

@@ -336,17 +336,60 @@ fn in_body_line_insertion_shifting_il_node_ids_matches_cold_scan() {
         &[],
     );
 
-    // Insert local statements inside caller BEFORE exec_it(u) (shifts IlNodeId inside caller).
+    // 1. Insert local statements inside caller BEFORE exec_it(u) (shifts IlNodeId inside caller).
     adapter.write(
         "caller.py",
         "from callee import exec_it\ndef run():\n    a = 1\n    b = a + 2\n    u = get_user_input()\n    exec_it(u)\n",
     );
     let r1 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(
+        r1.stats.index_rebuilds, 0,
+        "in-body statement insertion must hit Early Cutoff #1 without rebuilding ProgramIndex"
+    );
+    assert_eq!(r1.stats.early_cutoff_1_hits, 1);
     assert_eq!(r1.report.findings.len(), 1);
     assert_matches_cold(
         "shifted-il-ids",
         &r1.report,
         r1.exit_code,
+        &adapter,
+        MULTI_RULES,
+        &[],
+    );
+
+    // 2. Insert a new call inside caller BEFORE exec_it(u) -> still hits Early Cutoff #1.
+    adapter.write(
+        "caller.py",
+        "from callee import exec_it\ndef run():\n    a = 1\n    print(a)\n    b = a + 2\n    u = get_user_input()\n    exec_it(u)\n",
+    );
+    let r2 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r2.stats.index_rebuilds, 0);
+    assert_eq!(r2.stats.early_cutoff_1_hits, 1);
+    assert_eq!(r2.report.findings.len(), 1);
+    assert_matches_cold(
+        "inserted-call-in-body",
+        &r2.report,
+        r2.exit_code,
+        &adapter,
+        MULTI_RULES,
+        &[],
+    );
+
+    // 3. Insert a statement inside callee BEFORE os.system(cmd): hits Early Cutoff #1,
+    // and caller re-solves cleanly with the exact updated sink span.
+    adapter.write(
+        "callee.py",
+        "import os\ndef exec_it(cmd):\n    tag = 'run'\n    os.system(cmd)\n",
+    );
+    let r3 = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r3.stats.index_rebuilds, 0);
+    assert_eq!(r3.stats.early_cutoff_1_hits, 1);
+    assert_eq!(r3.report.findings.len(), 1);
+    assert_eq!(r3.report.findings[0].start_line, 4);
+    assert_matches_cold(
+        "inserted-stmt-in-callee",
+        &r3.report,
+        r3.exit_code,
         &adapter,
         MULTI_RULES,
         &[],
@@ -758,6 +801,11 @@ fn forced_cache_eviction_zero_and_tiny_caps_match_cold_scan() {
         let r3 = engine.poll_and_apply(&mut adapter);
         assert_eq!(r3.report.findings.len(), 1);
         assert!(r3.stats.cache_bytes <= cap);
+        if cap == 0 {
+            assert_eq!(r3.stats.cache_entries, 0);
+            assert!(r3.stats.cache_misses > 0);
+            assert!(r3.stats.cache_evictions > 0);
+        }
         assert_matches_cold(
             &format!("cap-{cap}-rename"),
             &r3.report,
@@ -766,7 +814,427 @@ fn forced_cache_eviction_zero_and_tiny_caps_match_cold_scan() {
             MULTI_RULES,
             &[],
         );
+
+        // Rule edit under forced eviction must recompute evicted RawSpecs on cache miss.
+        let edited_rules = r#"
+rules:
+  - id: cmd-injection
+    languages: [python]
+    mode: taint
+    message: Untrusted input reaches os.system
+    severity: ERROR
+    pattern-sources:
+      - pattern: get_user_input(...)
+        exact: false
+    pattern-sinks:
+      - patterns:
+          - pattern: os.system($CMD)
+          - focus-metavariable: $CMD
+    pattern-sanitizers:
+      - pattern: shlex.quote(...)
+        exact: true
+"#;
+        let r4 = engine
+            .apply_rule_update(
+                &[RuleSource {
+                    file: "rules.yaml",
+                    content: edited_rules,
+                }],
+                &adapter,
+            )
+            .unwrap();
+        assert_eq!(r4.report.findings.len(), 1);
+        assert!(r4.stats.cache_bytes <= cap);
+        if cap == 0 {
+            assert_eq!(r4.stats.cache_entries, 0);
+            assert!(r4.stats.cache_misses > 0);
+        }
+        assert_matches_cold(
+            &format!("cap-{cap}-rule-update"),
+            &r4.report,
+            r4.exit_code,
+            &adapter,
+            edited_rules,
+            &[],
+        );
     }
+}
+
+#[test]
+fn adding_python_taint_rule_to_search_only_engine_matches_cold_scan() {
+    let search_only = r#"
+rules:
+  - id: no-eval-call
+    languages: [python]
+    message: Avoid eval call
+    severity: WARNING
+    pattern: eval($X)
+"#;
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        (
+            "helpers.py",
+            "import os\ndef run_cmd(cmd):\n    os.system(cmd)\n",
+        ),
+        (
+            "entry.py",
+            "from helpers import run_cmd\ndef handle():\n    u = get_user_input()\n    run_cmd(u)\n    eval(u)\n",
+        ),
+    ]);
+    let mut engine = WorkspaceEngine::initialize(
+        EngineConfig::default(),
+        &[RuleSource {
+            file: "rules.yaml",
+            content: search_only,
+        }],
+        &adapter,
+    )
+    .unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 1);
+    assert_eq!(engine.last_result().report.findings[0].rule, "no-eval-call");
+    assert_matches_cold(
+        "search-only-init",
+        &engine.last_result().report,
+        engine.last_result().exit_code,
+        &adapter,
+        search_only,
+        &[],
+    );
+
+    // Add a Python taint rule to the previously search-only engine.
+    let r_taint = engine
+        .apply_rule_update(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: MULTI_RULES,
+            }],
+            &adapter,
+        )
+        .unwrap();
+    assert!(r_taint.stats.index_rebuilds >= 1);
+    assert_eq!(r_taint.report.findings.len(), 2);
+    assert_matches_cold(
+        "taint-added-to-search-only",
+        &r_taint.report,
+        r_taint.exit_code,
+        &adapter,
+        MULTI_RULES,
+        &[],
+    );
+
+    // Follow-up whitespace shift proves py_summary + FileSpanMap were properly populated.
+    adapter.write(
+        "helpers.py",
+        "\n\n# shifted\nimport os\ndef run_cmd(cmd):\n    os.system(cmd)\n",
+    );
+    let r_shift = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r_shift.stats.index_rebuilds, 0);
+    assert_eq!(r_shift.stats.early_cutoff_1_hits, 1);
+    assert!(r_shift.stats.early_cutoff_2_hits >= 1);
+    assert_matches_cold(
+        "shift-after-taint-added",
+        &r_shift.report,
+        r_shift.exit_code,
+        &adapter,
+        MULTI_RULES,
+        &[],
+    );
+}
+
+#[test]
+fn reordering_and_deleting_rules_remaps_rule_ids_for_untouched_files() {
+    let three_rules = r#"
+rules:
+  - id: rule-first
+    languages: [python]
+    message: First rule
+    severity: WARNING
+    pattern: eval($X)
+
+  - id: rule-second-taint
+    languages: [python]
+    mode: taint
+    message: Command injection
+    severity: ERROR
+    pattern-sources:
+      - pattern: get_user_input(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: os.system($CMD)
+          - focus-metavariable: $CMD
+
+  - id: rule-third-taint
+    languages: [python]
+    mode: taint
+    message: Subprocess injection
+    severity: ERROR
+    pattern-sources:
+      - pattern: get_user_input(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: subprocess.call($CMD)
+          - focus-metavariable: $CMD
+"#;
+    let reordered_rules = r#"
+rules:
+  - id: rule-third-taint
+    languages: [python]
+    mode: taint
+    message: Subprocess injection
+    severity: ERROR
+    pattern-sources:
+      - pattern: get_user_input(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: subprocess.call($CMD)
+          - focus-metavariable: $CMD
+
+  - id: rule-first
+    languages: [python]
+    message: First rule
+    severity: WARNING
+    pattern: eval($X)
+
+  - id: rule-second-taint
+    languages: [python]
+    mode: taint
+    message: Command injection
+    severity: ERROR
+    pattern-sources:
+      - pattern: get_user_input(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: os.system($CMD)
+          - focus-metavariable: $CMD
+"#;
+    let only_second_taint = r#"
+rules:
+  - id: rule-second-taint
+    languages: [python]
+    mode: taint
+    message: Command injection
+    severity: ERROR
+    pattern-sources:
+      - pattern: get_user_input(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: os.system($CMD)
+          - focus-metavariable: $CMD
+"#;
+
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        (
+            "helpers.py",
+            "import os\nimport subprocess\ndef run_cmd(cmd):\n    os.system(cmd)\n    subprocess.call(cmd)\n",
+        ),
+        (
+            "entry.py",
+            "from helpers import run_cmd\ndef handle():\n    u = get_user_input()\n    run_cmd(u)\n    eval(u)\n",
+        ),
+    ]);
+
+    let mut engine = WorkspaceEngine::initialize(
+        EngineConfig::default(),
+        &[RuleSource {
+            file: "rules.yaml",
+            content: three_rules,
+        }],
+        &adapter,
+    )
+    .unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 3);
+    assert_matches_cold(
+        "three-rules-init",
+        &engine.last_result().report,
+        engine.last_result().exit_code,
+        &adapter,
+        three_rules,
+        &[],
+    );
+
+    // 1. Reorder rules (shifts RuleIds for all three rules without changing rule logic).
+    let r_reord = engine
+        .apply_rule_update(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: reordered_rules,
+            }],
+            &adapter,
+        )
+        .unwrap();
+    assert_eq!(r_reord.stats.files_rematched, 0);
+    assert_eq!(r_reord.stats.scc_solves, 0);
+    assert_eq!(r_reord.report.findings.len(), 3);
+    assert_matches_cold(
+        "reordered",
+        &r_reord.report,
+        r_reord.exit_code,
+        &adapter,
+        reordered_rules,
+        &[],
+    );
+
+    // 2. Delete rule-first and rule-third-taint, shifting rule-second-taint from RuleId(2) -> RuleId(0).
+    let r_del = engine
+        .apply_rule_update(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: only_second_taint,
+            }],
+            &adapter,
+        )
+        .unwrap();
+    assert_eq!(r_del.report.findings.len(), 1);
+    assert_eq!(r_del.report.findings[0].rule, "rule-second-taint");
+    assert_matches_cold(
+        "deleted-two-rules",
+        &r_del.report,
+        r_del.exit_code,
+        &adapter,
+        only_second_taint,
+        &[],
+    );
+
+    // 3. Edit entry.py ONLY so untouched helpers.py relies on its cached RawSpecs having been
+    // remapped to the new RuleId(0) (without remapping, os.system sink specs would be dropped!).
+    adapter.write(
+        "entry.py",
+        "from helpers import run_cmd\ndef handle():\n    x = 1\n    u = get_user_input()\n    run_cmd(u)\n",
+    );
+    let r_after = engine.poll_and_apply(&mut adapter);
+    assert_eq!(r_after.report.findings.len(), 1);
+    assert_eq!(r_after.report.findings[0].rule, "rule-second-taint");
+    assert_matches_cold(
+        "edit-after-ruleid-shift",
+        &r_after.report,
+        r_after.exit_code,
+        &adapter,
+        only_second_taint,
+        &[],
+    );
+}
+
+#[test]
+fn toggling_taint_exactness_on_sanitizer_and_source_matches_cold_scan() {
+    let make_rules = |src_exact: bool, san_exact: bool| {
+        format!(
+            r#"
+rules:
+  - id: exactness-toggle
+    languages: [python]
+    mode: taint
+    message: Taint reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: source_wrap(...)
+        exact: {src_exact}
+    pattern-sinks:
+      - patterns:
+          - pattern: sink($X)
+          - focus-metavariable: $X
+    pattern-sanitizers:
+      - pattern: san_wrap(...)
+        exact: {san_exact}
+"#
+        )
+    };
+
+    // - `san_wrap(sink(u))`: with `san_exact=true`, only `san_wrap(...)` is sanitized so `sink(u)`
+    //   still fires; with `san_exact=false`, contained `sink(u)` is sanitized and does not fire.
+    // - `source_wrap(sink(clean))`: with `src_exact=true`, only `source_wrap(...)`'s return value
+    //   is tainted so `sink(clean)` does not fire; with `src_exact=false`, contained `clean` is
+    //   tainted and `sink(clean)` fires.
+    let adapter = InMemoryWatchAdapter::from_files([(
+        "app.py",
+        "def test_san():\n    u = source_wrap()\n    san_wrap(sink(u))\n\ndef test_src():\n    clean = 1\n    source_wrap(sink(clean))\n",
+    )]);
+
+    let r_tt = make_rules(true, true);
+    let mut engine = WorkspaceEngine::initialize(
+        EngineConfig::default(),
+        &[RuleSource {
+            file: "rules.yaml",
+            content: &r_tt,
+        }],
+        &adapter,
+    )
+    .unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 1);
+    assert_matches_cold(
+        "src-true-san-true",
+        &engine.last_result().report,
+        engine.last_result().exit_code,
+        &adapter,
+        &r_tt,
+        &[],
+    );
+
+    // Toggle sanitizer exact: true -> false (finding in test_san disappears).
+    let r_tf = make_rules(true, false);
+    let res_tf = engine
+        .apply_rule_update(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: &r_tf,
+            }],
+            &adapter,
+        )
+        .unwrap();
+    assert_eq!(res_tf.report.findings.len(), 0);
+    assert_matches_cold(
+        "src-true-san-false",
+        &res_tf.report,
+        res_tf.exit_code,
+        &adapter,
+        &r_tf,
+        &[],
+    );
+
+    // Toggle source exact: true -> false (finding in test_src appears).
+    let r_ff = make_rules(false, false);
+    let res_ff = engine
+        .apply_rule_update(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: &r_ff,
+            }],
+            &adapter,
+        )
+        .unwrap();
+    assert_eq!(res_ff.report.findings.len(), 1);
+    assert_matches_cold(
+        "src-false-san-false",
+        &res_ff.report,
+        res_ff.exit_code,
+        &adapter,
+        &r_ff,
+        &[],
+    );
+
+    // Toggle sanitizer exact: false -> true (both findings now fire).
+    let r_ft = make_rules(false, true);
+    let res_ft = engine
+        .apply_rule_update(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: &r_ft,
+            }],
+            &adapter,
+        )
+        .unwrap();
+    assert_eq!(res_ft.report.findings.len(), 2);
+    assert_matches_cold(
+        "src-false-san-true",
+        &res_ft.report,
+        res_ft.exit_code,
+        &adapter,
+        &r_ft,
+        &[],
+    );
 }
 
 #[test]

@@ -109,8 +109,6 @@ struct SummaryTraceData {
     param_sink_traces: BTreeMap<(AccessPath, FuncId, u32), Vec<TaintTraceStep>>,
     /// `(mutated_path, src_id) -> shortest trace steps`.
     internal_src_mut_traces: BTreeMap<(AccessPath, u32), Vec<TaintTraceStep>>,
-    /// `(mutated_path, src_param_path) -> shortest trace steps`.
-    param_mut_traces: BTreeMap<(AccessPath, AccessPath), Vec<TaintTraceStep>>,
 }
 
 impl SummaryTraceData {
@@ -173,9 +171,15 @@ enum SymOrigin {
     },
 }
 
+const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
+const MAX_SHAPE_NODES: usize = 32;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SymTaintSet {
     origins: BTreeMap<SymOrigin, Vec<TaintTraceStep>>,
+    /// Bitmask of `param_idx < 64` whose symbolic access paths were monotonically widened
+    /// to the root parameter `Param { param_idx, offsets: [] }` to prevent combinatorial blowup.
+    widened_params: u64,
 }
 
 impl SymTaintSet {
@@ -190,17 +194,117 @@ impl SymTaintSet {
     fn single(origin: SymOrigin, steps: Vec<TaintTraceStep>) -> Self {
         let mut origins = BTreeMap::new();
         origins.insert(origin, steps);
-        Self { origins }
+        Self {
+            origins,
+            widened_params: 0,
+        }
     }
 
-    /// Unions `other` into `self`. Returns `true` strictly when a new origin key is added.
-    fn union_from(&mut self, other: &Self) -> bool {
-        let mut new_origin = false;
-        for (origin, steps) in &other.origins {
-            match self.origins.get_mut(origin) {
+    #[inline]
+    fn is_param_widened(&self, param_idx: u32) -> bool {
+        param_idx < 64 && (self.widened_params & (1u64 << param_idx)) != 0
+    }
+
+    fn collapse_param(&mut self, param_idx: u32) -> bool {
+        if param_idx >= 64 {
+            return false;
+        }
+        let bit = 1u64 << param_idx;
+        let newly_widened = (self.widened_params & bit) == 0;
+        self.widened_params |= bit;
+
+        let mut best_steps: Option<Vec<TaintTraceStep>> = None;
+        let mut removed_any = false;
+        self.origins.retain(|origin, steps| {
+            if let SymOrigin::Param {
+                param_idx: p,
+                offsets,
+            } = origin
+                && *p == param_idx
+            {
+                let replace = match &best_steps {
+                    None => true,
+                    Some(cur) => is_better_trace(steps, cur),
+                };
+                if replace {
+                    best_steps = Some(steps.clone());
+                }
+                if !offsets.is_empty() {
+                    removed_any = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if let Some(steps) = best_steps {
+            let root = SymOrigin::Param {
+                param_idx,
+                offsets: Vec::new(),
+            };
+            match self.origins.get_mut(&root) {
                 None => {
-                    self.origins.insert(origin.clone(), steps.clone());
-                    new_origin = true;
+                    self.origins.insert(root, steps);
+                    return true;
+                }
+                Some(existing) => {
+                    if is_better_trace(&steps, existing) {
+                        *existing = steps;
+                    }
+                }
+            }
+        }
+        newly_widened || removed_any
+    }
+
+    fn enforce_param_width(&mut self, depth_exceeded: &mut bool) -> bool {
+        if self.origins.len() <= MAX_SYM_PARAM_PATHS_PER_PARAM {
+            return false;
+        }
+        let mut counts = [0u16; 64];
+        for origin in self.origins.keys() {
+            if let SymOrigin::Param { param_idx, .. } = origin
+                && *param_idx < 64
+            {
+                counts[*param_idx as usize] = counts[*param_idx as usize].saturating_add(1);
+            }
+        }
+        let mut widened = false;
+        for (pidx, &cnt) in counts.iter().enumerate() {
+            if cnt as usize > MAX_SYM_PARAM_PATHS_PER_PARAM {
+                *depth_exceeded = true;
+                widened |= self.collapse_param(pidx as u32);
+            }
+        }
+        widened
+    }
+
+    /// Unions `other` into `self`. Returns `true` strictly when the abstract set grows.
+    fn union_from(&mut self, other: &Self, depth_exceeded: &mut bool) -> bool {
+        let mut changed = false;
+        let new_widened = other.widened_params & !self.widened_params;
+        if new_widened != 0 {
+            for pidx in 0..64u32 {
+                if (new_widened & (1u64 << pidx)) != 0 {
+                    changed |= self.collapse_param(pidx);
+                }
+            }
+        }
+        for (origin, steps) in &other.origins {
+            let norm_origin = match origin {
+                SymOrigin::Param { param_idx, offsets }
+                    if !offsets.is_empty() && self.is_param_widened(*param_idx) =>
+                {
+                    SymOrigin::Param {
+                        param_idx: *param_idx,
+                        offsets: Vec::new(),
+                    }
+                }
+                _ => origin.clone(),
+            };
+            match self.origins.get_mut(&norm_origin) {
+                None => {
+                    self.origins.insert(norm_origin, steps.clone());
+                    changed = true;
                 }
                 Some(existing) => {
                     if is_better_trace(steps, existing) {
@@ -209,7 +313,10 @@ impl SymTaintSet {
                 }
             }
         }
-        new_origin
+        if self.enforce_param_width(depth_exceeded) {
+            changed = true;
+        }
+        changed
     }
 
     fn with_step(
@@ -228,7 +335,10 @@ impl SymTaintSet {
                 append_trace_step(steps, step, max_hops, trace_truncated),
             );
         }
-        Self { origins }
+        Self {
+            origins,
+            widened_params: self.widened_params,
+        }
     }
 
     fn with_steps(
@@ -248,7 +358,10 @@ impl SymTaintSet {
             }
             origins.insert(origin.clone(), next);
         }
-        Self { origins }
+        Self {
+            origins,
+            widened_params: self.widened_params,
+        }
     }
 
     /// Extends every symbolic `Param` origin by reading field/index offset `off`,
@@ -263,7 +376,12 @@ impl SymTaintSet {
         for (origin, steps) in &self.origins {
             let projected = match origin {
                 SymOrigin::Param { param_idx, offsets } => {
-                    if offsets.len() >= max_depth {
+                    if self.is_param_widened(*param_idx) {
+                        SymOrigin::Param {
+                            param_idx: *param_idx,
+                            offsets: Vec::new(),
+                        }
+                    } else if offsets.len() >= max_depth {
                         *depth_exceeded = true;
                         origin.clone()
                     } else {
@@ -288,7 +406,10 @@ impl SymTaintSet {
                 }
             }
         }
-        Self { origins }
+        Self {
+            origins,
+            widened_params: self.widened_params,
+        }
     }
 }
 
@@ -337,6 +458,9 @@ enum SymShape {
         fields: BTreeMap<String, SymShape>,
         dynamic_index: Option<Box<SymShape>>,
         clean_fields: BTreeSet<String>,
+        /// Monotonic collapse flag: once node budget is exceeded, all nested field writes/joins
+        /// flatten into `own` so recursive self-referential structures (`self.x = [self]`) converge.
+        collapsed: bool,
     },
 }
 
@@ -354,8 +478,47 @@ impl SymShape {
                 fields: BTreeMap::new(),
                 dynamic_index: None,
                 clean_fields: BTreeSet::new(),
+                collapsed: false,
             }
         }
+    }
+
+    fn collapsed_from_set(set: SymTaintSet) -> Self {
+        if set.is_empty() {
+            Self::Bot
+        } else {
+            Self::Obj {
+                own: set,
+                fields: BTreeMap::new(),
+                dynamic_index: None,
+                clean_fields: BTreeSet::new(),
+                collapsed: true,
+            }
+        }
+    }
+
+    fn node_count(&self) -> usize {
+        match self {
+            Self::Bot => 0,
+            Self::Obj {
+                fields,
+                dynamic_index,
+                ..
+            } => {
+                1 + fields.values().map(Self::node_count).sum::<usize>()
+                    + dynamic_index.as_deref().map_or(0, Self::node_count)
+            }
+        }
+    }
+
+    fn collapse_if_oversized(&mut self, depth_exceeded: &mut bool) -> bool {
+        if self.node_count() <= MAX_SHAPE_NODES {
+            return false;
+        }
+        *depth_exceeded = true;
+        let flat = self.flatten_all(depth_exceeded);
+        *self = Self::collapsed_from_set(flat);
+        true
     }
 
     fn is_empty(&self) -> bool {
@@ -374,13 +537,13 @@ impl SymShape {
         }
     }
 
-    fn flatten_all(&self) -> SymTaintSet {
+    fn flatten_all(&self, depth_exceeded: &mut bool) -> SymTaintSet {
         let mut out = SymTaintSet::empty();
-        self.collect_all(&mut out);
+        self.collect_all(&mut out, depth_exceeded);
         out
     }
 
-    fn collect_all(&self, out: &mut SymTaintSet) {
+    fn collect_all(&self, out: &mut SymTaintSet, depth_exceeded: &mut bool) {
         if let Self::Obj {
             own,
             fields,
@@ -388,12 +551,12 @@ impl SymShape {
             ..
         } = self
         {
-            out.union_from(own);
+            out.union_from(own, depth_exceeded);
             for f in fields.values() {
-                f.collect_all(out);
+                f.collect_all(out, depth_exceeded);
             }
             if let Some(d) = dynamic_index {
-                d.collect_all(out);
+                d.collect_all(out, depth_exceeded);
             }
         }
     }
@@ -410,9 +573,18 @@ impl SymShape {
             (
                 Self::Obj {
                     own,
+                    collapsed: true,
+                    ..
+                },
+                Some(_),
+            ) => Self::collapsed_from_set(own.clone()),
+            (
+                Self::Obj {
+                    own,
                     fields,
                     dynamic_index,
                     clean_fields,
+                    collapsed: false,
                 },
                 Some((head, tail)),
             ) => match head {
@@ -468,6 +640,70 @@ impl SymShape {
         }
     }
 
+    fn fold_to_depth(&self, max_depth: usize, depth_exceeded: &mut bool) -> Self {
+        match self {
+            Self::Bot => Self::Bot,
+            Self::Obj {
+                own,
+                fields,
+                dynamic_index,
+                clean_fields,
+                collapsed,
+            } => {
+                if *collapsed {
+                    return Self::collapsed_from_set(own.clone());
+                }
+                if max_depth == 0 {
+                    let mut folded = own.clone();
+                    let mut had_nested = false;
+                    for v in fields.values() {
+                        if !v.is_empty() {
+                            had_nested = true;
+                            v.collect_all(&mut folded, depth_exceeded);
+                        }
+                    }
+                    if let Some(d) = dynamic_index
+                        && !d.is_empty()
+                    {
+                        had_nested = true;
+                        d.collect_all(&mut folded, depth_exceeded);
+                    }
+                    if had_nested {
+                        *depth_exceeded = true;
+                    }
+                    Self::from_set(folded)
+                } else {
+                    let new_fields: BTreeMap<String, Self> = fields
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            let fv = v.fold_to_depth(max_depth - 1, depth_exceeded);
+                            (!fv.is_empty()).then(|| (k.clone(), fv))
+                        })
+                        .collect();
+                    let new_dyn = dynamic_index.as_deref().and_then(|d| {
+                        let fd = d.fold_to_depth(max_depth - 1, depth_exceeded);
+                        (!fd.is_empty()).then(|| Box::new(fd))
+                    });
+                    if own.is_empty()
+                        && new_fields.is_empty()
+                        && new_dyn.is_none()
+                        && clean_fields.is_empty()
+                    {
+                        Self::Bot
+                    } else {
+                        Self::Obj {
+                            own: own.clone(),
+                            fields: new_fields,
+                            dynamic_index: new_dyn,
+                            clean_fields: clean_fields.clone(),
+                            collapsed: false,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn write(
         &mut self,
         offsets: &[LvalOffset],
@@ -476,16 +712,32 @@ impl SymShape {
         depth_exceeded: &mut bool,
     ) {
         let Some((head, tail)) = offsets.split_first() else {
-            *self = val;
+            *self = val.fold_to_depth(max_depth, depth_exceeded);
+            self.collapse_if_oversized(depth_exceeded);
             return;
         };
+        if matches!(
+            self,
+            Self::Obj {
+                collapsed: true,
+                ..
+            }
+        ) {
+            let flat = val.flatten_all(depth_exceeded);
+            if !flat.is_empty()
+                && let Self::Obj { own, .. } = self
+            {
+                own.union_from(&flat, depth_exceeded);
+            }
+            return;
+        }
         if max_depth == 0 {
             *depth_exceeded = true;
-            let flat = val.flatten_all();
+            let flat = val.flatten_all(depth_exceeded);
             if !flat.is_empty()
                 && let Self::Obj { own, .. } = self.ensure_obj()
             {
-                own.union_from(&flat);
+                own.union_from(&flat, depth_exceeded);
             }
             return;
         }
@@ -520,10 +772,20 @@ impl SymShape {
                 }
             }
         }
+        self.collapse_if_oversized(depth_exceeded);
     }
 
     fn taint_container(&mut self, val: &SymTaintSet, max_depth: usize, depth_exceeded: &mut bool) {
         if val.is_empty() {
+            return;
+        }
+        if let Self::Obj {
+            own,
+            collapsed: true,
+            ..
+        } = self
+        {
+            own.union_from(val, depth_exceeded);
             return;
         }
         let Self::Obj { dynamic_index, .. } = self.ensure_obj() else {
@@ -536,6 +798,7 @@ impl SymShape {
         } else {
             slot.join(&Self::from_set(val.clone()), max_depth - 1, depth_exceeded);
         }
+        self.collapse_if_oversized(depth_exceeded);
     }
 
     fn with_step(
@@ -551,6 +814,7 @@ impl SymShape {
                 fields,
                 dynamic_index,
                 clean_fields,
+                collapsed,
             } => Self::Obj {
                 own: own.with_step(step, max_hops, trace_truncated),
                 fields: fields
@@ -561,6 +825,7 @@ impl SymShape {
                     .as_deref()
                     .map(|d| Box::new(d.with_step(step, max_hops, trace_truncated))),
                 clean_fields: clean_fields.clone(),
+                collapsed: *collapsed,
             },
         }
     }
@@ -579,6 +844,7 @@ impl SymShape {
                 fields,
                 dynamic_index,
                 clean_fields,
+                collapsed,
             } => Self::Obj {
                 own: own.with_steps(extra, max_hops, trace_truncated),
                 fields: fields
@@ -589,6 +855,7 @@ impl SymShape {
                     .as_deref()
                     .map(|d| Box::new(d.with_steps(extra, max_hops, trace_truncated))),
                 clean_fields: clean_fields.clone(),
+                collapsed: *collapsed,
             },
         }
     }
@@ -601,27 +868,29 @@ impl SymShape {
             if !other.is_empty() {
                 *depth_exceeded = true;
             }
-            let flat = other.flatten_all();
+            let flat = other.flatten_all(depth_exceeded);
             if flat.is_empty() {
                 return false;
             }
             let Self::Obj { own, .. } = self.ensure_obj() else {
                 unreachable!()
             };
-            return own.union_from(&flat);
+            return own.union_from(&flat, depth_exceeded);
         }
         let Self::Obj {
             own: o_own,
             fields: o_fields,
             dynamic_index: o_dyn,
             clean_fields: o_clean,
+            collapsed: o_collapsed,
         } = other
         else {
             return false;
         };
 
         if matches!(self, Self::Bot) {
-            let mut next = other.clone();
+            let mut next = other.fold_to_depth(max_depth, depth_exceeded);
+            next.collapse_if_oversized(depth_exceeded);
             next.prune_empty();
             if matches!(next, Self::Bot) {
                 return false;
@@ -629,17 +898,33 @@ impl SymShape {
             *self = next;
             return true;
         }
+        if let Self::Obj {
+            own,
+            collapsed: true,
+            ..
+        } = self
+        {
+            let flat = other.flatten_all(depth_exceeded);
+            return own.union_from(&flat, depth_exceeded);
+        }
+        if *o_collapsed {
+            let mut flat = self.flatten_all(depth_exceeded);
+            flat.union_from(&other.flatten_all(depth_exceeded), depth_exceeded);
+            *self = Self::collapsed_from_set(flat);
+            return true;
+        }
         let Self::Obj {
             own,
             fields,
             dynamic_index,
             clean_fields,
+            collapsed: _,
         } = self
         else {
             unreachable!()
         };
 
-        let mut changed = own.union_from(o_own);
+        let mut changed = own.union_from(o_own, depth_exceeded);
         let before_clean = clean_fields.len();
         clean_fields.retain(|k| o_clean.contains(k) && !o_fields.contains_key(k));
         if clean_fields.len() != before_clean {
@@ -657,6 +942,9 @@ impl SymShape {
             let slot = dynamic_index.get_or_insert_with(|| Box::new(Self::bot()));
             changed |= slot.join(od, max_depth - 1, depth_exceeded);
         }
+        if self.collapse_if_oversized(depth_exceeded) {
+            changed = true;
+        }
         changed
     }
 
@@ -667,6 +955,7 @@ impl SymShape {
                 fields: BTreeMap::new(),
                 dynamic_index: None,
                 clean_fields: BTreeSet::new(),
+                collapsed: false,
             };
         }
         self
@@ -701,10 +990,10 @@ impl SymShape {
         if max_depth == 0 {
             let mut folded = SymTaintSet::empty();
             for v in fields.values() {
-                v.collect_all(&mut folded);
+                v.collect_all(&mut folded, depth_exceeded);
             }
             if let Some(d) = dynamic_index {
-                d.collect_all(&mut folded);
+                d.collect_all(&mut folded, depth_exceeded);
             }
             if !folded.is_empty() {
                 *depth_exceeded = true;
@@ -733,6 +1022,15 @@ type SymEnv = BTreeMap<VarBase, SymShape>;
 
 /// Computes strongly connected components in deterministic callees-first order.
 pub fn compute_tarjan_sccs(model: &ProgramModel) -> Vec<Vec<FuncId>> {
+    compute_tarjan_sccs_subset(model, None)
+}
+
+/// Computes callees-first Tarjan SCCs restricted to a forward-closed `subset` of callables
+/// (or all callables in `model` when `subset` is `None`).
+fn compute_tarjan_sccs_subset(
+    model: &ProgramModel,
+    subset: Option<&BTreeSet<FuncId>>,
+) -> Vec<Vec<FuncId>> {
     let n = model.funcs.len();
     let mut index: u32 = 0;
     let mut indices: Vec<Option<u32>> = vec![None; n];
@@ -799,13 +1097,122 @@ pub fn compute_tarjan_sccs(model: &ProgramModel) -> Vec<Vec<FuncId>> {
         sccs: &mut sccs,
     };
 
-    for v in 0..n {
-        if t.indices[v].is_none() {
-            t.strongconnect(v);
+    match subset {
+        None => {
+            for v in 0..n {
+                if t.indices[v].is_none() {
+                    t.strongconnect(v);
+                }
+            }
+        }
+        Some(fids) => {
+            for &fid in fids {
+                let v = fid.0 as usize;
+                if v < n && t.indices[v].is_none() {
+                    t.strongconnect(v);
+                }
+            }
         }
     }
 
     sccs
+}
+
+#[inline]
+fn bound_has_source(bound: &BoundTaintSpecs) -> bool {
+    !bound.sources.is_empty()
+        || !bound.exact_rval_sources.is_empty()
+        || !bound.nonexact_source_spans.is_empty()
+}
+
+#[inline]
+fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
+    !bound.sinks.is_empty() || !bound.term_sinks.is_empty()
+}
+
+/// Computes the exact forward-closed set of functions that can participate in any
+/// source-to-sink interprocedural taint flow:
+/// `forward_reachable(reverse_reachable(src_funcs) ∩ reverse_reachable(sink_funcs))`.
+fn compute_relevant_funcs(
+    model: &ProgramModel,
+    src_funcs: &BTreeSet<FuncId>,
+    sink_funcs: &BTreeSet<FuncId>,
+) -> BTreeSet<FuncId> {
+    if src_funcs.is_empty() || sink_funcs.is_empty() {
+        return BTreeSet::new();
+    }
+    let n = model.funcs.len();
+    let mut rev: Vec<Vec<FuncId>> = vec![Vec::new(); n];
+    for (&caller, callees) in &model.call_graph.caller_callees {
+        for &callee in callees {
+            let ci = callee.0 as usize;
+            if ci < n {
+                rev[ci].push(caller);
+            }
+        }
+    }
+
+    let mut can_reach_src = vec![false; n];
+    let mut queue = VecDeque::new();
+    for &fid in src_funcs {
+        let i = fid.0 as usize;
+        if i < n && !can_reach_src[i] {
+            can_reach_src[i] = true;
+            queue.push_back(fid);
+        }
+    }
+    while let Some(fid) = queue.pop_front() {
+        for &caller in &rev[fid.0 as usize] {
+            let ci = caller.0 as usize;
+            if ci < n && !can_reach_src[ci] {
+                can_reach_src[ci] = true;
+                queue.push_back(caller);
+            }
+        }
+    }
+
+    let mut can_reach_sink = vec![false; n];
+    for &fid in sink_funcs {
+        let i = fid.0 as usize;
+        if i < n && !can_reach_sink[i] {
+            can_reach_sink[i] = true;
+            queue.push_back(fid);
+        }
+    }
+    while let Some(fid) = queue.pop_front() {
+        for &caller in &rev[fid.0 as usize] {
+            let ci = caller.0 as usize;
+            if ci < n && !can_reach_sink[ci] {
+                can_reach_sink[ci] = true;
+                queue.push_back(caller);
+            }
+        }
+    }
+
+    let mut relevant = vec![false; n];
+    for i in 0..n {
+        if can_reach_src[i] && can_reach_sink[i] {
+            relevant[i] = true;
+            queue.push_back(FuncId(i as u32));
+        }
+    }
+    while let Some(fid) = queue.pop_front() {
+        for &callee in model.call_graph.callees_of(fid) {
+            let ci = callee.0 as usize;
+            if ci < n && !relevant[ci] {
+                relevant[ci] = true;
+                queue.push_back(callee);
+            }
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for (i, &is_rel) in relevant.iter().enumerate() {
+        if is_rel {
+            out.insert(FuncId(i as u32));
+        }
+    }
+    out
 }
 
 // =============================================================================
@@ -825,23 +1232,46 @@ pub fn solve_taint_rule(
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
 ) -> InterprocOutput {
-    let scc_order = compute_tarjan_sccs(model);
     let mut summaries: BTreeMap<FuncId, FunctionSummary> = BTreeMap::new();
     let mut trace_data: BTreeMap<FuncId, SummaryTraceData> = BTreeMap::new();
     let mut findings: BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding> =
         BTreeMap::new();
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
 
-    // Pre-bind taint specs once per callable (ADR 0001).
+    // Pre-bind taint specs only for files that actually contain specs for `rule_id` (ADR 0001).
     let mut bound_specs: BTreeMap<FuncId, BoundTaintSpecs> = BTreeMap::new();
+    let mut has_any_spec = false;
+    let mut src_funcs: BTreeSet<FuncId> = BTreeSet::new();
+    let mut sink_funcs: BTreeSet<FuncId> = BTreeSet::new();
     for (&fid, &cfg) in cfgs {
-        if let Some(specs) = raw_specs_by_file.get(&cfg.file) {
-            bound_specs.insert(fid, bind_taint_specs(cfg, specs, rule_id));
-        } else {
-            bound_specs.insert(fid, BoundTaintSpecs::default());
+        let Some(&specs) = raw_specs_by_file.get(&cfg.file) else {
+            continue;
+        };
+        if !specs.iter().any(|s| s.rule_id == rule_id) {
+            continue;
         }
+        has_any_spec = true;
+        let bound = bind_taint_specs(cfg, specs, rule_id);
+        if bound_has_source(&bound) {
+            src_funcs.insert(fid);
+        }
+        if bound_has_sink(&bound) {
+            sink_funcs.insert(fid);
+        }
+        bound_specs.insert(fid, bound);
     }
 
+    let scc_order = if has_any_spec {
+        let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
+        if relevant.is_empty() {
+            return InterprocOutput::default();
+        }
+        compute_tarjan_sccs_subset(model, Some(&relevant))
+    } else {
+        compute_tarjan_sccs(model)
+    };
+
+    let empty_bound = BoundTaintSpecs::default();
     let max_scc_rounds = limits.max_scc_rounds.max(1);
 
     for scc in &scc_order {
@@ -858,9 +1288,7 @@ pub fn solve_taint_rule(
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
                 };
-                let specs = bound_specs
-                    .get(&fid)
-                    .expect("bound_specs populated for all cfgs");
+                let specs = bound_specs.get(&fid).unwrap_or(&empty_bound);
                 let env = FnSolveEnv {
                     model,
                     summaries: &summaries,
@@ -920,68 +1348,204 @@ pub fn solve_taint_rule(
 // Incremental summary solver with Early Cutoff #2 and FileSpanMap (ADR 0005)
 // =============================================================================
 
+/// Compact per-callable IR-to-span table stored inside [`FileSpanMap`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CallableSpanTable {
+    pub callable_span: ByteSpan,
+    pub instr_spans: Vec<(octo_core::IlNodeId, ByteSpan)>,
+    pub instr_rval_spans: Vec<(octo_core::IlNodeId, u32, ByteSpan)>,
+    pub term_spans: Vec<(BasicBlockId, ByteSpan)>,
+    pub term_rval_spans: Vec<(BasicBlockId, u32, ByteSpan)>,
+}
+
 /// Per-file span table mapping stable file-local IR keys to current UTF-8 [`ByteSpan`]s.
 ///
 /// Paired with span-decoupled [`FunctionSummary`] equality so whitespace and sibling edits
 /// halt caller re-solving cascades while Stage 5 materializes exact updated spans (ADR 0005).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileSpanMap {
-    pub callable_spans: BTreeMap<CallableId, ByteSpan>,
-    pub instr_spans: BTreeMap<(CallableId, octo_core::IlNodeId), ByteSpan>,
-    pub term_spans: BTreeMap<(CallableId, BasicBlockId), ByteSpan>,
+    pub callables: BTreeMap<CallableId, CallableSpanTable>,
 }
 
 impl FileSpanMap {
     /// Builds a [`FileSpanMap`] directly from a file's lowered CFGs.
     pub fn from_file_cfgs(cfgs: &FileCfgs) -> Self {
         let mut map = Self::default();
+        let mut rval_buf = Vec::new();
         for cfg in &cfgs.cfgs {
-            map.callable_spans.insert(cfg.callable, cfg.origin.range);
+            let mut table = CallableSpanTable {
+                callable_span: cfg.origin.range,
+                ..CallableSpanTable::default()
+            };
             for block in &cfg.blocks {
-                if let Some(span) = terminator_span(&block.terminator) {
-                    map.term_spans.insert((cfg.callable, block.id), span);
-                }
                 for instr in &block.instrs {
-                    map.instr_spans
-                        .insert((cfg.callable, instr.id), instr.origin.range);
+                    table.instr_spans.push((instr.id, instr.origin.range));
+                    rval_buf.clear();
+                    collect_instr_rval_spans(instr, &mut rval_buf);
+                    for (idx, &sp) in rval_buf.iter().enumerate() {
+                        table.instr_rval_spans.push((instr.id, idx as u32, sp));
+                    }
+                }
+                if let Some(rv) = terminator_rval(&block.terminator) {
+                    table.term_spans.push((block.id, rv.origin.range));
+                    rval_buf.clear();
+                    collect_rval_spans(rv, &mut rval_buf);
+                    for (idx, &sp) in rval_buf.iter().enumerate() {
+                        table.term_rval_spans.push((block.id, idx as u32, sp));
+                    }
                 }
             }
+            map.callables.insert(cfg.callable, table);
         }
         map
     }
 
-    /// Computes a best-effort `old_span -> new_span` map between two revisions of the same file.
+    /// Computes an exact `old_span -> new_span` remap table for one `callable` between two
+    /// revisions of the same file.
+    ///
+    /// Returns `false` if the callable's IR structure (instruction/rval/terminator keys) changed
+    /// or produced conflicting span mappings.
+    pub fn diff_callable_spans(
+        &self,
+        callable: CallableId,
+        next: &FileSpanMap,
+        out: &mut BTreeMap<ByteSpan, ByteSpan>,
+    ) -> bool {
+        let (Some(old_t), Some(new_t)) =
+            (self.callables.get(&callable), next.callables.get(&callable))
+        else {
+            return false;
+        };
+        if old_t.instr_spans.len() != new_t.instr_spans.len()
+            || old_t.instr_rval_spans.len() != new_t.instr_rval_spans.len()
+            || old_t.term_spans.len() != new_t.term_spans.len()
+            || old_t.term_rval_spans.len() != new_t.term_rval_spans.len()
+        {
+            return false;
+        }
+        let mut record = |old_sp: ByteSpan, new_sp: ByteSpan| -> bool {
+            if let Some(&prev) = out.get(&old_sp) {
+                return prev == new_sp;
+            }
+            if old_sp != new_sp {
+                out.insert(old_sp, new_sp);
+            }
+            true
+        };
+        if !record(old_t.callable_span, new_t.callable_span) {
+            return false;
+        }
+        for (&(ok, os), &(nk, ns)) in old_t.instr_spans.iter().zip(new_t.instr_spans.iter()) {
+            if ok != nk || !record(os, ns) {
+                return false;
+            }
+        }
+        for (&(ok, oi, os), &(nk, ni, ns)) in old_t
+            .instr_rval_spans
+            .iter()
+            .zip(new_t.instr_rval_spans.iter())
+        {
+            if ok != nk || oi != ni || !record(os, ns) {
+                return false;
+            }
+        }
+        for (&(ok, os), &(nk, ns)) in old_t.term_spans.iter().zip(new_t.term_spans.iter()) {
+            if ok != nk || !record(os, ns) {
+                return false;
+            }
+        }
+        for (&(ok, oi, os), &(nk, ni, ns)) in old_t
+            .term_rval_spans
+            .iter()
+            .zip(new_t.term_rval_spans.iter())
+        {
+            if ok != nk || oi != ni || !record(os, ns) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Computes `old_span -> new_span` mappings across all structurally-matching callables
+    /// between two revisions of the same file.
     pub fn diff_spans(&self, next: &FileSpanMap, out: &mut BTreeMap<ByteSpan, ByteSpan>) {
-        for (cid, &old_sp) in &self.callable_spans {
-            if let Some(&new_sp) = next.callable_spans.get(cid)
-                && old_sp != new_sp
-            {
-                out.insert(old_sp, new_sp);
-            }
-        }
-        for (k, &old_sp) in &self.instr_spans {
-            if let Some(&new_sp) = next.instr_spans.get(k)
-                && old_sp != new_sp
-            {
-                out.insert(old_sp, new_sp);
-            }
-        }
-        for (k, &old_sp) in &self.term_spans {
-            if let Some(&new_sp) = next.term_spans.get(k)
-                && old_sp != new_sp
-            {
-                out.insert(old_sp, new_sp);
+        for &cid in self.callables.keys() {
+            let mut tmp = BTreeMap::new();
+            if self.diff_callable_spans(cid, next, &mut tmp) {
+                out.extend(tmp);
             }
         }
     }
 }
 
-fn terminator_span(term: &Terminator) -> Option<ByteSpan> {
+fn collect_rval_spans(rv: &Rval, out: &mut Vec<ByteSpan>) {
+    out.push(rv.origin.range);
+    match &rv.kind {
+        RvalKind::Var(_) | RvalKind::Literal => {}
+        RvalKind::Unary(inner) => collect_rval_spans(inner, out),
+        RvalKind::Binary(l, r) => {
+            collect_rval_spans(l, out);
+            collect_rval_spans(r, out);
+        }
+        RvalKind::Container(items) | RvalKind::Format(items) => {
+            for item in items {
+                collect_rval_spans(item, out);
+            }
+        }
+    }
+}
+
+fn collect_instr_rval_spans(instr: &IlInstr, out: &mut Vec<ByteSpan>) {
+    match &instr.kind {
+        IlInstrKind::Assign { src, .. } => collect_rval_spans(src, out),
+        IlInstrKind::Call {
+            callee,
+            receiver,
+            args,
+            kwargs,
+            ..
+        } => {
+            if let CallTarget::Dynamic(rv) = callee {
+                collect_rval_spans(rv, out);
+            }
+            if let Some(recv) = receiver {
+                collect_rval_spans(recv, out);
+            }
+            for a in args {
+                collect_rval_spans(a, out);
+            }
+            for (_, v) in kwargs {
+                collect_rval_spans(v, out);
+            }
+        }
+        IlInstrKind::Opaque { inputs, .. } => {
+            for inp in inputs {
+                collect_rval_spans(inp, out);
+            }
+        }
+    }
+}
+
+fn terminator_rval(term: &Terminator) -> Option<&Rval> {
     match term {
-        Terminator::Branch { cond, .. } => Some(cond.origin.range),
-        Terminator::Return(Some(rv)) | Terminator::Throw(Some(rv)) => Some(rv.origin.range),
+        Terminator::Branch { cond, .. } => Some(cond),
+        Terminator::Return(Some(rv)) | Terminator::Throw(Some(rv)) => Some(rv),
         _ => None,
     }
+}
+
+/// Bundled inputs to [`solve_taint_rule_incremental`].
+pub struct IncrementalSolveInput<'a> {
+    pub model: &'a ProgramModel,
+    pub cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
+    pub raw_specs_by_file: &'a BTreeMap<FileId, &'a [RawSpecMatch]>,
+    pub file_texts: &'a BTreeMap<FileId, &'a str>,
+    pub rule_id: RuleId,
+    pub library_models: &'a LibraryModelCatalog,
+    pub limits: &'a TaintLimits,
+    pub dirty_files: &'a BTreeSet<FileId>,
+    /// `(old_span_map, new_span_map)` pairs for dirty files that retained a prior [`FileSpanMap`].
+    pub changed_span_maps: &'a BTreeMap<FileId, (&'a FileSpanMap, &'a FileSpanMap)>,
 }
 
 /// Observability counters returned by [`solve_taint_rule_incremental`].
@@ -1004,6 +1568,9 @@ enum CallResolutionKeys {
 #[derive(Clone, Debug, Default)]
 pub struct IncrementalRuleCache {
     initialized: bool,
+    spec_files: BTreeSet<FileId>,
+    fn_has_source: BTreeSet<(FileId, CallableId)>,
+    fn_has_sink: BTreeSet<(FileId, CallableId)>,
     summaries: BTreeMap<(FileId, CallableId), FunctionSummary>,
     trace_data: BTreeMap<(FileId, CallableId), SummaryTraceData>,
     fn_findings: BTreeMap<(FileId, CallableId), Vec<InterprocFinding>>,
@@ -1030,6 +1597,109 @@ impl IncrementalRuleCache {
     /// Clears all cached state so the next solve runs cold.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    fn sync_file_spec_presence(
+        &mut self,
+        model: &ProgramModel,
+        files_to_check: &BTreeSet<FileId>,
+        cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+        raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
+        rule_id: RuleId,
+        prebound: &mut BTreeMap<FuncId, BoundTaintSpecs>,
+    ) {
+        self.fn_has_source
+            .retain(|k| model.local_to_func.contains_key(k));
+        self.fn_has_sink
+            .retain(|k| model.local_to_func.contains_key(k));
+        self.spec_files.retain(|&file| {
+            model
+                .local_to_func
+                .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
+                .next()
+                .is_some()
+        });
+
+        for &file in files_to_check {
+            let old_src: Vec<_> = self
+                .fn_has_source
+                .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
+                .copied()
+                .collect();
+            for k in old_src {
+                self.fn_has_source.remove(&k);
+            }
+            let old_sink: Vec<_> = self
+                .fn_has_sink
+                .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
+                .copied()
+                .collect();
+            for k in old_sink {
+                self.fn_has_sink.remove(&k);
+            }
+
+            if let Some(&specs) = raw_specs_by_file.get(&file)
+                && specs.iter().any(|s| s.rule_id == rule_id)
+            {
+                self.spec_files.insert(file);
+                for (&(_, cid), &fid) in model
+                    .local_to_func
+                    .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
+                {
+                    if let Some(&cfg) = cfgs.get(&fid) {
+                        let bound = bind_taint_specs(cfg, specs, rule_id);
+                        if bound_has_source(&bound) {
+                            self.fn_has_source.insert((file, cid));
+                        }
+                        if bound_has_sink(&bound) {
+                            self.fn_has_sink.insert((file, cid));
+                        }
+                        prebound.insert(fid, bound);
+                    }
+                }
+            } else {
+                self.spec_files.remove(&file);
+            }
+        }
+    }
+
+    /// Updates cached source/sink presence for `dirty_files` and returns the exact set of
+    /// `FileId`s whose CFGs/RawSpecs may be needed to incrementally solve this rule.
+    pub fn plan_needed_files(
+        &mut self,
+        model: &ProgramModel,
+        dirty_files: &BTreeSet<FileId>,
+        dirty_cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+        dirty_raw_specs: &BTreeMap<FileId, &[RawSpecMatch]>,
+        rule_id: RuleId,
+    ) -> BTreeSet<FileId> {
+        let mut prebound = BTreeMap::new();
+        self.sync_file_spec_presence(
+            model,
+            dirty_files,
+            dirty_cfgs,
+            dirty_raw_specs,
+            rule_id,
+            &mut prebound,
+        );
+        if self.spec_files.is_empty() {
+            return BTreeSet::new();
+        }
+        let src_funcs: BTreeSet<FuncId> = self
+            .fn_has_source
+            .iter()
+            .filter_map(|&(f, c)| model.func_id(f, c))
+            .collect();
+        let sink_funcs: BTreeSet<FuncId> = self
+            .fn_has_sink
+            .iter()
+            .filter_map(|&(f, c)| model.func_id(f, c))
+            .collect();
+        let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
+        relevant
+            .into_iter()
+            .map(|fid| model.func(fid).file)
+            .collect()
     }
 }
 
@@ -1088,14 +1758,29 @@ fn remap_trace_data_fids(
         param_ret_traces: td.param_ret_traces.clone(),
         param_sink_traces,
         internal_src_mut_traces: td.internal_src_mut_traces.clone(),
-        param_mut_traces: td.param_mut_traces.clone(),
     })
 }
 
-fn record_step_span_remaps(
+fn resolve_span_with_override(
+    file: FileId,
+    span: ByteSpan,
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+    override_file: Option<(FileId, &BTreeMap<ByteSpan, ByteSpan>)>,
+) -> ByteSpan {
+    if let Some((of, omap)) = override_file
+        && of == file
+        && let Some(&next) = omap.get(&span)
+    {
+        return next;
+    }
+    remap_span(file, span, remaps).0
+}
+
+fn steps_match_under_remaps(
     old_steps: &[TaintTraceStep],
     new_steps: &[TaintTraceStep],
-    out: &mut BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+    override_file: Option<(FileId, &BTreeMap<ByteSpan, ByteSpan>)>,
 ) -> bool {
     if old_steps.len() != new_steps.len() {
         return false;
@@ -1104,20 +1789,20 @@ fn record_step_span_remaps(
         if o.file != n.file || o.kind != n.kind {
             return false;
         }
-        if o.span != n.span {
-            out.entry(o.file).or_default().insert(o.span, n.span);
+        if resolve_span_with_override(o.file, o.span, remaps, override_file) != n.span {
+            return false;
         }
     }
     true
 }
 
-/// Computes `old_span -> new_span` mappings between two semantically equivalent revisions of a
-/// callable's `SummaryTraceData`. Returns `None` if trace step structure or counts changed,
-/// signaling that callers should be re-solved to keep stitched traces exact.
-fn diff_trace_data_spans(
+/// Verifies that every span in `old_td` maps via the [`FileSpanMap`]-derived remap tables
+/// to the exact corresponding span in `new_td` with identical trace structure.
+fn trace_data_matches_under_remaps(
     old_td: &SummaryTraceData,
     new_td: &SummaryTraceData,
-    out: &mut BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+    override_file: Option<(FileId, &BTreeMap<ByteSpan, ByteSpan>)>,
 ) -> bool {
     if old_td.source_meta.len() != new_td.source_meta.len()
         || old_td.sink_meta.len() != new_td.sink_meta.len()
@@ -1125,24 +1810,17 @@ fn diff_trace_data_spans(
         || old_td.param_ret_traces.len() != new_td.param_ret_traces.len()
         || old_td.param_sink_traces.len() != new_td.param_sink_traces.len()
         || old_td.internal_src_mut_traces.len() != new_td.internal_src_mut_traces.len()
-        || old_td.param_mut_traces.len() != new_td.param_mut_traces.len()
     {
         return false;
     }
     for ((of, os, _), (nf, ns, _)) in old_td.source_meta.iter().zip(new_td.source_meta.iter()) {
-        if of != nf {
+        if of != nf || resolve_span_with_override(*of, *os, remaps, override_file) != *ns {
             return false;
-        }
-        if os != ns {
-            out.entry(*of).or_default().insert(*os, *ns);
         }
     }
     for ((of, os, _), (nf, ns, _)) in old_td.sink_meta.iter().zip(new_td.sink_meta.iter()) {
-        if of != nf {
+        if of != nf || resolve_span_with_override(*of, *os, remaps, override_file) != *ns {
             return false;
-        }
-        if os != ns {
-            out.entry(*of).or_default().insert(*os, *ns);
         }
     }
     for ((ok, ov), (nk, nv)) in old_td
@@ -1150,7 +1828,7 @@ fn diff_trace_data_spans(
         .iter()
         .zip(new_td.internal_src_ret_traces.iter())
     {
-        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+        if ok != nk || !steps_match_under_remaps(ov, nv, remaps, override_file) {
             return false;
         }
     }
@@ -1159,7 +1837,7 @@ fn diff_trace_data_spans(
         .iter()
         .zip(new_td.param_ret_traces.iter())
     {
-        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+        if ok != nk || !steps_match_under_remaps(ov, nv, remaps, override_file) {
             return false;
         }
     }
@@ -1168,7 +1846,7 @@ fn diff_trace_data_spans(
         .iter()
         .zip(new_td.param_sink_traces.iter())
     {
-        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+        if ok != nk || !steps_match_under_remaps(ov, nv, remaps, override_file) {
             return false;
         }
     }
@@ -1177,16 +1855,7 @@ fn diff_trace_data_spans(
         .iter()
         .zip(new_td.internal_src_mut_traces.iter())
     {
-        if ok != nk || !record_step_span_remaps(ov, nv, out) {
-            return false;
-        }
-    }
-    for ((ok, ov), (nk, nv)) in old_td
-        .param_mut_traces
-        .iter()
-        .zip(new_td.param_mut_traces.iter())
-    {
-        if ok != nk || !record_step_span_remaps(ov, nv, out) {
+        if ok != nk || !steps_match_under_remaps(ov, nv, remaps, override_file) {
             return false;
         }
     }
@@ -1248,7 +1917,6 @@ fn apply_remaps_to_trace_data(
         .chain(td.param_ret_traces.values_mut())
         .chain(td.param_sink_traces.values_mut())
         .chain(td.internal_src_mut_traces.values_mut())
-        .chain(td.param_mut_traces.values_mut())
     {
         for step in steps {
             let (next, changed) = remap_span(step.file, step.span, remaps);
@@ -1265,28 +1933,97 @@ fn apply_remaps_to_trace_data(
 /// span-decoupled [`FunctionSummary`]s across revisions and enforcing Early Cutoff #2 (ADR 0005).
 ///
 /// Produces findings, summaries, and completeness diagnostics identical to [`solve_taint_rule`].
-#[allow(clippy::too_many_arguments)]
 pub fn solve_taint_rule_incremental(
-    model: &ProgramModel,
-    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
-    raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
-    file_texts: &BTreeMap<FileId, &str>,
-    rule_id: RuleId,
-    library_models: &LibraryModelCatalog,
-    limits: &TaintLimits,
-    dirty_files: &BTreeSet<FileId>,
+    input: &IncrementalSolveInput<'_>,
     cache: &mut IncrementalRuleCache,
 ) -> (InterprocOutput, IncrementalSolveStats) {
+    let IncrementalSolveInput {
+        model,
+        cfgs,
+        raw_specs_by_file,
+        file_texts,
+        rule_id,
+        library_models,
+        limits,
+        dirty_files,
+        changed_span_maps,
+    } = *input;
     let mut stats = IncrementalSolveStats::default();
-    let scc_order = compute_tarjan_sccs(model);
 
-    // Map current FuncId <-> stable (FileId, CallableId) keys.
+    // Update cached source/sink presence for dirty files (or all files when uninitialized).
+    let mut prebound_specs: BTreeMap<FuncId, BoundTaintSpecs> = BTreeMap::new();
+    let files_to_sync: BTreeSet<FileId> = if !cache.initialized {
+        let mut all = dirty_files.clone();
+        all.extend(raw_specs_by_file.keys().copied());
+        all
+    } else {
+        dirty_files.clone()
+    };
+    cache.sync_file_spec_presence(
+        model,
+        &files_to_sync,
+        cfgs,
+        raw_specs_by_file,
+        rule_id,
+        &mut prebound_specs,
+    );
+
+    let (relevant_funcs, scc_order) = if cache.spec_files.is_empty() {
+        if raw_specs_by_file.is_empty() && !cache.initialized {
+            // Synthetic zero-spec test harness mode (e.g., parser-free convergence tests).
+            let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
+            let sccs = compute_tarjan_sccs(model);
+            (all, sccs)
+        } else {
+            cache.summaries.clear();
+            cache.trace_data.clear();
+            cache.fn_findings.clear();
+            cache.fn_incomplete.clear();
+            cache.scc_incomplete.clear();
+            cache.prev_func_keys.clear();
+            cache.prev_call_targets.clear();
+            cache.prev_param_names.clear();
+            cache.prev_is_cyclic.clear();
+            cache.initialized = true;
+            return (InterprocOutput::default(), stats);
+        }
+    } else {
+        let src_funcs: BTreeSet<FuncId> = cache
+            .fn_has_source
+            .iter()
+            .filter_map(|&(f, c)| model.func_id(f, c))
+            .collect();
+        let sink_funcs: BTreeSet<FuncId> = cache
+            .fn_has_sink
+            .iter()
+            .filter_map(|&(f, c)| model.func_id(f, c))
+            .collect();
+        let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
+        if relevant.is_empty() {
+            cache.summaries.clear();
+            cache.trace_data.clear();
+            cache.fn_findings.clear();
+            cache.fn_incomplete.clear();
+            cache.scc_incomplete.clear();
+            cache.prev_func_keys.clear();
+            cache.prev_call_targets.clear();
+            cache.prev_param_names.clear();
+            cache.prev_is_cyclic.clear();
+            cache.initialized = true;
+            return (InterprocOutput::default(), stats);
+        }
+        let sccs = compute_tarjan_sccs_subset(model, Some(&relevant));
+        (relevant, sccs)
+    };
+
+    // Map current FuncId <-> stable (FileId, CallableId) keys strictly for `relevant_funcs`.
     let mut cur_keys: BTreeMap<FuncId, (FileId, CallableId)> = BTreeMap::new();
     let mut key_to_cur_fid: BTreeMap<(FileId, CallableId), FuncId> = BTreeMap::new();
-    for meta in &model.funcs {
+    for &fid in &relevant_funcs {
+        let meta = model.func(fid);
         let key = (meta.file, meta.callable);
-        cur_keys.insert(meta.id, key);
-        key_to_cur_fid.insert(key, meta.id);
+        cur_keys.insert(fid, key);
+        key_to_cur_fid.insert(key, fid);
     }
 
     let mut old_to_new_fid: BTreeMap<FuncId, FuncId> = BTreeMap::new();
@@ -1298,31 +2035,33 @@ pub fn solve_taint_rule_incremental(
         }
     }
 
-    // Build current call-target snapshots per callable.
+    // Build current call-target snapshots strictly for callables in `relevant_funcs`.
     let mut cur_call_targets: BTreeMap<
         (FileId, CallableId),
         BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>,
     > = BTreeMap::new();
-    for (site_key, site_meta) in &model.call_graph.sites {
-        cur_call_targets
-            .entry((site_key.file, site_key.callable))
-            .or_default()
-            .insert(
+    let mut reverse_callers: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
+    for &fid in &relevant_funcs {
+        let meta = model.func(fid);
+        let lo = CallSiteKey::new(meta.file, meta.callable, octo_core::IlNodeId(0));
+        let hi = CallSiteKey::new(meta.file, meta.callable, octo_core::IlNodeId(u32::MAX));
+        let mut site_map = BTreeMap::new();
+        for (site_key, site_meta) in model.call_graph.sites.range(lo..=hi) {
+            site_map.insert(
                 site_key.instr,
                 (
                     translate_call_resolution(&site_meta.resolution, &cur_keys),
                     site_meta.receiver_binds_self,
                 ),
             );
-    }
-
-    // Determine reverse caller adjacency for Early Cutoff #2 propagation.
-    let mut reverse_callers: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
-    for (&caller, callees) in &model.call_graph.caller_callees {
-        for &callee in callees {
+        }
+        if !site_map.is_empty() {
+            cur_call_targets.insert((meta.file, meta.callable), site_map);
+        }
+        for &callee in model.call_graph.callees_of(fid) {
             let list = reverse_callers.entry(callee).or_default();
-            if !list.contains(&caller) {
-                list.push(caller);
+            if !list.contains(&fid) {
+                list.push(fid);
             }
         }
     }
@@ -1344,10 +2083,11 @@ pub fn solve_taint_rule_incremental(
     let mut summaries: BTreeMap<FuncId, FunctionSummary> = BTreeMap::new();
     let mut trace_data: BTreeMap<FuncId, SummaryTraceData> = BTreeMap::new();
     let mut dirty_fids: BTreeSet<FuncId> = BTreeSet::new();
+    let empty_call_targets = BTreeMap::new();
 
-    for meta in &model.funcs {
+    for &fid in &relevant_funcs {
+        let meta = model.func(fid);
         let key = (meta.file, meta.callable);
-        let fid = meta.id;
         if !cache.initialized {
             dirty_fids.insert(fid);
             continue;
@@ -1361,8 +2101,8 @@ pub fn solve_taint_rule_incremental(
             let same_calls = cache
                 .prev_call_targets
                 .get(&key)
-                .unwrap_or(&BTreeMap::new())
-                == cur_call_targets.get(&key).unwrap_or(&BTreeMap::new());
+                .unwrap_or(&empty_call_targets)
+                == cur_call_targets.get(&key).unwrap_or(&empty_call_targets);
             let same_cyclic = cache.prev_is_cyclic.get(&key) == cur_is_cyclic.get(&key);
             if !same_params || !same_calls || !same_cyclic {
                 needs_solve = true;
@@ -1383,7 +2123,7 @@ pub fn solve_taint_rule_incremental(
         }
     }
 
-    // Drop stale entries for removed files/callables.
+    // Drop stale entries for removed or no-longer-relevant callables.
     if cache.initialized {
         cache
             .summaries
@@ -1398,7 +2138,11 @@ pub fn solve_taint_rule_incremental(
             .fn_incomplete
             .retain(|k, _| key_to_cur_fid.contains_key(k));
     } else {
-        cache.clear();
+        cache.summaries.clear();
+        cache.trace_data.clear();
+        cache.fn_findings.clear();
+        cache.fn_incomplete.clear();
+        cache.scc_incomplete.clear();
     }
 
     let max_scc_rounds = limits.max_scc_rounds.max(1);
@@ -1406,6 +2150,7 @@ pub fn solve_taint_rule_incremental(
     let mut file_span_remaps: BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>> = BTreeMap::new();
     let mut new_scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>> =
         BTreeMap::new();
+    let empty_bound = BoundTaintSpecs::default();
 
     for scc in &scc_order {
         let scc_keys: Vec<(FileId, CallableId)> = scc.iter().map(|fid| cur_keys[fid]).collect();
@@ -1434,16 +2179,16 @@ pub fn solve_taint_rule_incremental(
 
         stats.scc_solves += 1;
 
-        // Pre-bind taint specs only for callables in this dirty SCC.
+        // Pre-bind taint specs only for callables in this dirty SCC that were not already bound.
         let mut scc_bound_specs: BTreeMap<FuncId, BoundTaintSpecs> = BTreeMap::new();
         for &fid in scc {
-            if let Some(&cfg) = cfgs.get(&fid) {
-                let specs = raw_specs_by_file
-                    .get(&cfg.file)
-                    .map_or_else(BoundTaintSpecs::default, |s| {
-                        bind_taint_specs(cfg, s, rule_id)
-                    });
-                scc_bound_specs.insert(fid, specs);
+            if let Some(b) = prebound_specs.remove(&fid) {
+                scc_bound_specs.insert(fid, b);
+            } else if let Some(&cfg) = cfgs.get(&fid)
+                && let Some(specs) = raw_specs_by_file.get(&cfg.file)
+                && specs.iter().any(|s| s.rule_id == rule_id)
+            {
+                scc_bound_specs.insert(fid, bind_taint_specs(cfg, specs, rule_id));
             }
         }
 
@@ -1471,9 +2216,7 @@ pub fn solve_taint_rule_incremental(
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
                 };
-                let specs = scc_bound_specs
-                    .get(&fid)
-                    .expect("bound specs populated for dirty SCC");
+                let specs = scc_bound_specs.get(&fid).unwrap_or(&empty_bound);
                 let env = FnSolveEnv {
                     model,
                     summaries: &summaries,
@@ -1532,25 +2275,29 @@ pub fn solve_taint_rule_incremental(
             }
         }
 
-        if is_cyclic && !converged {
+        if is_cyclic {
             let mut inc = Vec::new();
-            for &fid in scc {
-                let meta = model.func(fid);
-                inc.push(IncompleteSiteKey::new(
-                    meta.file,
-                    meta.origin.range,
-                    IncompleteCode::SccFixpointBudgetExceeded,
-                    Some(rule_id),
-                ));
+            if !converged {
+                for &fid in scc {
+                    let meta = model.func(fid);
+                    inc.push(IncompleteSiteKey::new(
+                        meta.file,
+                        meta.origin.range,
+                        IncompleteCode::SccFixpointBudgetExceeded,
+                        Some(rule_id),
+                    ));
+                }
             }
             new_scc_incomplete.insert(scc_keys, inc);
         }
 
-        // Apply Early Cutoff #2: compare new span-decoupled `FunctionSummary` against cached.
+        // Apply Early Cutoff #2: compare new span-decoupled `FunctionSummary` against cached
+        // and derive exact span remaps via `FileSpanMap::diff_callable_spans` (ADR 0005).
         let scc_set: BTreeSet<FuncId> = scc.iter().copied().collect();
         for &fid in scc {
             solved_fids.insert(fid);
             let key = cur_keys[&fid];
+            let (file, callable) = key;
             let new_sum = summaries.get(&fid).cloned().unwrap_or_default();
             let new_td = trace_data.get(&fid).cloned().unwrap_or_default();
 
@@ -1560,7 +2307,35 @@ pub fn solve_taint_rule_incremental(
                 && old_sum == &new_sum
             {
                 let old_td = old_trace_data.get(&fid).cloned().unwrap_or_default();
-                if diff_trace_data_spans(&old_td, &new_td, &mut file_span_remaps) {
+                if new_sum.is_empty()
+                    && old_td.source_meta.is_empty()
+                    && old_td.sink_meta.is_empty()
+                    && new_td.source_meta.is_empty()
+                    && new_td.sink_meta.is_empty()
+                {
+                    propagate_to_callers = false;
+                    stats.early_cutoffs += 1;
+                } else if let Some(&(old_sm, new_sm)) = changed_span_maps.get(&file) {
+                    let mut local_remaps = BTreeMap::new();
+                    if old_sm.diff_callable_spans(callable, new_sm, &mut local_remaps)
+                        && trace_data_matches_under_remaps(
+                            &old_td,
+                            &new_td,
+                            &file_span_remaps,
+                            Some((file, &local_remaps)),
+                        )
+                    {
+                        if !local_remaps.is_empty() {
+                            file_span_remaps
+                                .entry(file)
+                                .or_default()
+                                .extend(local_remaps);
+                        }
+                        propagate_to_callers = false;
+                        stats.early_cutoffs += 1;
+                    }
+                } else if trace_data_matches_under_remaps(&old_td, &new_td, &file_span_remaps, None)
+                {
                     propagate_to_callers = false;
                     stats.early_cutoffs += 1;
                 }
@@ -1644,15 +2419,17 @@ pub fn solve_taint_rule_incremental(
         }
     }
 
-    // Update cache snapshots for the next revision.
+    // Update cache snapshots strictly for `relevant_funcs`.
     cache.initialized = true;
     cache.scc_incomplete = new_scc_incomplete;
     cache.prev_func_keys = cur_keys;
     cache.prev_call_targets = cur_call_targets;
-    cache.prev_param_names = model
-        .funcs
+    cache.prev_param_names = relevant_funcs
         .iter()
-        .map(|m| ((m.file, m.callable), m.param_names.clone()))
+        .map(|&fid| {
+            let m = model.func(fid);
+            ((m.file, m.callable), m.param_names.clone())
+        })
         .collect();
     cache.prev_is_cyclic = cur_is_cyclic;
 
@@ -1778,9 +2555,6 @@ fn merge_trace_data(
     for ((mp, old_sid), steps) in std::mem::take(&mut src.internal_src_mut_traces) {
         let new_sid = *src_remap.get(&old_sid).unwrap_or(&old_sid);
         upsert_shortest_trace(&mut dst.internal_src_mut_traces, (mp, new_sid), steps);
-    }
-    for (k, steps) in std::mem::take(&mut src.param_mut_traces) {
-        upsert_shortest_trace(&mut dst.param_mut_traces, k, steps);
     }
     (src_remap, sink_remap)
 }
@@ -2180,11 +2954,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 .param_to_param_mutation
                                 .entry(mut_path.clone())
                                 .or_default()
-                                .insert(src_path.clone());
-                            self.local_td
-                                .param_mut_traces
-                                .entry((mut_path.clone(), src_path))
-                                .or_insert(steps);
+                                .insert(src_path);
                         }
                         SymOrigin::Source { file, span } => {
                             let snip = self.snippet(file, span);
@@ -2257,7 +3027,8 @@ impl<'a> InterprocTransferCtx<'a> {
         env: &SymEnv,
     ) -> Option<SymTaintSet> {
         if rv.origin_ast == Some(focus.node) || rv.origin.range == focus.span {
-            return Some(self.eval_rval(rv, env).flatten_all());
+            let val = self.eval_rval(rv, env);
+            return Some(val.flatten_all(self.depth_exceeded));
         }
         match &rv.kind {
             RvalKind::Unary(inner) => self.eval_focused_in_rval(inner, focus, env),
@@ -2337,9 +3108,13 @@ impl<'a> InterprocTransferCtx<'a> {
             }
             let taint = if let Some(focus) = sink.focus {
                 self.eval_focused_in_rval(rv, focus, env)
-                    .unwrap_or_else(|| self.eval_rval(rv, env).flatten_all())
+                    .unwrap_or_else(|| {
+                        let val = self.eval_rval(rv, env);
+                        val.flatten_all(self.depth_exceeded)
+                    })
             } else {
-                self.eval_rval(rv, env).flatten_all()
+                let val = self.eval_rval(rv, env);
+                val.flatten_all(self.depth_exceeded)
             };
             self.record_sink_taint(sink, &taint);
         }
@@ -2390,13 +3165,25 @@ impl<'a> InterprocTransferCtx<'a> {
                     } else {
                         let mut all = SymTaintSet::empty();
                         if let Some(recv) = receiver {
-                            all.union_from(&self.eval_rval(recv, env).flatten_all());
+                            let val = self.eval_rval(recv, env);
+                            all.union_from(
+                                &val.flatten_all(self.depth_exceeded),
+                                self.depth_exceeded,
+                            );
                         }
                         for arg in args {
-                            all.union_from(&self.eval_rval(arg, env).flatten_all());
+                            let val = self.eval_rval(arg, env);
+                            all.union_from(
+                                &val.flatten_all(self.depth_exceeded),
+                                self.depth_exceeded,
+                            );
                         }
                         for (_, val) in kwargs {
-                            all.union_from(&self.eval_rval(val, env).flatten_all());
+                            let evaled = self.eval_rval(val, env);
+                            all.union_from(
+                                &evaled.flatten_all(self.depth_exceeded),
+                                self.depth_exceeded,
+                            );
                         }
                         all
                     }
@@ -2404,15 +3191,20 @@ impl<'a> InterprocTransferCtx<'a> {
                 IlInstrKind::Assign { src, .. } => {
                     if let Some(focus) = sink.focus {
                         self.eval_focused_in_rval(src, focus, env)
-                            .unwrap_or_else(|| self.eval_rval(src, env).flatten_all())
+                            .unwrap_or_else(|| {
+                                let val = self.eval_rval(src, env);
+                                val.flatten_all(self.depth_exceeded)
+                            })
                     } else {
-                        self.eval_rval(src, env).flatten_all()
+                        let val = self.eval_rval(src, env);
+                        val.flatten_all(self.depth_exceeded)
                     }
                 }
                 IlInstrKind::Opaque { inputs, .. } => {
                     let mut all = SymTaintSet::empty();
                     for inp in inputs {
-                        all.union_from(&self.eval_rval(inp, env).flatten_all());
+                        let val = self.eval_rval(inp, env);
+                        all.union_from(&val.flatten_all(self.depth_exceeded), self.depth_exceeded);
                     }
                     all
                 }
@@ -2707,7 +3499,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                         self.max_shape_depth,
                                         self.depth_exceeded,
                                     )
-                                    .flatten_all();
+                                    .flatten_all(self.depth_exceeded);
                                 if read.is_empty() {
                                     continue;
                                 }
@@ -2973,7 +3765,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     }) = receiver
                     && !matches!(recv_lval.base, VarBase::Temp(_))
                 {
-                    let flat_args = arg_shape.flatten_all();
+                    let flat_args = arg_shape.flatten_all(self.depth_exceeded);
                     if !flat_args.is_empty() {
                         let entry = env.entry(recv_lval.base).or_insert_with(SymShape::bot);
                         if recv_lval.offsets.is_empty() {

@@ -12,8 +12,10 @@ use octo_lang::{
     extract_file_index_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits,
 };
-use octo_match::{CompiledRuleSet, MatchLimits, match_file_with_control};
-use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint, solve_taint_rule};
+use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_control};
+use octo_taint::{
+    LibraryModelCatalog, TaintFinding, TaintLimits, analyze_local_taint, solve_taint_rule,
+};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -199,7 +201,7 @@ fn install_cancel_handler() -> Arc<AtomicBool> {
     cancel
 }
 
-pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, io::Error> {
     let meta = fs::metadata(path)?;
     if meta.len() > max_bytes {
         return Ok(None);
@@ -583,27 +585,11 @@ pub fn run_scan(
                         record_incomplete(&mut acc.incomplete, taint_out.incomplete, false);
                         for tf in taint_out.findings {
                             if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
-                                let trace = tf
-                                    .trace
-                                    .into_iter()
-                                    .map(|step| RawTraceStep {
-                                        file: step.file,
-                                        rel_path: target.rel_path.clone(),
-                                        span: step.span,
-                                        kind: step.kind,
-                                        message: step.message,
-                                    })
-                                    .collect();
-                                local_taint_findings.push(RawFinding {
-                                    rule_id: tf.rule_id,
-                                    rule_name: meta.rule_id.clone(),
-                                    severity: meta.severity,
-                                    message: meta.message.clone(),
-                                    file: tf.file,
-                                    rel_path: target.rel_path.clone(),
-                                    span: tf.sink_span,
-                                    trace,
-                                });
+                                local_taint_findings.push(local_taint_finding_to_raw(
+                                    tf,
+                                    meta,
+                                    &target.rel_path,
+                                ));
                             }
                         }
                     }
@@ -762,22 +748,7 @@ pub fn run_scan(
             }
         }
         // Populate collapsed source snippets into trace steps from loaded texts.
-        for finding in &mut pending_taint_findings {
-            for step in &mut finding.trace {
-                let needs_snippet = step.message.is_empty()
-                    || (step.kind == TraceStepKind::Return && step.message == "return ");
-                if needs_snippet
-                    && let Some(text) = text_store.get(&step.file)
-                    && let Some(snip) = collapsed_snippet(text, step.span)
-                {
-                    if step.kind == TraceStepKind::Return {
-                        step.message = format!("return {snip}");
-                    } else {
-                        step.message = snip;
-                    }
-                }
-            }
-        }
+        hydrate_trace_snippets(&mut pending_taint_findings, &text_store);
         all_findings.extend(pending_taint_findings);
     }
 
@@ -1111,7 +1082,57 @@ fn discover_targets(
     })
 }
 
-pub(crate) fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
+pub(crate) fn local_taint_finding_to_raw(
+    tf: TaintFinding,
+    meta: &CompiledRuleMeta,
+    rel_path: &str,
+) -> RawFinding {
+    let trace = tf
+        .trace
+        .into_iter()
+        .map(|step| RawTraceStep {
+            file: step.file,
+            rel_path: rel_path.to_string(),
+            span: step.span,
+            kind: step.kind,
+            message: step.message,
+        })
+        .collect();
+    RawFinding {
+        rule_id: tf.rule_id,
+        rule_name: meta.rule_id.clone(),
+        severity: meta.severity,
+        message: meta.message.clone(),
+        file: tf.file,
+        rel_path: rel_path.to_string(),
+        span: tf.sink_span,
+        trace,
+    }
+}
+
+pub(crate) fn hydrate_trace_snippets(
+    findings: &mut [RawFinding],
+    text_store: &FxHashMap<FileId, Arc<str>>,
+) {
+    for finding in findings {
+        for step in &mut finding.trace {
+            let needs_snippet = step.message.is_empty()
+                || (step.kind == TraceStepKind::Return && step.message == "return ");
+            if needs_snippet
+                && let Some(text) = text_store.get(&step.file)
+                && let Some(snip) = collapsed_snippet(text, step.span)
+            {
+                if step.kind == TraceStepKind::Return {
+                    step.message = format!("return {snip}");
+                } else {
+                    step.message = snip;
+                }
+            }
+        }
+    }
+}
+
+fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
     let s = span.start as usize;
     let e = span.end as usize;
     if s > e || e > text.len() {
@@ -1129,7 +1150,7 @@ pub(crate) fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
     }
 }
 
-pub(crate) fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
+fn resolve_explicit_python_roots(roots: &[PathBuf], probe_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for r in roots {
         let norm = if r.is_absolute() {
