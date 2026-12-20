@@ -19,7 +19,7 @@ use octo_lang::{
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintFinding, TaintLimits,
+    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits,
     analyze_local_taint_with_hints, bind_taint_specs_resolved, solve_taint_rule,
     solve_taint_rule_with_bound_specs,
 };
@@ -276,7 +276,7 @@ fn record_incomplete_with_headers(
     }
 }
 
-fn remap_tu_headers(
+pub(crate) fn remap_tu_headers(
     local_header_rels: &FxHashMap<FileId, String>,
     cfgs: &mut FileCfgs,
     remap_summary: impl FnOnce(&dyn Fn(FileId) -> FileId),
@@ -460,7 +460,7 @@ fn materialize_interproc_findings(
     all_findings.extend(pending_findings);
 }
 
-fn compute_header_rel_path(
+pub(crate) fn compute_header_rel_path(
     header_path: &Path,
     header_base_dir: Option<&Path>,
     tu_dir: Option<&Path>,
@@ -1955,34 +1955,6 @@ pub(crate) fn discover_targets(
     })
 }
 
-pub(crate) fn local_taint_finding_to_raw(
-    tf: TaintFinding,
-    meta: &CompiledRuleMeta,
-    rel_path: &str,
-) -> RawFinding {
-    let trace = tf
-        .trace
-        .into_iter()
-        .map(|step| RawTraceStep {
-            file: step.file,
-            rel_path: rel_path.to_string(),
-            span: step.span,
-            kind: step.kind,
-            message: step.message,
-        })
-        .collect();
-    RawFinding {
-        rule_id: tf.rule_id,
-        rule_name: meta.rule_id.clone(),
-        severity: meta.severity,
-        message: meta.message.clone(),
-        file: tf.file,
-        rel_path: rel_path.to_string(),
-        span: tf.sink_span,
-        trace,
-    }
-}
-
 pub(crate) fn hydrate_trace_snippets(
     findings: &mut [RawFinding],
     text_store: &FxHashMap<FileId, Arc<str>>,
@@ -2319,7 +2291,7 @@ fn solve_and_collect_interproc(
     acc.all_findings.extend(pending_taint_findings);
 }
 
-fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
+pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
     let mut metadata = GoWorkspaceMetadata::default();
     if !probe_root.is_dir() {
         return metadata;

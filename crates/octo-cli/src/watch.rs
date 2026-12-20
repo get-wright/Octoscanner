@@ -327,6 +327,14 @@ impl WorkspaceSource for FsWorkspaceSource {
         }
         self.abs_for_rel(&norm).exists()
     }
+
+    fn root_dir(&self) -> Option<&Path> {
+        Some(&self.probe_root)
+    }
+
+    fn abs_path(&self, rel_path: &str) -> Option<PathBuf> {
+        Some(self.abs_for_rel(rel_path))
+    }
 }
 
 // =============================================================================
@@ -1053,6 +1061,11 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         max_trace_hops: config.scan.max_trace_hops,
         file_timeout: Some(file_timeout),
         python_roots,
+        goos: config.scan.goos.clone(),
+        goarch: config.scan.goarch.clone(),
+        compile_commands: config.scan.compile_commands.clone(),
+        include_dirs: config.scan.include_dirs.clone(),
+        defines: config.scan.defines.clone(),
         cache: CacheConfig::default(),
     };
 
