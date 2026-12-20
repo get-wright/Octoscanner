@@ -3,6 +3,9 @@
 //! `tree_sitter::Tree`, `Node<'tree>`, `TreeCursor<'tree>`, and grammar `u16` IDs
 //! never leave this crate.
 
+mod go_cfg;
+mod go_lower;
+mod go_pattern;
 mod parser_pool;
 mod python_cfg;
 mod python_lower;
@@ -22,7 +25,8 @@ pub use python_lower::LoweredFile;
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     match ast.language {
         LanguageId::Python => python_cfg::lower_file_to_cfgs(ast, file_id),
-        LanguageId::Go | LanguageId::C | LanguageId::Cpp => FileCfgs {
+        LanguageId::Go => go_cfg::lower_file_to_cfgs(ast, file_id),
+        LanguageId::C | LanguageId::Cpp => FileCfgs {
             file: file_id,
             ..FileCfgs::default()
         },
@@ -91,7 +95,8 @@ pub fn parse_and_lower_file_with_limits(
     }
     match language {
         LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
-        LanguageId::Go | LanguageId::C | LanguageId::Cpp => {
+        LanguageId::Go => go_lower::parse_and_lower_go(file_id, text, limits),
+        LanguageId::C | LanguageId::Cpp => {
             let len = text.len().min(u32::MAX as usize) as u32;
             LoweredFile {
                 ast: NormalizedAst::empty(file_id, language, text),
@@ -128,7 +133,7 @@ impl LanguageRegistry {
 
 impl PatternLanguageHost for LanguageRegistry {
     fn supports_language(&self, language: LanguageId) -> bool {
-        matches!(language, LanguageId::Python)
+        matches!(language, LanguageId::Python | LanguageId::Go)
     }
 
     fn parse_pattern(
@@ -138,10 +143,7 @@ impl PatternLanguageHost for LanguageRegistry {
     ) -> Result<ParsedPattern, PatternParseError> {
         match language {
             LanguageId::Python => python_pattern::parse_python_pattern(source),
-            LanguageId::Go => Err(PatternParseError::new(
-                "language 'go' adapter is not yet implemented (planned for Ticket 09)",
-                ByteSpan::new(0, source.len() as u32),
-            )),
+            LanguageId::Go => go_pattern::parse_go_pattern(source),
             LanguageId::C => Err(PatternParseError::new(
                 "language 'c' adapter is not yet implemented (planned for Ticket 11)",
                 ByteSpan::new(0, source.len() as u32),
