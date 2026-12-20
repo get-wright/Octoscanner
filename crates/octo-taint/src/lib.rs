@@ -13,8 +13,10 @@ pub use bind::{
     bind_taint_specs_with_ast, bind_taint_specs_with_hints,
 };
 pub use interproc::{
-    AccessPath, FunctionSummary, InterprocFinding, InterprocOutput, compute_tarjan_sccs,
-    solve_taint_rule, solve_taint_rule_with_bound_specs,
+    AccessPath, CallableSpanTable, FileSpanMap, FunctionSummary, IncrementalRuleCache,
+    IncrementalSolveInput, IncrementalSolveStats, InterprocFinding, InterprocOutput,
+    compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
+    solve_taint_rule_with_bound_specs,
 };
 pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;

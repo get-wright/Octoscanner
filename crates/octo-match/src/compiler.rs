@@ -43,9 +43,30 @@ pub struct CompiledRuleMeta {
 pub struct CompiledRuleSet {
     meta: Vec<CompiledRuleMeta>,
     active_languages: Vec<LanguageId>,
-    #[cfg(feature = "naive-reference")]
     compiled_rules: Vec<CompiledRule>,
     plan: CompiledPlan,
+}
+
+/// Structural diff between two compiled rule sets, classifying each rule name into
+/// presentation-only updates, recompile/re-match updates, additions, or removals.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RuleSetDiff {
+    /// Rules whose matching logic, languages, and mode are unchanged, but presentation metadata
+    /// (`message`, `severity`, `metadata`) changed.
+    pub presentation_only: Vec<String>,
+    /// Rules whose matching logic, exactness, languages, or mode changed and must be re-matched.
+    pub logic_changed: Vec<String>,
+    /// Rules present only in the new rule set.
+    pub added: Vec<String>,
+    /// Rules removed from the old rule set.
+    pub removed: Vec<String>,
+}
+
+impl RuleSetDiff {
+    /// Returns true if no rules changed in either logic or membership.
+    pub fn is_presentation_only(&self) -> bool {
+        self.logic_changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
+    }
 }
 
 impl CompiledRuleSet {
@@ -89,6 +110,83 @@ impl CompiledRuleSet {
             }
         }
         hints
+    }
+
+    /// Returns a subset rule set containing only the rules matching `rule_ids`, preserving
+    /// each rule's original [`RuleId`].
+    pub fn subset_by_ids(&self, rule_ids: &[RuleId]) -> CompiledRuleSet {
+        let id_set: FxHashSet<RuleId> = rule_ids.iter().copied().collect();
+        let mut meta = Vec::new();
+        let mut compiled_rules = Vec::new();
+        let mut lang_set = BTreeSet::new();
+        for (m, c) in self.meta.iter().zip(self.compiled_rules.iter()) {
+            if id_set.contains(&m.id) {
+                for &lang in &m.languages {
+                    lang_set.insert(lang);
+                }
+                meta.push(m.clone());
+                compiled_rules.push(c.clone());
+            }
+        }
+        let plan = CompiledPlan::build(&meta, &compiled_rules);
+        CompiledRuleSet {
+            meta,
+            active_languages: lang_set.into_iter().collect(),
+            compiled_rules,
+            plan,
+        }
+    }
+
+    /// Compares `self` (old) against `next` (new) by rule name, separating presentation-only
+    /// metadata updates from pattern/exactness/language/mode changes.
+    pub fn diff_against(&self, next: &CompiledRuleSet) -> RuleSetDiff {
+        let old_map: FxHashMap<&str, (usize, &CompiledRuleMeta, &CompiledRule)> = self
+            .meta
+            .iter()
+            .zip(self.compiled_rules.iter())
+            .enumerate()
+            .map(|(i, (m, c))| (m.rule_id.as_str(), (i, m, c)))
+            .collect();
+        let next_map: FxHashMap<&str, (usize, &CompiledRuleMeta, &CompiledRule)> = next
+            .meta
+            .iter()
+            .zip(next.compiled_rules.iter())
+            .enumerate()
+            .map(|(i, (m, c))| (m.rule_id.as_str(), (i, m, c)))
+            .collect();
+
+        let mut diff = RuleSetDiff::default();
+        for (name, (_, om, oc)) in &old_map {
+            match next_map.get(name) {
+                None => diff.removed.push((*name).to_string()),
+                Some((_, nm, nc)) => {
+                    let logic_eq = om.mode == nm.mode
+                        && om.languages == nm.languages
+                        && om.sources == nm.sources
+                        && om.sanitizers == nm.sanitizers
+                        && om.sinks == nm.sinks
+                        && oc == nc;
+                    if !logic_eq {
+                        diff.logic_changed.push((*name).to_string());
+                    } else if om.message != nm.message
+                        || om.severity != nm.severity
+                        || om.metadata != nm.metadata
+                    {
+                        diff.presentation_only.push((*name).to_string());
+                    }
+                }
+            }
+        }
+        for name in next_map.keys() {
+            if !old_map.contains_key(name) {
+                diff.added.push((*name).to_string());
+            }
+        }
+        diff.presentation_only.sort();
+        diff.logic_changed.sort();
+        diff.added.sort();
+        diff.removed.sort();
+        diff
     }
 
     #[cfg(feature = "naive-reference")]
@@ -273,7 +371,7 @@ fn extract_direct_call_hint(
     ))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub(crate) enum CompiledRule {
     Search {
@@ -286,7 +384,7 @@ pub(crate) enum CompiledRule {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub(crate) struct CompiledTaintClause {
     pub(crate) kind: TaintClauseKind,
@@ -294,7 +392,7 @@ pub(crate) struct CompiledTaintClause {
     pub(crate) formula: CompiledFormula,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CompiledFormula {
     Pattern {
         patterns: Vec<ParsedPattern>,
@@ -486,7 +584,6 @@ pub fn compile_rules(
     Ok(CompiledRuleSet {
         meta,
         active_languages: lang_set.into_iter().collect(),
-        #[cfg(feature = "naive-reference")]
         compiled_rules,
         plan,
     })

@@ -18,7 +18,7 @@ use octo_lang::{
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits,
+    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintFinding, TaintLimits,
     analyze_local_taint_with_hints, bind_taint_specs_resolved, solve_taint_rule,
     solve_taint_rule_with_bound_specs,
 };
@@ -224,7 +224,7 @@ impl From<String> for DiscoveryError {
     }
 }
 
-fn record_incomplete(
+pub(crate) fn record_incomplete(
     acc: &mut IncompleteCollector,
     sites: impl IntoIterator<Item = IncompleteSiteKey>,
     bounded_by_scan: bool,
@@ -1455,7 +1455,7 @@ pub fn run_scan(
     }
 }
 
-fn build_glob_set(patterns: &[String], flag: &str) -> Result<Option<GlobSet>, String> {
+pub(crate) fn build_glob_set(patterns: &[String], flag: &str) -> Result<Option<GlobSet>, String> {
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -1731,6 +1731,56 @@ fn discover_targets(
     })
 }
 
+pub(crate) fn local_taint_finding_to_raw(
+    tf: TaintFinding,
+    meta: &CompiledRuleMeta,
+    rel_path: &str,
+) -> RawFinding {
+    let trace = tf
+        .trace
+        .into_iter()
+        .map(|step| RawTraceStep {
+            file: step.file,
+            rel_path: rel_path.to_string(),
+            span: step.span,
+            kind: step.kind,
+            message: step.message,
+        })
+        .collect();
+    RawFinding {
+        rule_id: tf.rule_id,
+        rule_name: meta.rule_id.clone(),
+        severity: meta.severity,
+        message: meta.message.clone(),
+        file: tf.file,
+        rel_path: rel_path.to_string(),
+        span: tf.sink_span,
+        trace,
+    }
+}
+
+pub(crate) fn hydrate_trace_snippets(
+    findings: &mut [RawFinding],
+    text_store: &FxHashMap<FileId, Arc<str>>,
+) {
+    for finding in findings {
+        for step in &mut finding.trace {
+            let needs_snippet = step.message.is_empty()
+                || (step.kind == TraceStepKind::Return && step.message == "return ");
+            if needs_snippet
+                && let Some(text) = text_store.get(&step.file)
+                && let Some(snip) = collapsed_snippet(text, step.span)
+            {
+                if step.kind == TraceStepKind::Return {
+                    step.message = format!("return {snip}");
+                } else {
+                    step.message = snip;
+                }
+            }
+        }
+    }
+}
+
 fn collapsed_snippet(text: &str, span: ByteSpan) -> Option<String> {
     let s = span.start as usize;
     let e = span.end as usize;
@@ -1822,7 +1872,7 @@ fn longest_common_ancestor(dirs: &[&Path]) -> Option<PathBuf> {
 
 /// Returns `Some(true)` for `.git` (silent skip), `Some(false)` for vendor/site-packages/testdata/system headers
 /// (recorded as `SkippedScope`), or `None` if the directory should be scanned.
-fn classify_excluded_dir(path: &Path, include_tests: bool) -> Option<bool> {
+pub(crate) fn classify_excluded_dir(path: &Path, include_tests: bool) -> Option<bool> {
     let name = path.file_name().and_then(|s| s.to_str())?;
     if name == ".git" {
         return Some(true);
@@ -1839,7 +1889,7 @@ fn classify_excluded_dir(path: &Path, include_tests: bool) -> Option<bool> {
     None
 }
 
-fn is_default_excluded_file(path: &Path, include_tests: bool) -> bool {
+pub(crate) fn is_default_excluded_file(path: &Path, include_tests: bool) -> bool {
     if is_system_header_path(path) {
         return true;
     }
@@ -1864,7 +1914,7 @@ fn is_system_header_path(path: &Path) -> bool {
     }
 }
 
-fn language_for_path(path: &Path) -> Option<LanguageId> {
+pub(crate) fn language_for_path(path: &Path) -> Option<LanguageId> {
     let ext = path.extension().and_then(|s| s.to_str())?;
     match ext {
         "py" | "pyi" => Some(LanguageId::Python),
@@ -1875,7 +1925,7 @@ fn language_for_path(path: &Path) -> Option<LanguageId> {
     }
 }
 
-fn normalize_slashes(path: &Path) -> String {
+pub(crate) fn normalize_slashes(path: &Path) -> String {
     let s = path.to_string_lossy();
     if std::path::MAIN_SEPARATOR == '\\' {
         s.replace('\\', "/")
@@ -1899,20 +1949,13 @@ struct InterprocAccum<'a> {
     all_incomplete: &'a mut IncompleteCollector,
 }
 
-fn solve_and_collect_interproc(
-    ctx: &InterprocRunCtx<'_>,
-    program_model: &ProgramModel,
-    entries: &[(FileId, &FileCfgs, &[RawSpecMatch])],
-    library_models: &LibraryModelCatalog,
-    acc: &mut InterprocAccum<'_>,
-) {
-    // Suppress call-resolution precision-tier gaps at sites already explicitly matched by a
-    // rule source, sink, or sanitizer (e.g. `r.URL.Query().Get(...)`, `db.Query(...)`).
-    let spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = entries
-        .iter()
-        .map(|&(fid, _, specs)| (fid, specs.iter().map(|s| s.match_span).collect()))
-        .collect();
-    let filtered_incomplete = program_model.incomplete.iter().copied().filter(|site| {
+/// Suppresses call-resolution precision-tier gaps at sites already explicitly matched by a
+/// rule source, sink, or sanitizer (e.g. `r.URL.Query().Get(...)`, `os.system(...)`).
+pub(crate) fn filter_spec_covered_incomplete<'a>(
+    sites: impl IntoIterator<Item = IncompleteSiteKey> + 'a,
+    spec_spans_by_file: &'a FxHashMap<FileId, Vec<ByteSpan>>,
+) -> impl Iterator<Item = IncompleteSiteKey> + 'a {
+    sites.into_iter().filter(move |site| {
         if !matches!(
             site.code,
             IncompleteCode::DynamicDispatchOrReflection
@@ -1926,7 +1969,24 @@ fn solve_and_collect_interproc(
         !spans
             .iter()
             .any(|sp| sp.start <= site.span.start && site.span.end <= sp.end)
-    });
+    })
+}
+
+fn solve_and_collect_interproc(
+    ctx: &InterprocRunCtx<'_>,
+    program_model: &ProgramModel,
+    entries: &[(FileId, &FileCfgs, &[RawSpecMatch])],
+    library_models: &LibraryModelCatalog,
+    acc: &mut InterprocAccum<'_>,
+) {
+    let spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = entries
+        .iter()
+        .map(|&(fid, _, specs)| (fid, specs.iter().map(|s| s.match_span).collect()))
+        .collect();
+    let filtered_incomplete = filter_spec_covered_incomplete(
+        program_model.incomplete.iter().copied(),
+        &spec_spans_by_file,
+    );
     record_incomplete(acc.all_incomplete, filtered_incomplete, false);
 
     let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();

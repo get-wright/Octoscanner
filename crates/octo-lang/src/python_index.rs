@@ -199,6 +199,50 @@ impl FileIndexSummary {
             top_funcs,
         }
     }
+
+    /// Returns `true` when two summaries of the same file have identical exported interface
+    /// and callable/class table structure ignoring source byte offsets, call-site `IlNodeId`s,
+    /// in-body calls, local bindings, local imports, and incomplete spans.
+    ///
+    /// When `true` on a modified file, other files' imports and call resolutions are unaffected
+    /// (ADR 0005 Early Cutoff #1), so [`PythonIndexState::patch_file_in_model`] can patch only
+    /// that file's call-site entries in place without rebuilding the workspace `ProgramIndex`.
+    pub fn callable_structure_eq(&self, other: &FileIndexSummary) -> bool {
+        if self.export_summary() != other.export_summary()
+            || self.classes.len() != other.classes.len()
+            || self.top_classes != other.top_classes
+            || self.top_funcs != other.top_funcs
+            || self.funcs.len() != other.funcs.len()
+        {
+            return false;
+        }
+        for (a, b) in self.classes.iter().zip(other.classes.iter()) {
+            if a.name != b.name
+                || a.bases != b.bases
+                || a.methods != b.methods
+                || a.is_decorated != b.is_decorated
+            {
+                return false;
+            }
+        }
+        for (a, b) in self.funcs.iter().zip(other.funcs.iter()) {
+            if a.callable != b.callable
+                || a.name != b.name
+                || a.class_idx != b.class_idx
+                || a.class_name != b.class_name
+                || a.param_count != b.param_count
+                || a.param_names != b.param_names
+                || a.is_method != b.is_method
+                || a.is_decorated != b.is_decorated
+                || a.is_module != b.is_module
+                || a.has_closure_mutation != b.has_closure_mutation
+                || a.nested_funcs != b.nested_funcs
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -235,7 +279,7 @@ pub struct PyFuncSummary {
     pub calls: Vec<PyCallHint>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalBindingFact {
     /// `var = Callee(...)` (constructor call or function call).
     AssignCall {
@@ -1111,21 +1155,251 @@ enum ModuleBinding {
     },
 }
 
+#[derive(Clone, Debug)]
+struct PyFileExportTable {
+    module_aliases: BTreeMap<String, String>,
+    all_exports: Option<Vec<String>>,
+    has_module_getattr: bool,
+}
+
+/// Persistent export/class/import index state retained alongside [`ProgramModel`] to support
+/// O(calls-in-file) single-file call-graph patching on ADR 0005 Early Cutoff #1 hits.
+#[derive(Clone, Debug)]
+pub struct PythonIndexState {
+    roots: Vec<String>,
+    files_by_path: BTreeMap<String, FileId>,
+    module_to_file: BTreeMap<String, FileId>,
+    file_to_module: FxHashMap<FileId, (String, bool)>,
+    file_exports: FxHashMap<FileId, PyFileExportTable>,
+    file_top_classes: FxHashMap<FileId, BTreeMap<String, ClassId>>,
+    file_top_funcs: FxHashMap<FileId, BTreeMap<String, FuncId>>,
+    file_bindings: FxHashMap<FileId, BTreeMap<String, ModuleBinding>>,
+    file_wildcards: FxHashMap<FileId, Vec<(usize, Option<String>)>>,
+    classes: Vec<GlobalClassInfo>,
+    file_class_ids: FxHashMap<FileId, Vec<ClassId>>,
+    mro_memo: FxHashMap<ClassId, Option<Vec<ClassId>>>,
+    project_method_names: FxHashSet<String>,
+    func_has_closure_mutation: FxHashSet<FuncId>,
+    file_func_class: FxHashMap<FuncId, ClassId>,
+    file_func_nested: FxHashMap<FuncId, BTreeMap<String, FuncId>>,
+    max_poly: usize,
+}
+
+impl PythonIndexState {
+    fn resolve_file_calls_into(
+        &mut self,
+        s: &FileIndexSummary,
+        model: &mut ProgramModel,
+        probe: &mut dyn PathExistenceProbe,
+        incomplete: &mut BTreeSet<IncompleteSiteKey>,
+    ) {
+        let mut resolver = PyResolver {
+            roots: &self.roots,
+            files_by_path: &self.files_by_path,
+            module_to_file: &mut self.module_to_file,
+            file_to_module: &self.file_to_module,
+            file_exports: &self.file_exports,
+            file_top_classes: &self.file_top_classes,
+            file_top_funcs: &self.file_top_funcs,
+            file_bindings: &self.file_bindings,
+            file_wildcards: &self.file_wildcards,
+            probe,
+            probed_missing_paths: &mut model.probed_missing_paths,
+            incomplete,
+        };
+
+        for f in &s.funcs {
+            let Some(&caller_fid) = model.local_to_func.get(&(s.file_id, f.callable)) else {
+                continue;
+            };
+            let current_class = self.file_func_class.get(&caller_fid).copied();
+            let local_imports_map = build_local_import_map(&f.local_imports);
+            let nested_map = self.file_func_nested.get(&caller_fid);
+
+            // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
+            let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
+            for b in &f.local_bindings {
+                match b {
+                    LocalBindingFact::IsSelf { var } => {
+                        if let Some(cid) = current_class {
+                            var_classes.entry(*var).or_default().insert(cid);
+                        }
+                    }
+                    LocalBindingFact::ParamHint { var, type_name } => {
+                        if let Some(ResolvedEntity::Class(cid)) = resolver.resolve_dotted_in_file(
+                            s.file_id,
+                            type_name,
+                            Some(&local_imports_map),
+                            0,
+                        ) {
+                            var_classes.entry(*var).or_default().insert(cid);
+                        }
+                    }
+                    LocalBindingFact::AssignCall {
+                        var,
+                        callee_name,
+                        is_super,
+                    } => {
+                        if !*is_super
+                            && let Some(ResolvedEntity::Class(cid)) = resolver
+                                .resolve_dotted_in_file(
+                                    s.file_id,
+                                    callee_name,
+                                    Some(&local_imports_map),
+                                    0,
+                                )
+                        {
+                            var_classes.entry(*var).or_default().insert(cid);
+                        }
+                    }
+                    LocalBindingFact::CopyVar { .. } => {}
+                }
+            }
+            // Propagate `dst = src` copies until convergence.
+            let mut copy_changed = true;
+            let mut copy_rounds = 0u32;
+            while copy_changed && copy_rounds < 8 {
+                copy_changed = false;
+                copy_rounds += 1;
+                for b in &f.local_bindings {
+                    if let LocalBindingFact::CopyVar { dst, src } = b
+                        && let Some(src_set) = var_classes.get(src).cloned()
+                    {
+                        let entry = var_classes.entry(*dst).or_default();
+                        for cid in src_set {
+                            if entry.insert(cid) {
+                                copy_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Resolve every call site in this callable.
+            let call_ctx = CallResolveCtx {
+                file: s.file_id,
+                current_class,
+                nested_map,
+                local_imports: &local_imports_map,
+                var_classes: &var_classes,
+                classes: &self.classes,
+                mro_memo: &self.mro_memo,
+                project_method_names: &self.project_method_names,
+                closure_mutating: &self.func_has_closure_mutation,
+                max_poly: self.max_poly,
+            };
+            for call in &f.calls {
+                let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
+                let (resolution, receiver_binds_self) =
+                    resolve_call_site(&call_ctx, call, &mut resolver);
+                model.call_graph.insert_site(
+                    site_key,
+                    CallSiteMeta {
+                        caller: caller_fid,
+                        resolution,
+                        receiver_binds_self,
+                        origin: call.origin,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Patches ONLY `new_summary.file_id`'s callable origins, call-site entries, callee adjacency,
+    /// and per-file indexing diagnostics inside `model` after an Early Cutoff #1 hit where
+    /// [`FileIndexSummary::callable_structure_eq`] returned `true`.
+    pub fn patch_file_in_model(
+        &mut self,
+        model: &mut ProgramModel,
+        new_summary: &FileIndexSummary,
+        probe: &mut dyn PathExistenceProbe,
+    ) {
+        let file_id = new_summary.file_id;
+
+        for f in &new_summary.funcs {
+            if let Some(&fid) = model.local_to_func.get(&(file_id, f.callable)) {
+                model.funcs[fid.0 as usize].origin = f.origin;
+            }
+        }
+        if let Some(cids) = self.file_class_ids.get(&file_id) {
+            for (&cid, cls) in cids.iter().zip(new_summary.classes.iter()) {
+                self.classes[cid.0].origin = cls.origin;
+            }
+        }
+
+        // Remove previous CallGraph sites and adjacency strictly for `file_id`.
+        let lo = CallSiteKey::new(file_id, CallableId(0), IlNodeId(0));
+        let hi = CallSiteKey::new(file_id, CallableId(u32::MAX), IlNodeId(u32::MAX));
+        let old_keys: Vec<CallSiteKey> = model
+            .call_graph
+            .sites
+            .range(lo..=hi)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in old_keys {
+            model.call_graph.sites.remove(&k);
+        }
+        for f in &new_summary.funcs {
+            if let Some(&caller_fid) = model.local_to_func.get(&(file_id, f.callable)) {
+                model.call_graph.caller_callees.remove(&caller_fid);
+            }
+        }
+
+        let mut file_incomplete: BTreeSet<IncompleteSiteKey> =
+            new_summary.incomplete.iter().copied().collect();
+        if let Some(cids) = self.file_class_ids.get(&file_id) {
+            for &cid in cids {
+                if self.mro_memo.get(&cid) == Some(&None) {
+                    file_incomplete.insert(IncompleteSiteKey::new(
+                        file_id,
+                        self.classes[cid.0].origin.range,
+                        IncompleteCode::UnsupportedLanguageConstruct,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        self.resolve_file_calls_into(new_summary, model, probe, &mut file_incomplete);
+
+        model.incomplete.retain(|inc| inc.file != file_id);
+        model.incomplete.extend(file_incomplete);
+        model.incomplete.sort_unstable();
+        model.incomplete.dedup();
+    }
+}
+
 /// Builds an immutable [`ProgramModel`] from per-file Python [`FileIndexSummary`] entries.
 pub fn build_program_model_from_summaries(
     summaries: &[FileIndexSummary],
     config: &PythonIndexConfig,
     probe: &mut dyn PathExistenceProbe,
 ) -> ProgramModel {
+    build_program_model_with_state(summaries, config, probe).0
+}
+
+/// Builds both [`ProgramModel`] and its reusable [`PythonIndexState`] for incremental patching.
+pub fn build_program_model_with_state(
+    summaries: &[FileIndexSummary],
+    config: &PythonIndexConfig,
+    probe: &mut dyn PathExistenceProbe,
+) -> (ProgramModel, PythonIndexState) {
     let mut model = ProgramModel::default();
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
 
     // Index scanned files by normalized rel_path for deterministic lookups.
-    let mut files_by_path: BTreeMap<String, usize> = BTreeMap::new();
-    let mut summary_by_file: FxHashMap<FileId, usize> = FxHashMap::default();
-    for (idx, s) in summaries.iter().enumerate() {
-        files_by_path.insert(s.rel_path.clone(), idx);
-        summary_by_file.insert(s.file_id, idx);
+    let mut files_by_path: BTreeMap<String, FileId> = BTreeMap::new();
+    let mut file_exports: FxHashMap<FileId, PyFileExportTable> = FxHashMap::default();
+    for s in summaries {
+        files_by_path.insert(s.rel_path.clone(), s.file_id);
+        file_exports.insert(
+            s.file_id,
+            PyFileExportTable {
+                module_aliases: s.module_aliases.clone(),
+                all_exports: s.all_exports.clone(),
+                has_module_getattr: s.has_module_getattr,
+            },
+        );
         for &inc in &s.incomplete {
             incomplete_set.insert(inc);
         }
@@ -1166,6 +1440,7 @@ pub fn build_program_model_from_summaries(
     ordered_summaries.sort_unstable_by_key(|s| s.file_id);
 
     let mut classes: Vec<GlobalClassInfo> = Vec::new();
+    let mut file_class_ids: FxHashMap<FileId, Vec<ClassId>> = FxHashMap::default();
     let mut file_class_map: FxHashMap<(FileId, usize), ClassId> = FxHashMap::default();
     let mut file_top_classes: FxHashMap<FileId, BTreeMap<String, ClassId>> = FxHashMap::default();
     let mut file_top_funcs: FxHashMap<FileId, BTreeMap<String, FuncId>> = FxHashMap::default();
@@ -1179,8 +1454,10 @@ pub fn build_program_model_from_summaries(
             .map(|(m, _)| m.as_str())
             .unwrap_or("");
 
+        let mut cids_for_file = Vec::with_capacity(s.classes.len());
         for (local_ci, cls) in s.classes.iter().enumerate() {
             let gid = ClassId(classes.len());
+            cids_for_file.push(gid);
             file_class_map.insert((s.file_id, local_ci), gid);
             classes.push(GlobalClassInfo {
                 file: s.file_id,
@@ -1189,6 +1466,9 @@ pub fn build_program_model_from_summaries(
                 methods: BTreeMap::new(),
                 origin: cls.origin,
             });
+        }
+        if !cids_for_file.is_empty() {
+            file_class_ids.insert(s.file_id, cids_for_file);
         }
         let mut top_c = BTreeMap::new();
         for (cname, &local_ci) in &s.top_classes {
@@ -1317,12 +1597,11 @@ pub fn build_program_model_from_summaries(
     }
 
     let mut resolver = PyResolver {
-        summaries,
-        summary_by_file: &summary_by_file,
         roots: &roots,
         files_by_path: &files_by_path,
         module_to_file: &mut module_to_file,
         file_to_module: &file_to_module,
+        file_exports: &file_exports,
         file_top_classes: &file_top_classes,
         file_top_funcs: &file_top_funcs,
         file_bindings: &file_bindings,
@@ -1370,106 +1649,31 @@ pub fn build_program_model_from_summaries(
 
     // 6. Taint-independent local receiver class binding pre-pass & CallGraph finalization.
     let max_poly = config.max_polymorphic_targets.max(1) as usize;
+    let mut state = PythonIndexState {
+        roots,
+        files_by_path,
+        module_to_file,
+        file_to_module,
+        file_exports,
+        file_top_classes,
+        file_top_funcs,
+        file_bindings,
+        file_wildcards,
+        classes,
+        file_class_ids,
+        mro_memo,
+        project_method_names,
+        func_has_closure_mutation,
+        file_func_class,
+        file_func_nested,
+        max_poly,
+    };
     for s in &ordered_summaries {
-        for f in &s.funcs {
-            let Some(&caller_fid) = model.local_to_func.get(&(s.file_id, f.callable)) else {
-                continue;
-            };
-            let current_class = file_func_class.get(&caller_fid).copied();
-            let local_imports_map = build_local_import_map(&f.local_imports);
-            let nested_map = file_func_nested.get(&caller_fid);
-
-            // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
-            let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
-            for b in &f.local_bindings {
-                match b {
-                    LocalBindingFact::IsSelf { var } => {
-                        if let Some(cid) = current_class {
-                            var_classes.entry(*var).or_default().insert(cid);
-                        }
-                    }
-                    LocalBindingFact::ParamHint { var, type_name } => {
-                        if let Some(ResolvedEntity::Class(cid)) = resolver.resolve_dotted_in_file(
-                            s.file_id,
-                            type_name,
-                            Some(&local_imports_map),
-                            0,
-                        ) {
-                            var_classes.entry(*var).or_default().insert(cid);
-                        }
-                    }
-                    LocalBindingFact::AssignCall {
-                        var,
-                        callee_name,
-                        is_super,
-                    } => {
-                        if !*is_super
-                            && let Some(ResolvedEntity::Class(cid)) = resolver
-                                .resolve_dotted_in_file(
-                                    s.file_id,
-                                    callee_name,
-                                    Some(&local_imports_map),
-                                    0,
-                                )
-                        {
-                            var_classes.entry(*var).or_default().insert(cid);
-                        }
-                    }
-                    LocalBindingFact::CopyVar { .. } => {}
-                }
-            }
-            // Propagate `dst = src` copies until convergence.
-            let mut copy_changed = true;
-            let mut copy_rounds = 0u32;
-            while copy_changed && copy_rounds < 8 {
-                copy_changed = false;
-                copy_rounds += 1;
-                for b in &f.local_bindings {
-                    if let LocalBindingFact::CopyVar { dst, src } = b
-                        && let Some(src_set) = var_classes.get(src).cloned()
-                    {
-                        let entry = var_classes.entry(*dst).or_default();
-                        for cid in src_set {
-                            if entry.insert(cid) {
-                                copy_changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Resolve every call site in this callable.
-            let call_ctx = CallResolveCtx {
-                file: s.file_id,
-                current_class,
-                nested_map,
-                local_imports: &local_imports_map,
-                var_classes: &var_classes,
-                classes: &classes,
-                mro_memo: &mro_memo,
-                project_method_names: &project_method_names,
-                closure_mutating: &func_has_closure_mutation,
-                max_poly,
-            };
-            for call in &f.calls {
-                let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
-                let (resolution, receiver_binds_self) =
-                    resolve_call_site(&call_ctx, call, &mut resolver);
-                model.call_graph.insert_site(
-                    site_key,
-                    CallSiteMeta {
-                        caller: caller_fid,
-                        resolution,
-                        receiver_binds_self,
-                        origin: call.origin,
-                    },
-                );
-            }
-        }
+        state.resolve_file_calls_into(s, &mut model, probe, &mut incomplete_set);
     }
 
     model.incomplete = incomplete_set.into_iter().collect();
-    model
+    (model, state)
 }
 
 fn build_local_import_map(imports: &[PyImport]) -> BTreeMap<String, ModuleBinding> {
@@ -2006,12 +2210,11 @@ fn compute_c3_mro(
 }
 
 struct PyResolver<'a> {
-    summaries: &'a [FileIndexSummary],
-    summary_by_file: &'a FxHashMap<FileId, usize>,
     roots: &'a [String],
-    files_by_path: &'a BTreeMap<String, usize>,
+    files_by_path: &'a BTreeMap<String, FileId>,
     module_to_file: &'a mut BTreeMap<String, FileId>,
     file_to_module: &'a FxHashMap<FileId, (String, bool)>,
+    file_exports: &'a FxHashMap<FileId, PyFileExportTable>,
     file_top_classes: &'a FxHashMap<FileId, BTreeMap<String, ClassId>>,
     file_top_funcs: &'a FxHashMap<FileId, BTreeMap<String, FuncId>>,
     file_bindings: &'a FxHashMap<FileId, BTreeMap<String, ModuleBinding>>,
@@ -2080,8 +2283,7 @@ impl<'a> PyResolver<'a> {
                 format!("{prefix}{rel}.py"),
                 format!("{prefix}{rel}/__init__.py"),
             ] {
-                if let Some(&sidx) = self.files_by_path.get(&candidate) {
-                    let fid = self.summaries[sidx].file_id;
+                if let Some(&fid) = self.files_by_path.get(&candidate) {
                     self.module_to_file.insert(mod_name.to_string(), fid);
                     return Some(fid);
                 }
@@ -2228,9 +2430,9 @@ impl<'a> PyResolver<'a> {
             return Some(ResolvedEntity::Class(cid));
         }
 
-        let sidx = *self.summary_by_file.get(&file)?;
+        let exports = self.file_exports.get(&file)?;
         // Module-level alias `x = y`.
-        if let Some(alias_target) = self.summaries[sidx].module_aliases.get(name).cloned()
+        if let Some(alias_target) = exports.module_aliases.get(name).cloned()
             && alias_target != name
         {
             return self.resolve_dotted_in_file(file, &alias_target, None, depth + 1);
@@ -2290,11 +2492,10 @@ impl<'a> PyResolver<'a> {
             let Some(target_file) = self.locate_module_file(&target_mod) else {
                 continue;
             };
-            let Some(&tsidx) = self.summary_by_file.get(&target_file) else {
+            let Some(target_exports) = self.file_exports.get(&target_file) else {
                 continue;
             };
-            let target_summary = &self.summaries[tsidx];
-            let exported = match &target_summary.all_exports {
+            let exported = match &target_exports.all_exports {
                 Some(all) => all.iter().any(|e| e == name),
                 None => !name.starts_with('_'),
             };
@@ -2305,7 +2506,11 @@ impl<'a> PyResolver<'a> {
 
         // PEP 562 module `__getattr__`: unresolved attribute lookups on this module
         // resolve to `ModuleGetAttr` -> `Unresolved(DynamicDispatchOrReflection)`.
-        if self.summaries[sidx].has_module_getattr {
+        if self
+            .file_exports
+            .get(&file)
+            .is_some_and(|e| e.has_module_getattr)
+        {
             return Some(ResolvedEntity::ModuleGetAttr);
         }
 
@@ -2318,7 +2523,7 @@ impl<'a> PyResolver<'a> {
 fn resolve_python_roots(
     summaries: &[FileIndexSummary],
     config: &PythonIndexConfig,
-    files_by_path: &BTreeMap<String, usize>,
+    files_by_path: &BTreeMap<String, FileId>,
     probe: &mut dyn PathExistenceProbe,
     probed_missing_paths: &mut BTreeSet<String>,
 ) -> Vec<String> {
