@@ -250,11 +250,17 @@ rules:
     );
 
     // 4. --max-match-states emits MATCH_STATE_BUDGET_EXCEEDED and exits 3 when zero findings.
+    // Include candidate `boom(...)` calls that pass the mandatory-token prefilter and dispatch key
+    // so the test exercises real matcher state exhaustion rather than naive full-AST scanning.
+    let match_budget_input = dir.write(
+        "match_budget.py",
+        "boom(1)\nboom(2)\nboom(3)\nboom(4)\nboom(5)\n",
+    );
     let out_states = Command::new(bin())
         .args(["scan", "--rules"])
         .arg(&rules)
         .args(["--format", "json", "--max-match-states", "3"])
-        .arg(&many_nodes_clean)
+        .arg(&match_budget_input)
         .output()
         .unwrap();
     assert_eq!(out_states.status.code(), Some(3));

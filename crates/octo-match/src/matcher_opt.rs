@@ -1,0 +1,1503 @@
+use crate::compiled_plan::{
+    AST_KIND_COUNT, CalleeBucket, CompiledFormulaPlan, CompiledPattern, CompiledPlan,
+    CompiledRulePlan, DispatchSpec, PatternId, PatternRef, TokenBits, ast_kind_index,
+};
+use crate::compiler::CompiledRuleSet;
+use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use octo_core::{
+    AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
+    IncompleteSiteKey, NormalizedAst, RawSpecMatch, RuleId,
+};
+use rustc_hash::FxHashSet;
+use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::Instant;
+
+/// Compact binding vector indexed by dense formula-local or pattern-canonical numeric slot IDs.
+type SlotEnv = Box<[Option<AstNodeId>]>;
+
+#[derive(Clone, Debug)]
+struct CachedPatternHit {
+    node: AstNodeId,
+    span: ByteSpan,
+    slots: SlotEnv,
+}
+
+#[derive(Clone, Debug)]
+struct MatchHit {
+    node: AstNodeId,
+    span: ByteSpan,
+    focus: Option<FocusTarget>,
+    slots: SlotEnv,
+}
+
+/// Reusable mutable capture-slot array with rollback log for allocation-free backtracking.
+struct SlotScratch {
+    slots: Vec<Option<AstNodeId>>,
+    rollback: Vec<u16>,
+}
+
+impl SlotScratch {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            rollback: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, slot_count: usize) {
+        self.slots.clear();
+        self.slots.resize(slot_count, None);
+        self.rollback.clear();
+    }
+
+    #[inline]
+    fn mark(&self) -> usize {
+        self.rollback.len()
+    }
+
+    #[inline]
+    fn rollback_to(&mut self, mark: usize) {
+        while self.rollback.len() > mark {
+            let slot = self.rollback.pop().expect("len > mark");
+            self.slots[slot as usize] = None;
+        }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> SlotEnv {
+        self.slots.as_slice().into()
+    }
+}
+
+/// Single-pass per-file conservative prefilter and discrimination dispatch index.
+struct FileIndex {
+    present_kinds: u64,
+    present_tokens: TokenBits,
+    calls_by_qualified: Vec<Vec<AstNodeId>>,
+    calls_by_attr: Vec<Vec<AstNodeId>>,
+    calls_by_ident: Vec<Vec<AstNodeId>>,
+    all_calls: Vec<AstNodeId>,
+    by_kind: Vec<Vec<AstNodeId>>,
+    all_matchable: Vec<AstNodeId>,
+    blocks: Vec<AstNodeId>,
+    cancelled: bool,
+    timed_out: bool,
+}
+
+impl FileIndex {
+    fn build(
+        ast: &NormalizedAst,
+        plan: &CompiledPlan,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Self {
+        let mut present_kinds = 0u64;
+        let mut present_tokens = TokenBits::new(plan.token_words);
+        let mut calls_by_qualified = vec![Vec::new(); plan.qualified_callees.len()];
+        let mut calls_by_attr = vec![Vec::new(); plan.attr_callees.len()];
+        let mut calls_by_ident = vec![Vec::new(); plan.ident_callees.len()];
+        let mut all_calls = Vec::new();
+        let mut by_kind = vec![Vec::new(); plan.num_kind_buckets];
+        let mut all_matchable = Vec::new();
+        let mut blocks = Vec::new();
+        let mut cancelled = false;
+        let mut timed_out = false;
+
+        let track_tokens = !plan.token_map.is_empty();
+        let needs_calls = plan.needs_any_call_index;
+        let needs_all_calls = plan.needs_all_calls;
+        let needs_all_matchable = plan.needs_all_matchable;
+        let needs_blocks = plan.needs_blocks;
+        let needs_kinds = plan.needs_any_kind_index;
+
+        for idx in 0..ast.nodes.len() {
+            if (idx & 0x3FF) == 0 {
+                if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+                    cancelled = true;
+                    break;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    timed_out = true;
+                    break;
+                }
+            }
+
+            let id = AstNodeId(idx as u32);
+            let node = &ast.nodes[idx];
+            let kind = node.kind;
+            let kidx = ast_kind_index(kind);
+            present_kinds |= 1u64 << kidx;
+
+            if needs_blocks && kind.is_block_scope() {
+                blocks.push(id);
+            }
+
+            let is_matchable = !matches!(
+                kind,
+                AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator
+            );
+            if needs_all_matchable && is_matchable {
+                all_matchable.push(id);
+            }
+
+            if track_tokens && kind == AstNodeKind::Identifier {
+                let text = ast.slice(node.span);
+                if let Some(tid) = plan.token_id(text) {
+                    present_tokens.set(tid);
+                }
+            }
+
+            if needs_calls && kind == AstNodeKind::Call {
+                if needs_all_calls {
+                    all_calls.push(id);
+                }
+                let kids = ast.child_ids(id);
+                if let Some(&callee_id) = kids.first() {
+                    let cnode = ast.node(callee_id);
+                    match cnode.kind {
+                        AstNodeKind::Identifier => {
+                            if !plan.ident_callees.is_empty()
+                                && let Some(tok) = plan.token_id(ast.slice(cnode.span))
+                                && let Some(&b) = plan.ident_callees.get(&tok)
+                            {
+                                calls_by_ident[b as usize].push(id);
+                            }
+                        }
+                        AstNodeKind::Attribute => {
+                            let ak = ast.child_ids(callee_id);
+                            if ak.len() == 2 {
+                                let attr_node = ast.node(ak[1]);
+                                if attr_node.kind == AstNodeKind::Identifier
+                                    && let Some(attr_tok) = plan.token_id(ast.slice(attr_node.span))
+                                {
+                                    if !plan.attr_callees.is_empty()
+                                        && let Some(&b) = plan.attr_callees.get(&attr_tok)
+                                    {
+                                        calls_by_attr[b as usize].push(id);
+                                    }
+                                    if !plan.qualified_callees.is_empty() {
+                                        let obj_node = ast.node(ak[0]);
+                                        if obj_node.kind == AstNodeKind::Identifier
+                                            && let Some(obj_tok) =
+                                                plan.token_id(ast.slice(obj_node.span))
+                                            && let Some(&b) =
+                                                plan.qualified_callees.get(&(obj_tok, attr_tok))
+                                        {
+                                            calls_by_qualified[b as usize].push(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if needs_kinds
+                && is_matchable
+                && kidx < AST_KIND_COUNT
+                && let Some(b) = plan.kind_buckets[kidx]
+            {
+                by_kind[b as usize].push(id);
+            }
+        }
+
+        Self {
+            present_kinds,
+            present_tokens,
+            calls_by_qualified,
+            calls_by_attr,
+            calls_by_ident,
+            all_calls,
+            by_kind,
+            all_matchable,
+            blocks,
+            cancelled,
+            timed_out,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct ArgMemoKey {
+    p_pos: u32,
+    s_pos: u32,
+    slots: SlotEnv,
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct StmtMemoKey {
+    block_id: u32,
+    p_pos: u32,
+    s_pos: u32,
+    last_end: Option<u32>,
+    require_exact_end: bool,
+    slots: SlotEnv,
+}
+
+struct OptRuleMatcher<'a> {
+    ast: &'a NormalizedAst,
+    plan: &'a CompiledPlan,
+    index: &'a FileIndex,
+    pattern_cache: &'a mut [Option<Vec<CachedPatternHit>>],
+    scratch: &'a mut SlotScratch,
+    max_states: u64,
+    states_used: u64,
+    budget_exceeded: bool,
+    deadline: Option<Instant>,
+    cancel: Option<&'a AtomicBool>,
+    timed_out: bool,
+    cancelled: bool,
+}
+
+impl<'a> OptRuleMatcher<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ast: &'a NormalizedAst,
+        plan: &'a CompiledPlan,
+        index: &'a FileIndex,
+        pattern_cache: &'a mut [Option<Vec<CachedPatternHit>>],
+        scratch: &'a mut SlotScratch,
+        max_states: u64,
+        deadline: Option<Instant>,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            ast,
+            plan,
+            index,
+            pattern_cache,
+            scratch,
+            max_states,
+            states_used: 0,
+            budget_exceeded: false,
+            deadline,
+            cancel,
+            timed_out: false,
+            cancelled: false,
+        }
+    }
+
+    #[inline]
+    fn aborted(&self) -> bool {
+        self.budget_exceeded || self.timed_out || self.cancelled
+    }
+
+    #[inline]
+    fn tick(&mut self) -> bool {
+        if self.aborted() {
+            return false;
+        }
+        if self.states_used >= self.max_states {
+            self.budget_exceeded = true;
+            return false;
+        }
+        if (self.states_used & 0xFF) == 0 {
+            if self.cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+                self.cancelled = true;
+                return false;
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                self.timed_out = true;
+                return false;
+            }
+        }
+        self.states_used += 1;
+        true
+    }
+
+    fn eval_formula(&mut self, formula: &CompiledFormulaPlan) -> Vec<MatchHit> {
+        if self.aborted() {
+            return Vec::new();
+        }
+        match formula {
+            CompiledFormulaPlan::Pattern {
+                slot_count,
+                patterns,
+            } => {
+                let Some(pref) = patterns.iter().find(|p| p.language == self.ast.language) else {
+                    return Vec::new();
+                };
+                self.eval_pattern_ref(pref, *slot_count as usize)
+            }
+            CompiledFormulaPlan::Either {
+                slot_count,
+                alternatives,
+            } => {
+                let mut out = Vec::new();
+                let sc = *slot_count as usize;
+                for (alt_plan, remap) in alternatives {
+                    if self.aborted() {
+                        break;
+                    }
+                    // Branch-local binding environments stay strictly isolated per alternative.
+                    let alt_hits = self.eval_formula(alt_plan);
+                    for h in alt_hits {
+                        out.push(remap_hit(h, remap, sc));
+                    }
+                }
+                out
+            }
+            CompiledFormulaPlan::Conjunction {
+                slot_count,
+                positives,
+                insides,
+                nots,
+                focus_slot,
+            } => {
+                let sc = *slot_count as usize;
+                let mut current: Option<Vec<MatchHit>> = None;
+
+                // 1. Positive terms joined by sorted exact-span range join + numeric slot merge.
+                for (pos_plan, remap) in positives {
+                    let raw_hits = self.eval_formula(pos_plan);
+                    if self.aborted() {
+                        return Vec::new();
+                    }
+                    let mut hits: Vec<MatchHit> = raw_hits
+                        .into_iter()
+                        .map(|h| remap_hit(h, remap, sc))
+                        .collect();
+                    if hits.is_empty() {
+                        return Vec::new();
+                    }
+                    current = Some(match current {
+                        None => hits,
+                        Some(mut prev) => {
+                            sort_hits_by_span(&mut prev);
+                            sort_hits_by_span(&mut hits);
+                            let mut joined = Vec::new();
+                            let mut i = 0;
+                            let mut j = 0;
+                            while i < prev.len() && j < hits.len() {
+                                let ps = prev[i].span;
+                                let hs = hits[j].span;
+                                match (ps.start, ps.end).cmp(&(hs.start, hs.end)) {
+                                    Ordering::Less => i += 1,
+                                    Ordering::Greater => j += 1,
+                                    Ordering::Equal => {
+                                        let mut i_end = i + 1;
+                                        while i_end < prev.len() && prev[i_end].span == ps {
+                                            i_end += 1;
+                                        }
+                                        let mut j_end = j + 1;
+                                        while j_end < hits.len() && hits[j_end].span == ps {
+                                            j_end += 1;
+                                        }
+                                        for p in &prev[i..i_end] {
+                                            for h in &hits[j..j_end] {
+                                                if !self.tick() {
+                                                    return Vec::new();
+                                                }
+                                                if let Some(slots) =
+                                                    merge_slots(self.ast, &p.slots, &h.slots)
+                                                {
+                                                    joined.push(MatchHit {
+                                                        node: p.node,
+                                                        span: ps,
+                                                        focus: p.focus.or(h.focus),
+                                                        slots,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        i = i_end;
+                                        j = j_end;
+                                    }
+                                }
+                            }
+                            joined
+                        }
+                    });
+                    if current.as_ref().is_some_and(Vec::is_empty) {
+                        return Vec::new();
+                    }
+                }
+
+                let mut matches = current.unwrap_or_default();
+                if matches.is_empty() {
+                    return matches;
+                }
+
+                // 2. `pattern-inside` sorted sweep-line enclosing interval join.
+                for inside_refs in insides {
+                    let Some(iref) = inside_refs.iter().find(|p| p.language == self.ast.language)
+                    else {
+                        return Vec::new();
+                    };
+                    let mut inside_hits = self.eval_pattern_ref(iref, sc);
+                    if self.aborted() {
+                        return Vec::new();
+                    }
+                    if inside_hits.is_empty() {
+                        return Vec::new();
+                    }
+                    sort_hits_by_span(&mut matches);
+                    sort_hits_by_span(&mut inside_hits);
+
+                    let mut next = Vec::new();
+                    let mut active: Vec<&MatchHit> = Vec::new();
+                    let mut ins_idx = 0usize;
+
+                    for m in &matches {
+                        while ins_idx < inside_hits.len()
+                            && inside_hits[ins_idx].span.start <= m.span.start
+                        {
+                            if inside_hits[ins_idx].span.end >= m.span.start {
+                                active.push(&inside_hits[ins_idx]);
+                            }
+                            ins_idx += 1;
+                        }
+                        let mut k = 0;
+                        while k < active.len() {
+                            if active[k].span.end < m.span.start {
+                                active.swap_remove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        for ins in &active {
+                            if !self.tick() {
+                                return Vec::new();
+                            }
+                            if m.span.end <= ins.span.end
+                                && let Some(slots) = merge_slots(self.ast, &m.slots, &ins.slots)
+                            {
+                                next.push(MatchHit {
+                                    node: m.node,
+                                    span: m.span,
+                                    focus: m.focus,
+                                    slots,
+                                });
+                            }
+                        }
+                    }
+                    matches = next;
+                    if matches.is_empty() {
+                        return matches;
+                    }
+                }
+
+                // 3. `pattern-not` exact-range exclusions via sorted binary-search join.
+                for not_refs in nots {
+                    let Some(nref) = not_refs.iter().find(|p| p.language == self.ast.language)
+                    else {
+                        continue;
+                    };
+                    let mut neg_hits = self.eval_pattern_ref(nref, sc);
+                    if self.aborted() {
+                        return Vec::new();
+                    }
+                    if neg_hits.is_empty() {
+                        continue;
+                    }
+                    sort_hits_by_span(&mut neg_hits);
+
+                    let mut retained = Vec::with_capacity(matches.len());
+                    for m in matches {
+                        let start_idx = neg_hits.partition_point(|n| {
+                            (n.span.start, n.span.end) < (m.span.start, m.span.end)
+                        });
+                        let mut excluded = false;
+                        for neg in &neg_hits[start_idx..] {
+                            if neg.span != m.span {
+                                break;
+                            }
+                            if !self.tick() {
+                                return Vec::new();
+                            }
+                            if slots_compatible(self.ast, &m.slots, &neg.slots) {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                        if !excluded {
+                            retained.push(m);
+                        }
+                    }
+                    matches = retained;
+                    if matches.is_empty() {
+                        return matches;
+                    }
+                }
+
+                // 4. `focus-metavariable` applied strictly after positives and exclusions.
+                if let Some(fslot) = *focus_slot {
+                    let mut focused = Vec::with_capacity(matches.len());
+                    for m in matches {
+                        if let Some(target_id) = m.slots.get(fslot as usize).copied().flatten() {
+                            let fspan = self.ast.node(target_id).span;
+                            focused.push(MatchHit {
+                                node: m.node,
+                                span: m.span,
+                                focus: Some(FocusTarget {
+                                    node: target_id,
+                                    span: fspan,
+                                }),
+                                slots: m.slots,
+                            });
+                        }
+                    }
+                    matches = focused;
+                }
+
+                matches
+            }
+        }
+    }
+
+    fn eval_pattern_ref(&mut self, pref: &PatternRef, target_slots: usize) -> Vec<MatchHit> {
+        let pid = pref.pattern_id;
+        let p_idx = pid.0 as usize;
+
+        if self.pattern_cache[p_idx].is_none() {
+            let pat = &self.plan.patterns[p_idx];
+            // Conservative mandatory-kind and mandatory-token prefilter per clause.
+            // Sound for cross-file taint: each source/sanitizer/sink clause filters independently.
+            let prefilter_hit = (pat.required_kinds & self.index.present_kinds)
+                == pat.required_kinds
+                && pat.required_tokens.is_subset_of(&self.index.present_tokens);
+            if !prefilter_hit {
+                self.pattern_cache[p_idx] = Some(Vec::new());
+                return Vec::new();
+            }
+
+            let computed = self.match_compiled_pattern(pid);
+            if self.aborted() {
+                // Do not poison cross-rule cache with truncated results.
+                return computed
+                    .into_iter()
+                    .map(|ch| remap_cached_hit(ch, &pref.slot_map, target_slots))
+                    .collect();
+            }
+            self.pattern_cache[p_idx] = Some(computed);
+        } else if !self.tick() {
+            return Vec::new();
+        }
+
+        let cached = self.pattern_cache[p_idx].as_ref().expect("populated above");
+        let mut out = Vec::with_capacity(cached.len());
+        for ch in cached {
+            out.push(remap_cached_hit_ref(ch, &pref.slot_map, target_slots));
+        }
+        out
+    }
+
+    fn match_compiled_pattern(&mut self, pid: PatternId) -> Vec<CachedPatternHit> {
+        let pat = &self.plan.patterns[pid.0 as usize];
+        if pat.root_children.is_empty() {
+            return Vec::new();
+        }
+
+        let mut hits = Vec::new();
+        self.scratch.reset(pat.slot_count as usize);
+
+        if let Some(pat_target) = pat.single_target {
+            let (candidates, min_args, has_arg_ellipsis, req_keywords, root_ident, root_op) =
+                match &pat.dispatch {
+                    DispatchSpec::SingleNode {
+                        root_kind,
+                        kind_bucket,
+                        callee,
+                        min_args,
+                        has_arg_ellipsis,
+                        required_keywords,
+                        root_ident,
+                        root_op,
+                    } => {
+                        let cands: &[AstNodeId] = match (*root_kind, *callee, *kind_bucket) {
+                            (None, _, _) => &self.index.all_matchable,
+                            (Some(AstNodeKind::Call), Some(CalleeBucket::Qualified(b)), _) => {
+                                &self.index.calls_by_qualified[b as usize]
+                            }
+                            (Some(AstNodeKind::Call), Some(CalleeBucket::Attr(b)), _) => {
+                                &self.index.calls_by_attr[b as usize]
+                            }
+                            (Some(AstNodeKind::Call), Some(CalleeBucket::Ident(b)), _) => {
+                                &self.index.calls_by_ident[b as usize]
+                            }
+                            (Some(AstNodeKind::Call), Some(CalleeBucket::Any), _) => {
+                                &self.index.all_calls
+                            }
+                            (Some(_), _, Some(b)) => &self.index.by_kind[b as usize],
+                            _ => &[],
+                        };
+                        (
+                            cands,
+                            *min_args,
+                            *has_arg_ellipsis,
+                            required_keywords.as_slice(),
+                            *root_ident,
+                            root_op.as_deref(),
+                        )
+                    }
+                    DispatchSpec::MultiStmt { .. } => unreachable!(),
+                };
+
+            for &src_id in candidates {
+                if !self.tick() {
+                    break;
+                }
+                // Fast pre-checks from discrimination dispatch metadata before node verification.
+                if let Some(req_tok) = root_ident
+                    && self.plan.token_id(self.ast.node_text(src_id)) != Some(req_tok)
+                {
+                    continue;
+                }
+                if let Some(op) = root_op
+                    && self.ast.op_text(src_id) != op
+                {
+                    continue;
+                }
+                if !req_keywords.is_empty() || min_args > 0 || !has_arg_ellipsis {
+                    let snode = self.ast.node(src_id);
+                    if snode.kind == AstNodeKind::Call {
+                        let sk = self.ast.child_ids(src_id);
+                        if sk.is_empty() {
+                            continue;
+                        }
+                        let arg_count = sk.len() - 1;
+                        if arg_count < min_args || (!has_arg_ellipsis && arg_count != min_args) {
+                            continue;
+                        }
+                        if !req_keywords.is_empty()
+                            && !call_has_required_keywords(
+                                self.ast,
+                                self.plan,
+                                &sk[1..],
+                                req_keywords,
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                let src_span = self.ast.node(src_id).span;
+                let mark = self.scratch.mark();
+                self.match_node(pat, pat_target, src_id, &mut |this| {
+                    hits.push(CachedPatternHit {
+                        node: src_id,
+                        span: src_span,
+                        slots: this.scratch.snapshot(),
+                    });
+                });
+                self.scratch.rollback_to(mark);
+                if self.aborted() {
+                    break;
+                }
+            }
+        } else {
+            let first_stmt_kind = match &pat.dispatch {
+                DispatchSpec::MultiStmt { first_stmt_kind } => *first_stmt_kind,
+                DispatchSpec::SingleNode { .. } => None,
+            };
+            let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+            let mut seen_out: FxHashSet<(u32, SlotEnv)> = FxHashSet::default();
+            let root_children = &pat.root_children;
+
+            'blocks: for &block_id in &self.index.blocks {
+                if !self.tick() {
+                    break;
+                }
+                let src_stmts = self.ast.child_ids(block_id);
+                for start_si in 0..src_stmts.len() {
+                    if self.aborted() {
+                        break 'blocks;
+                    }
+                    let first_src = src_stmts[start_si];
+                    if let Some(req_kind) = first_stmt_kind {
+                        let sk = self.ast.node(first_src).kind;
+                        if sk != req_kind {
+                            continue;
+                        }
+                    }
+                    let start_byte = self.ast.node(first_src).span.start;
+                    stmt_memo.clear();
+                    seen_out.clear();
+                    let mark = self.scratch.mark();
+                    self.match_stmt_sequence(
+                        pat,
+                        root_children,
+                        0,
+                        block_id,
+                        src_stmts,
+                        start_si,
+                        None,
+                        false,
+                        &mut stmt_memo,
+                        &mut |this, end_byte| {
+                            let snap = this.scratch.snapshot();
+                            if seen_out.insert((end_byte, snap.clone())) {
+                                hits.push(CachedPatternHit {
+                                    node: first_src,
+                                    span: ByteSpan::new(start_byte, end_byte),
+                                    slots: snap,
+                                });
+                            }
+                        },
+                    );
+                    self.scratch.rollback_to(mark);
+                    if self.aborted() {
+                        break 'blocks;
+                    }
+                }
+            }
+        }
+
+        hits
+    }
+
+    fn match_node(
+        &mut self,
+        pat: &CompiledPattern,
+        pat_id: AstNodeId,
+        src_id: AstNodeId,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        if !self.tick() {
+            return;
+        }
+
+        let pnode = pat.ast.node(pat_id);
+        let snode = self.ast.node(src_id);
+
+        // Unwrap ExprStmt when comparing statements inside a sequence/block.
+        if pnode.kind == AstNodeKind::ExprStmt && snode.kind == AstNodeKind::ExprStmt {
+            let pk = pat.ast.child_ids(pat_id);
+            let sk = self.ast.child_ids(src_id);
+            if pk.len() == 1 && sk.len() == 1 {
+                self.match_node(pat, pk[0], sk[0], cont);
+                return;
+            }
+        }
+
+        if let AstNodeKind::Hole { kind, index } = pnode.kind {
+            match kind {
+                HoleKind::Metavariable => {
+                    let slot = match pat.hole_to_slot.get(index as usize).copied() {
+                        Some(s) if s != u16::MAX => s,
+                        _ => return,
+                    };
+                    let bind_target = if snode.kind == AstNodeKind::ExprStmt {
+                        let sk = self.ast.child_ids(src_id);
+                        if sk.len() == 1 { sk[0] } else { src_id }
+                    } else {
+                        src_id
+                    };
+                    if let Some(existing) = self.scratch.slots[slot as usize] {
+                        if nodes_structurally_equal(self.ast, existing, bind_target) {
+                            cont(self);
+                        }
+                    } else {
+                        let mark = self.scratch.mark();
+                        self.scratch.slots[slot as usize] = Some(bind_target);
+                        self.scratch.rollback.push(slot);
+                        cont(self);
+                        self.scratch.rollback_to(mark);
+                    }
+                }
+                HoleKind::Ellipsis => {
+                    cont(self);
+                }
+                HoleKind::StatementEllipsis
+                | HoleKind::ParameterEllipsis
+                | HoleKind::ArgumentEllipsis => {}
+            }
+            return;
+        }
+
+        if pnode.kind != snode.kind || pnode.detail != snode.detail {
+            return;
+        }
+
+        match pnode.kind {
+            AstNodeKind::Identifier => {
+                if pat.ast.node_text(pat_id) == self.ast.node_text(src_id) {
+                    cont(self);
+                }
+            }
+            AstNodeKind::Literal => {
+                if pat.ast.node_text(pat_id).trim() == self.ast.node_text(src_id).trim() {
+                    cont(self);
+                }
+            }
+            AstNodeKind::Operator => {
+                if operators_equal(pat.ast.node_text(pat_id), self.ast.node_text(src_id)) {
+                    cont(self);
+                }
+            }
+            AstNodeKind::BinaryOp
+            | AstNodeKind::UnaryOp
+            | AstNodeKind::BoolOp
+            | AstNodeKind::AugAssign => {
+                if pat.ast.op_text(pat_id) != self.ast.op_text(src_id) {
+                    return;
+                }
+                let pk = pat.ast.child_ids(pat_id);
+                let sk = self.ast.child_ids(src_id);
+                self.match_exact_children(pat, pk, sk, 0, cont);
+            }
+            AstNodeKind::Call => {
+                let pk = pat.ast.child_ids(pat_id);
+                let sk = self.ast.child_ids(src_id);
+                if pk.is_empty() || sk.is_empty() {
+                    return;
+                }
+                let p_args = &pk[1..];
+                let s_args = &sk[1..];
+                self.match_node(pat, pk[0], sk[0], &mut |this| {
+                    this.run_seq_with_ellipsis(
+                        pat,
+                        p_args,
+                        s_args,
+                        HoleKind::ArgumentEllipsis,
+                        cont,
+                    );
+                });
+            }
+            AstNodeKind::Parameters => {
+                let pk = pat.ast.child_ids(pat_id);
+                let sk = self.ast.child_ids(src_id);
+                self.run_seq_with_ellipsis(pat, pk, sk, HoleKind::ParameterEllipsis, cont);
+            }
+            AstNodeKind::Block => {
+                let pk = pat.ast.child_ids(pat_id);
+                let sk = self.ast.child_ids(src_id);
+                let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+                self.match_stmt_sequence(
+                    pat,
+                    pk,
+                    0,
+                    src_id,
+                    sk,
+                    0,
+                    None,
+                    true,
+                    &mut stmt_memo,
+                    &mut |this, _end_byte| {
+                        cont(this);
+                    },
+                );
+            }
+            AstNodeKind::Module => {}
+            _ => {
+                let pk = pat.ast.child_ids(pat_id);
+                let sk = self.ast.child_ids(src_id);
+                self.match_exact_children(pat, pk, sk, 0, cont);
+            }
+        }
+    }
+
+    fn match_exact_children(
+        &mut self,
+        pat: &CompiledPattern,
+        pk: &[AstNodeId],
+        sk: &[AstNodeId],
+        idx: usize,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        if pk.len() != sk.len() {
+            return;
+        }
+        if idx == pk.len() {
+            cont(self);
+            return;
+        }
+        self.match_node(pat, pk[idx], sk[idx], &mut |this| {
+            if !this.aborted() {
+                this.match_exact_children(pat, pk, sk, idx + 1, cont);
+            }
+        });
+    }
+
+    fn run_seq_with_ellipsis(
+        &mut self,
+        pat: &CompiledPattern,
+        pk: &[AstNodeId],
+        sk: &[AstNodeId],
+        ellipsis_kind: HoleKind,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        let has_ellipsis = pk.iter().any(|&p| {
+            matches!(
+                pat.ast.node(p).kind,
+                AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
+            )
+        });
+        if !has_ellipsis {
+            if !self.tick() {
+                return;
+            }
+            self.match_exact_children(pat, pk, sk, 0, cont);
+            return;
+        }
+        let mut memo: FxHashSet<ArgMemoKey> = FxHashSet::default();
+        self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, ellipsis_kind, &mut memo, cont);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_seq_with_ellipsis(
+        &mut self,
+        pat: &CompiledPattern,
+        pk: &[AstNodeId],
+        p_pos: usize,
+        sk: &[AstNodeId],
+        s_pos: usize,
+        ellipsis_kind: HoleKind,
+        memo: &mut FxHashSet<ArgMemoKey>,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        if !self.tick() {
+            return;
+        }
+        if p_pos == pk.len() {
+            if s_pos == sk.len() {
+                cont(self);
+            }
+            return;
+        }
+
+        // Memoize `(p_pos, s_pos, live_bindings)` to eliminate exponential ellipsis backtracking
+        // while preserving distinct valid binding environments.
+        let key = ArgMemoKey {
+            p_pos: p_pos as u32,
+            s_pos: s_pos as u32,
+            slots: self.scratch.snapshot(),
+        };
+        if !memo.insert(key) {
+            return;
+        }
+
+        let first_p = pk[p_pos];
+        if matches!(
+            pat.ast.node(first_p).kind,
+            AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
+        ) {
+            // Match 0 elements.
+            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, ellipsis_kind, memo, cont);
+            // Or consume 1 element and keep ellipsis active.
+            if s_pos < sk.len() && !self.aborted() {
+                self.match_seq_with_ellipsis(
+                    pat,
+                    pk,
+                    p_pos,
+                    sk,
+                    s_pos + 1,
+                    ellipsis_kind,
+                    memo,
+                    cont,
+                );
+            }
+            return;
+        }
+
+        if s_pos == sk.len() {
+            return;
+        }
+        let first_s = sk[s_pos];
+        self.match_node(pat, first_p, first_s, &mut |this| {
+            if !this.aborted() {
+                this.match_seq_with_ellipsis(
+                    pat,
+                    pk,
+                    p_pos + 1,
+                    sk,
+                    s_pos + 1,
+                    ellipsis_kind,
+                    memo,
+                    cont,
+                );
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_stmt_sequence(
+        &mut self,
+        pat: &CompiledPattern,
+        pat_stmts: &[AstNodeId],
+        p_pos: usize,
+        block_id: AstNodeId,
+        src_stmts: &[AstNodeId],
+        s_pos: usize,
+        last_end: Option<u32>,
+        require_exact_end: bool,
+        memo: &mut FxHashSet<StmtMemoKey>,
+        cont: &mut dyn FnMut(&mut Self, u32),
+    ) {
+        if !self.tick() {
+            return;
+        }
+
+        if p_pos == pat_stmts.len() {
+            if require_exact_end && s_pos < src_stmts.len() {
+                return;
+            }
+            let end = last_end.unwrap_or(0);
+            cont(self, end);
+            return;
+        }
+
+        // Normalize `last_end` to `None` when a non-ellipsis statement follows (since `last_end`
+        // will be overwritten before any result is emitted).
+        let keep_last_end = pat_stmts[p_pos..].iter().all(|&id| {
+            matches!(
+                pat.ast.node(id).kind,
+                AstNodeKind::Hole {
+                    kind: HoleKind::StatementEllipsis,
+                    ..
+                }
+            )
+        });
+        let memo_key = StmtMemoKey {
+            block_id: block_id.0,
+            p_pos: p_pos as u32,
+            s_pos: s_pos as u32,
+            last_end: if keep_last_end { last_end } else { None },
+            require_exact_end,
+            slots: self.scratch.snapshot(),
+        };
+        if !memo.insert(memo_key) {
+            return;
+        }
+
+        let first_p = pat_stmts[p_pos];
+        let is_ellipsis = matches!(
+            pat.ast.node(first_p).kind,
+            AstNodeKind::Hole {
+                kind: HoleKind::StatementEllipsis,
+                ..
+            }
+        );
+
+        if is_ellipsis {
+            // Trailing ellipsis matches remaining statements in this block.
+            if p_pos + 1 == pat_stmts.len() {
+                let end = src_stmts[s_pos..]
+                    .last()
+                    .map(|&id| self.ast.node(id).span.end)
+                    .or(last_end)
+                    .unwrap_or(0);
+                cont(self, end);
+                return;
+            }
+
+            // Option 1: match 0 statements here.
+            self.match_stmt_sequence(
+                pat,
+                pat_stmts,
+                p_pos + 1,
+                block_id,
+                src_stmts,
+                s_pos,
+                last_end,
+                require_exact_end,
+                memo,
+                cont,
+            );
+            if s_pos < src_stmts.len() && !self.aborted() {
+                let stmt_id = src_stmts[s_pos];
+                let stmt_end = self.ast.node(stmt_id).span.end;
+                // Option 2: descend into nested blocks inside `stmt_id` (downward-only!).
+                let mut inner_blocks = Vec::new();
+                self.collect_descendant_blocks(stmt_id, &mut inner_blocks);
+                if self.aborted() {
+                    return;
+                }
+                for inner_block in inner_blocks {
+                    if self.aborted() {
+                        break;
+                    }
+                    let inner_stmts = self.ast.child_ids(inner_block);
+                    if !inner_stmts.is_empty() {
+                        self.match_stmt_sequence(
+                            pat,
+                            pat_stmts,
+                            p_pos,
+                            inner_block,
+                            inner_stmts,
+                            0,
+                            last_end,
+                            require_exact_end,
+                            memo,
+                            cont,
+                        );
+                    }
+                }
+                // Option 3: skip `stmt_id` and stay at this block level.
+                if !self.aborted() {
+                    self.match_stmt_sequence(
+                        pat,
+                        pat_stmts,
+                        p_pos,
+                        block_id,
+                        src_stmts,
+                        s_pos + 1,
+                        Some(stmt_end),
+                        require_exact_end,
+                        memo,
+                        cont,
+                    );
+                }
+            }
+            return;
+        }
+
+        if s_pos >= src_stmts.len() {
+            return;
+        }
+        let stmt_id = src_stmts[s_pos];
+        let stmt_end = self.ast.node(stmt_id).span.end;
+        self.match_node(pat, first_p, stmt_id, &mut |this| {
+            if !this.aborted() {
+                this.match_stmt_sequence(
+                    pat,
+                    pat_stmts,
+                    p_pos + 1,
+                    block_id,
+                    src_stmts,
+                    s_pos + 1,
+                    Some(stmt_end),
+                    require_exact_end,
+                    memo,
+                    cont,
+                );
+            }
+        });
+    }
+
+    /// Collects descendant `Block` nodes strictly inside `root_stmt` (never escaping upward).
+    fn collect_descendant_blocks(&mut self, node_id: AstNodeId, out: &mut Vec<AstNodeId>) {
+        for &child in self.ast.child_ids(node_id) {
+            if !self.tick() {
+                return;
+            }
+            if self.ast.node(child).kind == AstNodeKind::Block {
+                out.push(child);
+            } else {
+                self.collect_descendant_blocks(child, out);
+            }
+        }
+    }
+}
+
+#[inline]
+fn call_has_required_keywords(
+    ast: &NormalizedAst,
+    plan: &CompiledPlan,
+    args: &[AstNodeId],
+    required: &[u32],
+) -> bool {
+    'req: for &req_tok in required {
+        for &arg in args {
+            if ast.node(arg).kind == AstNodeKind::KeywordArg {
+                let kk = ast.child_ids(arg);
+                if let Some(&kname) = kk.first()
+                    && ast.node(kname).kind == AstNodeKind::Identifier
+                    && plan.token_id(ast.node_text(kname)) == Some(req_tok)
+                {
+                    continue 'req;
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn sort_hits_by_span(hits: &mut [MatchHit]) {
+    if hits.len() > 1 {
+        hits.sort_unstable_by_key(|h| (h.span.start, h.span.end));
+    }
+}
+
+#[inline]
+fn remap_hit(h: MatchHit, remap: &[u16], target_slots: usize) -> MatchHit {
+    if target_slots == 0 && h.slots.is_empty() {
+        return h;
+    }
+    let mut slots = vec![None; target_slots];
+    for (src_i, &dst_i) in remap.iter().enumerate() {
+        if let Some(Some(nid)) = h.slots.get(src_i) {
+            slots[dst_i as usize] = Some(*nid);
+        }
+    }
+    MatchHit {
+        node: h.node,
+        span: h.span,
+        focus: h.focus,
+        slots: slots.into_boxed_slice(),
+    }
+}
+
+#[inline]
+fn remap_cached_hit(ch: CachedPatternHit, remap: &[u16], target_slots: usize) -> MatchHit {
+    let mut slots = vec![None; target_slots];
+    for (src_i, &dst_i) in remap.iter().enumerate() {
+        if let Some(Some(nid)) = ch.slots.get(src_i) {
+            slots[dst_i as usize] = Some(*nid);
+        }
+    }
+    MatchHit {
+        node: ch.node,
+        span: ch.span,
+        focus: None,
+        slots: slots.into_boxed_slice(),
+    }
+}
+
+#[inline]
+fn remap_cached_hit_ref(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -> MatchHit {
+    let mut slots = vec![None; target_slots];
+    for (src_i, &dst_i) in remap.iter().enumerate() {
+        if let Some(Some(nid)) = ch.slots.get(src_i) {
+            slots[dst_i as usize] = Some(*nid);
+        }
+    }
+    MatchHit {
+        node: ch.node,
+        span: ch.span,
+        focus: None,
+        slots: slots.into_boxed_slice(),
+    }
+}
+
+#[inline]
+fn merge_slots(
+    ast: &NormalizedAst,
+    a: &[Option<AstNodeId>],
+    b: &[Option<AstNodeId>],
+) -> Option<SlotEnv> {
+    let len = a.len().max(b.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let av = a.get(i).copied().flatten();
+        let bv = b.get(i).copied().flatten();
+        match (av, bv) {
+            (Some(x), Some(y)) => {
+                if !nodes_structurally_equal(ast, x, y) {
+                    return None;
+                }
+                out.push(Some(x));
+            }
+            (Some(x), None) => out.push(Some(x)),
+            (None, Some(y)) => out.push(Some(y)),
+            (None, None) => out.push(None),
+        }
+    }
+    Some(out.into_boxed_slice())
+}
+
+#[inline]
+fn slots_compatible(ast: &NormalizedAst, a: &[Option<AstNodeId>], b: &[Option<AstNodeId>]) -> bool {
+    let len = a.len().min(b.len());
+    for i in 0..len {
+        if let (Some(x), Some(y)) = (a[i], b[i])
+            && !nodes_structurally_equal(ast, x, y)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn operators_equal(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
+fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
+    let ca = ast.child_ids(a);
+    let cb = ast.child_ids(b);
+    ca.len() == cb.len()
+        && ca
+            .iter()
+            .zip(cb.iter())
+            .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
+}
+
+/// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
+fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
+    if a == b {
+        return true;
+    }
+    let na = ast.node(a);
+    let nb = ast.node(b);
+    if na.kind != nb.kind || na.detail != nb.detail {
+        return false;
+    }
+    match na.kind {
+        AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
+        AstNodeKind::Literal => ast.node_text(a).trim() == ast.node_text(b).trim(),
+        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
+        AstNodeKind::BinaryOp
+        | AstNodeKind::UnaryOp
+        | AstNodeKind::BoolOp
+        | AstNodeKind::AugAssign => {
+            ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        }
+        _ => children_structurally_equal(ast, a, b),
+    }
+}
+
+/// Executes compiled optimized rule matching against `ast`.
+pub(crate) fn match_file_opt_with_control(
+    rules: &CompiledRuleSet,
+    ast: &NormalizedAst,
+    file_id: FileId,
+    limits: &MatchLimits,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> FileMatchOutput {
+    let mut output = FileMatchOutput::default();
+    if rules.rule_count() == 0 {
+        return output;
+    }
+
+    let root_span = ast.node(ast.root).span;
+    if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+        output.cancelled = true;
+        return output;
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        output.timed_out = true;
+        if let Some(first_meta) = rules.rules().first() {
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::FileTimeoutExceeded,
+                Some(first_meta.id),
+            ));
+        }
+        return output;
+    }
+
+    let plan = rules.plan();
+    let index = FileIndex::build(ast, plan, deadline, cancel);
+    if index.cancelled {
+        output.cancelled = true;
+        return output;
+    }
+    if index.timed_out {
+        output.timed_out = true;
+        if let Some(first_meta) = rules.rules().first() {
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::FileTimeoutExceeded,
+                Some(first_meta.id),
+            ));
+        }
+        return output;
+    }
+
+    let mut pattern_cache: Vec<Option<Vec<CachedPatternHit>>> = vec![None; plan.patterns.len()];
+    let mut scratch = SlotScratch::new();
+    let mut seen: FxHashSet<(RuleId, ByteSpan)> = FxHashSet::default();
+    let mut seen_specs: FxHashSet<RawSpecMatch> = FxHashSet::default();
+
+    for (meta, compiled_plan) in rules.rules().iter().zip(plan.rules.iter()) {
+        if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+            output.cancelled = true;
+            return output;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            output.timed_out = true;
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::FileTimeoutExceeded,
+                Some(meta.id),
+            ));
+            return output;
+        }
+        if !meta.languages.contains(&ast.language) {
+            continue;
+        }
+
+        let mut matcher = OptRuleMatcher::new(
+            ast,
+            plan,
+            &index,
+            &mut pattern_cache,
+            &mut scratch,
+            limits.max_states,
+            deadline,
+            cancel,
+        );
+
+        match compiled_plan {
+            CompiledRulePlan::Search { formula } => {
+                let hits = matcher.eval_formula(formula);
+                if matcher.cancelled {
+                    output.cancelled = true;
+                    return output;
+                }
+                for hit in hits {
+                    let report_span = hit.focus.map_or(hit.span, |f| f.span);
+                    if seen.insert((meta.id, report_span)) {
+                        output.findings.push(StructuralMatch {
+                            rule_id: meta.id,
+                            file: file_id,
+                            span: report_span,
+                        });
+                    }
+                }
+            }
+            CompiledRulePlan::Taint {
+                sources,
+                sanitizers,
+                sinks,
+            } => {
+                for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
+                    let hits = matcher.eval_formula(&clause.formula);
+                    if matcher.cancelled {
+                        output.cancelled = true;
+                        return output;
+                    }
+                    for hit in hits {
+                        let report_span = hit.focus.map_or(hit.span, |f| f.span);
+                        let spec = RawSpecMatch {
+                            rule_id: meta.id,
+                            role: clause.kind,
+                            exact: clause.exact,
+                            ast_node: hit.node,
+                            match_span: hit.span,
+                            focus: hit.focus,
+                            report_span,
+                        };
+                        if seen_specs.insert(spec) {
+                            output.raw_taint_specs.push(spec);
+                        }
+                    }
+                    if matcher.timed_out || matcher.budget_exceeded {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if matcher.timed_out {
+            output.timed_out = true;
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::FileTimeoutExceeded,
+                Some(meta.id),
+            ));
+            return output;
+        }
+        if matcher.budget_exceeded {
+            output.incomplete.push(IncompleteSiteKey::new(
+                file_id,
+                root_span,
+                IncompleteCode::MatchStateBudgetExceeded,
+                Some(meta.id),
+            ));
+        }
+    }
+
+    output
+}
