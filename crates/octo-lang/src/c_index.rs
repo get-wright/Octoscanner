@@ -47,6 +47,8 @@ pub struct CBuildMetadata {
     pub has_metadata_or_overrides: bool,
     /// Metadata paths probed during auto-discovery that did not exist (ADR 0005).
     pub probed_missing_paths: BTreeSet<String>,
+    /// Unreadable or malformed build metadata files recorded as ADR 0003 `AnalysisDegradation`.
+    pub metadata_errors: Vec<(PathBuf, String)>,
 }
 
 impl CBuildMetadata {
@@ -61,15 +63,27 @@ impl CBuildMetadata {
             fallback_root,
             has_metadata_or_overrides: false,
             probed_missing_paths: BTreeSet::new(),
+            metadata_errors: Vec::new(),
         }
     }
 
-    /// Computes the [`PreprocConfig`] for a specific C translation unit path, merging
-    /// matching `compile_commands.json` entry (or `compile_flags.txt` defaults), fallback
-    /// project root, and CLI `-I` / `-D` overrides.
+    /// Computes the [`PreprocConfig`] for a specific C translation unit or standalone header path,
+    /// merging matching `compile_commands.json` entry (or inherited header flags / `compile_flags.txt`),
+    /// fallback project root, and CLI `-I` / `-D` overrides.
     pub fn preproc_config_for(&self, file_abs: &Path) -> PreprocConfig {
-        let matched = self.lookup_entry(file_abs);
-        let base_flags = matched.map(|e| &e.flags).unwrap_or(&self.default_flags);
+        let header_flags = if self.lookup_entry(file_abs).is_none()
+            && is_c_header_path(file_abs)
+            && !self.entries_by_canon.is_empty()
+        {
+            Some(self.inherited_header_flags(file_abs))
+        } else {
+            None
+        };
+        let base_flags = self
+            .lookup_entry(file_abs)
+            .map(|e| &e.flags)
+            .or(header_flags.as_ref())
+            .unwrap_or(&self.default_flags);
 
         // CLI `-I` overrides take precedence, followed by build-DB include dirs, then fallback root.
         let mut include_dirs = Vec::new();
@@ -103,6 +117,71 @@ impl CBuildMetadata {
             defines: defines_map.into_iter().collect(),
             undefines: undefines_set.into_iter().collect(),
             ..PreprocConfig::default()
+        }
+    }
+
+    /// Inherits shared include dirs and non-conflicting defines/undefines from `compile_commands.json`
+    /// for standalone `.h` files that have no direct TU entry (preferring same-directory TUs first).
+    fn inherited_header_flags(&self, header_abs: &Path) -> CFlagSet {
+        let canon = fs::canonicalize(header_abs).unwrap_or_else(|_| header_abs.to_path_buf());
+        let header_dir = canon.parent();
+        let same_dir: Vec<&CompileCommandEntry> = self
+            .entries_by_canon
+            .iter()
+            .filter(|(p, _)| header_dir.is_some() && p.parent() == header_dir)
+            .flat_map(|(_, es)| es.iter())
+            .collect();
+        let candidates: Vec<&CompileCommandEntry> = if !same_dir.is_empty() {
+            same_dir
+        } else {
+            self.entries_by_canon
+                .values()
+                .flat_map(|es| es.iter())
+                .collect()
+        };
+
+        let mut include_dirs = Vec::new();
+        // Track consistent macro definitions (`Some(val)` = consistent, `None` = conflicting across TUs).
+        let mut def_states: BTreeMap<String, Option<Option<String>>> = BTreeMap::new();
+        let mut all_undefs: BTreeSet<String> = BTreeSet::new();
+
+        for entry in &candidates {
+            for dir in &entry.flags.include_dirs {
+                push_unique_path(&mut include_dirs, dir.clone());
+            }
+            for u in &entry.flags.undefines {
+                all_undefs.insert(u.clone());
+            }
+            for (name, val) in &entry.flags.defines {
+                match def_states.get_mut(name) {
+                    None => {
+                        def_states.insert(name.clone(), Some(val.clone()));
+                    }
+                    Some(Some(existing)) if existing != val => {
+                        *def_states.get_mut(name).unwrap() = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut defines = Vec::new();
+        for (name, state) in &def_states {
+            if let Some(val) = state
+                && !all_undefs.contains(name)
+            {
+                defines.push((name.clone(), val.clone()));
+            }
+        }
+        let undefines: Vec<String> = all_undefs
+            .into_iter()
+            .filter(|u| !def_states.contains_key(u))
+            .collect();
+
+        CFlagSet {
+            include_dirs,
+            defines,
+            undefines,
         }
     }
 
@@ -367,36 +446,72 @@ pub fn parse_compile_flags_txt(content: &str, base_dir: &Path) -> CFlagSet {
 /// (`compile_commands.json`, `build/compile_commands.json`, `compile_flags.txt` at `probe_root`),
 /// combined with repeatable CLI `-I` / `-D` overrides.
 ///
-/// Fails closed (`Err`) if an explicitly specified `--compile-commands` path is unreadable or malformed.
+/// Per ADR 0002 & ADR 0003, missing/unreadable explicit `--compile-commands` and malformed
+/// auto-discovered metadata files record an explicit `AnalysisDegradation` entry in
+/// `metadata_errors` and fall back cleanly instead of aborting the scan.
 pub fn load_c_build_metadata(
     probe_root: &Path,
     explicit_compile_commands: Option<&Path>,
     cli_include_dirs: &[PathBuf],
     cli_defines: &[(String, Option<String>)],
     probe: &mut dyn PathExistenceProbe,
-) -> Result<CBuildMetadata, String> {
+) -> CBuildMetadata {
     let mut meta = CBuildMetadata::fallback(probe_root.to_path_buf());
     for inc in cli_include_dirs {
+        // Resolve relative CLI `-I` paths against CWD first (matching `--rules` / `--compile-commands`),
+        // falling back to `probe_root` only if CWD-relative does not exist while `probe_root`-relative does.
         let resolved = if inc.is_absolute() {
             inc.clone()
         } else {
-            resolve_against(probe_root, &inc.to_string_lossy())
+            let cwd_candidate = std::env::current_dir()
+                .map(|cwd| cwd.join(inc))
+                .unwrap_or_else(|_| inc.clone());
+            if cwd_candidate.exists() {
+                cwd_candidate
+            } else {
+                let root_candidate = probe_root.join(inc);
+                if root_candidate.exists() {
+                    root_candidate
+                } else {
+                    cwd_candidate
+                }
+            }
         };
         push_unique_path(&mut meta.cli_include_dirs, resolved);
     }
     meta.cli_defines = cli_defines.to_vec();
 
     if let Some(explicit_path) = explicit_compile_commands {
-        let content = fs::read_to_string(explicit_path).map_err(|err| {
-            format!(
-                "failed to read `--compile-commands` file `{}`: {err}",
-                explicit_path.display()
-            )
-        })?;
-        let entries = parse_compile_commands_json(&content)?;
-        register_entries(&mut meta, entries);
-        meta.has_metadata_or_overrides = true;
-        return Ok(meta);
+        match fs::read_to_string(explicit_path) {
+            Ok(content) => match parse_compile_commands_json(&content) {
+                Ok(entries) => {
+                    register_entries(&mut meta, entries);
+                    meta.has_metadata_or_overrides = true;
+                }
+                Err(err) => {
+                    meta.metadata_errors.push((
+                        explicit_path.to_path_buf(),
+                        format!(
+                            "malformed `--compile-commands` file `{}`: {err}",
+                            explicit_path.display()
+                        ),
+                    ));
+                    // Degraded via BuildMetadataError; do not also emit routine MissingBuildMetadata.
+                    meta.has_metadata_or_overrides = true;
+                }
+            },
+            Err(err) => {
+                meta.metadata_errors.push((
+                    explicit_path.to_path_buf(),
+                    format!(
+                        "failed to read `--compile-commands` file `{}`: {err}",
+                        explicit_path.display()
+                    ),
+                ));
+                meta.has_metadata_or_overrides = true;
+            }
+        }
+        return meta;
     }
 
     // Auto-discover standard build metadata files via `PathExistenceProbe` for ADR 0005 tracking.
@@ -409,18 +524,30 @@ pub fn load_c_build_metadata(
     for (rel, is_json_db) in candidates {
         if probe.exists(rel) {
             let full = join_rel(probe_root, rel);
-            if let Ok(content) = fs::read_to_string(&full) {
-                if is_json_db {
-                    if let Ok(entries) = parse_compile_commands_json(&content) {
-                        register_entries(&mut meta, entries);
+            match fs::read_to_string(&full) {
+                Ok(content) => {
+                    if is_json_db {
+                        match parse_compile_commands_json(&content) {
+                            Ok(entries) => {
+                                register_entries(&mut meta, entries);
+                                loaded_file = true;
+                                break;
+                            }
+                            Err(err) => {
+                                meta.metadata_errors
+                                    .push((full.clone(), format!("malformed `{rel}`: {err}")));
+                            }
+                        }
+                    } else {
+                        let base = full.parent().unwrap_or(probe_root);
+                        meta.default_flags = parse_compile_flags_txt(&content, base);
                         loaded_file = true;
                         break;
                     }
-                } else {
-                    let base = full.parent().unwrap_or(probe_root);
-                    meta.default_flags = parse_compile_flags_txt(&content, base);
-                    loaded_file = true;
-                    break;
+                }
+                Err(err) => {
+                    meta.metadata_errors
+                        .push((full.clone(), format!("failed to read `{rel}`: {err}")));
                 }
             }
         } else {
@@ -428,9 +555,18 @@ pub fn load_c_build_metadata(
         }
     }
 
-    meta.has_metadata_or_overrides =
-        loaded_file || !meta.cli_include_dirs.is_empty() || !meta.cli_defines.is_empty();
-    Ok(meta)
+    meta.has_metadata_or_overrides = loaded_file
+        || !meta.metadata_errors.is_empty()
+        || !meta.cli_include_dirs.is_empty()
+        || !meta.cli_defines.is_empty();
+    meta
+}
+
+fn is_c_header_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("h" | "hh" | "hpp" | "hxx")
+    )
 }
 
 fn register_entries(meta: &mut CBuildMetadata, entries: Vec<CompileCommandEntry>) {
@@ -539,6 +675,8 @@ pub struct CFileIndexSummary {
     pub rel_path: String,
     pub funcs: Vec<CFuncSummary>,
     pub extern_decls: Vec<String>,
+    /// Call instruction sites matched locally by a rule source/sink/sanitizer (e.g. `o.exec = system`).
+    pub matched_indirect_sites: FxHashSet<IlNodeId>,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -601,10 +739,16 @@ pub fn extract_c_file_index_summary(
             continue;
         }
         let is_static = has_static_specifier(ast, child_id);
-        for &item in ast.child_ids(child_id) {
-            if ast.node(item).kind == AstNodeKind::Operator {
-                continue;
-            }
+        let non_op: Vec<AstNodeId> = ast
+            .child_ids(child_id)
+            .iter()
+            .copied()
+            .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
+            .collect();
+        if non_op.len() < 2 {
+            continue;
+        }
+        for &item in &non_op[1..] {
             if is_fn_ptr_declarator(ast, item) {
                 if let Some(name) = extract_decl_name(ast, item) {
                     global_fn_ptr_vars.insert(name);
@@ -617,6 +761,9 @@ pub fn extract_c_file_index_summary(
                 } else {
                     extern_decls.insert(proto_name);
                 }
+            } else if let Some(var_name) = extract_decl_name(ast, item) {
+                // Any non-prototype global variable (e.g. `cb_t g_cb;`) is not a function definition.
+                global_fn_ptr_vars.insert(var_name);
             }
         }
     }
@@ -703,6 +850,7 @@ pub fn extract_c_file_index_summary(
         rel_path: rel_path.to_string(),
         funcs,
         extern_decls: extern_decls.into_iter().collect(),
+        matched_indirect_sites: FxHashSet::default(),
         incomplete: file_cfgs.incomplete.clone(),
     }
 }
@@ -962,6 +1110,13 @@ pub fn build_c_program_model_from_summaries(
         }
     }
 
+    let mut all_extern_decls: FxHashSet<String> = FxHashSet::default();
+    for summary in &sorted {
+        for decl in &summary.extern_decls {
+            all_extern_decls.insert(decl.clone());
+        }
+    }
+
     let max_poly = config.max_polymorphic_targets.max(1) as usize;
     let mut call_graph = CallGraph::new();
 
@@ -1077,9 +1232,31 @@ pub fn build_c_program_model_from_summaries(
                                 origin: call.origin,
                             },
                         );
+                    } else if !summary.matched_indirect_sites.contains(&call.instr)
+                        && bound_names.iter().any(|name| {
+                            !all_extern_decls.contains(name) && !is_known_c_stdlib_fn(name)
+                        })
+                    {
+                        // Unresolved indirect target that is neither a project function, declared
+                        // external prototype, known C stdlib function, nor matched local sink/source/sanitizer.
+                        incomplete_set.insert(IncompleteSiteKey::new(
+                            call.origin.file,
+                            call.origin.range,
+                            IncompleteCode::DynamicDispatchOrReflection,
+                            None,
+                        ));
+                        call_graph.insert_site(
+                            site_key,
+                            CallSiteMeta {
+                                caller: caller_fid,
+                                resolution: CallResolution::Unresolved(
+                                    IncompleteCode::DynamicDispatchOrReflection,
+                                ),
+                                receiver_binds_self: false,
+                                origin: call.origin,
+                            },
+                        );
                     }
-                    // If `all_targets` is empty (e.g. `o.exec = system;`), leave unresolved without
-                    // emitting `DynamicDispatchOrReflection` so indirect sink hints & library models apply.
                     continue;
                 }
 
@@ -1143,4 +1320,69 @@ pub fn build_c_program_model_from_summaries(
         resolved_roots: Vec::new(),
         incomplete: incomplete_set.into_iter().collect(),
     }
+}
+
+fn is_known_c_stdlib_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "system"
+            | "popen"
+            | "pclose"
+            | "puts"
+            | "fputs"
+            | "printf"
+            | "fprintf"
+            | "sprintf"
+            | "snprintf"
+            | "vprintf"
+            | "vfprintf"
+            | "vsprintf"
+            | "vsnprintf"
+            | "strcpy"
+            | "strncpy"
+            | "strcat"
+            | "strncat"
+            | "stpcpy"
+            | "stpncpy"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "strlen"
+            | "strcmp"
+            | "strncmp"
+            | "strchr"
+            | "strrchr"
+            | "strstr"
+            | "strdup"
+            | "strndup"
+            | "fopen"
+            | "freopen"
+            | "fclose"
+            | "fread"
+            | "fwrite"
+            | "fgets"
+            | "open"
+            | "close"
+            | "read"
+            | "write"
+            | "getenv"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "exit"
+            | "_exit"
+            | "abort"
+            | "atoi"
+            | "atol"
+            | "strtol"
+            | "strtoul"
+            | "execl"
+            | "execle"
+            | "execlp"
+            | "execv"
+            | "execve"
+            | "execvp"
+    )
 }

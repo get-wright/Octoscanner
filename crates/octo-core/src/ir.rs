@@ -243,6 +243,81 @@ impl FunctionCfg {
     pub fn block(&self, id: BasicBlockId) -> &BasicBlock {
         &self.blocks[id.0 as usize]
     }
+
+    /// Remaps `OriginSpan.file` inside this CFG (for `#include`d header provenance) to
+    /// canonical project [`FileId`]s while preserving `self.file` as the owning TU [`FileId`].
+    pub fn remap_origin_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
+        self.origin.file = map_file(self.origin.file);
+        for bb in &mut self.blocks {
+            for instr in &mut bb.instrs {
+                instr.origin.file = map_file(instr.origin.file);
+                match &mut instr.kind {
+                    IlInstrKind::Assign { dst, src } => {
+                        dst.origin.file = map_file(dst.origin.file);
+                        remap_rval_files(src, &map_file);
+                    }
+                    IlInstrKind::Call {
+                        dst,
+                        callee,
+                        receiver,
+                        args,
+                        kwargs,
+                    } => {
+                        if let Some(d) = dst {
+                            d.origin.file = map_file(d.origin.file);
+                        }
+                        match callee {
+                            CallTarget::Direct { origin, .. } => {
+                                origin.file = map_file(origin.file);
+                            }
+                            CallTarget::Dynamic(rv) => remap_rval_files(rv, &map_file),
+                        }
+                        if let Some(r) = receiver {
+                            remap_rval_files(r, &map_file);
+                        }
+                        for a in args {
+                            remap_rval_files(a, &map_file);
+                        }
+                        for (_, v) in kwargs {
+                            remap_rval_files(v, &map_file);
+                        }
+                    }
+                    IlInstrKind::Opaque { inputs, dst, .. } => {
+                        for inp in inputs {
+                            remap_rval_files(inp, &map_file);
+                        }
+                        if let Some(d) = dst {
+                            d.origin.file = map_file(d.origin.file);
+                        }
+                    }
+                }
+            }
+            match &mut bb.terminator {
+                Terminator::Branch { cond, .. }
+                | Terminator::Return(Some(cond))
+                | Terminator::Throw(Some(cond)) => remap_rval_files(cond, &map_file),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn remap_rval_files(rv: &mut Rval, map_file: &impl Fn(FileId) -> FileId) {
+    rv.origin.file = map_file(rv.origin.file);
+    match &mut rv.kind {
+        RvalKind::Var(lv) => lv.origin.file = map_file(lv.origin.file),
+        RvalKind::Literal => {}
+        RvalKind::Unary(inner) => remap_rval_files(inner, map_file),
+        RvalKind::Binary(l, r) => {
+            remap_rval_files(l, map_file);
+            remap_rval_files(r, map_file);
+        }
+        RvalKind::Container(items) | RvalKind::Format(items) => {
+            for item in items {
+                remap_rval_files(item, map_file);
+            }
+        }
+    }
 }
 
 /// Output of lowering one file's module top-level and function bodies into CFGs.

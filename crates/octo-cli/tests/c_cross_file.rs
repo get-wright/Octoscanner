@@ -746,33 +746,273 @@ void test_sanitizer(void) {
 }
 
 #[test]
-fn invalid_explicit_compile_commands_or_define_flag_fails_closed_with_exit_2() {
-    let dir = make_temp_dir("fail_closed");
-    let c_file = dir.join("a.c");
-    fs::write(&c_file, "int main(void) { return 0; }\n").unwrap();
+fn build_metadata_errors_degrade_with_exit_3_while_invalid_define_syntax_exits_2() {
+    let dir = make_temp_dir("build_meta_degrade");
+    let clean_c = dir.join("clean.c");
+    fs::write(&clean_c, "int main(void) { return 0; }\n").unwrap();
+    let vuln_c = dir.join("vuln.c");
+    fs::write(
+        &vuln_c,
+        "int main(int argc, char **argv) { return system(argv[1]); }\n",
+    )
+    .unwrap();
     let rules = write_cmdi_rule(&dir);
 
-    let missing_db = dir.join("missing_db.json");
-    let (code_miss, _, stderr_miss) = run_scan_raw(
-        &rules,
-        &c_file,
-        "json",
-        &["--compile-commands", missing_db.to_str().unwrap()],
-    );
-    assert_eq!(code_miss, 2, "stderr: {stderr_miss}");
+    // 1. Invalid `-D` CLI flag syntax fails closed with exit `2`.
+    let (code_def, _, stderr_def) = run_scan_raw(&rules, &clean_c, "json", &["-D", "123BAD=1"]);
+    assert_eq!(code_def, 2, "stderr: {stderr_def}");
 
+    // 2. Missing explicit `--compile-commands` degrades cleanly (ADR 0003):
+    //    - 0 findings -> exit `3` with `BUILD_METADATA_ERROR` (`analysis_degradation`)
+    //    - >=1 findings -> exit `1` (findings take precedence over degradation)
+    let missing_db = dir.join("missing_db.json");
+    let missing_str = missing_db.to_string_lossy().into_owned();
+    let (code_miss_clean, json_miss_clean, stderr_miss) =
+        run_scan_json(&rules, &clean_c, &["--compile-commands", &missing_str]);
+    assert_eq!(code_miss_clean, 3, "stderr: {stderr_miss}");
+    assert_eq!(json_miss_clean["completeness"]["has_degradation"], true);
+    let diags_miss = json_miss_clean["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    assert!(
+        diags_miss
+            .iter()
+            .any(|d| d["code"] == "BUILD_METADATA_ERROR" && d["class"] == "analysis_degradation"),
+        "expected BUILD_METADATA_ERROR degradation diagnostic: {diags_miss:?}"
+    );
+
+    let (code_miss_vuln, json_miss_vuln, _) =
+        run_scan_json(&rules, &vuln_c, &["--compile-commands", &missing_str]);
+    assert_eq!(
+        code_miss_vuln, 1,
+        "findings (exit 1) must take precedence over analysis degradation (exit 3)"
+    );
+    assert_eq!(json_miss_vuln["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(json_miss_vuln["completeness"]["has_degradation"], true);
+
+    // 3. Malformed explicit `--compile-commands` also degrades with exit `3` (0 findings).
     let bad_db = dir.join("bad_db.json");
     fs::write(&bad_db, "{ not valid json").unwrap();
-    let (code_bad, _, stderr_bad) = run_scan_raw(
-        &rules,
-        &c_file,
-        "json",
-        &["--compile-commands", bad_db.to_str().unwrap()],
+    let bad_str = bad_db.to_string_lossy().into_owned();
+    let (code_bad, json_bad, _) =
+        run_scan_json(&rules, &clean_c, &["--compile-commands", &bad_str]);
+    assert_eq!(code_bad, 3);
+    assert_eq!(json_bad["completeness"]["has_degradation"], true);
+    assert!(
+        json_bad["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "BUILD_METADATA_ERROR" && d["class"] == "analysis_degradation")
     );
-    assert_eq!(code_bad, 2, "stderr: {stderr_bad}");
 
-    let (code_def, _, stderr_def) = run_scan_raw(&rules, &c_file, "json", &["-D", "123BAD=1"]);
-    assert_eq!(code_def, 2, "stderr: {stderr_def}");
+    // 4. Malformed auto-discovered `compile_commands.json` must NOT be silently swallowed!
+    let auto_proj = dir.join("auto_corrupt");
+    fs::create_dir_all(&auto_proj).unwrap();
+    fs::write(auto_proj.join("compile_commands.json"), "{ corrupt json").unwrap();
+    fs::write(auto_proj.join("app.c"), "int main(void) { return 0; }\n").unwrap();
+    let (code_auto, json_auto, stderr_auto) = run_scan_json(&rules, &auto_proj, &[]);
+    assert_eq!(code_auto, 3, "stderr: {stderr_auto}");
+    assert_eq!(json_auto["completeness"]["has_degradation"], true);
+    assert!(
+        json_auto["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "BUILD_METADATA_ERROR" && d["class"] == "analysis_degradation"),
+        "malformed auto-discovered compile_commands.json must emit BUILD_METADATA_ERROR: {json_auto}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn relative_include_dir_resolves_against_current_working_directory() {
+    let dir = make_temp_dir("rel_inc_cwd");
+    let inc = dir.join("inc");
+    let src = dir.join("src");
+    fs::create_dir_all(&inc).unwrap();
+    fs::create_dir_all(&src).unwrap();
+
+    fs::write(inc.join("run.h"), "#define RUN_IT(x) system(x)\n").unwrap();
+    fs::write(
+        src.join("main.c"),
+        r#"#include "run.h"
+int main(int argc, char **argv) {
+    return RUN_IT(argv[1]);
+}
+"#,
+    )
+    .unwrap();
+    let _rules = write_cmdi_rule(&dir);
+
+    let out = Command::new(bin_path())
+        .current_dir(&dir)
+        .args([
+            "scan",
+            "--rules",
+            "rules.yaml",
+            "--format",
+            "json",
+            "-I",
+            "inc",
+            "src",
+        ])
+        .output()
+        .expect("failed to execute octoscanner");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code, 1, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["findings"].as_array().unwrap().len(), 1);
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        !diags.iter().any(|d| d["code"] == "MISSING_HEADER"),
+        "relative -I inc from CWD must resolve inc/run.h cleanly: {diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unbound_global_fn_ptr_copied_to_struct_field_emits_precision_gap() {
+    let dir = make_temp_dir("unbound_global_fp");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    fs::write(
+        proj.join("main.c"),
+        r#"
+struct Ops {
+    void (*exec)(char *);
+};
+void (*g_cb)(char *);
+
+void f(char *u) {
+    struct Ops o;
+    o.exec = g_cb;
+    o.exec(u);
+}
+"#,
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["-I", proj.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| {
+            d["code"] == "DYNAMIC_DISPATCH_OR_REFLECTION" && d["class"] == "precision_tier_gap"
+        }),
+        "expected DYNAMIC_DISPATCH_OR_REFLECTION for unbound global fn-ptr: {diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_ifdef_conflicting_macros_and_non_leaking_defines() {
+    let dir = make_temp_dir("unknown_macro_variants");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    fs::write(
+        proj.join("app.c"),
+        r#"
+#ifdef UNKNOWN_MODE
+#define RUN(x) system(x)
+#define ONLY_IN_UNKNOWN 1
+#else
+#define RUN(x) puts(x)
+#endif
+
+void test_macro_conflict(void) {
+    char *user = getenv("U1");
+    RUN(user);
+}
+
+void test_no_define_leak(void) {
+    char *cmd = getenv("U2");
+#ifdef ONLY_IN_UNKNOWN
+    puts(cmd);
+#else
+    system(cmd);
+#endif
+}
+"#,
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &["-I", proj.to_str().unwrap()]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(
+        findings.len(),
+        2,
+        "both conflicting RUN(user) macro branch and non-leaking #else system(cmd) must fire: {findings:?}"
+    );
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "AMBIGUOUS_PREPROCESSOR_BRANCH"),
+        "expected AMBIGUOUS_PREPROCESSOR_BRANCH diagnostic: {diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_header_inherits_compile_commands_flags() {
+    let dir = make_temp_dir("standalone_hdr_db");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("inc")).unwrap();
+
+    fs::write(proj.join("inc/sub.h"), "#define SUB_READY 1\n").unwrap();
+    fs::write(
+        proj.join("helper.h"),
+        r#"#ifndef HELPER_H
+#define HELPER_H
+#include "sub.h"
+#ifdef ENABLE_X
+static inline int helper_run(const char *s) { return puts(s); }
+#else
+static inline int helper_run(const char *s) { return system(s); }
+#endif
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("app.c"),
+        r#"#include "helper.h"
+int main(int argc, char **argv) {
+    return helper_run(argv[1]);
+}
+"#,
+    )
+    .unwrap();
+    let db = format!(
+        r#"[{{"directory": "{}", "file": "app.c", "arguments": ["cc", "-Iinc", "-DENABLE_X", "-c", "app.c"]}}]"#,
+        proj.display()
+    );
+    fs::write(proj.join("compile_commands.json"), db).unwrap();
+    let rules = write_cmdi_rule(&dir);
+
+    let (code, json, stderr) = run_scan_json(&rules, &proj, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\njson: {json}");
+    assert_eq!(json["findings"].as_array().unwrap().len(), 0);
+    let diags = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d["code"] == "MISSING_HEADER" || d["code"] == "AMBIGUOUS_PREPROCESSOR_BRANCH"),
+        "standalone helper.h must inherit -Iinc -DENABLE_X with zero spurious gaps: {diags:?}"
+    );
+    assert_eq!(json["completeness"]["complete"], true);
 
     let _ = fs::remove_dir_all(&dir);
 }

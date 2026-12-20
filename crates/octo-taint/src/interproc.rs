@@ -1483,7 +1483,7 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     fn eval_rval(&mut self, rv: &Rval, env: &SymEnv) -> SymShape {
-        if self.specs.is_exact_rval_sanitized(rv, rv.origin.range)
+        if self.specs.is_rval_sanitized(rv, rv.origin.range)
             || self.specs.is_in_nonexact_sanitizer(rv.origin.range)
         {
             return SymShape::bot();
@@ -1510,7 +1510,7 @@ impl<'a> InterprocTransferCtx<'a> {
             }
         };
 
-        if let Some(srcs) = self.specs.exact_sources_for_rval(rv, rv.origin.range) {
+        if let Some(srcs) = self.specs.sources_for_rval(rv, rv.origin.range) {
             for s in srcs {
                 shape.join(
                     &self.make_source_shape(s.file, s.span),

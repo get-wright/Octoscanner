@@ -144,8 +144,9 @@ fn parses_compile_commands_arguments_and_shell_command_and_compile_flags() {
 fn load_c_build_metadata_auto_discovers_and_records_probed_missing_paths() {
     let dir = make_temp_dir("meta_discover");
     let mut probe = RecordingProbe::new([]);
-    let fallback = load_c_build_metadata(&dir, None, &[], &[], &mut probe).unwrap();
+    let fallback = load_c_build_metadata(&dir, None, &[], &[], &mut probe);
     assert!(!fallback.has_metadata_or_overrides);
+    assert!(fallback.metadata_errors.is_empty());
     assert!(
         fallback
             .probed_missing_paths
@@ -158,15 +159,32 @@ fn load_c_build_metadata_auto_discovers_and_records_probed_missing_paths() {
     );
     assert!(fallback.probed_missing_paths.contains("compile_flags.txt"));
 
-    // Explicit missing `--compile-commands` fails closed.
+    // Explicit missing `--compile-commands` degrades gracefully with a `metadata_errors` entry.
     let mut probe2 = RecordingProbe::new([]);
     let missing_explicit = dir.join("nope.json");
-    assert!(load_c_build_metadata(&dir, Some(&missing_explicit), &[], &[], &mut probe2).is_err());
+    let degraded = load_c_build_metadata(&dir, Some(&missing_explicit), &[], &[], &mut probe2);
+    assert_eq!(degraded.metadata_errors.len(), 1);
+    assert_eq!(degraded.metadata_errors[0].0, missing_explicit);
+
+    // Malformed auto-discovered `compile_commands.json` records a `metadata_errors` entry (never silent!).
+    let corrupt_dir = make_temp_dir("meta_corrupt");
+    fs::write(corrupt_dir.join("compile_commands.json"), "{ not json").unwrap();
+    let mut probe_corrupt = RecordingProbe::new(["compile_commands.json"]);
+    let corrupt = load_c_build_metadata(&corrupt_dir, None, &[], &[], &mut probe_corrupt);
+    assert_eq!(corrupt.metadata_errors.len(), 1);
+    assert_eq!(
+        corrupt.metadata_errors[0].0,
+        corrupt_dir.join("compile_commands.json")
+    );
+    let _ = fs::remove_dir_all(&corrupt_dir);
 
     // Auto-discovery picks `build/compile_commands.json` and records missing root `compile_commands.json`.
     fs::create_dir_all(dir.join("build")).unwrap();
+    fs::create_dir_all(dir.join("cli_inc")).unwrap();
     let main_c = dir.join("main.c");
+    let helper_h = dir.join("helper.h");
     fs::write(&main_c, "int main(void) { return 0; }\n").unwrap();
+    fs::write(&helper_h, "int helper(void);\n").unwrap();
     let db = format!(
         r#"[{{"directory": "{}", "file": "main.c", "arguments": ["cc", "-Iinc", "-DFROM_DB", "-UOVERRIDE_ME", "-c", "main.c"]}}]"#,
         dir.display()
@@ -179,9 +197,9 @@ fn load_c_build_metadata_auto_discovers_and_records_probed_missing_paths() {
         &[PathBuf::from("cli_inc")],
         &[("OVERRIDE_ME".to_string(), Some("1".to_string()))],
         &mut probe3,
-    )
-    .unwrap();
+    );
     assert!(loaded.has_metadata_or_overrides);
+    assert!(loaded.metadata_errors.is_empty());
     assert!(
         loaded
             .probed_missing_paths
@@ -201,6 +219,19 @@ fn load_c_build_metadata_auto_discovers_and_records_probed_missing_paths() {
         "CLI -D must clear DB -U"
     );
     assert_eq!(cfg.include_dirs[0], dir.join("cli_inc"));
+
+    // Standalone `.h` with no direct DB entry inherits shared `-I` and consistent `-D` from DB.
+    let hdr_cfg = loaded.preproc_config_for(&helper_h);
+    assert!(
+        hdr_cfg.include_dirs.contains(&dir.join("inc")),
+        "standalone .h should inherit -Iinc: {:?}",
+        hdr_cfg.include_dirs
+    );
+    assert!(
+        hdr_cfg.defines.iter().any(|(k, _)| k == "FROM_DB"),
+        "standalone .h should inherit -DFROM_DB: {:?}",
+        hdr_cfg.defines
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -486,6 +517,114 @@ int live_fn(void) { return 1; }
             .iter()
             .any(|k| k.code == IncompleteCode::AmbiguousPreprocessorBranch),
         "include guard and #if 0/#if 1 must not emit AmbiguousPreprocessorBranch: {:?}",
+        res.incomplete
+    );
+}
+
+#[test]
+fn unbound_global_fn_ptr_copied_to_struct_field_emits_dynamic_dispatch_gap() {
+    let src = r#"
+struct Ops {
+    void (*exec)(char *);
+};
+void (*g_cb)(char *);
+
+void dispatch(char *u) {
+    struct Ops o;
+    o.exec = g_cb;
+    o.exec(u);
+}
+"#;
+    let pp = PreprocConfig::default();
+    let lim = ParseLimits::default();
+    let l = preprocess_and_lower_c_file(FileId(0), None, Arc::from(src), &pp, &lim);
+    let c = lower_file_to_cfgs(&l.ast, FileId(0));
+    let s = extract_c_file_index_summary(FileId(0), "main.c", &l.ast, &c);
+
+    let cfg = CIndexConfig {
+        has_build_metadata_or_overrides: true,
+        probe_build_metadata: false,
+        ..CIndexConfig::default()
+    };
+    let index = ProgramIndex::new(vec![Box::new(CIndexAdapter::new(cfg))]);
+    let mut probe = RecordingProbe::new([]);
+    let model = index.build_model(LanguageId::C, &[LanguageFileSummary::C(s)], &mut probe);
+
+    let dispatch_fid = model
+        .funcs
+        .iter()
+        .find(|f| f.name.as_deref() == Some("dispatch"))
+        .unwrap()
+        .id;
+    let sites: Vec<_> = model
+        .call_graph
+        .sites
+        .values()
+        .filter(|site| site.caller == dispatch_fid)
+        .collect();
+    assert!(
+        sites.iter().any(|site| {
+            site.resolution
+                == CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection)
+        }),
+        "unbound global fn-ptr copied into struct field must resolve as Unresolved(DynamicDispatchOrReflection): {sites:?}"
+    );
+    assert!(
+        model
+            .incomplete
+            .iter()
+            .any(|k| k.code == IncompleteCode::DynamicDispatchOrReflection),
+        "expected DynamicDispatchOrReflection diagnostic: {:?}",
+        model.incomplete
+    );
+}
+
+#[test]
+fn unknown_ifdef_macros_do_not_leak_and_conflicting_macros_expand_both_branches() {
+    let src = r#"
+#ifdef UNKNOWN_FLAG
+#define RUN(x) system(x)
+#define ONLY_IN_UNKNOWN 1
+#else
+#define RUN(x) puts(x)
+#endif
+
+void f(char *user) {
+    RUN(user);
+#ifdef ONLY_IN_UNKNOWN
+    safe_branch(user);
+#else
+    other_branch(user);
+#endif
+}
+"#;
+    let res = preprocess_and_lower_c_file(
+        FileId(0),
+        None,
+        Arc::from(src),
+        &PreprocConfig::default(),
+        &ParseLimits::default(),
+    );
+    assert!(
+        res.ast.text.contains("system(user)"),
+        "expected first branch macro expansion to be preserved: {}",
+        res.ast.text
+    );
+    assert!(
+        res.ast.text.contains("puts(user)"),
+        "expected second branch macro expansion to be preserved: {}",
+        res.ast.text
+    );
+    assert!(
+        res.ast.text.contains("safe_branch(user)") && res.ast.text.contains("other_branch(user)"),
+        "ONLY_IN_UNKNOWN must remain unknown (not leak as unconditionally defined): {}",
+        res.ast.text
+    );
+    assert!(
+        res.incomplete
+            .iter()
+            .any(|k| k.code == IncompleteCode::AmbiguousPreprocessorBranch),
+        "expected AmbiguousPreprocessorBranch diagnostic: {:?}",
         res.incomplete
     );
 }

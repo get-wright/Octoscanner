@@ -47,10 +47,10 @@ pub struct BoundTaintSpecs {
     pub sinks: BTreeMap<IlNodeId, Vec<BoundSink>>,
     /// Sinks bound directly to a `Terminator::Return`/`Throw`/`Branch` expression.
     pub term_sinks: BTreeMap<BasicBlockId, Vec<BoundSink>>,
-    /// Exact sources bound to pure non-call `Rval`s (e.g., `request.GET`, `d[k]`, identifiers).
-    pub exact_rval_sources: BTreeMap<RvalKey, Vec<BoundSource>>,
-    /// Exact sanitizers bound to pure non-call `Rval`s.
-    pub exact_rval_sanitizers: BTreeSet<RvalKey>,
+    /// Sources bound directly to pure non-call `Rval`s (exact or resolved-origin non-exact).
+    pub rval_sources: BTreeMap<RvalKey, Vec<BoundSource>>,
+    /// Sanitizers bound directly to pure non-call `Rval`s (exact or resolved-origin non-exact).
+    pub rval_sanitizers: BTreeSet<RvalKey>,
     /// Source spans with `exact: false` so contained subexpression `Rval`s receive taint.
     pub nonexact_source_spans: Vec<ByteSpan>,
     /// Sanitizer spans with `exact: false` so contained subexpression `Rval`s are sanitized.
@@ -58,6 +58,18 @@ pub struct BoundTaintSpecs {
 }
 
 impl BoundTaintSpecs {
+    /// Returns true when no sources, sinks, or sanitizers are bound.
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+            && self.rval_sources.is_empty()
+            && self.nonexact_source_spans.is_empty()
+            && self.sinks.is_empty()
+            && self.term_sinks.is_empty()
+            && self.sanitizers.is_empty()
+            && self.rval_sanitizers.is_empty()
+            && self.nonexact_sanitizer_spans.is_empty()
+    }
+
     /// Checks if `span` lies strictly within any `nonexact` source span and returns that origin span.
     pub fn enclosing_nonexact_source(&self, span: ByteSpan) -> Option<ByteSpan> {
         self.nonexact_source_spans
@@ -73,18 +85,18 @@ impl BoundTaintSpecs {
             .any(|&s| span_contains(s, span))
     }
 
-    /// Checks whether a specific `Rval` is hit by an `exact: true` source.
-    pub fn exact_sources_for_rval(&self, rv: &Rval, ast_span: ByteSpan) -> Option<&[BoundSource]> {
+    /// Checks whether a specific `Rval` is hit by a bound source.
+    pub fn sources_for_rval(&self, rv: &Rval, ast_span: ByteSpan) -> Option<&[BoundSource]> {
         let key = RvalKey {
             origin_ast: rv.origin_ast,
             span: ast_span,
         };
-        self.exact_rval_sources.get(&key).map(Vec::as_slice)
+        self.rval_sources.get(&key).map(Vec::as_slice)
     }
 
-    /// Checks whether a specific `Rval` is hit by an `exact: true` sanitizer.
-    pub fn is_exact_rval_sanitized(&self, rv: &Rval, ast_span: ByteSpan) -> bool {
-        self.exact_rval_sanitizers.contains(&RvalKey {
+    /// Checks whether a specific `Rval` is hit by a bound sanitizer.
+    pub fn is_rval_sanitized(&self, rv: &Rval, ast_span: ByteSpan) -> bool {
+        self.rval_sanitizers.contains(&RvalKey {
             origin_ast: rv.origin_ast,
             span: ast_span,
         })
@@ -97,7 +109,7 @@ impl BoundTaintSpecs {
                 s.file = map_file(s.file);
             }
         }
-        for srcs in self.exact_rval_sources.values_mut() {
+        for srcs in self.rval_sources.values_mut() {
             for s in srcs {
                 s.file = map_file(s.file);
             }
@@ -110,81 +122,6 @@ impl BoundTaintSpecs {
         for sinks in self.term_sinks.values_mut() {
             for k in sinks {
                 k.report_file = map_file(k.report_file);
-            }
-        }
-    }
-}
-
-/// Remaps `OriginSpan.file` inside a [`FunctionCfg`] (for `#include`d header provenance) to
-/// canonical project [`FileId`]s while preserving `cfg.file` as the owning TU [`FileId`].
-pub fn remap_cfg_origin_files(cfg: &mut FunctionCfg, map_file: impl Fn(FileId) -> FileId) {
-    cfg.origin.file = map_file(cfg.origin.file);
-    for bb in &mut cfg.blocks {
-        for instr in &mut bb.instrs {
-            instr.origin.file = map_file(instr.origin.file);
-            match &mut instr.kind {
-                IlInstrKind::Assign { dst, src } => {
-                    dst.origin.file = map_file(dst.origin.file);
-                    remap_rval_files(src, &map_file);
-                }
-                IlInstrKind::Call {
-                    dst,
-                    callee,
-                    receiver,
-                    args,
-                    kwargs,
-                } => {
-                    if let Some(d) = dst {
-                        d.origin.file = map_file(d.origin.file);
-                    }
-                    match callee {
-                        CallTarget::Direct { origin, .. } => {
-                            origin.file = map_file(origin.file);
-                        }
-                        CallTarget::Dynamic(rv) => remap_rval_files(rv, &map_file),
-                    }
-                    if let Some(r) = receiver {
-                        remap_rval_files(r, &map_file);
-                    }
-                    for a in args {
-                        remap_rval_files(a, &map_file);
-                    }
-                    for (_, v) in kwargs {
-                        remap_rval_files(v, &map_file);
-                    }
-                }
-                IlInstrKind::Opaque { inputs, dst, .. } => {
-                    for inp in inputs {
-                        remap_rval_files(inp, &map_file);
-                    }
-                    if let Some(d) = dst {
-                        d.origin.file = map_file(d.origin.file);
-                    }
-                }
-            }
-        }
-        match &mut bb.terminator {
-            Terminator::Branch { cond, .. }
-            | Terminator::Return(Some(cond))
-            | Terminator::Throw(Some(cond)) => remap_rval_files(cond, &map_file),
-            _ => {}
-        }
-    }
-}
-
-fn remap_rval_files(rv: &mut Rval, map_file: &impl Fn(FileId) -> FileId) {
-    rv.origin.file = map_file(rv.origin.file);
-    match &mut rv.kind {
-        RvalKind::Var(lv) => lv.origin.file = map_file(lv.origin.file),
-        RvalKind::Literal => {}
-        RvalKind::Unary(inner) => remap_rval_files(inner, map_file),
-        RvalKind::Binary(l, r) => {
-            remap_rval_files(l, map_file);
-            remap_rval_files(r, map_file);
-        }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
-            for item in items {
-                remap_rval_files(item, map_file);
             }
         }
     }
@@ -444,7 +381,7 @@ fn bind_taint_specs_inner(
                             rs.span
                         };
                         bound
-                            .exact_rval_sources
+                            .rval_sources
                             .entry(RvalKey {
                                 origin_ast: rs.origin_ast,
                                 span: rval_span,
@@ -462,7 +399,7 @@ fn bind_taint_specs_inner(
                         for rs in &rval_sites {
                             if span_contains(target_span, rs.span) {
                                 bound
-                                    .exact_rval_sources
+                                    .rval_sources
                                     .entry(RvalKey {
                                         origin_ast: rs.origin_ast,
                                         span: rs.origin_range,
@@ -506,7 +443,7 @@ fn bind_taint_specs_inner(
                         } else {
                             rs.span
                         };
-                        bound.exact_rval_sanitizers.insert(RvalKey {
+                        bound.rval_sanitizers.insert(RvalKey {
                             origin_ast: rs.origin_ast,
                             span: rval_span,
                         });
@@ -515,7 +452,7 @@ fn bind_taint_specs_inner(
                     if resolve_origins {
                         for rs in &rval_sites {
                             if span_contains(target_span, rs.span) {
-                                bound.exact_rval_sanitizers.insert(RvalKey {
+                                bound.rval_sanitizers.insert(RvalKey {
                                     origin_ast: rs.origin_ast,
                                     span: rs.origin_range,
                                 });

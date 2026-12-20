@@ -13,7 +13,7 @@ use octo_core::{
     NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
     Terminator, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 
 /// Lowers every `function_definition` in a C `NormalizedAst` (plus file-scope globals)
@@ -25,9 +25,17 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
 
     // Collect top-level global variable declarations (and file-scope function-pointer initializers).
     let mut global_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>> = FxHashMap::default();
+    let mut global_vars: FxHashSet<String> = FxHashSet::default();
     for &id in &root_children {
         if ast.node(id).kind == AstNodeKind::Declaration {
-            collect_decl_symbols(ast, id, mod_scope, &mut resolver, &mut global_fn_ptrs);
+            collect_decl_symbols(
+                ast,
+                id,
+                mod_scope,
+                &mut resolver,
+                &mut global_fn_ptrs,
+                &mut global_vars,
+            );
         }
     }
 
@@ -47,6 +55,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
                 id,
                 mod_scope,
                 &global_fn_ptrs,
+                &global_vars,
                 &mut resolver,
                 &mut incomplete,
             );
@@ -86,6 +95,7 @@ fn lower_c_function<'a>(
     fn_id: AstNodeId,
     mod_scope: ScopeId,
     global_fn_ptrs: &FxHashMap<FnPtrKey, Vec<String>>,
+    global_vars: &FxHashSet<String>,
     resolver: &mut CSymbolResolver<'a>,
     incomplete: &mut Vec<IncompleteSiteKey>,
 ) -> FunctionCfg {
@@ -131,6 +141,7 @@ fn lower_c_function<'a>(
         param_syms,
         fn_scope,
         global_fn_ptrs.clone(),
+        global_vars,
         resolver,
         incomplete,
     );
@@ -251,12 +262,36 @@ fn extract_fn_ptr_init_target(ast: &NormalizedAst, rhs_node: AstNodeId) -> Optio
     }
 }
 
+/// Returns true when `id` is a function-pointer declarator (`(*name)(...)`), not a plain prototype.
+fn is_fn_ptr_declarator_node(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = ast.node(id);
+    if node.kind == AstNodeKind::Container
+        && node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    {
+        return ast.child_ids(id).first().is_some_and(|&first| {
+            let n = ast.node(first);
+            n.kind == AstNodeKind::Container
+                && n.detail == AstNodeDetail::Container(ContainerKind::DeclParen)
+        });
+    }
+    if node.kind == AstNodeKind::Container
+        && node.detail == AstNodeDetail::Container(ContainerKind::DeclPointer)
+    {
+        return ast
+            .child_ids(id)
+            .iter()
+            .any(|&c| is_fn_ptr_declarator_node(ast, c));
+    }
+    false
+}
+
 fn collect_decl_symbols(
     ast: &NormalizedAst,
     decl_id: AstNodeId,
     scope: ScopeId,
     resolver: &mut CSymbolResolver<'_>,
     global_fn_ptrs: &mut FxHashMap<FnPtrKey, Vec<String>>,
+    global_vars: &mut FxHashSet<String>,
 ) {
     let kids: Vec<AstNodeId> = ast
         .child_ids(decl_id)
@@ -275,9 +310,12 @@ fn collect_decl_symbols(
             if let Some(&lhs) = ak.first()
                 && let Some(ident) = extract_declarator_ident(ast, lhs, false)
             {
+                let var_name = ast.node_text(ident).to_string();
                 let sym = resolver.define_local(scope, ident, false);
+                global_vars.insert(var_name);
                 if let Some(&rhs) = ak.get(1)
                     && let Some(target) = extract_fn_ptr_init_target(ast, rhs)
+                    && !global_vars.contains(&target)
                 {
                     let key = FnPtrKey {
                         base: VarBase::Global(sym),
@@ -288,11 +326,14 @@ fn collect_decl_symbols(
             }
         } else if node.kind == AstNodeKind::Container
             && node.detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+            && !is_fn_ptr_declarator_node(ast, item)
         {
-            // Function prototype declaration — don't shadow as local variable.
+            // Plain function prototype declaration (`int foo(char *);`) — don't shadow as variable.
             continue;
         } else if let Some(ident) = extract_declarator_ident(ast, item, false) {
+            let var_name = ast.node_text(ident).to_string();
             resolver.define_local(scope, ident, false);
+            global_vars.insert(var_name);
         }
     }
 }
@@ -434,6 +475,8 @@ struct CCfgBuilder<'a, 'r> {
     label_blocks: FxHashMap<String, BasicBlockId>,
     /// Local direct/struct-field function-pointer bindings (may-target list per lval).
     fn_ptrs: FxHashMap<FnPtrKey, Vec<String>>,
+    /// Declared file-scope global variables (including unbound global function-pointer vars).
+    global_vars: &'r FxHashSet<String>,
     /// Local address-of aliases (`p = &x`).
     addr_of: FxHashMap<VarBase, Lval>,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
@@ -451,6 +494,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         params: Vec<SymbolId>,
         scope: ScopeId,
         initial_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>>,
+        global_vars: &'r FxHashSet<String>,
         resolver: &'r mut CSymbolResolver<'a>,
         incomplete: &'r mut Vec<IncompleteSiteKey>,
     ) -> Self {
@@ -485,6 +529,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             loop_stack: Vec::new(),
             label_blocks: FxHashMap::default(),
             fn_ptrs: initial_fn_ptrs,
+            global_vars,
             addr_of: FxHashMap::default(),
             indirect_call_targets: BTreeMap::new(),
         }
@@ -872,8 +917,10 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     self.fn_ptrs.insert(fp_key, existing);
                 } else {
                     let name = self.ast.node_text(rhs_node).to_string();
-                    if self.resolver.is_non_module_local(self.scope, &name) {
-                        // Assigning an unbound local/parameter (e.g., callback param `cb`) clears any known target.
+                    if self.resolver.is_non_module_local(self.scope, &name)
+                        || self.global_vars.contains(&name)
+                    {
+                        // Assigning an unbound local/param or global variable (e.g. `cb` / `g_cb`) clears any known target.
                         self.fn_ptrs.remove(&fp_key);
                     } else {
                         self.fn_ptrs.insert(fp_key, vec![name]);
@@ -900,7 +947,9 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     }
                     if self.ast.node(inner).kind == AstNodeKind::Identifier {
                         let name = self.ast.node_text(inner).to_string();
-                        if !self.resolver.is_non_module_local(self.scope, &name) {
+                        if !self.resolver.is_non_module_local(self.scope, &name)
+                            && !self.global_vars.contains(&name)
+                        {
                             // `&sink_fn` / `&helper` is a function pointer binding in C.
                             self.fn_ptrs.insert(fp_key, vec![name]);
                         }

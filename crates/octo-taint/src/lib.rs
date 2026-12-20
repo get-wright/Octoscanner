@@ -10,7 +10,7 @@ mod solver;
 
 pub use bind::{
     BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_resolved,
-    bind_taint_specs_with_ast, bind_taint_specs_with_hints, remap_cfg_origin_files,
+    bind_taint_specs_with_ast, bind_taint_specs_with_hints,
 };
 pub use interproc::{
     AccessPath, FunctionSummary, InterprocFinding, InterprocOutput, compute_tarjan_sccs,

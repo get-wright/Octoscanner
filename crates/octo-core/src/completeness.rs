@@ -51,6 +51,7 @@ pub enum IncompleteCode {
     PolymorphicTargetBudgetExceeded,
     TraceHopBudgetExceeded,
     PreprocBudgetExceeded,
+    BuildMetadataError,
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
@@ -79,6 +80,7 @@ impl IncompleteCode {
             | Self::PolymorphicTargetBudgetExceeded
             | Self::TraceHopBudgetExceeded
             | Self::PreprocBudgetExceeded
+            | Self::BuildMetadataError
             | Self::FileTimeoutExceeded
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
             Self::UnsupportedLanguageConstruct
@@ -106,6 +108,7 @@ impl IncompleteCode {
             Self::PolymorphicTargetBudgetExceeded => "POLYMORPHIC_TARGET_BUDGET_EXCEEDED",
             Self::TraceHopBudgetExceeded => "TRACE_HOP_BUDGET_EXCEEDED",
             Self::PreprocBudgetExceeded => "PREPROC_BUDGET_EXCEEDED",
+            Self::BuildMetadataError => "BUILD_METADATA_ERROR",
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
@@ -137,6 +140,7 @@ impl IncompleteCode {
             Self::PreprocBudgetExceeded => {
                 "preprocessor macro recursion or expansion budget exceeded"
             }
+            Self::BuildMetadataError => "failed to load or parse project build metadata",
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
