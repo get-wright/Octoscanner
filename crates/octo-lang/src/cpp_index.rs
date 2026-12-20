@@ -489,19 +489,27 @@ pub fn build_cpp_program_model_from_summaries(
                 .entry(cls.qualified_name.clone())
                 .or_default()
                 .extend(cls.virtual_methods.iter().cloned());
+            let cls_ns = cls.qualified_name.rsplit_once("::").map(|(ns, _)| ns);
             for base in &cls.bases {
                 let norm_base = strip_template_args(base).to_string();
+                let qual_base = if let Some(ns) = cls_ns
+                    && !norm_base.contains("::")
+                {
+                    format!("{ns}::{norm_base}")
+                } else {
+                    norm_base.clone()
+                };
                 class_bases
                     .entry(cls.qualified_name.clone())
                     .or_default()
-                    .insert(norm_base.clone());
+                    .insert(qual_base.clone());
                 class_subclasses
-                    .entry(norm_base.clone())
+                    .entry(qual_base.clone())
                     .or_default()
                     .insert(cls.qualified_name.clone());
                 // Also index by short base name in case a subclass omits namespace qualification.
                 let base_short = short_cpp_name(&norm_base).to_string();
-                if base_short != norm_base {
+                if base_short != qual_base {
                     class_subclasses
                         .entry(base_short)
                         .or_default()
@@ -591,14 +599,14 @@ pub fn build_cpp_program_model_from_summaries(
     let resolve_class_name = |raw: &str, caller_ns: &str| -> String {
         let norm_owned = normalize_cpp_type(raw);
         let base = strip_template_args(strip_ptr(&norm_owned));
-        if class_bases.contains_key(base) || class_subclasses.contains_key(base) {
-            return base.to_string();
-        }
         if !caller_ns.is_empty() && !base.contains("::") {
             let qual = format!("{caller_ns}::{base}");
             if class_bases.contains_key(&qual) || class_subclasses.contains_key(&qual) {
                 return qual;
             }
+        }
+        if class_bases.contains_key(base) || class_subclasses.contains_key(base) {
+            return base.to_string();
         }
         if let Some(quals) = short_to_quals.get(base)
             && quals.len() == 1

@@ -361,9 +361,11 @@ impl<'c> Preprocessor<'c> {
         if tok.kind == TokKind::Punct && tok.text == "{" {
             let bkind = if matches!(
                 self.last_sig_text.as_str(),
-                "=" | "," | "[" | "(" | "struct" | "union" | "enum"
-            ) || matches!(self.prev_sig_text.as_str(), "struct" | "union" | "enum")
-            {
+                "=" | "," | "[" | "(" | "struct" | "union" | "enum" | "class" | "namespace"
+            ) || matches!(
+                self.prev_sig_text.as_str(),
+                "struct" | "union" | "enum" | "class" | "namespace"
+            ) {
                 BraceKind::TypeOrInit
             } else {
                 BraceKind::StmtBlock
@@ -1059,6 +1061,13 @@ impl<'c> Preprocessor<'c> {
 
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if self.include_stack.contains(&canon) {
+            // Benign mutually-guarded headers (e.g., A.h <-> B.h with `#ifndef GUARD`)
+            // are skipped silently once GUARD is active; unguarded cycles still degrade.
+            if let Ok(content) = fs::read_to_string(&path)
+                && has_active_include_guard(&content, &self.macros)
+            {
+                return;
+            }
             // Include cycle guard (prevent infinite recursion).
             self.record(dir_origin, IncompleteCode::PreprocBudgetExceeded);
             return;
@@ -1529,6 +1538,53 @@ fn substitute_function_macro(
     }
 
     out
+}
+
+/// Returns `true` when `content`'s first non-comment preprocessor directive is an
+/// include guard (`#ifndef GUARD` or `#if !defined(GUARD)`) whose `GUARD` macro is
+/// already defined in `macros`.
+fn has_active_include_guard(content: &str, macros: &FxHashMap<String, MacroDef>) -> bool {
+    let mut rest = content;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("/*") {
+            let Some(end) = after.find("*/") else {
+                return false;
+            };
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("//") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        break;
+    }
+    let Some(line) = rest.lines().next() else {
+        return false;
+    };
+    let Some(dir) = line.trim_start().strip_prefix('#') else {
+        return false;
+    };
+    let dir = dir.trim_start();
+    if let Some(after) = dir.strip_prefix("ifndef") {
+        let Some(first) = after.split_whitespace().next() else {
+            return false;
+        };
+        return macros.contains_key(first);
+    }
+    if let Some(after) = dir.strip_prefix("if")
+        && let Some(after_not) = after.trim_start().strip_prefix("!defined")
+    {
+        let name = after_not
+            .trim_start()
+            .trim_start_matches('(')
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        return !name.is_empty() && macros.contains_key(name);
+    }
+    false
 }
 
 fn parse_include_target(args: &[PpToken], pp: &mut Preprocessor<'_>) -> Option<(String, bool)> {

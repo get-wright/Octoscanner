@@ -3347,6 +3347,34 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.depth_exceeded,
                         );
                     }
+                    let call_model = match callee {
+                        CallTarget::Direct { name, .. } => self.library_models.model_for(name),
+                        CallTarget::Dynamic(_) => None,
+                    };
+                    if let Some(m) = call_model {
+                        let out_args: &[Rval] = match m.source_out_args {
+                            crate::models::SourceOutArgs::None => &[],
+                            crate::models::SourceOutArgs::Single(idx) => {
+                                args.get(idx..=idx).unwrap_or(&[])
+                            }
+                            crate::models::SourceOutArgs::From(idx) => {
+                                args.get(idx..).unwrap_or(&[])
+                            }
+                        };
+                        for arg in out_args {
+                            if let Some(buf_lval) = crate::models::extract_buffer_lval(arg)
+                                && !matches!(buf_lval.base, VarBase::Temp(_))
+                            {
+                                let entry = env.entry(buf_lval.base).or_insert_with(SymShape::bot);
+                                entry.write(
+                                    &buf_lval.offsets,
+                                    out.clone(),
+                                    self.max_shape_depth,
+                                    self.depth_exceeded,
+                                );
+                            }
+                        }
+                    }
                     if let Some(d) = dst {
                         let entry = env.entry(d.base).or_insert_with(SymShape::bot);
                         entry.write(&d.offsets, out, self.max_shape_depth, self.depth_exceeded);
@@ -3855,7 +3883,7 @@ impl<'a> InterprocTransferCtx<'a> {
 
                 if call_model.is_some_and(|m| m.mutates_arg0_from_rest)
                     && args.len() >= 2
-                    && let Some(dst_lval) = extract_lval(&args[0])
+                    && let Some(dst_lval) = crate::models::extract_buffer_lval(&args[0])
                     && !matches!(dst_lval.base, VarBase::Temp(_))
                 {
                     let mut src_shape = SymShape::bot();
@@ -3863,13 +3891,29 @@ impl<'a> InterprocTransferCtx<'a> {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
                     }
                     if !src_shape.is_empty() {
+                        let appends = call_model.is_some_and(|m| m.appends_arg0);
                         let entry = env.entry(dst_lval.base).or_insert_with(SymShape::bot);
-                        entry.write(
-                            &dst_lval.offsets,
-                            src_shape,
-                            self.max_shape_depth,
-                            self.depth_exceeded,
-                        );
+                        if appends {
+                            let mut combined = entry.read_shape(
+                                &dst_lval.offsets,
+                                self.max_shape_depth,
+                                self.depth_exceeded,
+                            );
+                            combined.join(&src_shape, self.max_shape_depth, self.depth_exceeded);
+                            entry.write(
+                                &dst_lval.offsets,
+                                combined,
+                                self.max_shape_depth,
+                                self.depth_exceeded,
+                            );
+                        } else {
+                            entry.write(
+                                &dst_lval.offsets,
+                                src_shape,
+                                self.max_shape_depth,
+                                self.depth_exceeded,
+                            );
+                        }
                     }
                 }
 

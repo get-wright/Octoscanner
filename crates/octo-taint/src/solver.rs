@@ -667,15 +667,12 @@ impl<'a> TransferCtx<'a> {
                     }
                 }
 
-                // C string/memory-copy destination mutation (e.g., `strcpy(dst, src)`):
+                // C string/memory-copy destination mutation (e.g., `strcpy(dst, src)`, `strncat(dst + off, src, n)`):
                 // taint destination buffer at arg[0] from arguments `1..`.
                 if !is_sanitized
                     && call_model.is_some_and(|m| m.mutates_arg0_from_rest)
                     && args.len() >= 2
-                    && let octo_core::Rval {
-                        kind: octo_core::RvalKind::Var(dst_lval),
-                        ..
-                    } = &args[0]
+                    && let Some(dst_lval) = crate::models::extract_buffer_lval(&args[0])
                     && !matches!(dst_lval.base, VarBase::Temp(_))
                 {
                     let mut src_shape = TaintShape::bot();
@@ -683,8 +680,16 @@ impl<'a> TransferCtx<'a> {
                         src_shape.join(&self.eval_rval(arg, env), self.max_shape_depth);
                     }
                     if !src_shape.is_empty() {
+                        let appends = call_model.is_some_and(|m| m.appends_arg0);
                         let entry = env.entry(dst_lval.base).or_insert_with(TaintShape::bot);
-                        entry.write(&dst_lval.offsets, src_shape, self.max_shape_depth);
+                        if appends {
+                            let mut combined =
+                                entry.read_shape(&dst_lval.offsets, self.max_shape_depth);
+                            combined.join(&src_shape, self.max_shape_depth);
+                            entry.write(&dst_lval.offsets, combined, self.max_shape_depth);
+                        } else {
+                            entry.write(&dst_lval.offsets, src_shape, self.max_shape_depth);
+                        }
                     }
                 }
 
@@ -694,6 +699,26 @@ impl<'a> TransferCtx<'a> {
                     let mut out = TaintShape::bot();
                     for s in srcs {
                         out.join(&self.make_source_shape(s.span), self.max_shape_depth);
+                    }
+                    if let Some(m) = call_model {
+                        let out_args: &[octo_core::Rval] = match m.source_out_args {
+                            crate::models::SourceOutArgs::None => &[],
+                            crate::models::SourceOutArgs::Single(idx) => {
+                                args.get(idx..=idx).unwrap_or(&[])
+                            }
+                            crate::models::SourceOutArgs::From(idx) => {
+                                args.get(idx..).unwrap_or(&[])
+                            }
+                        };
+                        for arg in out_args {
+                            if let Some(buf_lval) = crate::models::extract_buffer_lval(arg)
+                                && !matches!(buf_lval.base, VarBase::Temp(_))
+                            {
+                                let entry =
+                                    env.entry(buf_lval.base).or_insert_with(TaintShape::bot);
+                                entry.write(&buf_lval.offsets, out.clone(), self.max_shape_depth);
+                            }
+                        }
                     }
                     out
                 } else if call_model.is_some_and(|m| !m.return_propagates) {

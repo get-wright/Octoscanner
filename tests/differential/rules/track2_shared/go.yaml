@@ -1,0 +1,147 @@
+rules:
+  - id: octo-t2-go-cmdi
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted HTTP input flows into exec.Command
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: exec.Command("sh", "-c", $CMD, ...)
+              - focus-metavariable: $CMD
+          - patterns:
+              - pattern: exec.Command($BIN, ...)
+              - focus-metavariable: $BIN
+          - patterns:
+              - pattern: exec.CommandContext($CTX, "sh", "-c", $CMD, ...)
+              - focus-metavariable: $CMD
+          - patterns:
+              - pattern: exec.CommandContext($CTX, $BIN, ...)
+              - focus-metavariable: $BIN
+
+  - id: octo-t2-go-sqli
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted HTTP input flows into SQL query string
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: $DB.Exec($QUERY, ...)
+              - focus-metavariable: $QUERY
+          - patterns:
+              - pattern: $DB.Query($QUERY, ...)
+              - focus-metavariable: $QUERY
+          - patterns:
+              - pattern: $DB.Where($QUERY, ...)
+              - focus-metavariable: $QUERY
+
+  - id: octo-t2-go-path-traversal
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted HTTP input flows into filesystem path operation
+    pattern-sources:
+      - pattern-either:
+          - pattern: $R.URL.Query().Get(...)
+          - pattern: $R.FormValue(...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: os.ReadFile($PATH)
+              - focus-metavariable: $PATH
+          - patterns:
+              - pattern: os.Open($PATH)
+              - focus-metavariable: $PATH
+          - patterns:
+              - pattern: os.WriteFile($PATH, ...)
+              - focus-metavariable: $PATH
+          - patterns:
+              - pattern: os.Create($PATH)
+              - focus-metavariable: $PATH
+
+  - id: octo-t2-go-handler-cmdi
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted handler input flows into exec.Command executable name
+    pattern-sources:
+      - patterns:
+          - pattern-inside: |
+              func $FN($MODE common.Safety, in string, ...) ($R1, $R2, $R3) {
+                ...
+              }
+          - pattern: in
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: exec.Command("sh", "-c", $CMD, ...)
+              - focus-metavariable: $CMD
+          - patterns:
+              - pattern: exec.Command($BIN, ...)
+              - focus-metavariable: $BIN
+          - patterns:
+              - pattern: exec.CommandContext($CTX, "sh", "-c", $CMD, ...)
+              - focus-metavariable: $CMD
+          - patterns:
+              - pattern: exec.CommandContext($CTX, $BIN, ...)
+              - focus-metavariable: $BIN
+
+  - id: octo-t2-go-handler-sqli
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted handler input flows into SQL query string
+    pattern-sources:
+      - patterns:
+          - pattern-inside: |
+              func ($RECV $TYPE) $FN($MODE common.Safety, in string, ...) ($R1, $R2, $R3) {
+                ...
+              }
+          - pattern: in
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: $DB.Exec($QUERY, ...)
+              - focus-metavariable: $QUERY
+          - patterns:
+              - pattern: $DB.Query($QUERY, ...)
+              - focus-metavariable: $QUERY
+          - patterns:
+              - pattern: $DB.Where($QUERY, ...)
+              - focus-metavariable: $QUERY
+
+  - id: octo-t2-go-handler-path-traversal
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Untrusted handler payload flows into filesystem path operation
+    pattern-sources:
+      - patterns:
+          - pattern-inside: |
+              func $FN(payload string) {
+                ...
+              }
+          - pattern: payload
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: os.ReadFile($PATH)
+              - focus-metavariable: $PATH
+          - patterns:
+              - pattern: os.Open($PATH)
+              - focus-metavariable: $PATH
+          - patterns:
+              - pattern: os.WriteFile($PATH, ...)
+              - focus-metavariable: $PATH
+          - patterns:
+              - pattern: os.Create($PATH)
+              - focus-metavariable: $PATH

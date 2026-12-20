@@ -1,0 +1,111 @@
+rules:
+  - id: octo-t2-c-cmdi
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows into OS command execution
+    pattern-sources:
+      - pattern-either:
+          - pattern: argv[$IDX]
+          - pattern: fgets($BUF, ...)
+          - pattern: getenv(...)
+          - pattern: scanf($FMT, $BUF, ...)
+          - pattern: recv($SOCK, $BUF, ...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: system($CMD)
+              - focus-metavariable: $CMD
+          - patterns:
+              - pattern: popen($CMD, ...)
+              - focus-metavariable: $CMD
+
+  - id: octo-t2-c-sqli
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows into SQLite query string
+    pattern-sources:
+      - pattern-either:
+          - pattern: argv[$IDX]
+          - pattern: fgets($BUF, ...)
+          - pattern: getenv(...)
+          - pattern: scanf($FMT, $BUF, ...)
+          - pattern: recv($SOCK, $BUF, ...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: sqlite3_prepare_v2($DB, $SQL, ...)
+              - focus-metavariable: $SQL
+          - patterns:
+              - pattern: sqlite3_exec($DB, $SQL, ...)
+              - focus-metavariable: $SQL
+
+  - id: octo-t2-c-path-traversal
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows into file open path
+    pattern-sources:
+      - pattern-either:
+          - pattern: argv[$IDX]
+          - pattern: fgets($BUF, ...)
+          - pattern: getenv(...)
+          - pattern: scanf($FMT, $BUF, ...)
+          - pattern: recv($SOCK, $BUF, ...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: fopen($PATH, ...)
+              - focus-metavariable: $PATH
+          - patterns:
+              - pattern: open($PATH, ...)
+              - focus-metavariable: $PATH
+
+  - id: octo-t2-c-format-string
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows into format string argument
+    pattern-sources:
+      - pattern-either:
+          - pattern: argv[$IDX]
+          - pattern: fgets($BUF, ...)
+          - pattern: getenv(...)
+          - pattern: scanf($FMT, $BUF, ...)
+          - pattern: recv($SOCK, $BUF, ...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: printf($FMT)
+              - focus-metavariable: $FMT
+          - patterns:
+              - pattern: fprintf($STREAM, $FMT)
+              - focus-metavariable: $FMT
+
+  - id: octo-t2-c-memory-copy
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: Untrusted input flows into unsafe memory/string copy
+    pattern-sources:
+      - pattern-either:
+          - pattern: argv[$IDX]
+          - pattern: fgets($BUF, ...)
+          - pattern: getenv(...)
+          - pattern: scanf($FMT, $BUF, ...)
+          - pattern: recv($SOCK, $BUF, ...)
+    pattern-sinks:
+      - pattern-either:
+          - patterns:
+              - pattern: strcpy($DST, $SRC)
+              - focus-metavariable: $SRC
+          - patterns:
+              - pattern: sprintf($DST, $FMT, ...)
+              - focus-metavariable: $FMT
+          - patterns:
+              - pattern: memcpy($DST, $SRC, ...)
+              - focus-metavariable: $SRC
+          - patterns:
+              - pattern: gets($BUF)
+              - focus-metavariable: $BUF
