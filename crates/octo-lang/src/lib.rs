@@ -19,7 +19,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub use python_lower::LoweredFile;
+/// Output of single-pass file parsing and lowering.
+///
+/// Contains only `'static`, `Send + Sync` IR types; `tree_sitter::Tree` is dropped before return.
+#[derive(Clone, Debug)]
+pub struct LoweredFile {
+    pub ast: NormalizedAst,
+    pub incomplete: Vec<IncompleteSiteKey>,
+    pub cancelled: bool,
+    pub timed_out: bool,
+}
 
 /// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {

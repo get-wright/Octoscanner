@@ -673,3 +673,170 @@ rules:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn review_regressions_func_ellipses_generic_calls_type_assert_defer_var_shadow_and_type_switch() {
+    // 1. Structural matching for method/anonymous/generic `func` param ellipses and `G[string](...)`.
+    let search_rules = r#"
+rules:
+  - id: match-method
+    languages: [go]
+    severity: INFO
+    message: Method match
+    pattern: func ($R *Server) Handle(...) { ... }
+  - id: match-anon
+    languages: [go]
+    severity: INFO
+    message: Anon func match
+    pattern: func (...) { ... }
+  - id: match-generic-fn
+    languages: [go]
+    severity: INFO
+    message: Generic func match
+    pattern: func $F[T any](...) { ... }
+  - id: match-generic-call
+    languages: [go]
+    severity: INFO
+    message: Generic call match
+    pattern: G[string](...)
+  - id: match-single-arg-call
+    languages: [go]
+    severity: INFO
+    message: Single-arg call match
+    pattern: sink($X)
+"#;
+    let search_src = r#"package main
+
+func (s *Server) Handle(w ResponseWriter, r *Request) {
+    sink(r)
+}
+
+func Consume[T any](v T) {
+    _ = v
+}
+
+func callers() {
+    fn := func(a int, b string) { _ = a }
+    _ = fn
+    G[string]("a", "b")
+}
+"#;
+    let host = LanguageRegistry::new();
+    let compiled = compile_rules(
+        &[RuleSource {
+            file: "search.yaml",
+            content: search_rules,
+        }],
+        &host,
+    )
+    .expect("search rules must compile");
+    let lowered = parse_and_lower_file(FileId(0), LanguageId::Go, Arc::from(search_src));
+    let match_out = match_file(&compiled, &lowered.ast, FileId(0), &MatchLimits::default());
+    let rule_names: BTreeMap<_, _> = compiled
+        .rules()
+        .iter()
+        .map(|r| (r.id, r.rule_id.clone()))
+        .collect();
+    let mut matched: Vec<String> = match_out
+        .findings
+        .iter()
+        .map(|m| rule_names[&m.rule_id].clone())
+        .collect();
+    matched.sort();
+    for expected in [
+        "match-method",
+        "match-anon",
+        "match-generic-fn",
+        "match-generic-call",
+        "match-single-arg-call",
+    ] {
+        assert!(
+            matched.iter().any(|r| r == expected),
+            "expected structural rule `{expected}` to match; got {matched:?}"
+        );
+    }
+
+    // 2. Taint regressions: type assertion, defer before break/fallthrough, var shadowing, type-switch alias.
+    let taint_rules = r#"
+rules:
+  - id: go-rev
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Taint flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+    let taint_src = r#"package main
+
+func typeAssertFlow() {
+    var v any = src()
+    sink(v.(string))
+}
+
+func deferBeforeSwitchBreak(k int) {
+    x := src()
+    switch k {
+    case 1:
+        defer sink("sw_break", x)
+        break
+    }
+}
+
+func deferBeforeLoopBreak(cond bool) {
+    x := src()
+    for {
+        if cond {
+            defer sink("loop_break", x)
+            break
+        }
+        break
+    }
+}
+
+func deferBeforeFallthrough(k int) {
+    x := src()
+    switch k {
+    case 1:
+        defer sink("sw_fall", x)
+        fallthrough
+    case 2:
+        _ = k
+    }
+}
+
+func varDeclShadowing(cond bool) {
+    outer := src()
+    if cond {
+        var outer = "safe"
+        _ = outer
+    }
+    sink(outer)
+}
+
+func typeSwitchAlias() {
+    var v any = src()
+    switch x := v.(type) {
+    case string:
+        sink(x)
+    }
+}
+"#;
+    let (findings, _) = run_go_taint_in_mem(taint_rules, taint_src);
+    let sink_texts: Vec<&str> = findings.iter().map(|(_, s)| s.as_str()).collect();
+    for expected in [
+        "sink(v.(string))",
+        "sink(\"sw_break\", x)",
+        "sink(\"loop_break\", x)",
+        "sink(\"sw_fall\", x)",
+        "sink(outer)",
+        "sink(x)",
+    ] {
+        assert!(
+            sink_texts.contains(&expected),
+            "expected taint finding `{expected}`, got {sink_texts:?}"
+        );
+    }
+}

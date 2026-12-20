@@ -9,6 +9,7 @@
 //! before return/exit), `AmbiguousCallOrCast`, and `Opaque` nodes (emitting
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
 
+use crate::python_cfg::compute_temp_liveness;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallTarget, CallableId,
     ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg, IlInstr,
@@ -81,8 +82,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
             let callable = CallableId(ctx.next_callable);
             ctx.next_callable += 1;
             let cfg = lower_function_or_method(
-                ctx.ast,
-                ctx.file_id,
+                &ctx,
                 callable,
                 id,
                 pkg_scope,
@@ -126,30 +126,23 @@ fn lower_discovered_lambdas<'a>(
             ));
             let callable = CallableId(ctx.next_callable);
             ctx.next_callable += 1;
-            let cfg = lower_func_literal(
-                ctx.ast,
-                ctx.file_id,
-                callable,
-                lambda_id,
-                parent_scope,
-                resolver,
-                &mut queue,
-            );
+            let cfg =
+                lower_func_literal(ctx, callable, lambda_id, parent_scope, resolver, &mut queue);
             ctx.cfgs.push(cfg);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_function_or_method<'a>(
-    ast: &'a NormalizedAst,
-    file_id: FileId,
+    ctx: &LoweringCtx<'a>,
     callable: CallableId,
     fn_id: AstNodeId,
     parent_scope: ScopeId,
     resolver: &mut SymbolResolver<'a>,
     nested_lambdas: &mut Vec<(AstNodeId, ScopeId)>,
 ) -> FunctionCfg {
+    let ast = ctx.ast;
+    let file_id = ctx.file_id;
     let fn_scope = resolver.push_scope(Some(parent_scope), false, Some(callable));
     let kids = ast.child_ids(fn_id);
 
@@ -226,16 +219,16 @@ fn lower_function_or_method<'a>(
     cfg
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_func_literal<'a>(
-    ast: &'a NormalizedAst,
-    file_id: FileId,
+    ctx: &LoweringCtx<'a>,
     callable: CallableId,
     lambda_id: AstNodeId,
     parent_scope: ScopeId,
     resolver: &mut SymbolResolver<'a>,
     nested_lambdas: &mut Vec<(AstNodeId, ScopeId)>,
 ) -> FunctionCfg {
+    let ast = ctx.ast;
+    let file_id = ctx.file_id;
     let fn_scope = resolver.push_scope(Some(parent_scope), false, Some(callable));
     let kids = ast.child_ids(lambda_id);
     let mut params_node = None;
@@ -517,6 +510,7 @@ struct CfgBuilder<'a, 'r> {
     next_temp: u32,
     next_bb: u32,
     terminated: bool,
+    exited_via_return: bool,
     break_targets: Vec<BreakTarget>,
     labels: FxHashMap<String, BasicBlockId>,
     defers: Vec<DeferredCall>,
@@ -563,6 +557,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             next_temp: 0,
             next_bb: 2,
             terminated: false,
+            exited_via_return: false,
             break_targets: Vec::new(),
             labels: FxHashMap::default(),
             defers: Vec::new(),
@@ -585,6 +580,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn switch_to(&mut self, bb: BasicBlockId) {
         self.current_bb = bb;
         self.terminated = false;
+        self.exited_via_return = false;
         self.ptr_aliases.clear();
     }
 
@@ -634,6 +630,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.blocks[from.0 as usize].terminator = Terminator::Return(val);
         self.add_edge(from, self.exit_bb, EdgeKind::Normal);
         self.terminated = true;
+        self.exited_via_return = true;
     }
 
     fn fresh_temp(&mut self) -> TempId {
@@ -882,7 +879,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             return;
         }
         let op = self.ast.op_text(id);
-        let is_short_decl = op == ":=";
+        let is_short_decl = op == ":=" || self.ast.node(id).detail == AstNodeDetail::VarDecl;
         let lhs = kids[0];
         let rhs = kids[1];
         let origin = self.ast.origin_span(id);
@@ -1192,6 +1189,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         // Lower `then` branch.
         self.switch_to(then_bb);
         self.lower_block(kids[first_block_pos]);
+        let then_exited_via_return = self.terminated && self.exited_via_return;
         let then_falls_through = !self.terminated;
         if then_falls_through {
             self.terminate_goto(merge_bb, EdgeKind::Normal);
@@ -1200,6 +1198,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
         // Lower `else` / `else if` branch.
         let mut else_added_defers = Vec::new();
+        let mut else_exited_via_return = false;
         let mut else_falls_through = !has_else;
         if has_else {
             self.switch_to(else_bb);
@@ -1209,6 +1208,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 AstNodeKind::If => self.lower_if(alt),
                 _ => self.lower_stmt(alt, None),
             }
+            else_exited_via_return = self.terminated && self.exited_via_return;
             else_falls_through = !self.terminated;
             if else_falls_through {
                 self.terminate_goto(merge_bb, EdgeKind::Normal);
@@ -1216,14 +1216,15 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             else_added_defers = self.defers.drain(base_defers_len..).collect();
         }
 
-        // Preserve any defers registered on reachable branches as conditional for subsequent exits.
-        if then_falls_through {
+        // Preserve defers from any branch that did NOT exit via `return` (including branches
+        // ending in `break`, `continue`, or `goto` — those do NOT run defers yet in Go!).
+        if !then_exited_via_return {
             for mut d in then_added_defers {
                 d.conditional = true;
                 self.defers.push(d);
             }
         }
-        if else_falls_through {
+        if has_else && !else_exited_via_return {
             for mut d in else_added_defers {
                 d.conditional = true;
                 self.defers.push(d);
@@ -1342,10 +1343,15 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
             self.resolver.pop_scope();
 
+            let case_exited_via_return = self.terminated && self.exited_via_return;
             let case_added: Vec<DeferredCall> = self.defers.drain(base_defers_len..).collect();
             if !self.terminated && !explicit_fallthrough {
                 any_reaches_merge = true;
                 self.terminate_goto(merge_bb, EdgeKind::Normal);
+            }
+            // Defers registered before `break`, `continue`, `goto`, or `fallthrough` have NOT
+            // executed yet — preserve them as conditional for subsequent returns / function exit.
+            if !case_exited_via_return {
                 for mut d in case_added {
                     d.conditional = true;
                     reachable_defers.push(d);
@@ -1415,7 +1421,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             } else if clause_node.detail == AstNodeDetail::Clause(ClauseKind::Range) {
                 // `range_clause`: `[optional left, right]` (evaluated once before the loop!).
                 let rkids = self.ast.child_ids(clause_id).to_vec();
-                let is_short_decl = self.ast.node_text(clause_id).contains(":=");
+                let is_short_decl = self.ast.op_text(clause_id) == ":=";
                 if rkids.len() >= 2 {
                     let lhs = rkids[0];
                     let rhs = rkids[1];
@@ -1847,7 +1853,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let detail = node.detail;
                 let kids = self.ast.child_ids(id).to_vec();
                 // Type assertion `x.(T)`: propagate taint from operand `x`.
-                if detail == AstNodeDetail::Container(ContainerKind::Other)
+                if detail == AstNodeDetail::Container(ContainerKind::TypeAssertion)
                     && let Some(&first) = kids.first()
                 {
                     return self.lower_expr(first, false);
@@ -1935,141 +1941,5 @@ fn split_case_header_and_stmts<'a>(
         (&kids[..split], &kids[split..])
     } else {
         (&[], kids)
-    }
-}
-
-/// Computes backward temporary liveness bitsets per basic block.
-fn compute_temp_liveness(
-    blocks: &[BasicBlock],
-    edges: &[(BasicBlockId, BasicBlockId, EdgeKind)],
-    temp_count: u32,
-) -> Vec<Vec<u64>> {
-    let n = blocks.len();
-    if temp_count == 0 {
-        return vec![Vec::new(); n];
-    }
-    let words = (temp_count as usize).div_ceil(64);
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &(from, to, _) in edges {
-        succs[from.0 as usize].push(to.0 as usize);
-    }
-
-    let mut use_sets = vec![vec![0u64; words]; n];
-    let mut def_sets = vec![vec![0u64; words]; n];
-    for (bi, bb) in blocks.iter().enumerate() {
-        for instr in bb.instrs.iter().rev() {
-            match &instr.kind {
-                IlInstrKind::Assign { dst, src } => {
-                    if let VarBase::Temp(t) = dst.base {
-                        set_bit(&mut def_sets[bi], t);
-                        clear_bit(&mut use_sets[bi], t);
-                    }
-                    mark_rval_temps(src, &mut use_sets[bi]);
-                }
-                IlInstrKind::Call {
-                    dst,
-                    callee,
-                    receiver,
-                    args,
-                    kwargs,
-                } => {
-                    if let Some(d) = dst
-                        && let VarBase::Temp(t) = d.base
-                    {
-                        set_bit(&mut def_sets[bi], t);
-                        clear_bit(&mut use_sets[bi], t);
-                    }
-                    if let CallTarget::Dynamic(rv) = callee {
-                        mark_rval_temps(rv, &mut use_sets[bi]);
-                    }
-                    if let Some(r) = receiver {
-                        mark_rval_temps(r, &mut use_sets[bi]);
-                    }
-                    for a in args {
-                        mark_rval_temps(a, &mut use_sets[bi]);
-                    }
-                    for (_, v) in kwargs {
-                        mark_rval_temps(v, &mut use_sets[bi]);
-                    }
-                }
-                IlInstrKind::Opaque { inputs, dst, .. } => {
-                    if let Some(d) = dst
-                        && let VarBase::Temp(t) = d.base
-                    {
-                        set_bit(&mut def_sets[bi], t);
-                        clear_bit(&mut use_sets[bi], t);
-                    }
-                    for inp in inputs {
-                        mark_rval_temps(inp, &mut use_sets[bi]);
-                    }
-                }
-            }
-        }
-        match &bb.terminator {
-            Terminator::Branch { cond, .. }
-            | Terminator::Return(Some(cond))
-            | Terminator::Throw(Some(cond)) => mark_rval_temps(cond, &mut use_sets[bi]),
-            _ => {}
-        }
-    }
-
-    let mut live_in = vec![vec![0u64; words]; n];
-    let mut live_out = vec![vec![0u64; words]; n];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in (0..n).rev() {
-            for &si in &succs[bi] {
-                for w in 0..words {
-                    let next = live_out[bi][w] | live_in[si][w];
-                    if next != live_out[bi][w] {
-                        live_out[bi][w] = next;
-                        changed = true;
-                    }
-                }
-            }
-            for w in 0..words {
-                let next_in = use_sets[bi][w] | (live_out[bi][w] & !def_sets[bi][w]);
-                if next_in != live_in[bi][w] {
-                    live_in[bi][w] = next_in;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    live_out
-}
-
-#[inline]
-fn set_bit(bits: &mut [u64], t: TempId) {
-    let idx = t.0 as usize;
-    bits[idx / 64] |= 1u64 << (idx % 64);
-}
-
-#[inline]
-fn clear_bit(bits: &mut [u64], t: TempId) {
-    let idx = t.0 as usize;
-    bits[idx / 64] &= !(1u64 << (idx % 64));
-}
-
-fn mark_rval_temps(rv: &Rval, bits: &mut [u64]) {
-    match &rv.kind {
-        RvalKind::Var(lv) => {
-            if let VarBase::Temp(t) = lv.base {
-                set_bit(bits, t);
-            }
-        }
-        RvalKind::Literal => {}
-        RvalKind::Unary(inner) => mark_rval_temps(inner, bits),
-        RvalKind::Binary(l, r) => {
-            mark_rval_temps(l, bits);
-            mark_rval_temps(r, bits);
-        }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
-            for item in items {
-                mark_rval_temps(item, bits);
-            }
-        }
     }
 }

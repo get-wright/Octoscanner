@@ -3,9 +3,8 @@
 //!
 //! All `tree-sitter` types and grammar node kinds stay strictly private here (ADR 0004).
 
-use crate::ParseLimits;
 use crate::parser_pool::with_parser;
-use crate::python_lower::LoweredFile;
+use crate::{LoweredFile, ParseLimits};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
     HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind, LoopKind,
@@ -337,7 +336,11 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         // Transparent wrappers that do not add structural meaning.
         if matches!(
             kind_str,
-            "parenthesized_expression" | "argument_list" | "var_spec_list" | "statement_list"
+            "parenthesized_expression"
+                | "argument_list"
+                | "var_spec_list"
+                | "statement_list"
+                | "type_elem"
         ) {
             self.lower_children(cursor, parent, depth + 1, out);
             return;
@@ -432,20 +435,170 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             return;
         }
 
-        // `call_expression`: generic calls with `type_arguments` become `AmbiguousCallOrCast`.
+        // `call_expression`: generic calls with `type_arguments` (`G[T, U](x)`), generic 2+-arg
+        // calls parsed by `tree-sitter-go` as `call_expression(function: index_expression)`, and
+        // single-arg calls on an identifier/selector (`T(x)` / `pkg.T(x)`) become `AmbiguousCallOrCast`.
         if kind_str == "call_expression" {
             if !self.has_node_budget(span) {
                 return;
             }
+            let func_node = node.child_by_field_name("function");
             let has_type_args = node.child_by_field_name("type_arguments").is_some();
-            let ast_kind = if has_type_args {
+            let func_is_index = func_node.is_some_and(|f| f.kind() == "index_expression");
+            let is_single_arg_named = func_node
+                .is_some_and(|f| matches!(f.kind(), "identifier" | "selector_expression"))
+                && node
+                    .child_by_field_name("arguments")
+                    .is_some_and(|a| a.named_child_count() == 1);
+            let ast_kind = if has_type_args || func_is_index || is_single_arg_named {
                 AstNodeKind::AmbiguousCallOrCast
             } else {
                 AstNodeKind::Call
             };
             let id = self.push_node(ast_kind, span, Some(parent), AstNodeDetail::None);
             let mut kids = Vec::new();
-            self.lower_children(cursor, id, depth + 1, &mut kids);
+            if func_is_index && !has_type_args && cursor.goto_first_child() {
+                // Flatten `index_expression(G, T)` into `[G, Container(Other)[T], ...args]`
+                // so `G[string]("a", "b")` matches `G[string](...)` and `G[string](x)` identically.
+                loop {
+                    if self.aborted() {
+                        break;
+                    }
+                    let field = cursor.field_name();
+                    if field == Some("function") && cursor.node().kind() == "index_expression" {
+                        let idx_span = node_span(cursor.node());
+                        if cursor.goto_first_child() {
+                            let mut idx_kids = Vec::new();
+                            loop {
+                                if self.aborted() {
+                                    break;
+                                }
+                                let sub_field = cursor.field_name();
+                                if sub_field == Some("operand") {
+                                    self.lower_current(cursor, id, depth + 2, &mut kids);
+                                } else if sub_field == Some("index") {
+                                    self.lower_current(cursor, id, depth + 2, &mut idx_kids);
+                                }
+                                if !cursor.goto_next_sibling() {
+                                    break;
+                                }
+                            }
+                            cursor.goto_parent();
+                            if !idx_kids.is_empty() && self.has_node_budget(idx_span) {
+                                let targs_span = ByteSpan::new(
+                                    self.nodes[idx_kids[0].0 as usize].span.start,
+                                    self.nodes[idx_kids.last().unwrap().0 as usize].span.end,
+                                );
+                                let targs_id = self.push_node(
+                                    AstNodeKind::Container,
+                                    targs_span,
+                                    Some(id),
+                                    AstNodeDetail::Container(ContainerKind::Other),
+                                );
+                                for &ik in &idx_kids {
+                                    self.nodes[ik.0 as usize].parent = Some(targs_id);
+                                }
+                                self.set_children(targs_id, &idx_kids);
+                                kids.push(targs_id);
+                            }
+                        }
+                    } else {
+                        self.lower_current(cursor, id, depth + 1, &mut kids);
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+                cursor.goto_parent();
+            } else {
+                self.lower_children(cursor, id, depth + 1, &mut kids);
+            }
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        // `type_conversion_expression` whose `type` is a `generic_type` (e.g., `G[string](x)`
+        // or pattern `G[string](...)`): `tree-sitter-go` parses 1-arg generic calls this way
+        // while 2+-arg generic calls parse as `call_expression(function, type_arguments, args)`.
+        // Flatten `[G, [T], x]` so both share the exact same `AmbiguousCallOrCast` shape!
+        if kind_str == "type_conversion_expression"
+            && node
+                .child_by_field_name("type")
+                .is_some_and(|t| t.kind() == "generic_type")
+        {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            let id = self.push_node(
+                AstNodeKind::AmbiguousCallOrCast,
+                span,
+                Some(parent),
+                AstNodeDetail::None,
+            );
+            let mut kids = Vec::new();
+            if cursor.goto_first_child() {
+                loop {
+                    if self.aborted() {
+                        break;
+                    }
+                    let field = cursor.field_name();
+                    if field == Some("type") && cursor.node().kind() == "generic_type" {
+                        self.lower_children(cursor, id, depth + 1, &mut kids);
+                    } else {
+                        self.lower_current(cursor, id, depth + 1, &mut kids);
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+                cursor.goto_parent();
+            }
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        // `type_switch_statement`: when `alias` is present (`switch x := v.(type)`), emit an
+        // `Assign` (`x := v`) in the switch header so both matching and local taint bind `x`.
+        if kind_str == "type_switch_statement" && node.child_by_field_name("alias").is_some() {
+            self.lower_type_switch_with_alias(cursor, parent, depth, span, out);
+            return;
+        }
+
+        // `range_clause`: capture exact `:=` or `=` operator token span (never substring search).
+        if kind_str == "range_clause" {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            let id = self.push_node(
+                AstNodeKind::Container,
+                span,
+                Some(parent),
+                AstNodeDetail::Clause(ClauseKind::Range),
+            );
+            let mut op_span = ByteSpan::new(span.start, span.start);
+            let mut kids = Vec::new();
+            if cursor.goto_first_child() {
+                loop {
+                    if self.aborted() {
+                        break;
+                    }
+                    let c = cursor.node();
+                    if !c.is_named() {
+                        if matches!(c.kind(), ":=" | "=") {
+                            op_span = node_span(c);
+                        }
+                    } else {
+                        self.lower_current(cursor, id, depth + 1, &mut kids);
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+                cursor.goto_parent();
+            }
+            self.nodes[id.0 as usize].op_span = op_span;
             self.set_children(id, &kids);
             out.push(id);
             return;
@@ -655,8 +808,12 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             return;
         }
 
-        let assign_id =
-            self.push_node(AstNodeKind::Assign, span, Some(parent), AstNodeDetail::None);
+        let assign_id = self.push_node(
+            AstNodeKind::Assign,
+            span,
+            Some(parent),
+            AstNodeDetail::VarDecl,
+        );
         let mut name_ids = Vec::new();
         let mut value_ids = Vec::new();
         let mut eq_span = ByteSpan::new(span.start, span.start);
@@ -712,6 +869,88 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         kids.extend(value_ids);
         self.set_children(assign_id, &kids);
         out.push(assign_id);
+    }
+
+    fn lower_type_switch_with_alias(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        parent: AstNodeId,
+        depth: u32,
+        span: ByteSpan,
+        out: &mut Vec<AstNodeId>,
+    ) {
+        if !self.has_node_budget(span) {
+            return;
+        }
+        let sw_id = self.push_node(AstNodeKind::Switch, span, Some(parent), AstNodeDetail::None);
+        let mut kids = Vec::new();
+        let mut alias_id: Option<AstNodeId> = None;
+        let mut value_id: Option<AstNodeId> = None;
+        let mut op_span = ByteSpan::new(span.start, span.start);
+
+        if cursor.goto_first_child() {
+            loop {
+                if self.aborted() {
+                    break;
+                }
+                let field = cursor.field_name();
+                let child = cursor.node();
+                if !child.is_named() {
+                    if matches!(child.kind(), ":=" | "=") {
+                        op_span = node_span(child);
+                    }
+                } else if field == Some("alias") {
+                    let mut tmp = Vec::new();
+                    self.lower_current(cursor, sw_id, depth + 1, &mut tmp);
+                    alias_id = tmp.first().copied();
+                } else if field == Some("value") {
+                    let mut tmp = Vec::new();
+                    self.lower_current(cursor, sw_id, depth + 1, &mut tmp);
+                    value_id = tmp.first().copied();
+                } else {
+                    self.lower_current(cursor, sw_id, depth + 1, &mut kids);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+            cursor.goto_parent();
+        }
+
+        if let (Some(alias), Some(value)) = (alias_id, value_id) {
+            let assign_span = ByteSpan::new(
+                self.nodes[alias.0 as usize].span.start,
+                self.nodes[value.0 as usize].span.end,
+            );
+            if self.has_node_budget(assign_span) {
+                let assign_id = self.push_node(
+                    AstNodeKind::Assign,
+                    assign_span,
+                    Some(sw_id),
+                    AstNodeDetail::None,
+                );
+                self.nodes[assign_id.0 as usize].op_span = op_span;
+                self.nodes[alias.0 as usize].parent = Some(assign_id);
+                self.nodes[value.0 as usize].parent = Some(assign_id);
+                self.set_children(assign_id, &[alias, value]);
+                // Insert right before the cases (after any initializer).
+                let insert_pos = kids
+                    .iter()
+                    .position(|&k| self.nodes[k.0 as usize].kind == AstNodeKind::Case)
+                    .unwrap_or(kids.len());
+                kids.insert(insert_pos, assign_id);
+            }
+        } else {
+            if let Some(a) = alias_id {
+                kids.push(a);
+            }
+            if let Some(v) = value_id {
+                kids.push(v);
+            }
+        }
+
+        self.set_children(sw_id, &kids);
+        out.push(sw_id);
     }
 
     fn lower_for_clause(
@@ -953,9 +1192,12 @@ fn classify_go_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
             AstNodeKind::Literal,
             AstNodeDetail::Literal(LiteralKind::None),
         ),
+        "type_assertion_expression" => (
+            AstNodeKind::Container,
+            AstNodeDetail::Container(ContainerKind::TypeAssertion),
+        ),
         // Go type expressions & declarations (structural, non-gap).
-        "type_assertion_expression"
-        | "pointer_type"
+        "pointer_type"
         | "slice_type"
         | "array_type"
         | "implicit_length_array_type"
@@ -972,7 +1214,6 @@ fn classify_go_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         | "type_parameter_list"
         | "type_parameter_declaration"
         | "type_constraint"
-        | "type_elem"
         | "field_declaration_list"
         | "field_declaration"
         | "method_elem"

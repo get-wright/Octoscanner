@@ -18,9 +18,26 @@ use tree_sitter::{Node, TreeCursor};
 enum FrameKind {
     ParamList { at_param_start: bool },
     CallArgList { at_arg_start: bool },
-    Paren,
-    Bracket,
+    Paren { is_receiver: bool },
+    Bracket { is_type_params: bool },
     Brace,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FuncState {
+    None,
+    /// Immediately after `func` keyword (next `(` may be receiver or anonymous param list; ident is name).
+    AfterFunc,
+    /// Inside receiver `(r *T)` of a method declaration.
+    InReceiver,
+    /// Immediately after receiver `)` (expecting method name).
+    AfterReceiver,
+    /// After function/method name (next `[` starts type params; next `(` starts param list).
+    AfterName,
+    /// Inside generic type parameter list `[T any]`.
+    InTypeParams,
+    /// Immediately after generic type parameter list `]` (expecting param list `(`).
+    AfterTypeParams,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -470,8 +487,7 @@ fn rewrite_go_pattern(
 
     let mut i = 0usize;
     let mut at_stmt_start = true;
-    let mut saw_func_keyword = false;
-    let mut awaiting_func_params = false;
+    let mut func_state = FuncState::None;
     let mut prev_can_call = false;
     let mut frames: Vec<FrameKind> = Vec::new();
 
@@ -536,8 +552,7 @@ fn rewrite_go_pattern(
             }
             push_verbatim(&mut rewritten, &mut segments, start, i);
             at_stmt_start = false;
-            saw_func_keyword = false;
-            awaiting_func_params = false;
+            func_state = FuncState::None;
             prev_can_call = false;
             continue;
         }
@@ -555,8 +570,7 @@ fn rewrite_go_pattern(
             }
             push_verbatim(&mut rewritten, &mut segments, start, i);
             at_stmt_start = false;
-            saw_func_keyword = false;
-            awaiting_func_params = false;
+            func_state = FuncState::None;
             prev_can_call = false;
             continue;
         }
@@ -570,8 +584,8 @@ fn rewrite_go_pattern(
                 Some(
                     FrameKind::CallArgList { .. }
                         | FrameKind::ParamList { .. }
-                        | FrameKind::Paren
-                        | FrameKind::Bracket
+                        | FrameKind::Paren { .. }
+                        | FrameKind::Bracket { .. }
                 )
             );
             prev_can_call = false;
@@ -607,10 +621,12 @@ fn rewrite_go_pattern(
             });
             i = end;
             at_stmt_start = false;
-            if saw_func_keyword {
-                saw_func_keyword = false;
-                awaiting_func_params = true;
-            }
+            func_state = match func_state {
+                FuncState::AfterFunc | FuncState::AfterReceiver => FuncState::AfterName,
+                FuncState::InReceiver => FuncState::InReceiver,
+                FuncState::InTypeParams => FuncState::InTypeParams,
+                _ => FuncState::None,
+            };
             prev_can_call = true;
             continue;
         }
@@ -655,9 +671,6 @@ fn rewrite_go_pattern(
                 {
                     PatternHoleKind::ArgumentEllipsis
                 }
-                _ if at_stmt_start && matches!(next_b, None | Some(b'\n' | b';' | b'}')) => {
-                    PatternHoleKind::StatementEllipsis
-                }
                 _ if at_stmt_start => PatternHoleKind::StatementEllipsis,
                 _ => PatternHoleKind::Ellipsis,
             };
@@ -682,8 +695,9 @@ fn rewrite_go_pattern(
             });
             i += 3;
             at_stmt_start = false;
-            saw_func_keyword = false;
-            awaiting_func_params = false;
+            if !matches!(func_state, FuncState::InReceiver | FuncState::InTypeParams) {
+                func_state = FuncState::None;
+            }
             prev_can_call = false;
             continue;
         }
@@ -692,60 +706,93 @@ fn rewrite_go_pattern(
         match b {
             b'(' => {
                 clear_arg_start(&mut frames);
-                if awaiting_func_params {
-                    frames.push(FrameKind::ParamList {
-                        at_param_start: true,
-                    });
-                    awaiting_func_params = false;
-                } else if prev_can_call {
-                    frames.push(FrameKind::CallArgList { at_arg_start: true });
-                } else {
-                    frames.push(FrameKind::Paren);
+                match func_state {
+                    FuncState::AfterFunc => {
+                        // Distinguish method receiver `func (r *T) Name(...)` from anonymous `func(...)`.
+                        let is_receiver = find_matching_paren(&source[i..]).is_some_and(|close| {
+                            next_non_ws_byte(bytes, i + close + 1).is_some_and(|nb| {
+                                nb == b'$' || nb.is_ascii_alphabetic() || nb == b'_'
+                            })
+                        });
+                        if is_receiver {
+                            frames.push(FrameKind::Paren { is_receiver: true });
+                            func_state = FuncState::InReceiver;
+                        } else {
+                            frames.push(FrameKind::ParamList {
+                                at_param_start: true,
+                            });
+                            func_state = FuncState::None;
+                        }
+                    }
+                    FuncState::AfterName | FuncState::AfterTypeParams => {
+                        frames.push(FrameKind::ParamList {
+                            at_param_start: true,
+                        });
+                        func_state = FuncState::None;
+                    }
+                    FuncState::InReceiver | FuncState::InTypeParams => {
+                        frames.push(FrameKind::Paren { is_receiver: false });
+                    }
+                    _ if prev_can_call => {
+                        frames.push(FrameKind::CallArgList { at_arg_start: true });
+                        func_state = FuncState::None;
+                    }
+                    _ => {
+                        frames.push(FrameKind::Paren { is_receiver: false });
+                        func_state = FuncState::None;
+                    }
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_stmt_start = false;
-                saw_func_keyword = false;
                 prev_can_call = false;
                 continue;
             }
             b')' => {
-                if matches!(
-                    frames.last(),
-                    Some(
+                if let Some(frame) = frames.last().copied()
+                    && matches!(
+                        frame,
                         FrameKind::ParamList { .. }
                             | FrameKind::CallArgList { .. }
-                            | FrameKind::Paren
+                            | FrameKind::Paren { .. }
                     )
-                ) {
+                {
                     frames.pop();
+                    if matches!(frame, FrameKind::Paren { is_receiver: true }) {
+                        func_state = FuncState::AfterReceiver;
+                    }
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_stmt_start = false;
-                saw_func_keyword = false;
                 prev_can_call = true;
                 continue;
             }
             b'[' => {
                 clear_arg_start(&mut frames);
-                frames.push(FrameKind::Bracket);
-                push_verbatim(&mut rewritten, &mut segments, i, i + 1);
-                i += 1;
-                at_stmt_start = false;
-                saw_func_keyword = false;
-                awaiting_func_params = false;
-                prev_can_call = false;
-                continue;
-            }
-            b']' => {
-                if matches!(frames.last(), Some(FrameKind::Bracket)) {
-                    frames.pop();
+                let is_type_params = func_state == FuncState::AfterName;
+                frames.push(FrameKind::Bracket { is_type_params });
+                if is_type_params {
+                    func_state = FuncState::InTypeParams;
+                } else if !matches!(func_state, FuncState::InReceiver | FuncState::InTypeParams) {
+                    func_state = FuncState::None;
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_stmt_start = false;
-                saw_func_keyword = false;
+                prev_can_call = false;
+                continue;
+            }
+            b']' => {
+                if let Some(FrameKind::Bracket { is_type_params }) = frames.last().copied() {
+                    frames.pop();
+                    if is_type_params {
+                        func_state = FuncState::AfterTypeParams;
+                    }
+                }
+                push_verbatim(&mut rewritten, &mut segments, i, i + 1);
+                i += 1;
+                at_stmt_start = false;
                 prev_can_call = true;
                 continue;
             }
@@ -755,8 +802,7 @@ fn rewrite_go_pattern(
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_stmt_start = true;
-                saw_func_keyword = false;
-                awaiting_func_params = false;
+                func_state = FuncState::None;
                 prev_can_call = false;
                 continue;
             }
@@ -767,7 +813,7 @@ fn rewrite_go_pattern(
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_stmt_start = false;
-                saw_func_keyword = false;
+                func_state = FuncState::None;
                 prev_can_call = false;
                 continue;
             }
@@ -780,7 +826,9 @@ fn rewrite_go_pattern(
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_stmt_start = false;
-                saw_func_keyword = false;
+                if !matches!(func_state, FuncState::InReceiver | FuncState::InTypeParams) {
+                    func_state = FuncState::None;
+                }
                 prev_can_call = false;
                 continue;
             }
@@ -792,12 +840,11 @@ fn rewrite_go_pattern(
                     Some(
                         FrameKind::CallArgList { .. }
                             | FrameKind::ParamList { .. }
-                            | FrameKind::Paren
-                            | FrameKind::Bracket
+                            | FrameKind::Paren { .. }
+                            | FrameKind::Bracket { .. }
                     )
                 );
-                saw_func_keyword = false;
-                awaiting_func_params = false;
+                func_state = FuncState::None;
                 prev_can_call = false;
                 continue;
             }
@@ -815,15 +862,15 @@ fn rewrite_go_pattern(
             let ident = &source[start..i];
             push_verbatim(&mut rewritten, &mut segments, start, i);
             if ident == "func" {
-                saw_func_keyword = true;
-                awaiting_func_params = false;
+                func_state = FuncState::AfterFunc;
                 prev_can_call = false;
-            } else if saw_func_keyword {
-                saw_func_keyword = false;
-                awaiting_func_params = true;
+            } else if matches!(func_state, FuncState::AfterFunc | FuncState::AfterReceiver) {
+                func_state = FuncState::AfterName;
+                prev_can_call = false;
+            } else if matches!(func_state, FuncState::InReceiver | FuncState::InTypeParams) {
                 prev_can_call = false;
             } else {
-                awaiting_func_params = false;
+                func_state = FuncState::None;
                 prev_can_call = !is_go_keyword_non_callable(ident);
             }
             at_stmt_start = false;
@@ -836,8 +883,9 @@ fn rewrite_go_pattern(
         push_verbatim(&mut rewritten, &mut segments, i, i + ch_len);
         at_stmt_start = false;
         i += ch_len;
-        saw_func_keyword = false;
-        awaiting_func_params = false;
+        if !matches!(func_state, FuncState::InReceiver | FuncState::InTypeParams) {
+            func_state = FuncState::None;
+        }
         prev_can_call = false;
     }
 

@@ -449,7 +449,7 @@ impl<'a> RuleMatcher<'a> {
             };
         }
 
-        if pnode.kind != snode.kind || pnode.detail != snode.detail {
+        if !call_kinds_compatible(pnode.kind, snode.kind) || pnode.detail != snode.detail {
             return Vec::new();
         }
 
@@ -489,7 +489,7 @@ impl<'a> RuleMatcher<'a> {
                     env,
                 )
             }
-            AstNodeKind::Call => {
+            AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
                 if pk.is_empty() || sk.is_empty() {
@@ -736,6 +736,16 @@ fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) 
             .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
 }
 
+#[inline]
+fn call_kinds_compatible(a: AstNodeKind, b: AstNodeKind) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (AstNodeKind::Call, AstNodeKind::AmbiguousCallOrCast)
+                | (AstNodeKind::AmbiguousCallOrCast, AstNodeKind::Call)
+        )
+}
+
 /// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
 fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
     if a == b {
@@ -743,7 +753,7 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
     }
     let na = ast.node(a);
     let nb = ast.node(b);
-    if na.kind != nb.kind || na.detail != nb.detail {
+    if !call_kinds_compatible(na.kind, nb.kind) || na.detail != nb.detail {
         return false;
     }
     match na.kind {

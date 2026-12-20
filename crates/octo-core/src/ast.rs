@@ -37,6 +37,7 @@ pub enum ContainerKind {
     AsTarget,
     ListSplat,
     DictSplat,
+    TypeAssertion,
     Other,
 }
 
@@ -84,6 +85,7 @@ pub enum AstNodeDetail {
     Loop(LoopKind),
     Clause(ClauseKind),
     Decorator,
+    VarDecl,
 }
 
 /// Language-agnostic structural AST node kind (Public IR Seam #1 per ADR 0004).

@@ -60,6 +60,62 @@ fn parses_go_patterns_with_metavars_and_ellipses() {
         .unwrap();
     assert_eq!(method_pat.fragment, PatternFragmentKind::Statement);
     assert!(method_pat.bound_metavars.contains(&"$R".to_string()));
+    assert!(
+        method_pat
+            .holes
+            .iter()
+            .any(|h| h.kind == PatternHoleKind::ParameterEllipsis),
+        "method param ellipsis must be ParameterEllipsis: {:?}",
+        method_pat.holes
+    );
+
+    // Anonymous func literal pattern
+    let anon_pat = host
+        .parse_pattern(LanguageId::Go, "func (...) { ... }")
+        .unwrap();
+    assert!(
+        anon_pat
+            .holes
+            .iter()
+            .any(|h| h.kind == PatternHoleKind::ParameterEllipsis),
+        "anonymous func param ellipsis must be ParameterEllipsis: {:?}",
+        anon_pat.holes
+    );
+
+    // Generic function declaration pattern
+    let generic_fn_pat = host
+        .parse_pattern(LanguageId::Go, "func $F[T any](...) { ... }")
+        .unwrap();
+    assert_eq!(generic_fn_pat.bound_metavars, vec!["$F"]);
+    assert!(
+        generic_fn_pat
+            .holes
+            .iter()
+            .any(|h| h.kind == PatternHoleKind::ParameterEllipsis),
+        "generic func param ellipsis must be ParameterEllipsis: {:?}",
+        generic_fn_pat.holes
+    );
+
+    // Generic call pattern with argument ellipsis
+    let generic_call_pat = host
+        .parse_pattern(LanguageId::Go, "G[string](...)")
+        .unwrap();
+    assert!(
+        generic_call_pat
+            .holes
+            .iter()
+            .any(|h| h.kind == PatternHoleKind::ArgumentEllipsis),
+        "generic call ellipsis must be ArgumentEllipsis: {:?}",
+        generic_call_pat.holes
+    );
+    assert!(
+        generic_call_pat
+            .ast
+            .nodes
+            .iter()
+            .any(|n| n.kind == AstNodeKind::AmbiguousCallOrCast),
+        "expected AmbiguousCallOrCast for G[string](...)"
+    );
 }
 
 #[test]
@@ -134,6 +190,38 @@ fn fails_closed_with_mapped_spans_on_invalid_go_patterns() {
             src.len()
         );
     }
+}
+
+#[test]
+fn lowers_single_arg_calls_and_generic_calls_as_ambiguous_call_or_cast() {
+    let src = r#"package main
+
+func demo(x string) {
+    _ = string(x)
+    _ = MyType(x)
+    _ = []byte(x)
+    _ = G[string](x)
+    _ = twoArgs(x, x)
+}
+"#;
+    let lowered = parse_and_lower_file(octo_core::FileId(0), LanguageId::Go, Arc::from(src));
+    let ambig_texts: Vec<&str> = lowered
+        .ast
+        .nodes
+        .iter()
+        .filter(|n| n.kind == AstNodeKind::AmbiguousCallOrCast)
+        .map(|n| lowered.ast.slice(n.span))
+        .collect();
+    for expected in ["string(x)", "MyType(x)", "[]byte(x)", "G[string](x)"] {
+        assert!(
+            ambig_texts.contains(&expected),
+            "expected `{expected}` as AmbiguousCallOrCast, got {ambig_texts:?}"
+        );
+    }
+    assert!(
+        !ambig_texts.contains(&"twoArgs(x, x)"),
+        "multi-arg call must remain Call, not AmbiguousCallOrCast: {ambig_texts:?}"
+    );
 }
 
 #[test]

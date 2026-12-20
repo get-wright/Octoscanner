@@ -1,5 +1,5 @@
-use crate::ParseLimits;
 use crate::parser_pool::with_parser;
+use crate::{LoweredFile, ParseLimits};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
     HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind, LoopKind,
@@ -11,17 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tree_sitter::{Node, ParseOptions, ParseState, Point, TreeCursor};
-
-/// Output of single-pass file parsing and lowering.
-///
-/// Contains only `'static`, `Send + Sync` IR types; `tree_sitter::Tree` is dropped before return.
-#[derive(Clone, Debug)]
-pub struct LoweredFile {
-    pub ast: NormalizedAst,
-    pub incomplete: Vec<IncompleteSiteKey>,
-    pub cancelled: bool,
-    pub timed_out: bool,
-}
 
 /// Parses and lowers a Python source file in one `TreeCursor` pass into a `'static` [`NormalizedAst`].
 pub(crate) fn parse_and_lower_python(
