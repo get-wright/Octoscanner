@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub struct LibraryCallModel {
     /// Whether call argument taint mutates the receiver container at container level.
     pub mutates_receiver: bool,
+    /// Whether taint from arguments `1..` mutates argument `0` (e.g., C `strcpy(dst, src)`).
+    pub mutates_arg0_from_rest: bool,
     /// Whether receiver/argument taint propagates to the return value.
     pub return_propagates: bool,
 }
@@ -46,6 +48,7 @@ impl LibraryModelCatalog {
                 name,
                 LibraryCallModel {
                     mutates_receiver: true,
+                    mutates_arg0_from_rest: false,
                     return_propagates: false,
                 },
             );
@@ -54,9 +57,42 @@ impl LibraryModelCatalog {
             "setdefault",
             LibraryCallModel {
                 mutates_receiver: true,
+                mutates_arg0_from_rest: false,
                 return_propagates: true,
             },
         );
+        catalog
+    }
+
+    /// Creates the default C string/memory-copy destination-mutation model catalog.
+    ///
+    /// Functions like `strcpy(dst, src)` and `snprintf(dst, n, fmt, ...)` transfer taint
+    /// from arguments `1..` into the destination buffer at argument `0` as well as returning `dst`.
+    pub fn default_c() -> Self {
+        let mut catalog = Self::empty();
+        for name in [
+            "strcpy",
+            "strncpy",
+            "strcat",
+            "strncat",
+            "memcpy",
+            "memmove",
+            "sprintf",
+            "snprintf",
+            "vsprintf",
+            "vsnprintf",
+            "stpcpy",
+            "stpncpy",
+        ] {
+            catalog.register(
+                name,
+                LibraryCallModel {
+                    mutates_receiver: false,
+                    mutates_arg0_from_rest: true,
+                    return_propagates: true,
+                },
+            );
+        }
         catalog
     }
 

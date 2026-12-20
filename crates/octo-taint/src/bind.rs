@@ -6,7 +6,7 @@
 
 use octo_core::{
     AstNodeId, BasicBlockId, ByteSpan, CallTarget, FocusTarget, FunctionCfg, IlInstrKind, IlNodeId,
-    RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
+    IndirectSinkHint, RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -141,6 +141,16 @@ pub fn bind_taint_specs(
     cfg: &FunctionCfg,
     specs: &[RawSpecMatch],
     rule_id: RuleId,
+) -> BoundTaintSpecs {
+    bind_taint_specs_with_hints(cfg, specs, rule_id, &[])
+}
+
+/// Binds `RawSpecMatch`es plus optional indirect function-pointer sink hints for `rule_id`.
+pub fn bind_taint_specs_with_hints(
+    cfg: &FunctionCfg,
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    indirect_sink_hints: &[IndirectSinkHint],
 ) -> BoundTaintSpecs {
     let mut bound = BoundTaintSpecs::default();
     let cfg_span = cfg.origin.range;
@@ -331,6 +341,48 @@ pub fn bind_taint_specs(
                             bound.term_sinks.entry(bb.id).or_default().push(entry);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Bind locally resolved indirect function-pointer calls (e.g. C `fn = system; fn(user);`)
+    // against direct-call sink hints for this rule.
+    if !cfg.indirect_call_targets.is_empty() && !indirect_sink_hints.is_empty() {
+        for bb in &cfg.blocks {
+            for instr in &bb.instrs {
+                let Some(targets) = cfg.indirect_call_targets.get(&instr.id) else {
+                    continue;
+                };
+                let IlInstrKind::Call { args, .. } = &instr.kind else {
+                    continue;
+                };
+                for hint in indirect_sink_hints {
+                    if hint.rule_id != rule_id {
+                        continue;
+                    }
+                    if !targets.iter().any(|t| t == &hint.callee_name) {
+                        continue;
+                    }
+                    let (focus, report_span) = if let Some(idx) = hint.focus_arg_index {
+                        if let Some(arg) = args.get(idx) {
+                            let ft = FocusTarget {
+                                node: arg.origin_ast.unwrap_or(AstNodeId(0)),
+                                span: arg.origin.range,
+                            };
+                            (Some(ft), arg.origin.range)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (None, instr.origin.range)
+                    };
+                    bound.sinks.entry(instr.id).or_default().push(BoundSink {
+                        rule_id,
+                        focus,
+                        report_span,
+                        exact: hint.exact,
+                    });
                 }
             }
         }

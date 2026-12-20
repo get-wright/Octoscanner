@@ -232,6 +232,8 @@ pub struct FunctionCfg {
     pub temp_count: u32,
     /// Precomputed backward temporary liveness bitsets indexed by `BasicBlockId`.
     pub live_out: Vec<Vec<u64>>,
+    /// Locally resolved indirect function-pointer / struct-field call targets per `IlNodeId`.
+    pub indirect_call_targets: std::collections::BTreeMap<IlNodeId, Vec<String>>,
 }
 
 impl FunctionCfg {
@@ -268,4 +270,14 @@ pub struct RawSpecMatch {
     pub match_span: ByteSpan,
     pub focus: Option<FocusTarget>,
     pub report_span: ByteSpan,
+}
+
+/// Extracted direct-call sink hint allowing local function-pointer bindings (e.g. C `fn = system; fn(x)`)
+/// to match direct-call sink patterns such as `system($CMD)` without rewriting original ASTs.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct IndirectSinkHint {
+    pub rule_id: RuleId,
+    pub callee_name: String,
+    pub focus_arg_index: Option<usize>,
+    pub exact: bool,
 }

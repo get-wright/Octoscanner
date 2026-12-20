@@ -1,13 +1,13 @@
 //! Intraprocedural forward CFG worklist fixpoint with field/container taint shapes,
 //! bounded loop convergence, ADR 0001 exactness, and collapsed statement-level traces.
 
-use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
+use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs_with_hints};
 use crate::models::LibraryModelCatalog;
 use crate::shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};
 use octo_core::{
     BasicBlockId, ByteSpan, CallTarget, FileCfgs, FileId, FocusTarget, FunctionCfg, IlInstr,
-    IlInstrKind, IncompleteCode, IncompleteSiteKey, NormalizedAst, RawSpecMatch, RuleId,
-    Terminator, TraceStepKind, VarBase,
+    IlInstrKind, IncompleteCode, IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch,
+    RuleId, Terminator, TraceStepKind, VarBase,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -69,11 +69,24 @@ pub fn analyze_local_taint(
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
 ) -> LocalTaintOutput {
+    analyze_local_taint_with_hints(file_cfgs, ast, raw_specs, &[], library_models, limits)
+}
+
+/// Runs intraprocedural taint analysis across all callables in `file_cfgs` with optional
+/// indirect function-pointer sink hints (used for C local function-pointer bindings).
+pub fn analyze_local_taint_with_hints(
+    file_cfgs: &FileCfgs,
+    ast: &NormalizedAst,
+    raw_specs: &[RawSpecMatch],
+    indirect_sink_hints: &[IndirectSinkHint],
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+) -> LocalTaintOutput {
     let mut output = LocalTaintOutput {
         findings: Vec::new(),
         incomplete: file_cfgs.incomplete.clone(),
     };
-    if raw_specs.is_empty() {
+    if raw_specs.is_empty() && indirect_sink_hints.is_empty() {
         return output;
     }
 
@@ -81,13 +94,23 @@ pub fn analyze_local_taint(
     for spec in raw_specs {
         rule_ids.insert(spec.rule_id);
     }
+    for hint in indirect_sink_hints {
+        rule_ids.insert(hint.rule_id);
+    }
 
     let mut dedup: BTreeMap<(RuleId, ByteSpan, ByteSpan), TaintFinding> = BTreeMap::new();
 
     for rule_id in rule_ids {
         for cfg in &file_cfgs.cfgs {
-            let res =
-                analyze_local_taint_with_rule(cfg, ast, rule_id, raw_specs, library_models, limits);
+            let res = analyze_local_taint_with_rule_and_hints(
+                cfg,
+                ast,
+                rule_id,
+                raw_specs,
+                indirect_sink_hints,
+                library_models,
+                limits,
+            );
             output.incomplete.extend(res.incomplete);
             for finding in res.findings {
                 insert_shortest_finding(&mut dedup, finding);
@@ -108,7 +131,27 @@ pub fn analyze_local_taint_with_rule(
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
 ) -> LocalTaintOutput {
-    let specs = bind_taint_specs(cfg, raw_specs, rule_id);
+    analyze_local_taint_with_rule_and_hints(
+        cfg,
+        ast,
+        rule_id,
+        raw_specs,
+        &[],
+        library_models,
+        limits,
+    )
+}
+
+fn analyze_local_taint_with_rule_and_hints(
+    cfg: &FunctionCfg,
+    ast: &NormalizedAst,
+    rule_id: RuleId,
+    raw_specs: &[RawSpecMatch],
+    indirect_sink_hints: &[IndirectSinkHint],
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+) -> LocalTaintOutput {
+    let specs = bind_taint_specs_with_hints(cfg, raw_specs, rule_id, indirect_sink_hints);
     if specs.sources.is_empty()
         && specs.exact_rval_sources.is_empty()
         && specs.nonexact_source_spans.is_empty()
@@ -216,16 +259,38 @@ pub fn analyze_local_taint_with_rule(
 
     let mut incomplete = Vec::new();
     if budget_exceeded {
+        let origin = ast.resolve_origin(cfg.origin.range);
         incomplete.push(IncompleteSiteKey::new(
-            cfg.file,
-            cfg.origin.range,
+            origin.file,
+            origin.range,
             IncompleteCode::LocalFixpointBudgetExceeded,
             Some(rule_id),
         ));
     }
 
+    // Resolve expanded-view spans back to original UTF-8 OriginSpans when a SpanMap is present.
+    let resolved_findings = if ast.span_map.is_some() {
+        let mut dedup: BTreeMap<(RuleId, ByteSpan, ByteSpan), TaintFinding> = BTreeMap::new();
+        for mut finding in findings.into_values() {
+            let src_origin = ast.resolve_origin(finding.source_span);
+            let sink_origin = ast.resolve_origin(finding.sink_span);
+            finding.file = sink_origin.file;
+            finding.source_span = src_origin.range;
+            finding.sink_span = sink_origin.range;
+            for step in &mut finding.trace {
+                let step_origin = ast.resolve_origin(step.span);
+                step.file = step_origin.file;
+                step.span = step_origin.range;
+            }
+            insert_shortest_finding(&mut dedup, finding);
+        }
+        dedup.into_values().collect()
+    } else {
+        findings.into_values().collect()
+    };
+
     LocalTaintOutput {
-        findings: findings.into_values().collect(),
+        findings: resolved_findings,
         incomplete,
     }
 }
@@ -589,6 +654,27 @@ impl<'a> TransferCtx<'a> {
                             sub.taint_container(&flat_args, self.max_shape_depth);
                             entry.write(&recv_lval.offsets, sub, self.max_shape_depth);
                         }
+                    }
+                }
+
+                // C string/memory-copy destination mutation (e.g., `strcpy(dst, src)`):
+                // taint destination buffer at arg[0] from arguments `1..`.
+                if !is_sanitized
+                    && call_model.is_some_and(|m| m.mutates_arg0_from_rest)
+                    && args.len() >= 2
+                    && let octo_core::Rval {
+                        kind: octo_core::RvalKind::Var(dst_lval),
+                        ..
+                    } = &args[0]
+                    && !matches!(dst_lval.base, VarBase::Temp(_))
+                {
+                    let mut src_shape = TaintShape::bot();
+                    for arg in &args[1..] {
+                        src_shape.join(&self.eval_rval(arg, env), self.max_shape_depth);
+                    }
+                    if !src_shape.is_empty() {
+                        let entry = env.entry(dst_lval.base).or_insert_with(TaintShape::bot);
+                        entry.write(&dst_lval.offsets, src_shape, self.max_shape_depth);
                     }
                 }
 

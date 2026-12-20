@@ -46,10 +46,12 @@ pub enum IncompleteCode {
     SyntaxNodeBudgetExceeded,
     MatchStateBudgetExceeded,
     LocalFixpointBudgetExceeded,
+    PreprocBudgetExceeded,
     FileTimeoutExceeded,
     ScanTimeoutExceeded,
     ExcludedByIgnoreOrVendor,
     UnsupportedLanguageConstruct,
+    MissingHeader,
     DynamicDispatchOrReflection,
 }
 
@@ -64,11 +66,12 @@ impl IncompleteCode {
             | Self::SyntaxNodeBudgetExceeded
             | Self::MatchStateBudgetExceeded
             | Self::LocalFixpointBudgetExceeded
+            | Self::PreprocBudgetExceeded
             | Self::FileTimeoutExceeded
             | Self::ScanTimeoutExceeded => IncompleteClass::AnalysisDegradation,
-            Self::UnsupportedLanguageConstruct | Self::DynamicDispatchOrReflection => {
-                IncompleteClass::PrecisionTierGap
-            }
+            Self::UnsupportedLanguageConstruct
+            | Self::MissingHeader
+            | Self::DynamicDispatchOrReflection => IncompleteClass::PrecisionTierGap,
             Self::ExcludedByIgnoreOrVendor => IncompleteClass::SkippedScope,
         }
     }
@@ -82,10 +85,12 @@ impl IncompleteCode {
             Self::SyntaxNodeBudgetExceeded => "SYNTAX_NODE_BUDGET_EXCEEDED",
             Self::MatchStateBudgetExceeded => "MATCH_STATE_BUDGET_EXCEEDED",
             Self::LocalFixpointBudgetExceeded => "LOCAL_FIXPOINT_BUDGET_EXCEEDED",
+            Self::PreprocBudgetExceeded => "PREPROC_BUDGET_EXCEEDED",
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
             Self::ScanTimeoutExceeded => "SCAN_TIMEOUT_EXCEEDED",
             Self::ExcludedByIgnoreOrVendor => "EXCLUDED_BY_IGNORE_OR_VENDOR",
             Self::UnsupportedLanguageConstruct => "UNSUPPORTED_LANGUAGE_CONSTRUCT",
+            Self::MissingHeader => "MISSING_HEADER",
             Self::DynamicDispatchOrReflection => "DYNAMIC_DISPATCH_OR_REFLECTION",
         }
     }
@@ -101,10 +106,14 @@ impl IncompleteCode {
             Self::LocalFixpointBudgetExceeded => {
                 "intraprocedural taint CFG iteration budget exceeded"
             }
+            Self::PreprocBudgetExceeded => {
+                "preprocessor macro recursion or expansion budget exceeded"
+            }
             Self::FileTimeoutExceeded => "per-file analysis timeout exceeded",
             Self::ScanTimeoutExceeded => "overall scan timeout exceeded",
             Self::ExcludedByIgnoreOrVendor => "excluded by ignore rules or default scope",
             Self::UnsupportedLanguageConstruct => "unmodeled language construct",
+            Self::MissingHeader => "included header file could not be resolved",
             Self::DynamicDispatchOrReflection => {
                 "dynamic dispatch or reflection outside precision tier"
             }

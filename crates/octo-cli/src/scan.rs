@@ -7,10 +7,11 @@ use octo_core::{
     classify_exit_code, render_human, render_json, render_sarif,
 };
 use octo_lang::{
-    LanguageRegistry, ParseLimits, lower_file_to_cfgs, parse_and_lower_file_with_limits,
+    LanguageRegistry, ParseLimits, PreprocConfig, lower_file_to_cfgs,
+    parse_and_lower_file_with_limits, preprocess_and_lower_c_file,
 };
 use octo_match::{CompiledRuleSet, MatchLimits, match_file_with_control};
-use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint};
+use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint_with_hints};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +51,8 @@ pub struct ScanConfig {
     pub max_cfg_iters: u32,
     pub file_timeout: f64,
     pub timeout: Option<f64>,
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -369,7 +372,24 @@ pub fn run_scan(
     };
 
     let rule_meta: Vec<_> = compiled.rules().to_vec();
+    let has_search_rules = rule_meta.iter().any(|r| r.mode == RuleMode::Search);
     let has_taint_rules = rule_meta.iter().any(|r| r.mode == RuleMode::Taint);
+    let has_c_taint_rules = rule_meta
+        .iter()
+        .any(|r| r.mode == RuleMode::Taint && r.languages.contains(&LanguageId::C));
+    let c_indirect_hints = compiled.indirect_sink_hints(LanguageId::C);
+    let preproc_config = PreprocConfig {
+        include_dirs: config.include_dirs.clone(),
+        defines: config
+            .defines
+            .iter()
+            .map(|raw| match raw.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (raw.clone(), None),
+            })
+            .collect(),
+        ..PreprocConfig::default()
+    };
     let rule_descriptors: Vec<RuleDescriptor> = rule_meta
         .iter()
         .map(|r| RuleDescriptor {
@@ -391,7 +411,8 @@ pub fn run_scan(
         max_cfg_iters: config.max_cfg_iters,
         ..TaintLimits::default()
     };
-    let library_models = LibraryModelCatalog::default_python();
+    let python_models = LibraryModelCatalog::default_python();
+    let c_models = LibraryModelCatalog::default_c();
 
     let mut file_paths: FxHashMap<FileId, String> = discovery
         .targets
@@ -479,55 +500,179 @@ pub fn run_scan(
                     cancel: Some(cancel.as_ref()),
                 };
 
-                let lowered = parse_and_lower_file_with_limits(
-                    target.file_id,
-                    target.language,
-                    Arc::clone(&text),
-                    &parse_limits,
-                );
-                if lowered.cancelled || cancel.load(Ordering::Relaxed) {
-                    acc.cancelled = true;
-                    return acc;
-                }
-                record_incomplete(&mut acc.incomplete, lowered.incomplete, bounded_by_scan);
-                if lowered.timed_out {
-                    return acc;
-                }
-
-                let match_out = match_file_with_control(
-                    &compiled,
-                    &lowered.ast,
-                    target.file_id,
-                    &match_limits,
-                    effective_deadline,
-                    Some(cancel.as_ref()),
-                );
-                if match_out.cancelled || cancel.load(Ordering::Relaxed) {
-                    acc.cancelled = true;
-                    return acc;
-                }
-                record_incomplete(&mut acc.incomplete, match_out.incomplete, bounded_by_scan);
-
+                let mut search_findings = Vec::new();
                 let mut taint_findings = Vec::new();
-                if has_taint_rules {
-                    let file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
-                    let taint_out = analyze_local_taint(
-                        &file_cfgs,
-                        &lowered.ast,
-                        &match_out.raw_taint_specs,
-                        &library_models,
-                        &taint_limits,
+
+                if target.language == LanguageId::C {
+                    // ADR 0002 & ADR 0004 Dual-View Matching:
+                    // 1. `mode: search` structural rules match the ORIGINAL unpreprocessed NormalizedAst.
+                    if has_search_rules {
+                        let lowered_orig = parse_and_lower_file_with_limits(
+                            target.file_id,
+                            target.language,
+                            Arc::clone(&text),
+                            &parse_limits,
+                        );
+                        if lowered_orig.cancelled || cancel.load(Ordering::Relaxed) {
+                            acc.cancelled = true;
+                            return acc;
+                        }
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            lowered_orig.incomplete,
+                            bounded_by_scan,
+                        );
+                        if lowered_orig.timed_out {
+                            return acc;
+                        }
+                        let orig_match = match_file_with_control(
+                            &compiled,
+                            &lowered_orig.ast,
+                            target.file_id,
+                            &match_limits,
+                            effective_deadline,
+                            Some(cancel.as_ref()),
+                        );
+                        if orig_match.cancelled || cancel.load(Ordering::Relaxed) {
+                            acc.cancelled = true;
+                            return acc;
+                        }
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            orig_match.incomplete,
+                            bounded_by_scan,
+                        );
+                        search_findings = orig_match.findings;
+                        drop(lowered_orig.ast);
+                    }
+
+                    // 2. C `mode: taint` specs and FunctionCfg lowering run on the bounded expanded view,
+                    // mapping every finding/trace/diagnostic back to original UTF-8 OriginSpans.
+                    if has_c_taint_rules {
+                        let lowered_exp = preprocess_and_lower_c_file(
+                            target.file_id,
+                            Some(&target.abs_path),
+                            Arc::clone(&text),
+                            &preproc_config,
+                            &parse_limits,
+                        );
+                        if lowered_exp.cancelled || cancel.load(Ordering::Relaxed) {
+                            acc.cancelled = true;
+                            return acc;
+                        }
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            lowered_exp.incomplete,
+                            bounded_by_scan,
+                        );
+                        if lowered_exp.timed_out {
+                            return acc;
+                        }
+                        let exp_match = match_file_with_control(
+                            &compiled,
+                            &lowered_exp.ast,
+                            target.file_id,
+                            &match_limits,
+                            effective_deadline,
+                            Some(cancel.as_ref()),
+                        );
+                        if exp_match.cancelled || cancel.load(Ordering::Relaxed) {
+                            acc.cancelled = true;
+                            return acc;
+                        }
+                        // Remap any matcher incomplete diagnostics from expanded buffer to original spans.
+                        let mapped_match_incomplete =
+                            exp_match.incomplete.into_iter().map(|mut key| {
+                                let orig = lowered_exp.ast.resolve_origin(key.span);
+                                key.file = target.file_id;
+                                key.span = orig.range;
+                                key
+                            });
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            mapped_match_incomplete,
+                            bounded_by_scan,
+                        );
+                        let file_cfgs = lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
+                        let taint_out = analyze_local_taint_with_hints(
+                            &file_cfgs,
+                            &lowered_exp.ast,
+                            &exp_match.raw_taint_specs,
+                            &c_indirect_hints,
+                            &c_models,
+                            &taint_limits,
+                        );
+                        let mapped_taint_incomplete =
+                            taint_out.incomplete.into_iter().map(|mut key| {
+                                if key.file != target.file_id {
+                                    key.file = target.file_id;
+                                }
+                                key
+                            });
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            mapped_taint_incomplete,
+                            bounded_by_scan,
+                        );
+                        taint_findings = taint_out.findings;
+                        drop(lowered_exp.ast);
+                    }
+                } else {
+                    let lowered = parse_and_lower_file_with_limits(
+                        target.file_id,
+                        target.language,
+                        Arc::clone(&text),
+                        &parse_limits,
                     );
-                    record_incomplete(&mut acc.incomplete, taint_out.incomplete, bounded_by_scan);
-                    taint_findings = taint_out.findings;
+                    if lowered.cancelled || cancel.load(Ordering::Relaxed) {
+                        acc.cancelled = true;
+                        return acc;
+                    }
+                    record_incomplete(&mut acc.incomplete, lowered.incomplete, bounded_by_scan);
+                    if lowered.timed_out {
+                        return acc;
+                    }
+
+                    let match_out = match_file_with_control(
+                        &compiled,
+                        &lowered.ast,
+                        target.file_id,
+                        &match_limits,
+                        effective_deadline,
+                        Some(cancel.as_ref()),
+                    );
+                    if match_out.cancelled || cancel.load(Ordering::Relaxed) {
+                        acc.cancelled = true;
+                        return acc;
+                    }
+                    record_incomplete(&mut acc.incomplete, match_out.incomplete, bounded_by_scan);
+                    search_findings = match_out.findings;
+
+                    if has_taint_rules {
+                        let file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                        let taint_out = analyze_local_taint_with_hints(
+                            &file_cfgs,
+                            &lowered.ast,
+                            &match_out.raw_taint_specs,
+                            &[],
+                            &python_models,
+                            &taint_limits,
+                        );
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            taint_out.incomplete,
+                            bounded_by_scan,
+                        );
+                        taint_findings = taint_out.findings;
+                    }
+
+                    // Drop lowered AST immediately after matching and local taint analysis to bound batch RSS.
+                    drop(lowered.ast);
                 }
 
-                // Drop lowered AST immediately after matching and local taint analysis to bound batch RSS.
-                drop(lowered.ast);
-
-                if !match_out.findings.is_empty() || !taint_findings.is_empty() {
+                if !search_findings.is_empty() || !taint_findings.is_empty() {
                     acc.finding_texts.push((target.file_id, text));
-                    for m in match_out.findings {
+                    for m in search_findings {
                         if let Some(meta) = rule_meta_map.get(&m.rule_id) {
                             acc.findings.push(RawFinding {
                                 rule_id: m.rule_id,
@@ -548,7 +693,7 @@ pub fn run_scan(
                                 .into_iter()
                                 .map(|step| RawTraceStep {
                                     kind: step.kind,
-                                    file: step.file,
+                                    file: target.file_id,
                                     rel_path: target.rel_path.clone(),
                                     span: step.span,
                                     message: step.message,
@@ -559,7 +704,7 @@ pub fn run_scan(
                                 rule_name: meta.rule_id.clone(),
                                 severity: meta.severity,
                                 message: meta.message.clone(),
-                                file: tf.file,
+                                file: target.file_id,
                                 rel_path: target.rel_path.clone(),
                                 span: tf.sink_span,
                                 trace,

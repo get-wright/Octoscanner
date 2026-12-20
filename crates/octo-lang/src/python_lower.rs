@@ -633,6 +633,8 @@ fn lower_python_tree(
             nodes: lowerer.nodes,
             children: lowerer.children_buf,
             root: root_id,
+            span_map: None,
+            expansions: None,
         },
         incomplete: lowerer.incomplete,
         cancelled: lowerer.cancelled,

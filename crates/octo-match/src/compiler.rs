@@ -1,7 +1,8 @@
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    ExactnessDefaults, LanguageId, ParsedPattern, PatternLanguageHost, RuleConfigError,
-    RuleConfigErrorCode, RuleId, RuleMode, Severity, TaintClauseKind,
+    AstNodeKind, ExactnessDefaults, HoleKind, IndirectSinkHint, LanguageId, ParsedPattern,
+    PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode,
+    Severity, TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -61,9 +62,131 @@ impl CompiledRuleSet {
         &self.active_languages
     }
 
+    /// Extracts direct-call sink hints for `language` so local function-pointer bindings
+    /// (e.g., C `void (*fn)(char *) = system; fn(user);`) can match direct-call taint sinks.
+    pub fn indirect_sink_hints(&self, language: LanguageId) -> Vec<IndirectSinkHint> {
+        let mut hints = Vec::new();
+        for (meta, compiled) in self.meta.iter().zip(self.compiled_rules.iter()) {
+            if !meta.languages.contains(&language) {
+                continue;
+            }
+            if let CompiledRule::Taint { sinks, .. } = compiled {
+                for sink in sinks {
+                    extract_indirect_sink_hints(
+                        meta.id,
+                        sink.exact,
+                        &sink.formula,
+                        language,
+                        &mut hints,
+                    );
+                }
+            }
+        }
+        hints
+    }
+
     pub(crate) fn compiled_rules(&self) -> &[CompiledRule] {
         &self.compiled_rules
     }
+}
+
+fn extract_indirect_sink_hints(
+    rule_id: RuleId,
+    exact: bool,
+    formula: &CompiledFormula,
+    language: LanguageId,
+    out: &mut Vec<IndirectSinkHint>,
+) {
+    match formula {
+        CompiledFormula::Pattern { patterns } => {
+            if let Some(pat) = patterns.iter().find(|p| p.language == language)
+                && let Some((callee_name, focus_arg_index)) = extract_direct_call_hint(pat, None)
+            {
+                out.push(IndirectSinkHint {
+                    rule_id,
+                    callee_name,
+                    focus_arg_index,
+                    exact,
+                });
+            }
+        }
+        CompiledFormula::Either { alternatives } => {
+            for alt in alternatives {
+                extract_indirect_sink_hints(rule_id, exact, alt, language, out);
+            }
+        }
+        CompiledFormula::Conjunction {
+            positives,
+            insides,
+            nots,
+            focus_metavariable,
+        } => {
+            if insides.is_empty() && nots.is_empty() && positives.len() == 1 {
+                match &positives[0] {
+                    CompiledFormula::Pattern { patterns } => {
+                        if let Some(pat) = patterns.iter().find(|p| p.language == language)
+                            && let Some((callee_name, focus_arg_index)) =
+                                extract_direct_call_hint(pat, focus_metavariable.as_deref())
+                        {
+                            out.push(IndirectSinkHint {
+                                rule_id,
+                                callee_name,
+                                focus_arg_index,
+                                exact,
+                            });
+                        }
+                    }
+                    other => {
+                        extract_indirect_sink_hints(rule_id, exact, other, language, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_direct_call_hint(
+    pat: &ParsedPattern,
+    focus_mv: Option<&str>,
+) -> Option<(String, Option<usize>)> {
+    let root_kids = pat.ast.child_ids(pat.ast.root);
+    if root_kids.len() != 1 {
+        return None;
+    }
+    let mut target = root_kids[0];
+    if pat.ast.node(target).kind == AstNodeKind::ExprStmt {
+        let sk = pat.ast.child_ids(target);
+        if sk.len() == 1 {
+            target = sk[0];
+        }
+    }
+    if pat.ast.node(target).kind != AstNodeKind::Call {
+        return None;
+    }
+    let call_kids = pat.ast.child_ids(target);
+    let &callee_id = call_kids.first()?;
+    if pat.ast.node(callee_id).kind != AstNodeKind::Identifier {
+        return None;
+    }
+    let callee_name = pat.ast.node_text(callee_id).to_string();
+    let focus_arg_index = if let Some(mv_name) = focus_mv {
+        call_kids[1..].iter().position(|&arg_id| {
+            if let AstNodeKind::Hole {
+                kind: HoleKind::Metavariable,
+                index,
+            } = pat.ast.node(arg_id).kind
+                && let Some(hole) = pat.holes.get(index as usize)
+                && let PatternHoleKind::Metavariable { name } = &hole.kind
+            {
+                name == mv_name
+            } else {
+                false
+            }
+        })
+    } else {
+        None
+    };
+    Some((callee_name, focus_arg_index))
 }
 
 #[derive(Clone, Debug)]

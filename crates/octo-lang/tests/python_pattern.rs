@@ -2,11 +2,11 @@ use octo_core::{LanguageId, PatternHoleKind, PatternLanguageHost};
 use octo_lang::LanguageRegistry;
 
 #[test]
-fn supports_only_python_today() {
+fn supports_python_and_c_today() {
     let host = LanguageRegistry::new();
     assert!(host.supports_language(LanguageId::Python));
     assert!(!host.supports_language(LanguageId::Go));
-    assert!(!host.supports_language(LanguageId::C));
+    assert!(host.supports_language(LanguageId::C));
     assert!(!host.supports_language(LanguageId::Cpp));
 
     assert_eq!(host.grammar_abi_version(LanguageId::Python), 15);
@@ -14,11 +14,7 @@ fn supports_only_python_today() {
     assert_eq!(host.grammar_abi_version(LanguageId::C), 15);
     assert_eq!(host.grammar_abi_version(LanguageId::Cpp), 14);
 
-    for (lang, tag) in [
-        (LanguageId::Go, "go"),
-        (LanguageId::C, "c"),
-        (LanguageId::Cpp, "cpp"),
-    ] {
+    for (lang, tag) in [(LanguageId::Go, "go"), (LanguageId::Cpp, "cpp")] {
         let err = host.parse_pattern(lang, "foo()").unwrap_err();
         assert!(
             err.message.contains(tag),

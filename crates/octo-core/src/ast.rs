@@ -1,6 +1,6 @@
 use crate::completeness::IncompleteCode;
 use crate::ids::{AstNodeId, FileId, LanguageId};
-use crate::span::{ByteSpan, OriginSpan};
+use crate::span::{ByteSpan, ExpansionTable, OriginSpan, SpanMap};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::Arc;
@@ -37,6 +37,11 @@ pub enum ContainerKind {
     AsTarget,
     ListSplat,
     DictSplat,
+    DeclPointer,
+    DeclArray,
+    DeclFn,
+    DeclParen,
+    StructField,
     Other,
 }
 
@@ -55,6 +60,7 @@ pub enum JumpKind {
 pub enum LoopKind {
     For,
     While,
+    DoWhile,
 }
 
 /// Typed conditional / comprehension clause discriminator.
@@ -64,6 +70,8 @@ pub enum ClauseKind {
     Elif,
     ForIn,
     IfFilter,
+    Case,
+    Default,
 }
 
 /// Compact typed subtype/role discriminator replacing raw `u16` magic constants on [`AstNode`].
@@ -108,6 +116,13 @@ pub enum AstNodeKind {
     If,
     Else,
     Loop,
+    Switch,
+    Case,
+    Label,
+    Goto,
+    Cast,
+    Declaration,
+    PreprocDirective,
     Try,
     Except,
     Finally,
@@ -200,6 +215,10 @@ pub struct NormalizedAst {
     pub nodes: Vec<AstNode>,
     pub children: Vec<AstNodeId>,
     pub root: AstNodeId,
+    /// Optional binary-searchable span mapping for bounded preprocessed views (C/C++).
+    pub span_map: Option<Arc<SpanMap>>,
+    /// Optional macro expansion provenance table referenced by [`OriginSpan::expansion`].
+    pub expansions: Option<Arc<ExpansionTable>>,
 }
 
 impl NormalizedAst {
@@ -214,6 +233,8 @@ impl NormalizedAst {
             nodes: vec![root_node],
             children: Vec::new(),
             root: AstNodeId(0),
+            span_map: None,
+            expansions: None,
         }
     }
 
@@ -254,10 +275,21 @@ impl NormalizedAst {
         self.slice(self.node(id).op_span)
     }
 
-    /// Returns the direct `OriginSpan` for `id`.
+    /// Resolves any byte span in `self.text` back to its original [`OriginSpan`].
+    ///
+    /// Zero overhead identity mapping when `self.span_map` is `None` (Python/Go/original views).
+    #[inline]
+    pub fn resolve_origin(&self, span: ByteSpan) -> OriginSpan {
+        match &self.span_map {
+            Some(map) => map.resolve_span(span, self.file),
+            None => OriginSpan::direct(self.file, span),
+        }
+    }
+
+    /// Returns the original [`OriginSpan`] for `id`.
     #[inline]
     pub fn origin_span(&self, id: AstNodeId) -> OriginSpan {
-        OriginSpan::direct(self.file, self.node(id).span)
+        self.resolve_origin(self.node(id).span)
     }
 
     /// Returns the number of nodes in the arena.

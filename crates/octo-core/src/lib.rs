@@ -22,8 +22,8 @@ pub use ids::{
 };
 pub use ir::{
     BasicBlock, CallTarget, EdgeKind, FileCfgs, FileSymbols, FocusTarget, FunctionCfg, IlInstr,
-    IlInstrKind, Lval, LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator,
-    VarBase,
+    IlInstrKind, IndirectSinkHint, Lval, LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo,
+    SymbolInfo, Terminator, VarBase,
 };
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,
@@ -38,4 +38,7 @@ pub use report::{
 pub use rule::{
     ExactnessDefaults, RuleConfigError, RuleConfigErrorCode, RuleMode, Severity, TaintClauseKind,
 };
-pub use span::{ByteSpan, LineIndex, OriginSpan, YamlLocation};
+pub use span::{
+    ByteSpan, ExpansionEntry, ExpansionTable, LineIndex, OriginSpan, SpanMap, SpanMapEntry,
+    YamlLocation,
+};
