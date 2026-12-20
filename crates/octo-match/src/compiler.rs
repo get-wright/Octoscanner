@@ -42,7 +42,7 @@ pub struct CompiledRuleMeta {
 pub struct CompiledRuleSet {
     meta: Vec<CompiledRuleMeta>,
     active_languages: Vec<LanguageId>,
-    #[cfg(test)]
+    #[cfg(feature = "naive-reference")]
     compiled_rules: Vec<CompiledRule>,
     plan: CompiledPlan,
 }
@@ -63,7 +63,7 @@ impl CompiledRuleSet {
         &self.active_languages
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "naive-reference")]
     pub(crate) fn compiled_rules(&self) -> &[CompiledRule] {
         &self.compiled_rules
     }
@@ -281,12 +281,12 @@ pub fn compile_rules(
         return Err(errors);
     }
 
-    let plan = CompiledPlan::build(&meta, &compiled_rules);
+    let plan = CompiledPlan::build(&compiled_rules);
 
     Ok(CompiledRuleSet {
         meta,
         active_languages: lang_set.into_iter().collect(),
-        #[cfg(test)]
+        #[cfg(feature = "naive-reference")]
         compiled_rules,
         plan,
     })

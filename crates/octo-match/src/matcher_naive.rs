@@ -732,6 +732,17 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
 ///
 /// Pure, thread-safe, and free of global state. Enforces `limits.max_states` per `(file, rule)`
 /// and emits `IncompleteCode::MatchStateBudgetExceeded` (**Analysis degradation**) on exhaustion.
+/// Naive verified reference matcher exposed strictly behind the `naive-reference` feature
+/// for dual-implementation differential testing.
+pub fn match_file_naive(
+    rules: &CompiledRuleSet,
+    ast: &NormalizedAst,
+    file_id: FileId,
+    limits: &MatchLimits,
+) -> FileMatchOutput {
+    match_file_naive_with_control(rules, ast, file_id, limits, None, None)
+}
+
 pub(crate) fn match_file_naive_with_control(
     rules: &CompiledRuleSet,
     ast: &NormalizedAst,

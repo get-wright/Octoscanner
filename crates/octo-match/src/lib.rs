@@ -2,10 +2,8 @@
 
 mod compiled_plan;
 mod compiler;
-#[cfg(test)]
-mod differential_tests;
 mod matcher;
-#[cfg(test)]
+#[cfg(feature = "naive-reference")]
 mod matcher_naive;
 mod matcher_opt;
 mod yaml_util;
@@ -16,3 +14,5 @@ pub use compiler::{
 pub use matcher::{
     FileMatchOutput, MatchLimits, StructuralMatch, match_file, match_file_with_control,
 };
+#[cfg(feature = "naive-reference")]
+pub use matcher_naive::match_file_naive;

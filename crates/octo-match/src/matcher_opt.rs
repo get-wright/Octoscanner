@@ -1,6 +1,7 @@
 use crate::compiled_plan::{
-    AST_KIND_COUNT, CalleeBucket, CompiledFormulaPlan, CompiledPattern, CompiledPlan,
-    CompiledRulePlan, DispatchSpec, PatternId, PatternRef, TokenBits, ast_kind_index,
+    AST_KIND_COUNT, CallBucketId, CallBucketPlan, CallTrieNode, CompiledFormulaPlan,
+    CompiledPattern, CompiledPlan, CompiledRulePlan, DispatchSpec, PatternId, PatternRef,
+    TokenBitSet, ast_kind_index,
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
@@ -70,19 +71,72 @@ impl SlotScratch {
     }
 }
 
-/// Single-pass per-file conservative prefilter and discrimination dispatch index.
+/// Per-callee indexed Call entries supporting O(1) keyword-bitmask discrimination trie lookup.
+struct CallBucketIndex {
+    all: Vec<AstNodeId>,
+    by_kw: Vec<Vec<(AstNodeId, u64)>>,
+}
+
+impl CallBucketIndex {
+    fn new(plan: &CallBucketPlan) -> Self {
+        let tracked_kws = plan.kw_slot_count.min(64);
+        Self {
+            all: Vec::new(),
+            by_kw: vec![Vec::new(); tracked_kws],
+        }
+    }
+
+    #[inline]
+    fn record_call(
+        &mut self,
+        ast: &NormalizedAst,
+        compiled_plan: &CompiledPlan,
+        bucket_plan: &CallBucketPlan,
+        call_id: AstNodeId,
+        args: &[AstNodeId],
+    ) {
+        if bucket_plan.has_no_kw_pattern {
+            self.all.push(call_id);
+        }
+        if bucket_plan.kw_to_slot.is_empty() {
+            return;
+        }
+        let mut kw_mask = 0u64;
+        for &arg in args {
+            if ast.node(arg).kind == AstNodeKind::KeywordArg
+                && let Some(&kname) = ast.child_ids(arg).first()
+                && ast.node(kname).kind == AstNodeKind::Identifier
+                && let Some(tok) = compiled_plan.token_id(ast.node_text(kname))
+                && let Some(&slot) = bucket_plan.kw_to_slot.get(&tok)
+                && slot < 64
+            {
+                kw_mask |= 1u64 << (slot as usize);
+            }
+        }
+        let mut bits = kw_mask;
+        while bits != 0 {
+            let slot = bits.trailing_zeros() as usize;
+            self.by_kw[slot].push((call_id, kw_mask));
+            bits &= bits - 1;
+        }
+    }
+}
+
+/// Single-pass per-file conservative prefilter and discrimination trie index.
 struct FileIndex {
     present_kinds: u64,
-    present_tokens: TokenBits,
-    calls_by_qualified: Vec<Vec<AstNodeId>>,
-    calls_by_attr: Vec<Vec<AstNodeId>>,
-    calls_by_ident: Vec<Vec<AstNodeId>>,
-    all_calls: Vec<AstNodeId>,
+    present_tokens: TokenBitSet,
+    call_buckets: Vec<CallBucketIndex>,
     by_kind: Vec<Vec<AstNodeId>>,
     all_matchable: Vec<AstNodeId>,
     blocks: Vec<AstNodeId>,
     cancelled: bool,
     timed_out: bool,
+}
+
+#[inline]
+fn is_call_node(kind: AstNodeKind) -> bool {
+    kind == AstNodeKind::Call
 }
 
 impl FileIndex {
@@ -93,11 +147,9 @@ impl FileIndex {
         cancel: Option<&AtomicBool>,
     ) -> Self {
         let mut present_kinds = 0u64;
-        let mut present_tokens = TokenBits::new(plan.token_words);
-        let mut calls_by_qualified = vec![Vec::new(); plan.qualified_callees.len()];
-        let mut calls_by_attr = vec![Vec::new(); plan.attr_callees.len()];
-        let mut calls_by_ident = vec![Vec::new(); plan.ident_callees.len()];
-        let mut all_calls = Vec::new();
+        let mut present_tokens = TokenBitSet::new(plan.token_words);
+        let mut call_buckets: Vec<CallBucketIndex> =
+            plan.call_buckets.iter().map(CallBucketIndex::new).collect();
         let mut by_kind = vec![Vec::new(); plan.num_kind_buckets];
         let mut all_matchable = Vec::new();
         let mut blocks = Vec::new();
@@ -106,7 +158,6 @@ impl FileIndex {
 
         let track_tokens = !plan.token_map.is_empty();
         let needs_calls = plan.needs_any_call_index;
-        let needs_all_calls = plan.needs_all_calls;
         let needs_all_matchable = plan.needs_all_matchable;
         let needs_blocks = plan.needs_blocks;
         let needs_kinds = plan.needs_any_kind_index;
@@ -148,20 +199,29 @@ impl FileIndex {
                 }
             }
 
-            if needs_calls && kind == AstNodeKind::Call {
-                if needs_all_calls {
-                    all_calls.push(id);
-                }
+            if needs_calls && is_call_node(kind) {
                 let kids = ast.child_ids(id);
+                let args = kids.get(1..).unwrap_or(&[]);
+                if let Some(any_b) = plan.any_call_bucket {
+                    let b = any_b.0 as usize;
+                    call_buckets[b].record_call(ast, plan, &plan.call_buckets[b], id, args);
+                }
                 if let Some(&callee_id) = kids.first() {
                     let cnode = ast.node(callee_id);
                     match cnode.kind {
                         AstNodeKind::Identifier => {
                             if !plan.ident_callees.is_empty()
                                 && let Some(tok) = plan.token_id(ast.slice(cnode.span))
-                                && let Some(&b) = plan.ident_callees.get(&tok)
+                                && let Some(&bid) = plan.ident_callees.get(&tok)
                             {
-                                calls_by_ident[b as usize].push(id);
+                                let b = bid.0 as usize;
+                                call_buckets[b].record_call(
+                                    ast,
+                                    plan,
+                                    &plan.call_buckets[b],
+                                    id,
+                                    args,
+                                );
                             }
                         }
                         AstNodeKind::Attribute => {
@@ -172,19 +232,33 @@ impl FileIndex {
                                     && let Some(attr_tok) = plan.token_id(ast.slice(attr_node.span))
                                 {
                                     if !plan.attr_callees.is_empty()
-                                        && let Some(&b) = plan.attr_callees.get(&attr_tok)
+                                        && let Some(&bid) = plan.attr_callees.get(&attr_tok)
                                     {
-                                        calls_by_attr[b as usize].push(id);
+                                        let b = bid.0 as usize;
+                                        call_buckets[b].record_call(
+                                            ast,
+                                            plan,
+                                            &plan.call_buckets[b],
+                                            id,
+                                            args,
+                                        );
                                     }
                                     if !plan.qualified_callees.is_empty() {
                                         let obj_node = ast.node(ak[0]);
                                         if obj_node.kind == AstNodeKind::Identifier
                                             && let Some(obj_tok) =
                                                 plan.token_id(ast.slice(obj_node.span))
-                                            && let Some(&b) =
+                                            && let Some(&bid) =
                                                 plan.qualified_callees.get(&(obj_tok, attr_tok))
                                         {
-                                            calls_by_qualified[b as usize].push(id);
+                                            let b = bid.0 as usize;
+                                            call_buckets[b].record_call(
+                                                ast,
+                                                plan,
+                                                &plan.call_buckets[b],
+                                                id,
+                                                args,
+                                            );
                                         }
                                     }
                                 }
@@ -205,16 +279,18 @@ impl FileIndex {
         Self {
             present_kinds,
             present_tokens,
-            calls_by_qualified,
-            calls_by_attr,
-            calls_by_ident,
-            all_calls,
+            call_buckets,
             by_kind,
             all_matchable,
             blocks,
             cancelled,
             timed_out,
         }
+    }
+
+    #[inline]
+    fn call_bucket(&self, id: CallBucketId) -> &CallBucketIndex {
+        &self.call_buckets[id.0 as usize]
     }
 }
 
@@ -566,7 +642,7 @@ impl<'a> OptRuleMatcher<'a> {
             if self.aborted() {
                 // Do not poison cross-rule cache with truncated results.
                 return computed
-                    .into_iter()
+                    .iter()
                     .map(|ch| remap_cached_hit(ch, &pref.slot_map, target_slots))
                     .collect();
             }
@@ -578,9 +654,113 @@ impl<'a> OptRuleMatcher<'a> {
         let cached = self.pattern_cache[p_idx].as_ref().expect("populated above");
         let mut out = Vec::with_capacity(cached.len());
         for ch in cached {
-            out.push(remap_cached_hit_ref(ch, &pref.slot_map, target_slots));
+            out.push(remap_cached_hit(ch, &pref.slot_map, target_slots));
         }
         out
+    }
+
+    fn try_candidate(
+        &mut self,
+        pat: &CompiledPattern,
+        pat_target: AstNodeId,
+        src_id: AstNodeId,
+        hits: &mut Vec<CachedPatternHit>,
+    ) {
+        let src_span = self.ast.node(src_id).span;
+        let mark = self.scratch.mark();
+        self.match_node(pat, pat_target, src_id, &mut |this| {
+            hits.push(CachedPatternHit {
+                node: src_id,
+                span: src_span,
+                slots: this.scratch.snapshot(),
+            });
+        });
+        self.scratch.rollback_to(mark);
+    }
+
+    fn match_call_candidates(
+        &mut self,
+        pat: &CompiledPattern,
+        pat_target: AstNodeId,
+        trie_node: &CallTrieNode,
+        min_args: usize,
+        has_arg_ellipsis: bool,
+        hits: &mut Vec<CachedPatternHit>,
+    ) {
+        let bucket_idx = self.index.call_bucket(trie_node.bucket);
+        let check_arity = |this: &Self, call_id: AstNodeId| -> bool {
+            let sk = this.ast.child_ids(call_id);
+            if sk.is_empty() {
+                return false;
+            }
+            let arg_count = sk.len() - 1;
+            arg_count >= min_args && (has_arg_ellipsis || arg_count == min_args)
+        };
+
+        if trie_node.kw_slots.is_empty() {
+            for &src_id in &bucket_idx.all {
+                if !self.tick() {
+                    break;
+                }
+                if !check_arity(self, src_id) {
+                    continue;
+                }
+                self.try_candidate(pat, pat_target, src_id, hits);
+                if self.aborted() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        if !trie_node.overflow_kw_tokens.is_empty() {
+            for &src_id in &bucket_idx.all {
+                if !self.tick() {
+                    break;
+                }
+                if !check_arity(self, src_id) {
+                    continue;
+                }
+                let args = &self.ast.child_ids(src_id)[1..];
+                if !call_has_exact_keywords(
+                    self.ast,
+                    self.plan,
+                    args,
+                    &trie_node.overflow_kw_tokens,
+                ) {
+                    continue;
+                }
+                self.try_candidate(pat, pat_target, src_id, hits);
+                if self.aborted() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        // Shared keyword trie dispatch: pick the smallest tracked keyword list and check
+        // all remaining required keywords via a single bitwise AND.
+        let Some(best_list) = trie_node
+            .kw_slots
+            .iter()
+            .filter_map(|&s| bucket_idx.by_kw.get(s as usize))
+            .min_by_key(|list| list.len())
+        else {
+            return;
+        };
+        let req_mask = trie_node.kw_mask;
+        for &(src_id, call_kw_mask) in best_list {
+            if !self.tick() {
+                break;
+            }
+            if (call_kw_mask & req_mask) != req_mask || !check_arity(self, src_id) {
+                continue;
+            }
+            self.try_candidate(pat, pat_target, src_id, hits);
+            if self.aborted() {
+                break;
+            }
+        }
     }
 
     fn match_compiled_pattern(&mut self, pid: PatternId) -> Vec<CachedPatternHit> {
@@ -592,154 +772,113 @@ impl<'a> OptRuleMatcher<'a> {
         let mut hits = Vec::new();
         self.scratch.reset(pat.slot_count as usize);
 
-        if let Some(pat_target) = pat.single_target {
-            let (candidates, min_args, has_arg_ellipsis, req_keywords, root_ident, root_op) =
-                match &pat.dispatch {
-                    DispatchSpec::SingleNode {
-                        root_kind,
-                        kind_bucket,
-                        callee,
-                        min_args,
-                        has_arg_ellipsis,
-                        required_keywords,
-                        root_ident,
-                        root_op,
-                    } => {
-                        let cands: &[AstNodeId] = match (*root_kind, *callee, *kind_bucket) {
-                            (None, _, _) => &self.index.all_matchable,
-                            (Some(AstNodeKind::Call), Some(CalleeBucket::Qualified(b)), _) => {
-                                &self.index.calls_by_qualified[b as usize]
-                            }
-                            (Some(AstNodeKind::Call), Some(CalleeBucket::Attr(b)), _) => {
-                                &self.index.calls_by_attr[b as usize]
-                            }
-                            (Some(AstNodeKind::Call), Some(CalleeBucket::Ident(b)), _) => {
-                                &self.index.calls_by_ident[b as usize]
-                            }
-                            (Some(AstNodeKind::Call), Some(CalleeBucket::Any), _) => {
-                                &self.index.all_calls
-                            }
-                            (Some(_), _, Some(b)) => &self.index.by_kind[b as usize],
-                            _ => &[],
-                        };
-                        (
-                            cands,
-                            *min_args,
-                            *has_arg_ellipsis,
-                            required_keywords.as_slice(),
-                            *root_ident,
-                            root_op.as_deref(),
-                        )
+        match &pat.dispatch {
+            DispatchSpec::Call {
+                trie_node,
+                min_args,
+                has_arg_ellipsis,
+            } => {
+                let pat_target = pat.single_target.expect("Call dispatch has single target");
+                let node = &self.plan.call_trie[trie_node.0 as usize];
+                self.match_call_candidates(
+                    pat,
+                    pat_target,
+                    node,
+                    *min_args,
+                    *has_arg_ellipsis,
+                    &mut hits,
+                );
+            }
+            DispatchSpec::Node {
+                kind_bucket,
+                root_ident,
+                root_op,
+            } => {
+                let pat_target = pat.single_target.expect("Node dispatch has single target");
+                let candidates = &self.index.by_kind[*kind_bucket as usize];
+                for &src_id in candidates {
+                    if !self.tick() {
+                        break;
                     }
-                    DispatchSpec::MultiStmt { .. } => unreachable!(),
-                };
+                    if let Some(req_tok) = *root_ident
+                        && self.plan.token_id(self.ast.node_text(src_id)) != Some(req_tok)
+                    {
+                        continue;
+                    }
+                    if let Some(op) = root_op.as_deref()
+                        && self.ast.op_text(src_id) != op
+                    {
+                        continue;
+                    }
+                    self.try_candidate(pat, pat_target, src_id, &mut hits);
+                    if self.aborted() {
+                        break;
+                    }
+                }
+            }
+            DispatchSpec::AnyMatchable => {
+                let pat_target = pat
+                    .single_target
+                    .expect("AnyMatchable dispatch has single target");
+                for &src_id in &self.index.all_matchable {
+                    if !self.tick() {
+                        break;
+                    }
+                    self.try_candidate(pat, pat_target, src_id, &mut hits);
+                    if self.aborted() {
+                        break;
+                    }
+                }
+            }
+            DispatchSpec::MultiStmt { first_stmt_kind } => {
+                let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+                let mut seen_out: FxHashSet<(u32, SlotEnv)> = FxHashSet::default();
+                let root_children = &pat.root_children;
 
-            for &src_id in candidates {
-                if !self.tick() {
-                    break;
-                }
-                // Fast pre-checks from discrimination dispatch metadata before node verification.
-                if let Some(req_tok) = root_ident
-                    && self.plan.token_id(self.ast.node_text(src_id)) != Some(req_tok)
-                {
-                    continue;
-                }
-                if let Some(op) = root_op
-                    && self.ast.op_text(src_id) != op
-                {
-                    continue;
-                }
-                if !req_keywords.is_empty() || min_args > 0 || !has_arg_ellipsis {
-                    let snode = self.ast.node(src_id);
-                    if snode.kind == AstNodeKind::Call {
-                        let sk = self.ast.child_ids(src_id);
-                        if sk.is_empty() {
-                            continue;
+                'blocks: for &block_id in &self.index.blocks {
+                    if !self.tick() {
+                        break;
+                    }
+                    let src_stmts = self.ast.child_ids(block_id);
+                    for start_si in 0..src_stmts.len() {
+                        if self.aborted() {
+                            break 'blocks;
                         }
-                        let arg_count = sk.len() - 1;
-                        if arg_count < min_args || (!has_arg_ellipsis && arg_count != min_args) {
-                            continue;
-                        }
-                        if !req_keywords.is_empty()
-                            && !call_has_required_keywords(
-                                self.ast,
-                                self.plan,
-                                &sk[1..],
-                                req_keywords,
-                            )
+                        let first_src = src_stmts[start_si];
+                        if let Some(req_kind) = *first_stmt_kind
+                            && self.ast.node(first_src).kind != req_kind
                         {
                             continue;
                         }
-                    }
-                }
-
-                let src_span = self.ast.node(src_id).span;
-                let mark = self.scratch.mark();
-                self.match_node(pat, pat_target, src_id, &mut |this| {
-                    hits.push(CachedPatternHit {
-                        node: src_id,
-                        span: src_span,
-                        slots: this.scratch.snapshot(),
-                    });
-                });
-                self.scratch.rollback_to(mark);
-                if self.aborted() {
-                    break;
-                }
-            }
-        } else {
-            let first_stmt_kind = match &pat.dispatch {
-                DispatchSpec::MultiStmt { first_stmt_kind } => *first_stmt_kind,
-                DispatchSpec::SingleNode { .. } => None,
-            };
-            let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
-            let mut seen_out: FxHashSet<(u32, SlotEnv)> = FxHashSet::default();
-            let root_children = &pat.root_children;
-
-            'blocks: for &block_id in &self.index.blocks {
-                if !self.tick() {
-                    break;
-                }
-                let src_stmts = self.ast.child_ids(block_id);
-                for start_si in 0..src_stmts.len() {
-                    if self.aborted() {
-                        break 'blocks;
-                    }
-                    let first_src = src_stmts[start_si];
-                    if let Some(req_kind) = first_stmt_kind {
-                        let sk = self.ast.node(first_src).kind;
-                        if sk != req_kind {
-                            continue;
+                        let start_byte = self.ast.node(first_src).span.start;
+                        stmt_memo.clear();
+                        seen_out.clear();
+                        let mark = self.scratch.mark();
+                        self.match_stmt_sequence(
+                            pat,
+                            root_children,
+                            0,
+                            block_id,
+                            src_stmts,
+                            start_si,
+                            None,
+                            false,
+                            &mut stmt_memo,
+                            &mut |this, end_byte| {
+                                let snap = this.scratch.snapshot();
+                                if seen_out.insert((end_byte, snap.clone())) {
+                                    hits.push(CachedPatternHit {
+                                        node: first_src,
+                                        span: ByteSpan::new(start_byte, end_byte),
+                                        slots: snap,
+                                    });
+                                }
+                            },
+                        );
+                        self.scratch.rollback_to(mark);
+                        if self.aborted() {
+                            break 'blocks;
                         }
-                    }
-                    let start_byte = self.ast.node(first_src).span.start;
-                    stmt_memo.clear();
-                    seen_out.clear();
-                    let mark = self.scratch.mark();
-                    self.match_stmt_sequence(
-                        pat,
-                        root_children,
-                        0,
-                        block_id,
-                        src_stmts,
-                        start_si,
-                        None,
-                        false,
-                        &mut stmt_memo,
-                        &mut |this, end_byte| {
-                            let snap = this.scratch.snapshot();
-                            if seen_out.insert((end_byte, snap.clone())) {
-                                hits.push(CachedPatternHit {
-                                    node: first_src,
-                                    span: ByteSpan::new(start_byte, end_byte),
-                                    slots: snap,
-                                });
-                            }
-                        },
-                    );
-                    self.scratch.rollback_to(mark);
-                    if self.aborted() {
-                        break 'blocks;
                     }
                 }
             }
@@ -1182,8 +1321,8 @@ impl<'a> OptRuleMatcher<'a> {
     }
 }
 
-#[inline]
-fn call_has_required_keywords(
+/// Overflow-only fallback when a single callee bucket tracks > 64 distinct required keywords.
+fn call_has_exact_keywords(
     ast: &NormalizedAst,
     plan: &CompiledPlan,
     args: &[AstNodeId],
@@ -1191,14 +1330,12 @@ fn call_has_required_keywords(
 ) -> bool {
     'req: for &req_tok in required {
         for &arg in args {
-            if ast.node(arg).kind == AstNodeKind::KeywordArg {
-                let kk = ast.child_ids(arg);
-                if let Some(&kname) = kk.first()
-                    && ast.node(kname).kind == AstNodeKind::Identifier
-                    && plan.token_id(ast.node_text(kname)) == Some(req_tok)
-                {
-                    continue 'req;
-                }
+            if ast.node(arg).kind == AstNodeKind::KeywordArg
+                && let Some(&kname) = ast.child_ids(arg).first()
+                && ast.node(kname).kind == AstNodeKind::Identifier
+                && plan.token_id(ast.node_text(kname)) == Some(req_tok)
+            {
+                continue 'req;
             }
         }
         return false;
@@ -1233,23 +1370,7 @@ fn remap_hit(h: MatchHit, remap: &[u16], target_slots: usize) -> MatchHit {
 }
 
 #[inline]
-fn remap_cached_hit(ch: CachedPatternHit, remap: &[u16], target_slots: usize) -> MatchHit {
-    let mut slots = vec![None; target_slots];
-    for (src_i, &dst_i) in remap.iter().enumerate() {
-        if let Some(Some(nid)) = ch.slots.get(src_i) {
-            slots[dst_i as usize] = Some(*nid);
-        }
-    }
-    MatchHit {
-        node: ch.node,
-        span: ch.span,
-        focus: None,
-        slots: slots.into_boxed_slice(),
-    }
-}
-
-#[inline]
-fn remap_cached_hit_ref(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -> MatchHit {
+fn remap_cached_hit(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -> MatchHit {
     let mut slots = vec![None; target_slots];
     for (src_i, &dst_i) in remap.iter().enumerate() {
         if let Some(Some(nid)) = ch.slots.get(src_i) {

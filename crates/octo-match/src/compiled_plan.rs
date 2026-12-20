@@ -1,4 +1,4 @@
-use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleMeta};
+use crate::compiler::{CompiledFormula, CompiledRule, CompiledTaintClause};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, HoleKind, LanguageId, NormalizedAst, ParsedPattern,
     PatternHoleKind, TaintClauseKind,
@@ -58,89 +58,79 @@ pub(crate) enum CompiledRulePlan {
     },
 }
 
-/// Conservative callee discrimination key for `Call` patterns.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CalleeBucket {
-    /// `obj.attr(...)` where both `obj` and `attr` are concrete identifiers.
-    Qualified(u16),
-    /// `<expr>.attr(...)` where `attr` is a concrete identifier.
-    Attr(u16),
-    /// `ident(...)` where `ident` is a concrete identifier.
-    Ident(u16),
-    /// Arbitrary callee (e.g., `$FN(...)` or `get_fn()(...)`).
-    Any,
+/// Dense identifier for a callee bucket inside the shared Call discrimination trie.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct CallBucketId(pub(crate) u16);
+
+/// Dense identifier for a shared node inside the root/callee/keyword discrimination trie.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct CallTrieNodeId(pub(crate) u32);
+
+/// Shared discrimination trie node grouping Call patterns by `(CalleeBucket, required_keywords)`.
+#[derive(Clone, Debug)]
+pub(crate) struct CallTrieNode {
+    pub(crate) bucket: CallBucketId,
+    /// Sorted tracked keyword slot IDs along the trie path from bucket root to this node.
+    pub(crate) kw_slots: Vec<u16>,
+    /// Bitmask of `kw_slots` when all tracked keywords in this bucket fit in `u64`.
+    pub(crate) kw_mask: u64,
+    /// Exact keyword token IDs used only if a single callee bucket exceeds 64 distinct keywords.
+    pub(crate) overflow_kw_tokens: Vec<u32>,
+    /// Child trie transitions keyed by next tracked keyword slot ID.
+    pub(crate) children: Vec<(u16, CallTrieNodeId)>,
 }
 
-/// Conservative single-node dispatch key for root/callee/keyword index lookup.
+/// Per-callee metadata inside the shared Call discrimination trie.
+#[derive(Clone, Debug)]
+pub(crate) struct CallBucketPlan {
+    pub(crate) root_trie_node: CallTrieNodeId,
+    pub(crate) has_no_kw_pattern: bool,
+    pub(crate) kw_to_slot: FxHashMap<u32, u16>,
+    pub(crate) kw_slot_count: usize,
+    pub(crate) has_kw_overflow: bool,
+}
+
+/// Cleanly separated dispatch metadata per compiled pattern shape.
 #[derive(Clone, Debug)]
 pub(crate) enum DispatchSpec {
-    SingleNode {
-        root_kind: Option<AstNodeKind>,
-        kind_bucket: Option<u16>,
-        callee: Option<CalleeBucket>,
+    Call {
+        trie_node: CallTrieNodeId,
         min_args: usize,
         has_arg_ellipsis: bool,
-        required_keywords: Vec<u32>,
+    },
+    Node {
+        kind_bucket: u16,
         root_ident: Option<u32>,
         root_op: Option<String>,
     },
+    AnyMatchable,
     MultiStmt {
         first_stmt_kind: Option<AstNodeKind>,
     },
 }
 
-/// Compact bitset stored inline when the compiled rule set references ≤ 64 distinct mandatory tokens.
+/// Shared compact bitset stored inline for ≤ 64 tokens and on the heap otherwise.
 #[derive(Clone, Debug)]
-pub(crate) enum TokenMask {
+pub(crate) enum TokenBitSet {
     Inline(u64),
     Heap(Vec<u64>),
 }
 
-impl TokenMask {
-    fn from_ids(ids: &[u32], word_count: usize) -> Self {
-        if word_count <= 1 {
-            let mut bits = 0u64;
-            for &id in ids {
-                bits |= 1u64 << (id as usize);
-            }
-            Self::Inline(bits)
-        } else {
-            let mut words = vec![0u64; word_count];
-            for &id in ids {
-                let w = (id as usize) / 64;
-                let b = (id as usize) % 64;
-                words[w] |= 1u64 << b;
-            }
-            Self::Heap(words)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_subset_of(&self, present: &TokenBits) -> bool {
-        match (self, present) {
-            (Self::Inline(req), TokenBits::Inline(have)) => (req & have) == *req,
-            (Self::Heap(req), TokenBits::Heap(have)) => {
-                req.iter().zip(have.iter()).all(|(&r, &h)| (r & h) == r)
-            }
-            _ => true,
-        }
-    }
-}
-
-/// Per-file present mandatory token bits matching [`TokenMask`] layout.
-#[derive(Clone, Debug)]
-pub(crate) enum TokenBits {
-    Inline(u64),
-    Heap(Vec<u64>),
-}
-
-impl TokenBits {
+impl TokenBitSet {
     pub(crate) fn new(word_count: usize) -> Self {
         if word_count <= 1 {
             Self::Inline(0)
         } else {
             Self::Heap(vec![0u64; word_count])
         }
+    }
+
+    pub(crate) fn from_ids(ids: &[u32], word_count: usize) -> Self {
+        let mut bits = Self::new(word_count);
+        for &id in ids {
+            bits.set(id);
+        }
+        bits
     }
 
     #[inline]
@@ -152,6 +142,17 @@ impl TokenBits {
                 let b = (token_id as usize) % 64;
                 words[w] |= 1u64 << b;
             }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_subset_of(&self, superset: &Self) -> bool {
+        match (self, superset) {
+            (Self::Inline(req), Self::Inline(have)) => (req & have) == *req,
+            (Self::Heap(req), Self::Heap(have)) => {
+                req.iter().zip(have.iter()).all(|(&r, &h)| (r & h) == r)
+            }
+            _ => true,
         }
     }
 }
@@ -166,14 +167,10 @@ pub(crate) struct CompiledPattern {
     pub(crate) root_children: Vec<AstNodeId>,
     /// Unwrapped single-node pattern target when `root_children.len() == 1`.
     pub(crate) single_target: Option<AstNodeId>,
-    /// For multi-statement patterns: `trailing_all_ellipsis[i]` is true iff all statements in
-    /// `root_children[i..]` are `HoleKind::StatementEllipsis`.
-    #[allow(dead_code)]
-    pub(crate) trailing_all_ellipsis: Vec<bool>,
     /// Conservative bitmask of required `AstNodeKind`s outside holes (excluding `Module`/`ExprStmt`).
     pub(crate) required_kinds: u64,
     /// Conservative bitset of required identifier tokens outside holes.
-    pub(crate) required_tokens: TokenMask,
+    pub(crate) required_tokens: TokenBitSet,
     /// Root/callee/keyword discrimination dispatch metadata.
     pub(crate) dispatch: DispatchSpec,
 }
@@ -207,12 +204,14 @@ pub(crate) struct CompiledPlan {
     pub(crate) rules: Vec<CompiledRulePlan>,
     pub(crate) token_map: FxHashMap<String, u32>,
     pub(crate) token_words: usize,
-    pub(crate) qualified_callees: FxHashMap<(u32, u32), u16>,
-    pub(crate) attr_callees: FxHashMap<u32, u16>,
-    pub(crate) ident_callees: FxHashMap<u32, u16>,
+    pub(crate) qualified_callees: FxHashMap<(u32, u32), CallBucketId>,
+    pub(crate) attr_callees: FxHashMap<u32, CallBucketId>,
+    pub(crate) ident_callees: FxHashMap<u32, CallBucketId>,
+    pub(crate) any_call_bucket: Option<CallBucketId>,
+    pub(crate) call_buckets: Vec<CallBucketPlan>,
+    pub(crate) call_trie: Vec<CallTrieNode>,
     pub(crate) kind_buckets: [Option<u16>; AST_KIND_COUNT],
     pub(crate) num_kind_buckets: usize,
-    pub(crate) needs_all_calls: bool,
     pub(crate) needs_all_matchable: bool,
     pub(crate) needs_blocks: bool,
     pub(crate) needs_any_call_index: bool,
@@ -289,13 +288,14 @@ struct PlanBuilder {
     dedup: FxHashMap<CanonicalPatternKey, PatternId>,
     pattern_token_ids: Vec<Vec<u32>>,
     token_map: FxHashMap<String, u32>,
-    token_text_by_id: Vec<String>,
-    qualified_callees: FxHashMap<(u32, u32), u16>,
-    attr_callees: FxHashMap<u32, u16>,
-    ident_callees: FxHashMap<u32, u16>,
+    qualified_callees: FxHashMap<(u32, u32), CallBucketId>,
+    attr_callees: FxHashMap<u32, CallBucketId>,
+    ident_callees: FxHashMap<u32, CallBucketId>,
+    any_call_bucket: Option<CallBucketId>,
+    call_buckets: Vec<CallBucketPlan>,
+    call_trie: Vec<CallTrieNode>,
     kind_buckets: [Option<u16>; AST_KIND_COUNT],
     num_kind_buckets: usize,
-    needs_all_calls: bool,
     needs_all_matchable: bool,
     needs_blocks: bool,
 }
@@ -307,13 +307,14 @@ impl PlanBuilder {
             dedup: FxHashMap::default(),
             pattern_token_ids: Vec::new(),
             token_map: FxHashMap::default(),
-            token_text_by_id: Vec::new(),
             qualified_callees: FxHashMap::default(),
             attr_callees: FxHashMap::default(),
             ident_callees: FxHashMap::default(),
+            any_call_bucket: None,
+            call_buckets: Vec::new(),
+            call_trie: Vec::new(),
             kind_buckets: [None; AST_KIND_COUNT],
             num_kind_buckets: 0,
-            needs_all_calls: false,
             needs_all_matchable: false,
             needs_blocks: false,
         }
@@ -323,25 +324,144 @@ impl PlanBuilder {
         if let Some(&id) = self.token_map.get(text) {
             return id;
         }
-        let id = self.token_text_by_id.len() as u32;
-        self.token_text_by_id.push(text.to_string());
+        let id = self.token_map.len() as u32;
         self.token_map.insert(text.to_string(), id);
         id
     }
 
-    fn intern_qualified_callee(&mut self, obj: u32, attr: u32) -> u16 {
-        let next = self.qualified_callees.len() as u16;
-        *self.qualified_callees.entry((obj, attr)).or_insert(next)
+    fn alloc_call_bucket(&mut self) -> CallBucketId {
+        let bucket = CallBucketId(self.call_buckets.len() as u16);
+        let root_trie_node = CallTrieNodeId(self.call_trie.len() as u32);
+        self.call_trie.push(CallTrieNode {
+            bucket,
+            kw_slots: Vec::new(),
+            kw_mask: 0,
+            overflow_kw_tokens: Vec::new(),
+            children: Vec::new(),
+        });
+        self.call_buckets.push(CallBucketPlan {
+            root_trie_node,
+            has_no_kw_pattern: false,
+            kw_to_slot: FxHashMap::default(),
+            kw_slot_count: 0,
+            has_kw_overflow: false,
+        });
+        bucket
     }
 
-    fn intern_attr_callee(&mut self, attr: u32) -> u16 {
-        let next = self.attr_callees.len() as u16;
-        *self.attr_callees.entry(attr).or_insert(next)
+    fn intern_qualified_callee(&mut self, obj: u32, attr: u32) -> CallBucketId {
+        if let Some(&b) = self.qualified_callees.get(&(obj, attr)) {
+            return b;
+        }
+        let b = self.alloc_call_bucket();
+        self.qualified_callees.insert((obj, attr), b);
+        b
     }
 
-    fn intern_ident_callee(&mut self, ident: u32) -> u16 {
-        let next = self.ident_callees.len() as u16;
-        *self.ident_callees.entry(ident).or_insert(next)
+    fn intern_attr_callee(&mut self, attr: u32) -> CallBucketId {
+        if let Some(&b) = self.attr_callees.get(&attr) {
+            return b;
+        }
+        let b = self.alloc_call_bucket();
+        self.attr_callees.insert(attr, b);
+        b
+    }
+
+    fn intern_ident_callee(&mut self, ident: u32) -> CallBucketId {
+        if let Some(&b) = self.ident_callees.get(&ident) {
+            return b;
+        }
+        let b = self.alloc_call_bucket();
+        self.ident_callees.insert(ident, b);
+        b
+    }
+
+    fn intern_any_call_bucket(&mut self) -> CallBucketId {
+        if let Some(b) = self.any_call_bucket {
+            return b;
+        }
+        let b = self.alloc_call_bucket();
+        self.any_call_bucket = Some(b);
+        b
+    }
+
+    /// Inserts a sorted required-keyword path into the callee bucket's shared discrimination trie.
+    fn intern_call_trie_node(
+        &mut self,
+        bucket: CallBucketId,
+        req_kw_tokens: &[u32],
+    ) -> CallTrieNodeId {
+        let b_idx = bucket.0 as usize;
+        if req_kw_tokens.is_empty() {
+            self.call_buckets[b_idx].has_no_kw_pattern = true;
+            return self.call_buckets[b_idx].root_trie_node;
+        }
+
+        // Map each required keyword token to a dense bucket-local slot.
+        let mut kw_slots = Vec::with_capacity(req_kw_tokens.len());
+        let mut overflow = self.call_buckets[b_idx].has_kw_overflow;
+        for &tok in req_kw_tokens {
+            let slot = if let Some(&s) = self.call_buckets[b_idx].kw_to_slot.get(&tok) {
+                s
+            } else {
+                let next = self.call_buckets[b_idx].kw_slot_count;
+                if next >= 64 {
+                    overflow = true;
+                }
+                let s = next as u16;
+                self.call_buckets[b_idx].kw_slot_count = next + 1;
+                self.call_buckets[b_idx].kw_to_slot.insert(tok, s);
+                s
+            };
+            kw_slots.push(slot);
+        }
+        kw_slots.sort_unstable();
+        kw_slots.dedup();
+        if overflow {
+            self.call_buckets[b_idx].has_kw_overflow = true;
+            self.call_buckets[b_idx].has_no_kw_pattern = true;
+        }
+
+        // Walk/extend the shared discrimination trie path by sorted keyword slots.
+        let mut cur = self.call_buckets[b_idx].root_trie_node;
+        let mut path_slots = Vec::with_capacity(kw_slots.len());
+        let mut path_mask = 0u64;
+        for (i, &slot) in kw_slots.iter().enumerate() {
+            path_slots.push(slot);
+            if slot < 64 {
+                path_mask |= 1u64 << (slot as usize);
+            }
+            let existing = self.call_trie[cur.0 as usize]
+                .children
+                .iter()
+                .find(|&&(s, _)| s == slot)
+                .map(|&(_, id)| id);
+            cur = if let Some(next_id) = existing {
+                if overflow && i + 1 == kw_slots.len() {
+                    self.call_trie[next_id.0 as usize].overflow_kw_tokens = req_kw_tokens.to_vec();
+                }
+                next_id
+            } else {
+                let next_id = CallTrieNodeId(self.call_trie.len() as u32);
+                let overflow_kw_tokens = if overflow && i + 1 == kw_slots.len() {
+                    req_kw_tokens.to_vec()
+                } else {
+                    Vec::new()
+                };
+                self.call_trie.push(CallTrieNode {
+                    bucket,
+                    kw_slots: path_slots.clone(),
+                    kw_mask: path_mask,
+                    overflow_kw_tokens,
+                    children: Vec::new(),
+                });
+                self.call_trie[cur.0 as usize]
+                    .children
+                    .push((slot, next_id));
+                next_id
+            };
+        }
+        cur
     }
 
     fn intern_kind_bucket(&mut self, kind: AstNodeKind) -> u16 {
@@ -425,7 +545,7 @@ impl PlanBuilder {
         let mut req_tokens: Vec<u32> = req_tokens_set.into_iter().collect();
         req_tokens.sort_unstable();
 
-        // Build root/callee/keyword discrimination dispatch metadata.
+        // Build root/callee/keyword discrimination trie dispatch entry.
         let dispatch = if let Some(target) = single_target {
             self.build_single_dispatch(pat, target)
         } else {
@@ -440,20 +560,6 @@ impl PlanBuilder {
             DispatchSpec::MultiStmt { first_stmt_kind }
         };
 
-        // Precompute `trailing_all_ellipsis` for multi-statement memoization.
-        let mut trailing_all_ellipsis = vec![false; root_children.len() + 1];
-        trailing_all_ellipsis[root_children.len()] = true;
-        for i in (0..root_children.len()).rev() {
-            let is_stmt_ellipsis = matches!(
-                pat.ast.node(root_children[i]).kind,
-                AstNodeKind::Hole {
-                    kind: HoleKind::StatementEllipsis,
-                    ..
-                }
-            );
-            trailing_all_ellipsis[i] = is_stmt_ellipsis && trailing_all_ellipsis[i + 1];
-        }
-
         let slot_count = canon_slot_names.len() as u16;
         self.patterns.push(CompiledPattern {
             ast: pat.ast.clone(),
@@ -461,15 +567,33 @@ impl PlanBuilder {
             slot_count,
             root_children,
             single_target,
-            trailing_all_ellipsis,
             required_kinds,
-            required_tokens: TokenMask::Inline(0), // finalized after all tokens are interned
+            required_tokens: TokenBitSet::Inline(0), // finalized after all tokens are interned
             dispatch,
         });
         self.pattern_token_ids.push(req_tokens);
         self.dedup.insert(key, pid);
 
         (pid, canon_slot_names)
+    }
+
+    fn intern_pattern_list(
+        &mut self,
+        patterns: &[ParsedPattern],
+        slot_names: &mut Vec<String>,
+        slot_lookup: &mut FxHashMap<String, u16>,
+    ) -> Vec<PatternRef> {
+        let mut refs = Vec::with_capacity(patterns.len());
+        for pat in patterns {
+            let (pid, pat_slots) = self.intern_pattern(pat);
+            let slot_map = map_slots(&pat_slots, slot_names, slot_lookup);
+            refs.push(PatternRef {
+                language: pat.language,
+                pattern_id: pid,
+                slot_map,
+            });
+        }
+        refs
     }
 
     fn collect_mandatory(
@@ -500,53 +624,31 @@ impl PlanBuilder {
         let node = pat.ast.node(target);
         if matches!(node.kind, AstNodeKind::Hole { .. }) {
             self.needs_all_matchable = true;
-            return DispatchSpec::SingleNode {
-                root_kind: None,
-                kind_bucket: None,
-                callee: None,
-                min_args: 0,
-                has_arg_ellipsis: true,
-                required_keywords: Vec::new(),
-                root_ident: None,
-                root_op: None,
-            };
+            return DispatchSpec::AnyMatchable;
         }
 
         if node.kind == AstNodeKind::Call {
             let pk = pat.ast.child_ids(target);
-            let callee = if let Some(&callee_id) = pk.first() {
-                let cnode = pat.ast.node(callee_id);
-                match cnode.kind {
-                    AstNodeKind::Identifier => {
-                        let tok = self.intern_token(pat.ast.node_text(callee_id));
-                        let b = self.intern_ident_callee(tok);
-                        Some(CalleeBucket::Ident(b))
-                    }
-                    AstNodeKind::Attribute => {
-                        let ak = pat.ast.child_ids(callee_id);
-                        if ak.len() == 2 && pat.ast.node(ak[1]).kind == AstNodeKind::Identifier {
-                            let attr_tok = self.intern_token(pat.ast.node_text(ak[1]));
-                            if pat.ast.node(ak[0]).kind == AstNodeKind::Identifier {
-                                let obj_tok = self.intern_token(pat.ast.node_text(ak[0]));
-                                let b = self.intern_qualified_callee(obj_tok, attr_tok);
-                                Some(CalleeBucket::Qualified(b))
-                            } else {
-                                let b = self.intern_attr_callee(attr_tok);
-                                Some(CalleeBucket::Attr(b))
-                            }
+            let bucket = match pk.first().map(|&id| (id, pat.ast.node(id).kind)) {
+                Some((callee_id, AstNodeKind::Identifier)) => {
+                    let tok = self.intern_token(pat.ast.node_text(callee_id));
+                    self.intern_ident_callee(tok)
+                }
+                Some((callee_id, AstNodeKind::Attribute)) => {
+                    let ak = pat.ast.child_ids(callee_id);
+                    if ak.len() == 2 && pat.ast.node(ak[1]).kind == AstNodeKind::Identifier {
+                        let attr_tok = self.intern_token(pat.ast.node_text(ak[1]));
+                        if pat.ast.node(ak[0]).kind == AstNodeKind::Identifier {
+                            let obj_tok = self.intern_token(pat.ast.node_text(ak[0]));
+                            self.intern_qualified_callee(obj_tok, attr_tok)
                         } else {
-                            self.needs_all_calls = true;
-                            Some(CalleeBucket::Any)
+                            self.intern_attr_callee(attr_tok)
                         }
-                    }
-                    _ => {
-                        self.needs_all_calls = true;
-                        Some(CalleeBucket::Any)
+                    } else {
+                        self.intern_any_call_bucket()
                     }
                 }
-            } else {
-                self.needs_all_calls = true;
-                Some(CalleeBucket::Any)
+                _ => self.intern_any_call_bucket(),
             };
 
             let mut min_args = 0usize;
@@ -579,20 +681,16 @@ impl PlanBuilder {
             }
             required_keywords.sort_unstable();
             required_keywords.dedup();
+            let trie_node = self.intern_call_trie_node(bucket, &required_keywords);
 
-            return DispatchSpec::SingleNode {
-                root_kind: Some(AstNodeKind::Call),
-                kind_bucket: None,
-                callee,
+            return DispatchSpec::Call {
+                trie_node,
                 min_args,
                 has_arg_ellipsis,
-                required_keywords,
-                root_ident: None,
-                root_op: None,
             };
         }
 
-        let kind_bucket = Some(self.intern_kind_bucket(node.kind));
+        let kind_bucket = self.intern_kind_bucket(node.kind);
         let root_ident = if node.kind == AstNodeKind::Identifier {
             Some(self.intern_token(pat.ast.node_text(target)))
         } else {
@@ -610,13 +708,8 @@ impl PlanBuilder {
             None
         };
 
-        DispatchSpec::SingleNode {
-            root_kind: Some(node.kind),
+        DispatchSpec::Node {
             kind_bucket,
-            callee: None,
-            min_args: 0,
-            has_arg_ellipsis: false,
-            required_keywords: Vec::new(),
             root_ident,
             root_op,
         }
@@ -625,18 +718,9 @@ impl PlanBuilder {
     fn compile_formula(&mut self, formula: &CompiledFormula) -> (CompiledFormulaPlan, Vec<String>) {
         match formula {
             CompiledFormula::Pattern { patterns } => {
-                let mut refs = Vec::with_capacity(patterns.len());
                 let mut slot_names = Vec::new();
                 let mut slot_lookup: FxHashMap<String, u16> = FxHashMap::default();
-                for pat in patterns {
-                    let (pid, pat_slots) = self.intern_pattern(pat);
-                    let slot_map = map_slots(&pat_slots, &mut slot_names, &mut slot_lookup);
-                    refs.push(PatternRef {
-                        language: pat.language,
-                        pattern_id: pid,
-                        slot_map,
-                    });
-                }
+                let refs = self.intern_pattern_list(patterns, &mut slot_names, &mut slot_lookup);
                 (
                     CompiledFormulaPlan::Pattern {
                         slot_count: slot_names.len() as u16,
@@ -680,32 +764,20 @@ impl PlanBuilder {
 
                 let mut inside_plans = Vec::with_capacity(insides.len());
                 for inside_pats in insides {
-                    let mut refs = Vec::with_capacity(inside_pats.len());
-                    for pat in inside_pats {
-                        let (pid, pat_slots) = self.intern_pattern(pat);
-                        let slot_map = map_slots(&pat_slots, &mut slot_names, &mut slot_lookup);
-                        refs.push(PatternRef {
-                            language: pat.language,
-                            pattern_id: pid,
-                            slot_map,
-                        });
-                    }
-                    inside_plans.push(refs);
+                    inside_plans.push(self.intern_pattern_list(
+                        inside_pats,
+                        &mut slot_names,
+                        &mut slot_lookup,
+                    ));
                 }
 
                 let mut not_plans = Vec::with_capacity(nots.len());
                 for not_pats in nots {
-                    let mut refs = Vec::with_capacity(not_pats.len());
-                    for pat in not_pats {
-                        let (pid, pat_slots) = self.intern_pattern(pat);
-                        let slot_map = map_slots(&pat_slots, &mut slot_names, &mut slot_lookup);
-                        refs.push(PatternRef {
-                            language: pat.language,
-                            pattern_id: pid,
-                            slot_map,
-                        });
-                    }
-                    not_plans.push(refs);
+                    not_plans.push(self.intern_pattern_list(
+                        not_pats,
+                        &mut slot_names,
+                        &mut slot_lookup,
+                    ));
                 }
 
                 let focus_slot = focus_metavariable
@@ -726,17 +798,13 @@ impl PlanBuilder {
         }
     }
 
-    fn finish(mut self, rules: Vec<CompiledRulePlan>, _meta: &[CompiledRuleMeta]) -> CompiledPlan {
-        let num_tokens = self.token_text_by_id.len();
-        let token_words = num_tokens.div_ceil(64).max(1);
+    fn finish(mut self, rules: Vec<CompiledRulePlan>) -> CompiledPlan {
+        let token_words = self.token_map.len().div_ceil(64).max(1);
         for (pat, req_ids) in self.patterns.iter_mut().zip(self.pattern_token_ids.iter()) {
-            pat.required_tokens = TokenMask::from_ids(req_ids, token_words);
+            pat.required_tokens = TokenBitSet::from_ids(req_ids, token_words);
         }
 
-        let needs_any_call_index = self.needs_all_calls
-            || !self.qualified_callees.is_empty()
-            || !self.attr_callees.is_empty()
-            || !self.ident_callees.is_empty();
+        let needs_any_call_index = !self.call_buckets.is_empty();
         let needs_any_kind_index = self.num_kind_buckets > 0;
 
         CompiledPlan {
@@ -747,9 +815,11 @@ impl PlanBuilder {
             qualified_callees: self.qualified_callees,
             attr_callees: self.attr_callees,
             ident_callees: self.ident_callees,
+            any_call_bucket: self.any_call_bucket,
+            call_buckets: self.call_buckets,
+            call_trie: self.call_trie,
             kind_buckets: self.kind_buckets,
             num_kind_buckets: self.num_kind_buckets,
-            needs_all_calls: self.needs_all_calls,
             needs_all_matchable: self.needs_all_matchable,
             needs_blocks: self.needs_blocks,
             needs_any_call_index,
@@ -860,7 +930,7 @@ fn canonicalize_node(
 }
 
 impl CompiledPlan {
-    pub(crate) fn build(meta: &[CompiledRuleMeta], compiled_rules: &[CompiledRule]) -> Self {
+    pub(crate) fn build(compiled_rules: &[CompiledRule]) -> Self {
         let mut builder = PlanBuilder::new();
         let mut rule_plans = Vec::with_capacity(compiled_rules.len());
         for rule in compiled_rules {
@@ -874,20 +944,19 @@ impl CompiledPlan {
                     sanitizers,
                     sinks,
                 } => {
-                    let compile_clauses =
-                        |b: &mut PlanBuilder, clauses: &[crate::compiler::CompiledTaintClause]| {
-                            clauses
-                                .iter()
-                                .map(|c| {
-                                    let (fplan, _) = b.compile_formula(&c.formula);
-                                    CompiledTaintClausePlan {
-                                        kind: c.kind,
-                                        exact: c.exact,
-                                        formula: fplan,
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                        };
+                    let compile_clauses = |b: &mut PlanBuilder, clauses: &[CompiledTaintClause]| {
+                        clauses
+                            .iter()
+                            .map(|c| {
+                                let (fplan, _) = b.compile_formula(&c.formula);
+                                CompiledTaintClausePlan {
+                                    kind: c.kind,
+                                    exact: c.exact,
+                                    formula: fplan,
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    };
                     let srcs = compile_clauses(&mut builder, sources);
                     let sans = compile_clauses(&mut builder, sanitizers);
                     let snks = compile_clauses(&mut builder, sinks);
@@ -899,7 +968,7 @@ impl CompiledPlan {
                 }
             }
         }
-        builder.finish(rule_plans, meta)
+        builder.finish(rule_plans)
     }
 
     #[inline]

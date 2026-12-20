@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Enables the unoptimized naive verified matcher for cross-crate differential testing only.
+naive-reference = []
+
 [dependencies]
 octo-core.workspace = true
 saphyr.workspace = true
@@ -12,6 +16,3 @@ saphyr-parser.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-octo-lang.workspace = true
