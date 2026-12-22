@@ -1400,6 +1400,75 @@ fn c_declaration_patterns_follow_the_declared_type() {
 }
 
 #[test]
+fn c_storage_classes_are_found_when_a_type_metavariable_takes_pointer_layers() {
+    let src = "static int a;\nstatic char *b;\nstatic int c[3];\nextern int d;\nextern char *e;\nstatic int (*g)(int);\nstatic char **h;\nint *i;\nstatic int j = 1;\nstatic char *k = 0;\nstatic char * const l = 0;\nstatic const char *m = 0;\nextern char *n = 0;\nint *o = 0;\nstatic inline char *p;\n";
+    let locals = "void f() {\n  static int a;\n  static char *b;\n  static int c[3];\n  int *d;\n  register char *e;\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("static $T $V;", &[1, 2, 3, 6, 7, 15]),
+                ("extern $T $V;", &[4, 5]),
+                ("static $T $V = $X;", &[9, 10, 11, 12]),
+                ("extern $T $V = $X;", &[13]),
+                ("static inline $T $V;", &[15]),
+                // A qualifier stays with the layer it is written on.
+                ("const $T $V = $X;", &[11]),
+                ("static const $T $V = $X;", &[11]),
+                ("static $T **$V;", &[7]),
+            ],
+        );
+        assert_each(
+            lang,
+            locals,
+            &[("static $T $V;", &[2, 3, 4]), ("register $T $V;", &[6])],
+        );
+    }
+}
+
+#[test]
+fn a_storage_class_written_on_a_prototype_must_be_in_the_code() {
+    let src = "static int a();\nint c();\nextern int e();\nstatic char *f(int x);\nchar *g(int x);\ninline int h();\nstatic inline int i();\nextern char *j(int x);\nstatic int k(void) { return 0; }\nint l(void) { return 0; }\nstatic void m(int);\nstatic int n(), o;\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("static $T $F(...);", &[1, 4, 7, 11, 12]),
+                ("extern $T $F(...);", &[3, 8]),
+                ("static int $F(...);", &[1, 7, 12]),
+                ("static $T *$F(...);", &[4]),
+                ("extern char *$F(...);", &[8]),
+                ("inline $T $F(...);", &[6, 7]),
+                ("$T $F(...);", &[1, 2, 3, 4, 5, 6, 7, 8, 11, 12]),
+                // A definition's storage class is not looked at.
+                ("static $T $F(...) { ... }", &[9, 10]),
+                ("extern $T $F(...) { ... }", &[9, 10]),
+            ],
+        );
+    }
+    // A storage class stays in front of a trailing return type.
+    assert_each(
+        LanguageId::Cpp,
+        "static auto a() -> int;\nauto b() -> int;\nstatic int c();\nint d();\n",
+        &[
+            ("static $T $F(...);", &[1, 3]),
+            ("static auto $F(...) -> int;", &[1, 3]),
+            ("$T $F(...);", &[1, 2, 3, 4]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "struct S {\n  static int a();\n  int b();\n  virtual int c();\n  static char *d();\n};\n",
+        &[
+            ("static $T $F(...);", &[2, 5]),
+            ("$T $F(...);", &[2, 3, 4, 5]),
+        ],
+    );
+}
+
+#[test]
 fn c_assigned_names_are_the_declared_names() {
     let src = "void f() {\n  char *a = malloc(1);\n  free(a);\n}\nvoid g() {\n  int a[2] = {0};\n  free(a);\n}\nvoid h() {\n  int **a = malloc(1);\n  free(a);\n}\nvoid i() {\n  char *a = malloc(1);\n  free(*a);\n}\nvoid j() {\n  char &r = x;\n  free(r);\n}\n";
     assert_each(

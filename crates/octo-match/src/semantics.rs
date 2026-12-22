@@ -1175,7 +1175,7 @@ fn align_cpp_lambda<'a>(
                 &trailing_type(pattern, wanted),
                 source,
                 &trailing_type(source, written),
-                false,
+                |_| false,
             ) {
                 Some(steps) => steps,
                 None => return Shape::Mismatch,
@@ -1239,7 +1239,7 @@ fn align_c_loop<'a>(
             source,
             &found_before,
             found_names.first().copied(),
-            false,
+            |_| false,
         ) else {
             return Shape::Mismatch;
         };
@@ -1831,21 +1831,44 @@ fn peel(ast: &NormalizedAst, mut id: AstNodeId) -> (Vec<AstNodeId>, Option<AstNo
     (layers, Some(id))
 }
 
-/// Whether every type qualifier written on the rule's side is on the code's side too.
-fn qualifiers_present(
+/// A `const` or the like belongs to one layer of a type; every other specifier, such as a
+/// storage class, is written only in front of the whole declaration.
+fn is_type_qualifier(text: &str) -> bool {
+    matches!(
+        text,
+        "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "_Atomic"
+    )
+}
+
+fn is_storage_class(text: &str) -> bool {
+    matches!(
+        text,
+        "static"
+            | "extern"
+            | "register"
+            | "inline"
+            | "__inline"
+            | "__inline__"
+            | "__forceinline"
+            | "thread_local"
+            | "_Thread_local"
+            | "__thread"
+    )
+}
+
+/// Which specifiers other than type qualifiers a rule's declaration requires of the code.
+type Required = fn(&str) -> bool;
+
+/// Whether every specifier `required` of the rule's side is written on the code's side too.
+fn specifiers_present(
     pattern: &NormalizedAst,
     wanted: &[AstNodeId],
     source: &NormalizedAst,
     found: &[AstNodeId],
-    storage_too: bool,
+    required: impl Fn(&str) -> bool,
 ) -> bool {
     let is_required = |ast: &NormalizedAst, id: AstNodeId| {
-        ast.node(id).kind == AstNodeKind::Operator
-            && (storage_too
-                || matches!(
-                    ast.node_text(id),
-                    "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "_Atomic"
-                ))
+        ast.node(id).kind == AstNodeKind::Operator && required(ast.node_text(id))
     };
     wanted
         .iter()
@@ -1889,7 +1912,7 @@ fn match_type<'a>(
     wanted: &DeclaredType,
     source: &'a NormalizedAst,
     found: &DeclaredType,
-    storage_too: bool,
+    also: Required,
 ) -> Option<Vec<Step<'a>>> {
     let mut steps = Vec::new();
     let mut left = found.layers.len();
@@ -1897,12 +1920,12 @@ fn match_type<'a>(
         left = left.checked_sub(1)?;
         let code = found.layers[left];
         if declarator_layer(pattern, layer) != declarator_layer(source, code)
-            || !qualifiers_present(
+            || !specifiers_present(
                 pattern,
                 pattern.child_ids(layer),
                 source,
                 source.child_ids(code),
-                false,
+                is_type_qualifier,
             )
         {
             return None;
@@ -1924,7 +1947,9 @@ fn match_type<'a>(
             Some(&layer) => source.child_ids(layer),
             None => &found.specifiers,
         };
-        if !qualifiers_present(pattern, &wanted.specifiers, source, top, storage_too) {
+        if !specifiers_present(pattern, &wanted.specifiers, source, top, is_type_qualifier)
+            || !specifiers_present(pattern, &wanted.specifiers, source, &found.specifiers, also)
+        {
             return None;
         }
         if let ([hole], [base]) = (wanted.base.as_slice(), found.base.as_slice()) {
@@ -1933,12 +1958,12 @@ fn match_type<'a>(
     } else {
         if left != 0
             || wanted.base.len() != found.base.len()
-            || !qualifiers_present(
+            || !specifiers_present(
                 pattern,
                 &wanted.specifiers,
                 source,
                 &found.specifiers,
-                storage_too,
+                |text| is_type_qualifier(text) || also(text),
             )
         {
             return None;
@@ -2030,7 +2055,7 @@ fn align_c_function<'a>(
     let (Some(rule), Some(code)) = (c_signature(pattern, pk), c_signature(source, sk)) else {
         return Shape::Exact;
     };
-    let Some(mut steps) = match_type(pattern, &rule.result, source, &code.result, false) else {
+    let Some(mut steps) = match_type(pattern, &rule.result, source, &code.result, |_| false) else {
         return Shape::Mismatch;
     };
     steps.push(Step::Node(rule.declarator, code.declarator));
@@ -2065,7 +2090,7 @@ fn match_declarator<'a>(
     source: &'a NormalizedAst,
     code_before: &[AstNodeId],
     found: Option<AstNodeId>,
-    storage_too: bool,
+    also: Required,
 ) -> Option<Vec<Step<'a>>> {
     // `declarator = values...`
     let split = |ast: &'a NormalizedAst, id: Option<AstNodeId>| match id {
@@ -2085,7 +2110,17 @@ fn match_declarator<'a>(
     let declared = |ast: &NormalizedAst, before, layers, name: Option<AstNodeId>| match name
         .and_then(|name| trailing_return(ast, name))
     {
-        Some(trailing) => trailing_type(ast, trailing),
+        Some(trailing) => {
+            let mut written = trailing_type(ast, trailing);
+            // A storage class stays in front of `auto`.
+            let front = declared_type(ast, before, Vec::new()).specifiers;
+            written.specifiers.extend(
+                front
+                    .into_iter()
+                    .filter(|&id| is_storage_class(ast.node_text(id))),
+            );
+            written
+        }
         None => declared_type(ast, before, layers),
     };
     let mut steps = match_type(
@@ -2093,7 +2128,7 @@ fn match_declarator<'a>(
         &declared(pattern, before, layers, name),
         source,
         &declared(source, code_before, code_layers, code_name),
-        storage_too,
+        also,
     )?;
     match (name, code_name) {
         (Some(name), Some(code_name)) => {
@@ -2130,7 +2165,7 @@ fn align_c_parameter<'a>(
         source,
         &code_before,
         code_names.first().copied(),
-        false,
+        |_| false,
     ) {
         Some(steps) => Shape::Steps(steps),
         None => Shape::Mismatch,
@@ -2162,8 +2197,12 @@ fn align_c_declaration<'a>(
     if declarators.is_empty() {
         return Shape::Exact;
     }
-    // A function's storage class is not required of its prototype.
-    let storage_too = !is_prototype(pattern, pat_id);
+    // A prototype's storage class is required of it, and `virtual` or `constexpr` are not.
+    let also: Required = if is_prototype(pattern, pat_id) {
+        is_storage_class
+    } else {
+        |text| !is_type_qualifier(text)
+    };
     let each = |wanted: AstNodeId, found: AstNodeId| {
         match_declarator(
             pattern,
@@ -2172,7 +2211,7 @@ fn align_c_declaration<'a>(
             source,
             &code_before,
             Some(found),
-            storage_too,
+            also,
         )
     };
     match declarators.as_slice() {
