@@ -1651,6 +1651,39 @@ fn a_call_through_an_indexed_go_literal_is_not_a_conversion() {
     }
 }
 
+/// `static_cast<W>(x)` builds a `W` from `x` like `W(x)` when `W` has a constructor.
+#[test]
+fn a_static_cast_to_a_class_runs_its_constructor() {
+    let classes = "\
+struct W { W(const char *x) { sink(x); } };
+namespace n { struct V { V(const char *x) { sink(x); } }; }
+template <class T> struct U { U(const char *x) { sink(x); } };
+struct P { int v; };
+";
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    for (call, hits) in [
+        ("W(s)", &[1][..]),
+        ("static_cast<W>(s)", &[1]),
+        ("auto w = static_cast<const W>(s)", &[1]),
+        ("static_cast<n::V>(s)", &[2]),
+        ("static_cast<U<int>>(s)", &[3]),
+    ] {
+        let code = format!("{classes}void f() {{\n    const char *s = src();\n    {call};\n}}\n");
+        let out = scan(&rules, &[("a.cpp", &code)], &[REPORT]);
+        assert_eq!(out.findings(), lines("a.cpp", hits), "{call}");
+    }
+    // Other casts build nothing and only pass their value through.
+    for target in ["P", "int", "W *", "W &", "W &&", "const char *"] {
+        let code = format!(
+            "{classes}void f() {{\n    auto s = src();\n    sink(static_cast<{target}>(s));\n}}\n"
+        );
+        let files = [("a.cpp", code.as_str())];
+        let out = scan(&rules, &files, &[REPORT]);
+        assert_eq!(out.findings(), lines("a.cpp", &[7]), "{target}");
+        assert_eq!(out.gaps(&files), gap_sites("a.cpp", &[]), "{target}");
+    }
+}
+
 #[test]
 fn a_parameter_can_be_a_source() {
     let cases = [

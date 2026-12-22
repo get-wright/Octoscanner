@@ -817,8 +817,16 @@ pub fn build_cpp_program_model_from_summaries(
                 };
                 let callee_clean = strip_template_args(raw_callee);
 
+                // A cast to a class with a constructor constructs it, like `W(x)`.
+                let cast_builds_class = callee_clean == "static_cast"
+                    && call.receiver_type.as_deref().is_some_and(|target| {
+                        let cls = resolve_class_name(target, &f.namespace);
+                        let short = short_cpp_name(&cls).to_string();
+                        methods_by_class_name.contains_key(&(cls, short))
+                    });
+
                 // Case A: Constructor call (`Widget w(src);` or `new Widget(src)`).
-                if call.is_ctor {
+                if call.is_ctor || cast_builds_class {
                     let cls_raw = call.receiver_type.as_deref().unwrap_or_else(|| {
                         callee_clean
                             .rsplit_once("::")

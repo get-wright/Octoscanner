@@ -2275,6 +2275,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 )
             };
 
+        // The type a `static_cast<W>(x)` builds, which the callee's name leaves out.
+        let recv_type = recv_type.or_else(|| {
+            static_cast_value_type(self.ast.node_text(callee_node).trim()).map(str::to_string)
+        });
+
         let dst_temp = self.fresh_temp();
         let dst_lv = Lval::temp(dst_temp, Some(call_id), origin);
         let instr_id = self.push_instr(
@@ -2605,6 +2610,19 @@ pub(crate) fn is_template_decl(ast: &NormalizedAst, node_id: AstNodeId) -> bool 
 
 pub(crate) fn is_linkage_spec(ast: &NormalizedAst, node_id: AstNodeId) -> bool {
     ast.node_text(node_id).trim_start().starts_with("extern")
+}
+
+/// The `T` of `static_cast<T>` when it builds a `T`, not a pointer or reference to one.
+fn static_cast_value_type(callee: &str) -> Option<&str> {
+    let target = callee
+        .strip_prefix("static_cast")?
+        .trim_start()
+        .strip_prefix('<')?
+        .strip_suffix('>')?
+        .trim();
+    // What follows the last template argument list, as in `W<int *> &`.
+    let outer = target.rsplit_once('>').map_or(target, |(_, tail)| tail);
+    (!outer.contains(['*', '&'])).then_some(target)
 }
 
 pub(crate) fn extract_class_name(ast: &NormalizedAst, class_id: AstNodeId) -> Option<String> {
