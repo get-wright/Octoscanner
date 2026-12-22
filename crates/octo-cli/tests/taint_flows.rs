@@ -406,3 +406,147 @@ def g():
         serde_json::json!({ "SHAPE_DEPTH_BUDGET_EXCEEDED": 1 })
     );
 }
+
+#[test]
+fn go_writes_through_pointers_and_named_results_reach_the_caller() {
+    let code = "\
+package m
+
+func fill(p *string) {
+	*p = src()
+}
+func named() (out string) {
+	out = src()
+	return
+}
+func pair() (a string, err error) {
+	a = src()
+	return
+}
+func keep(p *string) {
+	p = other(src())
+}
+func copyInto(dst *string, v string) {
+	*dst = v
+}
+func a() {
+	var x string
+	fill(&x)
+	sink(x)
+}
+func b() {
+	sink(named())
+}
+func c() {
+	v, _ := pair()
+	sink(v)
+}
+func d() {
+	var y string
+	keep(&y)
+	sink(y)
+}
+func e() {
+	var z string
+	copyInto(&z, src())
+	sink(z)
+}
+";
+    let out = scan(
+        &taint_rule("go", &["src()"], &[], false),
+        &[("a.go", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.go", &[23, 26, 30, 40]));
+}
+
+const C_OUT_PARAMS: &str = "\
+void get(char **p) {
+	*p = getenv(\"A\");
+}
+void fill(char *dst, const char *s) {
+	strcpy(dst, s);
+}
+void read_line(char *dst) {
+	fgets(dst, 64, stdin);
+}
+void forward(char **q) {
+	get(q);
+}
+void local_only(char *s) {
+	s = getenv(\"B\");
+}
+void a(void) {
+	char *x;
+	get(&x);
+	sink(x);
+}
+void b(void) {
+	char buf[64];
+	fill(buf, getenv(\"C\"));
+	sink(buf);
+}
+void c(void) {
+	char buf[64];
+	read_line(buf);
+	sink(buf);
+}
+void d(void) {
+	char *x;
+	forward(&x);
+	sink(x);
+}
+void e(void) {
+	char y[8];
+	local_only(y);
+	sink(y);
+}
+";
+
+#[test]
+fn c_and_cpp_out_parameters_reach_the_caller() {
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        let out = scan(
+            &taint_rule(language, &["getenv(...)", "fgets(...)"], &[], false),
+            &[(file, C_OUT_PARAMS)],
+            &[],
+        );
+        assert_eq!(out.findings(), lines(file, &[19, 24, 29, 34]), "{language}");
+    }
+}
+
+#[test]
+fn cpp_reference_out_parameters_reach_the_caller() {
+    let code = "\
+void get(char*& out) {
+	out = getenv(\"A\");
+}
+void set(std::string &out, const char *v) {
+	out = v;
+}
+void by_value(char* s) {
+	s = getenv(\"B\");
+}
+void a() {
+	char* x = nullptr;
+	get(x);
+	sink(x);
+}
+void b() {
+	std::string s;
+	set(s, getenv(\"C\"));
+	sink(s);
+}
+void c() {
+	char* y = nullptr;
+	by_value(y);
+	sink(y);
+}
+";
+    let out = scan(
+        &taint_rule("cpp", &["getenv(...)"], &[], false),
+        &[("a.cpp", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cpp", &[13, 18]));
+}

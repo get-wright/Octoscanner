@@ -190,8 +190,9 @@ fn lower_function_or_method<'a>(
         collect_go_params(ast, pn, fn_scope, resolver, &mut param_syms, true);
     }
     // Named return values live in the function scope as locals in Go.
+    let mut named_results = Vec::new();
     if let Some(res_n) = result_node {
-        collect_go_params(ast, res_n, fn_scope, resolver, &mut Vec::new(), false);
+        collect_go_params(ast, res_n, fn_scope, resolver, &mut named_results, false);
     }
     resolver
         .symbols
@@ -213,6 +214,7 @@ fn lower_function_or_method<'a>(
         file_id,
         resolver,
     );
+    builder.named_results = named_results;
     builder.lower_stmts(&body_stmts);
     nested_lambdas.append(&mut builder.nested_lambdas);
     let cfg = builder.finish();
@@ -544,6 +546,9 @@ struct CfgBuilder<'a, 'r> {
     /// Cleared at block boundaries and joins to stay sound.
     ptr_aliases: FxHashMap<SymbolId, SymbolId>,
     nested_lambdas: Vec<(AstNodeId, ScopeId)>,
+    /// Named result variables, returned by a bare `return`.
+    named_results: Vec<SymbolId>,
+    written_through: std::collections::BTreeSet<SymbolId>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -589,6 +594,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             defers: Vec::new(),
             ptr_aliases: FxHashMap::default(),
             nested_lambdas: Vec::new(),
+            named_results: Vec::new(),
+            written_through: Default::default(),
         }
     }
 
@@ -712,7 +719,24 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: Default::default(),
+            written_through: self.written_through,
             origin_ast: None,
+        }
+    }
+
+    /// The value of a bare `return` in a function with named results.
+    fn named_results_rval(&self, origin: OriginSpan) -> Option<Rval> {
+        let mut results: Vec<Rval> = self
+            .named_results
+            .iter()
+            .map(|&sym| {
+                let lv = Lval::local(sym, None, origin);
+                Rval::new(None, origin, RvalKind::Var(lv))
+            })
+            .collect();
+        match results.len() {
+            0 | 1 => results.pop(),
+            _ => Some(Rval::new(None, origin, RvalKind::Container(results))),
         }
     }
 
@@ -848,7 +872,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     );
                     Some(Rval::new(dst.origin_ast, dst.origin, RvalKind::Var(dst)))
                 } else {
-                    None
+                    self.named_results_rval(origin)
                 };
                 self.emit_defer_cleanup();
                 self.terminate_return(ret_val);
@@ -1035,6 +1059,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                             src: src.clone(),
                         },
                     );
+                } else {
+                    self.written_through
+                        .extend(crate::chain::written_through(self.ast, target, &ptr_lval));
                 }
                 self.emit(
                     Some(id),

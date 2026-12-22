@@ -481,6 +481,7 @@ struct CCfgBuilder<'a, 'r> {
     /// Local address-of aliases (`p = &x`).
     addr_of: FxHashMap<VarBase, Lval>,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
+    written_through: std::collections::BTreeSet<SymbolId>,
 }
 
 impl<'a, 'r> CCfgBuilder<'a, 'r> {
@@ -533,6 +534,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             global_vars,
             addr_of: FxHashMap::default(),
             indirect_call_targets: BTreeMap::new(),
+            written_through: Default::default(),
         }
     }
 
@@ -662,6 +664,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: self.indirect_call_targets,
             chain_bases: Default::default(),
+            written_through: self.written_through,
         }
     }
 
@@ -719,6 +722,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 if kids.len() == 2 {
                     let rhs = self.lower_expr(kids[1]);
                     if let Some(dst) = self.lower_lval(kids[0]) {
+                        self.written_through
+                            .extend(crate::chain::written_through(self.ast, kids[0], &dst));
                         let cur = Rval::new(Some(kids[0]), dst.origin, RvalKind::Var(dst.clone()));
                         let combined = Rval::new(
                             Some(id),
@@ -890,6 +895,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let rhs_node = kids[1];
         let rhs_val = self.lower_expr(rhs_node);
         if let Some(dst) = self.lower_lval(kids[0]) {
+            self.written_through
+                .extend(crate::chain::written_through(self.ast, kids[0], &dst));
             self.track_assignment_side_effects(&dst, rhs_node);
             let dst_ret = if need_val { Some(dst.clone()) } else { None };
             self.push_instr(
@@ -1400,6 +1407,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 if kids.len() == 2 {
                     let rhs = self.lower_expr(kids[1]);
                     if let Some(dst) = self.lower_lval(kids[0]) {
+                        self.written_through
+                            .extend(crate::chain::written_through(self.ast, kids[0], &dst));
                         let cur = Rval::new(Some(kids[0]), dst.origin, RvalKind::Var(dst.clone()));
                         let combined = Rval::new(
                             Some(id),

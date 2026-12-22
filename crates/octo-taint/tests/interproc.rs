@@ -79,6 +79,7 @@ fn mk_cfg(
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
         chain_bases: Default::default(),
+        written_through: Default::default(),
         origin_ast: None,
     }
 }
@@ -1524,6 +1525,7 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
         chain_bases: Default::default(),
+        written_through: Default::default(),
         origin_ast: None,
     };
     let mut cg = CallGraph::new();

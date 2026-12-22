@@ -685,6 +685,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: Default::default(),
+            written_through: Default::default(),
         }
     }
 

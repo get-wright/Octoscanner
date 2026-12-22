@@ -8,6 +8,7 @@ use crate::ids::{
 use crate::rule::TaintClauseKind;
 use crate::span::{ByteSpan, OriginSpan};
 use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 
 /// Resolved lexical symbol metadata stored inside [`FileSymbols`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -244,6 +245,9 @@ pub struct FunctionCfg {
     /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
     /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
     pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
+    /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
+    /// and pointers assigned through (`*p = v`).
+    pub written_through: BTreeSet<SymbolId>,
 }
 
 impl FunctionCfg {
@@ -437,6 +441,7 @@ impl FileCfgs {
                 bytes.saturating_add(cfg.chain_bases.capacity().saturating_mul(
                     size_of::<(AstNodeId, (AstNodeId, ByteSpan))>().saturating_add(1),
                 ));
+            bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes

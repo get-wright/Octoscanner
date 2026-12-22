@@ -2737,6 +2737,11 @@ fn analyze_function_summary(
         BTreeMap::new();
     let mut ret_shape = SymShape::bot();
 
+    let mut written_through: BTreeSet<VarBase> = cfg
+        .written_through
+        .iter()
+        .map(|&sym| VarBase::Local(sym))
+        .collect();
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,
@@ -2753,6 +2758,7 @@ fn analyze_function_summary(
         depth_exceeded: &mut depth_exceeded,
         trace_truncated: &mut trace_truncated,
         poly_exceeded: &mut poly_exceeded,
+        written_through: &mut written_through,
         summary: &mut summary,
         local_td: &mut local_td,
         findings: &mut findings,
@@ -2997,6 +3003,8 @@ struct InterprocTransferCtx<'a> {
     depth_exceeded: &'a mut bool,
     trace_truncated: &'a mut bool,
     poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
+    /// Variables whose whole value the caller observes when they are parameters.
+    written_through: &'a mut BTreeSet<VarBase>,
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
     findings: &'a mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
@@ -3021,6 +3029,14 @@ impl<'a> InterprocTransferCtx<'a> {
         SymShape::from_set(SymTaintSet::single(origin, vec![step]))
     }
 
+    /// Notes a write of the whole value behind `base`, such as a callee filling a buffer the
+    /// caller passed in, so it propagates when `base` is a parameter.
+    fn note_write_through(&mut self, base: VarBase, offsets: &[LvalOffset]) {
+        if offsets.is_empty() {
+            self.written_through.insert(base);
+        }
+    }
+
     fn record_param_mutations(&mut self, env: &SymEnv) {
         let func_meta = self.model.func(self.func_id);
         for (pidx, &sym) in self.cfg.params.iter().enumerate() {
@@ -3041,8 +3057,9 @@ impl<'a> InterprocTransferCtx<'a> {
                 &mut paths,
             );
             for (dst_off, taint_set) in paths {
-                if dst_off.is_empty() {
-                    // Only record mutations of fields/containers on parameters (not simple local reassignments).
+                if dst_off.is_empty() && !self.written_through.contains(&VarBase::Local(sym)) {
+                    // A plain reassignment of a parameter stays local; only field, container and
+                    // write-through mutations reach the caller.
                     continue;
                 }
                 let mut_path = AccessPath::new(pidx as u32, dst_off);
@@ -3407,6 +3424,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             if let Some(buf_lval) = crate::models::extract_buffer_lval(arg)
                                 && !matches!(buf_lval.base, VarBase::Temp(_))
                             {
+                                self.note_write_through(buf_lval.base, &buf_lval.offsets);
                                 let entry = env.entry(buf_lval.base).or_insert_with(SymShape::bot);
                                 entry.write(
                                     &buf_lval.offsets,
@@ -3762,6 +3780,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                         self.max_trace_hops,
                                         self.trace_truncated,
                                     );
+                                    self.note_write_through(dst_lv.base, &full_off);
                                     let entry =
                                         env.entry(dst_lv.base).or_insert_with(SymShape::bot);
                                     let mut cur = entry.read_shape(
@@ -3838,6 +3857,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                     }
                                     let mut full_off = dst_lv.offsets.clone();
                                     full_off.extend(mut_ap.offsets.iter().cloned());
+                                    self.note_write_through(dst_lv.base, &full_off);
                                     let entry =
                                         env.entry(dst_lv.base).or_insert_with(SymShape::bot);
                                     let mut cur = entry.read_shape(
@@ -3933,6 +3953,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
                     }
                     if !src_shape.is_empty() {
+                        self.note_write_through(dst_lval.base, &dst_lval.offsets);
                         let appends = call_model.is_some_and(|m| m.appends_arg0);
                         let entry = env.entry(dst_lval.base).or_insert_with(SymShape::bot);
                         if appends {

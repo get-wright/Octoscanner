@@ -4,9 +4,23 @@
 //! table a source or sanitizer matching `a` or `a.b` would have no IL node to bind to.
 
 use octo_core::{
-    AstNodeId, AstNodeKind, CallTarget, FunctionCfg, IlInstrKind, NormalizedAst, Rval, RvalKind,
-    Terminator,
+    AstNodeId, AstNodeKind, CallTarget, FunctionCfg, IlInstrKind, Lval, NormalizedAst, Rval,
+    RvalKind, SymbolId, Terminator, VarBase,
 };
+
+/// The symbol written through when assigning to `target` lowered as `dst` (`*p = v`).
+pub(crate) fn written_through(
+    ast: &NormalizedAst,
+    target: AstNodeId,
+    dst: &Lval,
+) -> Option<SymbolId> {
+    let is_deref =
+        ast.node(target).kind == AstNodeKind::UnaryOp && ast.op_text(target).trim() == "*";
+    match dst.base {
+        VarBase::Local(sym) if is_deref && dst.offsets.is_empty() => Some(sym),
+        _ => None,
+    }
+}
 
 /// Fills [`FunctionCfg::chain_bases`] for every chain read by `cfgs`.
 pub(crate) fn record_chain_bases(cfgs: &mut [FunctionCfg], ast: &NormalizedAst) {

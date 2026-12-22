@@ -669,6 +669,7 @@ fn lower_cpp_function<'a>(
     let mut param_syms = Vec::new();
     let mut param_types = Vec::new();
     let mut var_types: FxHashMap<SymbolId, String> = FxHashMap::default();
+    let mut reference_params = std::collections::BTreeSet::new();
     let mut this_sym = None;
     let mut class_fields: FxHashSet<String> = FxHashSet::default();
 
@@ -694,6 +695,9 @@ fn lower_cpp_function<'a>(
                 };
                 if let Some(ref ty) = p_ty {
                     var_types.insert(sym, ty.clone());
+                }
+                if is_reference_param(ast, p) {
+                    reference_params.insert(sym);
                 }
                 param_types.push(p_ty.unwrap_or_default());
                 param_syms.push(sym);
@@ -730,6 +734,7 @@ fn lower_cpp_function<'a>(
             var_types,
             global_var_types: &ctx.global_var_types,
             known_types,
+            reference_params,
         },
         resolver,
         &mut ctx.incomplete,
@@ -902,6 +907,7 @@ struct CppCfgInit<'a, 't> {
     var_types: FxHashMap<SymbolId, String>,
     global_var_types: &'t FxHashMap<String, String>,
     known_types: &'t CppProjectTypes,
+    reference_params: std::collections::BTreeSet<SymbolId>,
 }
 
 struct CppCfgBuilder<'a, 'r, 'i, 't> {
@@ -920,6 +926,8 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     ns_stack: &'t [String],
     base_using_ns: &'t [String],
     var_types: FxHashMap<SymbolId, String>,
+    /// Locals declared as arrays, which decay to a pointer when passed to a call.
+    array_vars: FxHashSet<SymbolId>,
     global_var_types: &'t FxHashMap<String, String>,
     known_types: &'t CppProjectTypes,
     resolver: &'r mut CppSymbolResolver<'a>,
@@ -944,6 +952,7 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     call_kind: FxHashMap<IlNodeId, CppCallKind>,
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
+    written_through: std::collections::BTreeSet<SymbolId>,
 }
 
 impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
@@ -973,6 +982,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             ns_stack: init.ns_stack,
             base_using_ns: init.base_using_ns,
             var_types: init.var_types,
+            array_vars: FxHashSet::default(),
             global_var_types: init.global_var_types,
             known_types: init.known_types,
             resolver,
@@ -993,6 +1003,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             call_kind: FxHashMap::default(),
             local_using_ns: Vec::new(),
             local_using_decls: Vec::new(),
+            written_through: init.reference_params,
         }
     }
 
@@ -1866,6 +1877,10 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             {
                 let sym = self.resolver.define_local(self.cur_scope, ident, false);
                 self.var_types.insert(sym, decl_type.clone());
+                if self.ast.node(item).detail == AstNodeDetail::Container(ContainerKind::DeclArray)
+                {
+                    self.array_vars.insert(sym);
+                }
                 let cls = strip_template_args(strip_ptr(&decl_type));
                 if !decl_type.ends_with('*')
                     && self.known_types.is_known_class(cls)
@@ -1886,6 +1901,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
         let rhs_rv = self.lower_expr(kids[1]);
         if let Some(dst_lv) = self.lower_lval(kids[0]) {
+            self.written_through
+                .extend(crate::chain::written_through(self.ast, kids[0], &dst_lv));
             self.push_instr(
                 Some(id),
                 origin,
@@ -2292,7 +2309,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     return self.this_sym.and_then(|s| self.var_types.get(&s).cloned());
                 }
                 if let Some(sym) = self.resolver.lookup(self.cur_scope, text) {
-                    return self.var_types.get(&sym).cloned();
+                    let declared = self.var_types.get(&sym).cloned();
+                    if self.array_vars.contains(&sym) {
+                        return declared.map(|ty| format!("{ty}*"));
+                    }
+                    return declared;
                 }
                 self.global_var_types.get(text).cloned()
             }
@@ -2349,6 +2370,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out,
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
+            written_through: self.written_through,
         };
         BuiltCppCfg {
             cfg,
@@ -2710,6 +2732,18 @@ fn find_fn_declarator_cpp(
         }
     }
     None
+}
+
+/// Whether a parameter is declared by reference (`T& x`, `char*& x`).
+fn is_reference_param(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let n = ast.node(id);
+    let is_declarator = n.kind == AstNodeKind::Container
+        && n.detail == AstNodeDetail::Container(ContainerKind::DeclPointer);
+    (is_declarator && ast.node_text(id).starts_with('&'))
+        || ast
+            .child_ids(id)
+            .iter()
+            .any(|&c| is_reference_param(ast, c))
 }
 
 pub(crate) fn extract_param_type(ast: &NormalizedAst, param_id: AstNodeId) -> Option<String> {
