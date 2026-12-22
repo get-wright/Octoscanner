@@ -4190,16 +4190,27 @@ impl WorkspaceEngine {
             let Some(rel_path) = file_paths.get(&fid).cloned() else {
                 continue;
             };
+            // Only scan targets are re-read when they change, and the ids of other files are
+            // reassigned each revision: never cache the text of an included non-target.
+            if !self.files.contains_key(&fid) {
+                let text = match header_abs_by_id.get(&fid) {
+                    Some(abs) => crate::scan::read_bounded_utf8(abs, max_bytes)
+                        .ok()
+                        .flatten()
+                        .map(Arc::<str>::from),
+                    None => source.read_file(&rel_path, max_bytes).ok().flatten(),
+                };
+                if let Some(text) = text {
+                    text_store.insert(fid, text);
+                }
+                continue;
+            }
             if let Some(CachedArtifact::Text(t)) = self.artifacts.peek(&ArtifactKey::Text(fid)) {
                 text_store.insert(fid, Arc::clone(t));
                 continue;
             }
             if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_bytes) {
                 text_store.insert(fid, text);
-            } else if let Some(abs) = header_abs_by_id.get(&fid)
-                && let Ok(Some(content)) = crate::scan::read_bounded_utf8(abs, max_bytes)
-            {
-                text_store.insert(fid, Arc::<str>::from(content));
             }
         }
 

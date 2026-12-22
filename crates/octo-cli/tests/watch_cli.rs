@@ -1154,3 +1154,31 @@ fn watch_follows_edits_to_an_included_file_with_an_unusual_extension() {
 fn watch_follows_edits_to_a_gitignored_header() {
     assert_included_file_edits_match_cold("inc_ignored", "gen/\n", "gen/config.h");
 }
+
+#[test]
+fn watch_rereads_an_edited_external_include_header() {
+    let dir = TempDir::new("external_header");
+    let rules = dir.write("rules.yaml", C_SYSTEM_TAINT);
+    let header = dir.write(
+        "inc/run.h",
+        "static void run(char *c) {\n    system(c);\n}\n",
+    );
+    dir.write(
+        "src/main.c",
+        "#include <run.h>\nchar *getenv(const char *);\nint main(void) {\n    run(getenv(\"X\"));\n    return 0;\n}\n",
+    );
+    let src = dir.path().join("src");
+    let inc = dir.path().join("inc");
+    let include_args = ["-I", inc.to_str().unwrap()];
+    let (watch, initial) = Watch::spawn(&rules, &src, &include_args, &[]);
+    assert_eq!(finding_count(&initial), 1);
+
+    fs::write(
+        &header,
+        "/* moved down */\n\nstatic void run(char *command) {\n    system(command);\n}\n",
+    )
+    .unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &include_args);
+    assert_eq!(finding_count(&cold), 1);
+    watch.expect("shifted header", &cold);
+}
