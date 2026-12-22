@@ -4,10 +4,10 @@ use crate::semantics::{
 };
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    AstNodeKind, ByteSpan, DirectCallPatternSpec, ExactnessDefaults, HoleKind,
-    IndirectArgConstraint, IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind,
-    PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity,
-    TaintClauseKind,
+    AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
+    ExactnessDefaults, HoleKind, IndirectArgConstraint, IndirectSinkHint, LanguageId,
+    ParsedPattern, PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode,
+    RuleId, RuleMode, Severity, TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -1028,20 +1028,23 @@ fn metavariable_in_string_and_code(rule: &CompiledRule) -> Option<String> {
             .map(|clause| &clause.formula)
             .collect(),
     };
-    formulas.into_iter().find_map(|formula| {
-        let (mut in_string, mut in_code) = (BTreeSet::new(), BTreeSet::new());
-        collect_metavariable_uses(formula, &mut in_string, &mut in_code);
-        in_string.intersection(&in_code).next().cloned()
-    })
+    formulas
+        .into_iter()
+        .find_map(|formula| metavariable_uses(formula).err())
 }
 
-fn collect_metavariable_uses(
-    formula: &CompiledFormula,
-    in_string: &mut BTreeSet<String>,
-    in_code: &mut BTreeSet<String>,
-) {
-    let mut scan = |patterns: &[ParsedPattern]| {
+/// The metavariables a formula uses as string content and as code.
+#[derive(Default)]
+struct MetavariableUses {
+    in_string: BTreeSet<String>,
+    in_code: BTreeSet<String>,
+}
+
+impl MetavariableUses {
+    fn of_patterns(patterns: &[ParsedPattern]) -> Result<Self, String> {
+        let mut uses = Self::default();
         for pattern in patterns {
+            let mut own = Self::default();
             for node in &pattern.ast.nodes {
                 let AstNodeKind::Hole { kind, index } = node.kind else {
                     continue;
@@ -1051,18 +1054,40 @@ fn collect_metavariable_uses(
                     continue;
                 };
                 if kind == HoleKind::StringContent {
-                    in_string.insert(name.clone());
+                    own.in_string.insert(name.clone());
                 } else {
-                    in_code.insert(name.clone());
+                    own.in_code.insert(name.clone());
                 }
             }
+            if let Some(name) = own.in_string.intersection(&own.in_code).next() {
+                return Err(name.clone());
+            }
+            uses.add(own);
         }
-    };
+        Ok(uses)
+    }
+
+    fn add(&mut self, other: Self) {
+        self.in_string.extend(other.in_string);
+        self.in_code.extend(other.in_code);
+    }
+
+    /// A name that one of the two uses as string content and the other as code.
+    fn conflict<'a>(&'a self, other: &'a Self) -> Option<&'a String> {
+        let one_way = self.in_string.intersection(&other.in_code).next();
+        one_way.or_else(|| self.in_code.intersection(&other.in_string).next())
+    }
+}
+
+/// Fails with a name that can bind both ways in one match. The branches of an `either` bind
+/// independently of each other; the parts of a conjunction bind together.
+fn metavariable_uses(formula: &CompiledFormula) -> Result<MetavariableUses, String> {
+    let mut uses = MetavariableUses::default();
     match formula {
-        CompiledFormula::Pattern { patterns } => scan(patterns),
+        CompiledFormula::Pattern { patterns } => return MetavariableUses::of_patterns(patterns),
         CompiledFormula::Either { alternatives } => {
             for alternative in alternatives {
-                collect_metavariable_uses(alternative, in_string, in_code);
+                uses.add(metavariable_uses(alternative)?);
             }
         }
         CompiledFormula::Conjunction {
@@ -1071,14 +1096,32 @@ fn collect_metavariable_uses(
             nots,
             ..
         } => {
-            for patterns in insides.iter().chain(nots) {
-                scan(patterns);
-            }
+            let mut together = |part: MetavariableUses| match uses.conflict(&part) {
+                Some(name) => Err(name.clone()),
+                None => {
+                    uses.add(part);
+                    Ok(())
+                }
+            };
             for positive in positives {
-                collect_metavariable_uses(positive, in_string, in_code);
+                together(metavariable_uses(positive)?)?;
             }
+            for patterns in insides {
+                together(MetavariableUses::of_patterns(patterns)?)?;
+            }
+            // Exclusions never bind together with each other.
+            let mut excluded = MetavariableUses::default();
+            for patterns in nots {
+                let part = MetavariableUses::of_patterns(patterns)?;
+                if let Some(name) = uses.conflict(&part) {
+                    return Err(name.clone());
+                }
+                excluded.add(part);
+            }
+            uses.add(excluded);
         }
     }
+    Ok(uses)
 }
 
 fn extract_clause_meta(clauses: &[CompiledTaintClause]) -> Vec<CompiledTaintClauseMeta> {
@@ -1421,6 +1464,156 @@ fn compile_conjunction(
     ))
 }
 
+/// Patterns that parse but that this profile cannot match, with the error each gets.
+fn unmatchable_form(
+    text: &str,
+    pattern: &ParsedPattern,
+) -> Option<(RuleConfigErrorCode, &'static str)> {
+    let ast = &pattern.ast;
+    let is_ellipsis = |id: AstNodeId| {
+        matches!(
+            ast.node(id).kind,
+            AstNodeKind::Hole {
+                kind: HoleKind::Ellipsis
+                    | HoleKind::StatementEllipsis
+                    | HoleKind::ParameterEllipsis
+                    | HoleKind::ArgumentEllipsis,
+                ..
+            }
+        )
+    };
+    let unsupported = |message| Some((RuleConfigErrorCode::UnsupportedOperator, message));
+    if text.trim().trim_matches(';').trim().is_empty() {
+        return unsupported("an empty statement matches nothing");
+    }
+    let mut alone = ast.root;
+    while matches!(
+        ast.node(alone).kind,
+        AstNodeKind::Module | AstNodeKind::ExprStmt
+    ) {
+        match ast.child_ids(alone) {
+            [only] => alone = *only,
+            _ => break,
+        }
+    }
+    if is_ellipsis(alone) {
+        return unsupported("`...` on its own is not supported");
+    }
+    if ast.node(alone).kind == AstNodeKind::Block {
+        return unsupported("a braced block on its own is not supported");
+    }
+    let parse = |message| Some((RuleConfigErrorCode::PatternParse, message));
+    // `struct $S { ... };` reads `...` as a member, which nothing is.
+    let is_member =
+        |node: &AstNode| node.detail == AstNodeDetail::Container(ContainerKind::StructField);
+    if ast.nodes.iter().enumerate().any(|(index, node)| {
+        is_member(node)
+            && matches!(
+                ast.child_ids(AstNodeId(index as u32)),
+                [only] if is_ellipsis(*only)
+            )
+    }) {
+        return parse("`...` cannot stand for the members of an aggregate type");
+    }
+    if ast.language == LanguageId::Go
+        && ast.nodes.iter().enumerate().any(|(index, node)| {
+            node.kind == AstNodeKind::FunctionDef
+                && ast
+                    .child_ids(AstNodeId(index as u32))
+                    .iter()
+                    .any(|&child| is_ellipsis(child))
+        })
+    {
+        return parse("`...` cannot be a function's name");
+    }
+    if ast.language != LanguageId::Python {
+        return None;
+    }
+    let parent_of = |id: AstNodeId| ast.node(id).parent.map(|p| (p, ast.node(p).kind));
+    (0..ast.nodes.len() as u32)
+        .map(AstNodeId)
+        .filter(|&id| is_ellipsis(id))
+        .find_map(|id| {
+            let (parent, kind) = parent_of(id)?;
+            // The hole stands among a lambda's parameters, not in its body.
+            if kind == AstNodeKind::Lambda && !ast.node_text(parent).starts_with("lambda") {
+                return parse("`...` cannot be a lambda's parameters");
+            }
+            // `case ...:`
+            let case_pattern = matches!(kind, AstNodeKind::Opaque(_))
+                || (kind == AstNodeKind::Import
+                    && parent_of(parent).is_some_and(|(_, k)| matches!(k, AstNodeKind::Opaque(_))));
+            if case_pattern && ast.child_ids(parent).len() == 1 {
+                return parse("`...` cannot be a case pattern");
+            }
+            None
+        })
+}
+
+/// A metavariable among C++ template arguments stands for any one of them and binds nothing,
+/// so it cannot also be used elsewhere in the pattern.
+fn unbind_template_arguments(pattern: &mut ParsedPattern) -> Result<(), &'static str> {
+    if pattern.ast.language != LanguageId::Cpp {
+        return Ok(());
+    }
+    let ast = &pattern.ast;
+    let mut nodes: BTreeSet<u32> = BTreeSet::new();
+    for (index, node) in ast.nodes.iter().enumerate() {
+        match node.kind {
+            AstNodeKind::Hole { index, .. } => {
+                nodes.insert(index);
+            }
+            AstNodeKind::Identifier => {
+                let text = ast.node_text(AstNodeId(index as u32));
+                let Some((_, arguments)) = text.split_once('<') else {
+                    continue;
+                };
+                if arguments.contains("__octo_hole_")
+                    && (text.matches("__octo_hole_e").count() > 0
+                        || has_several_arguments(arguments))
+                {
+                    return Err(
+                        "only a single metavariable or concrete arguments are supported in a \
+                         template argument list",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut bound = BTreeSet::new();
+    let mut in_arguments = BTreeSet::new();
+    for (index, hole) in pattern.holes.iter().enumerate() {
+        if let PatternHoleKind::Metavariable { name } = &hole.kind {
+            if nodes.contains(&(index as u32)) {
+                bound.insert(name.clone());
+            } else {
+                in_arguments.insert(name.clone());
+            }
+        }
+    }
+    if in_arguments.intersection(&bound).next().is_some() {
+        return Err("a metavariable in a template argument cannot also be used elsewhere");
+    }
+    pattern
+        .bound_metavars
+        .retain(|name| !in_arguments.contains(name));
+    Ok(())
+}
+
+/// Whether `arguments>`, the text after a `<`, has a comma outside any nested brackets.
+fn has_several_arguments(arguments: &str) -> bool {
+    let mut depth = 0i32;
+    arguments.chars().any(|c| {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
+}
+
 fn compile_pattern_scalar(
     value_node: &MarkedYaml<'_>,
     ctx: &mut CompileCtx<'_, '_>,
@@ -1450,6 +1643,28 @@ fn compile_pattern_scalar(
                         ctx.index.location_in_scalar(value_node.span, raw, span),
                         Some(literal.to_string()),
                         "regex string patterns (`\"=~/.../\"`) are not supported in this profile",
+                    );
+                    return None;
+                }
+                if let Some((code, message)) = unmatchable_form(raw, &parsed) {
+                    let end = raw.trim_end().len() as u32;
+                    ctx.push_error(
+                        code,
+                        ctx.index
+                            .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
+                        Some(raw.trim_end().to_string()),
+                        message,
+                    );
+                    return None;
+                }
+                if let Err(message) = unbind_template_arguments(&mut parsed) {
+                    let end = raw.trim_end().len() as u32;
+                    ctx.push_error(
+                        RuleConfigErrorCode::UnsupportedOperator,
+                        ctx.index
+                            .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
+                        Some(raw.trim_end().to_string()),
+                        message,
                     );
                     return None;
                 }

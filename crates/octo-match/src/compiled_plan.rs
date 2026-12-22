@@ -3,7 +3,9 @@ use crate::compiler::{
     collect_raw_indirect_sink_hints,
 };
 use crate::semantics::{
-    Gap, content_wildcard, is_async, is_from_import, is_fstring_wildcard, is_gap, is_new_expression,
+    Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, is_async,
+    is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import, is_fstring_wildcard,
+    is_gap, is_go_declaration, is_new_expression, is_prototype, is_template_name,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -643,6 +645,7 @@ impl PlanBuilder {
             && is_gap(&pat.ast, node_id, Gap::Segments);
         if matches!(node.kind, AstNodeKind::Hole { .. })
             || is_fstring_wildcard(&pat.ast, node_id)
+            || is_ellipsis_literal(&pat.ast, node_id)
             || ellipsis_segment
         {
             return;
@@ -653,13 +656,64 @@ impl PlanBuilder {
         {
             return;
         }
-        if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt) {
+        // A C++ lambda rule says nothing about captures, and an empty list accepts none.
+        if pat.language == LanguageId::Cpp && node.kind == AstNodeKind::Lambda {
+            *required_kinds |= ast_kind_bit(node.kind);
+            if let Some(&body) = pat.ast.child_ids(node_id).last() {
+                self.collect_mandatory(pat, body, required_kinds, req_tokens);
+            }
+            return;
+        }
+        // A Go `K: V` also matches a composite element, which is not a label.
+        if is_go_keyed_element(&pat.ast, node_id) {
+            for &child in pat.ast.child_ids(node_id) {
+                if pat.ast.node(child).kind == AstNodeKind::ExprStmt {
+                    self.collect_mandatory(pat, child, required_kinds, req_tokens);
+                }
+            }
+            return;
+        }
+        // Guards of a `case` are ignored.
+        if pat.language == LanguageId::Python
+            && node.kind == AstNodeKind::Comprehension
+            && node
+                .parent
+                .is_some_and(|p| matches!(pat.ast.node(p).kind, AstNodeKind::Opaque(_)))
+        {
+            return;
+        }
+        // `case $P` binds a pattern of any form.
+        if matches!(node.kind, AstNodeKind::Opaque(_)) && case_capture(&pat.ast, node_id).is_some()
+        {
+            return;
+        }
+        // `[...]` and `{...}` also stand for comprehensions and dicts.
+        if is_container_wildcard(&pat.ast, node_id) {
+            return;
+        }
+        // `@x()` and `@x(...)` also match a bare `@x`, which is not a call.
+        if is_decorator(&pat.ast, node_id)
+            && let [call] = pat.ast.child_ids(node_id)
+            && pat.ast.node(*call).kind == AstNodeKind::Call
+            && let [callee, args @ ..] = pat.ast.child_ids(*call)
+            && args.iter().all(|&a| is_gap(&pat.ast, a, Gap::Arguments))
+        {
+            self.collect_mandatory(pat, *callee, required_kinds, req_tokens);
+            return;
+        }
+        // A prototype also matches a class member, which is not a declaration node.
+        if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt)
+            && !is_prototype(&pat.ast, node_id)
+        {
             *required_kinds |= ast_kind_bit(node.kind);
         }
         if node.kind == AstNodeKind::Identifier {
             let text = pat.ast.node_text(node_id);
-            let tid = self.intern_token(text);
-            req_tokens.insert(tid);
+            // Template arguments need not be written the same way in the code.
+            if !is_template_name(&pat.ast, text) {
+                let tid = self.intern_token(text);
+                req_tokens.insert(tid);
+            }
         }
         for &child in pat.ast.child_ids(node_id) {
             self.collect_mandatory(pat, child, required_kinds, req_tokens);
@@ -669,7 +723,19 @@ impl PlanBuilder {
     fn build_single_dispatch(&mut self, pat: &ParsedPattern, target: AstNodeId) -> DispatchSpec {
         let node = pat.ast.node(target);
         // These match more than one node kind, so they cannot use a kind bucket.
-        if matches!(node.kind, AstNodeKind::Hole { .. }) || is_fstring_wildcard(&pat.ast, target) {
+        if matches!(node.kind, AstNodeKind::Hole { .. })
+            || is_fstring_wildcard(&pat.ast, target)
+            || is_ellipsis_literal(&pat.ast, target)
+        {
+            self.needs_all_matchable = true;
+            return DispatchSpec::AnyMatchable;
+        }
+
+        if is_prototype(&pat.ast, target)
+            || is_container_wildcard(&pat.ast, target)
+            || is_go_keyed_element(&pat.ast, target)
+            || is_go_declaration(&pat.ast, target)
+        {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;
         }
@@ -686,13 +752,19 @@ impl PlanBuilder {
         ) {
             let pk = pat.ast.child_ids(target);
             let bucket = match pk.first().map(|&id| (id, pat.ast.node(id).kind)) {
-                Some((callee_id, AstNodeKind::Identifier)) => {
+                // A template name in a rule is compared with its arguments.
+                Some((callee_id, AstNodeKind::Identifier))
+                    if !is_template_name(&pat.ast, pat.ast.node_text(callee_id)) =>
+                {
                     let tok = self.intern_token(pat.ast.node_text(callee_id));
                     self.intern_ident_callee(tok)
                 }
                 Some((callee_id, AstNodeKind::Attribute)) => {
                     let ak = pat.ast.child_ids(callee_id);
-                    if ak.len() == 2 && pat.ast.node(ak[1]).kind == AstNodeKind::Identifier {
+                    if ak.len() == 2
+                        && pat.ast.node(ak[1]).kind == AstNodeKind::Identifier
+                        && !is_template_name(&pat.ast, pat.ast.node_text(ak[1]))
+                    {
                         let attr_tok = self.intern_token(pat.ast.node_text(ak[1]));
                         if pat.ast.node(ak[0]).kind == AstNodeKind::Identifier {
                             let obj_tok = self.intern_token(pat.ast.node_text(ak[0]));
@@ -713,13 +785,7 @@ impl PlanBuilder {
             if !pk.is_empty() {
                 for &arg in &pk[1..] {
                     let anode = pat.ast.node(arg);
-                    if matches!(
-                        anode.kind,
-                        AstNodeKind::Hole {
-                            kind: HoleKind::ArgumentEllipsis,
-                            ..
-                        }
-                    ) {
+                    if is_gap(&pat.ast, arg, Gap::Arguments) {
                         has_arg_ellipsis = true;
                     } else {
                         min_args += 1;
@@ -747,7 +813,9 @@ impl PlanBuilder {
         }
 
         let kind_bucket = self.intern_kind_bucket(node.kind);
-        let root_ident = if node.kind == AstNodeKind::Identifier {
+        let root_ident = if node.kind == AstNodeKind::Identifier
+            && !is_template_name(&pat.ast, pat.ast.node_text(target))
+        {
             Some(self.intern_token(pat.ast.node_text(target)))
         } else {
             None
@@ -904,6 +972,10 @@ fn map_slots(
     remap
 }
 
+fn is_go_keyed_element(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language == LanguageId::Go && ast.node(id).kind == AstNodeKind::LabeledStmt
+}
+
 fn canonicalize_node(
     pat: &ParsedPattern,
     node_id: AstNodeId,
@@ -972,6 +1044,7 @@ fn canonicalize_node(
         AstNodeKind::BinaryOp
             | AstNodeKind::UnaryOp
             | AstNodeKind::BoolOp
+            | AstNodeKind::Assign
             | AstNodeKind::AugAssign
             | AstNodeKind::Attribute
     ) {
@@ -982,6 +1055,8 @@ fn canonicalize_node(
             .then(|| "from".to_string())
             .or_else(|| is_async(&pat.ast, node_id).then(|| "async".to_string()))
             .or_else(|| is_new_expression(&pat.ast, node_id).then(|| "new".to_string()))
+            .or_else(|| declarator_layer(&pat.ast, node_id).map(str::to_string))
+            .or_else(|| comprehension_bracket(&pat.ast, node_id).map(String::from))
     };
 
     let cid = cnodes.len() as u32;

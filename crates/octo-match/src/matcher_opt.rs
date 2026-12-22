@@ -6,14 +6,16 @@ use crate::compiled_plan::{
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
-    Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
-    metavariable_target, statement_alternatives, string_content_matches,
+    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
+    has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
+    is_loop_else, is_placeholder, is_template_name, keywords_allow, literal_nodes_match,
+    match_span, metavariable_target, statement_alternatives, string_content_matches, template_base,
+    wildcard_container_matches, written_around_children,
 };
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
-    IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch, RuleId, RuleMode,
-    literal_equal,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
+    IncompleteCode, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, RawSpecMatch,
+    RuleId, RuleMode, literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
@@ -211,6 +213,12 @@ impl FileIndex {
                 if let Some(tid) = plan.token_id(text) {
                     present_tokens.set(tid);
                 }
+                // `f<T>` is also an occurrence of `f`.
+                if is_template_name(ast, text)
+                    && let Some(tid) = plan.token_id(template_base(text))
+                {
+                    present_tokens.set(tid);
+                }
             }
 
             if needs_calls && is_call_node(kind) {
@@ -225,7 +233,7 @@ impl FileIndex {
                     match cnode.kind {
                         AstNodeKind::Identifier => {
                             if !plan.ident_callees.is_empty()
-                                && let Some(tok) = plan.token_id(ast.slice(cnode.span))
+                                && let Some(tok) = plan.token_id(callee_name(ast, cnode.span))
                                 && let Some(&bid) = plan.ident_callees.get(&tok)
                             {
                                 let b = bid.0 as usize;
@@ -243,7 +251,8 @@ impl FileIndex {
                             if ak.len() == 2 {
                                 let attr_node = ast.node(ak[1]);
                                 if attr_node.kind == AstNodeKind::Identifier
-                                    && let Some(attr_tok) = plan.token_id(ast.slice(attr_node.span))
+                                    && let Some(attr_tok) =
+                                        plan.token_id(callee_name(ast, attr_node.span))
                                 {
                                     if !plan.attr_callees.is_empty()
                                         && let Some(&bid) = plan.attr_callees.get(&attr_tok)
@@ -285,6 +294,14 @@ impl FileIndex {
                 && is_matchable
                 && kidx < AST_KIND_COUNT
                 && let Some(b) = plan.kind_buckets[kidx]
+            {
+                by_kind[b as usize].push(id);
+            }
+            // An `elif` is also a candidate for `if` rules.
+            if needs_kinds
+                && ast.language == LanguageId::Python
+                && node.detail == AstNodeDetail::Clause(ClauseKind::Elif)
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::If)]
             {
                 by_kind[b as usize].push(id);
             }
@@ -681,7 +698,7 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         hits: &mut Vec<CachedPatternHit>,
     ) {
-        let src_span = self.ast.node(src_id).span;
+        let src_span = match_span(&pat.ast, pat_target, self.ast, src_id);
         let mark = self.scratch.mark();
         let first = hits.len();
         self.match_node(pat, pat_target, src_id, &mut |this| {
@@ -914,6 +931,30 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         cont: &mut dyn FnMut(&mut Self),
     ) {
+        if let Some(shape) = align_loose(&pat.ast, pat_id, self.ast, src_id) {
+            match shape {
+                Shape::Steps(steps) => self.run_steps(pat, &steps, cont),
+                Shape::Any(alternatives) => {
+                    for steps in alternatives {
+                        self.run_steps(pat, &steps, cont);
+                    }
+                }
+                // A loose comparison names its steps or fails.
+                Shape::Mismatch | Shape::Exact => {}
+            }
+            return;
+        }
+
+        self.match_plain(pat, pat_id, src_id, cont)
+    }
+
+    fn match_plain(
+        &mut self,
+        pat: &CompiledPattern,
+        pat_id: AstNodeId,
+        src_id: AstNodeId,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
         if !self.tick() {
             return;
         }
@@ -931,7 +972,15 @@ impl<'a> OptRuleMatcher<'a> {
             }
         }
 
+        if is_ellipsis_literal(&pat.ast, pat_id) {
+            cont(self);
+            return;
+        }
+
         if let AstNodeKind::Hole { kind, index } = pnode.kind {
+            if is_placeholder(self.ast, src_id) {
+                return;
+            }
             match kind {
                 HoleKind::Metavariable => {
                     let slot = match pat.hole_to_slot.get(index as usize).copied() {
@@ -942,7 +991,7 @@ impl<'a> OptRuleMatcher<'a> {
                         self.bind_slot(slot, bind_target, cont);
                     }
                 }
-                HoleKind::Ellipsis => {
+                HoleKind::Ellipsis | HoleKind::StatementEllipsis => {
                     cont(self);
                 }
                 HoleKind::StringContent => {
@@ -955,9 +1004,7 @@ impl<'a> OptRuleMatcher<'a> {
                     }
                     self.bind_slot(slot, content_binding(src_id), cont);
                 }
-                HoleKind::StatementEllipsis
-                | HoleKind::ParameterEllipsis
-                | HoleKind::ArgumentEllipsis => {}
+                HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis => {}
             }
             return;
         }
@@ -967,7 +1014,7 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
-        if is_braces_wildcard(&pat.ast, pat_id, self.ast, src_id) {
+        if wildcard_container_matches(&pat.ast, pat_id, self.ast, src_id) {
             cont(self);
             return;
         }
@@ -984,7 +1031,7 @@ impl<'a> OptRuleMatcher<'a> {
 
         match pnode.kind {
             AstNodeKind::Identifier => {
-                if pat.ast.node_text(pat_id) == self.ast.node_text(src_id) {
+                if identifiers_match(&pat.ast, pat_id, self.ast, src_id) {
                     cont(self);
                 }
             }
@@ -1022,7 +1069,7 @@ impl<'a> OptRuleMatcher<'a> {
                     sk,
                     0,
                     None,
-                    true,
+                    !has_statement_gap(&pat.ast, pat_id),
                     &mut stmt_memo,
                     &mut |this, _end_byte| {
                         cont(this);
@@ -1040,6 +1087,11 @@ impl<'a> OptRuleMatcher<'a> {
                         self.match_exact_children(pat, pk, sk, 0, cont);
                     }
                     Shape::Steps(steps) => self.run_steps(pat, &steps, cont),
+                    Shape::Any(alternatives) => {
+                        for steps in alternatives {
+                            self.run_steps(pat, &steps, cont);
+                        }
+                    }
                 }
             }
         }
@@ -1062,6 +1114,31 @@ impl<'a> OptRuleMatcher<'a> {
         };
         match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, &mut next),
+            Step::Name(p, s) => self.match_plain(pat, *p, *s, &mut next),
+            Step::Statements {
+                pattern,
+                source,
+                within,
+                exact,
+            } => {
+                let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+                self.match_stmt_sequence(
+                    pat,
+                    pattern,
+                    0,
+                    *within,
+                    source,
+                    0,
+                    None,
+                    *exact,
+                    &mut stmt_memo,
+                    &mut |this, _end_byte| next(this),
+                );
+            }
+            Step::Arguments(args, sources) => {
+                let mut memo = FxHashSet::default();
+                self.match_arguments(pat, args, sources, &mut memo, &mut next);
+            }
             Step::Body(block, statement) => {
                 let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
                 self.match_stmt_sequence(
@@ -1072,7 +1149,7 @@ impl<'a> OptRuleMatcher<'a> {
                     std::slice::from_ref(statement),
                     0,
                     None,
-                    true,
+                    !has_statement_gap(&pat.ast, *block),
                     &mut stmt_memo,
                     &mut |this, _end_byte| next(this),
                 );
@@ -1111,6 +1188,60 @@ impl<'a> OptRuleMatcher<'a> {
                 let mut left = sources.to_vec();
                 left.remove(taken);
                 this.match_list(pat, more, ordered, &left, gap, open, cont);
+            });
+        }
+    }
+
+    /// Takes the rule's arguments in turn, each from what the call has left. `memo` holds the
+    /// states already tried, so several ellipses do not multiply each other.
+    fn match_arguments(
+        &mut self,
+        pat: &CompiledPattern,
+        args: &[AstNodeId],
+        left: &[AstNodeId],
+        memo: &mut FxHashSet<(usize, Vec<AstNodeId>, SlotEnv)>,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        if !self.tick() {
+            return;
+        }
+        let Some((&first, more)) = args.split_first() else {
+            if left.is_empty() {
+                cont(self);
+            }
+            return;
+        };
+        if !memo.insert((args.len(), left.to_vec(), self.scratch.snapshot())) {
+            return;
+        }
+        if is_gap(&pat.ast, first, Gap::Arguments) {
+            // A last `...` takes whatever is left.
+            if more.is_empty() {
+                cont(self);
+                return;
+            }
+            for taken in 0..=left.len() {
+                if self.aborted() {
+                    return;
+                }
+                self.match_arguments(pat, more, &left[taken..], memo, cont);
+            }
+            return;
+        }
+        // A positional argument can only take the first one left.
+        let choices = if pat.ast.node(first).kind == AstNodeKind::KeywordArg {
+            left.len()
+        } else {
+            left.len().min(1)
+        };
+        for taken in 0..choices {
+            if self.aborted() {
+                return;
+            }
+            self.match_node(pat, first, left[taken], &mut |this| {
+                let mut rest = left.to_vec();
+                rest.remove(taken);
+                this.match_arguments(pat, more, &rest, memo, cont);
             });
         }
     }
@@ -1404,12 +1535,25 @@ impl<'a> OptRuleMatcher<'a> {
             if !self.tick() {
                 return;
             }
+            if is_loop_else(self.ast, child) {
+                continue;
+            }
             if self.ast.node(child).kind == AstNodeKind::Block {
                 out.push(child);
             } else {
                 self.collect_descendant_blocks(child, out);
             }
         }
+    }
+}
+
+/// The name a call bucket is keyed by: `f` for a call of `f<T>`.
+fn callee_name(ast: &NormalizedAst, span: ByteSpan) -> &str {
+    let text = ast.slice(span);
+    if is_template_name(ast, text) {
+        template_base(text)
+    } else {
+        text
     }
 }
 
@@ -1554,6 +1698,14 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         | AstNodeKind::AugAssign
         | AstNodeKind::Attribute => {
             ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        }
+        AstNodeKind::Slice
+        | AstNodeKind::Yield
+        | AstNodeKind::Comprehension
+        | AstNodeKind::FormatString
+        | AstNodeKind::FormatInterpolation => {
+            written_around_children(ast, a) == written_around_children(ast, b)
+                && children_structurally_equal(ast, a, b)
         }
         _ => children_structurally_equal(ast, a, b),
     }

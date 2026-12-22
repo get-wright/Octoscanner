@@ -1,9 +1,11 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
-    Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
+    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
+    has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
+    is_loop_else, is_placeholder, keywords_allow, literal_nodes_match, match_span,
     metavariable_target, statement_alternatives, string_content_matches,
+    wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -323,7 +325,7 @@ impl<'a> RuleMatcher<'a> {
                 for env in envs {
                     hits.push(MatchHit {
                         node: src_id,
-                        span: self.ast.node(src_id).span,
+                        span: match_span(&pat.ast, pat_target, self.ast, src_id),
                         focus: None,
                         env,
                     });
@@ -382,6 +384,27 @@ impl<'a> RuleMatcher<'a> {
         src_id: AstNodeId,
         env: &BindingEnv,
     ) -> Vec<BindingEnv> {
+        if let Some(shape) = align_loose(&pat.ast, pat_id, self.ast, src_id) {
+            return match shape {
+                Shape::Steps(steps) => self.run_steps(pat, &steps, env),
+                Shape::Any(alternatives) => alternatives
+                    .iter()
+                    .flat_map(|steps| self.run_steps(pat, steps, env))
+                    .collect(),
+                Shape::Mismatch | Shape::Exact => Vec::new(),
+            };
+        }
+
+        self.match_plain(pat, pat_id, src_id, env)
+    }
+
+    fn match_plain(
+        &mut self,
+        pat: &ParsedPattern,
+        pat_id: AstNodeId,
+        src_id: AstNodeId,
+        env: &BindingEnv,
+    ) -> Vec<BindingEnv> {
         if !self.tick() {
             return Vec::new();
         }
@@ -398,8 +421,15 @@ impl<'a> RuleMatcher<'a> {
             }
         }
 
+        if is_ellipsis_literal(&pat.ast, pat_id) {
+            return vec![env.clone()];
+        }
+
         // Pattern holes.
         if let AstNodeKind::Hole { kind, index } = pnode.kind {
+            if is_placeholder(self.ast, src_id) {
+                return Vec::new();
+            }
             return match kind {
                 HoleKind::Metavariable => {
                     let Some(hole) = pat.holes.get(index as usize) else {
@@ -413,7 +443,7 @@ impl<'a> RuleMatcher<'a> {
                         .into_iter()
                         .collect()
                 }
-                HoleKind::Ellipsis => vec![env.clone()],
+                HoleKind::Ellipsis | HoleKind::StatementEllipsis => vec![env.clone()],
                 HoleKind::StringContent => {
                     let name = pat.holes.get(index as usize).map(|h| &h.kind);
                     let Some(PatternHoleKind::Metavariable { name }) = name else {
@@ -426,9 +456,7 @@ impl<'a> RuleMatcher<'a> {
                         .into_iter()
                         .collect()
                 }
-                HoleKind::StatementEllipsis
-                | HoleKind::ParameterEllipsis
-                | HoleKind::ArgumentEllipsis => Vec::new(),
+                HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis => Vec::new(),
             };
         }
 
@@ -436,7 +464,7 @@ impl<'a> RuleMatcher<'a> {
             return vec![env.clone()];
         }
 
-        if is_braces_wildcard(&pat.ast, pat_id, self.ast, src_id) {
+        if wildcard_container_matches(&pat.ast, pat_id, self.ast, src_id) {
             return vec![env.clone()];
         }
 
@@ -460,7 +488,7 @@ impl<'a> RuleMatcher<'a> {
 
         match pnode.kind {
             AstNodeKind::Identifier => {
-                if pat.ast.node_text(pat_id) == self.ast.node_text(src_id) {
+                if identifiers_match(&pat.ast, pat_id, self.ast, src_id) {
                     vec![env.clone()]
                 } else {
                     Vec::new()
@@ -498,7 +526,8 @@ impl<'a> RuleMatcher<'a> {
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
-                let hits = self.match_stmt_sequence(pat, pk, sk, env, None, true);
+                let exact = !has_statement_gap(&pat.ast, pat_id);
+                let hits = self.match_stmt_sequence(pat, pk, sk, env, None, exact);
                 hits.into_iter().map(|(_, e)| e).collect()
             }
             AstNodeKind::Module => Vec::new(),
@@ -513,6 +542,13 @@ impl<'a> RuleMatcher<'a> {
                         env,
                     ),
                     Shape::Steps(steps) => self.run_steps(pat, &steps, env),
+                    Shape::Any(alternatives) => {
+                        let mut out = Vec::new();
+                        for steps in alternatives {
+                            out.extend(self.run_steps(pat, &steps, env));
+                        }
+                        out
+                    }
                 }
             }
         }
@@ -529,10 +565,22 @@ impl<'a> RuleMatcher<'a> {
         };
         let envs = match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, env),
+            Step::Name(p, s) => self.match_plain(pat, *p, *s, env),
+            Step::Statements {
+                pattern,
+                source,
+                exact,
+                ..
+            } => {
+                let hits = self.match_stmt_sequence(pat, pattern, source, env, None, *exact);
+                hits.into_iter().map(|(_, e)| e).collect()
+            }
+            Step::Arguments(args, sources) => self.match_arguments(pat, args, sources, env),
             Step::Body(block, statement) => {
                 let pk = pat.ast.child_ids(*block);
                 let statements = std::slice::from_ref(statement);
-                let hits = self.match_stmt_sequence(pat, pk, statements, env, None, true);
+                let exact = !has_statement_gap(&pat.ast, *block);
+                let hits = self.match_stmt_sequence(pat, pk, statements, env, None, exact);
                 hits.into_iter().map(|(_, e)| e).collect()
             }
             Step::List {
@@ -546,6 +594,50 @@ impl<'a> RuleMatcher<'a> {
         let mut out = Vec::new();
         for next in envs {
             out.extend(self.run_steps(pat, rest, &next));
+        }
+        out
+    }
+
+    /// Takes the rule's arguments in turn, each from what the call has left.
+    fn match_arguments(
+        &mut self,
+        pat: &ParsedPattern,
+        args: &[AstNodeId],
+        left: &[AstNodeId],
+        env: &BindingEnv,
+    ) -> Vec<BindingEnv> {
+        let Some((&first, more)) = args.split_first() else {
+            return if left.is_empty() {
+                vec![env.clone()]
+            } else {
+                Vec::new()
+            };
+        };
+        let mut out = Vec::new();
+        if is_gap(&pat.ast, first, Gap::Arguments) {
+            for taken in 0..=left.len() {
+                if !self.tick() {
+                    break;
+                }
+                out.extend(self.match_arguments(pat, more, &left[taken..], env));
+            }
+            return out;
+        }
+        // A positional argument can only take the first one left.
+        let choices = if pat.ast.node(first).kind == AstNodeKind::KeywordArg {
+            left.len()
+        } else {
+            left.len().min(1)
+        };
+        for taken in 0..choices {
+            if !self.tick() {
+                break;
+            }
+            for next in self.match_node(pat, first, left[taken], env) {
+                let mut rest = left.to_vec();
+                rest.remove(taken);
+                out.extend(self.match_arguments(pat, more, &rest, &next));
+            }
         }
         out
     }
@@ -764,6 +856,9 @@ impl<'a> RuleMatcher<'a> {
             if !self.tick() {
                 return;
             }
+            if is_loop_else(self.ast, child) {
+                continue;
+            }
             let kind = self.ast.node(child).kind;
             if kind == AstNodeKind::Block {
                 out.push(child);
@@ -811,6 +906,14 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         | AstNodeKind::AugAssign
         | AstNodeKind::Attribute => {
             ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        }
+        AstNodeKind::Slice
+        | AstNodeKind::Yield
+        | AstNodeKind::Comprehension
+        | AstNodeKind::FormatString
+        | AstNodeKind::FormatInterpolation => {
+            written_around_children(ast, a) == written_around_children(ast, b)
+                && children_structurally_equal(ast, a, b)
         }
         _ => children_structurally_equal(ast, a, b),
     }

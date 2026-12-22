@@ -1,3 +1,10 @@
+//! Parity between the naive and optimized matchers, and the matching rules themselves.
+//!
+//! The two matchers share `octo-match/src/semantics.rs`, so their agreement cannot show that a
+//! shared rule is wrong. What verifies the shared rules are the hand-listed expectations below:
+//! every list of lines or positions is what Semgrep 1.178.0 reports for the same rule and source,
+//! including the lines it must not report. Where a list departs from Semgrep, a comment says so.
+
 use octo_core::{FileId, IncompleteCode, IncompleteSiteKey, LanguageId, RawSpecMatch};
 use octo_lang::{LanguageRegistry, parse_and_lower_file};
 use octo_match::{
@@ -1053,8 +1060,8 @@ constexpr int o() { return 0; }
 fn if_patterns_without_else_match_statements_that_have_one() {
     let py = LanguageId::Python;
     let src = "def f(c, d):\n    if c:\n        g()\n    if c:\n        g()\n    else:\n        h()\n    if c:\n        g()\n    elif d:\n        h()\n    if d:\n        h()\n    else:\n        g()\n";
-    // Semgrep also matches `elif` as a nested `if` (line 10), which is not supported.
-    assert_lines(py, "pattern: |\n  if $C:\n    ...", src, &[2, 4, 8, 12]);
+    // Line 10 is an `elif`, matched as a nested `if`.
+    assert_lines(py, "pattern: |\n  if $C:\n    ...", src, &[2, 4, 8, 10, 12]);
     assert_lines(py, "pattern: |\n  if c:\n    g()", src, &[2, 4, 8]);
     assert_lines(
         py,
@@ -1231,4 +1238,1564 @@ fn go_func_literal_calls_accept_argument_ellipses() {
             expected,
         );
     }
+}
+
+/// A search rule whose only pattern is `pattern`, written as a block scalar.
+fn block(pattern: &str) -> String {
+    let body: String = pattern.lines().map(|l| format!("  {l}\n")).collect();
+    format!("pattern: |\n{body}")
+}
+
+/// Checks the start lines of each `(pattern, expected)` pair against one source.
+fn assert_each(language: LanguageId, source: &str, cases: &[(&str, &[u32])]) {
+    for (pattern, expected) in cases {
+        assert_lines(language, &block(pattern), source, expected);
+    }
+}
+
+#[test]
+fn c_pointer_and_reference_returns_are_distinct() {
+    let cpp = "int &r(int a){ return g; }\nchar *p(int a){ return 0; }\nint v(int a){ return 0; }\nchar **pp(int a){ return 0; }\nconst char *cp(int a){ return 0; }\nint *&pr(){ return g; }\nint &&rr(){ return g; }\nchar *A::m() { return 0; }\nint& A::n() const { return 0; }\n";
+    assert_each(
+        LanguageId::Cpp,
+        cpp,
+        &[
+            ("$T $F(...) { ... }", &[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            ("$T *$F(...) { ... }", &[2, 4, 5, 8]),
+            ("$T &$F(...) { ... }", &[1, 6, 9]),
+            ("$T &&$F(...) { ... }", &[7]),
+            ("$T **$F(...) { ... }", &[4]),
+            // Semgrep reports nothing for a reference-to-pointer rule; we match what it says.
+            ("$T *&$F(...) { ... }", &[6]),
+            ("const $T *$F(...) { ... }", &[5]),
+            ("int $F(...) { ... }", &[3]),
+            ("int *$F(...) { ... }", &[]),
+            ("int &$F(...) { ... }", &[1, 9]),
+            ("char *$F(...) { ... }", &[2, 5, 8]),
+            ("const char *$F(...) { ... }", &[5]),
+            ("const int *$F(...) { ... }", &[]),
+        ],
+    );
+    let c = "char *p(int a){ return 0; }\nint v(int a){ return 0; }\nchar **pp(int a){ return 0; }\nconst char *cp(int a){ return 0; }\nstatic int *s(void){ return 0; }\n";
+    assert_each(
+        LanguageId::C,
+        c,
+        &[
+            ("$T $F(...) { ... }", &[1, 2, 3, 4, 5]),
+            ("$T *$F(...) { ... }", &[1, 3, 4, 5]),
+            ("$T **$F(...) { ... }", &[3]),
+            ("const $T *$F(...) { ... }", &[4]),
+            ("int *$F(...) { ... }", &[5]),
+            ("char *$F(...) { ... }", &[1, 4]),
+            ("const char *$F(...) { ... }", &[4]),
+            ("const int *$F(...) { ... }", &[]),
+            ("$T *$F($P $X) { ... }", &[1, 3, 4]),
+        ],
+    );
+    for (lang, src, inside, pattern, expected) in [
+        (
+            LanguageId::Cpp,
+            cpp,
+            "$T *$F(...)",
+            "return 0;",
+            &[2, 4, 5, 8][..],
+        ),
+        (LanguageId::Cpp, cpp, "$T &$F(...)", "return g;", &[1, 6]),
+        (LanguageId::C, c, "$T *$F(...)", "return 0;", &[1, 3, 4, 5]),
+    ] {
+        assert_lines(
+            lang,
+            &format!(
+                "patterns:\n- pattern-inside: |\n    {inside} {{\n      ...\n    }}\n- pattern: {pattern}"
+            ),
+            src,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn c_qualifiers_written_in_a_rule_must_be_in_the_code() {
+    let src = "int a(void){}\nconst int b(void){}\nstatic int c(void){}\nstatic const int d(void){}\nint *e(void){}\nconst int *f(void){}\nint * const g(void){}\ninline int h(void){}\nextern int i(void){}\nvolatile int j(void){}\n";
+    let params = "int a(const char *s){}\nint b(char *s){}\nint c(int const x){}\nint d(int x){}\nint e(const int x){}\nint f(volatile int x){}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("int $F(...) { ... }", &[1, 2, 3, 4, 8, 9, 10]),
+                ("static int $F(...) { ... }", &[1, 2, 3, 4, 8, 9, 10]),
+                ("const int $F(...) { ... }", &[2, 4]),
+                ("volatile int $F(...) { ... }", &[10]),
+                ("const $T $F(...) { ... }", &[2, 4, 7]),
+                ("int *$F(...) { ... }", &[5, 6, 7]),
+                ("const int *$F(...) { ... }", &[6]),
+                ("int * const $F(...) { ... }", &[7]),
+            ],
+        );
+        assert_each(
+            lang,
+            params,
+            &[
+                ("$T $F(const char *$X) { ... }", &[1]),
+                ("$T $F(char *$X) { ... }", &[1, 2]),
+                ("$T $F(const int $X) { ... }", &[3, 5]),
+                ("$T $F(int $X) { ... }", &[3, 4, 5, 6]),
+                ("$T $F(const $P $X) { ... }", &[3, 5]),
+                ("$T $F(volatile int $X) { ... }", &[6]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn c_parameter_patterns_distinguish_pointers_and_references() {
+    let c = "int a(char *s){}\nint b(char s){}\nint c(const char *s){}\nint d(char **s){}\nint e(int s[]){}\n";
+    assert_each(
+        LanguageId::C,
+        c,
+        &[
+            ("$T $F(char *$X) { ... }", &[1, 3]),
+            ("$T $F($P $X) { ... }", &[1, 2, 3, 4, 5]),
+            ("$T $F($P *$X) { ... }", &[1, 3, 4]),
+        ],
+    );
+    let cpp = "int a(char &s){}\nint b(char s){}\nint c(const char &s){}\nint d(char *s){}\nint e(int &&s){}\n";
+    assert_each(
+        LanguageId::Cpp,
+        cpp,
+        &[
+            ("$T $F($P &$X) { ... }", &[1, 3]),
+            ("$T $F($P $X) { ... }", &[1, 2, 3, 4, 5]),
+        ],
+    );
+}
+
+#[test]
+fn c_declaration_patterns_follow_the_declared_type() {
+    let src = "void f() {\n  int a = g();\n  const int b = g();\n  static int c = g();\n  int *d = g();\n  const char *e = g();\n  char *h = g();\n  volatile int i = g();\n  char j[4] = g();\n  int k;\n  k = g();\n  int *m;\n  int n, o = g();\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("$T $X = g();", &[2, 3, 4, 5, 6, 7, 8, 9, 13]),
+                ("$T $X = $V;", &[2, 3, 4, 5, 6, 7, 8, 9, 13]),
+                ("int $X = g();", &[2, 3, 4, 8, 13]),
+                ("const int $X = g();", &[3]),
+                ("static int $X = g();", &[4]),
+                ("const $T $X = g();", &[3]),
+                ("int *$X = g();", &[5]),
+                ("$T *$X = g();", &[5, 6, 7]),
+                ("char *$X = g();", &[6, 7]),
+                ("const char *$X = g();", &[6]),
+                ("char $X[$N] = g();", &[9]),
+                ("$T $X;", &[10, 12, 13]),
+                ("int $X;", &[10, 13]),
+                ("$T *$X;", &[12]),
+                ("$X = g()", &[2, 3, 4, 5, 6, 7, 8, 9, 11, 13]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn c_assigned_names_are_the_declared_names() {
+    let src = "void f() {\n  char *a = malloc(1);\n  free(a);\n}\nvoid g() {\n  int a[2] = {0};\n  free(a);\n}\nvoid h() {\n  int **a = malloc(1);\n  free(a);\n}\nvoid i() {\n  char *a = malloc(1);\n  free(*a);\n}\nvoid j() {\n  char &r = x;\n  free(r);\n}\n";
+    assert_each(
+        LanguageId::Cpp,
+        src,
+        &[
+            ("$X = $V;\n...\nfree($X);", &[2, 6, 10, 18]),
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("$T $X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("char *$X = malloc(...);\n...\nfree($X);", &[2]),
+            ("char $X = malloc(...);", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_go_receiver_is_not_a_parameter() {
+    let src = "package m\n\nfunc (r R) e() {}\nfunc h(a int) {}\nfunc (r *R) f(w http.ResponseWriter, q *http.Request) {}\nfunc g(w http.ResponseWriter, q *http.Request) {}\nfunc i() {}\nfunc (R) j(x int) {}\nfunc k(a, b int) {}\nfunc (r *http.Request) l() {}\nfunc (r R) n(a int) int { return a }\n";
+    assert_each(
+        LanguageId::Go,
+        src,
+        &[
+            ("func $F($X $T) { ... }", &[4]),
+            ("func $F(...) { ... }", &[3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            ("func $F() { ... }", &[7]),
+            ("func $F(..., $X *http.Request, ...) { ... }", &[5, 6]),
+            ("func $F(..., $X $T, ...) { ... }", &[4, 5, 6, 8, 9, 11]),
+            ("func $F($X $T, ...) { ... }", &[4, 6, 9]),
+            ("func $F(..., $X int, ...) { ... }", &[4, 8, 9, 11]),
+            ("func ($R $T) $F(...) { ... }", &[3, 5, 10, 11]),
+            ("func $F($A, $B $T) { ... }", &[9]),
+        ],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "patterns:\n- pattern-inside: |\n    func $F(..., $X *http.Request, ...) {\n      ...\n    }\n- pattern: sink()",
+        "package m\n\nfunc (r *http.Request) a() {\n\tsink()\n}\nfunc b(r *http.Request) {\n\tsink()\n}\nfunc (s S) c(r *http.Request) {\n\tsink()\n}\n",
+        &[7, 10],
+    );
+}
+
+#[test]
+fn go_grouped_parameters_are_separate_parameters() {
+    let src = "package m\n\nfunc a(event string, n int) {\n}\n\nfunc c(x, event string) {\n}\n\nfunc d(string) {\n}\n";
+    assert_each(
+        LanguageId::Go,
+        src,
+        &[
+            ("func $H($A string, $B string) { ... }", &[6]),
+            ("func $H(..., event string, ...) { ... }", &[3, 6]),
+            ("func $H(..., $X string) { ... }", &[6]),
+            ("func $H($A, $B) { ... }", &[]),
+        ],
+    );
+    assert_lines(
+        LanguageId::Go,
+        &block("func $F(..., $X $T, ...) {\n  ...\n  sink($X)\n}"),
+        "package m\n\nfunc a(x, y string) {\n\tsink(y)\n}\n\nfunc b(x, y string) {\n\tsink(z)\n}\n",
+        &[3],
+    );
+}
+
+#[test]
+fn a_statement_in_a_sequence_matches_only_where_semgrep_looks() {
+    assert_each(
+        LanguageId::Python,
+        "async def f0():\n    start()\n    sink(1)\nasync def f1():\n    start()\n    a[sink(1)]\nasync def f2():\n    start()\n    a[sink(1)] = 2\nasync def f3():\n    start()\n    a = sink(1)[0]\nasync def f4():\n    start()\n    a = a[1:sink(1)]\nasync def f5():\n    start()\n    sink(1).b\nasync def f6():\n    start()\n    x = sink(1).b()\nasync def f7():\n    start()\n    x = foo(a, k=sink(1))\nasync def f8():\n    start()\n    x = [sink(1)]\nasync def f9():\n    start()\n    x = {sink(1)}\nasync def f10():\n    start()\n    x = {\"a\": sink(1)}\nasync def f11():\n    start()\n    x = (sink(1), 2)\nasync def f12():\n    start()\n    x = -sink(1)\nasync def f13():\n    start()\n    x = not sink(1)\nasync def f14():\n    start()\n    x = 1 + foo(sink(1))\nasync def f15():\n    start()\n    x = sink(1) < b\nasync def f16():\n    start()\n    x = a < sink(1) < b\nasync def f17():\n    start()\n    x = lambda: sink(1)\nasync def f18():\n    start()\n    return sink(1)\nasync def f19():\n    start()\n    r = sink(1)\nasync def f20():\n    start()\n    raise sink(1)\nasync def f21():\n    start()\n    x = await sink(1)\nasync def f22():\n    start()\n    x = f\"{sink(1)}\"\nasync def f23():\n    start()\n    a += sink(1)\n",
+        &[(
+            "start()\n...\nsink($X)",
+            &[
+                2, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47, 56, 59, 65, 68, 71,
+            ],
+        )],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f0() {\n	start()\n	sink(1)\n}\nfunc f1() {\n	start()\n	x = a[sink(1)]\n}\nfunc f2() {\n	start()\n	_ = T{A: sink(1)}\n}\nfunc f3() {\n	start()\n	_ = []int{sink(1)}\n}\nfunc f4() {\n	start()\n	x = *sink(1)\n}\nfunc f5() {\n	start()\n	x = &T{sink(1)}\n}\nfunc f6() {\n	start()\n	x = sink(1)[0]\n}\nfunc f7() {\n	start()\n	x = sink(1)[1:2]\n}\nfunc f8() {\n	start()\n	x = <-sink(1)\n}\nfunc f9() {\n	start()\n	x = []T{{A: sink(1)}}\n}\nfunc f10() {\n	start()\n	if x := sink(1); x {}\n}\nfunc f11() {\n	start()\n	switch x := sink(1); x {}\n}\nfunc f12() {\n	start()\n	if x == sink(1) {}\n}\nfunc f13() {\n	start()\n	x = -sink(1)\n}\nfunc f14() {\n	start()\n	x := foo(sink(1))\n}\nfunc f15() {\n	start()\n	return sink(1)\n}\nfunc f16() {\n	start()\n	go sink(1)\n}\nfunc f17() {\n	start()\n	defer sink(1)\n}\n",
+        &[("start()\n...\nsink($X)", &[4, 44, 48, 56, 60, 64])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f0() {\n  start();\n  sink(1);\n}\nvoid f1() {\n  start();\n  x = a[sink(1)];\n}\nvoid f2() {\n  start();\n  x = *sink(1);\n}\nvoid f3() {\n  start();\n  x = &sink(1);\n}\nvoid f4() {\n  start();\n  x = sink(1)->b;\n}\nvoid f5() {\n  start();\n  x = sink(1)[0];\n}\nvoid f6() {\n  start();\n  x = sink(1), 2;\n}\nvoid f7() {\n  start();\n  x = sink(1).b;\n}\nvoid f8() {\n  start();\n  x = (char *)sink(1);\n}\nvoid f9() {\n  start();\n  label: sink(1);\n}\nvoid f10() {\n  start();\n  case_: sink(1);\n}\nvoid f11() {\n  start();\n  return sink(1);\n}\nvoid f12() {\n  start();\n  r = sink(1);\n}\nvoid f13() {\n  start();\n  int y = foo(sink(1));\n}\nvoid f14() {\n  start();\n  int y[] = {sink(1)};\n}\nvoid f15() {\n  start();\n  x = -sink(1);\n}\n",
+        &[(
+            "start();\n...\nsink($X);",
+            &[2, 30, 34, 38, 42, 46, 50, 54, 58, 62],
+        )],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f0() {\n  start();\n  sink(1);\n}\nvoid f1() {\n  start();\n  x = a[sink(1)];\n}\nvoid f2() {\n  start();\n  x = *sink(1);\n}\nvoid f3() {\n  start();\n  x = &sink(1);\n}\nvoid f4() {\n  start();\n  x = sink(1)->b;\n}\nvoid f5() {\n  start();\n  x = sink(1)[0];\n}\nvoid f6() {\n  start();\n  x = sink(1), 2;\n}\nvoid f7() {\n  start();\n  x = sink(1).b;\n}\nvoid f8() {\n  start();\n  x = (char *)sink(1);\n}\nvoid f9() {\n  start();\n  label: sink(1);\n}\nvoid f10() {\n  start();\n  case_: sink(1);\n}\nvoid f11() {\n  start();\n  return sink(1);\n}\nvoid f12() {\n  start();\n  r = sink(1);\n}\nvoid f13() {\n  start();\n  int y = foo(sink(1));\n}\nvoid f14() {\n  start();\n  int y[] = {sink(1)};\n}\nvoid f15() {\n  start();\n  x = -sink(1);\n}\nvoid f16() {\n  start();\n  throw sink(1);\n}\nvoid f17() {\n  start();\n  std::string x(sink(1));\n}\nvoid f18() {\n  start();\n  std::string x{sink(1)};\n}\nvoid f19() {\n  start();\n  Foo x(a, sink(1));\n}\nvoid f20() {\n  start();\n  std::vector<int> v{sink(1), 2};\n}\nvoid f21() {\n  start();\n  new Foo(sink(1));\n}\nvoid f22() {\n  start();\n  return new Foo(sink(1));\n}\nvoid f23() {\n  start();\n  auto p = new Foo(sink(1));\n}\nvoid f24() {\n  start();\n  x = sink(1)->y();\n}\n",
+        &[(
+            "start();\n...\nsink($X);",
+            &[
+                2, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74, 78, 82, 90, 94,
+            ],
+        )],
+    );
+}
+
+#[test]
+fn statement_patterns_look_through_labels_and_go_initializers() {
+    for (language, source, pattern) in [
+        (
+            LanguageId::Go,
+            "package m\n\nfunc f() {\n\tstart()\n\tif x := sink(1); x {}\n}\n",
+            "start()\n...\n$X := sink($Y)",
+        ),
+        (
+            LanguageId::Go,
+            "package m\n\nfunc f() {\n\tstart()\n\tswitch x := sink(1); x {}\n}\n",
+            "start()\n...\n$X := sink($Y)",
+        ),
+        (
+            LanguageId::Go,
+            "package m\n\nfunc f() {\n\tstart()\nL:\n\tx = sink(1)\n}\n",
+            "start()\n...\nx = sink($X)",
+        ),
+        (
+            LanguageId::C,
+            "void f() {\n  start();\n  label: x = sink(1);\n}\n",
+            "start();\n...\nx = sink(1);",
+        ),
+        (
+            LanguageId::C,
+            "void f() {\n  start();\n  L: return sink(1);\n}\n",
+            "start();\n...\nreturn sink($X);",
+        ),
+    ] {
+        let expected = source[..source.find("start").unwrap()]
+            .matches('\n')
+            .count() as u32
+            + 1;
+        assert_lines(language, &block(pattern), source, &[expected]);
+    }
+}
+
+#[test]
+fn returned_and_declared_values_are_searched_throughout() {
+    assert_each(
+        LanguageId::Python,
+        "def f0():\n    start()\n    return x[sink(1)]\ndef f1():\n    start()\n    return sink(1)[0]\ndef f2():\n    start()\n    return lambda: sink(1)\ndef f3():\n    start()\n    return [sink(1) for i in x]\ndef f4():\n    start()\n    return sink(1) if x else 0\ndef f5():\n    start()\n    return a < sink(1) < b\ndef f6():\n    start()\n    return f(a[sink(1)])\ndef f7():\n    start()\n    x: int = a[sink(1)]\ndef f8():\n    start()\n    x = f(a[sink(1)])\ndef f9():\n    start()\n    f(a[sink(1)])\ndef f10():\n    start()\n    x += a[sink(1)]\ndef f11():\n    start()\n    x = y = a[sink(1)]\ndef f12():\n    start()\n    yield a[sink(1)]\n",
+        &[("start()\n...\nsink($X)", &[2, 5, 8, 11, 14, 17, 20, 23])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f0() {\n\tstart()\n\treturn *sink(1)\n}\nfunc f1() {\n\tstart()\n\treturn a[sink(1)]\n}\nfunc f2() {\n\tstart()\n\treturn T{A: sink(1)}\n}\nfunc f3() {\n\tstart()\n\treturn sink(1)[0]\n}\nfunc f4() {\n\tstart()\n\treturn <-sink(1)\n}\nfunc f5() {\n\tstart()\n\treturn 1, a[sink(1)]\n}\nfunc f6() {\n\tstart()\n\tvar x = a[sink(1)]\n}\nfunc f7() {\n\tstart()\n\tvar y = T{A: sink(1)}\n}\nfunc f8() {\n\tstart()\n\tx := *sink(1)\n}\nfunc f9() {\n\tstart()\n\tx += a[sink(1)]\n}\nfunc f10() {\n\tstart()\n\tx = f(T{A: sink(1)})\n}\nfunc f11() {\n\tstart()\n\tf(a[sink(1)])\n}\nfunc f12() {\n\tstart()\n\tswitch t := sink(1).(type) {}\n}\n",
+        &[("start()\n...\nsink($X)", &[4, 8, 12, 16, 20, 24, 28, 32])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f0() {\n  start();\n  return *sink(1);\n}\nvoid f1() {\n  start();\n  return a[sink(1)];\n}\nvoid f2() {\n  start();\n  return sink(1)->b;\n}\nvoid f3() {\n  start();\n  return (sink(1), 2);\n}\nvoid f4() {\n  start();\n  int y = *sink(1);\n}\nvoid f5() {\n  start();\n  int y = a[sink(1)];\n}\nvoid f6() {\n  start();\n  int y = x ? sink(1) : 0;\n}\nvoid f7() {\n  start();\n  int y[] = {a[sink(1)]};\n}\nvoid f8() {\n  start();\n  int y = f(a[sink(1)]);\n}\nvoid f9() {\n  start();\n  return z = a[sink(1)];\n}\nvoid f10() {\n  start();\n  x = *sink(1);\n}\nvoid f11() {\n  start();\n  x = f(a[sink(1)]);\n}\nvoid f12() {\n  start();\n  f(a[sink(1)]);\n}\nvoid f13() {\n  start();\n  x += *sink(1);\n}\nvoid f14() {\n  start();\n  x = z = a[sink(1)];\n}\nvoid f15() {\n  start();\n  if (sink(1)) {}\n}\n",
+        &[(
+            "start();\n...\nsink($X);",
+            &[2, 6, 10, 14, 18, 22, 26, 30, 34, 38],
+        )],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f0() {\n  start();\n  return new Foo(a[sink(1)]);\n}\nvoid f1() {\n  start();\n  auto p = new Foo(*sink(1));\n}\nvoid f2() {\n  start();\n  Foo y{*sink(1)};\n}\nvoid f3() {\n  start();\n  return x ? sink(1) : 0;\n}\nvoid f4() {\n  start();\n  Foo y(a[sink(1)]);\n}\nvoid f5() {\n  start();\n  throw a[sink(1)];\n}\nvoid f6() {\n  start();\n  delete *sink(1);\n}\nvoid f7() {\n  start();\n  x = sink(1) ? 1 : 2;\n}\n",
+        &[("start();\n...\nsink($X);", &[2, 6, 10, 14])],
+    );
+}
+
+#[test]
+fn a_typed_go_var_is_searched_throughout() {
+    assert_lines(
+        LanguageId::Go,
+        &block("start()\n...\nsink($X)"),
+        "package m\n\nfunc f() {\n\tstart()\n\tvar y int = *sink(1)\n}\n",
+        &[4],
+    );
+}
+
+#[test]
+fn keyword_arguments_leave_nothing_over_without_a_trailing_ellipsis() {
+    let src = "f(x, shell=True, y=1)\nf(x, shell=True)\nf(shell=True)\nf(shell=True, x=1)\nf(y=1, shell=True)\nf(x, y=1, shell=True)\nf(shell=True, a)\nf(x, shell=False)\nf(a, b, shell=True, check=True, y=1)\nf(check=True, shell=True)\nf(shell=True, check=True)\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("f(..., shell=True)", &[2, 3, 5, 6, 10]),
+            ("f(..., shell=True, ...)", &[1, 2, 3, 4, 5, 6, 7, 9, 10, 11]),
+            ("f(shell=True)", &[3]),
+            ("f($X, shell=True)", &[2]),
+            ("f($X, shell=True, ...)", &[1, 2, 6, 9]),
+            ("f($X, ..., shell=True)", &[2, 6]),
+            ("f(..., shell=True, check=True)", &[10, 11]),
+            ("f(..., check=True, ..., shell=True)", &[10, 11]),
+            ("f(shell=True, check=True)", &[10, 11]),
+            ("f(x, ..., y=$Y)", &[1]),
+            ("f(..., y=$Y, shell=$S)", &[1, 5, 6]),
+            ("f(..., shell=True, $X)", &[2, 7]),
+            ("f(..., $X, shell=True)", &[2]),
+            ("f(..., $X)", &[7]),
+        ],
+    );
+}
+
+#[test]
+fn either_branches_may_use_a_metavariable_as_string_or_code_independently() {
+    let src = "foo(\"a\")\nbar(b)\nfoo(c)\nbar(\"d\")\nfoo(\"b\")\nbar(x, \"x\")\nbaz(1)\n";
+    for formula in [
+        "pattern-either:\n- pattern: foo(\"$X\")\n- pattern: bar($X)",
+        "pattern-either:\n- patterns:\n  - pattern: foo(\"$X\")\n- pattern: bar($X)",
+        "patterns:\n- pattern-either:\n  - pattern: foo(\"$X\")\n  - pattern: bar($X)\n- focus-metavariable: $X",
+    ] {
+        assert_lines(LanguageId::Python, formula, src, &[1, 2, 4, 5]);
+    }
+}
+
+#[test]
+fn python_statement_forms_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x: 1\nb = lambda: 2\nc = lambda x, y: 3\nd = lambda v: v + 1\n",
+        &[("lambda $X: ...", &[1, 4]), ("lambda $X: $E", &[1, 4])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x, y: 1\nb = lambda x: 2\nc = lambda y, x: 3\n",
+        &[("lambda x, y: ...", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept ValueError:\n    h()\n\ntry:\n    g()\nexcept KeyError:\n    h()\nexcept ValueError:\n    i()\n\ntry:\n    g()\nexcept ValueError as e:\n    h()\nfinally:\n    z()\n\ntry:\n    g()\nexcept:\n    h()\n\ntry:\n    g()\nexcept (A, B):\n    h()\nelse:\n    k()\n",
+        &[
+            ("try:\n    ...\nexcept $E:\n    ...", &[1, 6]),
+            ("try:\n    ...\nexcept ValueError:\n    ...", &[1, 6]),
+            ("try:\n    ...\nexcept:\n    ...", &[20]),
+            ("try:\n    ...\nexcept $E as $N:\n    ...", &[]),
+            ("try:\n    ...\nfinally:\n    ...", &[13]),
+            ("try:\n    ...\nexcept ...:\n    ...", &[1, 6, 20]),
+            (
+                "try:\n    ...\nexcept KeyError:\n    ...\nexcept ValueError:\n    ...",
+                &[6],
+            ),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "with open(a) as f:\n    g()\nwith open(a) as f, open(b) as h:\n    g()\nwith lock:\n    g()\nwith x, open(a):\n    g()\nasync def t():\n    async with open(a) as f:\n        g()\n",
+        &[
+            ("with open($P) as $F:\n    ...", &[1, 3, 10]),
+            ("with open($P) as $F, open($Q) as $G:\n    ...", &[3]),
+            ("with open($P):\n    ...", &[7]),
+            ("with $X:\n    ...", &[1, 3, 5, 7, 10]),
+            ("with x, open(a):\n    ...", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "match v:\n    case 1:\n        g()\nmatch w:\n    case \"a\":\n        h()\n    case _:\n        g()\n",
+        &[
+            ("match $X:\n    case 1:\n        ...", &[1]),
+            ("match v:\n    case $P:\n        ...", &[1]),
+            ("match $X:\n    case _:\n        g()", &[4]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "while a:\n    g()\nelse:\n    h()\nwhile a:\n    g()\nfor i in x:\n    g()\nelse:\n    h()\nfor i in x:\n    g()\n",
+        &[
+            ("while $C:\n    ...\nelse:\n    ...", &[1]),
+            ("while $C:\n    ...", &[1, 5]),
+            ("for $I in $X:\n    ...", &[7, 11]),
+            ("for $I in $X:\n    ...\nelse:\n    ...", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "x = 1\ny: int = 2\nz: str\nw += 3\n",
+        &[
+            ("$X = $V", &[1, 2]),
+            ("$X = 2", &[2]),
+            ("$X: int = $V", &[2]),
+            ("$X: $T = $V", &[2]),
+            ("$X: $T", &[3]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def a(x=1):\n    pass\ndef b(x: int = 1):\n    pass\ndef c(y=1):\n    pass\ndef d(x: str):\n    pass\ndef e(x):\n    pass\n",
+        &[
+            ("def $F($X=$D):\n    ...", &[1, 3, 5]),
+            ("def $F(x=1):\n    ...", &[1, 3]),
+            ("def $F($X: int = $D):\n    ...", &[3]),
+            ("def $F($X: $T):\n    ...", &[3, 7]),
+            ("def $F($X):\n    ...", &[1, 3, 5, 7, 9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = [i for i in x]\nb = [1, 2]\nc = {i for i in x}\nd = {i: 1 for i in x}\ne = (i for i in x)\nf = {1, 2}\ng = {1: 2}\nh = []\n",
+        &[
+            ("[...]", &[1, 2, 8]),
+            ("{...}", &[3, 4, 6, 7]),
+            ("$X = [...]", &[1, 2, 8]),
+            ("[$Y for $Y in $Z]", &[1]),
+            ("[... for ... in $Z]", &[1]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "if a:\n    g()\nelif b:\n    h()\nif b:\n    h()\nif a:\n    g()\nelse:\n    if b:\n        h()\n",
+        &[
+            ("if b:\n    ...", &[3, 5, 10]),
+            ("if $C:\n    h()", &[3, 5, 10]),
+            ("if b:\n    h()", &[3, 5, 10]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "@x\ndef a():\n    pass\n@x()\ndef b():\n    pass\n@x(1)\ndef c():\n    pass\n@y\ndef d():\n    pass\n@m.x\ndef e():\n    pass\n",
+        &[
+            ("@x\ndef $F(...):\n    ...", &[1, 4]),
+            ("@x(...)\ndef $F(...):\n    ...", &[1, 4, 7]),
+            ("@x()\ndef $F(...):\n    ...", &[1, 4]),
+            ("@$D\ndef $F(...):\n    ...", &[1, 4, 10, 13]),
+            ("@$D(...)\ndef $F(...):\n    ...", &[1, 4, 7, 10, 13]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def f():\n    return\ndef g():\n    return 1\ndef h():\n    return None\ndef i():\n    return 1, 2\n",
+        &[
+            ("return ...", &[2, 4, 6, 8]),
+            ("return $X", &[4, 6, 8]),
+            ("return", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "x = 1\nfoo(x)\ny = foo(x)\nz += x\nif x == 2: pass\nf(k=x)\n",
+        &[
+            ("... = x", &[]),
+            ("... = foo(...)", &[3]),
+            ("$A = ...", &[1, 3]),
+            ("... == 2", &[5]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\n    h()\nexcept E:\n    pass\nif c:\n    g()\n    h()\nfor i in x:\n    g()\n    h()\n",
+        &[
+            ("if c:\n    ...\n    g()", &[6]),
+            ("if c:\n    g()\n    ...", &[6]),
+            ("if c:\n    g()", &[]),
+            ("if c:\n    h()", &[]),
+            ("if c:\n    ...\n    h()", &[6]),
+            ("for i in x:\n    g()", &[]),
+            ("for i in x:\n    ...\n    g()", &[9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "x = 1\nfoo()\nreturn_ = 2\nif a:\n    b\npass\n",
+        &[("if a:\n    $S", &[4]), ("x = 1\n$S", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def f():\n    a = 1\n    b = 2\ndef f():\n    a = 1\n    g()\ndef f():\n    a = 1\n    if x:\n        pass\ndef f():\n    a = 1\n    return 2\ndef f():\n    a = 1\n    pass\n",
+        &[("def f():\n    a = 1\n    $S", &[1, 4, 7, 11, 14])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept A:\n    h()\nexcept B:\n    i()\ntry:\n    g()\nexcept A:\n    h()\nfinally:\n    z()\ntry:\n    g()\nexcept A:\n    h()\nelse:\n    z()\ntry:\n    g()\nexcept A as e:\n    h()\ntry:\n    g()\n    k()\nexcept A:\n    h()\n    j()\ntry:\n    g()\nfinally:\n    z()\n",
+        &[
+            ("try:\n    ...\nexcept A:\n    ...", &[1, 23]),
+            ("try:\n    ...\nexcept B:\n    ...", &[1]),
+            (
+                "try:\n    ...\nexcept B:\n    ...\nexcept A:\n    ...",
+                &[1],
+            ),
+            ("try:\n    ...\nexcept A:\n    ...\nfinally:\n    ...", &[7]),
+            ("try:\n    ...\nexcept A:\n    ...\nelse:\n    ...", &[13]),
+            ("try:\n    ...\nexcept A as $E:\n    ...", &[19]),
+            ("try:\n    ...\nexcept A:\n    h()", &[1]),
+            ("try:\n    ...\nexcept A:\n    j()", &[]),
+            ("try:\n    g()\nexcept A:\n    ...", &[1]),
+            ("try:\n    ...\nfinally:\n    z()", &[7, 29]),
+            ("try:\n    ...\nexcept $E:\n    h()", &[1]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept (A, Exception) as e:\n    pass\ntry:\n    g()\nexcept Exception as e:\n    pass\ntry:\n    g()\nexcept Exception as e:\n    h()\n    pass\n",
+        &[("try:\n    ...\nexcept Exception as $E:\n    pass", &[5])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept Exception as e:\n    pass\ntry:\n    g()\nexcept (A, Exception):\n    pass\ntry:\n    g()\nexcept Exception:\n    pass\n",
+        &[("try:\n    ...\nexcept Exception:\n    ...", &[9])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "with a() as x, b() as y:\n    g()\nwith b() as y, a() as x:\n    g()\nwith a() as x, c(), b() as y:\n    g()\nwith a() as x:\n    with b() as y:\n        g()\nasync with a() as x:\n    g()\n",
+        &[
+            // Semgrep also reports line 7, two `with` statements nested by hand: a known
+            // limit.
+            ("with a() as $X, b() as $Y:\n    ...", &[1]),
+            ("with b() as $Y, a() as $X:\n    ...", &[3]),
+            ("with b() as $Y:\n    ...", &[1, 3, 5, 8]),
+            ("with $E as $N:\n    ...", &[1, 3, 5, 7, 8, 10]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "match v:\n    case 1:\n        g()\n    case \"a\":\n        h()\nmatch v:\n    case x if x > 0:\n        g()\n    case [a, b]:\n        h()\n    case Foo(x=1):\n        k()\n    case _:\n        g()\n",
+        &[
+            ("match $V:\n    case 1:\n        ...", &[1]),
+            ("match $V:\n    case \"a\":\n        ...", &[1]),
+            (
+                "match $V:\n    case 1:\n        ...\n    case \"a\":\n        ...",
+                &[1],
+            ),
+            (
+                "match $V:\n    case \"a\":\n        ...\n    case 1:\n        ...",
+                &[1],
+            ),
+            ("match $V:\n    case $P:\n        g()", &[1, 6]),
+            ("match $V:\n    case $P:\n        ...", &[1, 6]),
+            ("match $V:\n    case _:\n        ...", &[6]),
+            ("match $V:\n    case [a, b]:\n        ...", &[6]),
+            ("match $V:\n    case Foo(x=1):\n        ...", &[6]),
+            ("match $V:\n    case 2:\n        ...", &[]),
+            ("match v:\n    case 1:\n        h()", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "if a:\n    g()\nelif b:\n    h()\nelse:\n    k()\nif a:\n    g()\nelif b:\n    h()\nelif c:\n    i()\n",
+        &[
+            ("if b:\n    ...", &[3, 9]),
+            ("if b:\n    ...\nelse:\n    ...", &[3, 9]),
+            ("if b:\n    h()\nelse:\n    k()", &[3]),
+            ("if c:\n    ...", &[11]),
+            ("if b:\n    ...\nelif c:\n    ...", &[9]),
+            ("if $C:\n    ...\nelse:\n    ...", &[1, 3, 7, 9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "if c:\n    g()\n    h()\nif c:\n    h()\n    g()\nif c:\n    x()\n    g()\n    y()\n",
+        &[
+            ("if c:\n    g()\n    ...", &[1]),
+            ("if c:\n    ...\n    g()", &[1, 4, 7]),
+            ("if c:\n    ...\n    g()\n    ...", &[1, 4, 7]),
+            ("if c:\n    g()\n    ...\n    h()", &[1]),
+            ("if c:\n    x()\n    ...\n    y()", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def f():\n    a()\n    b()\ndef f():\n    b()\n    a()\ndef f():\n    x = 1\n    a()\n    c()\n",
+        &[
+            ("def f():\n    ...\n    a()", &[1, 4, 7]),
+            ("def f():\n    a()\n    ...", &[1]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "f = lambda: 1\ng = lambda x: x\nh = lambda x, y: x\ni = lambda *a: 1\n",
+        &[
+            ("lambda: ...", &[1]),
+            ("lambda $X: ...", &[2]),
+            ("lambda $X, $Y: ...", &[3]),
+            ("lambda *$A: ...", &[4]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = [i for i in x]\nfoo([])\nfoo([i for i in x])\nfoo({k: 1 for k in x})\nfoo((i for i in x))\nfoo(i for i in x)\n",
+        &[
+            ("foo([...])", &[2, 3, 6]),
+            ("foo({...})", &[4]),
+            ("[$X for $X in x]", &[1, 3, 6]),
+            ("{$X for $X in x}", &[]),
+            ("($X for $X in x)", &[5]),
+            ("{$K: 1 for $K in x}", &[4]),
+            ("foo($X for $X in x)", &[3, 6]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept A as e:\n    h()\ntry:\n    g()\nexcept:\n    h()\ntry:\n    g()\nexcept (A, B) as e:\n    h()\n",
+        &[("try:\n    ...\nexcept ...:\n    ...", &[1, 5, 9])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "match v:\n    case x if x > 0:\n        g()\nmatch v:\n    case x:\n        g()\nmatch v:\n    case 1 if a:\n        g()\n",
+        &[
+            ("match $V:\n    case x:\n        ...", &[1, 4]),
+            ("match $V:\n    case x if x > 0:\n        ...", &[1, 4]),
+            ("match $V:\n    case $P:\n        ...", &[1, 4, 7]),
+            ("match $V:\n    case $P if $C:\n        ...", &[1, 4, 7]),
+            ("match $V:\n    case 1:\n        ...", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x=1: 1\nb = lambda x, y=1: 1\n",
+        &[("lambda x: ...", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x=1: 1\nb = lambda x, y=1: 1\nc = lambda *, x: 1\n",
+        &[("lambda $X: ...", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def a(x):\n    pass\ndef b(*, x):\n    pass\ndef c(x, /):\n    pass\n",
+        &[("def $F($X):\n    ...", &[1])],
+    );
+    assert_lines(
+        LanguageId::Python,
+        "patterns:\n- pattern: $S\n- pattern-inside: \"if a:\\n    ...\\n\"",
+        "x = 1\nfoo()\nreturn_ = 2\nif a:\n    b\npass\n",
+        &[4, 5],
+    );
+    assert_lines(
+        LanguageId::Python,
+        "patterns:\n- pattern-inside: \"if b:\\n    ...\\n\"\n- pattern: $F()",
+        "if a:\n    g()\nelif b:\n    h()\nelse:\n    k()\nif a:\n    g()\nelif b:\n    h()\nelif c:\n    i()\n",
+        &[4, 6, 10, 12],
+    );
+}
+
+#[test]
+fn go_statement_forms_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a() error { return nil }\nfunc b() (int, error) { return 0, nil }\nfunc c() (int, string, error) { return 0, \"\", nil }\nfunc d() (error, int) { return nil, 0 }\nfunc e() (n int, err error) { return }\nfunc f() int { return 0 }\nfunc g() {}\nfunc h() (error) { return nil }\n",
+        &[
+            ("func $F(...) (..., error) { ... }", &[4, 5, 7]),
+            ("func $F(...) error { ... }", &[3, 10]),
+            ("func $F(...) (error) { ... }", &[3, 10]),
+            ("func $F(...) (int, error) { ... }", &[4, 7]),
+            ("func $F(...) ($A, error) { ... }", &[4, 7]),
+            ("func $F(...) ($A, $B) { ... }", &[4, 6, 7]),
+            ("func $F(...) (error, ...) { ... }", &[6]),
+            ("func $F(...) (...) { ... }", &[4, 5, 6, 7]),
+            ("func $F(...) (..., $E, ...) { ... }", &[4, 5, 6, 7]),
+            ("func $F(...) $R { ... }", &[3, 4, 5, 6, 7, 8, 10]),
+            ("func $F(...) (n int, err error) { ... }", &[4, 7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tfor i := 0; i < n; i++ {\n\t\tg()\n\t}\n\tfor j := 1; j < n; j++ {\n\t}\n\tfor i := 0; ; {\n\t}\n\tfor x {\n\t}\n\tfor {\n\t}\n\tfor _, v := range xs {\n\t}\n\tfor k := range xs {\n\t}\n\tfor i = 0; i < 10; i += 2 {\n\t}\n}\n",
+        &[
+            ("for $I := 0; $I < $N; $I++ { ... }", &[4]),
+            ("for $I := 0; ...; ... { ... }", &[4]),
+            ("for ... { ... }", &[4, 7, 9, 11, 13, 15, 17, 19]),
+            ("for $X { ... }", &[11]),
+            ("for $I := $A; $C; $P { ... }", &[4, 7]),
+            ("for ...; $I < $N; ... { ... }", &[4, 7, 19]),
+            ("for $K := range $X { ... }", &[17]),
+            ("for $K, $V := range $X { ... }", &[15]),
+            ("for ...; ...; ... { ... }", &[4, 7, 19]),
+            ("for $I := range $X { ... }", &[17]),
+            ("for _, $V := range $X { ... }", &[15]),
+            ("for range $X { ... }", &[]),
+            ("for ; ; { ... }", &[13]),
+            ("for { ... }", &[13]),
+            ("for $I = 0; $I < 10; $I += $S { ... }", &[19]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\t_ = T{InsecureSkipVerify: true}\n\t_ = &tls.Config{MinVersion: 1, InsecureSkipVerify: true}\n\t_ = map[string]int{\"InsecureSkipVerify\": 1}\n\tx.InsecureSkipVerify = true\n\t_ = T{A: 1, B: T{InsecureSkipVerify: true}}\n\t_ = []T{{InsecureSkipVerify: true}}\n\t_ = map[string]bool{\"a\": true}\n}\n",
+        &[
+            ("InsecureSkipVerify: true", &[4, 5, 8, 9]),
+            ("InsecureSkipVerify: $V", &[4, 5, 8, 9]),
+            ("$K: true", &[4, 5, 8, 9]),
+            ("T{..., InsecureSkipVerify: true, ...}", &[4, 8]),
+            ("T{$K: true}", &[4, 8]),
+            ("T{InsecureSkipVerify: true}", &[4, 8]),
+            ("T{..., $K: $V, ...}", &[4, 8]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tif a {\n\t\tx := 1\n\t}\n\tif b {\n\t\treturn\n\t}\n\tif c {\n\t\tg()\n\t}\n\tif d {\n\t\tfor {}\n\t}\n}\n",
+        &[("if $C {\n  $S\n}", &[4, 7, 10, 13])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a() { return }\nfunc b() int { return 1 }\nfunc c() (int, int) { return 1, 2 }\n",
+        &[("return ...", &[3, 4, 5])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\ty = x\n\tz := x\n}\n",
+        &[("... = x", &[4, 5])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tif c {\n\t\tg()\n\t\th()\n\t}\n\tif c {\n\t\th()\n\t\tg()\n\t}\n}\n",
+        &[
+            ("if c {\n  ...\n  g()\n}", &[4, 8]),
+            ("if c {\n  h()\n  ...\n}", &[8]),
+            ("if c {\n  g()\n}", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tswitch a {\n\tcase 1:\n\t\tg()\n\t}\n\tswitch a {\n\tcase 2:\n\t\th()\n\tcase 1:\n\t\tg()\n\t\tk()\n\tdefault:\n\t}\n\tswitch a := b.(type) {\n\tcase int:\n\t\tg()\n\t}\n\tselect {\n\tcase <-c:\n\t\tg()\n\t}\n}\n",
+        &[
+            ("switch $X {\ncase $Y:\n  ...\n}", &[4, 8, 16]),
+            ("switch $X {\ncase 1:\n  ...\n}", &[4, 8]),
+            ("switch $X {\ncase 1:\n  g()\n}", &[4]),
+            ("switch $X {\ndefault:\n  ...\n}", &[8]),
+            ("select {\ncase <-$C:\n  ...\n}", &[20]),
+            ("switch $X := $Y.(type) {\ncase $T:\n  ...\n}", &[16]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\ti = 1\n\tif i = 0; i < n {\n\t}\n\tif i := 0; i < n {\n\t}\n\tif ok {\n\t}\n\tswitch i = 0; i {\n\t}\n}\n",
+        &[
+            ("if $I; $C {\n  ...\n}", &[5, 7]),
+            ("if $I := 0; $C {\n  ...\n}", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tbreak L\n\tcontinue M\n\tgoto N\n\tbreak\n}\n",
+        &[("break $L", &[4]), ("continue $L", &[5]), ("goto $L", &[6])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a() error {\n\tx := func() (int, error) { return 0, nil }\n\ty := func() error { return nil }\n\tz := func(a int) {}\n}\n",
+        &[("func(...) (..., error) { ... }", &[4])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\ta := T{InsecureSkipVerify: true}\n\tb := map[string]bool{InsecureSkipVerify: true}\n\tc := map[string]bool{\"InsecureSkipVerify\": true}\nx:\n\ttrue()\n}\n",
+        &[("InsecureSkipVerify: true", &[4, 5]), ("$K: true", &[4, 5])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tx = 1\n\ty := 1\n\tvar z = 1\n\tvar w int = 1\n\ta, b = 1, 2\n\tfor i = 0; i < 3; i++ {\n\t}\n\tfor j := 0; j < 3; j++ {\n\t}\n\tif v = 1; v {\n\t}\n}\n",
+        &[
+            ("$X := 1", &[5]),
+            ("for $I := 0; $I < 3; $I++ { ... }", &[11]),
+            ("for $I = 0; $I < 3; $I++ { ... }", &[9, 11]),
+            ("if $X := 1; $X { ... }", &[]),
+        ],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "patterns:\n- pattern-inside: tls.Config{...}\n- pattern: 'InsecureSkipVerify: true'",
+        "package m\n\nfunc f() {\n\t_ = T{InsecureSkipVerify: true}\n\t_ = &tls.Config{MinVersion: 1, InsecureSkipVerify: true}\n\t_ = map[string]int{\"InsecureSkipVerify\": 1}\n\tx.InsecureSkipVerify = true\n\t_ = T{A: 1, B: T{InsecureSkipVerify: true}}\n\t_ = []T{{InsecureSkipVerify: true}}\n\t_ = map[string]bool{\"a\": true}\n}\n",
+        &[5],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "patterns:\n- pattern-inside: $T{...}\n- pattern: 'InsecureSkipVerify: $V'\n- pattern-not: 'InsecureSkipVerify: false'",
+        "package m\n\nfunc f() {\n\t_ = T{InsecureSkipVerify: true}\n\t_ = &tls.Config{MinVersion: 1, InsecureSkipVerify: true}\n\t_ = map[string]int{\"InsecureSkipVerify\": 1}\n\tx.InsecureSkipVerify = true\n\t_ = T{A: 1, B: T{InsecureSkipVerify: true}}\n\t_ = []T{{InsecureSkipVerify: true}}\n\t_ = map[string]bool{\"a\": true}\n}\n",
+        &[4, 5, 8, 9],
+    );
+}
+
+#[test]
+fn c_and_cpp_statement_forms_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::C,
+        "int a(void);\nint *b(int x);\nstatic void c(char *s);\nint d(int x) { return x; }\nint e = 1;\nvoid f(void);\nextern int g(int);\n",
+        &[
+            ("$T $F(...);", &[1, 2, 3, 6, 7]),
+            ("int $F(...);", &[1, 7]),
+            ("void $F(...);", &[3, 6]),
+            ("$T *$F(...);", &[2]),
+            ("$T $F($P $X);", &[2, 3]),
+            ("int $F(int $X);", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "int a(void);\nint *b(int x);\nstatic void c(char *s);\nint d(int x) { return x; }\nint e = 1;\nvoid f(void);\nextern int g(int);\n",
+        &[
+            ("$T $F(...);", &[1, 2, 3, 6, 7]),
+            ("int $F(...);", &[1, 7]),
+            ("void $F(...);", &[3, 6]),
+            ("$T *$F(...);", &[2]),
+            ("$T $F($P $X);", &[2, 3]),
+            ("int $F(int $X);", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  char *a = malloc(1);\n  use(a);\n  free(a);\n}\nvoid g() {\n  char *b;\n  b = malloc(1);\n  free(b);\n}\nvoid h() {\n  char *c = malloc(1);\n  free(d);\n}\n",
+        &[
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 8]),
+            ("$T *$X = malloc(...);\n...\nfree($X);", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  char *a = malloc(1);\n  use(a);\n  free(a);\n}\nvoid g() {\n  char *b;\n  b = malloc(1);\n  free(b);\n}\nvoid h() {\n  char *c = malloc(1);\n  free(d);\n}\n",
+        &[
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 8]),
+            ("$T *$X = malloc(...);\n...\nfree($X);", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = static_cast<int>(x);\n  b = static_cast<char *>(y);\n  c = reinterpret_cast<int>(x);\n  d = dynamic_cast<D *>(x);\n  e = const_cast<int &>(x);\n  g = static_cast(x);\n  h = foo<int>(x);\n  i = (int)x;\n  j = int(x);\n}\n",
+        &[
+            ("static_cast<$T>($X)", &[2, 3]),
+            ("reinterpret_cast<$T>($X)", &[4]),
+            ("dynamic_cast<$T>($X)", &[5]),
+            ("const_cast<$T>($X)", &[6]),
+            ("static_cast<$T>(x)", &[2]),
+            ("foo<$T>($X)", &[8]),
+            ("foo<int>(x)", &[8]),
+            ("($T)$X", &[9]),
+            ("(int)$X", &[9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = std::make_unique<Foo>();\n  auto b = std::make_unique<Foo>(1, 2);\n  auto c = std::make_unique<Bar>(x);\n  auto d = std::make_shared<Foo>(x);\n  auto e = make_unique<Foo>(x);\n  std::make_unique<int[]>(n);\n}\n",
+        &[
+            ("std::make_unique<$T>(...)", &[2, 3, 4, 7]),
+            ("std::make_unique<Foo>(...)", &[2, 3]),
+            ("std::make_unique<$T>($X)", &[4, 7]),
+            ("std::make_shared<$T>(...)", &[5]),
+            ("make_unique<$T>(...)", &[6]),
+            ("$F<$T>(...)", &[6]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = [](int x) { return x; };\n  auto b = [&]() { g(); };\n  auto c = [=](int x, int y) { return x; };\n  run([this](auto v) { g(v); });\n  auto d = [x] { return x; };\n  auto e = [](int x) -> int { return x; };\n}\n",
+        &[
+            ("[...](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[&](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[=](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[...]($P $X) { ... }", &[2, 5]),
+            ("[...]() { ... }", &[3, 6]),
+            ("[] (int $X) { ... }", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "class A {\n  int a() {return 1;}\n  int b() const {return 1;}\n  auto c() -> int {return 1;}\n  auto d() const -> int {return 1;}\n  auto e() -> char * {return 0;}\n  auto f() {return 1;}\n  int g() noexcept {return 1;}\n};\n",
+        &[
+            ("$T $F(...) const { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("int $F(...) const { ... }", &[2, 3, 4, 5, 8]),
+            ("auto $F(...) -> $T { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("auto $F(...) -> int { ... }", &[2, 3, 4, 5, 8]),
+            ("$T $F(...) -> $R { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("auto $F(...) { ... }", &[7]),
+            ("$T $F(...) noexcept { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("$T $F(...) { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("$T $F(...) const;", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "class A {\n  int a() const;\n  virtual void b() = 0;\n  auto c() -> int;\n};\n",
+        &[
+            ("$T $F(...);", &[2, 4]),
+            ("$T $F(...) const;", &[2, 4]),
+            ("int $F(...);", &[2, 4]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  for (int i = 0; i < n; i++) { g(); }\n  for (i = 0; ; i++) { g(); }\n  for (;;) { g(); }\n  for (auto v : xs) { g(); }\n  while (x) { g(); }\n  do { g(); } while (x);\n}\n",
+        &[
+            ("for (...; ...; ...) { ... }", &[2]),
+            ("for ($A; $B; $C) { ... }", &[]),
+            ("for (;;) { ... }", &[4]),
+            ("for ($T $X : $C) { ... }", &[5]),
+            ("for (int $I = 0; ...; ...) { ... }", &[2]),
+            ("while ($C) { ... }", &[6]),
+            ("do { ... } while ($C);", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  if (a) { x = 1; }\n  if (b) { return; }\n  if (c) { g(); }\n  if (d) { int y; }\n  if (e) { for(;;){} }\n  if (h) { g(); k(); }\n}\n",
+        &[("if ($C) {\n  $S;\n}", &[2, 3, 4, 5, 6])],
+    );
+    assert_each(
+        LanguageId::C,
+        "int a() { return; }\nint b() { return 1; }\nvoid c(){ throw 1; }\n",
+        &[("return ...;", &[1, 2])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  if (c) {\n    g();\n    h();\n  }\n  if (c) {\n    h();\n    g();\n  }\n}\n",
+        &[
+            ("if (c) {\n  ...\n  g();\n}", &[2, 6]),
+            ("if (c) {\n  h();\n  ...\n}", &[6]),
+            ("if (c) {\n  g();\n}", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  if (a) { x = 1; }\n  if (b) { return; }\n  if (c) { g(); }\n  if (d) { int y; }\n  if (e) { for(;;){} }\n  if (h) { g(); k(); }\n}\n",
+        &[("if ($C) {\n  $S;\n}", &[2, 3, 4, 5, 6])],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "int a() { return; }\nint b() { return 1; }\nvoid c(){ throw 1; }\n",
+        &[("return ...;", &[1, 2])],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  if (c) {\n    g();\n    h();\n  }\n  if (c) {\n    h();\n    g();\n  }\n}\n",
+        &[
+            ("if (c) {\n  ...\n  g();\n}", &[2, 6]),
+            ("if (c) {\n  h();\n  ...\n}", &[6]),
+            ("if (c) {\n  g();\n}", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = static_cast<Foo>(x);\n  b = static_cast<char *>(y);\n  c = static_cast<int>(x);\n  d = static_cast<const char*>(p);\n  e = static_cast<Foo*>(p);\n  g = reinterpret_cast<Foo*>(p);\n  h = static_cast<ns::Bar<int>>(x);\n}\n",
+        &[
+            ("static_cast<$T>($X)", &[2, 3, 4, 5, 6, 8]),
+            ("static_cast<Foo>($X)", &[2]),
+            ("static_cast<$T *>($X)", &[3, 5, 6]),
+            ("static_cast<Foo *>($X)", &[6]),
+            ("static_cast<$T>(p)", &[5, 6]),
+            ("$F<$T>($X)", &[2, 3, 4, 5, 6, 7, 8]),
+            ("($T)$X", &[]),
+            ("static_cast<ns::Bar<$T>>($X)", &[8]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = foo<int>(x);\n  b = foo<char, 2>(x);\n  c = foo<Foo>(x);\n  d = foo(x);\n  e = o.foo<int>(x);\n  g = ns::foo<int>(x);\n  h = bar<int>(x);\n  std::vector<int> v;\n}\n",
+        &[
+            ("foo<int>($X)", &[2]),
+            ("foo<$T>($X)", &[2, 4]),
+            ("foo($X)", &[2, 3, 4, 5]),
+            ("foo(...)", &[2, 3, 4, 5]),
+            ("$O.foo<$T>($X)", &[6]),
+            ("ns::foo<$T>($X)", &[7]),
+            ("$NS::foo<int>($X)", &[7]),
+            ("std::vector<$T> $V;", &[9]),
+            ("std::vector<int> $V;", &[9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = static_cast<char*>(y);\n  free(a);\n}\n",
+        &[("$X = static_cast<$T>($Y);\n...\nfree($X);", &[2])],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = [](int x) -> int { return x; };\n  auto b = [](int x) -> char * { return 0; };\n  auto c = [] { return 1; };\n  auto d = [](int x) mutable { return x; };\n}\n",
+        &[
+            ("[...](...) -> int { ... }", &[2]),
+            ("[...](...) -> $T { ... }", &[2, 3, 4, 5]),
+            ("[...](...) { ... }", &[4, 5]),
+            ("[...](int $X) -> int { ... }", &[2]),
+            ("[...](...) mutable { ... }", &[4, 5]),
+        ],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  for (int i = 0; i < n; i++) { g(); }\n  for (i = 0; i < n; i++) { g(); }\n  for (i = 0; ; i++) { g(); }\n  for (;;) { g(); }\n  for (auto v : xs) { g(); }\n  for (const auto &v : xs) { g(); }\n}\n",
+        &[
+            ("for (...; ...; ...) { ... }", &[2, 3]),
+            ("for ($A; $B; $C) { ... }", &[3]),
+            ("for ($I = 0; ...; ...) { ... }", &[3]),
+            ("for ($I = 0; $I < $N; $I++) { ... }", &[3]),
+            ("for (;;) { ... }", &[5]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  for (int i = 0; i < n; i++) { g(); }\n  for (i = 0; i < n; i++) { g(); }\n  for (i = 0; ; i++) { g(); }\n  for (;;) { g(); }\n  for (auto v : xs) { g(); }\n  for (const auto &v : xs) { g(); }\n}\n",
+        &[
+            ("for (...; ...; ...) { ... }", &[2, 3]),
+            ("for ($A; $B; $C) { ... }", &[3]),
+            ("for ($I = 0; ...; ...) { ... }", &[3]),
+            ("for ($I = 0; $I < $N; $I++) { ... }", &[3]),
+            ("for (;;) { ... }", &[5]),
+            ("for ($T $X : $C) { ... }", &[6, 7]),
+            ("for (auto $X : xs) { ... }", &[6]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  char *a = malloc(1);\n  free(a);\n}\nvoid g() {\n  int a[2] = {0};\n  free(a);\n}\nvoid h() {\n  int **a = malloc(1);\n  free(a);\n}\nvoid i() {\n  char *a = malloc(1);\n  free(*a);\n}\nvoid j() {\n  char &r = x;\n  free(r);\n}\n",
+        &[
+            ("$X = $V;\n...\nfree($X);", &[2, 6, 10, 18]),
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("$X = malloc(...);", &[2, 10, 14]),
+            ("$X = $V;", &[2, 6, 10, 14, 18]),
+            ("$T $X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("char *$X = malloc(...);\n...\nfree($X);", &[2]),
+            ("char $X = malloc(...);", &[]),
+        ],
+    );
+    assert_lines(
+        LanguageId::C,
+        "patterns:\n- pattern: $X = malloc(...)\n- focus-metavariable: $X",
+        "void f() {\n  char *\n    a = malloc(1);\n  int *b;\n  b =\n    malloc(2);\n}\n",
+        &[3, 5],
+    );
+}
+
+/// Checks, for each `(pattern, focus, spans)`, the `(line, column, end column)` of every match
+/// narrowed to the focused metavariable.
+fn assert_focus(language: LanguageId, source: &str, cases: &[FocusCase]) {
+    for (pattern, focus, expected) in cases {
+        let body: String = pattern.lines().map(|l| format!("        {l}\n")).collect();
+        let yaml = format!(
+            "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n    patterns:\n    - pattern: |\n{body}    - focus-metavariable: {focus}\n"
+        );
+        let rules = compile_yaml("focus.yaml", &yaml);
+        let lowered = parse_and_lower_file(FileId(0), language, Arc::<str>::from(source));
+        let position = |offset: u32| {
+            let before = &source[..offset as usize];
+            let line = before.matches('\n').count() as u32 + 1;
+            (
+                line,
+                (before.len() - before.rfind('\n').map_or(0, |i| i + 1)) as u32 + 1,
+            )
+        };
+        let spans = |findings: &[StructuralMatch]| -> Vec<(u32, u32, u32)> {
+            let set: BTreeSet<_> = findings
+                .iter()
+                .map(|f| {
+                    let (line, column) = position(f.span.start);
+                    (line, column, position(f.span.end).1)
+                })
+                .collect();
+            set.into_iter().collect()
+        };
+        let limits = MatchLimits::default();
+        let opt = match_file(&rules, &lowered.ast, FileId(0), &limits);
+        let naive = match_file_naive(&rules, &lowered.ast, FileId(0), &limits);
+        assert_eq!(
+            spans(&opt.findings),
+            *expected,
+            "optimized: {yaml}\n{source}"
+        );
+        assert_eq!(spans(&naive.findings), *expected, "naive: {yaml}\n{source}");
+    }
+}
+
+/// A pattern, the metavariable it focuses on and the expected spans.
+type FocusCase<'a> = (&'a str, &'a str, &'a [(u32, u32, u32)]);
+
+#[test]
+fn focused_parameters_bind_the_names_semgrep_binds() {
+    assert_focus(
+        LanguageId::Python,
+        "def a(event, ctx):\n    pass\ndef b(event: str, ctx):\n    pass\ndef c(event=None, ctx=None):\n    pass\ndef d(event: int = 1):\n    pass\ndef e():\n    pass\ndef f(self, event):\n    pass\ndef g(*args):\n    pass\ndef h(**kw):\n    pass\nasync def i(event) -> int:\n    pass\n",
+        &[
+            (
+                "def $H($EVENT, ...):\n    ...",
+                "$EVENT",
+                &[
+                    (1, 7, 12),
+                    (3, 7, 12),
+                    (5, 7, 12),
+                    (7, 7, 12),
+                    (11, 7, 11),
+                    (17, 13, 18),
+                ],
+            ),
+            (
+                "def $H(..., $EVENT, ...):\n    ...",
+                "$EVENT",
+                &[
+                    (1, 7, 12),
+                    (1, 14, 17),
+                    (3, 7, 12),
+                    (3, 19, 22),
+                    (5, 7, 12),
+                    (5, 19, 22),
+                    (7, 7, 12),
+                    (11, 7, 11),
+                    (11, 13, 18),
+                    (17, 13, 18),
+                ],
+            ),
+            (
+                "def $H(..., $EVENT):\n    ...",
+                "$EVENT",
+                &[
+                    (1, 14, 17),
+                    (3, 19, 22),
+                    (5, 19, 22),
+                    (7, 7, 12),
+                    (11, 13, 18),
+                    (17, 13, 18),
+                ],
+            ),
+            (
+                "def $H($A, $EVENT):\n    ...",
+                "$EVENT",
+                &[(1, 14, 17), (3, 19, 22), (5, 19, 22), (11, 13, 18)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::Go,
+        "package m\n\nfunc a(event string, n int) {\n}\n\nfunc (r R) b(event *Event) {\n}\n\nfunc c(x, event string) {\n}\n",
+        &[
+            (
+                "func $H($EVENT $T, ...) {\n  ...\n}",
+                "$EVENT",
+                &[(3, 8, 13), (9, 8, 9)],
+            ),
+            (
+                "func $H(..., $EVENT $T, ...) {\n  ...\n}",
+                "$EVENT",
+                &[(3, 8, 13), (3, 22, 23), (6, 14, 19), (9, 8, 9), (9, 11, 16)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::Go,
+        "package m\n\nfunc a(w http.ResponseWriter, req *http.Request) {\n}\n",
+        &[(
+            "func $H(..., $R *http.Request, ...) {\n  ...\n}",
+            "$R",
+            &[(3, 31, 34)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\th := func(w http.ResponseWriter, req *http.Request) {\n\t}\n}\n",
+        &[(
+            "func($W http.ResponseWriter, $R *http.Request) {\n  ...\n}",
+            "$R",
+            &[(4, 35, 38)],
+        )],
+    );
+    assert_focus(
+        LanguageId::C,
+        "int main(int argc, char **argv) {\n  return 0;\n}\nint main(int c, char *argv[]) {\n  return 0;\n}\n",
+        &[
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$V",
+                &[(1, 27, 31)],
+            ),
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$C",
+                &[(1, 14, 18)],
+            ),
+            (
+                "int main(int $C, char *$V[]) {\n  ...\n}",
+                "$V",
+                &[(4, 23, 27)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::C,
+        "void a(char *s) {\n}\nvoid b(const char *t, int n) {\n}\nvoid c(char **u) {\n}\n",
+        &[(
+            "$T $F(..., char *$P, ...) {\n  ...\n}",
+            "$P",
+            &[(1, 14, 15), (3, 20, 21)],
+        )],
+    );
+    assert_focus(
+        LanguageId::C,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\n",
+        &[(
+            "$T $F($P *$X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16)],
+        )],
+    );
+    assert_focus(
+        LanguageId::C,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\nvoid c(int u[]) {\n}\n",
+        &[(
+            "$T $F($P $X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16), (5, 12, 13)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "int main(int argc, char **argv) {\n  return 0;\n}\nint main(int c, char *argv[]) {\n  return 0;\n}\n",
+        &[
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$V",
+                &[(1, 27, 31)],
+            ),
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$C",
+                &[(1, 14, 18)],
+            ),
+            (
+                "int main(int $C, char *$V[]) {\n  ...\n}",
+                "$V",
+                &[(4, 23, 27)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(char *s) {\n}\nvoid b(const char *t, int n) {\n}\nvoid c(char **u) {\n}\n",
+        &[(
+            "$T $F(..., char *$P, ...) {\n  ...\n}",
+            "$P",
+            &[(1, 14, 15), (3, 20, 21)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\n",
+        &[(
+            "$T $F($P *$X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\nvoid c(int u[]) {\n}\n",
+        &[(
+            "$T $F($P $X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16), (5, 12, 13)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(std::string &s) {\n}\nvoid b(const Foo &t) {\n}\n",
+        &[(
+            "$T $F($P &$X) {\n  ...\n}",
+            "$X",
+            &[(1, 21, 22), (3, 19, 20)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void A::f(int v) {\n}\n",
+        &[("void $C::$F($P $X) {\n  ...\n}", "$X", &[(1, 15, 16)])],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "class A {\n  void f(const std::string &v) {\n  }\n};\n",
+        &[("$T $F($P $X) {\n  ...\n}", "$X", &[(2, 29, 30)])],
+    );
+    assert_focus(
+        LanguageId::Python,
+        "def a(event, ctx):\n    pass\ndef b(event: str, ctx):\n    pass\ndef c(event=None, ctx=None):\n    pass\ndef d(event: int = 1):\n    pass\ndef g(*event):\n    pass\ndef h(**event):\n    pass\ndef i(x, *, event):\n    pass\n",
+        &[
+            ("def $F(..., $X: str, ...):\n    ...", "$X", &[(3, 7, 12)]),
+            (
+                "def $F(..., $X=None, ...):\n    ...",
+                "$X",
+                &[(5, 7, 12), (5, 19, 22)],
+            ),
+            ("def $F(..., *$X, ...):\n    ...", "$X", &[(9, 8, 13)]),
+        ],
+    );
+}
+
+#[test]
+fn parameter_patterns_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::Python,
+        "def a(event, ctx):\n    pass\ndef b(event: str, ctx):\n    pass\ndef c(event=None, ctx=None):\n    pass\ndef d(event: int = 1):\n    pass\ndef g(*event):\n    pass\ndef h(**event):\n    pass\ndef i(x, *, event):\n    pass\n",
+        &[
+            ("def $F(event, ...):\n    ...", &[1, 3, 5, 7]),
+            ("def $F(..., event, ...):\n    ...", &[1, 3, 5, 7, 13]),
+            ("def $F(event: str, ...):\n    ...", &[3]),
+            ("def $F(event=None, ...):\n    ...", &[5]),
+            ("def $F(..., $X: str, ...):\n    ...", &[3]),
+            ("def $F(..., $X=None, ...):\n    ...", &[5]),
+            ("def $F(..., *$A, ...):\n    ...", &[9]),
+            ("def $F(..., **$A, ...):\n    ...", &[11]),
+            ("def $F(..., $X, ...):\n    ...", &[1, 3, 5, 7, 13]),
+            ("def $F($X, $Y):\n    ...", &[1, 3, 5]),
+            ("def $F(..., $X: $T, ...):\n    ...", &[3, 7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def a(x: str):\n    sink(x)\ndef b(x=1):\n    sink(x)\ndef c(x: int = 1):\n    sink(y)\n",
+        &[
+            ("def $F(..., $X, ...):\n    ...\n    sink($X)", &[1, 3]),
+            ("def $F(..., $X, ...):\n    ...", &[1, 3, 5]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a(event string, n int) {\n}\n\nfunc c(x, event string) {\n}\n\nfunc d(string) {\n}\n",
+        &[
+            ("func $H($EVENT, ...) { ... }", &[9]),
+            ("func $H(..., $EVENT, ...) { ... }", &[9]),
+            ("func $H(..., event string, ...) { ... }", &[3, 6]),
+            ("func $H($A, $B string) { ... }", &[6]),
+            ("func $H($A string, $B string) { ... }", &[6]),
+            ("func $H($A, $B) { ... }", &[]),
+            ("func $H(..., $X string) { ... }", &[6]),
+            ("func $H($X string) { ... }", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a(x, y string) {\n\tsink(y)\n}\n\nfunc b(x, y string) {\n\tsink(z)\n}\n",
+        &[("func $F(..., $X $T, ...) {\n  ...\n  sink($X)\n}", &[3])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void a(char *s) {\n  sink(s);\n}\nvoid b(char **s) {\n  sink(*s);\n}\nvoid c(char s[]) {\n  sink(s);\n}\n",
+        &[("$T $F(..., $P $X, ...) {\n  ...\n  sink($X);\n}", &[1, 7])],
+    );
+}
+
+#[test]
+fn a_c_expression_that_reads_as_a_declaration_is_an_expression_without_a_semicolon() {
+    let src = "void f() {\n  int *x = 0;\n  c = a * b;\n  T *y;\n  c = a & b;\n  c = a && b;\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("$A * $B", &[3]),
+                ("$A & $B", &[5]),
+                ("$A && $B", &[6]),
+                ("a * b", &[3]),
+                ("$T *$X;", &[4]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn ellipses_stand_for_a_callee_or_receiver() {
+    assert_each(
+        LanguageId::Python,
+        "f()\nx = g(1)\ny.close()\nraise E()\n",
+        &[
+            ("...(...)", &[1, 2, 3, 4]),
+            ("x = ...(1)", &[2]),
+            ("....close()", &[3]),
+            ("raise ...(...)", &[4]),
+        ],
+    );
+}
+
+/// Where the engine knowingly differs from Semgrep. Each list is what this engine reports; the
+/// comment above it gives what Semgrep 1.178.0 reports.
+#[test]
+fn known_differences_from_semgrep() {
+    let python = LanguageId::Python;
+    // Semgrep resolves the imported name and reports line 2 too.
+    assert_each(
+        python,
+        "from xml.sax.saxutils import escape\nescape(a)\nxml.sax.saxutils.escape(a)\n",
+        &[("xml.sax.saxutils.escape(...)", &[3])],
+    );
+    // Semgrep propagates the constant and reports line 3 too.
+    assert_each(
+        python,
+        "k = \"secret\"\nuse(\"secret\")\nuse(k)\n",
+        &[("use(\"secret\")", &[2])],
+    );
+    // Semgrep searches the starred call on line 3 and reports the sequence at line 2.
+    assert_each(
+        python,
+        "def f():\n    start()\n    x = [*sink(1)]\n",
+        &[("start()\n...\nsink($X)", &[])],
+    );
+    assert_each(
+        python,
+        "def f():\n    start()\n    x = *sink(1),\n",
+        &[("start()\n...\nsink($X)", &[])],
+    );
+    // Semgrep reports the content, columns 4 to 5.
+    assert_focus(python, "f(\"a\")\n", &[("f(\"$X\")", "$X", &[(1, 3, 6)])]);
+    // Semgrep also reports lines 4 and 5: a `var` declaration as `=`, and the tuple return.
+    let go = "package m\nfunc f() (int, int) {\n\tx = 1\n\tvar y = 1\n\treturn 1, 2\n}\n";
+    assert_each(LanguageId::Go, go, &[("$X = 1", &[3]), ("return $X", &[])]);
+    // Semgrep reports nothing: the code has no `const` and no written type.
+    let typed = [("const $X = 1", &[4][..]), ("var $X int = 1", &[4])];
+    assert_each(LanguageId::Go, go, &typed);
+    // Semgrep reports nothing for a primitive template argument or a reference to a pointer.
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = static_cast<int>(b);\n}\nint *&g() {}\n",
+        &[
+            ("static_cast<int>($X)", &[2]),
+            ("$T *&$F(...) { ... }", &[4]),
+        ],
+    );
+}
+
+#[test]
+fn a_switch_with_an_elided_body_matches_though_semgrep_reports_nothing() {
+    let src = "void f() {\n  switch (a) {\n  case 1:\n    break;\n  }\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(lang, src, &[("switch ($X) { ... }", &[2])]);
+    }
+}
+
+#[test]
+fn a_def_rule_also_matches_async_def() {
+    let src = "def f():\n    pass\nasync def g():\n    pass\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("def $F():\n    ...", &[1, 3]),
+            ("async def $F():\n    ...", &[3]),
+        ],
+    );
+}
+
+#[test]
+fn c_switch_cases_with_concrete_labels_match() {
+    let src = "void f() {\n  switch (a) {\n  case 1:\n    g();\n    break;\n  }\n  switch (a) {\n  case 2:\n    g();\n    break;\n  }\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[("switch ($X) {\ncase 1:\n  g();\n  break;\n}", &[2])],
+        );
+    }
+}
+
+#[test]
+fn c_switch_cases_are_among_the_codes_in_any_order() {
+    let src = "void f() {\n  switch (a) {\n  case 1:\n    g();\n    break;\n  case 2:\n    h();\n    break;\n  default:\n    i();\n  }\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("switch ($X) {\ncase 2:\n  h();\n  break;\n}", &[2]),
+                ("switch ($X) {\ndefault:\n  i();\n}", &[2]),
+                (
+                    "switch ($X) {\ncase 2:\n  h();\n  break;\ncase 1:\n  g();\n  break;\n}",
+                    &[2],
+                ),
+                ("switch ($X) {\ncase $Y:\n  g();\n  break;\n}", &[2]),
+                // A case's own statements are all of them.
+                ("switch ($X) {\ncase 2:\n  h();\n}", &[]),
+                ("switch ($X) {\ncase 1:\n  h();\n  break;\n}", &[]),
+                (
+                    "switch ($X) {\ncase 1:\n  g();\n  break;\ncase 1:\n  g();\n  break;\n}",
+                    &[],
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_go_declaration_pattern_matches_each_line_of_a_grouped_declaration() {
+    let src = "package m\n\nvar (\n\ta = 1\n\tb = 2\n)\n\nconst (\n\tc = 3\n)\n\nvar d = 4\n\nfunc f() {\n\te := 5\n\te = 6\n}\n";
+    assert_each(
+        LanguageId::Go,
+        src,
+        &[
+            ("var $X = $V", &[4, 5, 9, 12]),
+            ("var $X = 2", &[5]),
+            ("const $X = 3", &[9]),
+            ("var (\n  $X = 2\n)", &[5]),
+            ("$X := $V", &[15]),
+            ("var $X = 6", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_repeated_metavariable_compares_what_is_written_between_the_parts() {
+    let src = "def f(a, n, b, i):\n    g(a[:n], a[n:])\n    g(a[:n], a[ : n])\n    g(f\"{i:02X}\", f\"{i:04X}\")\n    g(f\"{i:02X}\", f\"{i:02X}\")\n    g((yield from b), (yield b))\n    g((yield b), (yield b))\n    g(a[1:2:], a[1:2])\n    g(a[::n], a[:n])\n    g(f\"{i!r}\", f\"{i!s}\")\n    g(f\"{i=}\", f\"{i}\")\n    g(f\"a{i}\", f\"b{i}\")\n    g(f\"{i}\", F'{i}')\n    g([x for x in a], {x for x in a})\n    g((x for x in a), [x for x in a])\n";
+    assert_each(LanguageId::Python, src, &[("g($X, $X)", &[3, 5, 7, 8, 13])]);
+    let go = "package m\n\nfunc f(a []int, n int) {\n\tg(a[:n], a[n:])\n\tg(a[:n], a[:n])\n}\n";
+    assert_each(LanguageId::Go, go, &[("g($X, $X)", &[5])]);
+}
+
+#[test]
+fn a_statement_sequence_does_not_look_inside_a_loop_else() {
+    let src = "def f(l, m):\n    for a in l:\n        for b in m:\n            pass\n        else:\n            l.remove(a)\n    for a in l:\n        while m:\n            pass\n        else:\n            l.remove(a)\n    for a in l:\n        if m:\n            pass\n        else:\n            l.remove(a)\n    for a in l:\n        pass\n    else:\n        l.remove(a)\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("for $E in $L:\n    ...\n    $L.remove(...)", &[12]),
+            ("for $E in $L:\n    ...\nelse:\n    $L.remove(...)", &[17]),
+        ],
+    );
 }
