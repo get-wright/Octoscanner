@@ -550,3 +550,144 @@ void c() {
     );
     assert_eq!(out.findings(), lines("a.cpp", &[13, 18]));
 }
+
+impl Scan {
+    /// `(file name, code, source text)` of every precision-tier gap, excluding the build
+    /// metadata notices that do not come from a call or construct.
+    fn gaps(&self, files: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        self.report["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["class"] == "precision_tier_gap" && d["code"] != "MISSING_BUILD_METADATA")
+            .map(|d| {
+                let file = d["file"].as_str().unwrap();
+                let name = file.rsplit('/').next().unwrap();
+                let text = files.iter().find(|(f, _)| *f == name).unwrap().1;
+                let start = d["start_byte"].as_u64().unwrap() as usize;
+                let end = d["end_byte"].as_u64().unwrap() as usize;
+                (name.to_string(), text[start..end].to_string())
+            })
+            .collect()
+    }
+}
+
+fn gap_sites(file: &str, sites: &[&str]) -> BTreeSet<(String, String)> {
+    sites
+        .iter()
+        .map(|s| (file.to_string(), s.to_string()))
+        .collect()
+}
+
+#[test]
+fn unresolved_calls_are_reported_only_when_taint_reaches_them() {
+    let cases: [(&str, &str, &str, &[&str]); 4] = [
+        (
+            "python",
+            "a.py",
+            "\
+def helper(value):
+    mystery_param(value)
+
+def a():
+    x = src()
+    mystery(x)
+    helper(src())
+    mystery_clean(\"a\")
+    print(x)
+    len(x)
+",
+            &["mystery(x)", "mystery_param(value)"],
+        ),
+        (
+            "go",
+            "a.go",
+            "\
+package m
+
+func helper(value string) {
+	mysteryParam(value)
+}
+
+func a() {
+	x := src()
+	mystery(x)
+	helper(src())
+	mysteryClean(\"a\")
+	println(len(x), string(x))
+}
+",
+            &["mystery(x)", "mysteryParam(value)"],
+        ),
+        (
+            "c",
+            "a.c",
+            "\
+static void helper(const char *value) {
+	mystery_param(value);
+}
+
+void a(void) {
+	char *x = src();
+	mystery(x);
+	helper(src());
+	mystery_clean(\"a\");
+	printf(\"%d\", (int)strlen(x));
+}
+",
+            &["mystery(x)", "mystery_param(value)"],
+        ),
+        (
+            "cpp",
+            "a.cpp",
+            "\
+static void helper(const char *value) {
+	mystery_param(value);
+}
+
+void a() {
+	std::string x = src();
+	mystery(x);
+	helper(src());
+	mystery_clean(\"a\");
+	printf(\"%s\", x.c_str());
+}
+",
+            &["mystery(x)", "mystery_param(value)"],
+        ),
+    ];
+    for (language, file, code, sites) in cases {
+        let files = [(file, code)];
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let out = scan(&rules, &files, &[]);
+        assert_eq!(out.gaps(&files), gap_sites(file, sites), "{language}");
+        assert_eq!(out.code, 0, "{language}: gaps alone keep the exit code");
+        let strict = scan(&rules, &files, &["--strict-complete"]);
+        assert_eq!(strict.code, 3, "{language}");
+    }
+}
+
+#[test]
+fn calls_matched_by_the_rule_are_not_unresolved_gaps() {
+    let code = "\
+def a():
+    x = src()
+    clean(x)
+    sink(x)
+    x.items.append(1)
+    wrap.run(src())
+";
+    let files = [("a.py", code)];
+    let out = scan(
+        &taint_rule(
+            "python",
+            &["src()", "wrap.run(...)"],
+            &["clean(...)"],
+            false,
+        ),
+        &files,
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[4]));
+    assert_eq!(out.gaps(&files), gap_sites("a.py", &[]));
+}

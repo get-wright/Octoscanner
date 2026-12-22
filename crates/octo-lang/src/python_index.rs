@@ -1928,6 +1928,12 @@ struct CallResolveCtx<'a> {
     max_poly: usize,
 }
 
+/// Builtin exception constructors, by their naming convention.
+fn is_builtin_exception(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && (name.ends_with("Error") || name.ends_with("Exception") || name.ends_with("Warning"))
+}
+
 fn is_python_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -2106,6 +2112,10 @@ fn resolve_call_site(
                 .file_bindings
                 .get(&file)
                 .is_some_and(|m| m.contains_key(callee_name));
+        // A builtin's behaviour is known: it resolves to no project code, not to a lost call.
+        if !is_imported && (is_python_builtin(callee_name) || is_builtin_exception(callee_name)) {
+            return (CallResolution::Resolved(Vec::new()), false);
+        }
         if is_imported && !is_python_builtin(callee_name) {
             resolver.incomplete.insert(IncompleteSiteKey::new(
                 file,

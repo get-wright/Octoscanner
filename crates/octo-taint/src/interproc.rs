@@ -11,9 +11,9 @@ use crate::models::LibraryModelCatalog;
 use crate::solver::{TaintLimits, TaintTraceStep};
 use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
-    FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey,
-    LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator, TraceStepKind,
-    VarBase,
+    FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteClass, IncompleteCode,
+    IncompleteSiteKey, LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator,
+    TraceStepKind, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -95,13 +95,22 @@ impl FunctionSummary {
     }
 }
 
+/// Where a summarized parameter's taint ends up: a rule sink, or a site where analysis is lost.
+#[derive(Clone, Debug)]
+struct SinkMeta {
+    file: FileId,
+    span: ByteSpan,
+    /// `Some` for a site that only yields a completeness gap once a source reaches it.
+    gap: Option<IncompleteCode>,
+}
+
 /// Separate per-callable span/trace provenance table paired with [`FunctionSummary`].
 #[derive(Clone, Debug, Default)]
 struct SummaryTraceData {
     source_meta: Vec<(FileId, ByteSpan, String)>,
-    sink_meta: Vec<(FileId, ByteSpan, String)>,
+    sink_meta: Vec<SinkMeta>,
     source_id_by_loc: BTreeMap<(FileId, ByteSpan), u32>,
-    sink_id_by_loc: BTreeMap<(FileId, ByteSpan), u32>,
+    sink_id_by_loc: BTreeMap<(FileId, ByteSpan, Option<IncompleteCode>), u32>,
     /// `(return_offsets, src_id) -> shortest trace steps from source to return`.
     internal_src_ret_traces: BTreeMap<(Vec<LvalOffset>, u32), Vec<TaintTraceStep>>,
     /// `(return_offsets, param_path) -> shortest trace steps from parameter to return`.
@@ -123,13 +132,14 @@ impl SummaryTraceData {
         id
     }
 
-    fn intern_sink(&mut self, file: FileId, span: ByteSpan, snippet: String) -> u32 {
-        if let Some(&id) = self.sink_id_by_loc.get(&(file, span)) {
+    fn intern_sink(&mut self, sink: SinkMeta) -> u32 {
+        let loc = (sink.file, sink.span, sink.gap);
+        if let Some(&id) = self.sink_id_by_loc.get(&loc) {
             return id;
         }
         let id = self.sink_meta.len() as u32;
-        self.sink_meta.push((file, span, snippet));
-        self.sink_id_by_loc.insert((file, span), id);
+        self.sink_meta.push(sink);
+        self.sink_id_by_loc.insert(loc, id);
         id
     }
 }
@@ -1168,10 +1178,32 @@ fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
     bound.has_sink()
 }
 
-/// Computes the exact forward-closed set of functions that can participate in any
-/// source-to-sink interprocedural taint flow:
-/// `forward_reachable(reverse_reachable(src_funcs) ∩ reverse_reachable(sink_funcs))`.
+fn is_degradation(code: IncompleteCode) -> bool {
+    code.class() == IncompleteClass::AnalysisDegradation
+}
+
+/// Computes the functions that must be solved: those that can participate in a source-to-sink
+/// flow, plus those where a source can reach a call the analysis cannot follow.
 pub fn compute_relevant_funcs(
+    model: &ProgramModel,
+    src_funcs: &BTreeSet<FuncId>,
+    sink_funcs: &BTreeSet<FuncId>,
+) -> BTreeSet<FuncId> {
+    let mut ends = sink_funcs.clone();
+    ends.extend(
+        model
+            .call_graph
+            .sites
+            .values()
+            .filter(|site| matches!(site.resolution, CallResolution::Unresolved(_)))
+            .map(|site| site.caller),
+    );
+    compute_flow_funcs(model, src_funcs, &ends)
+}
+
+/// The exact forward-closed set of functions on a flow from `src_funcs` to `sink_funcs`:
+/// `forward_reachable(reverse_reachable(src_funcs) ∩ reverse_reachable(sink_funcs))`.
+fn compute_flow_funcs(
     model: &ProgramModel,
     src_funcs: &BTreeSet<FuncId>,
     sink_funcs: &BTreeSet<FuncId>,
@@ -1337,6 +1369,11 @@ pub fn solve_taint_rule_with_bound_specs(
         owned_bound_specs.insert(fid, bound);
     }
 
+    // Functions solved only to find lost taint must not add degradations: they cannot hold a
+    // finding, and gap analysis must not change the default exit code.
+    let flow_funcs = has_any_spec.then(|| compute_flow_funcs(model, &src_funcs, &sink_funcs));
+    let on_flow = |fid: FuncId| flow_funcs.as_ref().is_none_or(|f| f.contains(&fid));
+
     let scc_order = if has_any_spec {
         let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
         if relevant.is_empty() {
@@ -1379,9 +1416,13 @@ pub fn solve_taint_rule_with_bound_specs(
                     limits,
                 };
                 let mut fn_res = analyze_function_summary(fid, cfg, specs, &env);
-                for inc in fn_res.incomplete {
-                    incomplete_set.insert(inc);
-                }
+                let keep = on_flow(fid);
+                incomplete_set.extend(
+                    fn_res
+                        .incomplete
+                        .into_iter()
+                        .filter(|inc| keep || !is_degradation(inc.code)),
+                );
                 for finding in fn_res.findings {
                     insert_shortest_interproc_finding(&mut findings, finding);
                 }
@@ -1403,7 +1444,7 @@ pub fn solve_taint_rule_with_bound_specs(
             }
         }
 
-        if is_cyclic && !converged {
+        if is_cyclic && !converged && scc.iter().any(|&fid| on_flow(fid)) {
             for &fid in scc {
                 let meta = model.func(fid);
                 incomplete_set.insert(IncompleteSiteKey::new(
@@ -1913,8 +1954,11 @@ fn trace_data_matches_under_remaps(
             return false;
         }
     }
-    for ((of, os, _), (nf, ns, _)) in old_td.sink_meta.iter().zip(new_td.sink_meta.iter()) {
-        if of != nf || resolve_span_with_override(*of, *os, remaps, override_file) != *ns {
+    for (old, new) in old_td.sink_meta.iter().zip(new_td.sink_meta.iter()) {
+        if old.file != new.file
+            || old.gap != new.gap
+            || resolve_span_with_override(old.file, old.span, remaps, override_file) != new.span
+        {
             return false;
         }
     }
@@ -1992,18 +2036,19 @@ fn apply_remaps_to_trace_data(
         }
     }
     let mut rebuild_sink_idx = false;
-    for (file, span, _) in &mut td.sink_meta {
-        let (next, changed) = remap_span(*file, *span, remaps);
+    for sink in &mut td.sink_meta {
+        let (next, changed) = remap_span(sink.file, sink.span, remaps);
         if changed {
-            *span = next;
+            sink.span = next;
             rebuild_sink_idx = true;
             updated += 1;
         }
     }
     if rebuild_sink_idx {
         td.sink_id_by_loc.clear();
-        for (idx, &(file, span, _)) in td.sink_meta.iter().enumerate() {
-            td.sink_id_by_loc.insert((file, span), idx as u32);
+        for (idx, sink) in td.sink_meta.iter().enumerate() {
+            td.sink_id_by_loc
+                .insert((sink.file, sink.span, sink.gap), idx as u32);
         }
     }
     for steps in td
@@ -2063,6 +2108,8 @@ pub fn solve_taint_rule_incremental(
         &mut prebound_specs,
     );
 
+    // `None` solves everything; otherwise only these functions may add degradations.
+    let mut flow_funcs: Option<BTreeSet<FuncId>> = None;
     let (relevant_funcs, scc_order) = if cache.spec_files.is_empty() {
         if raw_specs_by_file.is_empty() && !cache.initialized {
             // Synthetic zero-spec test harness mode (e.g., parser-free convergence tests).
@@ -2094,6 +2141,7 @@ pub fn solve_taint_rule_incremental(
             .filter_map(|&(f, c)| model.func_id(f, c))
             .collect();
         let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
+        flow_funcs = Some(compute_flow_funcs(model, &src_funcs, &sink_funcs));
         if relevant.is_empty() {
             cache.summaries.clear();
             cache.trace_data.clear();
@@ -2482,6 +2530,14 @@ pub fn solve_taint_rule_incremental(
                     }
                 }
             }
+            // Gap sites reported here can lie in an edited callee.
+            for inc in cache.fn_incomplete.get_mut(&key).into_iter().flatten() {
+                let (span, changed) = remap_span(inc.file, inc.span, &file_span_remaps);
+                if changed {
+                    inc.span = span;
+                    stats.spans_rematerialized += 1;
+                }
+            }
             if let Some(td) = cache.trace_data.get_mut(&key) {
                 stats.spans_rematerialized += apply_remaps_to_trace_data(td, &file_span_remaps);
             }
@@ -2493,7 +2549,8 @@ pub fn solve_taint_rule_incremental(
         BTreeMap::new();
     let mut all_incomplete: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
 
-    for key in key_to_cur_fid.keys() {
+    let on_flow = |fid: &FuncId| flow_funcs.as_ref().is_none_or(|f| f.contains(fid));
+    for (key, fid) in &key_to_cur_fid {
         if let Some(findings) = cache.fn_findings.get_mut(key) {
             for f in findings.iter_mut() {
                 f.rule_id = rule_id;
@@ -2502,12 +2559,21 @@ pub fn solve_taint_rule_incremental(
         }
         if let Some(incs) = cache.fn_incomplete.get_mut(key) {
             for inc in incs.iter_mut() {
-                inc.rule = Some(rule_id);
-                all_incomplete.insert(*inc);
+                inc.rule = inc.rule.map(|_| rule_id);
+                if on_flow(fid) || !is_degradation(inc.code) {
+                    all_incomplete.insert(*inc);
+                }
             }
         }
     }
-    for incs in new_scc_incomplete.values_mut() {
+    for (keys, incs) in &mut new_scc_incomplete {
+        if !keys
+            .iter()
+            .filter_map(|k| key_to_cur_fid.get(k))
+            .any(&on_flow)
+        {
+            continue;
+        }
         for inc in incs.iter_mut() {
             inc.rule = Some(rule_id);
             all_incomplete.insert(*inc);
@@ -2627,8 +2693,8 @@ fn merge_trace_data(
         src_remap.insert(old_id as u32, new_id);
     }
     let mut sink_remap: BTreeMap<u32, u32> = BTreeMap::new();
-    for (old_id, (file, span, snip)) in src.sink_meta.drain(..).enumerate() {
-        let new_id = dst.intern_sink(file, span, snip);
+    for (old_id, sink) in src.sink_meta.drain(..).enumerate() {
+        let new_id = dst.intern_sink(sink);
         sink_remap.insert(old_id as u32, new_id);
     }
 
@@ -2742,6 +2808,7 @@ fn analyze_function_summary(
         .iter()
         .map(|&sym| VarBase::Local(sym))
         .collect();
+    let mut gaps: BTreeSet<(FileId, ByteSpan, IncompleteCode)> = BTreeSet::new();
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,
@@ -2759,6 +2826,7 @@ fn analyze_function_summary(
         trace_truncated: &mut trace_truncated,
         poly_exceeded: &mut poly_exceeded,
         written_through: &mut written_through,
+        gaps: &mut gaps,
         summary: &mut summary,
         local_td: &mut local_td,
         findings: &mut findings,
@@ -2900,7 +2968,11 @@ fn analyze_function_summary(
         }
     }
 
-    let mut incomplete = Vec::new();
+    // Gaps carry no rule, so the report counts each site once.
+    let mut incomplete: Vec<IncompleteSiteKey> = gaps
+        .into_iter()
+        .map(|(file, span, code)| IncompleteSiteKey::new(file, span, code, None))
+        .collect();
     if cfg_budget_exceeded {
         incomplete.push(IncompleteSiteKey::new(
             cfg.origin.file,
@@ -3005,6 +3077,8 @@ struct InterprocTransferCtx<'a> {
     poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
     /// Variables whose whole value the caller observes when they are parameters.
     written_through: &'a mut BTreeSet<VarBase>,
+    /// Sites where tainted data left the analyzed code.
+    gaps: &'a mut BTreeSet<(FileId, ByteSpan, IncompleteCode)>,
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
     findings: &'a mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
@@ -3178,9 +3252,11 @@ impl<'a> InterprocTransferCtx<'a> {
         }
         let sink_file = sink.report_file;
         let sink_snip = self.snippet(sink_file, sink.report_span);
-        let sink_id = self
-            .local_td
-            .intern_sink(sink_file, sink.report_span, sink_snip.clone());
+        let sink_id = self.local_td.intern_sink(SinkMeta {
+            file: sink_file,
+            span: sink.report_span,
+            gap: None,
+        });
         let sink_step = TaintTraceStep {
             kind: TraceStepKind::Sink,
             file: sink_file,
@@ -3222,6 +3298,44 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
+    }
+
+    /// Reports the gap at `site` when a source is among `taint`; otherwise remembers in the
+    /// summary that the parameters in `taint` reach it, so callers can report it.
+    fn record_gap_reach(
+        &mut self,
+        site: (FileId, ByteSpan, IncompleteCode),
+        taint: &SymTaintSet,
+        sink: (FuncId, u32),
+    ) {
+        let from_source = taint
+            .origins
+            .keys()
+            .any(|o| matches!(o, SymOrigin::Source { .. }));
+        if from_source {
+            self.gaps.insert(site);
+            return;
+        }
+        for origin in taint.origins.keys() {
+            if let SymOrigin::Param { param_idx, offsets } = origin {
+                let ap = AccessPath::new(*param_idx, offsets.clone());
+                self.summary.param_to_sink.insert((ap, sink.0, sink.1));
+            }
+        }
+    }
+
+    /// A tainted value reaches `instr`, whose effect this analysis does not follow.
+    fn record_gap(&mut self, instr: &IlInstr, code: IncompleteCode, taint: &SymTaintSet) {
+        if taint.is_empty() {
+            return;
+        }
+        let (file, span) = (instr.origin.file, instr.origin.range);
+        let sink_id = self.local_td.intern_sink(SinkMeta {
+            file,
+            span,
+            gap: Some(code),
+        });
+        self.record_gap_reach((file, span, code), taint, (self.func_id, sink_id));
     }
 
     fn check_term_sinks(&mut self, bb_id: BasicBlockId, rv: &Rval, env: &SymEnv) {
@@ -3650,12 +3764,20 @@ impl<'a> InterprocTransferCtx<'a> {
                                     continue;
                                 }
                                 let sink_td = self.trace_data_map.get(sink_fid);
-                                let Some((sink_file, sink_span)) = sink_td
+                                let Some((sink_file, sink_span, gap)) = sink_td
                                     .and_then(|td| td.sink_meta.get(*sink_id as usize))
-                                    .map(|(f, s, _)| (*f, *s))
+                                    .map(|sink| (sink.file, sink.span, sink.gap))
                                 else {
                                     continue;
                                 };
+                                if let Some(code) = gap {
+                                    self.record_gap_reach(
+                                        (sink_file, sink_span, code),
+                                        &read,
+                                        (*sink_fid, *sink_id),
+                                    );
+                                    continue;
+                                }
                                 let callee_steps = ttd
                                     .and_then(|td| {
                                         td.param_sink_traces.get(&(ap.clone(), *sink_fid, *sink_id))
@@ -3893,6 +4015,15 @@ impl<'a> InterprocTransferCtx<'a> {
 
                 // Fallback for unresolved / external calls: consult LibraryModelCatalog,
                 // else conservative receiver + args + kwargs -> return propagation.
+                // A call the index could not resolve may hide a sink, so say so when taint
+                // reaches one. `Resolved` without targets is a builtin or a method-less class.
+                let unresolved = match self.model.call_graph.site(&site_key) {
+                    Some(meta) => match meta.resolution {
+                        CallResolution::Unresolved(code) => Some(code),
+                        _ => None,
+                    },
+                    None => Some(IncompleteCode::UnsupportedLanguageConstruct),
+                };
                 let mut arg_shape = SymShape::bot();
                 for s in &arg_shapes {
                     arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
@@ -3905,6 +4036,20 @@ impl<'a> InterprocTransferCtx<'a> {
                     CallTarget::Direct { name, .. } => self.library_models.model_for(name),
                     CallTarget::Dynamic(_) => None,
                 };
+
+                if let Some(code) = unresolved
+                    && call_model.is_none()
+                    && !self
+                        .specs
+                        .covers_call(instr.id, instr.origin.file, instr.origin.range)
+                {
+                    let mut reaching = arg_shape.clone();
+                    if let Some(rs) = &recv_shape {
+                        reaching.join(rs, self.max_shape_depth, self.depth_exceeded);
+                    }
+                    let taint = reaching.flatten_all(self.depth_exceeded);
+                    self.record_gap(instr, code, &taint);
+                }
 
                 if call_model.is_some_and(|m| m.mutates_receiver)
                     && let Some(Rval {

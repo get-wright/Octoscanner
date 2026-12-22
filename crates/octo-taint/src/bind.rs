@@ -58,6 +58,8 @@ pub struct BoundTaintSpecs {
     /// Chain reads whose base is sanitized: the value read from the environment is clean, while
     /// sources bound to a longer part of the chain still apply.
     pub rval_base_cleared: BTreeSet<RvalKey>,
+    /// Matched source expressions. Calls inside one are described by the rule, not unresolved.
+    pub source_matches: BTreeSet<(FileId, ByteSpan)>,
 }
 
 impl BoundTaintSpecs {
@@ -86,6 +88,17 @@ impl BoundTaintSpecs {
     #[inline]
     pub fn has_sink(&self) -> bool {
         !self.sinks.is_empty() || !self.term_sinks.is_empty()
+    }
+
+    /// Whether the rule already describes the call in `instr`: it is a sink or sanitizer, or
+    /// part of a matched source expression.
+    pub fn covers_call(&self, id: IlNodeId, file: FileId, span: ByteSpan) -> bool {
+        self.sinks.contains_key(&id)
+            || self.sanitizers.contains(&id)
+            || self
+                .source_matches
+                .iter()
+                .any(|&(f, s)| f == file && span_contains(s, span))
     }
 
     /// Checks if `span` lies strictly within any `nonexact` source span and returns that origin span.
@@ -140,6 +153,10 @@ impl BoundTaintSpecs {
                 s.file = map_file(s.file);
             }
         }
+        self.source_matches = std::mem::take(&mut self.source_matches)
+            .into_iter()
+            .map(|(file, span)| (map_file(file), span))
+            .collect();
         for sinks in self.sinks.values_mut() {
             for k in sinks {
                 k.report_file = map_file(k.report_file);
@@ -388,6 +405,7 @@ fn bind_taint_specs_inner(
                     None => (spec.ast_node, spec.match_span),
                 };
                 let (src_file, src_span) = resolve_span(target_span);
+                bound.source_matches.insert((src_file, src_span));
                 if spec.exact {
                     if let Some(il_id) = select_exact_instr(&sites, target_ast, target_span) {
                         bound.sources.entry(il_id).or_default().push(BoundSource {
