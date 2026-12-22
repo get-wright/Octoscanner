@@ -2654,3 +2654,107 @@ fn ellipses_stand_for_a_callee_or_receiver() {
         ],
     );
 }
+
+/// Where the engine knowingly differs from Semgrep. Each list is what this engine reports; the
+/// comment above it gives what Semgrep 1.178.0 reports.
+#[test]
+fn known_differences_from_semgrep() {
+    let python = LanguageId::Python;
+    // Semgrep resolves the imported name and reports line 2 too.
+    assert_each(
+        python,
+        "from xml.sax.saxutils import escape\nescape(a)\nxml.sax.saxutils.escape(a)\n",
+        &[("xml.sax.saxutils.escape(...)", &[3])],
+    );
+    // Semgrep propagates the constant and reports line 3 too.
+    assert_each(
+        python,
+        "k = \"secret\"\nuse(\"secret\")\nuse(k)\n",
+        &[("use(\"secret\")", &[2])],
+    );
+    // Semgrep searches the starred call on line 3 and reports the sequence at line 2.
+    assert_each(
+        python,
+        "def f():\n    start()\n    x = [*sink(1)]\n",
+        &[("start()\n...\nsink($X)", &[])],
+    );
+    assert_each(
+        python,
+        "def f():\n    start()\n    x = *sink(1),\n",
+        &[("start()\n...\nsink($X)", &[])],
+    );
+    // Semgrep reports the content, columns 4 to 5.
+    assert_focus(python, "f(\"a\")\n", &[("f(\"$X\")", "$X", &[(1, 3, 6)])]);
+    // Semgrep also reports lines 4 and 5: a `var` declaration as `=`, and the tuple return.
+    let go = "package m\nfunc f() (int, int) {\n\tx = 1\n\tvar y = 1\n\treturn 1, 2\n}\n";
+    assert_each(LanguageId::Go, go, &[("$X = 1", &[3]), ("return $X", &[])]);
+    // Semgrep reports nothing for a primitive template argument or a reference to a pointer.
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = static_cast<int>(b);\n}\nint *&g() {}\n",
+        &[
+            ("static_cast<int>($X)", &[2]),
+            ("$T *&$F(...) { ... }", &[4]),
+        ],
+    );
+}
+
+#[test]
+fn a_switch_with_an_elided_body_matches_though_semgrep_reports_nothing() {
+    let src = "void f() {\n  switch (a) {\n  case 1:\n    break;\n  }\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(lang, src, &[("switch ($X) { ... }", &[2])]);
+    }
+}
+
+#[test]
+fn a_def_rule_also_matches_async_def() {
+    let src = "def f():\n    pass\nasync def g():\n    pass\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("def $F():\n    ...", &[1, 3]),
+            ("async def $F():\n    ...", &[3]),
+        ],
+    );
+}
+
+#[test]
+fn c_switch_cases_with_concrete_labels_match() {
+    let src = "void f() {\n  switch (a) {\n  case 1:\n    g();\n    break;\n  }\n  switch (a) {\n  case 2:\n    g();\n    break;\n  }\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[("switch ($X) {\ncase 1:\n  g();\n  break;\n}", &[2])],
+        );
+    }
+}
+
+#[test]
+fn c_switch_cases_are_among_the_codes_in_any_order() {
+    let src = "void f() {\n  switch (a) {\n  case 1:\n    g();\n    break;\n  case 2:\n    h();\n    break;\n  default:\n    i();\n  }\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("switch ($X) {\ncase 2:\n  h();\n  break;\n}", &[2]),
+                ("switch ($X) {\ndefault:\n  i();\n}", &[2]),
+                (
+                    "switch ($X) {\ncase 2:\n  h();\n  break;\ncase 1:\n  g();\n  break;\n}",
+                    &[2],
+                ),
+                ("switch ($X) {\ncase $Y:\n  g();\n  break;\n}", &[2]),
+                // A case's own statements are all of them.
+                ("switch ($X) {\ncase 2:\n  h();\n}", &[]),
+                ("switch ($X) {\ncase 1:\n  h();\n  break;\n}", &[]),
+                (
+                    "switch ($X) {\ncase 1:\n  g();\n  break;\ncase 1:\n  g();\n  break;\n}",
+                    &[],
+                ),
+            ],
+        );
+    }
+}

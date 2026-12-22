@@ -398,6 +398,9 @@ pub(crate) fn align<'a>(
         AstNodeKind::Case if pattern.language == LanguageId::Go => {
             align_go_case(pattern, pat_id, source, src_id)
         }
+        AstNodeKind::Switch if is_c_like(pattern.language) => {
+            align_c_switch(pattern, pk, source, sk)
+        }
         // `:=` does not match `=`.
         AstNodeKind::Assign
             if pattern.language == LanguageId::Go
@@ -1587,6 +1590,40 @@ fn align_go_switch<'a>(
         open: true,
     });
     Shape::Steps(steps)
+}
+
+/// As in Go, the rule's cases are among the code's, in any order.
+fn align_c_switch<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    let is_case = |ast: &NormalizedAst, id: &AstNodeId| ast.node(*id).kind == AstNodeKind::Case;
+    let (&[condition, body], &[found_condition, found_body]) = (pk, sk) else {
+        return Shape::Exact;
+    };
+    let cases = pattern.child_ids(body);
+    if cases.is_empty() || !cases.iter().all(|c| is_case(pattern, c)) {
+        return Shape::Exact;
+    }
+    Shape::Steps(vec![
+        Step::Node(condition, found_condition),
+        Step::List {
+            keyed: cases.to_vec(),
+            ordered: Cow::Owned(Vec::new()),
+            sources: Cow::Owned(
+                source
+                    .child_ids(found_body)
+                    .iter()
+                    .copied()
+                    .filter(|c| is_case(source, c))
+                    .collect(),
+            ),
+            gap: Gap::Elements,
+            open: true,
+        },
+    ])
 }
 
 /// A case body is a statement sequence, closed unless the rule writes `...` in it.
