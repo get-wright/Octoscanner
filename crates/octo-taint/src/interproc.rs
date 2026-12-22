@@ -3054,6 +3054,7 @@ impl<'a> InterprocTransferCtx<'a> {
             return SymShape::bot();
         }
         let mut shape = match &rv.kind {
+            RvalKind::Var(_) if self.specs.is_base_cleared(rv, rv.origin.range) => SymShape::bot(),
             RvalKind::Var(lval) => env.get(&lval.base).map_or_else(SymShape::bot, |s| {
                 s.read_shape(&lval.offsets, self.max_shape_depth, self.depth_exceeded)
             }),

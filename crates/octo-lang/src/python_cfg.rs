@@ -63,6 +63,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     // 2. Recursively discover and lower all FunctionDef bodies (preserving enclosing lexical scopes).
     lower_nested_function_defs(&mut ctx, root_children, mod_scope, &mut resolver);
 
+    crate::chain::record_chain_bases(&mut ctx.cfgs, ast);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -683,6 +684,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
+            chain_bases: Default::default(),
         }
     }
 

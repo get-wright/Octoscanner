@@ -444,6 +444,7 @@ pub(crate) fn lower_cpp_file_with_types(
         &mut ctx,
     );
 
+    crate::chain::record_chain_bases(&mut ctx.cfgs, ast);
     CppFileCfgs {
         file_cfgs: FileCfgs {
             file: file_id,
@@ -2008,6 +2009,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 }
                 if let Some(lv) = self.lower_lval(id) {
                     Rval::new(Some(id), origin, RvalKind::Var(lv))
+                } else if let Some(&base) = kids.first() {
+                    let base_rv = self.lower_expr(base);
+                    match base_rv.kind {
+                        RvalKind::Var(mut lv) => {
+                            lv.offsets.push(LvalOffset::DynamicIndex);
+                            Rval::new(Some(id), origin, RvalKind::Var(lv))
+                        }
+                        _ => Rval::new(Some(id), origin, RvalKind::Unary(Box::new(base_rv))),
+                    }
                 } else {
                     Rval::new(Some(id), origin, RvalKind::Literal)
                 }
@@ -2338,6 +2348,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out_words,
             live_out,
             indirect_call_targets: BTreeMap::new(),
+            chain_bases: Default::default(),
         };
         BuiltCppCfg {
             cfg,

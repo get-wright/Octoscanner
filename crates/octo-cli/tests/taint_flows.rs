@@ -1,0 +1,316 @@
+//! End-to-end taint data-flow regression tests, driven through the `octoscanner` binary.
+
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "octoscanner_flows_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Outcome of one `scan` run: exit code plus the parsed JSON report.
+struct Scan {
+    code: i32,
+    report: Value,
+}
+
+impl Scan {
+    /// `(file name, start line)` of every finding.
+    fn findings(&self) -> BTreeSet<(String, u64)> {
+        self.report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let file = f["file"].as_str().unwrap();
+                (
+                    file.rsplit('/').next().unwrap().to_string(),
+                    f["start_line"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn scan(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> Scan {
+    let dir = TempDir::new();
+    let rules_path = dir.0.join("rules.yaml");
+    fs::write(&rules_path, rules).unwrap();
+    let src = dir.0.join("src");
+    for (rel, content) in files {
+        let p = src.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+        .args(["scan", "--format", "json", "--rules"])
+        .arg(&rules_path)
+        .args(extra)
+        .arg(&src)
+        .output()
+        .unwrap();
+    let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON ({e}); stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    Scan {
+        code: out.status.code().unwrap(),
+        report,
+    }
+}
+
+fn lines(file: &str, lines: &[u64]) -> BTreeSet<(String, u64)> {
+    lines.iter().map(|&l| (file.to_string(), l)).collect()
+}
+
+/// A single taint rule with `sink(...)` as the sink and the given source/sanitizer patterns.
+fn taint_rule(language: &str, sources: &[&str], sanitizers: &[&str], exact: bool) -> String {
+    let clause = |name: &str, patterns: &[&str]| {
+        if patterns.is_empty() {
+            return String::new();
+        }
+        let items: String = patterns
+            .iter()
+            .map(|p| format!("      - pattern: '{p}'\n        exact: {exact}\n"))
+            .collect();
+        format!("    {name}:\n{items}")
+    };
+    format!(
+        "rules:\n  - id: flow\n    languages: [{language}]\n    mode: taint\n    message: flow\n    \
+         severity: ERROR\n{}{}    pattern-sinks:\n      - pattern: sink(...)\n",
+        clause("pattern-sources", sources),
+        clause("pattern-sanitizers", sanitizers),
+    )
+}
+
+const PY_BASE_READS: &str = "\
+def a(event):
+    sink(event[\"a\"])
+def b(event):
+    sink(event.a)
+def c(request):
+    sink(request.args[\"a\"])
+def d(argv):
+    sink(argv[1])
+def e(event):
+    y = event[\"a\"]
+    sink(y)
+def g(event):
+    sink(event.a.b[\"c\"])
+def h(event):
+    x = event[\"a\"].strip()
+    sink(x)
+def i(other):
+    sink(other[\"a\"])
+";
+
+#[test]
+fn python_reads_through_a_source_base_are_tainted() {
+    for exact in [false, true] {
+        let out = scan(
+            &taint_rule("python", &["event", "request.args", "argv"], &[], exact),
+            &[("a.py", PY_BASE_READS)],
+            &[],
+        );
+        assert_eq!(
+            out.findings(),
+            lines("a.py", &[2, 4, 6, 8, 11, 13, 16]),
+            "exact: {exact}"
+        );
+    }
+}
+
+#[test]
+fn go_reads_through_a_source_base_are_tainted() {
+    let code = "\
+package m
+
+func a(event map[string]string) {
+	sink(event[\"a\"])
+}
+func b(event *E) {
+	sink(event.a)
+}
+func c(r *R) {
+	sink(r.Form[\"a\"])
+}
+func d(argv []string) {
+	sink(argv[1])
+}
+func e(event map[string]string) {
+	y := event[\"a\"]
+	sink(y)
+}
+func f(event *E) {
+	sink(event.a.b[0])
+}
+";
+    for exact in [false, true] {
+        let out = scan(
+            &taint_rule("go", &["event", "r.Form", "argv"], &[], exact),
+            &[("a.go", code)],
+            &[],
+        );
+        assert_eq!(
+            out.findings(),
+            lines("a.go", &[4, 7, 10, 13, 17, 20]),
+            "exact: {exact}"
+        );
+    }
+}
+
+const C_BASE_READS: &str = "\
+void a(char **event) {
+	sink(event[\"a\"]);
+}
+void b(struct E event) {
+	sink(event.a);
+}
+void c(struct E *event) {
+	sink(event->a);
+}
+void d(int argc, char **argv) {
+	sink(argv[1]);
+}
+void e(char **argv) {
+	char *y = argv[1];
+	sink(y);
+}
+void f(char **argv) {
+	sink(*argv);
+}
+void g(struct R r) {
+	sink(r.Form[0]);
+}
+";
+
+#[test]
+fn c_and_cpp_reads_through_a_source_base_are_tainted() {
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        for exact in [false, true] {
+            let out = scan(
+                &taint_rule(language, &["event", "r.Form", "argv"], &[], exact),
+                &[(file, C_BASE_READS)],
+                &[],
+            );
+            assert_eq!(
+                out.findings(),
+                lines(file, &[2, 5, 8, 11, 15, 18, 21]),
+                "{language} exact: {exact}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sanitizer_on_a_base_cleans_reads_through_it() {
+    let code = "\
+def a(event):
+    sink(event.safe)
+def b(event):
+    sink(event.safe[\"a\"])
+def c(event):
+    sink(event.other[\"a\"])
+def d(event):
+    y = event.safe.deep
+    sink(y)
+def e(event):
+    sink(event)
+def f(event):
+    request = event
+    sink(request.x)
+def g(event):
+    event.safe = 1
+    sink(event[\"k\"])
+";
+    for exact in [false, true] {
+        let out = scan(
+            &taint_rule("python", &["event"], &["event.safe", "request"], exact),
+            &[("a.py", code)],
+            &[],
+        );
+        assert_eq!(
+            out.findings(),
+            lines("a.py", &[6, 11, 17]),
+            "exact: {exact}"
+        );
+    }
+}
+
+#[test]
+fn source_on_a_longer_chain_wins_over_sanitizer_on_its_base() {
+    let code = "\
+def a(request):
+    sink(request.args[\"a\"])
+def b(request):
+    sink(request.other)
+";
+    let out = scan(
+        &taint_rule("python", &["request.args"], &["request"], false),
+        &[("a.py", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[2]));
+}
+
+#[test]
+fn chains_over_non_variable_bases_keep_their_source() {
+    let go = "\
+package m
+
+import \"os\"
+
+func a() {
+	x := os.Args[2]
+	sink(x)
+}
+func b() {
+	sink(os.Args[1:])
+}
+";
+    let out = scan(
+        &taint_rule("go", &["os.Args"], &[], false),
+        &[("a.go", go)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.go", &[7, 10]));
+
+    let cpp = "\
+void a() {
+	sink(cfg::args[1]);
+}
+void b() {
+	sink(getR().data[0]);
+}
+";
+    let out = scan(
+        &taint_rule("cpp", &["cfg::args", "getR()"], &[], false),
+        &[("a.cpp", cpp)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cpp", &[2, 5]));
+}

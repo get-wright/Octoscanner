@@ -78,6 +78,7 @@ fn mk_cfg(
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
+        chain_bases: Default::default(),
         origin_ast: None,
     }
 }
@@ -1522,6 +1523,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
+        chain_bases: Default::default(),
         origin_ast: None,
     };
     let mut cg = CallGraph::new();

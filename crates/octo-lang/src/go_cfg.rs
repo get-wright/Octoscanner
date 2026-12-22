@@ -94,6 +94,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
         }
     }
 
+    crate::chain::record_chain_bases(&mut ctx.cfgs, ast);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -710,6 +711,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
+            chain_bases: Default::default(),
             origin_ast: None,
         }
     }
@@ -1744,8 +1746,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let field_name = self.ast.node_text(kids[1]).to_string();
                 let mut base_lval = match base_rv.kind {
                     RvalKind::Var(lv) => lv,
+                    // An unmodeled base such as `os` in `os.Args[1]`: keep the inner read
+                    // so a source or sanitizer matching it still binds.
                     RvalKind::Literal => {
-                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                        return Rval::new(Some(id), origin, RvalKind::Unary(Box::new(base_rv)));
                     }
                     _ => {
                         let tmp = self.fresh_temp();
@@ -1777,8 +1781,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let _idx_rv = self.lower_expr(kids[1], false);
                 let mut base_lval = match base_rv.kind {
                     RvalKind::Var(lv) => lv,
+                    // An unmodeled base such as `os` in `os.Args[1]`: keep the inner read
+                    // so a source or sanitizer matching it still binds.
                     RvalKind::Literal => {
-                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                        return Rval::new(Some(id), origin, RvalKind::Unary(Box::new(base_rv)));
                     }
                     _ => {
                         let tmp = self.fresh_temp();

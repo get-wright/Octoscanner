@@ -79,6 +79,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
         }
     }
 
+    crate::chain::record_chain_bases(&mut cfgs, ast);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -660,6 +661,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: self.indirect_call_targets,
+            chain_bases: Default::default(),
         }
     }
 

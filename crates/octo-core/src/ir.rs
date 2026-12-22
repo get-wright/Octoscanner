@@ -241,6 +241,9 @@ pub struct FunctionCfg {
     pub live_out: Vec<u64>,
     /// Locally resolved indirect function-pointer / struct-field call targets per `IlNodeId`.
     pub indirect_call_targets: std::collections::BTreeMap<IlNodeId, Vec<String>>,
+    /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
+    /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
+    pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
 }
 
 impl FunctionCfg {
@@ -430,6 +433,10 @@ impl FileCfgs {
                     | Terminator::Unreachable => {}
                 }
             }
+            bytes =
+                bytes.saturating_add(cfg.chain_bases.capacity().saturating_mul(
+                    size_of::<(AstNodeId, (AstNodeId, ByteSpan))>().saturating_add(1),
+                ));
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes
