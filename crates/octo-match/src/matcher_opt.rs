@@ -1085,6 +1085,10 @@ impl<'a> OptRuleMatcher<'a> {
         match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, &mut next),
             Step::Name(p, s) => self.match_plain(pat, *p, *s, &mut next),
+            Step::Arguments(args, sources) => {
+                let mut memo = FxHashSet::default();
+                self.match_arguments(pat, args, sources, &mut memo, &mut next);
+            }
             Step::Body(block, statement) => {
                 let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
                 self.match_stmt_sequence(
@@ -1134,6 +1138,60 @@ impl<'a> OptRuleMatcher<'a> {
                 let mut left = sources.to_vec();
                 left.remove(taken);
                 this.match_list(pat, more, ordered, &left, gap, open, cont);
+            });
+        }
+    }
+
+    /// Takes the rule's arguments in turn, each from what the call has left. `memo` holds the
+    /// states already tried, so several ellipses do not multiply each other.
+    fn match_arguments(
+        &mut self,
+        pat: &CompiledPattern,
+        args: &[AstNodeId],
+        left: &[AstNodeId],
+        memo: &mut FxHashSet<(usize, Vec<AstNodeId>, SlotEnv)>,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        if !self.tick() {
+            return;
+        }
+        let Some((&first, more)) = args.split_first() else {
+            if left.is_empty() {
+                cont(self);
+            }
+            return;
+        };
+        if !memo.insert((args.len(), left.to_vec(), self.scratch.snapshot())) {
+            return;
+        }
+        if is_gap(&pat.ast, first, Gap::Arguments) {
+            // A last `...` takes whatever is left.
+            if more.is_empty() {
+                cont(self);
+                return;
+            }
+            for taken in 0..=left.len() {
+                if self.aborted() {
+                    return;
+                }
+                self.match_arguments(pat, more, &left[taken..], memo, cont);
+            }
+            return;
+        }
+        // A positional argument can only take the first one left.
+        let choices = if pat.ast.node(first).kind == AstNodeKind::KeywordArg {
+            left.len()
+        } else {
+            left.len().min(1)
+        };
+        for taken in 0..choices {
+            if self.aborted() {
+                return;
+            }
+            self.match_node(pat, first, left[taken], &mut |this| {
+                let mut rest = left.to_vec();
+                rest.remove(taken);
+                this.match_arguments(pat, more, &rest, memo, cont);
             });
         }
     }

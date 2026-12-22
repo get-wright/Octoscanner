@@ -1572,3 +1572,28 @@ fn a_typed_go_var_is_searched_throughout() {
         &[4],
     );
 }
+
+#[test]
+fn keyword_arguments_leave_nothing_over_without_a_trailing_ellipsis() {
+    let src = "f(x, shell=True, y=1)\nf(x, shell=True)\nf(shell=True)\nf(shell=True, x=1)\nf(y=1, shell=True)\nf(x, y=1, shell=True)\nf(shell=True, a)\nf(x, shell=False)\nf(a, b, shell=True, check=True, y=1)\nf(check=True, shell=True)\nf(shell=True, check=True)\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("f(..., shell=True)", &[2, 3, 5, 6, 10]),
+            ("f(..., shell=True, ...)", &[1, 2, 3, 4, 5, 6, 7, 9, 10, 11]),
+            ("f(shell=True)", &[3]),
+            ("f($X, shell=True)", &[2]),
+            ("f($X, shell=True, ...)", &[1, 2, 6, 9]),
+            ("f($X, ..., shell=True)", &[2, 6]),
+            ("f(..., shell=True, check=True)", &[10, 11]),
+            ("f(..., check=True, ..., shell=True)", &[10, 11]),
+            ("f(shell=True, check=True)", &[10, 11]),
+            ("f(x, ..., y=$Y)", &[1]),
+            ("f(..., y=$Y, shell=$S)", &[1, 5, 6]),
+            ("f(..., shell=True, $X)", &[2, 7]),
+            ("f(..., $X, shell=True)", &[2]),
+            ("f(..., $X)", &[7]),
+        ],
+    );
+}

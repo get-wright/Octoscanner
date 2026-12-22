@@ -224,6 +224,8 @@ pub(crate) fn content_bindings_equal(
 pub(crate) enum Step<'a> {
     /// A pattern node against a source node.
     Node(AstNodeId, AstNodeId),
+    /// The arguments of a call whose rule names a keyword argument.
+    Arguments(&'a [AstNodeId], &'a [AstNodeId]),
     /// The name of a Go parameter, compared as a plain node.
     Name(AstNodeId, AstNodeId),
     /// The statements of a rule's block against a statement written without braces.
@@ -434,9 +436,9 @@ fn align_call<'a>(
     Shape::Steps(steps)
 }
 
-/// Keyword arguments match by name wherever they are and the rest keep their order. As the
-/// rule's arguments are taken in turn, positionals written before its first keyword argument
-/// must take the leading arguments of the call.
+/// Rule arguments are taken in turn, each from what the call has left: a keyword argument
+/// by name wherever it is, a positional one first in line, `...` any number from the front.
+/// Without a last `...` nothing may remain.
 fn align_arguments<'a>(
     pattern: &'a NormalizedAst,
     args: &'a [AstNodeId],
@@ -444,29 +446,10 @@ fn align_arguments<'a>(
     steps: &mut Vec<Step<'a>>,
 ) {
     let is_keyword = |&a: &AstNodeId| pattern.node(a).kind == AstNodeKind::KeywordArg;
-    if !args.iter().any(is_keyword) {
-        steps.push(ordered(args, sources, Gap::Arguments));
-        return;
-    }
-    let leading = args
-        .iter()
-        .take_while(|a| !is_keyword(a) && !is_gap(pattern, **a, Gap::Arguments))
-        .count()
-        .min(sources.len());
-    steps.extend(
-        args.iter()
-            .zip(sources)
-            .take(leading)
-            .map(|(&p, &s)| Step::Node(p, s)),
-    );
-    let (keyed, positional): (Vec<_>, Vec<_>) =
-        args[leading..].iter().copied().partition(is_keyword);
-    steps.push(Step::List {
-        keyed,
-        ordered: Cow::Owned(positional),
-        sources: Cow::Borrowed(&sources[leading..]),
-        gap: Gap::Arguments,
-        open: false,
+    steps.push(if args.iter().any(is_keyword) {
+        Step::Arguments(args, sources)
+    } else {
+        ordered(args, sources, Gap::Arguments)
     });
 }
 

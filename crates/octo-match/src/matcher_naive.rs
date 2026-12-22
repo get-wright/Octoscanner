@@ -554,6 +554,7 @@ impl<'a> RuleMatcher<'a> {
         let envs = match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, env),
             Step::Name(p, s) => self.match_plain(pat, *p, *s, env),
+            Step::Arguments(args, sources) => self.match_arguments(pat, args, sources, env),
             Step::Body(block, statement) => {
                 let pk = pat.ast.child_ids(*block);
                 let statements = std::slice::from_ref(statement);
@@ -571,6 +572,50 @@ impl<'a> RuleMatcher<'a> {
         let mut out = Vec::new();
         for next in envs {
             out.extend(self.run_steps(pat, rest, &next));
+        }
+        out
+    }
+
+    /// Takes the rule's arguments in turn, each from what the call has left.
+    fn match_arguments(
+        &mut self,
+        pat: &ParsedPattern,
+        args: &[AstNodeId],
+        left: &[AstNodeId],
+        env: &BindingEnv,
+    ) -> Vec<BindingEnv> {
+        let Some((&first, more)) = args.split_first() else {
+            return if left.is_empty() {
+                vec![env.clone()]
+            } else {
+                Vec::new()
+            };
+        };
+        let mut out = Vec::new();
+        if is_gap(&pat.ast, first, Gap::Arguments) {
+            for taken in 0..=left.len() {
+                if !self.tick() {
+                    break;
+                }
+                out.extend(self.match_arguments(pat, more, &left[taken..], env));
+            }
+            return out;
+        }
+        // A positional argument can only take the first one left.
+        let choices = if pat.ast.node(first).kind == AstNodeKind::KeywordArg {
+            left.len()
+        } else {
+            left.len().min(1)
+        };
+        for taken in 0..choices {
+            if !self.tick() {
+                break;
+            }
+            for next in self.match_node(pat, first, left[taken], env) {
+                let mut rest = left.to_vec();
+                rest.remove(taken);
+                out.extend(self.match_arguments(pat, more, &rest, &next));
+            }
         }
         out
     }
