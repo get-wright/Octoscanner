@@ -2167,3 +2167,34 @@ fn a_tie_between_two_traces_matches_cold_scan_after_files_are_recreated() {
     );
     assert_eq!(result.report.findings.len(), 1);
 }
+
+/// A header analyzed only through the file that includes it is not re-parsed on its own, but
+/// its text is still reread for the report.
+#[test]
+fn an_edited_header_analyzed_through_its_includer_matches_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("[python]", "[c]");
+    // The `class` makes this a C++ header, so only the C includer reads it as C.
+    let body = "class K {};\nstatic void m(void) { sink(src()); }\n";
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("b.h", format!("int k;\n{body}").as_str()),
+        ("c.c", "#include \"b.h\"\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 1);
+
+    adapter.write("b.h", &format!("int longer_name;\n{body}"));
+    let result = engine.poll_and_apply(&mut adapter);
+    assert_matches_cold(
+        "header edited",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        &rules_yaml,
+        &[],
+    );
+}

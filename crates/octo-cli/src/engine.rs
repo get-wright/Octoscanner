@@ -2304,6 +2304,8 @@ impl WorkspaceEngine {
                 continue;
             };
             if rec.inactive {
+                // Not analyzed on its own, but findings an includer reports in it quote it.
+                self.artifacts.remove(&ArtifactKey::Text(fid));
                 continue;
             }
             let rel_path = rec.rel_path.clone();
