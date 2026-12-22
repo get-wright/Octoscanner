@@ -1839,7 +1839,8 @@ fn go_conversion(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> Option<G
         return Some(GoConversion::Pointer(name.trim().to_string()));
     }
     // Indexing a literal (`[]func(){f}[0](x)`) and calling one (`func() {}()`) also start so.
-    let is_type = ast.node(fn_node).kind == AstNodeKind::Container
+    // A type lowers to an `Other` container and a composite literal to a list.
+    let is_type = ast.node(fn_node).detail == AstNodeDetail::Container(ContainerKind::Other)
         && [
             "[",
             "map[",

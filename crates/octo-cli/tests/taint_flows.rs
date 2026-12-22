@@ -1634,6 +1634,23 @@ void indirect(void (*fn)(int)) {
     }
 }
 
+/// Calling an element of a composite literal calls something, unlike converting to its type.
+#[test]
+fn a_call_through_an_indexed_go_literal_is_not_a_conversion() {
+    for call in [
+        "[]func(string){g}[0](s)",
+        "map[string]func(string){\"a\": g}[\"a\"](s)",
+        "[1]func(string){g}[0](s)",
+        "[...]func(string){g}[0](s)",
+        "([]func(string){g})[0](s)",
+    ] {
+        let code = format!("package m\n\nfunc f() {{\n\ts := src()\n\t{call}\n}}\n");
+        let files = [("a.go", code.as_str())];
+        let out = scan(&taint_rule("go", &["src()"], &[], false), &files, &[REPORT]);
+        assert_eq!(out.gaps(&files), gap_sites("a.go", &[call]), "{call}");
+    }
+}
+
 #[test]
 fn a_parameter_can_be_a_source() {
     let cases = [
