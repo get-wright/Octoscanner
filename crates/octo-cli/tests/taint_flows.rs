@@ -596,6 +596,9 @@ def a():
     mystery_clean(\"a\")
     print(x)
     len(x)
+
+def elsewhere():
+    sink(1)
 ",
             &["mystery(x)", "mystery_param(value)"],
         ),
@@ -616,6 +619,10 @@ func a() {
 	mysteryClean(\"a\")
 	println(len(x), string(x))
 }
+
+func elsewhere() {
+	sink(1)
+}
 ",
             &["mystery(x)", "mysteryParam(value)"],
         ),
@@ -634,6 +641,10 @@ void a(void) {
 	mystery_clean(\"a\");
 	printf(\"%d\", (int)strlen(x));
 }
+
+void elsewhere(void) {
+	sink(1);
+}
 ",
             &["mystery(x)", "mystery_param(value)"],
         ),
@@ -651,6 +662,10 @@ void a() {
 	helper(src());
 	mystery_clean(\"a\");
 	printf(\"%s\", x.c_str());
+}
+
+void elsewhere() {
+	sink(1);
 }
 ",
             &["mystery(x)", "mystery_param(value)"],
@@ -1012,6 +1027,9 @@ def d():
 def e():
     safe = clean(src())
     mystery_e(safe)
+
+def elsewhere():
+    sink(1)
 ";
     let c = "\
 void fill(char *out) {
@@ -1021,6 +1039,9 @@ void a(void) {
 	char buf[64];
 	fill(buf);
 	mystery(buf);
+}
+void elsewhere(void) {
+	sink(1);
 }
 ";
     let files = [("a.py", python), ("b.c", c)];
@@ -1051,4 +1072,21 @@ def b():
     let out = scan(&taint_rule("python", &["src()"], &[], false), &files, &[]);
     assert_eq!(out.findings(), lines("a.py", &[3, 6]));
     assert_eq!(out.gaps(&files), BTreeSet::new());
+}
+
+/// Lost taint can only hide a finding when the program has somewhere for it to end up.
+#[test]
+fn lost_taint_is_reported_only_when_the_program_has_a_sink() {
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let lossy = ("a.py", "def a():\n    mystery(src())\n");
+
+    let out = scan(&rules, &[lossy], &["--strict-complete"]);
+    assert_eq!(out.gaps(&[lossy]), BTreeSet::new());
+    assert_eq!(out.code, 0);
+
+    // A sink no source reaches still counts: the lost value may have been headed for it.
+    let files = [lossy, ("b.py", "def b():\n    sink(1)\n")];
+    let out = scan(&rules, &files, &["--strict-complete"]);
+    assert_eq!(out.gaps(&files), gap_sites("a.py", &["mystery(src())"]));
+    assert_eq!(out.code, 3);
 }

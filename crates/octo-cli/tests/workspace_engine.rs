@@ -1202,6 +1202,8 @@ fn unresolved_call_gaps_match_cold_scan_across_edits() {
         ("h.py", "def helper(value):\n    mystery(value)\n"),
         ("m.py", "def g():\n    pass\n"),
         ("c.c", "void f(void) {\n}\n"),
+        ("s.py", "def s():\n    sink(1)\n"),
+        ("s.c", "void s(void) {\n\tsink(1);\n}\n"),
     ]);
     let rules = [RuleSource {
         file: "rules.yaml",
@@ -1289,6 +1291,93 @@ fn unresolved_call_gaps_match_cold_scan_across_edits() {
                 .as_u64()
                 .unwrap_or(0);
         assert_eq!(found, gaps, "[{label}] {json}");
+    }
+}
+
+/// Lost taint is only reported while the program has a sink, so the edit that adds the first
+/// one, or removes the last one, changes the gaps of files it did not touch.
+#[test]
+fn lost_taint_gaps_follow_the_first_and_last_sink_across_edits() {
+    for cap in [CacheConfig::default().max_bytes, 0] {
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            ("h.py", "def helper(value):\n    mystery(value)\n"),
+            (
+                "m.py",
+                "from h import helper\n\ndef g():\n    helper(src())\n",
+            ),
+            ("u.py", "def u():\n    pass\n"),
+            ("c.c", "void f(void) {\n\tmystery(src());\n}\n"),
+        ]);
+        let cfg = EngineConfig {
+            cache: CacheConfig { max_bytes: cap },
+            ..EngineConfig::default()
+        };
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: GAP_RULES,
+        }];
+        let mut engine = WorkspaceEngine::initialize(cfg, &rules, &adapter).unwrap();
+
+        let check = |label: &str, report: &ScanReport, exit, adapter: &_, gaps: u64| {
+            let label = format!("cap-{cap}: {label}");
+            assert_matches_cold(&label, report, exit, adapter, GAP_RULES, &[]);
+            let json = report_to_json(report);
+            let found =
+                json["completeness"]["summary"]["precision_gap"]["UNSUPPORTED_LANGUAGE_CONSTRUCT"]
+                    .as_u64()
+                    .unwrap_or(0);
+            assert_eq!(found, gaps, "[{label}] {json}");
+        };
+        check(
+            "no sink",
+            &engine.last_result().report,
+            engine.last_result().exit_code,
+            &adapter,
+            0,
+        );
+
+        let no_sink = "def u():\n    pass\n";
+        let sink = "def u():\n    sink(1)\n";
+        for (label, path, content, gaps) in [
+            ("unconnected file gains a sink", "u.py", Some(sink), 1),
+            ("unrelated edit keeps the gap", "n.py", Some(no_sink), 1),
+            ("last sink removed", "u.py", Some(no_sink), 0),
+            ("new file has a sink", "s.py", Some(sink), 1),
+            ("file with the last sink deleted", "s.py", None, 0),
+            (
+                "the source file gains a sink",
+                "m.py",
+                Some(
+                    "from h import helper\n\ndef g():\n    helper(src())\n\ndef s():\n    sink(1)\n",
+                ),
+                1,
+            ),
+            (
+                "and loses it",
+                "m.py",
+                Some("from h import helper\n\ndef g():\n    helper(src())\n"),
+                0,
+            ),
+            (
+                "first sink in C",
+                "s.c",
+                Some("void s(void) {\n\tsink(1);\n}\n"),
+                1,
+            ),
+            (
+                "last sink in C removed",
+                "s.c",
+                Some("void s(void) {\n}\n"),
+                0,
+            ),
+        ] {
+            match content {
+                Some(content) => adapter.write(path, content),
+                None => adapter.delete(path),
+            }
+            let result = engine.poll_and_apply(&mut adapter);
+            check(label, &result.report, result.exit_code, &adapter, gaps);
+        }
     }
 }
 

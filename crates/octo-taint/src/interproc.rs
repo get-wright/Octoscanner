@@ -1170,14 +1170,23 @@ fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
 }
 
 /// Computes the functions whose IL a solve needs: every one a source can reach, because taint
-/// can be lost (and must be reported) in a function that is on no flow to a sink.
+/// can be lost (and must be reported) in a function that is on no flow to a sink, plus one that
+/// holds a sink, so that a solve over these alone knows the program has one. A program without a
+/// sink needs none, since no lost value could have produced a finding.
 pub fn compute_relevant_funcs(
     model: &ProgramModel,
     src_funcs: &BTreeSet<FuncId>,
-    _sink_funcs: &BTreeSet<FuncId>,
+    sink_funcs: &BTreeSet<FuncId>,
 ) -> BTreeSet<FuncId> {
+    let Some(&sink) = sink_funcs.first() else {
+        return BTreeSet::new();
+    };
     let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
-    compute_flow_funcs(model, src_funcs, &all)
+    let mut relevant = compute_flow_funcs(model, src_funcs, &all);
+    if !relevant.is_empty() {
+        relevant.insert(sink);
+    }
+    relevant
 }
 
 /// The exact forward-closed set of functions that can participate in any source-to-sink
@@ -2101,7 +2110,12 @@ fn lost_taint_of_cache(
         .iter()
         .filter_map(|&(f, c)| model.func_id(f, c))
         .collect();
-    let scope = compute_relevant_funcs(model, &src_funcs, &src_funcs);
+    let sink_funcs: BTreeSet<FuncId> = cache
+        .fn_has_sink
+        .iter()
+        .filter_map(|&(f, c)| model.func_id(f, c))
+        .collect();
+    let scope = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
     let owned: BTreeMap<FuncId, BoundTaintSpecs> = scope
         .iter()
         .filter_map(|&fid| {

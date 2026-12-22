@@ -228,6 +228,9 @@ int run_cmd(const char *c) {
 int main(int argc, char **argv) {
     return run_cmd(argv[1]);
 }
+int list(void) {
+    return system("ls");
+}
 "#,
     )
     .unwrap();

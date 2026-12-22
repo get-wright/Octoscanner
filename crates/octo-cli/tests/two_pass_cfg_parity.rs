@@ -195,3 +195,40 @@ rules:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn two_pass_reports_lost_taint_when_the_sink_is_in_an_unconnected_file() {
+    let dir = temp_dir("lost");
+    write_file(&dir, "a.py", "def a():\n    mystery(src())\n");
+    write_file(&dir, "b.py", "def b():\n    sink(1)\n");
+    write_file(
+        &dir,
+        "a.go",
+        "package m\n\nfunc a() {\n\tmystery(src())\n}\n",
+    );
+    write_file(&dir, "b.go", "package m\n\nfunc b() {\n\tsink(1)\n}\n");
+    let rules = r#"
+rules:
+  - id: flow
+    languages: [python, go]
+    severity: ERROR
+    mode: taint
+    message: flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+    let (c_single, j_single) = run_json(&dir, rules, usize::MAX, 1);
+    let (c_two, j_two) = run_json(&dir, rules, 0, 1);
+
+    assert!(
+        j_single.contains("UNSUPPORTED_LANGUAGE_CONSTRUCT"),
+        "{j_single}"
+    );
+    assert_eq!(c_two, c_single);
+    assert_eq!(j_two, j_single);
+
+    let _ = fs::remove_dir_all(&dir);
+}
