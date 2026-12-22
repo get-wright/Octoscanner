@@ -14,6 +14,8 @@ pub enum HoleKind {
     StatementEllipsis,
     ParameterEllipsis,
     ArgumentEllipsis,
+    /// A string literal holding a whole metavariable (`"$KEY"`): binds the string's content.
+    StringContent,
 }
 
 /// Typed literal subtype discriminator.

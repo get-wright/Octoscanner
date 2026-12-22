@@ -2,7 +2,7 @@ use crate::compiler::{
     CompiledFormula, CompiledRule, CompiledRuleMeta, CompiledTaintClause,
     collect_raw_indirect_sink_hints,
 };
-use crate::semantics::is_fstring_wildcard;
+use crate::semantics::{Gap, content_wildcard, is_fstring_wildcard, is_gap};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
     NormalizedAst, ParsedPattern, PatternHoleKind, TaintClauseKind,
@@ -193,7 +193,8 @@ pub(crate) struct CompiledPattern {
 /// Node descriptor used strictly for exact structural deduplication across rules.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum CanonicalNode {
-    Hole(HoleKind, Option<u16>),
+    /// Kind, canonical slot and, for string-content holes, the required literal.
+    Hole(HoleKind, Option<u16>, Option<String>),
     Node {
         kind: AstNodeKind,
         detail: AstNodeDetail,
@@ -628,7 +629,14 @@ impl PlanBuilder {
         req_tokens: &mut FxHashSet<u32>,
     ) {
         let node = pat.ast.node(node_id);
-        if matches!(node.kind, AstNodeKind::Hole { .. }) || is_fstring_wildcard(&pat.ast, node_id) {
+        let ellipsis_segment = node
+            .parent
+            .is_some_and(|p| pat.ast.node(p).kind == AstNodeKind::FormatString)
+            && is_gap(&pat.ast, node_id, Gap::Segments);
+        if matches!(node.kind, AstNodeKind::Hole { .. })
+            || is_fstring_wildcard(&pat.ast, node_id)
+            || ellipsis_segment
+        {
             return;
         }
         if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt) {
@@ -887,7 +895,8 @@ fn canonicalize_node(
 ) -> u32 {
     let node = pat.ast.node(node_id);
     if let AstNodeKind::Hole { kind, index } = node.kind {
-        let slot = if kind == HoleKind::Metavariable {
+        let binds = matches!(kind, HoleKind::Metavariable | HoleKind::StringContent);
+        let slot = if binds {
             if let Some(hole) = pat.holes.get(index as usize)
                 && let PatternHoleKind::Metavariable { name } = &hole.kind
             {
@@ -908,7 +917,9 @@ fn canonicalize_node(
             None
         };
         let cid = cnodes.len() as u32;
-        cnodes.push(CanonicalNode::Hole(kind, slot));
+        let wildcard =
+            (kind == HoleKind::StringContent).then(|| content_wildcard(&pat.ast, node_id));
+        cnodes.push(CanonicalNode::Hole(kind, slot, wildcard));
         return cid;
     }
 

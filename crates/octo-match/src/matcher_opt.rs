@@ -5,7 +5,10 @@ use crate::compiled_plan::{
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
-use crate::semantics::{is_fstring_wildcard, literal_nodes_match};
+use crate::semantics::{
+    Gap, bound_node, content_binding, content_bindings_equal, is_fstring_wildcard, is_gap,
+    literal_nodes_match, string_content_matches,
+};
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
     IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch, RuleId, RuleMode,
@@ -612,6 +615,7 @@ impl<'a> OptRuleMatcher<'a> {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
                         if let Some(target_id) = m.slots.get(fslot as usize).copied().flatten() {
+                            let target_id = bound_node(target_id);
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
                                 node: m.node,
@@ -934,20 +938,20 @@ impl<'a> OptRuleMatcher<'a> {
                     } else {
                         src_id
                     };
-                    if let Some(existing) = self.scratch.slots[slot as usize] {
-                        if nodes_structurally_equal(self.ast, existing, bind_target) {
-                            cont(self);
-                        }
-                    } else {
-                        let mark = self.scratch.mark();
-                        self.scratch.slots[slot as usize] = Some(bind_target);
-                        self.scratch.rollback.push(slot);
-                        cont(self);
-                        self.scratch.rollback_to(mark);
-                    }
+                    self.bind_slot(slot, bind_target, cont);
                 }
                 HoleKind::Ellipsis => {
                     cont(self);
+                }
+                HoleKind::StringContent => {
+                    let slot = match pat.hole_to_slot.get(index as usize).copied() {
+                        Some(s) if s != u16::MAX => s,
+                        _ => return,
+                    };
+                    if !string_content_matches(&pat.ast, pat_id, self.ast, src_id) {
+                        return;
+                    }
+                    self.bind_slot(slot, content_binding(src_id), cont);
                 }
                 HoleKind::StatementEllipsis
                 | HoleKind::ParameterEllipsis
@@ -1004,19 +1008,13 @@ impl<'a> OptRuleMatcher<'a> {
                 let p_args = &pk[1..];
                 let s_args = &sk[1..];
                 self.match_node(pat, pk[0], sk[0], &mut |this| {
-                    this.run_seq_with_ellipsis(
-                        pat,
-                        p_args,
-                        s_args,
-                        HoleKind::ArgumentEllipsis,
-                        cont,
-                    );
+                    this.run_seq_with_ellipsis(pat, p_args, s_args, Gap::Arguments, cont);
                 });
             }
             AstNodeKind::Parameters => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
-                self.run_seq_with_ellipsis(pat, pk, sk, HoleKind::ParameterEllipsis, cont);
+                self.run_seq_with_ellipsis(pat, pk, sk, Gap::Parameters, cont);
             }
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
@@ -1038,11 +1036,31 @@ impl<'a> OptRuleMatcher<'a> {
                 );
             }
             AstNodeKind::Module => {}
+            AstNodeKind::FormatString => {
+                let pk = pat.ast.child_ids(pat_id);
+                let sk = self.ast.child_ids(src_id);
+                self.run_seq_with_ellipsis(pat, pk, sk, Gap::Segments, cont);
+            }
             _ => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
                 self.match_exact_children(pat, pk, sk, 0, cont);
             }
+        }
+    }
+
+    /// Runs `cont` with `slot` bound to `node`, if that agrees with any earlier binding.
+    fn bind_slot(&mut self, slot: u16, node: AstNodeId, cont: &mut dyn FnMut(&mut Self)) {
+        if let Some(existing) = self.scratch.slots[slot as usize] {
+            if nodes_structurally_equal(self.ast, existing, node) {
+                cont(self);
+            }
+        } else {
+            let mark = self.scratch.mark();
+            self.scratch.slots[slot as usize] = Some(node);
+            self.scratch.rollback.push(slot);
+            cont(self);
+            self.scratch.rollback_to(mark);
         }
     }
 
@@ -1073,15 +1091,10 @@ impl<'a> OptRuleMatcher<'a> {
         pat: &CompiledPattern,
         pk: &[AstNodeId],
         sk: &[AstNodeId],
-        ellipsis_kind: HoleKind,
+        gap: Gap,
         cont: &mut dyn FnMut(&mut Self),
     ) {
-        let has_ellipsis = pk.iter().any(|&p| {
-            matches!(
-                pat.ast.node(p).kind,
-                AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
-            )
-        });
+        let has_ellipsis = pk.iter().any(|&p| is_gap(&pat.ast, p, gap));
         if !has_ellipsis {
             if !self.tick() {
                 return;
@@ -1090,7 +1103,7 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
         let mut memo: FxHashSet<ArgMemoKey> = FxHashSet::default();
-        self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, ellipsis_kind, &mut memo, cont);
+        self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, gap, &mut memo, cont);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1101,7 +1114,7 @@ impl<'a> OptRuleMatcher<'a> {
         p_pos: usize,
         sk: &[AstNodeId],
         s_pos: usize,
-        ellipsis_kind: HoleKind,
+        gap: Gap,
         memo: &mut FxHashSet<ArgMemoKey>,
         cont: &mut dyn FnMut(&mut Self),
     ) {
@@ -1127,24 +1140,12 @@ impl<'a> OptRuleMatcher<'a> {
         }
 
         let first_p = pk[p_pos];
-        if matches!(
-            pat.ast.node(first_p).kind,
-            AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
-        ) {
+        if is_gap(&pat.ast, first_p, gap) {
             // Match 0 elements.
-            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, ellipsis_kind, memo, cont);
+            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, gap, memo, cont);
             // Or consume 1 element and keep ellipsis active.
             if s_pos < sk.len() && !self.aborted() {
-                self.match_seq_with_ellipsis(
-                    pat,
-                    pk,
-                    p_pos,
-                    sk,
-                    s_pos + 1,
-                    ellipsis_kind,
-                    memo,
-                    cont,
-                );
+                self.match_seq_with_ellipsis(pat, pk, p_pos, sk, s_pos + 1, gap, memo, cont);
             }
             return;
         }
@@ -1155,16 +1156,7 @@ impl<'a> OptRuleMatcher<'a> {
         let first_s = sk[s_pos];
         self.match_node(pat, first_p, first_s, &mut |this| {
             if !this.aborted() {
-                this.match_seq_with_ellipsis(
-                    pat,
-                    pk,
-                    p_pos + 1,
-                    sk,
-                    s_pos + 1,
-                    ellipsis_kind,
-                    memo,
-                    cont,
-                );
+                this.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos + 1, gap, memo, cont);
             }
         });
     }
@@ -1461,6 +1453,9 @@ fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) 
 fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
     if a == b {
         return true;
+    }
+    if let Some(equal) = content_bindings_equal(ast, a, b) {
+        return equal;
     }
     let na = ast.node(a);
     let nb = ast.node(b);

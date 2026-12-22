@@ -481,3 +481,72 @@ fn go_and_c_string_literals() {
         &[2],
     );
 }
+
+#[test]
+fn metavariable_inside_a_string_binds_its_content() {
+    let py = LanguageId::Python;
+    let src = r#"f("a")
+f('b')
+f(x)
+f(1)
+f(f"a{x}")
+f("")
+f(f"b")
+f(b"c")
+"#;
+    assert_lines(py, r#"pattern: f("$KEY")"#, src, &[1, 2, 6, 7, 8]);
+    assert_lines(py, r#"pattern: f(f"$KEY")"#, src, &[7]);
+    assert_lines(py, r#"pattern: f(b"$KEY")"#, src, &[8]);
+    // Two strings unify on their content, whatever their quotes and prefixes.
+    assert_lines(
+        py,
+        r#"pattern: f("$K", "$K")"#,
+        "f(\"x\", \"x\")\nf(\"x\", b\"x\")\nf(\"x\", 'x')\nf(\"x\", \"y\")\n",
+        &[1, 2, 3],
+    );
+    assert_lines(
+        py,
+        "patterns:\n- pattern: |\n    $X = \"$K\"\n    ...\n    g(\"$K\", ...)",
+        "x = \"x\"\ng('x', 1)\ny = 'y'\ng(\"z\")\n",
+        &[1],
+    );
+    assert_lines(
+        py,
+        "patterns:\n- pattern: f(\"$KEY\")\n- focus-metavariable: $KEY",
+        "f(\n  \"b\"\n)\nf(c)\n",
+        &[2],
+    );
+    assert_lines(
+        LanguageId::Go,
+        r#"pattern: f("$K")"#,
+        "package m\n\nfunc h() {\n\tf('a')\n\tf(`a`)\n\tf(x)\n}\n",
+        &[5],
+    );
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_lines(
+            lang,
+            r#"pattern: f("$KEY")"#,
+            "void h(void) {\n    f(\"a\");\n    f(x);\n    f('c');\n}\n",
+            &[2],
+        );
+    }
+    // Only a whole metavariable name is one; other text stays literal.
+    assert_lines(py, r#"pattern: f("$x")"#, "f(\"a\")\nf(\"$x\")\n", &[2]);
+}
+
+#[test]
+fn f_string_segments_accept_ellipses() {
+    let py = LanguageId::Python;
+    let src = "f(f\"a{b}c\")\nf(f\"a\")\nf(f\"{b}\")\nf(\"a\")\nf(f\"x {b} y\")\n";
+    assert_lines(py, r#"pattern: f(f"...{$X}...")"#, src, &[1, 3, 5]);
+    assert_lines(py, r#"pattern: f(f"...{...}...")"#, src, &[1, 3, 5]);
+    assert_lines(py, r#"pattern: f(f"a{...}...")"#, src, &[1]);
+    assert_lines(py, r#"pattern: f(f"...{b}c")"#, src, &[1]);
+    // `...` inside a longer segment is literal text.
+    assert_lines(
+        py,
+        r#"pattern: f(f"a...")"#,
+        "f(f\"a{b}c\")\nf(f\"a...\")\nf(f\"abc\")\n",
+        &[2],
+    );
+}

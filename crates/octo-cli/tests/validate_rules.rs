@@ -265,3 +265,16 @@ fn rejects_regex_string_patterns_in_every_language() {
         compile_pattern(language, r#"f("=~abc")"#).unwrap();
     }
 }
+
+#[test]
+fn rejects_a_metavariable_used_both_inside_a_string_and_as_code() {
+    for pattern in [r#"f("$K", $K)"#, r#"g($K, "$K")"#] {
+        let error = compile_pattern("python", pattern).expect_err(pattern);
+        assert_eq!(
+            error.code,
+            octo_core::RuleConfigErrorCode::UnsupportedOperator
+        );
+        assert_eq!(error.span_text.as_deref(), Some("$K"));
+    }
+    compile_pattern("python", r#"f("$K", $V)"#).unwrap();
+}

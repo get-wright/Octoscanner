@@ -1,6 +1,9 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
-use crate::semantics::{is_fstring_wildcard, literal_nodes_match};
+use crate::semantics::{
+    Gap, bound_node, content_binding, content_bindings_equal, is_fstring_wildcard, is_gap,
+    literal_nodes_match, string_content_matches,
+};
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
     IncompleteSiteKey, NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
@@ -258,6 +261,7 @@ impl<'a> RuleMatcher<'a> {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
                         if let Some(target_id) = m.env.get(focus_name) {
+                            let target_id = bound_node(target_id);
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
                                 node: m.node,
@@ -413,6 +417,18 @@ impl<'a> RuleMatcher<'a> {
                     env.bind(self.ast, name, bind_target).into_iter().collect()
                 }
                 HoleKind::Ellipsis => vec![env.clone()],
+                HoleKind::StringContent => {
+                    let name = pat.holes.get(index as usize).map(|h| &h.kind);
+                    let Some(PatternHoleKind::Metavariable { name }) = name else {
+                        return Vec::new();
+                    };
+                    if !string_content_matches(&pat.ast, pat_id, self.ast, src_id) {
+                        return Vec::new();
+                    }
+                    env.bind(self.ast, name, content_binding(src_id))
+                        .into_iter()
+                        .collect()
+                }
                 HoleKind::StatementEllipsis
                 | HoleKind::ParameterEllipsis
                 | HoleKind::ArgumentEllipsis => Vec::new(),
@@ -487,7 +503,7 @@ impl<'a> RuleMatcher<'a> {
                         pat,
                         &pk[1..],
                         &sk[1..],
-                        HoleKind::ArgumentEllipsis,
+                        Gap::Arguments,
                         &cenv,
                     ));
                 }
@@ -496,7 +512,7 @@ impl<'a> RuleMatcher<'a> {
             AstNodeKind::Parameters => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
-                self.match_seq_with_ellipsis(pat, pk, sk, HoleKind::ParameterEllipsis, env)
+                self.match_seq_with_ellipsis(pat, pk, sk, Gap::Parameters, env)
             }
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
@@ -505,6 +521,13 @@ impl<'a> RuleMatcher<'a> {
                 hits.into_iter().map(|(_, e)| e).collect()
             }
             AstNodeKind::Module => Vec::new(),
+            AstNodeKind::FormatString => self.match_seq_with_ellipsis(
+                pat,
+                pat.ast.child_ids(pat_id),
+                self.ast.child_ids(src_id),
+                Gap::Segments,
+                env,
+            ),
             _ => self.match_exact_children(
                 pat,
                 pat.ast.child_ids(pat_id),
@@ -546,7 +569,7 @@ impl<'a> RuleMatcher<'a> {
         pat: &ParsedPattern,
         pk: &[AstNodeId],
         sk: &[AstNodeId],
-        ellipsis_kind: HoleKind,
+        gap: Gap,
         env: &BindingEnv,
     ) -> Vec<BindingEnv> {
         if !self.tick() {
@@ -559,16 +582,13 @@ impl<'a> RuleMatcher<'a> {
                 Vec::new()
             };
         };
-        if matches!(
-            pat.ast.node(first_p).kind,
-            AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
-        ) {
+        if is_gap(&pat.ast, first_p, gap) {
             let mut out = Vec::new();
             // Match 0 elements.
-            out.extend(self.match_seq_with_ellipsis(pat, rest_p, sk, ellipsis_kind, env));
+            out.extend(self.match_seq_with_ellipsis(pat, rest_p, sk, gap, env));
             // Or consume 1 element and keep ellipsis active.
             if let Some((_, rest_s)) = sk.split_first() {
-                out.extend(self.match_seq_with_ellipsis(pat, pk, rest_s, ellipsis_kind, env));
+                out.extend(self.match_seq_with_ellipsis(pat, pk, rest_s, gap, env));
             }
             return out;
         }
@@ -577,7 +597,7 @@ impl<'a> RuleMatcher<'a> {
         };
         let mut out = Vec::new();
         for next_env in self.match_node(pat, first_p, first_s, env) {
-            out.extend(self.match_seq_with_ellipsis(pat, rest_p, rest_s, ellipsis_kind, &next_env));
+            out.extend(self.match_seq_with_ellipsis(pat, rest_p, rest_s, gap, &next_env));
         }
         out
     }
@@ -725,6 +745,9 @@ fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) 
 fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
     if a == b {
         return true;
+    }
+    if let Some(equal) = content_bindings_equal(ast, a, b) {
+        return equal;
     }
     let na = ast.node(a);
     let nb = ast.node(b);
