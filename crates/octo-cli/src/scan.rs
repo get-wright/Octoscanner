@@ -643,7 +643,7 @@ fn solve_and_materialize_prebound(
     program_model: &ProgramModel,
     files: &[PreboundFileRef<'_>],
     models: &LibraryModelCatalog,
-    taint_limits: &TaintLimits,
+    taint_limits: &TaintLimits<'_>,
     rule_meta_map: &FxHashMap<RuleId, CompiledRuleMeta>,
     file_paths: &FxHashMap<FileId, String>,
     file_abs_paths: &FxHashMap<FileId, PathBuf>,
@@ -1108,6 +1108,8 @@ pub fn run_scan_with_cfg_threshold(
         max_shape_depth: config.max_shape_depth,
         max_polymorphic_targets: config.max_polymorphic_targets,
         max_trace_hops: config.max_trace_hops,
+        deadline: scan_deadline,
+        cancel: Some(cancel.as_ref()),
     };
     let library_models = LibraryModelCatalog::default_python();
     let c_models = LibraryModelCatalog::default_c();
@@ -2547,7 +2549,7 @@ pub(crate) fn normalize_slashes(path: &Path) -> String {
 
 struct InterprocRunCtx<'a> {
     pool: &'a rayon::ThreadPool,
-    taint_limits: &'a TaintLimits,
+    taint_limits: &'a TaintLimits<'a>,
     rule_meta_map: &'a FxHashMap<RuleId, CompiledRuleMeta>,
     file_paths: &'a FxHashMap<FileId, String>,
     file_abs_paths: &'a FxHashMap<FileId, PathBuf>,

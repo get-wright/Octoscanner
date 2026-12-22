@@ -49,7 +49,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // =============================================================================
 // File-watch adapter seam (Ticket 08 plugs OS watcher behind this trait)
@@ -636,6 +636,8 @@ pub struct EngineConfig {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
     pub cache: CacheConfig,
+    /// Set by the host to abandon the revision in progress (default none).
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for EngineConfig {
@@ -663,6 +665,7 @@ impl Default for EngineConfig {
             include_dirs: Vec::new(),
             defines: Vec::new(),
             cache: CacheConfig::default(),
+            cancel: None,
         }
     }
 }
@@ -707,6 +710,8 @@ pub struct RevisionResult {
 pub enum RevisionAbort {
     /// The workspace could not be listed completely. The next revision reconciles again.
     Discovery(String),
+    /// [`EngineConfig::cancel`] was set. The next revision redoes all derived state.
+    Cancelled,
 }
 
 /// Structured error returned when a mid-watch rule or metadata edit fails validation.
@@ -717,6 +722,8 @@ pub enum EngineUpdateError {
     InvalidMetadata(String),
     /// The workspace could not be listed completely.
     Discovery(String),
+    /// [`EngineConfig::cancel`] was set before the initial revision completed.
+    Cancelled,
 }
 
 // =============================================================================
@@ -1072,6 +1079,8 @@ pub struct WorkspaceEngine {
     reconcile_pending: bool,
     /// A file that had to be re-read during the current revision could not be.
     reread_failed: bool,
+    /// A cancelled revision left derived state partly updated.
+    stale: bool,
     /// Bounded Rayon thread pool owned by this engine when `config.jobs > 1`
     /// (`None` when `config.jobs <= 1` so `--jobs 1` never initializes Rayon's global pool).
     pool: Option<rayon::ThreadPool>,
@@ -1154,6 +1163,7 @@ impl WorkspaceEngine {
             last_result: None,
             reconcile_pending: false,
             reread_failed: false,
+            stale: false,
             pool,
         };
 
@@ -1189,7 +1199,9 @@ impl WorkspaceEngine {
                 Some(ShadowWorkspaceDir::new().map_err(EngineUpdateError::InvalidMetadata)?);
         }
 
-        let res = engine.run_revision(dirty_files, None, true, source, &mut stats);
+        let res = engine
+            .run_revision(dirty_files, None, true, source, &mut stats)
+            .ok_or(EngineUpdateError::Cancelled)?;
         engine.last_result = Some(res);
         Ok(engine)
     }
@@ -1516,9 +1528,8 @@ impl WorkspaceEngine {
         let reclassified = self.refresh_header_languages(&dirty_files, source);
         dirty_files.extend(reclassified);
 
-        let res = self.run_revision(dirty_files, None, structure_changed, source, &mut stats);
-        self.last_result = Some(res.clone());
-        res
+        let outcome = self.run_revision(dirty_files, None, structure_changed, source, &mut stats);
+        self.complete(outcome)
     }
 
     /// Atomically validates and applies a rule-set update.
@@ -1602,13 +1613,12 @@ impl WorkspaceEngine {
         if diff.is_presentation_only() {
             stats.presentation_only_updates = diff.presentation_only.len();
             self.reread_failed = false;
-            let mut res = self.materialize_report(source, stats);
+            let mut outcome = Some(self.materialize_report(source, stats));
             if self.reread_failed {
                 let all_files = self.invalidate_all();
-                res = self.run_revision(all_files, None, true, source, &mut stats);
+                outcome = self.run_revision(all_files, None, true, source, &mut stats);
             }
-            self.last_result = Some(res.clone());
-            return Ok(res);
+            return Ok(self.complete(outcome));
         }
 
         stats.rules_recompiled = diff.logic_changed.len() + diff.added.len();
@@ -1730,15 +1740,14 @@ impl WorkspaceEngine {
             rec.py_rule_endpoints = None;
         }
 
-        let res = self.run_revision(
+        let outcome = self.run_revision(
             dirty_files,
             Some((&affected_names, &affected_ids)),
             structure_changed,
             source,
             &mut stats,
         );
-        self.last_result = Some(res.clone());
-        Ok(res)
+        Ok(self.complete(outcome))
     }
 
     /// Remaps shifted `RuleId`s by stable rule name, drops removed rules, and refreshes
@@ -1890,9 +1899,8 @@ impl WorkspaceEngine {
         }
         self.config.python_roots = normalized;
         let mut stats = EngineStats::default();
-        let res = self.run_revision(BTreeSet::new(), None, true, source, &mut stats);
-        self.last_result = Some(res.clone());
-        Ok(res)
+        let outcome = self.run_revision(BTreeSet::new(), None, true, source, &mut stats);
+        Ok(self.complete(outcome))
     }
 
     /// Forces re-analysis of all files belonging to `langs` (e.g., after a valid language
@@ -1920,9 +1928,8 @@ impl WorkspaceEngine {
             }
         }
         let mut stats = EngineStats::default();
-        let res = self.run_revision(dirty_files, None, true, source, &mut stats);
-        self.last_result = Some(res.clone());
-        res
+        let outcome = self.run_revision(dirty_files, None, true, source, &mut stats);
+        self.complete(outcome)
     }
 
     /// Whether files of `language` are kept: an active rule language, or any C-family file
@@ -2057,29 +2064,54 @@ impl WorkspaceEngine {
         self.files.keys().copied().collect()
     }
 
-    /// Runs one revision. If a file the revision relied on can no longer be read, what was
-    /// derived from it is stale: everything is redone, and the file is recorded as unread.
+    fn cancelled(&self) -> bool {
+        self.config
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Installs a completed revision, or returns the last one marked as cancelled.
+    fn complete(&mut self, outcome: Option<RevisionResult>) -> RevisionResult {
+        match outcome {
+            Some(result) => {
+                self.last_result = Some(result.clone());
+                result
+            }
+            None => self.abandoned(RevisionAbort::Cancelled),
+        }
+    }
+
+    /// Runs one revision, returning `None` if it was cancelled. If a file the revision relied
+    /// on can no longer be read, what was derived from it is stale: everything is redone, and
+    /// the file is recorded as unread.
     fn run_revision(
         &mut self,
-        candidate_dirty_files: BTreeSet<FileId>,
-        rule_subset: Option<(&BTreeSet<String>, &[RuleId])>,
-        force_index_rebuild: bool,
+        mut candidate_dirty_files: BTreeSet<FileId>,
+        mut rule_subset: Option<(&BTreeSet<String>, &[RuleId])>,
+        mut force_index_rebuild: bool,
         source: &dyn WorkspaceSource,
         stats: &mut EngineStats,
-    ) -> RevisionResult {
+    ) -> Option<RevisionResult> {
+        if self.stale {
+            candidate_dirty_files = self.invalidate_all();
+            rule_subset = None;
+            force_index_rebuild = true;
+        }
         self.reread_failed = false;
-        let result = self.run_revision_once(
+        let mut result = self.run_revision_once(
             candidate_dirty_files,
             rule_subset,
             force_index_rebuild,
             source,
             stats,
         );
-        if !self.reread_failed {
-            return result;
+        if self.reread_failed && !self.cancelled() {
+            let all_files = self.invalidate_all();
+            result = self.run_revision_once(all_files, None, true, source, stats);
         }
-        let all_files = self.invalidate_all();
-        self.run_revision_once(all_files, None, true, source, stats)
+        self.stale = self.cancelled();
+        (!self.stale).then_some(result)
     }
 
     fn run_revision_once(
@@ -2091,11 +2123,14 @@ impl WorkspaceEngine {
         stats: &mut EngineStats,
     ) -> RevisionResult {
         let file_timeout = self.config.file_timeout;
+        let cancel_flag = self.config.cancel.clone();
+        let cancel = cancel_flag.as_deref();
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let parse_limits = ParseLimits {
             max_syntax_depth: self.config.max_syntax_depth,
             max_syntax_nodes: self.config.max_syntax_nodes,
             deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-            cancel: None,
+            cancel,
         };
         let match_limits = MatchLimits {
             max_states: self.config.max_match_states,
@@ -2106,6 +2141,8 @@ impl WorkspaceEngine {
             max_shape_depth: self.config.max_shape_depth,
             max_polymorphic_targets: self.config.max_polymorphic_targets,
             max_trace_hops: self.config.max_trace_hops,
+            deadline: None,
+            cancel,
         };
         let has_taint_rules = self
             .compiled
@@ -2302,7 +2339,7 @@ impl WorkspaceEngine {
                 max_syntax_depth: parse_limits.max_syntax_depth,
                 max_syntax_nodes: parse_limits.max_syntax_nodes,
                 deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-                cancel: None,
+                cancel,
             };
 
             if language == LanguageId::Go {
@@ -2356,7 +2393,7 @@ impl WorkspaceEngine {
                     fid,
                     &match_limits,
                     file_limits.deadline,
-                    None,
+                    cancel,
                 );
                 let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> =
                     BTreeMap::new();
@@ -2457,7 +2494,7 @@ impl WorkspaceEngine {
                             &match_limits,
                             Some(RuleMode::Search),
                             file_limits.deadline,
-                            None,
+                            cancel,
                         );
                         match_incomplete.extend(orig_match.incomplete);
                         for m in orig_match.findings {
@@ -2538,7 +2575,7 @@ impl WorkspaceEngine {
                             &match_limits,
                             Some(RuleMode::Taint),
                             file_limits.deadline,
-                            None,
+                            cancel,
                         );
                         for mut key in exp_match.incomplete {
                             let orig = lowered_exp.ast.resolve_origin(key.span);
@@ -2639,7 +2676,7 @@ impl WorkspaceEngine {
                 fid,
                 &match_limits,
                 file_limits.deadline,
-                None,
+                cancel,
             );
 
             let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> = BTreeMap::new();
@@ -2720,22 +2757,33 @@ impl WorkspaceEngine {
             .filter_map(|(&fid, r)| Some((fid, r.secondary_language?)))
             .collect();
         let parse_views = |input: FileToProcess| {
+            if is_cancelled() {
+                return None;
+            }
             let Some(&second) = second_views.get(&input.0) else {
-                return parse_one(input);
+                return Some(parse_one(input));
             };
             let mut second_input = input.clone();
             second_input.2 = second;
             let mut parsed = parse_one(input);
             parsed.add_view(parse_one(second_input));
-            parsed
+            Some(parsed)
         };
 
         let parsed_results: Vec<ParsedFileUpdate> = if files_to_process.len() > 1
             && let Some(pool) = self.pool.as_ref()
         {
-            pool.install(|| files_to_process.into_par_iter().map(parse_views).collect())
+            pool.install(|| {
+                files_to_process
+                    .into_par_iter()
+                    .filter_map(parse_views)
+                    .collect()
+            })
         } else {
-            files_to_process.into_iter().map(parse_views).collect()
+            files_to_process
+                .into_iter()
+                .filter_map(parse_views)
+                .collect()
         };
 
         let mut fresh_bound_specs: FxHashMap<FileId, Arc<BoundSpecsMap>> = FxHashMap::default();
@@ -2870,6 +2918,9 @@ impl WorkspaceEngine {
                 .collect();
 
             for fid in unchanged_fids {
+                if is_cancelled() {
+                    break;
+                }
                 let (rel_path, language, go_active, needs_py_summary, needs_go_summary) = {
                     let rec = &self.files[&fid];
                     if !affected_langs.contains(&rec.effective_language) {
@@ -2907,7 +2958,7 @@ impl WorkspaceEngine {
                     max_syntax_depth: self.config.max_syntax_depth,
                     max_syntax_nodes: self.config.max_syntax_nodes,
                     deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-                    cancel: None,
+                    cancel,
                 };
                 let lowered =
                     parse_and_lower_file_with_limits(fid, language, Arc::clone(&text), &own_limits);
@@ -2917,7 +2968,7 @@ impl WorkspaceEngine {
                     fid,
                     &match_limits,
                     own_limits.deadline,
-                    None,
+                    cancel,
                 );
 
                 stats.files_rematched += 1;
@@ -3058,13 +3109,16 @@ impl WorkspaceEngine {
                 .map(|(&fid, r)| (fid, r.rel_path.clone()))
                 .collect();
             for (fid, rel_path) in missing_py_fids {
+                if is_cancelled() {
+                    break;
+                }
                 if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes) {
                     let own_limits = ParseLimits {
                         max_syntax_depth: self.config.max_syntax_depth,
                         max_syntax_nodes: self.config.max_syntax_nodes,
                         deadline: file_timeout
                             .and_then(|d| std::time::Instant::now().checked_add(d)),
-                        cancel: None,
+                        cancel,
                     };
                     let lowered = parse_and_lower_file_with_limits(
                         fid,
@@ -3299,6 +3353,9 @@ impl WorkspaceEngine {
                 > = FxHashMap::default();
 
                 for fid in needed_cfg_files {
+                    if is_cancelled() {
+                        break;
+                    }
                     let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
                         match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
                             Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
@@ -3326,7 +3383,7 @@ impl WorkspaceEngine {
                                 max_syntax_nodes: self.config.max_syntax_nodes,
                                 deadline: file_timeout
                                     .and_then(|d| std::time::Instant::now().checked_add(d)),
-                                cancel: None,
+                                cancel,
                             };
                             let lowered = parse_and_lower_file_with_limits(
                                 fid,
@@ -3360,7 +3417,7 @@ impl WorkspaceEngine {
                                     fid,
                                     &match_limits,
                                     None,
-                                    None,
+                                    cancel,
                                 );
                                 let mut grouped: BTreeMap<String, Vec<RawSpecMatch>> =
                                     BTreeMap::new();
@@ -3555,6 +3612,9 @@ impl WorkspaceEngine {
                     Arc<BTreeMap<String, Vec<RawSpecMatch>>>,
                 > = FxHashMap::default();
                 for &fid in &go_fids {
+                    if is_cancelled() {
+                        break;
+                    }
                     let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
                         match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
                             Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
@@ -3577,7 +3637,7 @@ impl WorkspaceEngine {
                                 max_syntax_nodes: self.config.max_syntax_nodes,
                                 deadline: file_timeout
                                     .and_then(|d| std::time::Instant::now().checked_add(d)),
-                                cancel: None,
+                                cancel,
                             };
                             let lowered = parse_and_lower_file_with_limits(
                                 fid,
@@ -3607,7 +3667,7 @@ impl WorkspaceEngine {
                                         fid,
                                         &match_limits,
                                         own_limits.deadline,
-                                        None,
+                                        cancel,
                                     );
                                     let mut grouped: BTreeMap<String, Vec<RawSpecMatch>> =
                                         BTreeMap::new();
@@ -3819,7 +3879,7 @@ impl WorkspaceEngine {
         solve_extra_ids: &FxHashMap<String, FileId>,
         disk_root_ref: Option<&Path>,
         is_in_memory: bool,
-        taint_limits: &TaintLimits,
+        taint_limits: &TaintLimits<'_>,
         match_limits: &MatchLimits,
         source: &dyn WorkspaceSource,
         stats: &mut EngineStats,
@@ -3827,6 +3887,7 @@ impl WorkspaceEngine {
         let is_cpp = lang == LanguageId::Cpp;
         let max_file_bytes = self.config.max_file_bytes;
         let file_timeout = self.config.file_timeout;
+        let cancel = taint_limits.cancel;
         let fids: Vec<FileId> = self
             .files
             .iter()
@@ -3864,6 +3925,9 @@ impl WorkspaceEngine {
         let mut out_incomplete: Vec<HeaderIncompleteRecord> = Vec::new();
 
         for &fid in &fids {
+            if self.cancelled() {
+                break;
+            }
             // A header analyzed in both languages has no cached CFGs: the cache is per file.
             let two_views = self.files[&fid].secondary_language.is_some();
             let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
@@ -3912,7 +3976,7 @@ impl WorkspaceEngine {
                     max_syntax_depth: self.config.max_syntax_depth,
                     max_syntax_nodes: self.config.max_syntax_nodes,
                     deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-                    cancel: None,
+                    cancel,
                 };
                 let lowered_exp = if is_cpp {
                     preprocess_and_lower_cpp_file(
@@ -3954,7 +4018,7 @@ impl WorkspaceEngine {
                         match_limits,
                         Some(RuleMode::Taint),
                         own_limits.deadline,
-                        None,
+                        cancel,
                     );
                     let (mut file_cfgs, bmap) = if is_cpp {
                         let local_types = extract_cpp_known_types(&lowered_exp.ast);

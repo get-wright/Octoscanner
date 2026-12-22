@@ -11,10 +11,12 @@ use octo_core::{
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Resource limits controlling intraprocedural and interprocedural taint solving.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct TaintLimits {
+#[derive(Copy, Clone, Debug)]
+pub struct TaintLimits<'a> {
     /// Maximum times any basic block may be processed during CFG fixpoint (default `100`).
     pub max_cfg_iters: u32,
     /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs (default `16`).
@@ -25,9 +27,21 @@ pub struct TaintLimits {
     pub max_polymorphic_targets: u32,
     /// Maximum trace steps retained per taint origin (default `32`).
     pub max_trace_hops: u32,
+    /// Instant after which the cross-file solve stops, keeping what it found (default none).
+    pub deadline: Option<Instant>,
+    /// Flag that stops the cross-file solve when set (default none).
+    pub cancel: Option<&'a AtomicBool>,
 }
 
-impl Default for TaintLimits {
+impl TaintLimits<'_> {
+    /// Whether the deadline has passed or cancellation was requested.
+    pub(crate) fn should_stop(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+impl Default for TaintLimits<'_> {
     fn default() -> Self {
         Self {
             max_cfg_iters: 100,
@@ -35,6 +49,8 @@ impl Default for TaintLimits {
             max_shape_depth: 8,
             max_polymorphic_targets: 32,
             max_trace_hops: 32,
+            deadline: None,
+            cancel: None,
         }
     }
 }

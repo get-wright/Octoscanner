@@ -1318,6 +1318,10 @@ pub fn solve_taint_rule_with_bound_specs(
     let max_scc_rounds = limits.max_scc_rounds.max(1);
 
     for scc in &scc_order {
+        if limits.should_stop() {
+            incomplete_set.extend(stopped_site(model, scc, limits));
+            break;
+        }
         let is_cyclic = scc.len() > 1
             || scc
                 .first()
@@ -1328,6 +1332,12 @@ pub fn solve_taint_rule_with_bound_specs(
         for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
+                if limits.should_stop() {
+                    incomplete_set.extend(stopped_site(model, scc, limits));
+                    // Cut short, not failed to converge.
+                    scc_changed = false;
+                    break;
+                }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
                 };
@@ -1389,6 +1399,25 @@ pub fn solve_taint_rule_with_bound_specs(
         incomplete: incomplete_set.into_iter().collect(),
         scc_order,
     }
+}
+
+/// The diagnostic for a solve cut short before finishing `scc`. Only a deadline is recorded:
+/// a cancelled solve is discarded by its caller.
+fn stopped_site(
+    model: &ProgramModel,
+    scc: &[FuncId],
+    limits: &TaintLimits<'_>,
+) -> Option<IncompleteSiteKey> {
+    limits
+        .deadline
+        .filter(|&d| std::time::Instant::now() >= d)?;
+    let file = model.func(*scc.first()?).file;
+    Some(IncompleteSiteKey::new(
+        file,
+        ByteSpan::new(0, 0),
+        IncompleteCode::ScanTimeoutExceeded,
+        None,
+    ))
 }
 
 // =============================================================================
@@ -1583,7 +1612,7 @@ pub struct IncrementalSolveInput<'a> {
     pub file_texts: &'a BTreeMap<FileId, &'a str>,
     pub rule_id: RuleId,
     pub library_models: &'a LibraryModelCatalog,
-    pub limits: &'a TaintLimits,
+    pub limits: &'a TaintLimits<'a>,
     pub dirty_files: &'a BTreeSet<FileId>,
     /// `(old_span_map, new_span_map)` pairs for dirty files that retained a prior [`FileSpanMap`].
     pub changed_span_maps: &'a BTreeMap<FileId, (&'a FileSpanMap, &'a FileSpanMap)>,
@@ -2249,6 +2278,13 @@ pub fn solve_taint_rule_incremental(
             continue;
         }
 
+        if limits.should_stop() {
+            new_scc_incomplete.insert(
+                scc_keys,
+                stopped_site(model, scc, limits).into_iter().collect(),
+            );
+            break;
+        }
         stats.scc_solves += 1;
 
         // Pre-bind taint specs only for callables in this dirty SCC that were not already bound.
@@ -2285,6 +2321,9 @@ pub fn solve_taint_rule_incremental(
         for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
+                if limits.should_stop() {
+                    break;
+                }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
                 };
@@ -2638,7 +2677,7 @@ struct FnSolveEnv<'a> {
     file_texts: &'a BTreeMap<FileId, &'a str>,
     rule_id: RuleId,
     library_models: &'a LibraryModelCatalog,
-    limits: &'a TaintLimits,
+    limits: &'a TaintLimits<'a>,
 }
 
 struct FnSummaryResult {

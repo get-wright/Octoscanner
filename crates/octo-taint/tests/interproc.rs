@@ -1283,6 +1283,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
         max_shape_depth: 1,
         max_polymorphic_targets: 2,
         max_trace_hops: 2,
+        ..TaintLimits::default()
     };
     let out = solve_taint_rule(
         &model,
@@ -1545,6 +1546,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         max_shape_depth: 3,
         max_polymorphic_targets: 32,
         max_trace_hops: 32,
+        ..TaintLimits::default()
     };
     let out = solve_taint_rule(
         &model,

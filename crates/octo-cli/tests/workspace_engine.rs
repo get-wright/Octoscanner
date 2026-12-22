@@ -6,7 +6,7 @@
 
 use octo_cli::engine::{
     CacheConfig, EngineConfig, EngineUpdateError, FileWatchAdapter, InMemoryWatchAdapter,
-    WatchEvent, WorkspaceEngine, WorkspaceSource,
+    RevisionAbort, WatchEvent, WorkspaceEngine, WorkspaceSource,
 };
 use octo_core::{ExitCode, ScanReport, render_json};
 use octo_match::RuleSource;
@@ -16,7 +16,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -1593,4 +1593,48 @@ fn header_language_follows_includers_across_edits() {
             check(label, &engine, &adapter);
         }
     }
+}
+
+/// A cancelled revision is not a completed one: the last report stands, and the next revision
+/// redoes the work.
+#[test]
+fn cancelled_revision_keeps_the_last_report_and_is_redone() {
+    let mut adapter = InMemoryWatchAdapter::from_files([("app.py", "eval(x)\n")]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: MULTI_RULES,
+    }];
+    let cancel = Arc::new(AtomicBool::new(true));
+    let config = EngineConfig {
+        cancel: Some(Arc::clone(&cancel)),
+        ..EngineConfig::default()
+    };
+    let initial = WorkspaceEngine::initialize(config.clone(), &rules, &adapter);
+    assert!(matches!(initial, Err(EngineUpdateError::Cancelled)));
+
+    cancel.store(false, Ordering::Relaxed);
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+    let before = report_to_json(&engine.last_result().report);
+
+    cancel.store(true, Ordering::Relaxed);
+    adapter.write("app.py", "eval(x)\neval(y)\n");
+    adapter.write("new.py", "eval(z)\n");
+    let cancelled = engine.poll_and_apply(&mut adapter);
+    assert_eq!(cancelled.aborted, Some(RevisionAbort::Cancelled));
+    assert_eq!(report_to_json(&cancelled.report), before);
+    assert_eq!(report_to_json(&engine.last_result().report), before);
+
+    cancel.store(false, Ordering::Relaxed);
+    adapter.write("other.py", "clean()\n");
+    let result = engine.poll_and_apply(&mut adapter);
+    assert_eq!(result.aborted, None);
+    assert_eq!(result.report.findings.len(), 3);
+    assert_matches_cold(
+        "after cancellation",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        MULTI_RULES,
+        &[],
+    );
 }

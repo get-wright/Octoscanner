@@ -1183,6 +1183,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         include_dirs: config.scan.include_dirs.clone(),
         defines: config.scan.defines.clone(),
         cache: CacheConfig::default(),
+        cancel: Some(Arc::clone(&cancel)),
     };
 
     let fs_source = FsWorkspaceSource::new(
@@ -1208,6 +1209,10 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         Err(EngineUpdateError::InvalidMetadata(msg) | EngineUpdateError::Discovery(msg)) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
+        }
+        Err(EngineUpdateError::Cancelled) => {
+            eprintln!("cancelled: watch interrupted by signal");
+            return ExitCode::from(130);
         }
     };
 
@@ -1339,6 +1344,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                     eprintln!("error: {msg}");
                     abandoned = true;
                 }
+                Some(RevisionAbort::Cancelled) => abandoned = true,
                 None => latest_result = Some(result),
             }
         }
@@ -1382,6 +1388,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                         ) => {
                             eprintln!("error: {msg}");
                         }
+                        Err(EngineUpdateError::Cancelled) => {}
                     }
                 }
                 Err(errs) => {
@@ -1392,7 +1399,13 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             }
         }
 
-        if let Some(res) = latest_result.filter(|_| !abandoned) {
+        // A signal during the batch: never emit a partly applied revision.
+        if cancel.load(Ordering::Relaxed) {
+            eprintln!("cancelled: watch interrupted by signal");
+            return ExitCode::from(130);
+        }
+
+        if let Some(res) = latest_result.filter(|r| !abandoned && r.aborted.is_none()) {
             cycle += 1;
             let changed: Vec<String> = batch.changed_labels.into_iter().collect();
             if let Err(err) = emit_cycle_output(
