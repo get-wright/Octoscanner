@@ -777,3 +777,47 @@ fn file_timeout_in_the_preprocessed_view_keeps_search_findings() {
     assert_eq!(rule_files(&report), pairs(&[("c-gets", "main.c")]));
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn build_constrained_files_are_named_but_ignored_ones_are_only_counted() {
+    let dir = TempDir::new("named_skips");
+    let rules = dir.write("rules.yaml", GO_EXEC_RULE);
+    dir.write("src/go.mod", "module example.com/m\n");
+    dir.write("src/main.go", "package main\n\nfunc main() {}\n");
+    dir.write("src/shell_windows.go", "package main\n");
+    dir.write("src/tagged.go", "//go:build never\n\npackage main\n");
+    dir.write("src/vendor/dep/dep.go", "package dep\n");
+
+    let render = |args: &[&str]| {
+        let out = Command::new(bin())
+            .args(["scan", "--rules"])
+            .arg(&rules)
+            .args(["--goos", "linux"])
+            .args(args)
+            .arg(dir.path().join("src"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let named = ["shell_windows.go", "tagged.go"];
+
+    let json: Value = serde_json::from_str(&render(&["--format", "json"])).unwrap();
+    assert_eq!(diagnostics(&json, "EXCLUDED_BY_BUILD_CONSTRAINT"), named);
+    assert_eq!(json["completeness"]["complete"], true);
+    assert_eq!(
+        json["completeness"]["summary"]["skipped_scope"]["EXCLUDED_BY_IGNORE_OR_VENDOR"],
+        1
+    );
+    assert!(diagnostics(&json, "EXCLUDED_BY_IGNORE_OR_VENDOR").is_empty());
+
+    let sarif = render(&["--format", "sarif"]);
+    let text = render(&["--verbose-incomplete"]);
+    for name in named {
+        assert!(sarif.contains(&format!("\"uri\": \"{name}\"")), "{sarif}");
+        assert!(text.contains(name), "{text}");
+    }
+    assert!(!sarif.contains("vendor/dep") && !text.contains("vendor"));
+    assert!(!text.contains("Incomplete analysis"), "{text}");
+    assert!(!render(&[]).contains("tagged.go"));
+}
