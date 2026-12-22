@@ -400,7 +400,7 @@ def main() -> int:
         ):
             for s in scan.get(key, []):
                 resolve_anchor_span(td, s)
-        for key in ("known_false_positives", "expected_degradation"):
+        for key in ("documented_octo_extra", "known_false_positives", "expected_degradation"):
             for s in scan.get(key, []):
                 if not s.get("reason"):
                     raise ValueError(f"{scan['id']}: every {key} entry needs a reason: {s}")
@@ -482,6 +482,15 @@ def main() -> int:
         known_false = {
             resolve_anchor_span(target_dir, s) for s in scan.get("known_false_positives", [])
         }
+        # A listed entry that no longer occurs would hide its return.
+        for key, stale in (
+            ("documented_octo_extra", doc_extra - octo_findings),
+            ("known_false_positives", known_false - octo_findings),
+            ("expected_degradation", listed_degradation - degradation),
+        ):
+            if stale:
+                errors.append(f"listed {key} no longer reported: {sorted(stale)}")
+
         allowed_for_parity = bucket_a_expected | doc_non_vuln
         # Scans expecting no parity may report more than the buckets, but only judged findings.
         listed = allowed_for_parity | bucket_b_expected | doc_extra | known_false
