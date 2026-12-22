@@ -2,6 +2,7 @@ use crate::compiler::{
     CompiledFormula, CompiledRule, CompiledRuleMeta, CompiledTaintClause,
     collect_raw_indirect_sink_hints,
 };
+use crate::semantics::is_fstring_wildcard;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
     NormalizedAst, ParsedPattern, PatternHoleKind, TaintClauseKind,
@@ -627,7 +628,7 @@ impl PlanBuilder {
         req_tokens: &mut FxHashSet<u32>,
     ) {
         let node = pat.ast.node(node_id);
-        if matches!(node.kind, AstNodeKind::Hole { .. }) {
+        if matches!(node.kind, AstNodeKind::Hole { .. }) || is_fstring_wildcard(&pat.ast, node_id) {
             return;
         }
         if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt) {
@@ -645,7 +646,8 @@ impl PlanBuilder {
 
     fn build_single_dispatch(&mut self, pat: &ParsedPattern, target: AstNodeId) -> DispatchSpec {
         let node = pat.ast.node(target);
-        if matches!(node.kind, AstNodeKind::Hole { .. }) {
+        // These match more than one node kind, so they cannot use a kind bucket.
+        if matches!(node.kind, AstNodeKind::Hole { .. }) || is_fstring_wildcard(&pat.ast, target) {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;
         }

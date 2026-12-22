@@ -335,3 +335,149 @@ fn differential_keyword_trie_overflow_over_64_keywords() {
     let src = "big_kw(1, kw_0=True, kw_63=True, kw_64=True, kw_69=True)\n";
     assert_full_parity("many_kws", &rules, src, FileId(0));
 }
+
+/// Runs one search rule through both matchers and checks the start lines of its findings.
+/// Every expected list is what Semgrep 1.178.0 reports for the same rule and source.
+fn assert_lines(language: LanguageId, formula: &str, source: &str, expected: &[u32]) {
+    let formula: String = formula.lines().map(|l| format!("    {l}\n")).collect();
+    let yaml = format!(
+        "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n{formula}"
+    );
+    let rules = compile_yaml("semantics.yaml", &yaml);
+    let lowered = parse_and_lower_file(FileId(0), language, Arc::<str>::from(source));
+    let limits = MatchLimits::default();
+    let lines = |findings: &[StructuralMatch]| -> Vec<u32> {
+        let set: BTreeSet<u32> = findings
+            .iter()
+            .map(|f| source[..f.span.start as usize].matches('\n').count() as u32 + 1)
+            .collect();
+        set.into_iter().collect()
+    };
+    let opt = match_file(&rules, &lowered.ast, FileId(0), &limits);
+    let naive = match_file_naive(&rules, &lowered.ast, FileId(0), &limits);
+    assert_eq!(
+        lines(&opt.findings),
+        expected,
+        "optimized: {yaml}\n{source}"
+    );
+    assert_eq!(lines(&naive.findings), expected, "naive: {yaml}\n{source}");
+}
+
+#[test]
+fn python_string_literals_ignore_quote_style_and_prefix() {
+    let src = r#"f("a")
+f('a')
+f(r"a")
+f(b"a")
+f(f"a")
+f("""a""")
+f('''a''')
+f(x)
+f("a" "b")
+f(f"a{x}")
+f(1)
+f("")
+f("ab")
+f('a\'b')
+f("a'b")
+"#;
+    let py = LanguageId::Python;
+    assert_lines(
+        py,
+        r#"pattern: f("...")"#,
+        src,
+        &[1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15],
+    );
+    assert_lines(
+        py,
+        r#"pattern: f('...')"#,
+        src,
+        &[1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15],
+    );
+    assert_lines(py, r#"pattern: f("a")"#, src, &[1, 2, 3, 4, 5, 6, 7]);
+    assert_lines(py, r#"pattern: f('a')"#, src, &[1, 2, 3, 4, 5, 6, 7]);
+    assert_lines(py, r#"pattern: f("""a""")"#, src, &[1, 2, 3, 4, 5, 6, 7]);
+    // A prefix written in the rule must be present in the code.
+    assert_lines(py, r#"pattern: f(r"a")"#, src, &[3]);
+    assert_lines(py, r#"pattern: f(b"a")"#, src, &[4]);
+    assert_lines(py, r#"pattern: f(b"...")"#, src, &[4]);
+    assert_lines(py, r#"pattern: f(f"...")"#, src, &[5, 10]);
+    // Implicit concatenation is one string.
+    assert_lines(py, r#"pattern: f("ab")"#, src, &[9, 13]);
+    assert_lines(py, r#"pattern: f("a'b")"#, src, &[14, 15]);
+}
+
+#[test]
+fn python_string_wildcard_works_wherever_a_literal_can_appear() {
+    let py = LanguageId::Python;
+    assert_lines(
+        py,
+        "patterns:\n- pattern: raw($Q)\n- pattern-not: raw(\"...\")",
+        "raw(\"SELECT 1\")\nraw(q)\nraw('x')\nraw(f\"a{q}\")\n",
+        &[2, 4],
+    );
+    assert_lines(
+        py,
+        r#"pattern: '"..." % $X'"#,
+        "\"a %s\" % b\n'c %s' % (d,)\nx % y\n\"a\" \"b\" % c\n",
+        &[1, 2, 4],
+    );
+    assert_lines(
+        py,
+        r#"pattern: '"..." + $X'"#,
+        "\"a\" + b\nc + d\n'a' + e\n",
+        &[1, 3],
+    );
+    assert_lines(
+        py,
+        r#"pattern: '"...".format(...)'"#,
+        "\"a {}\".format(b)\n'x'.format()\ns.format(b)\n",
+        &[1, 2],
+    );
+    assert_lines(py, r#"pattern: $D["..."]"#, "d[\"a\"]\nd[0]\nd[k]\n", &[1]);
+    assert_lines(
+        py,
+        r#"pattern: app.config["X"] = "...""#,
+        "app.config[\"X\"] = \"a\"\napp.config[\"X\"] = b\napp.config['X'] = 'a'\n",
+        &[1, 3],
+    );
+}
+
+#[test]
+fn metavariable_equality_ignores_quote_style_but_not_prefix() {
+    assert_lines(
+        LanguageId::Python,
+        "pattern: f($X, $X)",
+        "f(\"a\", 'a')\nf(\"a\", \"a\")\nf(\"a\", r\"a\")\nf(\"a\", b\"a\")\nf(\"a\", \"\"\"a\"\"\")\nf(\"a\", \"b\")\n",
+        &[1, 2, 5],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "pattern: f($X, $X)",
+        "package m\n\nfunc h() {\n\tf(\"a\", `a`)\n\tf(\"a\", \"b\")\n}\n",
+        &[4],
+    );
+}
+
+#[test]
+fn go_and_c_string_literals() {
+    let go = "package m\n\nfunc f() {\n\tf(\"a\")\n\tf(`a`)\n\tf('a')\n\tf(x)\n\tf(\"\")\n}\n";
+    assert_lines(LanguageId::Go, r#"pattern: f("...")"#, go, &[4, 5, 8]);
+    assert_lines(LanguageId::Go, r#"pattern: f("a")"#, go, &[4, 5]);
+    assert_lines(LanguageId::Go, "pattern: f(`a`)", go, &[4, 5]);
+
+    let c = "void g(void) {\n    f(\"a\");\n    f('a');\n    f(L\"a\");\n    f(\"a\" \"b\");\n    f(\"ab\");\n    f(x);\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_lines(lang, r#"pattern: f("...")"#, c, &[2, 4, 5, 6]);
+        assert_lines(lang, r#"pattern: f("a")"#, c, &[2, 4]);
+        assert_lines(lang, r#"pattern: f(L"a")"#, c, &[2, 4]);
+        assert_lines(lang, "pattern: f('a')", c, &[3]);
+        assert_lines(lang, r#"pattern: f("ab")"#, c, &[5, 6]);
+    }
+    assert_lines(
+        LanguageId::Cpp,
+        r#"pattern: f("...")"#,
+        "void g() {\n    f(R\"(a)\");\n    f(x);\n}\n",
+        &[2],
+    );
+}

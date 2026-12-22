@@ -5,9 +5,11 @@ use crate::compiled_plan::{
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::semantics::{is_fstring_wildcard, literal_nodes_match};
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
     IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch, RuleId, RuleMode,
+    literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
@@ -954,6 +956,11 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
+        if snode.kind == AstNodeKind::FormatString && is_fstring_wildcard(&pat.ast, pat_id) {
+            cont(self);
+            return;
+        }
+
         let compat = (is_call_node(pnode.kind) && is_call_node(snode.kind))
             || (is_decl_node(pnode.kind) && is_decl_node(snode.kind));
         if (pnode.kind != snode.kind && !compat) || pnode.detail != snode.detail {
@@ -967,7 +974,7 @@ impl<'a> OptRuleMatcher<'a> {
                 }
             }
             AstNodeKind::Literal => {
-                if pat.ast.node_text(pat_id).trim() == self.ast.node_text(src_id).trim() {
+                if literal_nodes_match(&pat.ast, pat_id, self.ast, src_id) {
                     cont(self);
                 }
             }
@@ -1462,7 +1469,7 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
     }
     match na.kind {
         AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
-        AstNodeKind::Literal => ast.node_text(a).trim() == ast.node_text(b).trim(),
+        AstNodeKind::Literal => literal_equal(ast.language, ast.node_text(a), ast.node_text(b)),
         AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp

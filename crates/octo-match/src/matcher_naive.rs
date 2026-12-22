@@ -1,8 +1,10 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::semantics::{is_fstring_wildcard, literal_nodes_match};
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
     IncompleteSiteKey, NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
+    literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -417,6 +419,10 @@ impl<'a> RuleMatcher<'a> {
             };
         }
 
+        if snode.kind == AstNodeKind::FormatString && is_fstring_wildcard(&pat.ast, pat_id) {
+            return vec![env.clone()];
+        }
+
         let kinds_compatible = matches!(
             (pnode.kind, snode.kind),
             (
@@ -440,7 +446,7 @@ impl<'a> RuleMatcher<'a> {
                 }
             }
             AstNodeKind::Literal => {
-                if pat.ast.node_text(pat_id).trim() == self.ast.node_text(src_id).trim() {
+                if literal_nodes_match(&pat.ast, pat_id, self.ast, src_id) {
                     vec![env.clone()]
                 } else {
                     Vec::new()
@@ -727,7 +733,7 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
     }
     match na.kind {
         AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
-        AstNodeKind::Literal => ast.node_text(a).trim() == ast.node_text(b).trim(),
+        AstNodeKind::Literal => literal_equal(ast.language, ast.node_text(a), ast.node_text(b)),
         AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
