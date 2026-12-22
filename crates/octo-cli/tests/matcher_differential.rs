@@ -694,3 +694,45 @@ f(2, a=1)
         &[4, 5, 8, 9, 10, 11, 12],
     );
 }
+
+#[test]
+fn go_composite_literals_accept_ellipses() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+func f() {
+	a := tls.Config{InsecureSkipVerify: true}
+	b := tls.Config{A: 1, InsecureSkipVerify: true}
+	c := &tls.Config{InsecureSkipVerify: true, B: 2}
+	d := tls.Config{}
+	e := &tls.Config{A: 1}
+	g := map[string]int{"a": 1, "b": 2}
+	h := []int{1, 2, 3}
+	i := T{1, true}
+	j := []T{{A: 1}}
+	k := tls.Config{B: 2, A: 1}
+}
+"#;
+    for (pattern, expected) in [
+        (
+            "tls.Config{..., InsecureSkipVerify: true, ...}",
+            &[4, 5, 6][..],
+        ),
+        ("tls.Config{...}", &[4, 5, 6, 7, 8, 13]),
+        ("&tls.Config{..., InsecureSkipVerify: true, ...}", &[6]),
+        ("&tls.Config{...}", &[6, 8]),
+        ("tls.Config{A: 1, B: 2}", &[13]),
+        ("tls.Config{A: $X, ...}", &[5, 8, 13]),
+        ("$T{..., A: 1, ...}", &[5, 8, 13]),
+        ("map[string]int{...}", &[9]),
+        (r#"map[$K]$V{..., "a": 1, ...}"#, &[9]),
+        // Map entries, unlike struct fields, keep their order.
+        (r#"map[string]int{"b": 2, "a": 1}"#, &[]),
+        ("[]int{...}", &[10]),
+        ("[]int{..., 2, ...}", &[10]),
+        ("[]$T{..., 3}", &[10]),
+        ("T{..., true, ...}", &[11]),
+    ] {
+        assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
+    }
+}

@@ -345,20 +345,53 @@ fn align_container<'a>(
     let is_element_gap = |&c: &AstNodeId| is_gap(pattern, c, Gap::Elements);
     match container {
         ContainerKind::Set | ContainerKind::Dict if pattern.language == LanguageId::Python => {
-            let (gaps, keyed): (Vec<_>, Vec<_>) = pk.iter().copied().partition(is_element_gap);
-            Shape::Steps(vec![Step::List {
-                keyed,
-                ordered: Cow::Owned(gaps),
-                sources: Cow::Borrowed(sk),
-                gap: Gap::Elements,
-                open: false,
-            }])
+            unordered(pattern, pk, sk)
+        }
+        // Go struct fields are written in any order; map entries are not fields.
+        ContainerKind::List
+            if pattern.language == LanguageId::Go
+                && pk.iter().any(|c| !is_element_gap(c))
+                && pk
+                    .iter()
+                    .all(|&c| is_element_gap(&c) || is_struct_field(pattern, c)) =>
+        {
+            unordered(pattern, pk, sk)
         }
         ContainerKind::List | ContainerKind::Tuple if pk.iter().any(is_element_gap) => {
             Shape::Steps(vec![ordered(pk, sk, Gap::Elements)])
         }
         _ => Shape::Exact,
     }
+}
+
+/// Every non-gap element takes its own source element; the gaps absorb what is left.
+fn unordered<'a>(pattern: &'a NormalizedAst, pk: &[AstNodeId], sk: &'a [AstNodeId]) -> Shape<'a> {
+    let (gaps, keyed): (Vec<_>, Vec<_>) = pk
+        .iter()
+        .copied()
+        .partition(|&c| is_gap(pattern, c, Gap::Elements));
+    Shape::Steps(vec![Step::List {
+        keyed,
+        ordered: Cow::Owned(gaps),
+        sources: Cow::Borrowed(sk),
+        gap: Gap::Elements,
+        open: false,
+    }])
+}
+
+/// A `name: value` element of a Go composite literal.
+fn is_struct_field(pattern: &NormalizedAst, id: AstNodeId) -> bool {
+    pattern.node(id).detail == AstNodeDetail::Container(ContainerKind::Pair)
+        && pattern.child_ids(id).first().is_some_and(|&key| {
+            let name = match pattern.child_ids(key) {
+                [only] => *only,
+                _ => key,
+            };
+            matches!(
+                pattern.node(name).kind,
+                AstNodeKind::Identifier | AstNodeKind::Hole { .. }
+            )
+        })
 }
 
 /// `[name, bases..., body]`: the rule's bases only need to be a prefix of the class's bases.
