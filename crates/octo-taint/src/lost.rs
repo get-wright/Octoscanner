@@ -448,7 +448,15 @@ impl Function<'_> {
                         };
                         let passed = args.iter().chain(&kwargs).fold(0, |acc, &o| acc | o);
                         let inputs = passed | receiver.unwrap_or(0);
+                        // A method of a string literal (`", ".join(x)`) is a builtin.
+                        let on_literal = matches!(&call.callee,
+                            CallTarget::Direct { name, .. } if !name.contains('.'))
+                            && matches!(
+                                call.receiver.as_ref().map(|value| &value.kind),
+                                Some(RvalKind::Literal | RvalKind::Format(_))
+                            );
                         if let Some(code) = unresolved
+                            && !on_literal
                             && model.is_none()
                             && !self.specs.covers_call(
                                 instr.id,

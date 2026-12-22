@@ -1036,3 +1036,19 @@ void a(void) {
     expected.extend(gap_sites("b.c", &["mystery(buf)"]));
     assert_eq!(out.gaps(&files), expected);
 }
+
+#[test]
+fn methods_of_string_literals_are_not_unresolved_gaps() {
+    let code = "\
+def a():
+    x = src()
+    sink(\"a{}\".format(x))
+
+def b():
+    sink(\", \".join([src()]))
+";
+    let files = [("a.py", code)];
+    let out = scan(&taint_rule("python", &["src()"], &[], false), &files, &[]);
+    assert_eq!(out.findings(), lines("a.py", &[3, 6]));
+    assert_eq!(out.gaps(&files), BTreeSet::new());
+}
