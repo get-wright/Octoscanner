@@ -1238,6 +1238,37 @@ fn unresolved_call_gaps_match_cold_scan_across_edits() {
             "from h import helper\n\ndef g():\n    helper(1)\n",
             1,
         ),
+        (
+            "new file calls the helper with taint",
+            "n.py",
+            "from h import helper\n\ndef k():\n    helper(src())\n",
+            2,
+        ),
+        (
+            "helper drops the call without touching specs",
+            "h.py",
+            "def helper(value):\n    pass\n",
+            1,
+        ),
+        (
+            "helper gains a closure without touching specs",
+            "h.py",
+            "def helper(value):\n    def inner():\n        return value\n",
+            2,
+        ),
+        ("unrelated file", "u.py", "def u():\n    pass\n", 2),
+        (
+            "helper forwards to a second file",
+            "h.py",
+            "from i import inner\n\ndef helper(value):\n    inner(value)\n",
+            2,
+        ),
+        (
+            "second file appears",
+            "i.py",
+            "def inner(value):\n    mystery(value)\n",
+            2,
+        ),
     ] {
         adapter.write(path, content);
         let result = engine.poll_and_apply(&mut adapter);
