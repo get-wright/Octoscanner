@@ -291,6 +291,13 @@ pub(crate) fn align<'a>(
         }
         AstNodeKind::Parameters => Shape::Steps(vec![ordered(pk, sk, Gap::Parameters)]),
         AstNodeKind::FormatString => Shape::Steps(vec![ordered(pk, sk, Gap::Segments)]),
+        // A function declarator: trailing `const`, `override` and `noexcept` are not required.
+        AstNodeKind::Container
+            if is_c_like(pattern.language)
+                && node.detail == AstNodeDetail::Container(ContainerKind::DeclFn) =>
+        {
+            pairwise(&unqualified(pattern, pk), &unqualified(source, sk))
+        }
         AstNodeKind::Container => align_container(pattern, pat_id, sk),
         AstNodeKind::ClassDef => align_class(pattern, pk, source, sk),
         AstNodeKind::Import if pattern.language == LanguageId::Python => {
@@ -303,6 +310,14 @@ pub(crate) fn align<'a>(
         AstNodeKind::Except if pattern.language == LanguageId::Cpp => align_catch(pattern, pk, sk),
         AstNodeKind::Parameter if is_c_like(pattern.language) => {
             align_c_parameter(pattern, pk, source, sk)
+        }
+        AstNodeKind::FunctionDef => match pattern.language {
+            LanguageId::Python => align_python_function(pk, sk),
+            LanguageId::Go => align_go_function(pattern, pk, source, sk),
+            LanguageId::C | LanguageId::Cpp => align_c_function(pattern, pk, source, sk),
+        },
+        AstNodeKind::Lambda if pattern.language == LanguageId::Go => {
+            align_go_literal(pattern, pk, sk)
         }
         _ => Shape::Exact,
     }
@@ -496,6 +511,7 @@ fn unqualified(ast: &NormalizedAst, ids: &[AstNodeId]) -> Vec<AstNodeId> {
             ast.node(id).kind != AstNodeKind::Operator
                 && !text.starts_with("__attribute__")
                 && !text.starts_with("[[")
+                && !text.starts_with("noexcept")
         })
         .collect()
 }
@@ -519,6 +535,164 @@ fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
             ..
         }
     )
+}
+
+/// `[name, parameters, return type?, body]`: a rule without a return type accepts any.
+fn align_python_function<'a>(pk: &[AstNodeId], sk: &[AstNodeId]) -> Shape<'a> {
+    match (pk, sk) {
+        ([name, parameters, body], [src_name, src_parameters, _, src_body]) => pairwise(
+            &[*name, *parameters, *body],
+            &[*src_name, *src_parameters, *src_body],
+        ),
+        _ => Shape::Exact,
+    }
+}
+
+struct GoSignature {
+    receiver: Option<AstNodeId>,
+    name: AstNodeId,
+    type_parameters: Option<AstNodeId>,
+    parameters: AstNodeId,
+    result: Option<AstNodeId>,
+    body: AstNodeId,
+}
+
+/// `[receiver?, name, type parameters?, parameters, result?, body]`.
+fn go_signature(ast: &NormalizedAst, children: &[AstNodeId]) -> Option<GoSignature> {
+    let is_parameters = |id: AstNodeId| ast.node(id).kind == AstNodeKind::Parameters;
+    let (&body, head) = children.split_last()?;
+    if ast.node(body).kind != AstNodeKind::Block {
+        return None;
+    }
+    let (receiver, head) = match head.split_first() {
+        Some((&first, rest)) if is_parameters(first) => (Some(first), rest),
+        _ => (None, head),
+    };
+    let (&name, head) = head.split_first()?;
+    let (type_parameters, head) = match head.split_first() {
+        Some((&first, rest)) if !is_parameters(first) => (Some(first), rest),
+        _ => (None, head),
+    };
+    let (&parameters, result) = head.split_first()?;
+    Some(GoSignature {
+        receiver,
+        name,
+        type_parameters,
+        parameters,
+        result: result.first().copied(),
+        body,
+    })
+}
+
+/// A rule without a result accepts any. Without a receiver it also matches methods, the
+/// receiver counting as one more parameter.
+fn align_go_function<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    let (Some(rule), Some(code)) = (go_signature(pattern, pk), go_signature(source, sk)) else {
+        return Shape::Exact;
+    };
+    let mut steps = vec![Step::Node(rule.name, code.name)];
+    for (wanted, found) in [
+        (rule.receiver, code.receiver),
+        (rule.type_parameters, code.type_parameters),
+        (rule.result, code.result),
+    ] {
+        match (wanted, found) {
+            (Some(wanted), Some(found)) => steps.push(Step::Node(wanted, found)),
+            (Some(_), None) => return Shape::Mismatch,
+            (None, _) => {}
+        }
+    }
+    match code.receiver {
+        Some(receiver) if rule.receiver.is_none() => steps.push(Step::List {
+            keyed: Vec::new(),
+            ordered: Cow::Borrowed(pattern.child_ids(rule.parameters)),
+            sources: Cow::Owned(
+                [receiver, code.parameters]
+                    .iter()
+                    .flat_map(|&list| source.child_ids(list).iter().copied())
+                    .collect(),
+            ),
+            gap: Gap::Parameters,
+            open: false,
+        }),
+        _ => steps.push(Step::Node(rule.parameters, code.parameters)),
+    }
+    steps.push(Step::Node(rule.body, code.body));
+    Shape::Steps(steps)
+}
+
+/// `[parameters, result?, body]` of a func literal: a rule without a result accepts any.
+fn align_go_literal<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    match (pk, sk) {
+        ([parameters, body], [src_parameters, _, src_body])
+            if pattern.node(*body).kind == AstNodeKind::Block =>
+        {
+            pairwise(&[*parameters, *body], &[*src_parameters, *src_body])
+        }
+        _ => Shape::Exact,
+    }
+}
+
+struct CSignature {
+    return_type: Vec<AstNodeId>,
+    declarator: AstNodeId,
+    body: AstNodeId,
+}
+
+/// `[return type?, declarator, member initializers?, body]`, without qualifiers.
+fn c_signature(ast: &NormalizedAst, children: &[AstNodeId]) -> Option<CSignature> {
+    let children = unqualified(ast, children);
+    let declarator = children.iter().position(|&id| {
+        ast.node(inside_pointers(ast, id)).detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    })?;
+    let &body = children.last()?;
+    Some(CSignature {
+        return_type: children[..declarator].to_vec(),
+        declarator: children[declarator],
+        body,
+    })
+}
+
+/// A metavariable return type also covers pointer and reference returns, and the missing
+/// return type of constructors and destructors.
+fn align_c_function<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    let (Some(rule), Some(code)) = (c_signature(pattern, pk), c_signature(source, sk)) else {
+        return Shape::Exact;
+    };
+    let any_type = matches!(
+        rule.return_type.as_slice(),
+        [only] if is_metavariable_hole(pattern, *only)
+    );
+    let declarator = if any_type {
+        inside_pointers(source, code.declarator)
+    } else {
+        code.declarator
+    };
+    let types = if any_type && code.return_type.is_empty() {
+        Shape::Steps(Vec::new())
+    } else {
+        pairwise(&rule.return_type, &code.return_type)
+    };
+    let Shape::Steps(mut steps) = types else {
+        return Shape::Mismatch;
+    };
+    steps.push(Step::Node(rule.declarator, declarator));
+    steps.push(Step::Node(rule.body, code.body));
+    Shape::Steps(steps)
 }
 
 /// `$T $X` also declares pointer and reference parameters.
@@ -658,4 +832,25 @@ fn align_go_import<'a>(
         ([path], [.., src_path]) => Shape::Steps(vec![Step::Node(*path, *src_path)]),
         _ => Shape::Exact,
     }
+}
+
+/// Whether a Python node is an `async def`, `async with` or `async for`.
+pub(crate) fn is_async(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language == LanguageId::Python
+        && matches!(
+            ast.node(id).kind,
+            AstNodeKind::FunctionDef | AstNodeKind::With | AstNodeKind::Loop
+        )
+        && starts_with_keyword(ast.node_text(id), "async")
+}
+
+/// Distinctions between two nodes of one kind that only their source text records. A plain
+/// rule form also matches the `async` one, but not the reverse.
+pub(crate) fn keywords_allow(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    src_id: AstNodeId,
+) -> bool {
+    !is_async(pattern, pat_id) || is_async(source, src_id)
 }

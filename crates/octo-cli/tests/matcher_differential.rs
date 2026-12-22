@@ -869,3 +869,182 @@ import (
         &[9],
     );
 }
+
+#[test]
+fn function_patterns_match_annotated_python_functions() {
+    let py = LanguageId::Python;
+    let src = r#"def a():
+    pass
+def b() -> int:
+    pass
+async def c():
+    pass
+async def d() -> str:
+    pass
+def e(x: int, y=1) -> None:
+    pass
+class K:
+    def m(self) -> None:
+        pass
+"#;
+    for (header, expected) in [
+        ("def $F(...):", &[1, 3, 5, 7, 9, 12][..]),
+        ("async def $F(...):", &[5, 7]),
+        ("def $F(...) -> int:", &[3]),
+        ("def $F(...) -> $T:", &[3, 7, 9, 12]),
+        ("def $F():", &[1, 3, 5, 7]),
+        ("def $F($X, ...):", &[9, 12]),
+        ("def $F($X: int, $Y):", &[9]),
+        ("def $F(..., $Y=1, ...):", &[9]),
+        ("def e(x: int, y=1):", &[9]),
+    ] {
+        assert_lines(
+            py,
+            &format!("pattern: |\n  {header}\n    ..."),
+            src,
+            expected,
+        );
+    }
+    let blocks = "async def f():\n    async with a:\n        g()\n    async for x in y:\n        g()\n    with a:\n        g()\n    for x in y:\n        g()\n";
+    for (header, expected) in [
+        ("with a:", &[2, 6][..]),
+        ("async with a:", &[2]),
+        ("for $X in $Y:", &[4, 8]),
+        ("async for $X in $Y:", &[4]),
+    ] {
+        assert_lines(
+            py,
+            &format!("pattern: |\n  {header}\n    ..."),
+            blocks,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn go_function_patterns_match_methods_and_results() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+func a() {}
+
+func b(x int) {
+	sink(x)
+}
+
+func c(x int) int {
+	sink(x)
+	return 1
+}
+
+func (r *R) d(x int) {
+	sink(x)
+}
+
+func (r R) e(x int, y string) (int, error) {
+	sink(x)
+	return 1, nil
+}
+
+func f[T any](x T) T {
+	return x
+}
+
+var g = func(x int) {
+	sink(x)
+}
+
+var h = func(x int) int {
+	sink(x)
+	return 1
+}
+"#;
+    for (header, expected) in [
+        ("func $F(...)", &[3, 5, 9, 14, 18, 23][..]),
+        ("func $F($X int)", &[5, 9]),
+        ("func $F(x int)", &[5, 9]),
+        ("func $F(...) int", &[9]),
+        ("func $F(...) $R", &[9, 18, 23]),
+        ("func ($R $T) $F(...)", &[14, 18]),
+        ("func $F(...) (int, error)", &[18]),
+        ("func $F(..., $X int, ...)", &[5, 9, 14, 18]),
+        ("func(...)", &[27, 31]),
+        ("func d(...)", &[14]),
+    ] {
+        assert_lines(
+            go,
+            &format!("pattern: |\n  {header} {{\n    ...\n  }}"),
+            src,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn c_function_patterns_ignore_storage_classes_and_qualifiers() {
+    let src = r#"int a(int x) {
+    sink(x);
+    return 0;
+}
+static int b(int x) {
+    sink(x);
+    return 0;
+}
+static inline void c(void) {
+}
+extern int d(char *s) {
+    return 0;
+}
+char *e(void) {
+    return 0;
+}
+int f(void);
+const int g(const char *s) {
+    return 0;
+}
+__attribute__((unused)) static int h(int x) { return x; }
+"#;
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        for (header, expected) in [
+            ("$T $F(...)", &[1, 5, 9, 11, 14, 18, 21][..]),
+            ("static $T $F(...)", &[1, 5, 9, 11, 14, 18, 21]),
+            ("int $F(...)", &[1, 5, 11, 18, 21]),
+            ("static int $F(...)", &[1, 5, 11, 18, 21]),
+            ("void $F(...)", &[9]),
+            ("$T $F($P $X)", &[1, 5, 11, 18, 21]),
+        ] {
+            assert_lines(
+                lang,
+                &format!("pattern: |\n  {header} {{\n    ...\n  }}"),
+                src,
+                expected,
+            );
+        }
+    }
+    let cpp = r#"class A {
+public:
+  A() : x(1) {}
+  ~A() {}
+  virtual int f() const override { return 1; }
+  static int g() { return 2; }
+  int *h() noexcept { return 0; }
+  int& i() { return x; }
+  int x;
+};
+template <typename T> T k(T v) { return v; }
+int A::l() { return 0; }
+[[nodiscard]] int n() { return 0; }
+constexpr int o() { return 0; }
+"#;
+    for (header, expected) in [
+        ("$T $F(...)", &[3, 4, 5, 6, 7, 8, 11, 12, 13, 14][..]),
+        ("int $F(...)", &[5, 6, 12, 13, 14]),
+    ] {
+        assert_lines(
+            LanguageId::Cpp,
+            &format!("pattern: |\n  {header} {{\n    ...\n  }}"),
+            cpp,
+            expected,
+        );
+    }
+}

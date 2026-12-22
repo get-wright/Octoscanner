@@ -2,7 +2,9 @@ use crate::compiler::{
     CompiledFormula, CompiledRule, CompiledRuleMeta, CompiledTaintClause,
     collect_raw_indirect_sink_hints,
 };
-use crate::semantics::{Gap, content_wildcard, is_from_import, is_fstring_wildcard, is_gap};
+use crate::semantics::{
+    Gap, content_wildcard, is_async, is_from_import, is_fstring_wildcard, is_gap,
+};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
     NormalizedAst, ParsedPattern, PatternHoleKind, TaintClauseKind,
@@ -639,6 +641,12 @@ impl PlanBuilder {
         {
             return;
         }
+        // C and C++ `Operator` nodes are qualifiers, which a matching function may not have.
+        if node.kind == AstNodeKind::Operator
+            && matches!(pat.language, LanguageId::C | LanguageId::Cpp)
+        {
+            return;
+        }
         if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt) {
             *required_kinds |= ast_kind_bit(node.kind);
         }
@@ -957,7 +965,10 @@ fn canonicalize_node(
     ) {
         Some(pat.ast.op_text(node_id).to_string())
     } else {
-        is_from_import(&pat.ast, node_id).then(|| "from".to_string())
+        // Text-only distinctions must keep otherwise identical patterns apart.
+        is_from_import(&pat.ast, node_id)
+            .then(|| "from".to_string())
+            .or_else(|| is_async(&pat.ast, node_id).then(|| "async".to_string()))
     };
 
     let cid = cnodes.len() as u32;

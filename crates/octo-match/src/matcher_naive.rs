@@ -2,8 +2,8 @@ use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, literal_nodes_match, metavariable_target,
-    string_content_matches,
+    is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
+    metavariable_target, string_content_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -451,6 +451,10 @@ impl<'a> RuleMatcher<'a> {
             )
         );
         if (pnode.kind != snode.kind && !kinds_compatible) || pnode.detail != snode.detail {
+            return Vec::new();
+        }
+
+        if !keywords_allow(&pat.ast, pat_id, self.ast, src_id) {
             return Vec::new();
         }
 

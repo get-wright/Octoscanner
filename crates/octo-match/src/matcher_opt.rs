@@ -7,8 +7,8 @@ use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, literal_nodes_match, metavariable_target,
-    string_content_matches,
+    is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
+    metavariable_target, string_content_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -975,6 +975,10 @@ impl<'a> OptRuleMatcher<'a> {
         let compat = (is_call_node(pnode.kind) && is_call_node(snode.kind))
             || (is_decl_node(pnode.kind) && is_decl_node(snode.kind));
         if (pnode.kind != snode.kind && !compat) || pnode.detail != snode.detail {
+            return;
+        }
+
+        if !keywords_allow(&pat.ast, pat_id, self.ast, src_id) {
             return;
         }
 
