@@ -8,8 +8,9 @@
 //! All results are precision-tier gaps: they never change a finding or the default exit code.
 
 use crate::bind::BoundTaintSpecs;
-use crate::interproc::compute_tarjan_sccs_subset;
+use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
+use crate::solver::TaintLimits;
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, FileId, FuncId, FunctionCfg, IlInstr,
     IlInstrKind, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval, ProgramModel, Rval,
@@ -60,8 +61,11 @@ pub struct LostTaintPass<'a> {
     model: &'a ProgramModel,
     library_models: &'a LibraryModelCatalog,
     scope: BTreeSet<FuncId>,
+    limits: TaintLimits<'a>,
     effects: FxHashMap<FuncId, Effects>,
     facts: BTreeMap<FuncId, Facts>,
+    /// The first function left unvisited because the deadline passed or the scan was cancelled.
+    stopped: Option<FuncId>,
 }
 
 impl<'a> LostTaintPass<'a> {
@@ -70,13 +74,16 @@ impl<'a> LostTaintPass<'a> {
         model: &'a ProgramModel,
         library_models: &'a LibraryModelCatalog,
         scope: BTreeSet<FuncId>,
+        limits: TaintLimits<'a>,
     ) -> Self {
         Self {
             model,
             library_models,
             scope,
+            limits,
             effects: FxHashMap::default(),
             facts: BTreeMap::new(),
+            stopped: None,
         }
     }
 
@@ -112,6 +119,10 @@ impl<'a> LostTaintPass<'a> {
                     let Some(&cfg) = cfgs.get(&fid) else {
                         continue;
                     };
+                    if self.stopped.is_some() || self.limits.should_stop() {
+                        self.stopped.get_or_insert(fid);
+                        return;
+                    }
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
                     let mut function = Function {
                         model,
@@ -146,7 +157,9 @@ impl<'a> LostTaintPass<'a> {
         }
     }
 
-    /// Returns the lossy sites that a tainted value reaches, each once and with no rule.
+    /// Returns the lossy sites that a tainted value reaches, each once and with no rule. A pass
+    /// the deadline stopped also returns the timeout; what a cancelled one returns must be
+    /// discarded.
     pub fn finish(self) -> Vec<IncompleteSiteKey> {
         let facts = self.facts;
         // A parameter is tainted when any caller passes it a source or one of its tainted
@@ -178,6 +191,9 @@ impl<'a> LostTaintPass<'a> {
                     out.insert(IncompleteSiteKey::new(file, span, code, None));
                 }
             }
+        }
+        if let Some(fid) = self.stopped {
+            out.extend(timeout_site(self.model, &[fid], &self.limits));
         }
         out.into_iter().collect()
     }

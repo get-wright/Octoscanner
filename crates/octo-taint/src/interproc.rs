@@ -1406,7 +1406,7 @@ fn solve(
             owned_bound_specs.iter().map(|(&f, b)| (f, b)).collect();
         bound.extend(prebound_specs);
         let scope = compute_lost_scope(model, &src_funcs, &sink_funcs);
-        let mut lost = LostTaintPass::new(model, library_models, scope);
+        let mut lost = LostTaintPass::new(model, library_models, scope, *limits);
         lost.visit(cfgs, &bound);
         incomplete_set.extend(lost.finish());
     }
@@ -1513,7 +1513,7 @@ fn solve(
 
 /// The diagnostic for a solve cut short before finishing `scc`. Only a deadline is recorded:
 /// a cancelled solve is discarded by its caller.
-fn stopped_site(
+pub(crate) fn stopped_site(
     model: &ProgramModel,
     scc: &[FuncId],
     limits: &TaintLimits<'_>,
@@ -2171,7 +2171,7 @@ fn lost_taint_of_cache(
         })
         .collect();
     let bound = owned.iter().map(|(&f, b)| (f, b)).collect();
-    let mut lost = LostTaintPass::new(model, input.library_models, scope);
+    let mut lost = LostTaintPass::new(model, input.library_models, scope, *input.limits);
     lost.visit(input.cfgs, &bound);
     lost.finish()
 }

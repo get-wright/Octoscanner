@@ -2612,7 +2612,8 @@ fn solve_and_collect_two_pass(
         .filter_map(|(&rule_id, e)| {
             let scope = compute_lost_scope(program_model, &e.sources, &e.sinks);
             (!scope.is_empty()).then(|| {
-                let pass = LostTaintPass::new(program_model, library_models, scope);
+                let limits = *ctx.taint_limits;
+                let pass = LostTaintPass::new(program_model, library_models, scope, limits);
                 (rule_id, pass)
             })
         })
