@@ -7,6 +7,9 @@
 //! Uses zero `salsa` and zero OS-watcher dependencies (ADR 0004, ADR 0005); OS filesystem
 //! watching plugs in behind [`FileWatchAdapter`] (Ticket 08 / `#9`).
 
+use crate::headers::{
+    CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
+};
 use crate::scan::{
     bind_tu_taint_specs, build_glob_set, classify_excluded_dir, compute_header_rel_path,
     discover_go_metadata, filter_spec_covered_incomplete, hydrate_trace_snippets,
@@ -506,6 +509,40 @@ enum ArtifactKey {
 }
 
 type BoundSpecsMap = BTreeMap<(CallableId, RuleId), BoundTaintSpecs>;
+impl ParsedFileUpdate {
+    /// Adds what analyzing the same header in its second language found. CFGs and bound specs
+    /// are keyed by file, so neither view's are kept: the solver rebuilds them per language.
+    fn add_view(&mut self, other: ParsedFileUpdate) {
+        self.parse_incomplete.extend(other.parse_incomplete);
+        self.match_incomplete.extend(other.match_incomplete);
+        self.header_incomplete.extend(other.header_incomplete);
+        self.header_abs_paths.extend(other.header_abs_paths);
+        self.included_headers.extend(other.included_headers);
+        self.missing_includes.extend(other.missing_includes);
+        let mut spare = u32::MAX;
+        for (id, rel) in other.local_header_rels {
+            // Only the paths matter here; keep both when the two views reuse an id.
+            if self.local_header_rels.get(&id).is_some_and(|r| *r != rel) {
+                self.local_header_rels.insert(FileId(spare), rel);
+                spare -= 1;
+            } else {
+                self.local_header_rels.insert(id, rel);
+            }
+        }
+        for (rule, hits) in other.structural_matches {
+            self.structural_matches
+                .entry(rule)
+                .or_default()
+                .extend(hits);
+        }
+        self.c_summary = self.c_summary.take().or(other.c_summary);
+        self.cpp_summary = self.cpp_summary.take().or(other.cpp_summary);
+        self.c_rule_ids.extend(other.c_rule_ids);
+        self.cfgs = None;
+        self.bound_specs = None;
+    }
+}
+
 type FileToProcess = (
     FileId,
     String,
@@ -716,7 +753,7 @@ impl ContentDigest {
 fn is_c_header_rel(rel: &str) -> bool {
     matches!(
         Path::new(rel).extension().and_then(|s| s.to_str()),
-        Some("h" | "hh" | "hpp" | "hxx")
+        Some("h" | "hh" | "hpp" | "hxx" | "ipp" | "inl" | "tpp")
     )
 }
 
@@ -854,8 +891,15 @@ struct HeaderIncompleteRecord {
 struct FileRecord {
     rel_path: String,
     language: LanguageId,
-    /// For `.h` headers, equals `Cpp` in C++-only projects and `C` otherwise (matches `scan.rs`).
+    /// The language the file is analyzed in: for `.h` headers, that of its includers
+    /// (matches `scan.rs`).
     effective_language: LanguageId,
+    /// The other language of a header analyzed in both C and C++.
+    secondary_language: Option<LanguageId>,
+    /// A C-family file no loaded rule applies to, kept only for what it `#include`s.
+    inactive: bool,
+    /// What header classification needs to know about a C-family file.
+    c_facts: Option<CFileFacts>,
     digest: Option<ContentDigest>,
     /// Whether this Go file is active under the configured `GOOS`/`GOARCH` build constraints.
     go_active: bool,
@@ -892,6 +936,13 @@ struct FileRecord {
     py_rule_endpoints: Option<PyRuleEndpointsMap>,
     /// Per-file span table for Early Cutoff #2 span materialization (ADR 0005).
     span_map: Option<FileSpanMap>,
+}
+
+impl FileRecord {
+    fn analyzed_in(&self, language: LanguageId) -> bool {
+        !self.inactive
+            && (self.effective_language == language || self.secondary_language == Some(language))
+    }
 }
 
 struct ParsedFileUpdate {
@@ -1001,7 +1052,6 @@ pub struct WorkspaceEngine {
     skipped_paths: BTreeSet<String>,
     artifacts: ByteLruCache<ArtifactKey, CachedArtifact>,
     shadow_dir: Option<ShadowWorkspaceDir>,
-    cpp_header_mode: bool,
     program_model: ProgramModel,
     python_index_state: Option<PythonIndexState>,
     go_metadata: GoWorkspaceMetadata,
@@ -1085,7 +1135,6 @@ impl WorkspaceEngine {
             skipped_paths: BTreeSet::new(),
             artifacts: ByteLruCache::new(cache_cap),
             shadow_dir: None,
-            cpp_header_mode: false,
             program_model: ProgramModel::default(),
             python_index_state: None,
             go_metadata: GoWorkspaceMetadata::default(),
@@ -1125,13 +1174,13 @@ impl WorkspaceEngine {
             let Some(lang) = language_for_path(Path::new(&rel)) else {
                 continue;
             };
-            if !is_active_target_language(lang, engine.compiled.active_languages()) {
+            if !engine.tracks_language(lang) {
                 continue;
             }
             let fid = engine.intern_file_id(&rel);
             dirty_files.insert(fid);
         }
-        engine.refresh_cpp_header_mode();
+        engine.refresh_header_languages(&dirty_files, source);
 
         let need_shadow = source.root_dir().is_none()
             && (engine.config.compile_commands.is_some()
@@ -1372,7 +1421,7 @@ impl WorkspaceEngine {
                 // Non-code file (e.g. pyproject.toml / setup.py) may still shadow probed_missing_paths.
                 continue;
             };
-            if !is_active_target_language(lang, self.compiled.active_languages()) {
+            if !self.tracks_language(lang) {
                 continue;
             }
             let fid = self.intern_file_id(rel);
@@ -1396,7 +1445,7 @@ impl WorkspaceEngine {
             let Some(lang) = language_for_path(Path::new(rel)) else {
                 continue;
             };
-            if !is_active_target_language(lang, self.compiled.active_languages()) {
+            if !self.tracks_language(lang) {
                 continue;
             }
             let fid = self.intern_file_id(rel);
@@ -1469,20 +1518,8 @@ impl WorkspaceEngine {
             }
         }
 
-        if self.refresh_cpp_header_mode() {
-            for (&fid, rec) in &mut self.files {
-                if Path::new(&rec.rel_path)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    == Some("h")
-                {
-                    rec.digest = None;
-                    dirty_files.insert(fid);
-                    self.c_dirty = true;
-                    self.cpp_dirty = true;
-                }
-            }
-        }
+        let reclassified = self.refresh_header_languages(&dirty_files, source);
+        dirty_files.extend(reclassified);
 
         let res = self.run_revision(dirty_files, None, structure_changed, source, &mut stats);
         self.last_result = Some(res.clone());
@@ -1600,7 +1637,9 @@ impl WorkspaceEngine {
             let to_evict: Vec<(FileId, String)> = self
                 .files
                 .iter()
-                .filter(|(_, r)| deactivated_langs.contains(&r.language))
+                .filter(|(_, r)| {
+                    deactivated_langs.contains(&r.language) && !self.tracks_language(r.language)
+                })
                 .map(|(&fid, r)| (fid, r.rel_path.clone()))
                 .collect();
             for (fid, rel) in to_evict {
@@ -1620,8 +1659,8 @@ impl WorkspaceEngine {
                     continue;
                 }
                 if let Some(lang) = language_for_path(Path::new(&rel))
-                    && is_active_target_language(lang, self.compiled.active_languages())
-                    && newly_activated_langs.contains(&lang)
+                    && self.tracks_language(lang)
+                    && !self.path_to_id.contains_key(&rel)
                 {
                     let fid = self.intern_file_id(&rel);
                     dirty_files.insert(fid);
@@ -1629,21 +1668,9 @@ impl WorkspaceEngine {
                 }
             }
         }
-        let header_mode_flipped = self.refresh_cpp_header_mode();
-        if header_mode_flipped {
-            self.c_dirty = true;
-            self.cpp_dirty = true;
-            for (&fid, rec) in &mut self.files {
-                if Path::new(&rec.rel_path)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    == Some("h")
-                {
-                    rec.digest = None;
-                    dirty_files.insert(fid);
-                }
-            }
-        }
+        let reclassified = self.refresh_header_languages(&dirty_files, source);
+        structure_changed |= !reclassified.is_empty();
+        dirty_files.extend(reclassified);
 
         // For Go/C/C++ rule logic changes (or newly enabled taint / removals), mark affected
         // language files dirty so dual-view matching / bound specs / ProgramIndex stay identical
@@ -1674,7 +1701,7 @@ impl WorkspaceEngine {
         {
             self.c_dirty = true;
             for (&fid, rec) in &mut self.files {
-                if rec.effective_language == LanguageId::C {
+                if rec.analyzed_in(LanguageId::C) {
                     rec.digest = None;
                     dirty_files.insert(fid);
                 }
@@ -1687,7 +1714,7 @@ impl WorkspaceEngine {
         {
             self.cpp_dirty = true;
             for (&fid, rec) in &mut self.files {
-                if rec.effective_language == LanguageId::Cpp {
+                if rec.analyzed_in(LanguageId::Cpp) {
                     rec.digest = None;
                     dirty_files.insert(fid);
                 }
@@ -1903,31 +1930,78 @@ impl WorkspaceEngine {
         res
     }
 
-    /// Recomputes C++-only `.h` header classification to match cold `scan.rs`.
-    /// Returns `true` when the classification flipped.
-    fn refresh_cpp_header_mode(&mut self) -> bool {
-        let has_c_source_files = self.files.values().any(|r| {
-            r.language == LanguageId::C
-                && Path::new(&r.rel_path).extension().and_then(|e| e.to_str()) == Some("c")
-        });
-        let has_cpp_targets = self.files.values().any(|r| r.language == LanguageId::Cpp);
-        let new_mode = has_cpp_targets && !has_c_source_files;
-        let flipped = new_mode != self.cpp_header_mode;
-        self.cpp_header_mode = new_mode;
-        for rec in self.files.values_mut() {
-            rec.effective_language = if new_mode
-                && rec.language == LanguageId::C
-                && Path::new(&rec.rel_path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    == Some("h")
-            {
-                LanguageId::Cpp
-            } else {
-                rec.language
-            };
+    /// Whether files of `language` are kept: an active rule language, or any C-family file
+    /// while C or C++ rules are loaded (a header's language depends on its includers).
+    fn tracks_language(&self, language: LanguageId) -> bool {
+        let active = self.compiled.active_languages();
+        is_active_target_language(language, active)
+            || (is_c_family(language) && active.iter().copied().any(is_c_family))
+    }
+
+    /// Recomputes the languages of every C-family file, matching cold `scan.rs`. `changed`
+    /// files are re-read. Returns the files whose languages changed.
+    fn refresh_header_languages(
+        &mut self,
+        changed: &BTreeSet<FileId>,
+        source: &dyn WorkspaceSource,
+    ) -> BTreeSet<FileId> {
+        let has_headers = self.files.values().any(|r| is_shared_header(&r.rel_path));
+        for (fid, rec) in &mut self.files {
+            if !is_c_family(rec.language) {
+                continue;
+            }
+            if !has_headers {
+                rec.c_facts = None;
+            } else if rec.c_facts.is_none() || changed.contains(fid) {
+                let text = source.read_file(&rec.rel_path, self.config.max_file_bytes);
+                rec.c_facts = Some(match text {
+                    Ok(Some(text)) => c_file_facts(&text),
+                    _ => CFileFacts::default(),
+                });
+            }
         }
-        flipped
+
+        let members: Vec<FileId> = self
+            .files
+            .iter()
+            .filter(|(_, r)| is_c_family(r.language))
+            .map(|(&fid, _)| fid)
+            .collect();
+        let files: Vec<CFile<'_>> = members
+            .iter()
+            .map(|fid| {
+                let rec = &self.files[fid];
+                CFile {
+                    rel_path: &rec.rel_path,
+                    language: rec.language,
+                    facts: rec.c_facts.as_ref(),
+                }
+            })
+            .collect();
+        let languages = c_family_languages(&files, self.compiled.active_languages());
+
+        let mut reclassified = BTreeSet::new();
+        for (fid, views) in members.into_iter().zip(languages) {
+            let Some(rec) = self.files.get_mut(&fid) else {
+                continue;
+            };
+            let primary = views.first().copied().unwrap_or(rec.language);
+            let secondary = views.get(1).copied();
+            let inactive = views.is_empty();
+            if (primary, secondary, inactive)
+                == (rec.effective_language, rec.secondary_language, rec.inactive)
+            {
+                continue;
+            }
+            rec.effective_language = primary;
+            rec.secondary_language = secondary;
+            rec.inactive = inactive;
+            self.clear_file(fid);
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+            reclassified.insert(fid);
+        }
+        reclassified
     }
 
     // -------------------------------------------------------------------------
@@ -1935,10 +2009,18 @@ impl WorkspaceEngine {
     // -------------------------------------------------------------------------
 
     fn reset_unreadable_file(&mut self, fid: FileId, code: IncompleteCode) {
+        self.clear_file(fid);
+        if let Some(rec) = self.files.get_mut(&fid) {
+            rec.parse_incomplete =
+                vec![IncompleteSiteKey::new(fid, ByteSpan::new(0, 0), code, None)];
+        }
+    }
+
+    /// Drops everything derived from a file's contents.
+    fn clear_file(&mut self, fid: FileId) {
         if let Some(rec_mut) = self.files.get_mut(&fid) {
             rec_mut.digest = None;
-            rec_mut.parse_incomplete =
-                vec![IncompleteSiteKey::new(fid, ByteSpan::new(0, 0), code, None)];
+            rec_mut.parse_incomplete.clear();
             rec_mut.match_incomplete.clear();
             rec_mut.header_incomplete.clear();
             rec_mut.header_abs_paths.clear();
@@ -2067,14 +2149,8 @@ impl WorkspaceEngine {
             self.go_metadata_dirty = true;
         }
 
-        let has_c_targets = self
-            .files
-            .values()
-            .any(|r| r.effective_language == LanguageId::C);
-        let has_cpp_targets = self
-            .files
-            .values()
-            .any(|r| r.effective_language == LanguageId::Cpp);
+        let has_c_targets = self.files.values().any(|r| r.analyzed_in(LanguageId::C));
+        let has_cpp_targets = self.files.values().any(|r| r.analyzed_in(LanguageId::Cpp));
         let need_c_metadata = self.config.compile_commands.is_some()
             || (has_c_taint_rules && has_c_targets)
             || (has_cpp_taint_rules && has_cpp_targets);
@@ -2158,6 +2234,9 @@ impl WorkspaceEngine {
             let Some(rec) = self.files.get(&fid) else {
                 continue;
             };
+            if rec.inactive {
+                continue;
+            }
             let rel_path = rec.rel_path.clone();
             let language = rec.effective_language;
             let prev_digest = rec.digest;
@@ -2637,12 +2716,28 @@ impl WorkspaceEngine {
             }
         };
 
+        let second_views: FxHashMap<FileId, LanguageId> = self
+            .files
+            .iter()
+            .filter_map(|(&fid, r)| Some((fid, r.secondary_language?)))
+            .collect();
+        let parse_views = |input: FileToProcess| {
+            let Some(&second) = second_views.get(&input.0) else {
+                return parse_one(input);
+            };
+            let mut second_input = input.clone();
+            second_input.2 = second;
+            let mut parsed = parse_one(input);
+            parsed.add_view(parse_one(second_input));
+            parsed
+        };
+
         let parsed_results: Vec<ParsedFileUpdate> = if files_to_process.len() > 1
             && let Some(pool) = self.pool.as_ref()
         {
-            pool.install(|| files_to_process.into_par_iter().map(parse_one).collect())
+            pool.install(|| files_to_process.into_par_iter().map(parse_views).collect())
         } else {
-            files_to_process.into_iter().map(parse_one).collect()
+            files_to_process.into_iter().map(parse_views).collect()
         };
 
         let mut fresh_bound_specs: FxHashMap<FileId, Arc<BoundSpecsMap>> = FxHashMap::default();
@@ -2681,7 +2776,6 @@ impl WorkspaceEngine {
                     changed_span_maps.insert(fid, (old_sm, new_sm));
                 }
 
-                rec.effective_language = parsed.effective_language;
                 rec.digest = Some(parsed.digest);
                 rec.go_active = parsed.go_active;
                 rec.parse_incomplete = parsed.parse_incomplete;
@@ -3566,6 +3660,9 @@ impl WorkspaceEngine {
                     &mut probe,
                 );
                 stats.index_rebuilds += 1;
+                let mut go_model = std::mem::take(&mut self.go_program_model);
+                self.attribute_project_gap(&mut go_model, &go_fids);
+                self.go_program_model = go_model;
 
                 let go_file_paths: FxHashMap<FileId, String> = go_fids
                     .iter()
@@ -3702,6 +3799,19 @@ impl WorkspaceEngine {
         self.materialize_report(source, *stats)
     }
 
+    /// The index files a project-wide missing-metadata gap under its lowest `FileId`. A cold
+    /// scan numbers files in path order, which resident ids do not follow: use the first path.
+    fn attribute_project_gap(&self, model: &mut ProgramModel, fids: &[FileId]) {
+        let Some(&first) = fids.iter().min_by_key(|fid| &self.files[*fid].rel_path) else {
+            return;
+        };
+        for site in &mut model.incomplete {
+            if site.code == IncompleteCode::MissingBuildMetadata {
+                site.file = first;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn solve_c_family_taint(
         &mut self,
@@ -3723,7 +3833,7 @@ impl WorkspaceEngine {
             .files
             .iter()
             .filter(|(_, r)| {
-                r.effective_language == lang
+                r.analyzed_in(lang)
                     && if is_cpp {
                         r.cpp_summary.is_some()
                     } else {
@@ -3756,6 +3866,8 @@ impl WorkspaceEngine {
         let mut out_incomplete: Vec<HeaderIncompleteRecord> = Vec::new();
 
         for &fid in &fids {
+            // A header analyzed in both languages has no cached CFGs: the cache is per file.
+            let two_views = self.files[&fid].secondary_language.is_some();
             let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
                 match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
                     Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
@@ -3888,16 +4000,18 @@ impl WorkspaceEngine {
                     let b_arc = Arc::new(bmap);
                     let cbytes = estimate_cfgs_bytes(&cfgs_arc);
                     let bbytes = estimate_bound_specs_bytes(&b_arc);
-                    self.artifacts.insert(
-                        ArtifactKey::Cfgs(fid),
-                        CachedArtifact::Cfgs(Arc::clone(&cfgs_arc)),
-                        cbytes,
-                    );
-                    self.artifacts.insert(
-                        ArtifactKey::BoundSpecs(fid),
-                        CachedArtifact::BoundSpecs(Arc::clone(&b_arc)),
-                        bbytes,
-                    );
+                    if !two_views {
+                        self.artifacts.insert(
+                            ArtifactKey::Cfgs(fid),
+                            CachedArtifact::Cfgs(Arc::clone(&cfgs_arc)),
+                            cbytes,
+                        );
+                        self.artifacts.insert(
+                            ArtifactKey::BoundSpecs(fid),
+                            CachedArtifact::BoundSpecs(Arc::clone(&b_arc)),
+                            bbytes,
+                        );
+                    }
                     cfgs_opt = Some(cfgs_arc);
                     bound_opt = Some(b_arc);
                 }
@@ -3966,6 +4080,8 @@ impl WorkspaceEngine {
             )
         };
         stats.index_rebuilds += 1;
+        let mut model = model;
+        self.attribute_project_gap(&mut model, &fids);
 
         let mut file_paths_all: FxHashMap<FileId, String> = self
             .files
@@ -4367,6 +4483,9 @@ impl WorkspaceEngine {
                 rel_path: rel_path.to_string(),
                 language: lang,
                 effective_language: lang,
+                secondary_language: None,
+                inactive: false,
+                c_facts: None,
                 digest: None,
                 go_active: true,
                 parse_incomplete: Vec::new(),

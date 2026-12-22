@@ -1512,3 +1512,85 @@ fn unreadable_file_with_search_findings_is_recorded_when_its_text_is_needed() {
         ("m.py", "clean(1)\n"),
     );
 }
+
+const C_AND_CPP_RULES: &str = r#"
+rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: cpp-gets
+    languages: [cpp]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: c-flow
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+  - id: cpp-flow
+    languages: [cpp]
+    mode: taint
+    severity: ERROR
+    message: flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+/// A header's language follows its includers as they come and go, as in a cold scan.
+#[test]
+fn header_language_follows_includers_across_edits() {
+    let header = "static void h(char *b) {\n    gets(b);\n    sink(src());\n}\n";
+    let initial = InMemoryWatchAdapter::from_files([("shared.h", header)]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: C_AND_CPP_RULES,
+    }];
+    let config = EngineConfig {
+        cache: CacheConfig { max_bytes: 0 },
+        ..EngineConfig::default()
+    };
+    for config in [EngineConfig::default(), config] {
+        let mut adapter = initial.clone();
+        let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+        let check = |label: &str, engine: &WorkspaceEngine, adapter: &InMemoryWatchAdapter| {
+            let result = engine.last_result();
+            assert_matches_cold(
+                label,
+                &result.report,
+                result.exit_code,
+                adapter,
+                C_AND_CPP_RULES,
+                &[],
+            );
+        };
+        check("header only", &engine, &adapter);
+        assert_eq!(engine.last_result().report.findings.len(), 4);
+
+        let unit = "#include \"shared.h\"\nint main(void) { return 0; }\n";
+        for (label, path, content) in [
+            ("c unit", "lib.c", Some(unit)),
+            ("cpp unit", "app.cpp", Some(unit)),
+            ("c unit stops including", "lib.c", Some("int x;\n")),
+            ("c unit removed", "lib.c", None),
+            ("header edited", "shared.h", Some("class A {};\n")),
+            ("header restored", "shared.h", Some(header)),
+            ("cpp unit removed", "app.cpp", None),
+        ] {
+            match content {
+                Some(content) => adapter.write(path, content),
+                None => adapter.delete(path),
+            }
+            engine.poll_and_apply(&mut adapter);
+            check(label, &engine, &adapter);
+        }
+    }
+}

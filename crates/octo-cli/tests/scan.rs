@@ -453,3 +453,174 @@ rules:
     assert_eq!(out_bad.status.code(), Some(2));
     assert!(out_bad.stdout.is_empty());
 }
+
+// =============================================================================
+// C/C++ header languages and extensions (PR #17 review)
+// =============================================================================
+
+const GETS_RULES: &str = r#"rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: cpp-gets
+    languages: [cpp]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+"#;
+
+const CPP_GETS_RULE: &str = r#"rules:
+  - id: cpp-gets
+    languages: [cpp]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+"#;
+
+const C_GETS_RULE: &str = r#"rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+"#;
+
+fn scan_tree(rules: &str, files: &[(&str, &str)]) -> (Option<i32>, Value) {
+    let dir = TempDir::new("headers");
+    let rules_path = dir.write("rules.yaml", rules);
+    let src = dir.path().join("src");
+    for (rel, content) in files {
+        dir.write(&format!("src/{rel}"), content);
+    }
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules_path)
+        .args(["--format", "json"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    let json = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    (out.status.code(), json)
+}
+
+/// `(rule, file)` of every finding, in report order.
+fn rule_files(report: &Value) -> Vec<(String, String)> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["rule"].as_str().unwrap().to_string(),
+                f["file"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(r, f)| (r.to_string(), f.to_string()))
+        .collect()
+}
+
+fn assert_no_degradation(report: &Value) {
+    assert_eq!(
+        report["completeness"]["has_degradation"], false,
+        "{}",
+        report["completeness"]
+    );
+}
+
+const CPP_HEADER: &str =
+    "namespace io {\nclass Reader {\npublic:\n    void read(char *b) { gets(b); }\n};\n}\n";
+const C_HEADER: &str = "static void read_c(char *b) { gets(b); }\n";
+
+#[test]
+fn header_only_project_is_scanned_as_cpp_under_cpp_rules() {
+    let (code, report) = scan_tree(CPP_GETS_RULE, &[("reader.h", CPP_HEADER)]);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "reader.h")]));
+    assert_no_degradation(&report);
+    assert_eq!(code, Some(1));
+
+    // Also when the header reads as C, and when C rules are loaded as well.
+    let (_, report) = scan_tree(CPP_GETS_RULE, &[("plain.h", C_HEADER)]);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "plain.h")]));
+    let (_, report) = scan_tree(GETS_RULES, &[("plain.h", C_HEADER)]);
+    assert_eq!(
+        rule_files(&report),
+        pairs(&[("c-gets", "plain.h"), ("cpp-gets", "plain.h")])
+    );
+}
+
+#[test]
+fn cpp_header_next_to_c_sources_is_not_parsed_as_c() {
+    let files = [
+        ("reader.h", CPP_HEADER),
+        (
+            "main.cpp",
+            "#include \"reader.h\"\nint main() { return 0; }\n",
+        ),
+        ("legacy.c", "int legacy(void) { return 0; }\n"),
+    ];
+    let (_, report) = scan_tree(GETS_RULES, &files);
+    assert_no_degradation(&report);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "reader.h")]));
+
+    // With only C rules the C++ header is out of their reach, not a syntax error.
+    let (code, report) = scan_tree(C_GETS_RULE, &files);
+    assert_no_degradation(&report);
+    assert_eq!(rule_files(&report), pairs(&[]));
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn header_is_analyzed_in_the_language_of_each_including_unit() {
+    let files = [
+        ("shared.h", C_HEADER),
+        ("c_only.h", "static void other(char *b) { gets(b); }\n"),
+        ("wrap.h", "#include \"shared.h\"\n"),
+        ("app.cpp", "#include \"wrap.h\"\nint main() { return 0; }\n"),
+        (
+            "lib.c",
+            "#include \"shared.h\"\n#include <c_only.h>\nint lib(void) { return 0; }\n",
+        ),
+    ];
+    let (_, report) = scan_tree(GETS_RULES, &files);
+    assert_eq!(
+        rule_files(&report),
+        pairs(&[
+            ("c-gets", "c_only.h"),
+            ("c-gets", "shared.h"),
+            ("cpp-gets", "shared.h"),
+        ])
+    );
+    // A C++ unit's header is scanned even though `.c` files are around but no C rule is loaded.
+    let (_, report) = scan_tree(CPP_GETS_RULE, &files);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "shared.h")]));
+}
+
+#[test]
+fn further_cpp_extensions_are_scanned_and_modules_report_a_gap() {
+    for ext in ["cppm", "ixx", "ipp", "inl", "tpp"] {
+        let name = format!("unit.{ext}");
+        let (_, report) = scan_tree(CPP_GETS_RULE, &[(name.as_str(), C_HEADER)]);
+        assert_eq!(rule_files(&report), pairs(&[("cpp-gets", name.as_str())]));
+    }
+    for name in ["m.cppm", "m.ixx"] {
+        let module = "export module geo;\nimport std.core;\nint area(int w) { return w; }\n";
+        let (_, report) = scan_tree(CPP_GETS_RULE, &[(name, module)]);
+        assert!(
+            report["completeness"]["summary"]["precision_gap"]["UNSUPPORTED_LANGUAGE_CONSTRUCT"]
+                .as_u64()
+                .is_some(),
+            "{name}: {}",
+            report["completeness"]
+        );
+        assert_no_degradation(&report);
+    }
+}

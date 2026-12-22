@@ -1,3 +1,6 @@
+use crate::headers::{
+    CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
+};
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -498,6 +501,67 @@ fn record_incomplete_with_headers(
     }
 }
 
+/// Sets each C-family target to the language it is analyzed in, dropping those no loaded rule
+/// applies to. A header analyzed in both languages appears twice under one `FileId`.
+fn assign_c_family_languages(
+    pool: &rayon::ThreadPool,
+    targets: &mut Vec<TargetFile>,
+    active: &[LanguageId],
+    max_file_bytes: u64,
+) {
+    let has_headers = targets.iter().any(|t| is_shared_header(&t.rel_path));
+    let facts: Vec<Option<CFileFacts>> = pool.install(|| {
+        targets
+            .par_iter()
+            .map(|t| {
+                if !has_headers || !is_c_family(t.language) {
+                    return None;
+                }
+                let text = read_bounded_utf8(&t.abs_path, max_file_bytes);
+                Some(c_file_facts(&text.ok()??))
+            })
+            .collect()
+    });
+    let members: Vec<usize> = (0..targets.len())
+        .filter(|&i| is_c_family(targets[i].language))
+        .collect();
+    let files: Vec<CFile<'_>> = members
+        .iter()
+        .map(|&i| CFile {
+            rel_path: &targets[i].rel_path,
+            language: targets[i].language,
+            facts: facts[i].as_ref(),
+        })
+        .collect();
+    let mut languages: FxHashMap<usize, Vec<LanguageId>> = members
+        .iter()
+        .copied()
+        .zip(c_family_languages(&files, active))
+        .collect();
+
+    let mut kept = Vec::with_capacity(targets.len());
+    let mut second_views = Vec::new();
+    for (idx, mut target) in std::mem::take(targets).into_iter().enumerate() {
+        let views = languages.remove(&idx);
+        if views.as_ref().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        target.file_id = FileId(kept.len() as u32);
+        if let Some(views) = views {
+            target.language = views[0];
+            if let Some(&second) = views.get(1) {
+                second_views.push(TargetFile {
+                    language: second,
+                    ..target.clone()
+                });
+            }
+        }
+        kept.push(target);
+    }
+    kept.append(&mut second_views);
+    *targets = kept;
+}
+
 pub(crate) fn is_active_target_language(lang: LanguageId, active_langs: &[LanguageId]) -> bool {
     active_langs.contains(&lang)
 }
@@ -966,27 +1030,6 @@ pub fn run_scan_with_cfg_threshold(
         return ExitCode::from(130);
     }
 
-    // In C++-only projects (no `.c` source files), treat `.h` headers as C++ so C++
-    // `mode: search` rules match `.h` headers and C++-only `.h` headers never emit spurious
-    // C `SyntaxParseError` degradations. Shared `.h` headers in mixed C/C++ projects are
-    // still analyzed inside each including TU in that TU's language (ADR 0002).
-    let has_c_source_files = discovery.targets.iter().any(|t| {
-        t.language == LanguageId::C && t.abs_path.extension().and_then(|e| e.to_str()) == Some("c")
-    });
-    let has_cpp_targets = discovery
-        .targets
-        .iter()
-        .any(|t| t.language == LanguageId::Cpp);
-    if has_cpp_targets && !has_c_source_files {
-        for t in &mut discovery.targets {
-            if t.language == LanguageId::C
-                && t.abs_path.extension().and_then(|e| e.to_str()) == Some("h")
-            {
-                t.language = LanguageId::Cpp;
-            }
-        }
-    }
-
     let pool = match rayon::ThreadPoolBuilder::new()
         .num_threads(config.jobs)
         .build()
@@ -997,6 +1040,13 @@ pub fn run_scan_with_cfg_threshold(
             return ExitCode::from(2);
         }
     };
+
+    assign_c_family_languages(
+        &pool,
+        &mut discovery.targets,
+        compiled.active_languages(),
+        config.max_file_bytes,
+    );
 
     let rule_meta: Vec<_> = compiled.rules().to_vec();
     let has_taint_rules = rule_meta.iter().any(|r| r.mode == RuleMode::Taint);
@@ -2069,7 +2119,10 @@ impl<'a> TargetRegistry<'a> {
         let Some(lang) = language_for_path(path) else {
             return Ok(());
         };
-        if !self.active_set.contains(&lang) {
+        // Every C-family file is kept while C or C++ rules are loaded: a header's language
+        // depends on its includers, whichever rules they are analyzed by.
+        let family_active = is_c_family(lang) && self.active_set.iter().copied().any(is_c_family);
+        if !self.active_set.contains(&lang) && !family_active {
             return Ok(());
         }
         let rel_path = compute_rel_path(path, &canon, single_root, self.common_root.as_deref());
@@ -2471,7 +2524,9 @@ pub(crate) fn language_for_path(path: &Path) -> Option<LanguageId> {
         "py" | "pyi" => Some(LanguageId::Python),
         "go" => Some(LanguageId::Go),
         "c" | "h" => Some(LanguageId::C),
-        "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" => Some(LanguageId::Cpp),
+        "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "cppm" | "ixx" | "ipp" | "inl" | "tpp" => {
+            Some(LanguageId::Cpp)
+        }
         _ => None,
     }
 }
