@@ -2017,6 +2017,66 @@ fn header_language_follows_includers_across_edits() {
     }
 }
 
+/// A header analyzed in both C and C++ is solved again in both after each kind of change.
+#[test]
+fn a_header_analyzed_as_c_and_cpp_is_solved_again_in_both() {
+    let header = "static void h(void) {\n    sink(src());\n}\n";
+    let emptied = "static void h(void) {\n}\n";
+    let oversized = format!("{header}/* {} */\n", "x".repeat(200));
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: C_AND_CPP_RULES,
+    }];
+    let config = EngineConfig {
+        max_file_bytes: 150,
+        ..EngineConfig::default()
+    };
+    let mut adapter = InMemoryWatchAdapter::from_files([("d.h", header)]);
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 2);
+
+    for (label, content, findings) in [
+        ("body emptied", Some(emptied), 0),
+        ("body restored", Some(header), 2),
+        ("over the size limit", Some(oversized.as_str()), 0),
+        ("under the size limit again", Some(header), 2),
+        (
+            "C++ only",
+            Some("class K {};\nstatic void h(void) {\n    sink(src());\n}\n"),
+            1,
+        ),
+        ("both again", Some(header), 2),
+        ("deleted", None, 0),
+    ] {
+        match content {
+            Some(content) => adapter.write("d.h", content),
+            None => adapter.delete("d.h"),
+        }
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            C_AND_CPP_RULES,
+            &["--max-file-bytes", "150"],
+        );
+        assert_eq!(result.report.findings.len(), findings, "{label}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_header_analyzed_as_c_and_cpp_keeps_no_findings() {
+    let header = "static void h(void) {\n    sink(src());\n}\n";
+    assert_reread_failure_is_recorded(
+        &[("d.h", header)],
+        C_AND_CPP_RULES,
+        "d.h",
+        ("d.h", "static void h(void) {\n}\n"),
+    );
+}
+
 /// A cancelled revision is not a completed one: the last report stands, and the next revision
 /// redoes the work.
 #[test]

@@ -1437,6 +1437,10 @@ impl WorkspaceEngine {
             self.skipped_paths.remove(rel);
             if let Some(fid) = self.path_to_id.remove(rel) {
                 if let Some(removed) = self.files.remove(&fid) {
+                    // A header analyzed in both C and C++ is stale in both.
+                    let both = removed.secondary_language.is_some();
+                    self.c_dirty |= both;
+                    self.cpp_dirty |= both;
                     match removed.effective_language {
                         LanguageId::Go => self.go_dirty = true,
                         LanguageId::C => self.c_dirty = true,
@@ -1549,11 +1553,8 @@ impl WorkspaceEngine {
                 if depends_on_modified {
                     rec.digest = None;
                     dirty_files.insert(fid);
-                    if rec.effective_language == LanguageId::C {
-                        self.c_dirty = true;
-                    } else {
-                        self.cpp_dirty = true;
-                    }
+                    self.c_dirty |= rec.analyzed_in(LanguageId::C);
+                    self.cpp_dirty |= rec.analyzed_in(LanguageId::Cpp);
                 }
             }
         }
@@ -1955,7 +1956,10 @@ impl WorkspaceEngine {
         }
         let mut dirty_files = BTreeSet::new();
         for (&fid, rec) in &mut self.files {
-            if langs.contains(&rec.effective_language) || langs.contains(&rec.language) {
+            if langs.contains(&rec.effective_language)
+                || langs.contains(&rec.language)
+                || rec.secondary_language.is_some_and(|l| langs.contains(&l))
+            {
                 rec.digest = None;
                 dirty_files.insert(fid);
             }
@@ -2310,6 +2314,7 @@ impl WorkspaceEngine {
             }
             let rel_path = rec.rel_path.clone();
             let language = rec.effective_language;
+            let both = rec.secondary_language.is_some();
             let prev_digest = rec.digest;
 
             match source.read_file(&rel_path, self.config.max_file_bytes) {
@@ -2334,6 +2339,8 @@ impl WorkspaceEngine {
                 }
                 Ok(None) => {
                     self.reset_unreadable_file(fid, IncompleteCode::FileSizeLimitExceeded);
+                    self.c_dirty |= both;
+                    self.cpp_dirty |= both;
                     match language {
                         LanguageId::Go => self.go_dirty = true,
                         LanguageId::C => self.c_dirty = true,
@@ -2344,6 +2351,8 @@ impl WorkspaceEngine {
                 }
                 Err(_) => {
                     self.reset_unreadable_file(fid, IncompleteCode::SourceReadError);
+                    self.c_dirty |= both;
+                    self.cpp_dirty |= both;
                     match language {
                         LanguageId::Go => self.go_dirty = true,
                         LanguageId::C => self.c_dirty = true,
@@ -2831,6 +2840,9 @@ impl WorkspaceEngine {
 
             let has_py_endpoints = parsed.py_rule_endpoints.is_some();
             if let Some(rec) = self.files.get_mut(&fid) {
+                let both = rec.secondary_language.is_some();
+                self.c_dirty |= both;
+                self.cpp_dirty |= both;
                 match parsed.effective_language {
                     LanguageId::Go => self.go_dirty = true,
                     LanguageId::C => self.c_dirty = true,
