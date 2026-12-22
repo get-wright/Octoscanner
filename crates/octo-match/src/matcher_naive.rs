@@ -529,6 +529,12 @@ impl<'a> RuleMatcher<'a> {
         };
         let envs = match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, env),
+            Step::Body(block, statement) => {
+                let pk = pat.ast.child_ids(*block);
+                let statements = std::slice::from_ref(statement);
+                let hits = self.match_stmt_sequence(pat, pk, statements, env, None, true);
+                hits.into_iter().map(|(_, e)| e).collect()
+            }
             Step::List {
                 keyed,
                 ordered,

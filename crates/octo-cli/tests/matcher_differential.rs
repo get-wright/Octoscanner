@@ -1048,3 +1048,53 @@ constexpr int o() { return 0; }
         );
     }
 }
+
+#[test]
+fn if_patterns_without_else_match_statements_that_have_one() {
+    let py = LanguageId::Python;
+    let src = "def f(c, d):\n    if c:\n        g()\n    if c:\n        g()\n    else:\n        h()\n    if c:\n        g()\n    elif d:\n        h()\n    if d:\n        h()\n    else:\n        g()\n";
+    // Semgrep also matches `elif` as a nested `if` (line 10), which is not supported.
+    assert_lines(py, "pattern: |\n  if $C:\n    ...", src, &[2, 4, 8, 12]);
+    assert_lines(py, "pattern: |\n  if c:\n    g()", src, &[2, 4, 8]);
+    assert_lines(
+        py,
+        "pattern: |\n  if c:\n    ...\n  else:\n    ...",
+        src,
+        &[4, 8],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  if $C:\n    ...\n  elif $D:\n    ...",
+        src,
+        &[8],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "pattern: |\n  if $C {\n    ...\n  }",
+        "package m\nfunc f(){\n  if a { g() }\n  if a { g() } else { h() }\n  if x := y; a { g() }\n  if a { g() } else if b { h() }\n}\n",
+        &[3, 4, 5, 6],
+    );
+    assert_lines(
+        LanguageId::C,
+        "pattern: |\n  if ($C) { ... }",
+        "void f(){\n  if (a) { g(); }\n  if (a) { g(); } else { h(); }\n  if (a) g();\n  if (a) { g(); } else if (b) { h(); }\n}\n",
+        &[2, 3, 4, 5],
+    );
+    assert_lines(
+        LanguageId::Cpp,
+        "pattern: |\n  if ($C) { g(); }",
+        "void f(){\n  if (a) g();\n  if (a) { h(); } else { g(); }\n}\n",
+        &[2],
+    );
+}
+
+#[test]
+fn raise_patterns_without_from_match_chained_raises() {
+    let py = LanguageId::Python;
+    let src = "def f():\n    raise E()\n    raise E() from x\n    raise E\n    raise F(1) from None\n    raise\n";
+    assert_lines(py, "pattern: raise $E(...)", src, &[2, 3, 5]);
+    assert_lines(py, "pattern: raise $E", src, &[2, 3, 4, 5]);
+    assert_lines(py, "pattern: raise E() from $X", src, &[3]);
+    assert_lines(py, "pattern: raise ...", src, &[2, 3, 4, 5]);
+    assert_lines(py, "pattern: raise", src, &[6]);
+}

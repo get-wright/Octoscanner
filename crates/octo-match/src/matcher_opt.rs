@@ -1062,6 +1062,21 @@ impl<'a> OptRuleMatcher<'a> {
         };
         match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, &mut next),
+            Step::Body(block, statement) => {
+                let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+                self.match_stmt_sequence(
+                    pat,
+                    pat.ast.child_ids(*block),
+                    0,
+                    *statement,
+                    std::slice::from_ref(statement),
+                    0,
+                    None,
+                    true,
+                    &mut stmt_memo,
+                    &mut |this, _end_byte| next(this),
+                );
+            }
             Step::List {
                 keyed,
                 ordered,

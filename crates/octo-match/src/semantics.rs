@@ -4,9 +4,9 @@
 //! each matcher only has to execute the resulting [`Step`]s.
 
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, HoleKind, LanguageId,
-    LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind, literal_matches,
-    string_literal_parts,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, HoleKind,
+    LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind,
+    literal_matches, string_literal_parts,
 };
 use std::borrow::Cow;
 
@@ -224,6 +224,8 @@ pub(crate) fn content_bindings_equal(
 pub(crate) enum Step<'a> {
     /// A pattern node against a source node.
     Node(AstNodeId, AstNodeId),
+    /// The statements of a rule's block against a statement written without braces.
+    Body(AstNodeId, AstNodeId),
     /// Every `keyed` pattern takes its own source node; `ordered` then matches the sources left,
     /// in order. `open` allows sources to remain unmatched after `ordered`.
     List {
@@ -306,6 +308,12 @@ pub(crate) fn align<'a>(
         AstNodeKind::Import if pattern.language == LanguageId::Go => {
             align_go_import(pattern, pat_id, source, src_id)
         }
+        AstNodeKind::If => align_if(pattern, pk, source, sk),
+        AstNodeKind::Raise => match (pk, sk) {
+            // `raise E` also matches `raise E from cause`.
+            ([raised], [src_raised, _]) => Shape::Steps(vec![Step::Node(*raised, *src_raised)]),
+            _ => Shape::Exact,
+        },
         AstNodeKind::Try if pattern.language == LanguageId::Cpp => align_try(pk, sk),
         AstNodeKind::Except if pattern.language == LanguageId::Cpp => align_catch(pattern, pk, sk),
         AstNodeKind::Parameter if is_c_like(pattern.language) => {
@@ -532,6 +540,92 @@ fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
         pattern.node(id).kind,
         AstNodeKind::Hole {
             kind: HoleKind::Metavariable,
+            ..
+        }
+    )
+}
+
+struct IfParts<'a> {
+    /// Go's `if x := f(); x` initializer, when present, comes first.
+    init: &'a [AstNodeId],
+    condition: AstNodeId,
+    then: AstNodeId,
+    otherwise: &'a [AstNodeId],
+}
+
+fn if_parts<'a>(ast: &NormalizedAst, children: &'a [AstNodeId]) -> Option<IfParts<'a>> {
+    let kind = |id: AstNodeId| ast.node(id).kind;
+    let then = match ast.language {
+        // `[condition, then, else?]`, where `then` may be any statement.
+        LanguageId::C | LanguageId::Cpp => {
+            let otherwise = children
+                .last()
+                .is_some_and(|&c| kind(c) == AstNodeKind::Else);
+            children.len().checked_sub(1 + usize::from(otherwise))?
+        }
+        _ => children
+            .iter()
+            .position(|&c| kind(c) == AstNodeKind::Block)?,
+    };
+    let condition = then.checked_sub(1)?;
+    Some(IfParts {
+        init: &children[..condition],
+        condition: children[condition],
+        then: children[then],
+        otherwise: &children[then + 1..],
+    })
+}
+
+/// A rule without an initializer or `else` accepts statements that have them, and its braces
+/// accept a single unbraced statement.
+fn align_if<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &'a [AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &'a [AstNodeId],
+) -> Shape<'a> {
+    let (Some(rule), Some(code)) = (if_parts(pattern, pk), if_parts(source, sk)) else {
+        return Shape::Exact;
+    };
+    let mut steps = vec![Step::Node(rule.condition, code.condition)];
+    if !rule.init.is_empty() {
+        let Shape::Steps(init) = pairwise(rule.init, code.init) else {
+            return Shape::Mismatch;
+        };
+        steps.extend(init);
+    }
+    let is_block = |ast: &NormalizedAst, id| ast.node(id).kind == AstNodeKind::Block;
+    steps.push(
+        if is_block(pattern, rule.then) && !is_block(source, code.then) {
+            Step::Body(rule.then, code.then)
+        } else {
+            Step::Node(rule.then, code.then)
+        },
+    );
+    // `else: ...` accepts any non-empty chain, `elif`s included.
+    let any_else = matches!(rule.otherwise, [only]
+    if pattern.node(*only).detail == AstNodeDetail::Clause(ClauseKind::Else)
+        && pattern.child_ids(*only).iter().all(|&block| {
+            pattern.child_ids(block).iter().all(|&s| is_statement_gap(pattern, s))
+        }));
+    if any_else && pattern.language == LanguageId::Python {
+        if code.otherwise.is_empty() {
+            return Shape::Mismatch;
+        }
+    } else if !rule.otherwise.is_empty() {
+        let Shape::Steps(otherwise) = pairwise(rule.otherwise, code.otherwise) else {
+            return Shape::Mismatch;
+        };
+        steps.extend(otherwise);
+    }
+    Shape::Steps(steps)
+}
+
+pub(crate) fn is_statement_gap(pattern: &NormalizedAst, id: AstNodeId) -> bool {
+    matches!(
+        pattern.node(id).kind,
+        AstNodeKind::Hole {
+            kind: HoleKind::StatementEllipsis,
             ..
         }
     )
