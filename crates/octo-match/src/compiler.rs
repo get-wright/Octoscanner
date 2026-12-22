@@ -1028,20 +1028,23 @@ fn metavariable_in_string_and_code(rule: &CompiledRule) -> Option<String> {
             .map(|clause| &clause.formula)
             .collect(),
     };
-    formulas.into_iter().find_map(|formula| {
-        let (mut in_string, mut in_code) = (BTreeSet::new(), BTreeSet::new());
-        collect_metavariable_uses(formula, &mut in_string, &mut in_code);
-        in_string.intersection(&in_code).next().cloned()
-    })
+    formulas
+        .into_iter()
+        .find_map(|formula| metavariable_uses(formula).err())
 }
 
-fn collect_metavariable_uses(
-    formula: &CompiledFormula,
-    in_string: &mut BTreeSet<String>,
-    in_code: &mut BTreeSet<String>,
-) {
-    let mut scan = |patterns: &[ParsedPattern]| {
+/// The metavariables a formula uses as string content and as code.
+#[derive(Default)]
+struct MetavariableUses {
+    in_string: BTreeSet<String>,
+    in_code: BTreeSet<String>,
+}
+
+impl MetavariableUses {
+    fn of_patterns(patterns: &[ParsedPattern]) -> Result<Self, String> {
+        let mut uses = Self::default();
         for pattern in patterns {
+            let mut own = Self::default();
             for node in &pattern.ast.nodes {
                 let AstNodeKind::Hole { kind, index } = node.kind else {
                     continue;
@@ -1051,18 +1054,40 @@ fn collect_metavariable_uses(
                     continue;
                 };
                 if kind == HoleKind::StringContent {
-                    in_string.insert(name.clone());
+                    own.in_string.insert(name.clone());
                 } else {
-                    in_code.insert(name.clone());
+                    own.in_code.insert(name.clone());
                 }
             }
+            if let Some(name) = own.in_string.intersection(&own.in_code).next() {
+                return Err(name.clone());
+            }
+            uses.add(own);
         }
-    };
+        Ok(uses)
+    }
+
+    fn add(&mut self, other: Self) {
+        self.in_string.extend(other.in_string);
+        self.in_code.extend(other.in_code);
+    }
+
+    /// A name that one of the two uses as string content and the other as code.
+    fn conflict<'a>(&'a self, other: &'a Self) -> Option<&'a String> {
+        let one_way = self.in_string.intersection(&other.in_code).next();
+        one_way.or_else(|| self.in_code.intersection(&other.in_string).next())
+    }
+}
+
+/// Fails with a name that can bind both ways in one match. The branches of an `either` bind
+/// independently of each other; the parts of a conjunction bind together.
+fn metavariable_uses(formula: &CompiledFormula) -> Result<MetavariableUses, String> {
+    let mut uses = MetavariableUses::default();
     match formula {
-        CompiledFormula::Pattern { patterns } => scan(patterns),
+        CompiledFormula::Pattern { patterns } => return MetavariableUses::of_patterns(patterns),
         CompiledFormula::Either { alternatives } => {
             for alternative in alternatives {
-                collect_metavariable_uses(alternative, in_string, in_code);
+                uses.add(metavariable_uses(alternative)?);
             }
         }
         CompiledFormula::Conjunction {
@@ -1071,14 +1096,32 @@ fn collect_metavariable_uses(
             nots,
             ..
         } => {
-            for patterns in insides.iter().chain(nots) {
-                scan(patterns);
-            }
+            let mut together = |part: MetavariableUses| match uses.conflict(&part) {
+                Some(name) => Err(name.clone()),
+                None => {
+                    uses.add(part);
+                    Ok(())
+                }
+            };
             for positive in positives {
-                collect_metavariable_uses(positive, in_string, in_code);
+                together(metavariable_uses(positive)?)?;
             }
+            for patterns in insides {
+                together(MetavariableUses::of_patterns(patterns)?)?;
+            }
+            // Exclusions never bind together with each other.
+            let mut excluded = MetavariableUses::default();
+            for patterns in nots {
+                let part = MetavariableUses::of_patterns(patterns)?;
+                if let Some(name) = uses.conflict(&part) {
+                    return Err(name.clone());
+                }
+                excluded.add(part);
+            }
+            uses.add(excluded);
         }
     }
+    Ok(uses)
 }
 
 fn extract_clause_meta(clauses: &[CompiledTaintClause]) -> Vec<CompiledTaintClauseMeta> {

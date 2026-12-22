@@ -278,3 +278,32 @@ fn rejects_a_metavariable_used_both_inside_a_string_and_as_code() {
     }
     compile_pattern("python", r#"f("$K", $V)"#).unwrap();
 }
+
+#[test]
+fn rejects_string_and_code_uses_that_can_bind_together() {
+    let either =
+        "      - pattern-either:\n          - pattern: foo(\"$X\")\n          - pattern: bar($X)\n";
+    for rest in [
+        "      - pattern: baz($X)\n",
+        "      - pattern-not: baz($X)\n",
+        "      - pattern-inside: |\n          def $X(...):\n            ...\n",
+    ] {
+        let yaml = format!(
+            "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [python]\n    patterns:\n{either}{rest}"
+        );
+        let errors = compile_rules(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: &yaml,
+            }],
+            &LanguageRegistry::new(),
+        )
+        .map(|_| ())
+        .expect_err(rest);
+        assert_eq!(
+            errors[0].code,
+            octo_core::RuleConfigErrorCode::UnsupportedOperator
+        );
+        assert_eq!(errors[0].span_text.as_deref(), Some("$X"));
+    }
+}

@@ -1597,3 +1597,15 @@ fn keyword_arguments_leave_nothing_over_without_a_trailing_ellipsis() {
         ],
     );
 }
+
+#[test]
+fn either_branches_may_use_a_metavariable_as_string_or_code_independently() {
+    let src = "foo(\"a\")\nbar(b)\nfoo(c)\nbar(\"d\")\nfoo(\"b\")\nbar(x, \"x\")\nbaz(1)\n";
+    for formula in [
+        "pattern-either:\n- pattern: foo(\"$X\")\n- pattern: bar($X)",
+        "pattern-either:\n- patterns:\n  - pattern: foo(\"$X\")\n- pattern: bar($X)",
+        "patterns:\n- pattern-either:\n  - pattern: foo(\"$X\")\n  - pattern: bar($X)\n- focus-metavariable: $X",
+    ] {
+        assert_lines(LanguageId::Python, formula, src, &[1, 2, 4, 5]);
+    }
+}
