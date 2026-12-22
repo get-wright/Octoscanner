@@ -2096,3 +2096,37 @@ fn a_new_module_that_changes_import_resolution_matches_cold_scan() {
         assert_eq!(result.report.findings.len(), findings, "[{label}]");
     }
 }
+
+/// A directory renamed soon after a file in it was written arrives as the write of the old path
+/// followed by a request to reconcile with the listing.
+#[test]
+fn a_file_written_and_moved_away_in_one_batch_matches_cold_scan() {
+    let mut adapter = InMemoryWatchAdapter::from_files([("m.py", "def g():\n    pass\n")]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    adapter.write("sub2/d.py", "def g():\n    sink(src())\n");
+    adapter.drain_events();
+    let result = engine.apply_events(
+        &[
+            WatchEvent::Created("sub/d.py".to_string()),
+            WatchEvent::Modified("sub/d.py".to_string()),
+            WatchEvent::Created("sub2/d.py".to_string()),
+            WatchEvent::Overflow,
+        ],
+        &adapter,
+    );
+    assert_matches_cold(
+        "written then moved",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        SRC_SINK_RULES,
+        &[],
+    );
+    assert_eq!(result.report.findings.len(), 1);
+}

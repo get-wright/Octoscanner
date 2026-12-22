@@ -1352,6 +1352,10 @@ impl WorkspaceEngine {
             let current_paths: BTreeSet<String> =
                 listed.into_iter().map(|p| normalize_rel_path(&p)).collect();
             let existing: BTreeSet<String> = self.path_to_id.keys().cloned().collect();
+            // The listing is the truth. A path the same batch wrote and then moved away (its
+            // directory was renamed) is gone, not unreadable.
+            added_paths.retain(|p| current_paths.contains(p));
+            modified_paths.retain(|p| current_paths.contains(p));
             for old in existing.difference(&current_paths) {
                 deleted_paths.insert(old.clone());
             }
