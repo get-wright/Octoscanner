@@ -11,10 +11,10 @@ use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
 use crate::scan::{
-    bind_tu_taint_specs, build_glob_set, classify_excluded_dir, compute_header_rel_path,
-    discover_go_metadata, filter_spec_covered_incomplete, hydrate_trace_snippets,
-    is_active_target_language, is_default_excluded_file, language_for_path, normalize_slashes,
-    record_incomplete, remap_tu_headers,
+    GoMetadataLoad, bind_tu_taint_specs, build_glob_set, classify_excluded_dir,
+    compute_header_rel_path, discover_go_metadata, filter_spec_covered_incomplete,
+    hydrate_trace_snippets, is_active_target_language, is_default_excluded_file, language_for_path,
+    normalize_slashes, record_incomplete, remap_tu_headers,
 };
 use octo_core::{
     ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
@@ -30,8 +30,8 @@ use octo_lang::{
     eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
     extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
-    parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod, parse_go_work,
-    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
+    parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
+    preprocess_and_lower_cpp_file,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
@@ -809,14 +809,19 @@ fn build_go_target(config: &EngineConfig) -> GoTargetConfig {
 fn discover_go_metadata_from_source(
     source: &dyn WorkspaceSource,
     include_tests: bool,
-) -> GoWorkspaceMetadata {
+) -> GoMetadataLoad {
     if let Some(root) = source.root_dir() {
         return discover_go_metadata(root, include_tests);
     }
-    let mut metadata = GoWorkspaceMetadata::default();
-    let mut found: Vec<String> = source
-        .list_files()
-        .unwrap_or_default()
+    let mut load = GoMetadataLoad::default();
+    let listed = match source.list_files() {
+        Ok(listed) => listed,
+        Err(err) => {
+            load.errors.push((PathBuf::from("go.mod"), err));
+            return load;
+        }
+    };
+    let mut found: Vec<String> = listed
         .into_iter()
         .map(|p| normalize_rel_path(&p))
         .filter(|rel| {
@@ -834,51 +839,39 @@ fn discover_go_metadata_from_source(
         })
         .collect();
     found.sort();
-    let mut seen_mod_dirs: BTreeSet<String> = BTreeSet::new();
-    for rel in found {
-        let Ok(Some(content)) = source.read_file(&rel, 16 * 1024 * 1024) else {
-            continue;
+    let add = |load: &mut GoMetadataLoad, rel: &str, rel_dir: &str| {
+        let content = match source.read_file(rel, 16 * 1024 * 1024) {
+            Ok(Some(content)) => Ok(content),
+            Ok(None) => Err("file is too large".to_string()),
+            Err(err) => Err(err),
         };
+        load.add(
+            PathBuf::from(rel),
+            rel_dir,
+            content.as_deref().map_err(String::clone),
+        );
+    };
+    for rel in found {
         let rel_dir = Path::new(&rel)
             .parent()
             .map(|p| normalize_rel_path(&normalize_slashes(p)))
             .unwrap_or_default();
-        match Path::new(&rel).file_name().and_then(|n| n.to_str()) {
-            Some("go.mod") => {
-                if let Some(m) = parse_go_mod(&rel_dir, &content) {
-                    seen_mod_dirs.insert(m.dir.clone());
-                    metadata.modules.push(m);
-                }
-            }
-            Some("go.work") => {
-                metadata.workspaces.push(parse_go_work(&rel_dir, &content));
-            }
-            _ => {}
-        }
+        add(&mut load, &rel, &rel_dir);
     }
     // Load member module `go.mod` files referenced by `go.work` `use` directives (matches `scan.rs`).
-    let use_dirs: Vec<String> = metadata
-        .workspaces
-        .iter()
-        .flat_map(|ws| ws.uses.iter().cloned())
-        .collect();
-    for use_dir in use_dirs {
-        if seen_mod_dirs.contains(&use_dir) {
-            continue;
-        }
+    for use_dir in load.unloaded_members() {
         let mod_rel = if use_dir.is_empty() {
             "go.mod".to_string()
         } else {
             format!("{use_dir}/go.mod")
         };
-        if let Ok(Some(content)) = source.read_file(&mod_rel, 16 * 1024 * 1024)
-            && let Some(m) = parse_go_mod(&use_dir, &content)
-        {
-            seen_mod_dirs.insert(m.dir.clone());
-            metadata.modules.push(m);
+        if load.errors.iter().any(|(p, _)| p == Path::new(&mod_rel)) {
+            continue;
         }
+        add(&mut load, &mod_rel, &use_dir);
     }
-    metadata
+    load.errors.sort();
+    load
 }
 
 struct HeaderIncompleteRecord {
@@ -1055,6 +1048,7 @@ pub struct WorkspaceEngine {
     program_model: ProgramModel,
     python_index_state: Option<PythonIndexState>,
     go_metadata: GoWorkspaceMetadata,
+    go_metadata_errors: Vec<(PathBuf, String)>,
     go_metadata_dirty: bool,
     go_program_model: ProgramModel,
     go_dirty: bool,
@@ -1138,6 +1132,7 @@ impl WorkspaceEngine {
             program_model: ProgramModel::default(),
             python_index_state: None,
             go_metadata: GoWorkspaceMetadata::default(),
+            go_metadata_errors: Vec::new(),
             go_metadata_dirty: true,
             go_program_model: ProgramModel::default(),
             go_dirty: true,
@@ -2141,11 +2136,14 @@ impl WorkspaceEngine {
 
         let go_target = build_go_target(&self.config);
         if has_go_rules && self.go_metadata_dirty {
-            self.go_metadata = discover_go_metadata_from_source(source, self.config.include_tests);
+            let load = discover_go_metadata_from_source(source, self.config.include_tests);
+            self.go_metadata = load.metadata;
+            self.go_metadata_errors = load.errors;
             self.go_metadata_dirty = false;
             self.go_dirty = true;
         } else if !has_go_rules {
             self.go_metadata = GoWorkspaceMetadata::default();
+            self.go_metadata_errors.clear();
             self.go_metadata_dirty = true;
         }
 
@@ -4217,14 +4215,16 @@ impl WorkspaceEngine {
             }
         }
         let mut metadata_error_rels: Vec<String> = Vec::new();
-        if let Some(meta) = self.c_build_metadata.as_ref() {
-            for (err_path, _err_msg) in &meta.metadata_errors {
-                let rel = compute_header_rel_path(err_path, disk_root, disk_root);
-                if !self.path_to_id.contains_key(&rel) {
-                    extra_paths.insert(rel.clone());
-                }
-                metadata_error_rels.push(rel);
+        let c_errors = self
+            .c_build_metadata
+            .iter()
+            .flat_map(|meta| &meta.metadata_errors);
+        for (err_path, _err_msg) in c_errors.chain(&self.go_metadata_errors) {
+            let rel = compute_header_rel_path(err_path, disk_root, disk_root);
+            if !self.path_to_id.contains_key(&rel) {
+                extra_paths.insert(rel.clone());
             }
+            metadata_error_rels.push(rel);
         }
         let extra_id_base = self.next_file_id + self.skipped_paths.len() as u32;
         let mut canonical_extra_ids: FxHashMap<String, FileId> = FxHashMap::default();

@@ -624,3 +624,107 @@ fn further_cpp_extensions_are_scanned_and_modules_report_a_gap() {
         assert_no_degradation(&report);
     }
 }
+
+// =============================================================================
+// Lost analysis is reported (PR #17 review)
+// =============================================================================
+
+const GO_EXEC_RULE: &str = r#"rules:
+  - id: go-exec
+    languages: [go]
+    severity: ERROR
+    message: exec
+    pattern: exec.Command(...)
+"#;
+
+/// `(file, code)` of every diagnostic with the given code.
+fn diagnostics(report: &Value, code: &str) -> Vec<String> {
+    report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == code)
+        .map(|d| d["file"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn malformed_go_metadata_is_an_analysis_degradation() {
+    let main = ("main.go", "package main\n\nfunc main() {}\n");
+    for (name, content) in [
+        ("go.mod", "modul example.com/m\n"),
+        ("go.mod", "go 1.22\n"),
+        ("go.mod", "module example.com/m\n\nrequire (\n"),
+        ("go.work", "go 1.22\n\nuse (\n\t./a\n"),
+        ("sub/go.mod", "module \"unterminated\n"),
+        ("go.work", "go 1.22\n\nuse ./absent\n"),
+    ] {
+        let (code, report) = scan_tree(GO_EXEC_RULE, &[main, (name, content)]);
+        assert_eq!(
+            diagnostics(&report, "BUILD_METADATA_ERROR").len(),
+            1,
+            "{name} {content:?}: {}",
+            report["completeness"]
+        );
+        assert_eq!(code, Some(3), "{name} {content:?}");
+    }
+
+    // Valid files using every current directive, and the empty go.mod that carves a
+    // directory out of its parent module, are fine.
+    let (code, report) = scan_tree(
+        GO_EXEC_RULE,
+        &[
+            main,
+            (
+                "go.mod",
+                "module example.com/m\n\ngo 1.25\n\ntool example.com/x/cmd\n\nignore ./node_modules\n",
+            ),
+            ("carved/go.mod", ""),
+        ],
+    );
+    assert_eq!(diagnostics(&report, "BUILD_METADATA_ERROR").len(), 0);
+    assert_eq!(code, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_go_metadata_and_walk_errors_are_analysis_degradations() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("go_unreadable");
+    let rules = dir.write("rules.yaml", GO_EXEC_RULE);
+    dir.write("src/main.go", "package main\n\nfunc main() {}\n");
+    let go_mod = dir.write("src/go.mod", "module example.com/m\n");
+    // Ignored for targets, but still searched for module files.
+    dir.write("src/.gitignore", "data/\n");
+    dir.write("src/data/keep", "");
+    let data = dir.path().join("src/data");
+    let lock = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    for (path, restore) in [(&go_mod, 0o644), (&data, 0o755)] {
+        lock(path, 0o000);
+        let privileged = fs::File::open(&go_mod).is_ok() && fs::read_dir(&data).is_ok();
+        let out = Command::new(bin())
+            .args(["scan", "--rules"])
+            .arg(&rules)
+            .args(["--format", "json"])
+            .arg(dir.path().join("src"))
+            .output()
+            .unwrap();
+        lock(path, restore);
+        if privileged {
+            return;
+        }
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(
+            diagnostics(&report, "BUILD_METADATA_ERROR").len(),
+            1,
+            "{}: {}",
+            path.display(),
+            report["completeness"]
+        );
+        assert_eq!(out.status.code(), Some(3));
+    }
+}

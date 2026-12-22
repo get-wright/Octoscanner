@@ -7,9 +7,9 @@ use crate::engine::{
 };
 use crate::scan::{
     DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, ScanConfig,
-    ValidatedScanConfig, discover_targets, install_cancel_handler, language_for_path,
-    normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots, validate_scan_config,
-    write_output_atomic,
+    ValidatedScanConfig, check_go_metadata, discover_targets, install_cancel_handler,
+    language_for_path, normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots,
+    validate_scan_config, write_output_atomic,
 };
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
 use globset::GlobSet;
@@ -19,10 +19,7 @@ use octo_core::{
     LanguageId, ScanReport, render_human, render_json, render_json_compact, render_sarif,
     render_sarif_compact,
 };
-use octo_lang::{
-    FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag, parse_go_mod,
-    parse_go_work,
-};
+use octo_lang::{FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag};
 use octo_match::RuleSource;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -684,78 +681,6 @@ fn collect_watch_roots(config: &WatchConfig, probe_root: &Path) -> Vec<PathBuf> 
     roots.into_iter().collect()
 }
 
-fn strip_go_line_comment(raw_line: &str) -> &str {
-    let bytes = raw_line.as_bytes();
-    let mut in_quote = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && in_quote {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_quote = !in_quote;
-        } else if !in_quote && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            return &raw_line[..i];
-        }
-        i += 1;
-    }
-    raw_line
-}
-
-fn validate_go_directives(content: &str, allowed_keywords: &[&str]) -> Result<(), String> {
-    let mut depth = 0usize;
-    for (line_no, raw_line) in content.lines().enumerate() {
-        let line = strip_go_line_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if depth == 0 {
-            let kw = line.split_whitespace().next().unwrap_or("");
-            if !allowed_keywords.contains(&kw) {
-                return Err(format!(
-                    "line {}: unrecognized directive `{kw}`",
-                    line_no + 1
-                ));
-            }
-        }
-        let mut in_q = false;
-        let mut esc = false;
-        for ch in line.chars() {
-            if esc {
-                esc = false;
-                continue;
-            }
-            if in_q {
-                if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_q = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_q = true,
-                '(' => depth += 1,
-                ')' => {
-                    if depth == 0 {
-                        return Err(format!("line {}: unexpected `)`", line_no + 1));
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-        if in_q {
-            return Err(format!("line {}: unterminated string literal", line_no + 1));
-        }
-    }
-    if depth != 0 {
-        return Err("unclosed `(` block".to_string());
-    }
-    Ok(())
-}
-
 fn validate_compile_flags(content: &str) -> Result<(), String> {
     for (line_no, raw_line) in content.lines().enumerate() {
         let trimmed = raw_line.trim();
@@ -800,56 +725,14 @@ fn validate_metadata_files(
             continue;
         }
         match name {
-            "go.mod" => match fs::read_to_string(path) {
+            "go.mod" | "go.work" => match fs::read_to_string(path) {
                 Ok(content) => {
-                    if !content.trim().is_empty() {
-                        if let Err(msg) = validate_go_directives(
-                            &content,
-                            &[
-                                "module",
-                                "go",
-                                "require",
-                                "replace",
-                                "exclude",
-                                "retract",
-                                "toolchain",
-                                "godebug",
-                            ],
-                        ) {
-                            eprintln!(
-                                "error: invalid go.mod metadata in `{}`: {msg}",
-                                path.display()
-                            );
-                            all_ok = false;
-                        } else if parse_go_mod("", &content).is_none() {
-                            eprintln!(
-                                "error: invalid go.mod metadata in `{}`: missing valid `module` directive",
-                                path.display()
-                            );
-                            all_ok = false;
-                        }
-                    }
-                }
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {err}", path.display());
-                    all_ok = false;
-                }
-            },
-            "go.work" => match fs::read_to_string(path) {
-                Ok(content) => {
-                    if !content.trim().is_empty() {
-                        if let Err(msg) = validate_go_directives(
-                            &content,
-                            &["go", "use", "replace", "toolchain", "godebug"],
-                        ) {
-                            eprintln!(
-                                "error: invalid go.work metadata in `{}`: {msg}",
-                                path.display()
-                            );
-                            all_ok = false;
-                        } else {
-                            let _ = parse_go_work("", &content);
-                        }
+                    if let Err(msg) = check_go_metadata(name, &content) {
+                        eprintln!(
+                            "error: invalid {name} metadata in `{}`: {msg}",
+                            path.display()
+                        );
+                        all_ok = false;
                     }
                 }
                 Err(err) => {

@@ -1225,3 +1225,24 @@ fn watch_gives_octoscannerignore_precedence_over_a_nested_gitignore() {
     assert_eq!(finding_count(&cold), 2);
     watch.expect("edit", &cold);
 }
+
+#[test]
+fn watch_reports_malformed_go_metadata_like_scan() {
+    let dir = TempDir::new("go_metadata_error");
+    let rules = dir.write(
+        "rules.yaml",
+        "rules:\n  - id: go-exec\n    languages: [go]\n    severity: ERROR\n    message: exec\n    pattern: exec.Command(...)\n",
+    );
+    dir.write("src/main.go", "package main\n\nfunc main() {}\n");
+    dir.write("src/go.mod", "modul example.com/m\n");
+    let src = dir.path().join("src");
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(cold["completeness"]["has_degradation"], true);
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(initial["completeness"], cold["completeness"]);
+
+    fs::write(src.join("go.mod"), "module example.com/m\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(cold["completeness"]["has_degradation"], false);
+    watch.expect("fixed go.mod", &cold);
+}
