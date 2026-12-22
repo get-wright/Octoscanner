@@ -478,6 +478,10 @@ impl WorkspaceSource for FsWorkspaceSource {
     fn abs_path(&self, rel_path: &str) -> Option<PathBuf> {
         Some(self.abs_for_rel(rel_path))
     }
+
+    fn is_target(&self, rel_path: &str) -> bool {
+        !self.is_ignored_by_ignore_files(&self.abs_for_rel(rel_path))
+    }
 }
 
 // =============================================================================
@@ -1011,6 +1015,7 @@ impl PendingBatch {
         events: Vec<RawWatchEvent>,
         classifier: &WatchClassifier,
         fs_source: &FsWorkspaceSource,
+        engine: &WorkspaceEngine,
     ) {
         for ev in events {
             match ev {
@@ -1021,13 +1026,19 @@ impl PendingBatch {
                     self.changed_labels.insert("full rescan".to_string());
                 }
                 RawWatchEvent::Created(p) => {
-                    self.classify_single(&p, FileEventKind::Created, classifier, fs_source);
+                    self.classify_single(&p, FileEventKind::Created, classifier, fs_source, engine);
                 }
                 RawWatchEvent::Modified(p) => {
-                    self.classify_single(&p, FileEventKind::Modified, classifier, fs_source);
+                    self.classify_single(
+                        &p,
+                        FileEventKind::Modified,
+                        classifier,
+                        fs_source,
+                        engine,
+                    );
                 }
                 RawWatchEvent::Deleted(p) => {
-                    self.classify_single(&p, FileEventKind::Deleted, classifier, fs_source);
+                    self.classify_single(&p, FileEventKind::Deleted, classifier, fs_source, engine);
                 }
                 RawWatchEvent::Renamed { from, to } => {
                     let from_self = classifier.is_self_output(&from);
@@ -1035,14 +1046,16 @@ impl PendingBatch {
                     if from_self && to_self {
                         continue;
                     }
-                    let from_special = !from_self
-                        && (classifier.is_rule_path(&from)
-                            || classifier.is_ignore_file(&from)
-                            || classifier.is_metadata_file(&from));
-                    let to_special = !to_self
-                        && (classifier.is_rule_path(&to)
-                            || classifier.is_ignore_file(&to)
-                            || classifier.is_metadata_file(&to));
+                    let is_special = |path: &Path| {
+                        classifier.is_rule_path(path)
+                            || classifier.is_ignore_file(path)
+                            || classifier.is_metadata_file(path)
+                            || fs_source
+                                .rel_for_abs(path)
+                                .is_some_and(|rel| engine.is_dependency(&rel))
+                    };
+                    let from_special = !from_self && is_special(&from);
+                    let to_special = !to_self && is_special(&to);
                     if from_special || to_special {
                         if !from_self {
                             self.classify_single(
@@ -1050,6 +1063,7 @@ impl PendingBatch {
                                 FileEventKind::Deleted,
                                 classifier,
                                 fs_source,
+                                engine,
                             );
                         }
                         if !to_self {
@@ -1058,6 +1072,7 @@ impl PendingBatch {
                                 FileEventKind::Created,
                                 classifier,
                                 fs_source,
+                                engine,
                             );
                         }
                         continue;
@@ -1113,6 +1128,7 @@ impl PendingBatch {
         kind: FileEventKind,
         classifier: &WatchClassifier,
         fs_source: &FsWorkspaceSource,
+        engine: &WorkspaceEngine,
     ) {
         if classifier.is_self_output(path) {
             return;
@@ -1154,18 +1170,19 @@ impl PendingBatch {
             return;
         };
         let is_pyproject = path.file_name().and_then(|s| s.to_str()) == Some("pyproject.toml");
-        if !is_pyproject && language_for_path(Path::new(&rel)).is_none() {
+        let is_dependency = engine.is_dependency(&rel);
+        if !is_pyproject && !is_dependency && language_for_path(Path::new(&rel)).is_none() {
             return;
         }
         match kind {
             FileEventKind::Created => {
-                if !fs_source.is_ignored_by_ignore_files(path) {
+                if is_dependency || !fs_source.is_ignored_by_ignore_files(path) {
                     self.changed_labels.insert(rel.clone());
                     self.source_events.push(WatchEvent::Created(rel));
                 }
             }
             FileEventKind::Modified => {
-                if !fs_source.is_ignored_by_ignore_files(path) {
+                if is_dependency || !fs_source.is_ignored_by_ignore_files(path) {
                     self.changed_labels.insert(rel.clone());
                     self.source_events.push(WatchEvent::Modified(rel));
                 }
@@ -1369,7 +1386,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         }
 
         let mut batch = PendingBatch::new();
-        batch.absorb(initial_events, &classifier, &fs_source);
+        batch.absorb(initial_events, &classifier, &fs_source, &engine);
 
         // Coalesce burst filesystem events over the configured debounce window.
         let debounce_deadline = Instant::now() + debounce;
@@ -1381,12 +1398,12 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             let remaining = debounce_deadline.saturating_duration_since(Instant::now());
             let more = os_adapter.wait_raw(remaining.min(Duration::from_millis(50)));
             if !more.is_empty() {
-                batch.absorb(more, &classifier, &fs_source);
+                batch.absorb(more, &classifier, &fs_source, &engine);
             }
         }
         let flushed = os_adapter.flush_raw();
         if !flushed.is_empty() {
-            batch.absorb(flushed, &classifier, &fs_source);
+            batch.absorb(flushed, &classifier, &fs_source, &engine);
         }
 
         if batch.is_empty() {

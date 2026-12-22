@@ -1097,3 +1097,60 @@ fn watch_keeps_watching_a_renamed_directory_and_drops_one_moved_away() {
     fs::write(dir.path().join("outside/x.py"), "eval(q)\n").unwrap();
     assert!(watch.drain(Duration::from_millis(600)).is_empty());
 }
+
+const C_SYSTEM_TAINT: &str = r#"rules:
+  - id: c-env-to-system
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: environment reaches system
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#;
+
+fn assert_included_file_edits_match_cold(label: &str, gitignore: &str, include: &str) {
+    let dir = TempDir::new(label);
+    let rules = dir.write("rules.yaml", C_SYSTEM_TAINT);
+    if !gitignore.is_empty() {
+        dir.write("src/.gitignore", gitignore);
+    }
+    dir.write(
+        "src/main.c",
+        &format!(
+            "#include \"{include}\"\nchar *getenv(const char *);\nint main(void) {{\n    RUN(getenv(\"X\"));\n    return 0;\n}}\n"
+        ),
+    );
+    let src = dir.path().join("src");
+    let header = src.join(include);
+    fs::create_dir_all(header.parent().unwrap()).unwrap();
+
+    // The include is missing at first, then appears, changes, and disappears.
+    let (watch, _) = Watch::spawn(&rules, &src, &[], &[]);
+    for (step, content, findings) in [
+        ("created", Some("#define RUN(x) system(x)\n"), 1),
+        ("edited", Some("#define RUN(x) puts(x)\n"), 0),
+        ("edited back", Some("#define RUN(x) system(x)\n"), 1),
+        ("deleted", None, 0),
+    ] {
+        match content {
+            Some(content) => fs::write(&header, content).unwrap(),
+            None => fs::remove_file(&header).unwrap(),
+        }
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{step}: {cold}");
+        watch.expect(step, &cold);
+        watch.drain(Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn watch_follows_edits_to_an_included_file_with_an_unusual_extension() {
+    assert_included_file_edits_match_cold("inc_ext", "", "helper.inc");
+}
+
+#[test]
+fn watch_follows_edits_to_a_gitignored_header() {
+    assert_included_file_edits_match_cold("inc_ignored", "gen/\n", "gen/config.h");
+}

@@ -176,6 +176,12 @@ pub trait WorkspaceSource {
     /// Checks whether a normalized relative path exists for `ProgramIndex` probing.
     fn path_exists(&self, rel_path: &str) -> bool;
 
+    /// Whether a changed file is scanned in its own right. Ignored files reach the engine
+    /// only because another file includes them.
+    fn is_target(&self, _rel_path: &str) -> bool {
+        true
+    }
+
     /// Returns the backing workspace directory on disk when this source is filesystem-backed.
     ///
     /// Pure in-memory sources return `None`, allowing `WorkspaceEngine` to mirror only
@@ -708,6 +714,19 @@ fn is_c_header_rel(rel: &str) -> bool {
     )
 }
 
+/// The file name an `#include` directive starting at `span` asks for.
+fn include_file_name(text: &str, span: ByteSpan) -> Option<String> {
+    let line = text.get(span.start as usize..)?.lines().next()?;
+    let open = line.find(['"', '<'])?;
+    let close = if line[open..].starts_with('<') {
+        '>'
+    } else {
+        '"'
+    };
+    let name = line[open + 1..].split(close).next()?;
+    Some(Path::new(name).file_name()?.to_str()?.to_string())
+}
+
 fn is_go_metadata_rel(rel: &str) -> bool {
     matches!(
         Path::new(rel).file_name().and_then(|s| s.to_str()),
@@ -843,6 +862,8 @@ struct FileRecord {
     header_abs_paths: Vec<(String, PathBuf)>,
     /// Normalized relative paths of all `#include`d headers for header-edit invalidation.
     included_headers: BTreeSet<String>,
+    /// File names of `#include`s that did not resolve, so that creating one is noticed.
+    missing_includes: BTreeSet<String>,
     /// Mapping from TU-local preprocessor header `FileId` to normalized relative path.
     local_header_rels: FxHashMap<FileId, String>,
     /// Per-rule structural matches keyed by stable rule name.
@@ -878,6 +899,7 @@ struct ParsedFileUpdate {
     header_incomplete: Vec<HeaderIncompleteRecord>,
     header_abs_paths: Vec<(String, PathBuf)>,
     included_headers: BTreeSet<String>,
+    missing_includes: BTreeSet<String>,
     local_header_rels: FxHashMap<FileId, String>,
     structural_matches: BTreeMap<String, Vec<StructuralMatch>>,
     raw_specs: Option<Arc<BTreeMap<String, Vec<RawSpecMatch>>>>,
@@ -1130,6 +1152,16 @@ impl WorkspaceEngine {
         self.reconcile_pending
     }
 
+    /// Whether some translation unit includes `rel_path`, or asks for an include of that name
+    /// that has not resolved. Such a file matters whatever its extension or ignore status.
+    pub fn is_dependency(&self, rel_path: &str) -> bool {
+        let name = Path::new(rel_path).file_name().and_then(|s| s.to_str());
+        self.files.values().any(|rec| {
+            rec.included_headers.contains(rel_path)
+                || name.is_some_and(|n| rec.missing_includes.contains(n))
+        })
+    }
+
     /// The last completed report, marked as abandoned for `reason`.
     fn abandoned(&self, reason: RevisionAbort) -> RevisionResult {
         let mut result = self.last_result().clone();
@@ -1275,7 +1307,7 @@ impl WorkspaceEngine {
             if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
                 c_meta_changed = true;
             }
-            if is_c_header_rel(path) {
+            if is_c_header_rel(path) || self.is_dependency(path) {
                 header_structural_change = true;
             }
         }
@@ -1295,7 +1327,7 @@ impl WorkspaceEngine {
             if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
                 c_meta_changed = true;
             }
-            if is_c_header_rel(path) {
+            if is_c_header_rel(path) || self.is_dependency(path) {
                 header_structural_change = true;
             }
         }
@@ -1322,7 +1354,7 @@ impl WorkspaceEngine {
 
         // Apply additions.
         for rel in &added_paths {
-            if self.should_skip_or_ignore(rel) {
+            if self.should_skip_or_ignore(rel) || !source.is_target(rel) {
                 continue;
             }
             let Some(lang) = language_for_path(Path::new(rel)) else {
@@ -1345,7 +1377,9 @@ impl WorkspaceEngine {
 
         // Apply modifications (may include files that were previously skipped or newly active).
         for rel in &modified_paths {
-            if self.should_skip_or_ignore(rel) {
+            if self.should_skip_or_ignore(rel)
+                || (!self.path_to_id.contains_key(rel) && !source.is_target(rel))
+            {
                 continue;
             }
             let Some(lang) = language_for_path(Path::new(rel)) else {
@@ -1893,6 +1927,7 @@ impl WorkspaceEngine {
             rec_mut.header_incomplete.clear();
             rec_mut.header_abs_paths.clear();
             rec_mut.included_headers.clear();
+            rec_mut.missing_includes.clear();
             rec_mut.local_header_rels.clear();
             rec_mut.structural_matches.clear();
             rec_mut.spec_match_spans.clear();
@@ -2155,6 +2190,7 @@ impl WorkspaceEngine {
                         header_incomplete: Vec::new(),
                         header_abs_paths: Vec::new(),
                         included_headers: BTreeSet::new(),
+                        missing_includes: BTreeSet::new(),
                         local_header_rels: FxHashMap::default(),
                         structural_matches: BTreeMap::new(),
                         raw_specs: None,
@@ -2219,6 +2255,7 @@ impl WorkspaceEngine {
                     header_incomplete: Vec::new(),
                     header_abs_paths: Vec::new(),
                     included_headers: BTreeSet::new(),
+                    missing_includes: BTreeSet::new(),
                     local_header_rels: FxHashMap::default(),
                     structural_matches,
                     raw_specs: if has_taint_rules {
@@ -2255,6 +2292,7 @@ impl WorkspaceEngine {
                 let mut header_incomplete = Vec::new();
                 let mut header_abs_paths = Vec::new();
                 let mut included_headers = BTreeSet::new();
+                let mut missing_includes = BTreeSet::new();
                 let mut local_header_rels = FxHashMap::default();
                 let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> =
                     BTreeMap::new();
@@ -2318,6 +2356,22 @@ impl WorkspaceEngine {
                         )
                     };
                     let tu_parent = tu_abs.as_deref().and_then(Path::parent);
+                    for site in &lowered_exp.incomplete {
+                        if site.code != IncompleteCode::MissingHeader {
+                            continue;
+                        }
+                        let origin = if site.file == fid {
+                            Some(&text)
+                        } else {
+                            lowered_exp
+                                .included_headers
+                                .iter()
+                                .find(|h| h.file_id == site.file)
+                                .map(|h| &h.text)
+                        };
+                        missing_includes
+                            .extend(origin.and_then(|t| include_file_name(t, site.span)));
+                    }
                     for hdr in lowered_exp.included_headers {
                         let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
                         included_headers.insert(hrel.clone());
@@ -2422,6 +2476,7 @@ impl WorkspaceEngine {
                     header_incomplete,
                     header_abs_paths,
                     included_headers,
+                    missing_includes,
                     local_header_rels,
                     structural_matches,
                     raw_specs: None,
@@ -2505,6 +2560,7 @@ impl WorkspaceEngine {
                 header_incomplete: Vec::new(),
                 header_abs_paths: Vec::new(),
                 included_headers: BTreeSet::new(),
+                missing_includes: BTreeSet::new(),
                 local_header_rels: FxHashMap::default(),
                 structural_matches,
                 raw_specs,
@@ -2572,6 +2628,7 @@ impl WorkspaceEngine {
                 rec.header_incomplete = parsed.header_incomplete;
                 rec.header_abs_paths = parsed.header_abs_paths;
                 rec.included_headers = parsed.included_headers;
+                rec.missing_includes = parsed.missing_includes;
                 rec.local_header_rels = parsed.local_header_rels;
                 rec.structural_matches = parsed.structural_matches;
                 rec.spec_match_spans = parsed
@@ -4239,6 +4296,7 @@ impl WorkspaceEngine {
                 header_incomplete: Vec::new(),
                 header_abs_paths: Vec::new(),
                 included_headers: BTreeSet::new(),
+                missing_includes: BTreeSet::new(),
                 local_header_rels: FxHashMap::default(),
                 structural_matches: BTreeMap::new(),
                 spec_match_spans: BTreeMap::new(),
