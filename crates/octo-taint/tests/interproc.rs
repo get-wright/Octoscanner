@@ -7,7 +7,8 @@ use octo_core::{
     RawSpecMatch, RuleId, Rval, RvalKind, SymbolId, TaintClauseKind, TempId, Terminator, VarBase,
 };
 use octo_taint::{
-    AccessPath, LibraryModelCatalog, TaintLimits, compute_tarjan_sccs, solve_taint_rule,
+    AccessPath, IncrementalRuleCache, IncrementalSolveInput, LibraryModelCatalog, TaintLimits,
+    compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
 };
 use std::collections::BTreeMap;
 
@@ -929,6 +930,211 @@ fn function_summary_is_span_decoupled_for_adr_0005_early_cutoff() {
         &TaintLimits::default(),
     );
     assert_eq!(o1.summaries[&FuncId(0)], o2.summaries[&FuncId(0)]);
+}
+
+#[test]
+fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_cutoff() {
+    let build_pair = |shift: u32| {
+        // Callee `multi_src()` returns a tuple/container combining two distinct internal sources.
+        let s1_start = 10 + shift;
+        let s1_end = 16 + shift;
+        let s2_start = 30 + shift;
+        let s2_end = 36 + shift;
+        let f_callee = mk_cfg(
+            0,
+            0,
+            "multi_src",
+            vec![],
+            vec![
+                instr(
+                    0,
+                    0,
+                    s1_start,
+                    s1_end,
+                    IlInstrKind::Call(Box::new(CallInstr {
+                        dst: Some(Lval::local(SymbolId(0), None, orig(0, s1_start, s1_end))),
+                        callee: CallTarget::Direct {
+                            name: "src_a".into(),
+                            origin_ast: None,
+                            origin: orig(0, s1_start, s1_end),
+                        },
+                        receiver: None,
+                        args: vec![],
+                        kwargs: vec![],
+                    })),
+                ),
+                instr(
+                    1,
+                    0,
+                    s2_start,
+                    s2_end,
+                    IlInstrKind::Call(Box::new(CallInstr {
+                        dst: Some(Lval::local(SymbolId(1), None, orig(0, s2_start, s2_end))),
+                        callee: CallTarget::Direct {
+                            name: "src_b".into(),
+                            origin_ast: None,
+                            origin: orig(0, s2_start, s2_end),
+                        },
+                        receiver: None,
+                        args: vec![],
+                        kwargs: vec![],
+                    })),
+                ),
+            ],
+            Some(Rval::new(
+                None,
+                orig(0, 40 + shift, 50 + shift),
+                RvalKind::Container(vec![
+                    var_rv(0, 0, 41 + shift, 43 + shift, vec![]),
+                    var_rv(1, 0, 45 + shift, 47 + shift, vec![]),
+                ]),
+            )),
+            (shift, 60 + shift),
+        );
+        let f_caller = mk_cfg(
+            1,
+            0,
+            "caller",
+            vec![],
+            vec![
+                instr(
+                    0,
+                    1,
+                    10,
+                    22,
+                    IlInstrKind::Call(Box::new(CallInstr {
+                        dst: Some(Lval::local(SymbolId(0), None, orig(1, 10, 22))),
+                        callee: CallTarget::Direct {
+                            name: "multi_src".into(),
+                            origin_ast: None,
+                            origin: orig(1, 10, 19),
+                        },
+                        receiver: None,
+                        args: vec![],
+                        kwargs: vec![],
+                    })),
+                ),
+                instr(
+                    1,
+                    1,
+                    30,
+                    40,
+                    IlInstrKind::Call(Box::new(CallInstr {
+                        dst: None,
+                        callee: CallTarget::Direct {
+                            name: "sink".into(),
+                            origin_ast: None,
+                            origin: orig(1, 30, 34),
+                        },
+                        receiver: None,
+                        args: vec![var_rv(0, 1, 35, 39, vec![])],
+                        kwargs: vec![],
+                    })),
+                ),
+            ],
+            None,
+            (0, 50),
+        );
+
+        let mut cg = CallGraph::new();
+        cg.insert_site(
+            CallSiteKey::new(FileId(1), CallableId(0), IlNodeId(0)),
+            CallSiteMeta {
+                caller: FuncId(1),
+                resolution: CallResolution::Resolved(vec![FuncId(0)]),
+                receiver_binds_self: false,
+                origin: orig(1, 10, 22),
+            },
+        );
+        let model = ProgramModel {
+            funcs: vec![
+                FuncMeta {
+                    origin: orig(0, shift, 60 + shift),
+                    ..func_meta(0, 0, 0, "multi_src", 0)
+                },
+                func_meta(1, 1, 0, "caller", 0),
+            ],
+            local_to_func: BTreeMap::from([
+                ((FileId(0), CallableId(0)), FuncId(0)),
+                ((FileId(1), CallableId(0)), FuncId(1)),
+            ]),
+            call_graph: cg,
+            ..ProgramModel::default()
+        };
+        let specs0 = vec![
+            spec(0, TaintClauseKind::Source, true, s1_start, s1_end),
+            spec(0, TaintClauseKind::Source, true, s2_start, s2_end),
+        ];
+        let specs1 = vec![spec(0, TaintClauseKind::Sink, true, 30, 40)];
+        let sm = octo_taint::FileSpanMap::from_file_cfgs(&octo_core::FileCfgs {
+            file: FileId(0),
+            symbols: octo_core::FileSymbols::default(),
+            cfgs: vec![f_callee.clone()],
+            incomplete: vec![],
+        });
+        (model, f_callee, f_caller, specs0, specs1, sm)
+    };
+
+    let (m1, c1, k1, s0_1, s1_1, sm1) = build_pair(0);
+    let (m2, c2, k2, s0_2, s1_2, sm2) = build_pair(200);
+    let mut cache = IncrementalRuleCache::default();
+    let lib = LibraryModelCatalog::empty();
+    let limits = TaintLimits::default();
+    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), "")]);
+
+    let (out1, _) = solve_taint_rule_incremental(
+        &IncrementalSolveInput {
+            model: &m1,
+            cfgs: &BTreeMap::from([(FuncId(0), &c1), (FuncId(1), &k1)]),
+            raw_specs_by_file: &BTreeMap::from([
+                (FileId(0), s0_1.as_slice()),
+                (FileId(1), s1_1.as_slice()),
+            ]),
+            file_texts: &texts,
+            rule_id: RuleId(0),
+            library_models: &lib,
+            limits: &limits,
+            dirty_files: &std::collections::BTreeSet::from([FileId(0), FileId(1)]),
+            changed_span_maps: &BTreeMap::new(),
+        },
+        &mut cache,
+    );
+    assert_eq!(
+        out1.summaries[&FuncId(0)].internal_source_to_return.len(),
+        2
+    );
+
+    let (out2, stats2) = solve_taint_rule_incremental(
+        &IncrementalSolveInput {
+            model: &m2,
+            cfgs: &BTreeMap::from([(FuncId(0), &c2), (FuncId(1), &k2)]),
+            raw_specs_by_file: &BTreeMap::from([
+                (FileId(0), s0_2.as_slice()),
+                (FileId(1), s1_2.as_slice()),
+            ]),
+            file_texts: &texts,
+            rule_id: RuleId(0),
+            library_models: &lib,
+            limits: &limits,
+            dirty_files: &std::collections::BTreeSet::from([FileId(0)]),
+            changed_span_maps: &BTreeMap::from([(FileId(0), (&sm1, &sm2))]),
+        },
+        &mut cache,
+    );
+    assert_eq!(
+        out1.summaries[&FuncId(0)],
+        out2.summaries[&FuncId(0)],
+        "canonical source IDs must stay identical after whitespace shift"
+    );
+    assert!(
+        stats2.early_cutoffs >= 1,
+        "expected Early Cutoff #2 hit on caller after whitespace shift, got {stats2:?}"
+    );
+    assert!(
+        stats2.spans_rematerialized > 0,
+        "expected span rematerialization without re-solving caller, got {stats2:?}"
+    );
+    assert_eq!(out2.findings.len(), out1.findings.len());
 }
 
 #[test]

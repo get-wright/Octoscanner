@@ -1482,6 +1482,34 @@ pub fn build_program_model_with_state(
     config: &PythonIndexConfig,
     probe: &mut dyn PathExistenceProbe,
 ) -> (ProgramModel, PythonIndexState) {
+    build_program_model_with_state_inner(
+        summaries,
+        config,
+        probe,
+        rayon::current_num_threads() > 1,
+        None,
+    )
+}
+
+/// Like [`build_program_model_with_state`], installing Step 6 parallel call resolution into
+/// `pool` when `Some` (and running strictly single-threaded when `None` so `--jobs 1` watch
+/// engines never touch Rayon's global thread pool).
+pub fn build_program_model_with_state_ext(
+    summaries: &[&FileIndexSummary],
+    config: &PythonIndexConfig,
+    probe: &mut dyn PathExistenceProbe,
+    pool: Option<&rayon::ThreadPool>,
+) -> (ProgramModel, PythonIndexState) {
+    build_program_model_with_state_inner(summaries, config, probe, pool.is_some(), pool)
+}
+
+fn build_program_model_with_state_inner(
+    summaries: &[&FileIndexSummary],
+    config: &PythonIndexConfig,
+    probe: &mut dyn PathExistenceProbe,
+    parallel: bool,
+    pool: Option<&rayon::ThreadPool>,
+) -> (ProgramModel, PythonIndexState) {
     let mut model = ProgramModel::default();
     let mut incomplete_set: FxHashSet<IncompleteSiteKey> = FxHashSet::default();
 
@@ -1798,14 +1826,20 @@ pub fn build_program_model_with_state(
         file_func_nested,
         max_poly,
     };
-    // Parallelize Step 6 call resolution across Rayon workers when the active pool has >1 thread;
+    // Parallelize Step 6 call resolution across Rayon workers when enabled;
     // merge strictly in sorted FileId order for byte-for-byte determinism.
-    if ordered_summaries.len() > 1 && rayon::current_num_threads() > 1 {
+    if ordered_summaries.len() > 1 && parallel {
         let local_to_func = &model.local_to_func;
-        let per_file: Vec<ParallelCallResolutionOut> = ordered_summaries
-            .par_iter()
-            .map(|s| state.resolve_file_calls_readonly(s, local_to_func))
-            .collect();
+        let run_par = || {
+            ordered_summaries
+                .par_iter()
+                .map(|s| state.resolve_file_calls_readonly(s, local_to_func))
+                .collect::<Vec<_>>()
+        };
+        let per_file: Vec<ParallelCallResolutionOut> = match pool {
+            Some(active_pool) => active_pool.install(run_par),
+            None => run_par(),
+        };
         let mut all_candidate_probes: BTreeSet<String> = BTreeSet::new();
         for mut out in per_file {
             out.discovered_modules

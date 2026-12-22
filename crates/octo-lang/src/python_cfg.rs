@@ -25,8 +25,8 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let mod_scope = resolver.push_scope(None, true, None);
 
     // Pre-collect top-level declarations in module scope.
-    let root_children = ast.child_ids(ast.root).to_vec();
-    resolver.collect_scope_decls(mod_scope, &root_children);
+    let root_children = ast.child_ids(ast.root);
+    resolver.collect_scope_decls(mod_scope, root_children);
 
     let mut ctx = LoweringCtx {
         ast,
@@ -55,13 +55,13 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
             &mut resolver,
             &mut ctx.incomplete,
         );
-        builder.lower_block_stmts(&root_children);
+        builder.lower_block_stmts(root_children);
         builder.finish()
     };
     ctx.cfgs.push(mod_cfg);
 
     // 2. Recursively discover and lower all FunctionDef bodies (preserving enclosing lexical scopes).
-    lower_nested_function_defs(&mut ctx, &root_children, mod_scope, &mut resolver);
+    lower_nested_function_defs(&mut ctx, root_children, mod_scope, &mut resolver);
 
     FileCfgs {
         file: file_id,
@@ -94,13 +94,12 @@ fn lower_nested_function_defs<'a>(
                     &mut ctx.incomplete,
                 );
                 ctx.cfgs.push(cfg);
-                lower_nested_function_defs(ctx, &body_stmts, fn_scope, resolver);
+                lower_nested_function_defs(ctx, body_stmts, fn_scope, resolver);
             }
             AstNodeKind::Decorated => {
                 // Analyze underlying decorated function/class bodies conservatively (decorator
                 // indirection diagnostics are scoped to cross-file precision tier in Ticket 06).
-                let kids = ast.child_ids(id).to_vec();
-                for child in kids {
+                for &child in ast.child_ids(id) {
                     if matches!(
                         ast.node(child).kind,
                         AstNodeKind::FunctionDef | AstNodeKind::ClassDef
@@ -111,12 +110,12 @@ fn lower_nested_function_defs<'a>(
             }
             AstNodeKind::ClassDef => {
                 if let Some(body) = find_last_block(ast, id) {
-                    let body_stmts = ast.child_ids(body).to_vec();
-                    lower_nested_function_defs(ctx, &body_stmts, enclosing_scope, resolver);
+                    let body_stmts = ast.child_ids(body);
+                    lower_nested_function_defs(ctx, body_stmts, enclosing_scope, resolver);
                 }
             }
             _ => {
-                let kids = ast.child_ids(id).to_vec();
+                let kids = ast.child_ids(id);
                 if !kids.is_empty()
                     && matches!(
                         node.kind,
@@ -130,7 +129,7 @@ fn lower_nested_function_defs<'a>(
                             | AstNodeKind::Block
                     )
                 {
-                    lower_nested_function_defs(ctx, &kids, enclosing_scope, resolver);
+                    lower_nested_function_defs(ctx, kids, enclosing_scope, resolver);
                 }
             }
         }
@@ -153,7 +152,7 @@ fn lower_function_def<'a>(
     parent_scope: ScopeId,
     resolver: &mut SymbolResolver<'a>,
     incomplete: &mut Vec<IncompleteSiteKey>,
-) -> (FunctionCfg, ScopeId, Vec<AstNodeId>) {
+) -> (FunctionCfg, ScopeId, &'a [AstNodeId]) {
     let fn_scope = resolver.push_scope(Some(parent_scope), false, Some(callable));
     let kids = ast.child_ids(fn_id);
     let mut name = None;
@@ -180,10 +179,8 @@ fn lower_function_def<'a>(
         .callable_params
         .insert(callable, param_syms.clone());
 
-    let body_stmts = body_node
-        .map(|b| ast.child_ids(b).to_vec())
-        .unwrap_or_default();
-    resolver.collect_scope_decls(fn_scope, &body_stmts);
+    let body_stmts = body_node.map(|b| ast.child_ids(b)).unwrap_or(&[]);
+    resolver.collect_scope_decls(fn_scope, body_stmts);
 
     let mut builder = CfgBuilder::new(
         FnHeader {
@@ -199,7 +196,7 @@ fn lower_function_def<'a>(
         resolver,
         incomplete,
     );
-    builder.lower_block_stmts(&body_stmts);
+    builder.lower_block_stmts(body_stmts);
     (builder.finish(), fn_scope, body_stmts)
 }
 

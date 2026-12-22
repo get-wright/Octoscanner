@@ -109,10 +109,8 @@ fn collect_rule_endpoints(
     for rule_id in rule_ids {
         for cfg in &file_cfgs.cfgs {
             let bound = bind_taint_specs(cfg, raw_specs, rule_id);
-            let has_src = !bound.sources.is_empty()
-                || !bound.rval_sources.is_empty()
-                || !bound.nonexact_source_spans.is_empty();
-            let has_sink = !bound.sinks.is_empty() || !bound.term_sinks.is_empty();
+            let has_src = bound.has_source();
+            let has_sink = bound.has_sink();
             if has_src || has_sink {
                 endpoints.push((rule_id, cfg.callable, has_src, has_sink));
             }
@@ -153,6 +151,12 @@ fn compute_relevant_file_set<'a>(
     relevant_files
 }
 
+struct Pass2RelowerResult {
+    cfgs: FxHashMap<FileId, FileCfgs>,
+    incomplete: Vec<IncompleteSiteKey>,
+    cancelled: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn relower_relevant_cfgs(
     pool: &rayon::ThreadPool,
@@ -163,26 +167,88 @@ fn relower_relevant_cfgs(
     file_timeout: Duration,
     scan_deadline: Option<Instant>,
     cancel: &AtomicBool,
-) -> FxHashMap<FileId, FileCfgs> {
+) -> Pass2RelowerResult {
     if relevant_files.is_empty() {
-        return FxHashMap::default();
+        return Pass2RelowerResult {
+            cfgs: FxHashMap::default(),
+            incomplete: Vec::new(),
+            cancelled: false,
+        };
+    }
+    struct Pass2FileOutcome {
+        pair: Option<(FileId, FileCfgs)>,
+        incomplete: Vec<IncompleteSiteKey>,
+        cancelled: bool,
     }
     let files: Vec<FileId> = relevant_files.iter().copied().collect();
-    let pairs: Vec<(FileId, FileCfgs)> = pool.install(|| {
+    let per_file: Vec<Pass2FileOutcome> = pool.install(|| {
         files
             .par_iter()
-            .filter_map(|&fid| {
+            .map(|&fid| {
                 if cancel.load(Ordering::Relaxed) {
-                    return None;
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: Vec::new(),
+                        cancelled: true,
+                    };
                 }
-                let abs = file_abs_paths.get(&fid)?;
-                let content = read_bounded_utf8(abs, config.max_file_bytes).ok()??;
+                if scan_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: vec![IncompleteSiteKey::new(
+                            fid,
+                            ByteSpan::new(0, 0),
+                            IncompleteCode::ScanTimeoutExceeded,
+                            None,
+                        )],
+                        cancelled: false,
+                    };
+                }
+                let Some(abs) = file_abs_paths.get(&fid) else {
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: vec![IncompleteSiteKey::new(
+                            fid,
+                            ByteSpan::new(0, 0),
+                            IncompleteCode::SourceReadError,
+                            None,
+                        )],
+                        cancelled: false,
+                    };
+                };
+                let content = match read_bounded_utf8(abs, config.max_file_bytes) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        return Pass2FileOutcome {
+                            pair: None,
+                            incomplete: vec![IncompleteSiteKey::new(
+                                fid,
+                                ByteSpan::new(0, 0),
+                                IncompleteCode::FileSizeLimitExceeded,
+                                None,
+                            )],
+                            cancelled: false,
+                        };
+                    }
+                    Err(_) => {
+                        return Pass2FileOutcome {
+                            pair: None,
+                            incomplete: vec![IncompleteSiteKey::new(
+                                fid,
+                                ByteSpan::new(0, 0),
+                                IncompleteCode::SourceReadError,
+                                None,
+                            )],
+                            cancelled: false,
+                        };
+                    }
+                };
                 let text = Arc::<str>::from(content);
                 let own_deadline = Instant::now().checked_add(file_timeout);
-                let effective_deadline = match (scan_deadline, own_deadline) {
-                    (Some(sd), Some(od)) if sd <= od => Some(sd),
-                    (Some(sd), None) => Some(sd),
-                    (_, od) => od,
+                let (effective_deadline, bounded_by_scan) = match (scan_deadline, own_deadline) {
+                    (Some(sd), Some(od)) if sd <= od => (Some(sd), true),
+                    (Some(sd), None) => (Some(sd), true),
+                    (_, od) => (od, false),
                 };
                 let parse_limits = ParseLimits {
                     max_syntax_depth: config.max_syntax_depth,
@@ -191,17 +257,56 @@ fn relower_relevant_cfgs(
                     cancel: Some(cancel),
                 };
                 let lowered = parse_and_lower_file_with_limits(fid, lang, text, &parse_limits);
-                if lowered.cancelled || lowered.timed_out {
-                    return None;
+                if lowered.cancelled || cancel.load(Ordering::Relaxed) {
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: Vec::new(),
+                        cancelled: true,
+                    };
+                }
+                if lowered.timed_out {
+                    let mut incs = Vec::new();
+                    for mut inc in lowered.incomplete {
+                        if bounded_by_scan && inc.code == IncompleteCode::FileTimeoutExceeded {
+                            inc.code = IncompleteCode::ScanTimeoutExceeded;
+                        }
+                        incs.push(inc);
+                    }
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: incs,
+                        cancelled: false,
+                    };
                 }
                 let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                 cfgs.drop_symbols();
                 drop(lowered.ast);
-                Some((fid, cfgs))
+                Pass2FileOutcome {
+                    pair: Some((fid, cfgs)),
+                    incomplete: Vec::new(),
+                    cancelled: false,
+                }
             })
             .collect()
     });
-    pairs.into_iter().collect()
+
+    let mut cfgs = FxHashMap::default();
+    let mut incomplete = Vec::new();
+    let mut cancelled = false;
+    for out in per_file {
+        if out.cancelled {
+            cancelled = true;
+        }
+        incomplete.extend(out.incomplete);
+        if let Some((fid, fc)) = out.pair {
+            cfgs.insert(fid, fc);
+        }
+    }
+    Pass2RelowerResult {
+        cfgs,
+        incomplete,
+        cancelled,
+    }
 }
 
 struct TaintFileData {
@@ -1630,7 +1735,7 @@ pub fn run_scan_with_cfg_threshold(
                     .iter()
                     .map(|tf| (tf.file_id, tf.rule_endpoints.as_slice())),
             );
-            let reloaded = relower_relevant_cfgs(
+            let pass2 = relower_relevant_cfgs(
                 &pool,
                 &relevant_files,
                 LanguageId::Python,
@@ -1640,6 +1745,12 @@ pub fn run_scan_with_cfg_threshold(
                 scan_deadline,
                 cancel.as_ref(),
             );
+            if pass2.cancelled || cancel.load(Ordering::Relaxed) {
+                eprintln!("cancelled: scan interrupted by signal");
+                return ExitCode::from(130);
+            }
+            record_incomplete(interproc_acc.all_incomplete, pass2.incomplete, false);
+            let reloaded = pass2.cfgs;
             let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = taint_files
                 .iter()
                 .filter_map(|tf| {
@@ -1708,7 +1819,7 @@ pub fn run_scan_with_cfg_threshold(
                     .iter()
                     .map(|gf| (gf.file_id, gf.rule_endpoints.as_slice())),
             );
-            let reloaded = relower_relevant_cfgs(
+            let pass2 = relower_relevant_cfgs(
                 &pool,
                 &relevant_files,
                 LanguageId::Go,
@@ -1718,6 +1829,12 @@ pub fn run_scan_with_cfg_threshold(
                 scan_deadline,
                 cancel.as_ref(),
             );
+            if pass2.cancelled || cancel.load(Ordering::Relaxed) {
+                eprintln!("cancelled: scan interrupted by signal");
+                return ExitCode::from(130);
+            }
+            record_incomplete(interproc_acc.all_incomplete, pass2.incomplete, false);
+            let reloaded = pass2.cfgs;
             let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = go_files
                 .iter()
                 .filter_map(|gf| {

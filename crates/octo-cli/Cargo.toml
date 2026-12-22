@@ -20,10 +20,9 @@ ignore.workspace = true
 globset.workspace = true
 rustc-hash.workspace = true
 ctrlc.workspace = true
-mimalloc = { version = "0.1.52", features = ["v2"] }
-
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+tikv-jemallocator = "0.6"
 
 [dev-dependencies]
 octo-match = { workspace = true, features = ["naive-reference"] }

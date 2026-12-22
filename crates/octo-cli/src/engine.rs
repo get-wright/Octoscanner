@@ -23,7 +23,7 @@ use octo_lang::{
     CBuildMetadata, CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig,
     FileIndexSummary, FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig,
     GoWorkspaceMetadata, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
-    PythonIndexConfig, PythonIndexState, build_program_model_with_state,
+    PythonIndexConfig, PythonIndexState, build_program_model_with_state_ext,
     eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
     extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
@@ -532,10 +532,8 @@ fn collect_py_rule_endpoints(
         let mut entries = Vec::new();
         for cfg in &file_cfgs.cfgs {
             let bound = bind_taint_specs(cfg, specs, rule_id);
-            let has_src = !bound.sources.is_empty()
-                || !bound.rval_sources.is_empty()
-                || !bound.nonexact_source_spans.is_empty();
-            let has_sink = !bound.sinks.is_empty() || !bound.term_sinks.is_empty();
+            let has_src = bound.has_source();
+            let has_sink = bound.has_sink();
             if has_src || has_sink {
                 entries.push((cfg.callable, has_src, has_sink));
             }
@@ -980,6 +978,9 @@ pub struct WorkspaceEngine {
     cached_taint_findings: BTreeMap<String, Vec<RawFinding>>,
     cached_taint_incomplete: BTreeMap<String, Vec<IncompleteSiteKey>>,
     last_result: Option<RevisionResult>,
+    /// Bounded Rayon thread pool owned by this engine when `config.jobs > 1`
+    /// (`None` when `config.jobs <= 1` so `--jobs 1` never initializes Rayon's global pool).
+    pool: Option<rayon::ThreadPool>,
 }
 
 impl WorkspaceEngine {
@@ -1008,6 +1009,14 @@ impl WorkspaceEngine {
             .map(|r| (r.rule_id.clone(), r.clone()))
             .collect();
         let cache_cap = config.cache.max_bytes;
+        let pool = (config.jobs > 1)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(config.jobs)
+                    .build()
+                    .ok()
+            })
+            .flatten();
 
         let mut engine = Self {
             config,
@@ -1049,6 +1058,7 @@ impl WorkspaceEngine {
             cached_taint_findings: BTreeMap::new(),
             cached_taint_incomplete: BTreeMap::new(),
             last_result: None,
+            pool,
         };
 
         let mut stats = EngineStats::default();
@@ -1598,6 +1608,10 @@ impl WorkspaceEngine {
             self.cached_taint_findings.remove(name);
             self.cached_taint_incomplete.remove(name);
         }
+        // Clear stale cold-init rule endpoints so edited/added rules never use old endpoint sets.
+        for rec in self.files.values_mut() {
+            rec.py_rule_endpoints = None;
+        }
 
         let res = self.run_revision(
             dirty_files,
@@ -1624,6 +1638,7 @@ impl WorkspaceEngine {
                 rec.structural_matches.remove(r);
                 rec.spec_match_spans.remove(r);
             }
+            rec.py_rule_endpoints = None;
             for (rule_name, hits) in &mut rec.structural_matches {
                 if let Some(meta) = self.rule_meta_by_name.get(rule_name) {
                     for m in hits.iter_mut() {
@@ -2059,6 +2074,11 @@ impl WorkspaceEngine {
         let c_meta_ref = self.c_build_metadata.as_ref();
         let go_target_ref = &go_target;
 
+        // Compute cold-bulk-load flag BEFORE `parse_one` so Python drops `FileCfgs` immediately
+        // inside each worker instead of accumulating all 2,791 `Arc<FileCfgs>` in `parsed_results`.
+        let is_cold_bulk_load = rule_subset.is_none()
+            && self.taint_caches.is_empty()
+            && files_to_process.len() >= crate::scan::TWO_PASS_CFG_THRESHOLD;
         let parse_one = |(fid, rel_path, language, text, digest, tu_abs): FileToProcess| {
             let file_limits = ParseLimits {
                 max_syntax_depth: parse_limits.max_syntax_depth,
@@ -2418,7 +2438,12 @@ impl WorkspaceEngine {
                 }
                 span_map = Some(FileSpanMap::from_file_cfgs(&cfgs));
                 py_summary = Some(summary);
-                cfgs_arc = Some(Arc::new(cfgs));
+                if is_cold_bulk_load && py_rule_endpoints.is_some() {
+                    // Drop immediately during cold bulk init; Stage 4 re-lowers strictly relevant files.
+                    drop(cfgs);
+                } else {
+                    cfgs_arc = Some(Arc::new(cfgs));
+                }
             }
 
             // Drop NormalizedAst immediately after matching & lowering (ADR 0005).
@@ -2450,15 +2475,13 @@ impl WorkspaceEngine {
             }
         };
 
-        let is_cold_bulk_load = rule_subset.is_none()
-            && self.taint_caches.is_empty()
-            && files_to_process.len() >= crate::scan::TWO_PASS_CFG_THRESHOLD;
-        let parsed_results: Vec<ParsedFileUpdate> =
-            if files_to_process.len() > 1 && self.config.jobs > 1 {
-                files_to_process.into_par_iter().map(parse_one).collect()
-            } else {
-                files_to_process.into_iter().map(parse_one).collect()
-            };
+        let parsed_results: Vec<ParsedFileUpdate> = if files_to_process.len() > 1
+            && let Some(pool) = self.pool.as_ref()
+        {
+            pool.install(|| files_to_process.into_par_iter().map(parse_one).collect())
+        } else {
+            files_to_process.into_iter().map(parse_one).collect()
+        };
 
         let mut fresh_bound_specs: FxHashMap<FileId, Arc<BoundSpecsMap>> = FxHashMap::default();
         for parsed in parsed_results {
@@ -2467,6 +2490,7 @@ impl WorkspaceEngine {
             stats.files_rematched += 1;
             actually_dirty_files.insert(fid);
 
+            let has_py_endpoints = parsed.py_rule_endpoints.is_some();
             if let Some(rec) = self.files.get_mut(&fid) {
                 match parsed.effective_language {
                     LanguageId::Go => self.go_dirty = true,
@@ -2535,7 +2559,7 @@ impl WorkspaceEngine {
             );
             if let Some(cfgs) = parsed.cfgs {
                 let cbytes = estimate_cfgs_bytes(&cfgs);
-                if !is_cold_bulk_load {
+                if !(is_cold_bulk_load && has_py_endpoints) {
                     fresh_cfgs.insert(fid, Arc::clone(&cfgs));
                 }
                 self.artifacts
@@ -2841,8 +2865,12 @@ impl WorkspaceEngine {
                         max_polymorphic_targets: self.config.max_polymorphic_targets,
                     };
                     let mut probe = SourceProbe { source };
-                    let (model, state) =
-                        build_program_model_with_state(&summaries, &py_config, &mut probe);
+                    let (model, state) = build_program_model_with_state_ext(
+                        &summaries,
+                        &py_config,
+                        &mut probe,
+                        self.pool.as_ref(),
+                    );
                     self.program_model = model;
                     self.python_index_state = Some(state);
                     stats.index_rebuilds += 1;
@@ -2965,6 +2993,10 @@ impl WorkspaceEngine {
                             {
                                 needed_cfg_files.insert(self.program_model.func(func_id).file);
                             }
+                        }
+                        // All fresh Python rule caches are now seeded; release endpoint metadata.
+                        for rec in self.files.values_mut() {
+                            rec.py_rule_endpoints = None;
                         }
                     }
                     let mut dirty_cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
@@ -3177,8 +3209,10 @@ impl WorkspaceEngine {
                     let (tout, sstats) = solve_taint_rule_incremental(&solve_input, &mut job.cache);
                     (job.rule_name, job.rule_id, job.cache, tout, sstats)
                 };
-                let solved_rules = if jobs.len() > 1 && self.config.jobs > 1 {
-                    jobs.into_par_iter().map(solve_one).collect::<Vec<_>>()
+                let solved_rules = if jobs.len() > 1
+                    && let Some(pool) = self.pool.as_ref()
+                {
+                    pool.install(|| jobs.into_par_iter().map(solve_one).collect::<Vec<_>>())
                 } else {
                     jobs.into_iter().map(solve_one).collect::<Vec<_>>()
                 };

@@ -1,6 +1,6 @@
 //! Language-agnostic intraprocedural taint engine for Octoscanner.
 //!
-//! This crate depends **only** on `octo-core` (ADR 0004).
+//! This crate depends **only** on `octo-core` (workspace crate) and `rustc-hash` (ADR 0004).
 
 mod bind;
 mod interproc;

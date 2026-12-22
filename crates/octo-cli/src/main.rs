@@ -7,8 +7,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(unix)]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser, Debug)]
 #[command(

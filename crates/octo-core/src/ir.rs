@@ -355,39 +355,74 @@ impl FileCfgs {
         let mut bytes = size_of::<Self>();
 
         // FileSymbols heap allocations.
-        bytes += self.symbols.scopes.capacity() * size_of::<ScopeInfo>();
-        bytes += self.symbols.symbols.capacity() * size_of::<SymbolInfo>();
+        bytes = bytes.saturating_add(
+            self.symbols
+                .scopes
+                .capacity()
+                .saturating_mul(size_of::<ScopeInfo>()),
+        );
+        bytes = bytes.saturating_add(
+            self.symbols
+                .symbols
+                .capacity()
+                .saturating_mul(size_of::<SymbolInfo>()),
+        );
         for sym in &self.symbols.symbols {
-            bytes += sym.name.capacity();
+            bytes = bytes.saturating_add(sym.name.capacity());
         }
         // FxHashMap table overhead (bucket + 1-byte ctrl slot) with conservative load factor.
-        bytes += self.symbols.node_symbols.capacity() * (size_of::<(AstNodeId, SymbolId)>() + 1);
-        bytes += self.symbols.callable_params.capacity()
-            * (size_of::<(CallableId, Vec<SymbolId>)>() + 1);
+        bytes = bytes.saturating_add(
+            self.symbols
+                .node_symbols
+                .capacity()
+                .saturating_mul(size_of::<(AstNodeId, SymbolId)>().saturating_add(1)),
+        );
+        bytes = bytes.saturating_add(
+            self.symbols
+                .callable_params
+                .capacity()
+                .saturating_mul(size_of::<(CallableId, Vec<SymbolId>)>().saturating_add(1)),
+        );
         for params in self.symbols.callable_params.values() {
-            bytes += params.capacity() * size_of::<SymbolId>();
+            bytes = bytes.saturating_add(params.capacity().saturating_mul(size_of::<SymbolId>()));
         }
 
         // FunctionCfg heap allocations.
-        bytes += self.cfgs.capacity() * size_of::<FunctionCfg>();
+        bytes = bytes.saturating_add(
+            self.cfgs
+                .capacity()
+                .saturating_mul(size_of::<FunctionCfg>()),
+        );
         for cfg in &self.cfgs {
             if let Some(name) = &cfg.name {
-                bytes += name.capacity();
+                bytes = bytes.saturating_add(name.capacity());
             }
-            bytes += cfg.params.capacity() * size_of::<SymbolId>();
-            bytes += cfg.edges.capacity() * size_of::<(BasicBlockId, BasicBlockId, EdgeKind)>();
-            bytes += cfg.live_out.capacity() * size_of::<u64>();
-            bytes += cfg.blocks.capacity() * size_of::<BasicBlock>();
+            bytes =
+                bytes.saturating_add(cfg.params.capacity().saturating_mul(size_of::<SymbolId>()));
+            bytes = bytes.saturating_add(cfg.edges.capacity().saturating_mul(size_of::<(
+                BasicBlockId,
+                BasicBlockId,
+                EdgeKind,
+            )>()));
+            bytes = bytes.saturating_add(cfg.live_out.capacity().saturating_mul(size_of::<u64>()));
+            bytes = bytes.saturating_add(
+                cfg.blocks
+                    .capacity()
+                    .saturating_mul(size_of::<BasicBlock>()),
+            );
             for bb in &cfg.blocks {
-                bytes += bb.instrs.capacity() * size_of::<IlInstr>();
+                bytes =
+                    bytes.saturating_add(bb.instrs.capacity().saturating_mul(size_of::<IlInstr>()));
                 for instr in &bb.instrs {
-                    bytes += il_instr_extra_heap_bytes(instr);
+                    bytes = bytes.saturating_add(il_instr_extra_heap_bytes(instr));
                 }
                 match &bb.terminator {
                     Terminator::Branch { cond, .. }
                     | Terminator::Return(Some(cond))
                     | Terminator::Throw(Some(cond)) => {
-                        bytes += size_of::<Rval>() + rval_extra_heap_bytes(cond);
+                        bytes = bytes
+                            .saturating_add(size_of::<Rval>())
+                            .saturating_add(rval_extra_heap_bytes(cond));
                     }
                     Terminator::Goto(_)
                     | Terminator::Return(None)
@@ -397,23 +432,31 @@ impl FileCfgs {
             }
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
-                bytes += 64 + targets.capacity() * size_of::<String>();
+                bytes = bytes
+                    .saturating_add(64)
+                    .saturating_add(targets.capacity().saturating_mul(size_of::<String>()));
                 for t in targets {
-                    bytes += t.capacity();
+                    bytes = bytes.saturating_add(t.capacity());
                 }
             }
         }
 
-        bytes += self.incomplete.capacity() * size_of::<IncompleteSiteKey>();
-        bytes
+        bytes.saturating_add(
+            self.incomplete
+                .capacity()
+                .saturating_mul(size_of::<IncompleteSiteKey>()),
+        )
     }
 }
 
 fn lval_extra_heap_bytes(lv: &Lval) -> usize {
-    let mut bytes = lv.offsets.capacity() * std::mem::size_of::<LvalOffset>();
+    let mut bytes = lv
+        .offsets
+        .capacity()
+        .saturating_mul(std::mem::size_of::<LvalOffset>());
     for off in &lv.offsets {
         if let LvalOffset::Field(name) = off {
-            bytes += name.capacity();
+            bytes = bytes.saturating_add(name.capacity());
         }
     }
     bytes
@@ -423,14 +466,17 @@ fn rval_extra_heap_bytes(rv: &Rval) -> usize {
     match &rv.kind {
         RvalKind::Var(lv) => lval_extra_heap_bytes(lv),
         RvalKind::Literal => 0,
-        RvalKind::Unary(inner) => std::mem::size_of::<Rval>() + rval_extra_heap_bytes(inner),
-        RvalKind::Binary(l, r) => {
-            2 * std::mem::size_of::<Rval>() + rval_extra_heap_bytes(l) + rval_extra_heap_bytes(r)
+        RvalKind::Unary(inner) => {
+            std::mem::size_of::<Rval>().saturating_add(rval_extra_heap_bytes(inner))
         }
+        RvalKind::Binary(l, r) => std::mem::size_of::<Rval>()
+            .saturating_mul(2)
+            .saturating_add(rval_extra_heap_bytes(l))
+            .saturating_add(rval_extra_heap_bytes(r)),
         RvalKind::Container(items) | RvalKind::Format(items) => {
-            let mut bytes = items.capacity() * std::mem::size_of::<Rval>();
+            let mut bytes = items.capacity().saturating_mul(std::mem::size_of::<Rval>());
             for item in items {
-                bytes += rval_extra_heap_bytes(item);
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(item));
             }
             bytes
         }
@@ -441,36 +487,48 @@ fn il_instr_extra_heap_bytes(instr: &IlInstr) -> usize {
     use std::mem::size_of;
 
     match &instr.kind {
-        IlInstrKind::Assign { dst, src } => lval_extra_heap_bytes(dst) + rval_extra_heap_bytes(src),
+        IlInstrKind::Assign { dst, src } => {
+            lval_extra_heap_bytes(dst).saturating_add(rval_extra_heap_bytes(src))
+        }
         IlInstrKind::Call(call) => {
             let mut bytes = size_of::<CallInstr>();
             if let Some(d) = &call.dst {
-                bytes += lval_extra_heap_bytes(d);
+                bytes = bytes.saturating_add(lval_extra_heap_bytes(d));
             }
             match &call.callee {
-                CallTarget::Direct { name, .. } => bytes += name.capacity(),
-                CallTarget::Dynamic(rv) => bytes += size_of::<Rval>() + rval_extra_heap_bytes(rv),
+                CallTarget::Direct { name, .. } => bytes = bytes.saturating_add(name.capacity()),
+                CallTarget::Dynamic(rv) => {
+                    bytes = bytes
+                        .saturating_add(size_of::<Rval>())
+                        .saturating_add(rval_extra_heap_bytes(rv));
+                }
             }
             if let Some(r) = &call.receiver {
-                bytes += rval_extra_heap_bytes(r);
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(r));
             }
-            bytes += call.args.capacity() * size_of::<Rval>();
+            bytes = bytes.saturating_add(call.args.capacity().saturating_mul(size_of::<Rval>()));
             for a in &call.args {
-                bytes += rval_extra_heap_bytes(a);
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(a));
             }
-            bytes += call.kwargs.capacity() * size_of::<(String, Rval)>();
+            bytes = bytes.saturating_add(
+                call.kwargs
+                    .capacity()
+                    .saturating_mul(size_of::<(String, Rval)>()),
+            );
             for (k, v) in &call.kwargs {
-                bytes += k.capacity() + rval_extra_heap_bytes(v);
+                bytes = bytes
+                    .saturating_add(k.capacity())
+                    .saturating_add(rval_extra_heap_bytes(v));
             }
             bytes
         }
         IlInstrKind::Opaque { inputs, dst, .. } => {
-            let mut bytes = inputs.capacity() * size_of::<Rval>();
+            let mut bytes = inputs.capacity().saturating_mul(size_of::<Rval>());
             for inp in inputs {
-                bytes += rval_extra_heap_bytes(inp);
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(inp));
             }
             if let Some(d) = dst {
-                bytes += lval_extra_heap_bytes(d);
+                bytes = bytes.saturating_add(lval_extra_heap_bytes(d));
             }
             bytes
         }

@@ -70,6 +70,20 @@ impl BoundTaintSpecs {
             && self.nonexact_sanitizer_spans.is_empty()
     }
 
+    /// Returns true when at least one source (instruction, `Rval`, or non-exact span) is bound.
+    #[inline]
+    pub fn has_source(&self) -> bool {
+        !self.sources.is_empty()
+            || !self.rval_sources.is_empty()
+            || !self.nonexact_source_spans.is_empty()
+    }
+
+    /// Returns true when at least one sink (instruction or terminator) is bound.
+    #[inline]
+    pub fn has_sink(&self) -> bool {
+        !self.sinks.is_empty() || !self.term_sinks.is_empty()
+    }
+
     /// Checks if `span` lies strictly within any `nonexact` source span and returns that origin span.
     pub fn enclosing_nonexact_source(&self, span: ByteSpan) -> Option<ByteSpan> {
         self.nonexact_source_spans

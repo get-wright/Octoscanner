@@ -147,9 +147,12 @@ fn read_rule_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Vec<Strin
 // =============================================================================
 
 struct CachedIgnoreMatcher {
+    /// Canonicalized watch root; ignore evaluation walks top-down strictly below this path
+    /// (`depth >= 1`) so ancestor rules matching `probe_root` itself never prune files inside it.
+    probe_root: PathBuf,
     /// Per-directory compiled matcher containing `.gitignore` (when enabled) + `.octoscannerignore`.
     dir_matchers: FxHashMap<PathBuf, Gitignore>,
-    /// Repo-level `.git/info/exclude` matcher paired with its repo root (when enabled).
+    /// Repo-level `.git/info/exclude` matcher paired with its canonicalized repo root (when enabled).
     git_exclude: Option<(PathBuf, Gitignore)>,
     /// Global gitignore matcher (when enabled).
     git_global: Option<Gitignore>,
@@ -157,30 +160,32 @@ struct CachedIgnoreMatcher {
 
 impl CachedIgnoreMatcher {
     fn build(probe_root: &Path, no_gitignore: bool) -> Self {
+        let canon_root = fs::canonicalize(probe_root).unwrap_or_else(|_| probe_root.to_path_buf());
         let mut dir_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
         let mut git_exclude: Option<(PathBuf, Gitignore)> = None;
 
-        // Collect ancestor directories above `probe_root` for `.gitignore` / `.octoscannerignore` / `.git/info/exclude`.
-        for ancestor in probe_root.ancestors() {
-            if let Some(gi) = compile_dir_ignore(ancestor, no_gitignore) {
-                dir_matchers.insert(ancestor.to_path_buf(), gi);
+        // Index ignore files in `canon_root` and its enclosing repository ancestors so
+        // repo-level rules apply to files inside `canon_root` (without testing `canon_root` itself).
+        for ancestor in canon_root.ancestors() {
+            let canon_anc = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+            if let Some(gi) = compile_dir_ignore(&canon_anc, no_gitignore) {
+                dir_matchers.insert(canon_anc.clone(), gi);
             }
             if !no_gitignore && git_exclude.is_none() {
-                let exclude_file = ancestor.join(".git").join("info").join("exclude");
+                let exclude_file = canon_anc.join(".git").join("info").join("exclude");
                 if exclude_file.is_file() {
-                    let mut builder = GitignoreBuilder::new(ancestor);
-                    if builder.add(&exclude_file).is_none()
-                        && let Ok(gi) = builder.build()
-                    {
-                        git_exclude = Some((ancestor.to_path_buf(), gi));
+                    let mut builder = GitignoreBuilder::new(&canon_anc);
+                    let _ = builder.add(&exclude_file);
+                    if let Ok(gi) = builder.build() {
+                        git_exclude = Some((canon_anc, gi));
                     }
                 }
             }
         }
 
-        // Walk subdirectories under `probe_root` once to index nested `.gitignore` / `.octoscannerignore`.
-        if probe_root.is_dir() {
-            let mut builder = WalkBuilder::new(probe_root);
+        // Walk subdirectories under `canon_root` once to index nested `.gitignore` / `.octoscannerignore`.
+        if canon_root.is_dir() {
+            let mut builder = WalkBuilder::new(&canon_root);
             builder
                 .standard_filters(false)
                 .hidden(false)
@@ -199,10 +204,11 @@ impl CachedIgnoreMatcher {
             for entry in builder.build().flatten() {
                 if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                     let dir = entry.path();
-                    if dir != probe_root
-                        && let Some(gi) = compile_dir_ignore(dir, no_gitignore)
-                    {
-                        dir_matchers.insert(dir.to_path_buf(), gi);
+                    if dir != canon_root {
+                        let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                        if let Some(gi) = compile_dir_ignore(&canon_dir, no_gitignore) {
+                            dir_matchers.insert(canon_dir, gi);
+                        }
                     }
                 }
             }
@@ -216,6 +222,7 @@ impl CachedIgnoreMatcher {
         };
 
         Self {
+            probe_root: canon_root,
             dir_matchers,
             git_exclude,
             git_global,
@@ -223,25 +230,26 @@ impl CachedIgnoreMatcher {
     }
 
     fn is_ignored(&self, target: &Path, is_dir: bool) -> bool {
-        // Walk path components from `target` upward so a matching directory ignore rule prunes descendants.
-        let mut check_path = target;
-        let mut check_is_dir = is_dir;
-        loop {
-            match self.match_single(check_path, check_is_dir) {
+        // Walk top-down strictly below `probe_root` (`depth >= 1`) so:
+        // 1. Ancestor ignore rules matching `probe_root` itself never prune watched files.
+        // 2. An ignored intermediate directory (e.g. `build/\n!build/keep.py`) prunes descendants,
+        //    matching `ignore::WalkBuilder` semantics.
+        let Ok(rel) = target.strip_prefix(&self.probe_root) else {
+            return self.match_single(target, is_dir).is_ignore();
+        };
+        let mut cur = self.probe_root.clone();
+        let comps: Vec<_> = rel.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            cur.push(comp);
+            let cur_is_dir = if idx + 1 < comps.len() { true } else { is_dir };
+            match self.match_single(&cur, cur_is_dir) {
                 Match::Ignore(_) => return true,
                 Match::Whitelist(_) => {
-                    if check_path == target {
+                    if idx + 1 == comps.len() {
                         return false;
                     }
                 }
                 Match::None => {}
-            }
-            match check_path.parent() {
-                Some(parent) if parent != check_path => {
-                    check_path = parent;
-                    check_is_dir = true;
-                }
-                _ => break,
             }
         }
         false
@@ -1116,6 +1124,8 @@ impl PendingBatch {
         }
         if classifier.is_ignore_file(path) {
             self.ignore_dirty = true;
+            // Invalidate immediately so subsequent events in the same batch recompile ignore rules.
+            fs_source.invalidate_ignore_cache();
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -1395,7 +1405,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         };
 
         // 2. Apply ignore / overflow / source events.
-        if batch.ignore_dirty {
+        if batch.ignore_dirty || batch.overflow {
             fs_source.invalidate_ignore_cache();
         }
         let mut events_to_apply = batch.source_events;

@@ -1005,7 +1005,10 @@ impl SymShape {
             }
             return;
         }
-        for (k, v) in fields {
+        let mut field_keys: Vec<&String> = fields.keys().collect();
+        field_keys.sort_unstable();
+        for k in field_keys {
+            let v = &fields[k];
             prefix.push(LvalOffset::Field(k.clone()));
             v.collect_paths(prefix, max_depth - 1, depth_exceeded, out);
             prefix.pop();
@@ -1124,14 +1127,12 @@ fn compute_tarjan_sccs_subset(
 
 #[inline]
 fn bound_has_source(bound: &BoundTaintSpecs) -> bool {
-    !bound.sources.is_empty()
-        || !bound.rval_sources.is_empty()
-        || !bound.nonexact_source_spans.is_empty()
+    bound.has_source()
 }
 
 #[inline]
 fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
-    !bound.sinks.is_empty() || !bound.term_sinks.is_empty()
+    bound.has_sink()
 }
 
 /// Computes the exact forward-closed set of functions that can participate in any
@@ -2825,7 +2826,12 @@ fn analyze_function_summary(
             &mut paths,
         );
         for (dst_off, taint_set) in paths {
-            for (origin, steps) in taint_set.origins {
+            // Sort FxHashMap origins deterministically before interning canonical source IDs
+            // so Early Cutoff #2 and FunctionSummary equality remain order-independent (ADR 0005).
+            let mut ordered_origins: Vec<(SymOrigin, Vec<TaintTraceStep>)> =
+                taint_set.origins.into_iter().collect();
+            ordered_origins.sort_by(|a, b| a.0.cmp(&b.0));
+            for (origin, steps) in ordered_origins {
                 match origin {
                     SymOrigin::Param { param_idx, offsets } => {
                         let ap = AccessPath::new(param_idx, offsets);
@@ -3007,7 +3013,10 @@ impl<'a> InterprocTransferCtx<'a> {
                     continue;
                 }
                 let mut_path = AccessPath::new(pidx as u32, dst_off);
-                for (origin, steps) in taint_set.origins {
+                let mut ordered_origins: Vec<(SymOrigin, Vec<TaintTraceStep>)> =
+                    taint_set.origins.into_iter().collect();
+                ordered_origins.sort_by(|a, b| a.0.cmp(&b.0));
+                for (origin, steps) in ordered_origins {
                     match origin {
                         SymOrigin::Param { param_idx, offsets } => {
                             // Ignore self-referential inherited field reads like `param0.f` -> `param0.f`.
