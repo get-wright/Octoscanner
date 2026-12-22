@@ -4,8 +4,8 @@ use crate::compiler::{
 };
 use crate::semantics::{
     Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, is_async,
-    is_container_wildcard, is_decorator, is_from_import, is_fstring_wildcard, is_gap,
-    is_new_expression, is_prototype, is_template_name,
+    is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import, is_fstring_wildcard,
+    is_gap, is_new_expression, is_prototype, is_template_name,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -645,6 +645,7 @@ impl PlanBuilder {
             && is_gap(&pat.ast, node_id, Gap::Segments);
         if matches!(node.kind, AstNodeKind::Hole { .. })
             || is_fstring_wildcard(&pat.ast, node_id)
+            || is_ellipsis_literal(&pat.ast, node_id)
             || ellipsis_segment
         {
             return;
@@ -722,7 +723,10 @@ impl PlanBuilder {
     fn build_single_dispatch(&mut self, pat: &ParsedPattern, target: AstNodeId) -> DispatchSpec {
         let node = pat.ast.node(target);
         // These match more than one node kind, so they cannot use a kind bucket.
-        if matches!(node.kind, AstNodeKind::Hole { .. }) || is_fstring_wildcard(&pat.ast, target) {
+        if matches!(node.kind, AstNodeKind::Hole { .. })
+            || is_fstring_wildcard(&pat.ast, target)
+            || is_ellipsis_literal(&pat.ast, target)
+        {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;
         }
@@ -780,13 +784,7 @@ impl PlanBuilder {
             if !pk.is_empty() {
                 for &arg in &pk[1..] {
                     let anode = pat.ast.node(arg);
-                    if matches!(
-                        anode.kind,
-                        AstNodeKind::Hole {
-                            kind: HoleKind::ArgumentEllipsis,
-                            ..
-                        }
-                    ) {
+                    if is_gap(&pat.ast, arg, Gap::Arguments) {
                         has_arg_ellipsis = true;
                     } else {
                         min_args += 1;

@@ -358,3 +358,28 @@ fn rejects_template_argument_lists_that_cannot_be_matched() {
         ],
     );
 }
+
+#[test]
+fn rejects_an_ellipsis_where_a_member_or_a_name_is_expected() {
+    // Semgrep cannot parse these either.
+    let code = octo_core::RuleConfigErrorCode::PatternParse;
+    assert_rejected(
+        "c",
+        code,
+        &[
+            "struct $S { ... };",
+            "union $U { ... };",
+            "typedef struct { ... } $N;",
+        ],
+    );
+    assert_rejected(
+        "cpp",
+        code,
+        &[
+            "struct $S { ... };",
+            "class $C : public $B { ... };",
+            "template <...> class $C { ... };",
+        ],
+    );
+    assert_rejected("go", code, &["func ...(...) { ... }"]);
+}

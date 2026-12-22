@@ -2622,3 +2622,35 @@ fn parameter_patterns_match_as_semgrep_does() {
         &[("$T $F(..., $P $X, ...) {\n  ...\n  sink($X);\n}", &[1, 7])],
     );
 }
+
+#[test]
+fn a_c_expression_that_reads_as_a_declaration_is_an_expression_without_a_semicolon() {
+    let src = "void f() {\n  int *x = 0;\n  c = a * b;\n  T *y;\n  c = a & b;\n  c = a && b;\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("$A * $B", &[3]),
+                ("$A & $B", &[5]),
+                ("$A && $B", &[6]),
+                ("a * b", &[3]),
+                ("$T *$X;", &[4]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn ellipses_stand_for_a_callee_or_receiver() {
+    assert_each(
+        LanguageId::Python,
+        "f()\nx = g(1)\ny.close()\nraise E()\n",
+        &[
+            ("...(...)", &[1, 2, 3, 4]),
+            ("x = ...(1)", &[2]),
+            ("....close()", &[3]),
+            ("raise ...(...)", &[4]),
+        ],
+    );
+}

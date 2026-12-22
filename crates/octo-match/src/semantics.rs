@@ -77,10 +77,11 @@ pub(crate) enum Gap {
 pub(crate) fn is_gap(pattern: &NormalizedAst, id: AstNodeId, gap: Gap) -> bool {
     let node = pattern.node(id);
     match gap {
+        // `...` in `...(...)` is not recorded as an argument.
         Gap::Arguments => matches!(
             node.kind,
             AstNodeKind::Hole {
-                kind: HoleKind::ArgumentEllipsis,
+                kind: HoleKind::ArgumentEllipsis | HoleKind::Ellipsis,
                 ..
             }
         ),
@@ -88,7 +89,7 @@ pub(crate) fn is_gap(pattern: &NormalizedAst, id: AstNodeId, gap: Gap) -> bool {
         Gap::Parameters => matches!(
             node.kind,
             AstNodeKind::Hole {
-                kind: HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis,
+                kind: HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis | HoleKind::Ellipsis,
                 ..
             }
         ),
@@ -801,6 +802,11 @@ pub(crate) fn identifiers_match(
     } else {
         is_template_name(source, found) && template_base(found) == wanted
     }
+}
+
+/// Whether the rule wrote `...` where it reads as Python's `Ellipsis`, as in `....close()`.
+pub(crate) fn is_ellipsis_literal(pattern: &NormalizedAst, id: AstNodeId) -> bool {
+    pattern.node(id).detail == AstNodeDetail::Literal(LiteralKind::Ellipsis)
 }
 
 fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {

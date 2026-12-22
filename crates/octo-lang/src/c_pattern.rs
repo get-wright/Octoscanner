@@ -8,8 +8,8 @@
 use crate::c_lower::lower_c_pattern_tree;
 use crate::parser_pool::with_parser;
 use octo_core::{
-    ByteSpan, LanguageId, ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind,
-    PatternParseError,
+    AstNodeDetail, AstNodeKind, ByteSpan, ContainerKind, LanguageId, ParsedPattern,
+    PatternFragmentKind, PatternHole, PatternHoleKind, PatternParseError,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -112,6 +112,16 @@ pub fn parse_c_pattern(source: &str) -> Result<ParsedPattern, PatternParseError>
             .or_else(|| try_parse_wrapped(&rewritten_out, true))
             .or_else(|| try_parse_top_level(&rewritten_out))
     };
+
+    // `a * b` without `;` is a product, though `a *b;` declares `b`.
+    let product = attempt
+        .as_ref()
+        .filter(|parsed| {
+            !source.trim_end().ends_with([';', '}']) && is_bare_pointer_declaration(&parsed.ast)
+        })
+        .and_then(|_| rewrite_c_pattern(&format!("({source})")).ok())
+        .and_then(|rewritten| try_parse_wrapped(&rewritten, true));
+    let attempt = product.or(attempt);
 
     let Some(parsed) = attempt else {
         // Produce the most actionable syntax error from whichever parse mode matches best.
@@ -218,6 +228,19 @@ fn try_parse_top_level(rewritten: &RewriteOutput) -> Option<ParsedCandidate> {
 const WRAP_PREFIX: &str = "void __octo_wrap(void) {\n";
 const WRAP_SUFFIX_PLAIN: &str = "\n}\n";
 const WRAP_SUFFIX_SEMI: &str = "\n;\n}\n";
+
+/// Whether the pattern is one declaration of pointers or references without initializers.
+fn is_bare_pointer_declaration(ast: &octo_core::NormalizedAst) -> bool {
+    let [only] = ast.child_ids(ast.root) else {
+        return false;
+    };
+    let declarators = ast.child_ids(*only);
+    matches!(
+        ast.node(*only).kind,
+        AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
+    ) && declarators.len() == 2
+        && ast.node(declarators[1]).detail == AstNodeDetail::Container(ContainerKind::DeclPointer)
+}
 
 fn try_parse_wrapped(rewritten: &RewriteOutput, add_semi: bool) -> Option<ParsedCandidate> {
     let suffix = if add_semi {

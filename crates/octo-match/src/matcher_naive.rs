@@ -2,9 +2,9 @@ use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, identifiers_match, is_fstring_wildcard, is_gap, is_placeholder,
-    keywords_allow, literal_nodes_match, match_span, metavariable_target, statement_alternatives,
-    string_content_matches, wildcard_container_matches,
+    has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
+    is_placeholder, keywords_allow, literal_nodes_match, match_span, metavariable_target,
+    statement_alternatives, string_content_matches, wildcard_container_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -418,6 +418,10 @@ impl<'a> RuleMatcher<'a> {
             if pk.len() == 1 && sk.len() == 1 {
                 return self.match_node(pat, pk[0], sk[0], env);
             }
+        }
+
+        if is_ellipsis_literal(&pat.ast, pat_id) {
+            return vec![env.clone()];
         }
 
         // Pattern holes.

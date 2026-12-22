@@ -4,10 +4,10 @@ use crate::semantics::{
 };
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, DirectCallPatternSpec, ExactnessDefaults, HoleKind,
-    IndirectArgConstraint, IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind,
-    PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity,
-    TaintClauseKind,
+    AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
+    ExactnessDefaults, HoleKind, IndirectArgConstraint, IndirectSinkHint, LanguageId,
+    ParsedPattern, PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode,
+    RuleId, RuleMode, Severity, TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -1502,11 +1502,34 @@ fn unmatchable_form(
     if ast.node(alone).kind == AstNodeKind::Block {
         return unsupported("a braced block on its own is not supported");
     }
+    let parse = |message| Some((RuleConfigErrorCode::PatternParse, message));
+    // `struct $S { ... };` reads `...` as a member, which nothing is.
+    let is_member =
+        |node: &AstNode| node.detail == AstNodeDetail::Container(ContainerKind::StructField);
+    if ast.nodes.iter().enumerate().any(|(index, node)| {
+        is_member(node)
+            && matches!(
+                ast.child_ids(AstNodeId(index as u32)),
+                [only] if is_ellipsis(*only)
+            )
+    }) {
+        return parse("`...` cannot stand for the members of an aggregate type");
+    }
+    if ast.language == LanguageId::Go
+        && ast.nodes.iter().enumerate().any(|(index, node)| {
+            node.kind == AstNodeKind::FunctionDef
+                && ast
+                    .child_ids(AstNodeId(index as u32))
+                    .iter()
+                    .any(|&child| is_ellipsis(child))
+        })
+    {
+        return parse("`...` cannot be a function's name");
+    }
     if ast.language != LanguageId::Python {
         return None;
     }
     let parent_of = |id: AstNodeId| ast.node(id).parent.map(|p| (p, ast.node(p).kind));
-    let parse = |message| Some((RuleConfigErrorCode::PatternParse, message));
     (0..ast.nodes.len() as u32)
         .map(AstNodeId)
         .filter(|&id| is_ellipsis(id))
