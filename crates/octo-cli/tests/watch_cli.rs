@@ -1182,3 +1182,46 @@ fn watch_rereads_an_edited_external_include_header() {
     assert_eq!(finding_count(&cold), 1);
     watch.expect("shifted header", &cold);
 }
+
+#[test]
+fn watch_initial_cycle_reports_the_skipped_scope_of_a_cold_scan() {
+    let dir = TempDir::new("skipped_scope");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "clean()\n");
+    dir.write("src/vendor/v.py", "eval(v)\n");
+    dir.write("src/pkg/site-packages/s.py", "eval(s)\n");
+    let src = dir.path().join("src");
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(
+        cold["completeness"]["summary"]["skipped_scope"]["EXCLUDED_BY_IGNORE_OR_VENDOR"],
+        2
+    );
+
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(initial["completeness"], cold["completeness"]);
+
+    fs::write(src.join("a.py"), "eval(x)\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("edit", &cold);
+
+    fs::remove_dir_all(src.join("vendor")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("vendor removed", &cold);
+}
+
+#[test]
+fn watch_gives_octoscannerignore_precedence_over_a_nested_gitignore() {
+    let dir = TempDir::new("ignore_precedence");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/.octoscannerignore", "!s/a.py\n");
+    dir.write("src/s/.gitignore", "a.py\n");
+    dir.write("src/s/a.py", "eval(x)\n");
+    let src = dir.path().join("src");
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&initial), 1);
+
+    fs::write(src.join("s/a.py"), "eval(x)\neval(y)\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 2);
+    watch.expect("edit", &cold);
+}

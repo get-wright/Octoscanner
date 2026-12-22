@@ -85,7 +85,7 @@ pub(crate) struct TargetFile {
 
 pub(crate) struct DiscoveryOutput {
     pub(crate) targets: Vec<TargetFile>,
-    skipped_paths: Vec<String>,
+    pub(crate) skipped_paths: Vec<String>,
     pub(crate) probe_root: PathBuf,
     header_base_dir: Option<PathBuf>,
 }

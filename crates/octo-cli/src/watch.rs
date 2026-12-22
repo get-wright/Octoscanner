@@ -150,8 +150,11 @@ struct CachedIgnoreMatcher {
     /// Canonicalized watch root; ignore evaluation walks top-down strictly below this path
     /// (`depth >= 1`) so ancestor rules matching `probe_root` itself never prune files inside it.
     probe_root: PathBuf,
-    /// Per-directory compiled matcher containing `.gitignore` (when enabled) + `.octoscannerignore`.
-    dir_matchers: FxHashMap<PathBuf, Gitignore>,
+    /// Per-directory `.octoscannerignore` matchers. As in `scan`, a match in any of them
+    /// takes precedence over every `.gitignore`.
+    octo_matchers: FxHashMap<PathBuf, Gitignore>,
+    /// Per-directory `.gitignore` matchers (empty when gitignore handling is disabled).
+    git_matchers: FxHashMap<PathBuf, Gitignore>,
     /// Repo-level `.git/info/exclude` matcher paired with its canonicalized repo root (when enabled).
     git_exclude: Option<(PathBuf, Gitignore)>,
     /// Global gitignore matcher (when enabled).
@@ -161,16 +164,23 @@ struct CachedIgnoreMatcher {
 impl CachedIgnoreMatcher {
     fn build(probe_root: &Path, no_gitignore: bool) -> Self {
         let canon_root = fs::canonicalize(probe_root).unwrap_or_else(|_| probe_root.to_path_buf());
-        let mut dir_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
+        let mut octo_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
+        let mut git_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
+        let mut index_dir = |dir: &Path| {
+            if let Some(gi) = compile_ignore_file(dir, ".octoscannerignore") {
+                octo_matchers.insert(dir.to_path_buf(), gi);
+            }
+            if !no_gitignore && let Some(gi) = compile_ignore_file(dir, ".gitignore") {
+                git_matchers.insert(dir.to_path_buf(), gi);
+            }
+        };
         let mut git_exclude: Option<(PathBuf, Gitignore)> = None;
 
         // Index ignore files in `canon_root` and its enclosing repository ancestors so
         // repo-level rules apply to files inside `canon_root` (without testing `canon_root` itself).
         for ancestor in canon_root.ancestors() {
             let canon_anc = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
-            if let Some(gi) = compile_dir_ignore(&canon_anc, no_gitignore) {
-                dir_matchers.insert(canon_anc.clone(), gi);
-            }
+            index_dir(&canon_anc);
             if !no_gitignore && git_exclude.is_none() {
                 let exclude_file = canon_anc.join(".git").join("info").join("exclude");
                 if exclude_file.is_file() {
@@ -206,9 +216,7 @@ impl CachedIgnoreMatcher {
                     let dir = entry.path();
                     if dir != canon_root {
                         let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                        if let Some(gi) = compile_dir_ignore(&canon_dir, no_gitignore) {
-                            dir_matchers.insert(canon_dir, gi);
-                        }
+                        index_dir(&canon_dir);
                     }
                 }
             }
@@ -223,7 +231,8 @@ impl CachedIgnoreMatcher {
 
         Self {
             probe_root: canon_root,
-            dir_matchers,
+            octo_matchers,
+            git_matchers,
             git_exclude,
             git_global,
         }
@@ -256,15 +265,17 @@ impl CachedIgnoreMatcher {
     }
 
     fn match_single(&self, path: &Path, is_dir: bool) -> Match<&ignore::gitignore::Glob> {
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            if let Some(gi) = self.dir_matchers.get(dir) {
-                let m = gi.matched(path, is_dir);
-                if !m.is_none() {
-                    return m;
+        for matchers in [&self.octo_matchers, &self.git_matchers] {
+            let mut cur = path.parent();
+            while let Some(dir) = cur {
+                if let Some(gi) = matchers.get(dir) {
+                    let m = gi.matched(path, is_dir);
+                    if !m.is_none() {
+                        return m;
+                    }
                 }
+                cur = dir.parent();
             }
-            cur = dir.parent();
         }
         if let Some((repo_root, gi)) = &self.git_exclude
             && path.starts_with(repo_root)
@@ -284,21 +295,13 @@ impl CachedIgnoreMatcher {
     }
 }
 
-fn compile_dir_ignore(dir: &Path, no_gitignore: bool) -> Option<Gitignore> {
-    let gitignore_path = dir.join(".gitignore");
-    let octoignore_path = dir.join(".octoscannerignore");
-    let has_git = !no_gitignore && gitignore_path.is_file();
-    let has_octo = octoignore_path.is_file();
-    if !has_git && !has_octo {
+fn compile_ignore_file(dir: &Path, name: &str) -> Option<Gitignore> {
+    let file = dir.join(name);
+    if !file.is_file() {
         return None;
     }
     let mut builder = GitignoreBuilder::new(dir);
-    if has_git {
-        let _ = builder.add(&gitignore_path);
-    }
-    if has_octo {
-        let _ = builder.add(&octoignore_path);
-    }
+    let _ = builder.add(&file);
     builder.build().ok()
 }
 
@@ -313,6 +316,8 @@ struct FsWorkspaceSource {
     abs_to_rel: Mutex<FxHashMap<PathBuf, String>>,
     ignore_matcher: Mutex<Option<CachedIgnoreMatcher>>,
     single_file_roots: BTreeSet<PathBuf>,
+    /// Default exclusions found by the last successful discovery.
+    skipped: Mutex<Vec<String>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -346,6 +351,7 @@ impl FsWorkspaceSource {
             abs_to_rel: Mutex::new(FxHashMap::default()),
             ignore_matcher: Mutex::new(None),
             single_file_roots,
+            skipped: Mutex::new(Vec::new()),
             cancel,
         }
     }
@@ -380,6 +386,9 @@ impl FsWorkspaceSource {
         }
         if let Ok(mut guard) = self.abs_to_rel.lock() {
             *guard = new_a2r;
+        }
+        if let Ok(mut guard) = self.skipped.lock() {
+            *guard = discovery.skipped_paths;
         }
         Ok(list)
     }
@@ -461,6 +470,10 @@ impl WorkspaceSource for FsWorkspaceSource {
 
     fn list_files(&self) -> Result<Vec<String>, String> {
         self.discover_all()
+    }
+
+    fn skipped_paths(&self) -> Vec<String> {
+        self.skipped.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     fn path_exists(&self, rel_path: &str) -> bool {

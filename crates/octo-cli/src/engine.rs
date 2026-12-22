@@ -173,6 +173,12 @@ pub trait WorkspaceSource {
     /// are never mistaken for deleted ones.
     fn list_files(&self) -> Result<Vec<String>, String>;
 
+    /// Files and directories the last [`Self::list_files`] left out as default exclusions.
+    /// Sources that list everything need not implement this: the engine filters them itself.
+    fn skipped_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Checks whether a normalized relative path exists for `ProgramIndex` probing.
     fn path_exists(&self, rel_path: &str) -> bool;
 
@@ -1109,6 +1115,7 @@ impl WorkspaceEngine {
 
         let mut stats = EngineStats::default();
         let all_paths = source.list_files().map_err(EngineUpdateError::Discovery)?;
+        engine.skipped_paths = source.skipped_paths().into_iter().collect();
         let mut dirty_files = BTreeSet::new();
         for raw_path in all_paths {
             let rel = normalize_rel_path(&raw_path);
@@ -1263,6 +1270,7 @@ impl WorkspaceEngine {
                 }
             };
             self.reconcile_pending = false;
+            self.skipped_paths = source.skipped_paths().into_iter().collect();
             let current_paths: BTreeSet<String> =
                 listed.into_iter().map(|p| normalize_rel_path(&p)).collect();
             let existing: BTreeSet<String> = self.path_to_id.keys().cloned().collect();
