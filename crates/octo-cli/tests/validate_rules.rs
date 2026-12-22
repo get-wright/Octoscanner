@@ -383,3 +383,48 @@ fn rejects_an_ellipsis_where_a_member_or_a_name_is_expected() {
     );
     assert_rejected("go", code, &["func ...(...) { ... }"]);
 }
+
+#[test]
+fn rejects_forms_the_pattern_parsers_do_not_accept() {
+    let code = octo_core::RuleConfigErrorCode::PatternParse;
+    assert_rejected("python", code, &["foo(<... $X ...>)"]);
+    assert_rejected(
+        "go",
+        code,
+        &[
+            "type $T struct { ... }",
+            "type $T interface { ... }",
+            "switch $X { ... }",
+            "select { ... }",
+            "func($X $T) $R { ... }",
+        ],
+    );
+    for language in ["c", "cpp"] {
+        assert_rejected(
+            language,
+            code,
+            &[
+                "switch ($X) {\ncase $Y:\n  ...\n}",
+                "int $X[] = {...};",
+                "enum $E { ... };",
+                "{.a = $V}",
+                "(struct s){...}",
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_template_argument_metavariable_cannot_be_focused() {
+    let yaml = "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [cpp]\n    patterns:\n      - pattern: static_cast<$T>($X)\n      - focus-metavariable: $T\n";
+    let errors = compile_rules(
+        &[RuleSource {
+            file: "rules.yaml",
+            content: yaml,
+        }],
+        &LanguageRegistry::new(),
+    )
+    .map(|_| ())
+    .expect_err(yaml);
+    assert_eq!(errors[0].code, octo_core::RuleConfigErrorCode::FocusUnbound);
+}
