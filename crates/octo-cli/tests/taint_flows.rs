@@ -314,3 +314,95 @@ void b() {
     );
     assert_eq!(out.findings(), lines("a.cpp", &[2, 5]));
 }
+
+#[test]
+fn loop_walking_a_field_chain_converges_without_degradation() {
+    let code = "\
+def last(b, n):
+    while n:
+        b = b.next
+    return b
+
+def clean(a):
+    x = last(a, 3)
+    sink(x)
+    return src()
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &["--strict-complete"],
+    );
+    assert_eq!(out.findings(), BTreeSet::new());
+    assert_eq!(out.code, 0, "{}", out.report["completeness"]);
+}
+
+#[test]
+fn widened_field_chains_do_not_lose_taint() {
+    let code = "\
+def last(b, n):
+    while n:
+        b = b.next
+    return b
+
+def leftright(b, n):
+    while n:
+        if n > 1:
+            b = b.left
+        else:
+            b = b.right
+    return b
+
+def show(b, n):
+    while n:
+        b = b.next
+    sink(b.name)
+
+def deep_field(a):
+    a.next.next.next.next.evil = src()
+    sink(last(a, 3).evil)
+
+def whole(a):
+    a.next = src()
+    sink(last(a, 3))
+
+def tree(a):
+    a.left.right.left.evil = src()
+    sink(leftright(a, 3).evil)
+
+def into_sink(a):
+    a.next.next.next.name = src()
+    show(a, 3)
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[17, 21, 25, 29]));
+    assert_eq!(
+        out.report["completeness"]["summary"]["degradation"],
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn acyclic_field_paths_past_the_depth_limit_are_still_reported() {
+    let code = "\
+def pick(p):
+    return p.a.b.c.d
+
+def g():
+    sink(pick(src()))
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &["--max-shape-depth", "2"],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[5]));
+    assert_eq!(
+        out.report["completeness"]["summary"]["degradation"],
+        serde_json::json!({ "SHAPE_DEPTH_BUDGET_EXCEEDED": 1 })
+    );
+}

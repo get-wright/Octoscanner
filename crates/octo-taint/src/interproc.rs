@@ -175,11 +175,39 @@ enum SymOrigin {
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
 
+/// Final step of a widened parameter path: everything reachable below the preceding offsets.
+/// No supported language allows this as a field name.
+const ANY_DEPTH_FIELD: &str = "*";
+
+fn any_depth() -> LvalOffset {
+    LvalOffset::Field(ANY_DEPTH_FIELD.to_string())
+}
+
+fn is_any_depth(off: &LvalOffset) -> bool {
+    matches!(off, LvalOffset::Field(name) if name == ANY_DEPTH_FIELD)
+}
+
+/// Returns the position of the first offset that occurs again later in `offsets`, or of the
+/// any-depth step. Such a path walks a cycle (`b.next.next`) and may be widened without loss.
+fn cycle_start(offsets: &[LvalOffset]) -> Option<usize> {
+    offsets
+        .iter()
+        .enumerate()
+        .position(|(i, off)| is_any_depth(off) || offsets[i + 1..].contains(off))
+}
+
+/// `offsets[..len]` followed by the any-depth step.
+fn widened_at(offsets: &[LvalOffset], len: usize) -> Vec<LvalOffset> {
+    let mut out = offsets[..len].to_vec();
+    out.push(any_depth());
+    out
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SymTaintSet {
     origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>>,
     /// Bitmask of `param_idx < 64` whose symbolic access paths were monotonically widened
-    /// to the root parameter `Param { param_idx, offsets: [] }` to prevent combinatorial blowup.
+    /// to "anything below the parameter" to prevent combinatorial blowup.
     widened_params: u64,
 }
 
@@ -214,13 +242,15 @@ impl SymTaintSet {
         let newly_widened = (self.widened_params & bit) == 0;
         self.widened_params |= bit;
 
+        let root = SymOrigin::Param {
+            param_idx,
+            offsets: vec![any_depth()],
+        };
+        let had_root = self.origins.contains_key(&root);
         let mut best_steps: Option<Vec<TaintTraceStep>> = None;
         let mut removed_any = false;
         self.origins.retain(|origin, steps| {
-            if let SymOrigin::Param {
-                param_idx: p,
-                offsets,
-            } = origin
+            if let SymOrigin::Param { param_idx: p, .. } = origin
                 && *p == param_idx
             {
                 let replace = match &best_steps {
@@ -230,49 +260,41 @@ impl SymTaintSet {
                 if replace {
                     best_steps = Some(steps.clone());
                 }
-                if !offsets.is_empty() {
-                    removed_any = true;
-                    return false;
-                }
+                removed_any |= *origin != root;
+                return false;
             }
             true
         });
-        if let Some(steps) = best_steps {
-            let root = SymOrigin::Param {
-                param_idx,
-                offsets: Vec::new(),
-            };
-            match self.origins.get_mut(&root) {
-                None => {
-                    self.origins.insert(root, steps);
-                    return true;
-                }
-                Some(existing) => {
-                    if is_better_trace(&steps, existing) {
-                        *existing = steps;
-                    }
-                }
-            }
-        }
-        newly_widened || removed_any
+        let Some(steps) = best_steps else {
+            return newly_widened;
+        };
+        self.origins.insert(root, steps);
+        newly_widened || removed_any || !had_root
     }
 
+    /// Widens parameters with too many distinct paths. Only paths that walk no cycle count as
+    /// overflow: collapsing cyclic walks is the expected way for them to converge.
     fn enforce_param_width(&mut self, depth_exceeded: &mut bool) -> bool {
         if self.origins.len() <= MAX_SYM_PARAM_PATHS_PER_PARAM {
             return false;
         }
         let mut counts = [0u16; 64];
+        let mut acyclic = [0u16; 64];
         for origin in self.origins.keys() {
-            if let SymOrigin::Param { param_idx, .. } = origin
+            if let SymOrigin::Param { param_idx, offsets } = origin
                 && *param_idx < 64
             {
-                counts[*param_idx as usize] = counts[*param_idx as usize].saturating_add(1);
+                let idx = *param_idx as usize;
+                counts[idx] = counts[idx].saturating_add(1);
+                if cycle_start(offsets).is_none() {
+                    acyclic[idx] = acyclic[idx].saturating_add(1);
+                }
             }
         }
         let mut widened = false;
         for (pidx, &cnt) in counts.iter().enumerate() {
             if cnt as usize > MAX_SYM_PARAM_PATHS_PER_PARAM {
-                *depth_exceeded = true;
+                *depth_exceeded |= acyclic[pidx] as usize > MAX_SYM_PARAM_PATHS_PER_PARAM;
                 widened |= self.collapse_param(pidx as u32);
             }
         }
@@ -292,12 +314,10 @@ impl SymTaintSet {
         }
         for (origin, steps) in &other.origins {
             let norm_origin = match origin {
-                SymOrigin::Param { param_idx, offsets }
-                    if !offsets.is_empty() && self.is_param_widened(*param_idx) =>
-                {
+                SymOrigin::Param { param_idx, .. } if self.is_param_widened(*param_idx) => {
                     SymOrigin::Param {
                         param_idx: *param_idx,
-                        offsets: Vec::new(),
+                        offsets: vec![any_depth()],
                     }
                 }
                 _ => origin.clone(),
@@ -367,8 +387,9 @@ impl SymTaintSet {
         }
     }
 
-    /// Extends every symbolic `Param` origin by reading field/index offset `off`,
-    /// folding at `max_depth` so recursive field reads (`f(x.next)`) always converge.
+    /// Extends every symbolic `Param` origin by reading field/index offset `off`. A walk that
+    /// takes the same step a third time (`b = b.next` in a loop, `f(x.next)`) is widened to any
+    /// depth so it converges; `max_depth` bounds the remaining acyclic paths.
     fn project_offset(
         &self,
         off: &LvalOffset,
@@ -380,21 +401,28 @@ impl SymTaintSet {
         for (origin, steps) in &self.origins {
             let projected = match origin {
                 SymOrigin::Param { param_idx, offsets } => {
-                    if self.is_param_widened(*param_idx) {
-                        SymOrigin::Param {
-                            param_idx: *param_idx,
-                            offsets: Vec::new(),
-                        }
-                    } else if offsets.len() >= max_depth {
-                        *depth_exceeded = true;
-                        origin.clone()
+                    let next = if self.is_param_widened(*param_idx) {
+                        vec![any_depth()]
+                    } else if offsets.last().is_some_and(is_any_depth) {
+                        offsets.clone()
+                    } else if offsets.iter().filter(|o| *o == off).count() >= 2 {
+                        let first = offsets.iter().position(|o| o == off).unwrap_or(0);
+                        widened_at(offsets, first)
                     } else {
                         let mut next = offsets.clone();
                         next.push(off.clone());
-                        SymOrigin::Param {
-                            param_idx: *param_idx,
-                            offsets: next,
+                        if next.len() <= max_depth || is_any_depth(off) {
+                            next
+                        } else if let Some(start) = cycle_start(&next) {
+                            widened_at(&next, start)
+                        } else {
+                            *depth_exceeded = true;
+                            offsets.clone()
                         }
+                    };
+                    SymOrigin::Param {
+                        param_idx: *param_idx,
+                        offsets: next,
                     }
                 }
                 SymOrigin::Source { .. } => origin.clone(),
@@ -574,6 +602,11 @@ impl SymShape {
         match (self, offsets.split_first()) {
             (Self::Bot, _) => Self::Bot,
             (_, None) => self.clone(),
+            // Any depth below this value: all of its taint, and any path of a parameter in it.
+            (_, Some((head, _))) if is_any_depth(head) => {
+                let all = self.flatten_all(depth_exceeded);
+                Self::from_set(all.project_offset(head, max_depth, depth_exceeded))
+            }
             (
                 Self::Obj {
                     own,
