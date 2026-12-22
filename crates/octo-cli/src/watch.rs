@@ -1165,6 +1165,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         exclude: config.scan.exclude.clone(),
         include_tests: config.scan.include_tests,
         strict_complete: config.scan.strict_complete,
+        report_lost_taint: config.scan.report_lost_taint,
         jobs: config.scan.jobs,
         max_file_bytes: config.scan.max_file_bytes,
         max_syntax_depth: config.scan.max_syntax_depth,

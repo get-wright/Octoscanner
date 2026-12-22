@@ -1183,6 +1183,13 @@ fn reads_through_a_source_base_match_cold_scan_after_edits() {
     }
 }
 
+fn reporting() -> EngineConfig {
+    EngineConfig {
+        report_lost_taint: true,
+        ..EngineConfig::default()
+    }
+}
+
 const GAP_RULES: &str = r#"
 rules:
   - id: lost-call
@@ -1209,8 +1216,7 @@ fn unresolved_call_gaps_match_cold_scan_across_edits() {
         file: "rules.yaml",
         content: GAP_RULES,
     }];
-    let mut engine =
-        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
 
     for (label, path, content, gaps) in [
         (
@@ -1283,7 +1289,7 @@ fn unresolved_call_gaps_match_cold_scan_across_edits() {
             result.exit_code,
             &adapter,
             GAP_RULES,
-            &[],
+            &["--report-lost-taint"],
         );
         let json = report_to_json(&result.report);
         let found =
@@ -1310,7 +1316,7 @@ fn lost_taint_gaps_follow_the_first_and_last_sink_across_edits() {
         ]);
         let cfg = EngineConfig {
             cache: CacheConfig { max_bytes: cap },
-            ..EngineConfig::default()
+            ..reporting()
         };
         let rules = [RuleSource {
             file: "rules.yaml",
@@ -1320,7 +1326,14 @@ fn lost_taint_gaps_follow_the_first_and_last_sink_across_edits() {
 
         let check = |label: &str, report: &ScanReport, exit, adapter: &_, gaps: u64| {
             let label = format!("cap-{cap}: {label}");
-            assert_matches_cold(&label, report, exit, adapter, GAP_RULES, &[]);
+            assert_matches_cold(
+                &label,
+                report,
+                exit,
+                adapter,
+                GAP_RULES,
+                &["--report-lost-taint"],
+            );
             let json = report_to_json(report);
             let found =
                 json["completeness"]["summary"]["precision_gap"]["UNSUPPORTED_LANGUAGE_CONSTRUCT"]
@@ -1419,7 +1432,7 @@ fn revisited_lost_taint_matches_cold_scan_when_callees_change() {
         ]);
         let cfg = EngineConfig {
             cache: CacheConfig { max_bytes: cap },
-            ..EngineConfig::default()
+            ..reporting()
         };
         let rules = [RuleSource {
             file: "rules.yaml",
@@ -1429,7 +1442,14 @@ fn revisited_lost_taint_matches_cold_scan_when_callees_change() {
 
         let check = |label: &str, report: &ScanReport, exit, adapter: &_, lost: &[&str]| {
             let label = format!("cap-{cap}: {label}");
-            assert_matches_cold(&label, report, exit, adapter, GAP_RULES, &[]);
+            assert_matches_cold(
+                &label,
+                report,
+                exit,
+                adapter,
+                GAP_RULES,
+                &["--report-lost-taint"],
+            );
             let json = report_to_json(report);
             let found: BTreeSet<&str> = json["completeness"]["diagnostics"]
                 .as_array()

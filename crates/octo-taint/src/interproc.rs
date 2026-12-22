@@ -158,6 +158,9 @@ pub struct InterprocOutput {
     pub incomplete: Vec<IncompleteSiteKey>,
     /// Deterministic callees-first Tarjan SCC order executed by the solver.
     pub scc_order: Vec<Vec<FuncId>>,
+    /// Whether the lost-taint pass would have had something to do but was not asked for
+    /// ([`TaintLimits::find_lost_taint`]).
+    pub lost_taint_skipped: bool,
 }
 
 // =============================================================================
@@ -1548,7 +1551,9 @@ fn solve(
         owned_bound_specs.insert(fid, bound);
     }
 
-    if find_lost {
+    let lost_taint_skipped =
+        find_lost && !limits.find_lost_taint && !src_funcs.is_empty() && !sink_funcs.is_empty();
+    if find_lost && limits.find_lost_taint {
         let mut bound: BTreeMap<FuncId, &BoundTaintSpecs> =
             owned_bound_specs.iter().map(|(&f, b)| (f, b)).collect();
         bound.extend(prebound_specs);
@@ -1563,6 +1568,7 @@ fn solve(
         if relevant.is_empty() {
             return InterprocOutput {
                 incomplete: incomplete_set.into_iter().collect(),
+                lost_taint_skipped,
                 ..InterprocOutput::default()
             };
         }
@@ -1660,6 +1666,7 @@ fn solve(
         summaries,
         incomplete: incomplete_set.into_iter().collect(),
         scc_order,
+        lost_taint_skipped,
     }
 }
 
@@ -2020,6 +2027,15 @@ impl IncrementalRuleCache {
                 self.spec_files.remove(&file);
             }
         }
+    }
+
+    /// Whether a source and a sink of the rule are both in `model`, so that the lost-taint pass
+    /// has something to do.
+    pub fn has_source_and_sink(&self, model: &ProgramModel) -> bool {
+        let present = |keys: &BTreeSet<(FileId, CallableId)>| {
+            keys.iter().any(|&(f, c)| model.func_id(f, c).is_some())
+        };
+        present(&self.fn_has_source) && present(&self.fn_has_sink)
     }
 
     /// Starts the rule's lost-taint pass from the cached endpoints, keeping what the previous
@@ -2892,6 +2908,7 @@ pub fn solve_taint_flows_incremental(
             summaries,
             incomplete: all_incomplete.into_iter().collect(),
             scc_order,
+            lost_taint_skipped: false,
         },
         stats,
     )

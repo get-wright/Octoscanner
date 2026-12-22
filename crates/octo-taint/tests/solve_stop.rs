@@ -169,8 +169,12 @@ fn passed_deadline_stops_the_lost_taint_pass_and_is_recorded() {
     let codes = |out: InterprocOutput| -> Vec<IncompleteCode> {
         out.incomplete.iter().map(|i| i.code).collect()
     };
+    let reporting = TaintLimits {
+        find_lost_taint: true,
+        ..TaintLimits::default()
+    };
     assert_eq!(
-        codes(solve_functions(&functions, &TaintLimits::default())),
+        codes(solve_functions(&functions, &reporting)),
         [IncompleteCode::UnsupportedLanguageConstruct]
     );
 
@@ -178,7 +182,7 @@ fn passed_deadline_stops_the_lost_taint_pass_and_is_recorded() {
         &functions,
         &TaintLimits {
             deadline: Some(Instant::now()),
-            ..TaintLimits::default()
+            ..reporting
         },
     );
     assert_eq!(codes(out), [IncompleteCode::ScanTimeoutExceeded]);

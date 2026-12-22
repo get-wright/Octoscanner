@@ -152,6 +152,36 @@ pub struct CompletenessReport {
     pub has_degradation: bool,
     pub summary: CompletenessSummary,
     pub diagnostics: Vec<IncompleteDiagnostic>,
+    /// Set when the lost-taint pass would have run but was not asked for. This is a note, not an
+    /// incomplete event: `complete` then says only that the checks that ran recorded nothing, and
+    /// no exit code changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_taint_not_checked: Option<LostTaintNotChecked>,
+}
+
+/// Names the flag that runs the lost-taint pass a report was made without.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LostTaintNotChecked {
+    pub flag: String,
+}
+
+/// The command-line flag that runs the lost-taint pass.
+pub const LOST_TAINT_FLAG: &str = "--report-lost-taint";
+
+fn lost_taint_note(flag: &str) -> String {
+    format!(
+        "lost taint was not checked. Pass {flag} to report where tainted data leaves the \
+         analyzed code."
+    )
+}
+
+impl CompletenessReport {
+    /// Records that the lost-taint pass was skipped, if `skipped`.
+    pub fn note_lost_taint_skipped(&mut self, skipped: bool) {
+        self.lost_taint_not_checked = skipped.then(|| LostTaintNotChecked {
+            flag: LOST_TAINT_FLAG.to_string(),
+        });
+    }
 }
 
 /// Metadata header emitted in versioned JSON reports (with SARIF rule descriptors excluded from JSON v1.0).
@@ -428,6 +458,7 @@ pub fn build_scan_report(
             has_degradation,
             summary,
             diagnostics,
+            lost_taint_not_checked: None,
         },
     }
 }
@@ -543,6 +574,13 @@ pub fn render_human(
                 writeln!(out, "[{}] {} {}", d.class, d.code, d.file)?;
             }
         }
+    }
+
+    if let Some(skipped) = &report.completeness.lost_taint_not_checked {
+        if !report.findings.is_empty() || deg > 0 || gap > 0 {
+            writeln!(out)?;
+        }
+        writeln!(out, "Note: {}", lost_taint_note(&skipped.flag))?;
     }
 
     Ok(())
@@ -921,6 +959,20 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
             },
             level: "note",
             message: SarifOwnedMessage { text },
+            locations: Vec::new(),
+            associated_rule: None,
+        });
+    }
+
+    if let Some(skipped) = &report.completeness.lost_taint_not_checked {
+        notifications.push(SarifNotification {
+            descriptor: SarifDescriptorRef {
+                id: "LOST_TAINT_NOT_CHECKED",
+            },
+            level: "note",
+            message: SarifOwnedMessage {
+                text: lost_taint_note(&skipped.flag),
+            },
             locations: Vec::new(),
             associated_rule: None,
         });

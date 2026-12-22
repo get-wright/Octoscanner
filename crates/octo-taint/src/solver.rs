@@ -21,6 +21,9 @@ pub struct TaintLimits<'a> {
     pub deadline: Option<Instant>,
     /// Flag that stops the cross-file solve when set (default none).
     pub cancel: Option<&'a AtomicBool>,
+    /// Whether to run the lost-taint pass, which reports where tainted data leaves the analyzed
+    /// code (default `false`: it can add half again to the time of a scan).
+    pub find_lost_taint: bool,
 }
 
 impl TaintLimits<'_> {
@@ -41,6 +44,7 @@ impl Default for TaintLimits<'_> {
             max_trace_hops: 32,
             deadline: None,
             cancel: None,
+            find_lost_taint: false,
         }
     }
 }

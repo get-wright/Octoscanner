@@ -633,6 +633,8 @@ pub struct EngineConfig {
     pub exclude: Vec<String>,
     pub include_tests: bool,
     pub strict_complete: bool,
+    /// Run the lost-taint pass, as `strict_complete` also does.
+    pub report_lost_taint: bool,
     pub jobs: usize,
     pub max_file_bytes: u64,
     pub max_syntax_depth: u32,
@@ -662,6 +664,7 @@ impl Default for EngineConfig {
             exclude: Vec::new(),
             include_tests: false,
             strict_complete: false,
+            report_lost_taint: false,
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
             max_file_bytes: 2_097_152,
             max_syntax_depth: 256,
@@ -1086,6 +1089,9 @@ pub struct WorkspaceEngine {
     cpp_dirty: bool,
     cached_cpp_findings: Vec<RawFinding>,
     cached_cpp_incomplete: Vec<HeaderIncompleteRecord>,
+    /// The languages other than Python whose last solve skipped a lost-taint pass it was not
+    /// asked for. Python reads it off `taint_caches`.
+    lost_taint_skipped: BTreeSet<LanguageId>,
     taint_caches: BTreeMap<String, IncrementalRuleCache>,
     cached_taint_findings: BTreeMap<String, Vec<RawFinding>>,
     cached_taint_incomplete: BTreeMap<String, Vec<IncompleteSiteKey>>,
@@ -1172,6 +1178,7 @@ impl WorkspaceEngine {
             cpp_dirty: true,
             cached_cpp_findings: Vec::new(),
             cached_cpp_incomplete: Vec::new(),
+            lost_taint_skipped: BTreeSet::new(),
             taint_caches: BTreeMap::new(),
             cached_taint_findings: BTreeMap::new(),
             cached_taint_incomplete: BTreeMap::new(),
@@ -2151,6 +2158,7 @@ impl WorkspaceEngine {
             max_states: self.config.max_match_states,
         };
         let taint_limits = TaintLimits {
+            find_lost_taint: self.config.report_lost_taint || self.config.strict_complete,
             max_cfg_iters: self.config.max_cfg_iters,
             max_scc_rounds: self.config.max_scc_rounds,
             max_shape_depth: self.config.max_shape_depth,
@@ -3471,16 +3479,18 @@ impl WorkspaceEngine {
 
                 drop(transient_cfgs);
                 drop(transient_raw_specs);
-                self.find_py_lost_taint(
-                    &mut solved_rules,
-                    &actually_dirty_files,
-                    &fresh_cfgs,
-                    &fresh_raw_specs,
-                    source,
-                    &rule_name_by_id,
-                    &match_limits,
-                    &taint_limits,
-                );
+                if taint_limits.find_lost_taint {
+                    self.find_py_lost_taint(
+                        &mut solved_rules,
+                        &actually_dirty_files,
+                        &fresh_cfgs,
+                        &fresh_raw_specs,
+                        source,
+                        &rule_name_by_id,
+                        &match_limits,
+                        &taint_limits,
+                    );
+                }
 
                 for (rule_name, rule_id, cache, tout, sstats) in solved_rules {
                     let Some(meta) = self.rule_meta_by_name.get(&rule_name) else {
@@ -3548,6 +3558,7 @@ impl WorkspaceEngine {
             self.go_dirty = false;
             self.cached_go_findings.clear();
             self.cached_go_incomplete.clear();
+            self.lost_taint_skipped.remove(&LanguageId::Go);
             let go_fids: Vec<FileId> = self
                 .files
                 .iter()
@@ -3729,6 +3740,9 @@ impl WorkspaceEngine {
                         )
                     })
                     .collect();
+                if outputs.iter().any(|o| o.lost_taint_skipped) {
+                    self.lost_taint_skipped.insert(LanguageId::Go);
+                }
                 let (gf, gi) =
                     collect_interproc_raw_findings(outputs, &rule_meta_by_id, &go_file_paths);
                 self.cached_go_findings = gf;
@@ -3738,6 +3752,7 @@ impl WorkspaceEngine {
             self.go_program_model = ProgramModel::default();
             self.cached_go_findings.clear();
             self.cached_go_incomplete.clear();
+            self.lost_taint_skipped.remove(&LanguageId::Go);
             self.go_dirty = true;
         }
 
@@ -3782,6 +3797,7 @@ impl WorkspaceEngine {
             self.c_program_model = ProgramModel::default();
             self.cached_c_findings.clear();
             self.cached_c_incomplete.clear();
+            self.lost_taint_skipped.remove(&LanguageId::C);
             self.c_dirty = true;
         }
 
@@ -3803,6 +3819,7 @@ impl WorkspaceEngine {
             self.cpp_program_model = ProgramModel::default();
             self.cached_cpp_findings.clear();
             self.cached_cpp_incomplete.clear();
+            self.lost_taint_skipped.remove(&LanguageId::Cpp);
             self.cpp_dirty = true;
         }
 
@@ -4039,6 +4056,7 @@ impl WorkspaceEngine {
         stats: &mut EngineStats,
     ) {
         let is_cpp = lang == LanguageId::Cpp;
+        self.lost_taint_skipped.remove(&lang);
         let max_file_bytes = self.config.max_file_bytes;
         let file_timeout = self.config.file_timeout;
         let cancel = taint_limits.cancel;
@@ -4357,6 +4375,9 @@ impl WorkspaceEngine {
                 )
             })
             .collect();
+        if outputs.iter().any(|o| o.lost_taint_skipped) {
+            self.lost_taint_skipped.insert(lang);
+        }
         let (findings, incs) =
             collect_interproc_raw_findings(outputs, &rule_meta_by_id, &file_paths_all);
         for site in incs {
@@ -4662,7 +4683,7 @@ impl WorkspaceEngine {
             .map(|(&fid, s)| (fid, s.as_ref()))
             .collect();
 
-        let report = build_scan_report(
+        let mut report = build_scan_report(
             header,
             all_findings,
             vec![all_incomplete, skipped_collector],
@@ -4670,6 +4691,14 @@ impl WorkspaceEngine {
             &text_refs,
             &rule_names,
         );
+        let python_skipped = !(self.config.report_lost_taint || self.config.strict_complete)
+            && self
+                .taint_caches
+                .values()
+                .any(|cache| cache.has_source_and_sink(&self.program_model));
+        report
+            .completeness
+            .note_lost_taint_skipped(python_skipped || !self.lost_taint_skipped.is_empty());
         let exit_code = classify_exit_code(&report, self.config.strict_complete);
 
         let (hits, misses, evictions) = self.artifacts.drain_stats();

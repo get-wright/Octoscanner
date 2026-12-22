@@ -29,7 +29,17 @@ fn write_file(root: &Path, rel: &str, content: &str) {
 }
 
 fn run_json(root: &Path, rules_yaml: &str, threshold: usize, jobs: usize) -> (ExitCode, String) {
-    let out_path = root.join(format!("out_{threshold}_{jobs}.json"));
+    run_json_reporting(root, rules_yaml, threshold, jobs, true)
+}
+
+fn run_json_reporting(
+    root: &Path,
+    rules_yaml: &str,
+    threshold: usize,
+    jobs: usize,
+    report_lost_taint: bool,
+) -> (ExitCode, String) {
+    let out_path = root.join(format!("out_{threshold}_{jobs}_{report_lost_taint}.json"));
     let host = LanguageRegistry::new();
     let compiled = compile_rules(
         &[RuleSource {
@@ -50,6 +60,7 @@ fn run_json(root: &Path, rules_yaml: &str, threshold: usize, jobs: usize) -> (Ex
         include_tests: false,
         verbose_incomplete: false,
         strict_complete: false,
+        report_lost_taint,
         max_file_bytes: 2_097_152,
         max_syntax_depth: 256,
         max_syntax_nodes: 250_000,
@@ -225,6 +236,16 @@ rules:
 
     assert!(
         j_single.contains("UNSUPPORTED_LANGUAGE_CONSTRUCT"),
+        "{j_single}"
+    );
+    assert_eq!(c_two, c_single);
+    assert_eq!(j_two, j_single);
+
+    let (c_single, j_single) = run_json_reporting(&dir, rules, usize::MAX, 1, false);
+    let (c_two, j_two) = run_json_reporting(&dir, rules, 0, 1, false);
+    assert!(
+        j_single.contains("lost_taint_not_checked")
+            && !j_single.contains("UNSUPPORTED_LANGUAGE_CONSTRUCT"),
         "{j_single}"
     );
     assert_eq!(c_two, c_single);

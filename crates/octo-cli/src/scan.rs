@@ -59,6 +59,8 @@ pub struct ScanConfig {
     pub include_tests: bool,
     pub verbose_incomplete: bool,
     pub strict_complete: bool,
+    /// Run the lost-taint pass, as `strict_complete` also does.
+    pub report_lost_taint: bool,
     pub max_file_bytes: u64,
     pub max_syntax_depth: u32,
     pub max_syntax_nodes: u32,
@@ -696,6 +698,7 @@ fn solve_and_materialize_prebound(
             .collect()
     });
 
+    *interproc_acc.lost_taint_skipped |= outputs.iter().any(|o| o.lost_taint_skipped);
     materialize_interproc_findings(
         outputs,
         interproc_acc.all_incomplete,
@@ -1100,6 +1103,7 @@ pub fn run_scan_with_cfg_threshold(
         max_states: config.max_match_states,
     };
     let taint_limits = TaintLimits {
+        find_lost_taint: config.report_lost_taint || config.strict_complete,
         max_cfg_iters: config.max_cfg_iters,
         max_scc_rounds: config.max_scc_rounds,
         max_shape_depth: config.max_shape_depth,
@@ -1693,6 +1697,7 @@ pub fn run_scan_with_cfg_threshold(
         })
         .collect();
 
+    let mut lost_taint_skipped = false;
     let interproc_ctx = InterprocRunCtx {
         pool: &pool,
         taint_limits: &taint_limits,
@@ -1705,6 +1710,7 @@ pub fn run_scan_with_cfg_threshold(
         text_store: &mut text_store,
         all_findings: &mut all_findings,
         all_incomplete: &mut all_incomplete,
+        lost_taint_skipped: &mut lost_taint_skipped,
     };
 
     if has_taint_rules && !worker_result.taint_files.is_empty() {
@@ -1976,7 +1982,7 @@ pub fn run_scan_with_cfg_threshold(
         .map(|(&fid, s)| (fid, s.as_ref()))
         .collect();
 
-    let report = build_scan_report(
+    let mut report = build_scan_report(
         header,
         all_findings,
         vec![all_incomplete, skipped_collector],
@@ -1984,6 +1990,10 @@ pub fn run_scan_with_cfg_threshold(
         &text_refs,
         &rule_names,
     );
+
+    report
+        .completeness
+        .note_lost_taint_skipped(lost_taint_skipped);
 
     let mut rendered = Vec::new();
     let render_res = match config.format {
@@ -2493,6 +2503,8 @@ struct InterprocRunCtx<'a> {
 
 struct InterprocAccum<'a> {
     text_store: &'a mut FxHashMap<FileId, Arc<str>>,
+    /// Set when some rule's lost-taint pass was skipped because it was not asked for.
+    lost_taint_skipped: &'a mut bool,
     all_findings: &'a mut Vec<RawFinding>,
     all_incomplete: &'a mut IncompleteCollector,
 }
@@ -2607,6 +2619,12 @@ fn solve_and_collect_two_pass(
         acc,
     );
 
+    if !ctx.taint_limits.find_lost_taint {
+        *acc.lost_taint_skipped |= endpoints
+            .values()
+            .any(|e| !e.sources.is_empty() && !e.sinks.is_empty());
+        return true;
+    }
     let mut passes: Vec<(RuleId, LostTaintPass<'_>)> = endpoints
         .iter()
         .filter_map(|(&rule_id, e)| {
@@ -2775,6 +2793,7 @@ fn solve_and_collect_interproc_with_all_specs(
             .collect()
     });
 
+    *acc.lost_taint_skipped |= taint_outputs.iter().any(|o| o.lost_taint_skipped);
     let mut needed_files: BTreeSet<FileId> = BTreeSet::new();
     let mut pending_taint_findings: Vec<RawFinding> = Vec::new();
     for tout in taint_outputs {

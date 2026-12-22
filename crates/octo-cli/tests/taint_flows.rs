@@ -54,7 +54,7 @@ impl Scan {
     }
 }
 
-fn scan(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> Scan {
+fn run(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> std::process::Output {
     let dir = TempDir::new();
     let rules_path = dir.0.join("rules.yaml");
     fs::write(&rules_path, rules).unwrap();
@@ -64,13 +64,22 @@ fn scan(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> Scan {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
-        .args(["scan", "--format", "json", "--rules"])
+    Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+        .args(["scan", "--rules"])
         .arg(&rules_path)
         .args(extra)
         .arg(&src)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// What `scan` prints.
+fn render(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> String {
+    String::from_utf8(run(rules, files, extra).stdout).unwrap()
+}
+
+fn scan(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> Scan {
+    let out = run(rules, files, &[&["--format", "json"], extra].concat());
     let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
         panic!(
             "invalid JSON ({e}); stderr: {}",
@@ -572,6 +581,8 @@ impl Scan {
     }
 }
 
+const REPORT: &str = "--report-lost-taint";
+
 fn gap_sites(file: &str, sites: &[&str]) -> BTreeSet<(String, String)> {
     sites
         .iter()
@@ -674,7 +685,7 @@ void elsewhere() {
     for (language, file, code, sites) in cases {
         let files = [(file, code)];
         let rules = taint_rule(language, &["src()"], &[], false);
-        let out = scan(&rules, &files, &[]);
+        let out = scan(&rules, &files, &[REPORT]);
         assert_eq!(out.gaps(&files), gap_sites(file, sites), "{language}");
         assert_eq!(out.code, 0, "{language}: gaps alone keep the exit code");
         let strict = scan(&rules, &files, &["--strict-complete"]);
@@ -701,7 +712,7 @@ def a():
             false,
         ),
         &files,
-        &[],
+        &[REPORT],
     );
     assert_eq!(out.findings(), lines("a.py", &[4]));
     assert_eq!(out.gaps(&files), gap_sites("a.py", &[]));
@@ -712,7 +723,7 @@ def a():
 fn assert_lost_flow(language: &str, file: &str, code: &str, site: &str) {
     let files = [(file, code)];
     let rules = taint_rule(language, &["src()"], &[], false);
-    let out = scan(&rules, &files, &[]);
+    let out = scan(&rules, &files, &[REPORT]);
     assert_eq!(out.findings(), BTreeSet::new(), "{code}");
     assert!(
         out.gaps(&files)
@@ -982,7 +993,7 @@ void c() {
     let out = scan(
         &taint_rule("cpp", &["src()"], &[], false),
         &[("a.cpp", code)],
-        &[],
+        &[REPORT],
     );
     assert_eq!(out.findings(), lines("a.cpp", &[2, 11]));
 }
@@ -1048,7 +1059,7 @@ void elsewhere(void) {
     let out = scan(
         &taint_rule("python, c", &["src()"], &["clean(...)"], false),
         &files,
-        &[],
+        &[REPORT],
     );
     let mut expected = gap_sites(
         "a.py",
@@ -1069,7 +1080,11 @@ def b():
     sink(\", \".join([src()]))
 ";
     let files = [("a.py", code)];
-    let out = scan(&taint_rule("python", &["src()"], &[], false), &files, &[]);
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &files,
+        &[REPORT],
+    );
     assert_eq!(out.findings(), lines("a.py", &[3, 6]));
     assert_eq!(out.gaps(&files), BTreeSet::new());
 }
@@ -1359,4 +1374,85 @@ def hit(n, m):
         out.report["completeness"]["summary"]["degradation"],
         serde_json::json!({})
     );
+}
+
+const NOT_CHECKED: &str = "Note: lost taint was not checked. Pass --report-lost-taint to report \
+                           where tainted data leaves the analyzed code.";
+
+#[test]
+fn lost_taint_is_reported_on_request_and_a_default_scan_says_it_was_not_checked() {
+    let code = "\
+def a():
+    x = src()
+    mystery(x)
+def b():
+    sink(1)
+";
+    let files = [("a.py", code)];
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let note = serde_json::json!({ "flag": "--report-lost-taint" });
+    let gap = serde_json::json!({ "UNSUPPORTED_LANGUAGE_CONSTRUCT": 1 });
+
+    let out = scan(&rules, &files, &[]);
+    assert_eq!(out.code, 0);
+    assert_eq!(out.report["completeness"]["complete"], true);
+    assert_eq!(out.report["completeness"]["lost_taint_not_checked"], note);
+    assert_eq!(
+        out.report["completeness"]["summary"]["precision_gap"],
+        serde_json::json!({})
+    );
+
+    for (flag, code) in [("--report-lost-taint", 0), ("--strict-complete", 3)] {
+        let out = scan(&rules, &files, &[flag]);
+        assert_eq!(out.code, code, "{flag}");
+        assert_eq!(
+            out.report["completeness"]["summary"]["precision_gap"], gap,
+            "{flag}"
+        );
+        assert!(
+            out.report["completeness"]
+                .get("lost_taint_not_checked")
+                .is_none(),
+            "{flag}"
+        );
+    }
+
+    // Said once however many rules needed it, in every format.
+    let two = format!(
+        "{rules}{}",
+        rules
+            .replace("rules:\n", "")
+            .replace("id: flow", "id: flow2")
+    );
+    let text = render(&two, &files, &["--format", "text"]);
+    assert_eq!(text, format!("{NOT_CHECKED}\n"));
+    let sarif: Value = serde_json::from_str(&render(&two, &files, &["--format", "sarif"])).unwrap();
+    let notes: Vec<&Value> = sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["descriptor"]["id"] == "LOST_TAINT_NOT_CHECKED")
+        .collect();
+    assert_eq!(notes.len(), 1, "{sarif}");
+    assert_eq!(notes[0]["level"], "note");
+    assert!(
+        notes[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--report-lost-taint")
+    );
+    assert_eq!(
+        sarif["runs"][0]["invocations"][0]["executionSuccessful"],
+        true
+    );
+
+    // A rule without a sink in the scanned code would not have run the check.
+    let no_sink = [("a.py", "def a():\n    mystery(src())\n")];
+    let out = scan(&rules, &no_sink, &[]);
+    assert!(
+        out.report["completeness"]
+            .get("lost_taint_not_checked")
+            .is_none()
+    );
+    assert_eq!(render(&rules, &no_sink, &["--format", "text"]), "");
 }

@@ -112,8 +112,7 @@ fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["schema_version"], "1.0");
-    // `taint.py` passes tainted values to functions no rule describes: each is a lost call.
-    assert_eq!(report["completeness"]["complete"], false);
+    assert_eq!(report["completeness"]["complete"], true);
     assert_eq!(report["completeness"]["has_degradation"], false);
     assert_eq!(
         report["completeness"]["summary"]["degradation"],
@@ -121,8 +120,22 @@ fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
     );
     assert_eq!(
         report["completeness"]["summary"]["precision_gap"],
+        serde_json::json!({})
+    );
+    // `taint.py` passes tainted values to functions no rule describes: each is a lost call.
+    let reported = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&ref_rules)
+        .args(["--format", "json", "--report-lost-taint"])
+        .arg(&ref_base)
+        .output()
+        .unwrap();
+    let reported: Value = serde_json::from_slice(&reported.stdout).unwrap();
+    assert_eq!(
+        reported["completeness"]["summary"]["precision_gap"],
         serde_json::json!({ "UNSUPPORTED_LANGUAGE_CONSTRUCT": 7 })
     );
+    assert_eq!(reported["findings"], report["findings"]);
 
     let actual: BTreeSet<(String, String, u32, u32)> = report["findings"]
         .as_array()
