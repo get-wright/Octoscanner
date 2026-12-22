@@ -293,6 +293,12 @@ pub(crate) fn align<'a>(
         AstNodeKind::FormatString => Shape::Steps(vec![ordered(pk, sk, Gap::Segments)]),
         AstNodeKind::Container => align_container(pattern, pat_id, sk),
         AstNodeKind::ClassDef => align_class(pattern, pk, source, sk),
+        AstNodeKind::Import if pattern.language == LanguageId::Python => {
+            align_python_import(pattern, pat_id, source, src_id)
+        }
+        AstNodeKind::Import if pattern.language == LanguageId::Go => {
+            align_go_import(pattern, pat_id, source, src_id)
+        }
         AstNodeKind::Try if pattern.language == LanguageId::Cpp => align_try(pk, sk),
         AstNodeKind::Except if pattern.language == LanguageId::Cpp => align_catch(pattern, pk, sk),
         AstNodeKind::Parameter if is_c_like(pattern.language) => {
@@ -435,6 +441,8 @@ pub(crate) fn metavariable_target(source: &NormalizedAst, src_id: AstNodeId) -> 
     match (source.node(src_id).kind, source.child_ids(src_id)) {
         // `$X` stands for a value, never for a `name=value` argument.
         (AstNodeKind::KeywordArg, _) => None,
+        // Nor for the `*` of `from m import *`.
+        (AstNodeKind::Import, _) if source.node_text(src_id) == "*" => None,
         // Never the statement wrapper when there is an expression inside.
         (AstNodeKind::ExprStmt, [only]) => Some(*only),
         _ => Some(src_id),
@@ -536,4 +544,118 @@ fn pairwise<'a>(pk: &[AstNodeId], sk: &[AstNodeId]) -> Shape<'a> {
         return Shape::Mismatch;
     }
     Shape::Steps(pk.iter().zip(sk).map(|(&p, &s)| Step::Node(p, s)).collect())
+}
+
+/// Whether an `Import` node is a `from M import N` statement.
+pub(crate) fn is_from_import(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language == LanguageId::Python
+        && ast.node(id).kind == AstNodeKind::Import
+        && starts_with_keyword(ast.node_text(id), "from")
+}
+
+fn starts_with_keyword(text: &str, keyword: &str) -> bool {
+    text.strip_prefix(keyword)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+/// `name as alias`, as opposed to a dotted name.
+fn is_aliased(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    matches!(ast.child_ids(id), [name, _] if ast.node(*name).kind == AstNodeKind::Import)
+}
+
+/// Each rule entry takes one entry of the statement, which may import more. A rule entry
+/// without `as` ignores an alias in the code.
+fn align_python_import<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    let pk = pattern.child_ids(pat_id);
+    let sk = source.child_ids(src_id);
+    let text = pattern.node_text(pat_id);
+    let from = starts_with_keyword(text, "from");
+    if from || starts_with_keyword(text, "import") {
+        if !starts_with_keyword(
+            source.node_text(src_id),
+            if from { "from" } else { "import" },
+        ) {
+            return Shape::Mismatch;
+        }
+        let mut steps = Vec::new();
+        let (mut entries, mut sources) = (pk, sk);
+        if from {
+            let (Some((&module, names)), Some((&src_module, src_names))) =
+                (pk.split_first(), sk.split_first())
+            else {
+                return Shape::Exact;
+            };
+            steps.push(Step::Node(module, src_module));
+            (entries, sources) = (names, src_names);
+        }
+        steps.push(Step::List {
+            keyed: entries.to_vec(),
+            ordered: Cow::Borrowed(&[]),
+            sources: Cow::Borrowed(sources),
+            gap: Gap::Arguments,
+            open: true,
+        });
+        return Shape::Steps(steps);
+    }
+    if is_aliased(pattern, pat_id) {
+        return Shape::Exact;
+    }
+    let name = match sk {
+        [name, _] if is_aliased(source, src_id) => *name,
+        _ => src_id,
+    };
+    match pk {
+        // A lone metavariable stands for the whole dotted name.
+        [hole] if is_metavariable_hole(pattern, *hole) => {
+            let target = match source.child_ids(name) {
+                [only] => *only,
+                _ => name,
+            };
+            Shape::Steps(vec![Step::Node(*hole, target)])
+        }
+        _ => pairwise(pk, source.child_ids(name)),
+    }
+}
+
+/// The `import_spec` nodes of a Go import declaration, grouped or not.
+fn go_import_specs(ast: &NormalizedAst, declaration: AstNodeId) -> &[AstNodeId] {
+    let children = ast.child_ids(declaration);
+    match children {
+        [group] if ast.node_text(*group).starts_with('(') => ast.child_ids(*group),
+        _ => children,
+    }
+}
+
+/// A rule importing one package matches a declaration that lists it among others, under any
+/// name unless the rule gives one.
+fn align_go_import<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    if starts_with_keyword(pattern.node_text(pat_id), "import") {
+        let [spec] = go_import_specs(pattern, pat_id) else {
+            return Shape::Exact;
+        };
+        if !starts_with_keyword(source.node_text(src_id), "import") {
+            return Shape::Mismatch;
+        }
+        return Shape::Steps(vec![Step::List {
+            keyed: vec![*spec],
+            ordered: Cow::Borrowed(&[]),
+            sources: Cow::Borrowed(go_import_specs(source, src_id)),
+            gap: Gap::Arguments,
+            open: true,
+        }]);
+    }
+    match (pattern.child_ids(pat_id), source.child_ids(src_id)) {
+        ([path], [.., src_path]) => Shape::Steps(vec![Step::Node(*path, *src_path)]),
+        _ => Shape::Exact,
+    }
 }

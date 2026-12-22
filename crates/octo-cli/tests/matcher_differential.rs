@@ -779,3 +779,93 @@ fn cpp_catch_ellipsis_matches_any_handler() {
         assert_lines(cpp, &format!("pattern: '{pattern}'"), src, expected);
     }
 }
+
+/// Semgrep also equates `import a.b` with `from a import b` and lets `import a` match submodules.
+/// That is import-name normalization, which this scanner does not do, so only the lines that
+/// name the module the same way are expected here.
+#[test]
+fn imports_match_aliased_and_multi_name_statements() {
+    let py = LanguageId::Python;
+    let src = r#"import a
+import a as z
+import a.b
+import a.b as c
+from a import b
+from a import b as c
+import x, a
+from a.b import c
+from a import b, d
+import a.bb
+import aa.b
+from a import (d,
+    b)
+def f():
+    import a.b
+from . import b
+from .a import b
+from a import *
+"#;
+    for (pattern, expected) in [
+        ("import a", &[1, 2, 7][..]),
+        ("import a.b", &[3, 4, 15]),
+        ("import $X", &[1, 2, 3, 4, 7, 10, 11, 15]),
+        ("import a as z", &[2]),
+        ("import $X as $Y", &[2, 4]),
+        ("import a.b as c", &[4]),
+        ("import x, a", &[7]),
+        ("from a import b", &[5, 6, 9, 12]),
+        ("from a import b as c", &[6]),
+        ("from a import $X", &[5, 6, 9, 12]),
+        ("from $M import b", &[5, 6, 9, 12, 16, 17]),
+        ("from a import d, b", &[9, 12]),
+    ] {
+        assert_lines(py, &format!("pattern: {pattern}"), src, expected);
+    }
+    // `import a, b` and `from a import b` have the same children and must not be conflated.
+    assert_lines(
+        py,
+        "pattern-either:\n- pattern: import a, b\n- pattern: from c import d",
+        "from a import b\nimport c, d\nimport a, b\nfrom c import d\n",
+        &[3, 4],
+    );
+    assert_lines(
+        py,
+        "patterns:\n- pattern-inside: |\n    import $M\n    ...\n- pattern: $M.f()",
+        "import a as z\nimport b\nb.f()\n",
+        &[3],
+    );
+}
+
+#[test]
+fn go_imports_match_inside_grouped_declarations() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+import "os"
+
+import (
+	"crypto/md5"
+	"fmt"
+	x "io"
+	_ "net/http/pprof"
+)
+"#;
+    for (pattern, expected) in [
+        (r#"import "os""#, &[3][..]),
+        (r#"import "crypto/md5""#, &[5]),
+        (r#"import "io""#, &[5]),
+        (r#"import x "io""#, &[5]),
+        (r#"import y "io""#, &[]),
+        (r#"import $N "io""#, &[5]),
+        (r#"import _ "net/http/pprof""#, &[5]),
+        (r#"import "$P""#, &[3, 5]),
+    ] {
+        assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
+    }
+    assert_lines(
+        go,
+        "patterns:\n- pattern-inside: |\n    import \"crypto/md5\"\n    ...\n- pattern: md5.New()",
+        "package m\n\nimport (\n\t\"crypto/md5\"\n\t\"fmt\"\n)\n\nfunc f() {\n\tmd5.New()\n}\n",
+        &[9],
+    );
+}

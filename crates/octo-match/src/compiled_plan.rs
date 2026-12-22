@@ -2,7 +2,7 @@ use crate::compiler::{
     CompiledFormula, CompiledRule, CompiledRuleMeta, CompiledTaintClause,
     collect_raw_indirect_sink_hints,
 };
-use crate::semantics::{Gap, content_wildcard, is_fstring_wildcard, is_gap};
+use crate::semantics::{Gap, content_wildcard, is_from_import, is_fstring_wildcard, is_gap};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
     NormalizedAst, ParsedPattern, PatternHoleKind, TaintClauseKind,
@@ -957,7 +957,7 @@ fn canonicalize_node(
     ) {
         Some(pat.ast.op_text(node_id).to_string())
     } else {
-        None
+        is_from_import(&pat.ast, node_id).then(|| "from".to_string())
     };
 
     let cid = cnodes.len() as u32;
