@@ -2060,3 +2060,39 @@ fn cancelled_revision_keeps_the_last_report_and_is_redone() {
         &[],
     );
 }
+
+#[test]
+fn a_new_module_that_changes_import_resolution_matches_cold_scan() {
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("sub/d.py", "from a import h\n\ndef g():\n    h(src())\n"),
+        ("sub/deep/a.py", "def other():\n    pass\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    for (label, content, findings) in [
+        ("module appears", Some("def h(x):\n    sink(x)\n"), 1),
+        ("module changes", Some("def h(x):\n    pass\n"), 0),
+        ("and back", Some("def h(x):\n    sink(x)\n"), 1),
+        ("module goes", None, 0),
+    ] {
+        match content {
+            Some(content) => adapter.write("a.py", content),
+            None => adapter.delete("a.py"),
+        }
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            SRC_SINK_RULES,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
+    }
+}

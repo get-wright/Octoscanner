@@ -1000,7 +1000,7 @@ pub fn build_c_program_model_from_summaries(
     probe: &mut dyn PathExistenceProbe,
 ) -> ProgramModel {
     let mut sorted: Vec<&CFileIndexSummary> = summaries.iter().collect();
-    sorted.sort_unstable_by_key(|s| s.file_id);
+    sorted.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let mut probed_missing_paths = config.probed_missing_paths.clone();
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
