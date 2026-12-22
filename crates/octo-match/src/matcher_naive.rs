@@ -3,7 +3,7 @@ use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
     is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
-    metavariable_target, string_content_matches,
+    metavariable_target, statement_alternatives, string_content_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -742,7 +742,11 @@ impl<'a> RuleMatcher<'a> {
         };
         let stmt_end = self.ast.node(stmt_id).span.end;
         let mut out = Vec::new();
-        for next_env in self.match_node(pat, first_p, stmt_id, env) {
+        let mut envs = self.match_node(pat, first_p, stmt_id, env);
+        for (p, s) in statement_alternatives(&pat.ast, first_p, self.ast, stmt_id) {
+            envs.extend(self.match_node(pat, p, s, env));
+        }
+        for next_env in envs {
             out.extend(self.match_stmt_sequence(
                 pat,
                 rest_p,

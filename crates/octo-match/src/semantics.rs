@@ -948,3 +948,73 @@ pub(crate) fn keywords_allow(
 ) -> bool {
     !is_async(pattern, pat_id) || is_async(source, src_id)
 }
+
+/// What else a rule statement may match when it is not the whole source statement, as
+/// `(pattern, source)` pairs.
+///
+/// A bare expression such as `sink($X)` matches inside the value of a simple statement:
+/// `r = sink(a)`, `return f(sink(a))`. In C and C++ an assignment also matches the
+/// initializer of a declaration.
+pub(crate) fn statement_alternatives(
+    pattern: &NormalizedAst,
+    pat_stmt: AstNodeId,
+    source: &NormalizedAst,
+    src_stmt: AstNodeId,
+) -> Vec<(AstNodeId, AstNodeId)> {
+    let node = pattern.node(pat_stmt);
+    match (node.kind, pattern.child_ids(pat_stmt)) {
+        (AstNodeKind::ExprStmt, [wanted])
+            if !matches!(pattern.node(*wanted).kind, AstNodeKind::Hole { .. }) =>
+        {
+            let kind = pattern.node(*wanted).kind;
+            let is_call = |k| matches!(k, AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast);
+            let mut pending = statement_values(source, src_stmt);
+            let mut out = Vec::new();
+            while let Some(id) = pending.pop() {
+                let found = source.node(id).kind;
+                if matches!(
+                    found,
+                    AstNodeKind::Lambda
+                        | AstNodeKind::Comprehension
+                        | AstNodeKind::Conditional
+                        | AstNodeKind::Block
+                ) {
+                    continue;
+                }
+                if found == kind || (is_call(found) && is_call(kind)) {
+                    out.push((*wanted, id));
+                }
+                pending.extend_from_slice(source.child_ids(id));
+            }
+            out
+        }
+        (AstNodeKind::Assign, _)
+            if is_c_like(pattern.language)
+                && source.node(src_stmt).kind == AstNodeKind::Declaration =>
+        {
+            source
+                .child_ids(src_stmt)
+                .iter()
+                .filter(|&&c| source.node(c).kind == AstNodeKind::Assign)
+                .map(|&c| (pat_stmt, c))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The expressions a simple statement evaluates for their value.
+fn statement_values(source: &NormalizedAst, stmt: AstNodeId) -> Vec<AstNodeId> {
+    let children = source.child_ids(stmt);
+    let assigned = |id: AstNodeId| source.child_ids(id).last().copied();
+    match source.node(stmt).kind {
+        AstNodeKind::ExprStmt | AstNodeKind::Return | AstNodeKind::Yield => children.to_vec(),
+        AstNodeKind::Assign | AstNodeKind::AugAssign => assigned(stmt).into_iter().collect(),
+        AstNodeKind::Declaration => children
+            .iter()
+            .filter(|&&c| source.node(c).kind == AstNodeKind::Assign)
+            .filter_map(|&c| assigned(c))
+            .collect(),
+        _ => Vec::new(),
+    }
+}

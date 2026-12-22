@@ -8,7 +8,7 @@ use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
     is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
-    metavariable_target, string_content_matches,
+    metavariable_target, statement_alternatives, string_content_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -1376,7 +1376,7 @@ impl<'a> OptRuleMatcher<'a> {
         }
         let stmt_id = src_stmts[s_pos];
         let stmt_end = self.ast.node(stmt_id).span.end;
-        self.match_node(pat, first_p, stmt_id, &mut |this| {
+        let mut next = |this: &mut Self| {
             if !this.aborted() {
                 this.match_stmt_sequence(
                     pat,
@@ -1391,7 +1391,11 @@ impl<'a> OptRuleMatcher<'a> {
                     cont,
                 );
             }
-        });
+        };
+        self.match_node(pat, first_p, stmt_id, &mut next);
+        for (p, s) in statement_alternatives(&pat.ast, first_p, self.ast, stmt_id) {
+            self.match_node(pat, p, s, &mut next);
+        }
     }
 
     /// Collects descendant `Block` nodes strictly inside `root_stmt` (never escaping upward).

@@ -1098,3 +1098,83 @@ fn raise_patterns_without_from_match_chained_raises() {
     assert_lines(py, "pattern: raise ...", src, &[2, 3, 4, 5]);
     assert_lines(py, "pattern: raise", src, &[6]);
 }
+
+#[test]
+fn statement_patterns_match_inside_the_value_of_a_simple_statement() {
+    let py = LanguageId::Python;
+    let bodies = [
+        "sink(1); y = 1",           // line 3
+        "x = foo(a, k=sink(1))",    // 6
+        "x = [sink(1)]",            // 9
+        "x = lambda: sink(1)",      // 12
+        "x = [sink(i) for i in y]", // 15
+        "x[sink(1)] = 2",           // 18
+        "x = 1 if sink(1) else 2",  // 21
+        "return foo(sink(1))",      // 24
+        "yield sink(1)",            // 27
+        "assert sink(1)",           // 30
+        "x: int = sink(1)",         // 33
+        "x += sink(1)",             // 36
+        "x = y = sink(1)",          // 39
+        "not sink(1)",              // 42
+        "if sink(1): pass",         // 45
+    ];
+    let src: String = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, body)| format!("def f{i}():\n    a = g()\n    {body}\n"))
+        .collect();
+    assert_lines(
+        py,
+        "pattern: |\n  a = g()\n  ...\n  sink($X)",
+        &src,
+        &[2, 5, 8, 23, 26, 32, 35, 38, 41],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  def $F():\n    ...\n    sink($X)",
+        "def a():\n    x = sink(1)\ndef b():\n    return sink(1)\ndef d():\n    if sink(1):\n        pass\ndef e():\n    for i in sink(1):\n        pass\n",
+        &[1, 3],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  $X = g()\n  ...\n  return sink($X)",
+        "def f():\n    a = g()\n    return sink(a)\n",
+        &[2],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  sink($X)\n  ...",
+        "def f():\n    r = sink(a)\n",
+        &[2],
+    );
+
+    let c = "void a(void) {\n    int x = g();\n    sink(x);\n}\nint b(void) {\n    int x = g();\n    return sink(x);\n}\nvoid c(void) {\n    int x = g();\n    int r = sink(x);\n}\nvoid d(void) {\n    int x = g();\n    r = sink(x);\n}\nvoid e(void) {\n    int x = g();\n    if (sink(x)) {}\n}\nvoid f(void) {\n    int x = g();\n    foo(1, sink(x));\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_lines(
+            lang,
+            "pattern: |\n  $T $X = g();\n  ...\n  sink($X);",
+            c,
+            &[2, 6, 10, 14, 22],
+        );
+        assert_lines(
+            lang,
+            "pattern: |\n  $T $X = g();\n  ...\n  $R = sink($X);",
+            c,
+            &[10, 14],
+        );
+        assert_lines(
+            lang,
+            "pattern: |\n  $R = sink($X);\n  ...\n  use($R);",
+            "void h(void) {\n    int r = sink(x);\n    use(r);\n}\n",
+            &[2],
+        );
+    }
+    let go = "package m\n\nfunc a() {\n\tx := g()\n\tr := sink(x)\n}\nfunc b() {\n\tx := g()\n\tvar r = sink(x)\n}\nfunc c() {\n\tx := g()\n\tdefer sink(x)\n}\n";
+    assert_lines(
+        LanguageId::Go,
+        "pattern: |\n  $X := g()\n  ...\n  sink($X)",
+        go,
+        &[4, 8],
+    );
+}
