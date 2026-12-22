@@ -59,8 +59,7 @@
           "anchor": "return os.system(command)",
           "focus": "os.system(command)"
         }
-      ],
-      "allow_degradation": false
+      ]
     },
     {
       "id": "go-test-bench-track1-unsafe",
@@ -69,8 +68,7 @@
       "rules": "tests/differential/rules/track1_community/unsafe.yaml",
       "target": "tests/differential/targets/go-test-bench",
       "expect_parity_3way": true,
-      "expected_findings": [],
-      "allow_degradation": false
+      "expected_findings": []
     },
     {
       "id": "castle-c250-track1-info-leak",
@@ -97,8 +95,7 @@
           "focus": "printf(argv[1])",
           "reason": "Syntactic match on semantic-guard-protected safe file (isValidText) under structural rule."
         }
-      ],
-      "allow_degradation": false
+      ]
     },
     {
       "id": "castle-c250-track1-string-copy",
@@ -162,8 +159,7 @@
           "anchor": "strcpy(OSusername,user)",
           "focus": "strcpy(OSusername,user)"
         }
-      ],
-      "allow_degradation": false
+      ]
     },
     {
       "id": "juliet-track1-string-copy",
@@ -203,6 +199,18 @@
           "file": "testcases/CWE134_Uncontrolled_Format_String/s01/CWE134_Uncontrolled_Format_String__char_connect_socket_fprintf_01.c",
           "anchor": "strcpy(data, \"fixedstringtest\")",
           "focus": "strcpy(data, \"fixedstringtest\")"
+        }
+      ],
+      "expected_degradation": [
+        {
+          "code": "SYNTAX_PARSE_ERROR",
+          "file": "testcasesupport/std_testcase.h",
+          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
+        },
+        {
+          "code": "SYNTAX_PARSE_ERROR",
+          "file": "testcasesupport/std_testcase_io.h",
+          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
         }
       ]
     },
@@ -324,8 +332,7 @@
         "sqli/dao/review.py",
         "sqli/dao/mark.py"
       ],
-      "exact_octo_count": 1,
-      "allow_degradation": false
+      "exact_octo_count": 1
     },
     {
       "id": "vulnpy-incomplete-probe",
@@ -339,8 +346,7 @@
           "code": "DYNAMIC_DISPATCH_OR_REFLECTION",
           "file_suffix": "src/vulnpy/flask/blueprint.py"
         }
-      ],
-      "allow_degradation": false
+      ]
     },
     {
       "id": "dvg-track2",
@@ -357,8 +363,7 @@
           "focus": "filePath"
         }
       ],
-      "forbidden_files": [],
-      "allow_degradation": false
+      "forbidden_files": []
     },
     {
       "id": "go-test-bench-track2",
@@ -433,8 +438,7 @@
           "code": "DYNAMIC_DISPATCH_OR_REFLECTION",
           "file_suffix": "pkg/servestd/servestd.go"
         }
-      ],
-      "allow_degradation": false
+      ]
     },
     {
       "id": "crapi-community-safe-sql",
@@ -445,8 +449,7 @@
       "exact_octo_count": 0,
       "forbidden_files": [
         "api/models/user.go"
-      ],
-      "allow_degradation": false
+      ]
     },
     {
       "id": "crapi-vendor-exclusion-probe",
@@ -460,8 +463,7 @@
       "required_skipped_scope": {
         "EXCLUDED_BY_IGNORE_OR_VENDOR": 2
       },
-      "note": "Scans the real crapi-community root across all 3 engines; octoscanner excludes vendor/ by default and records skipped_scope.EXCLUDED_BY_IGNORE_OR_VENDOR (2 vendor files) with 0 findings inside vendor/.",
-      "allow_degradation": false
+      "note": "Scans the real crapi-community root across all 3 engines; octoscanner excludes vendor/ by default and records skipped_scope.EXCLUDED_BY_IGNORE_OR_VENDOR (2 vendor files) with 0 findings inside vendor/."
     },
     {
       "id": "go-xfile-build-constraints-linux",
@@ -479,8 +481,7 @@
         }
       ],
       "forbidden_files": ["exec_windows.go"],
-      "exact_octo_count": 1,
-      "allow_degradation": false
+      "exact_octo_count": 1
     },
     {
       "id": "go-xfile-build-constraints-windows",
@@ -490,8 +491,7 @@
       "target": "tests/differential/targets/go_cross_file_fixtures/build_constraints",
       "octo_extra_args": ["--goos", "windows"],
       "exact_octo_count": 0,
-      "forbidden_files": ["exec_linux.go"],
-      "allow_degradation": false
+      "forbidden_files": ["exec_linux.go"]
     },
     {
       "id": "go-xfile-interface-dispatch",
@@ -508,8 +508,7 @@
         }
       ],
       "forbidden_files": ["mem_store.go"],
-      "exact_octo_count": 1,
-      "allow_degradation": false
+      "exact_octo_count": 1
     },
     {
       "id": "go-xfile-embedded-method",
@@ -525,8 +524,7 @@
           "focus": "path"
         }
       ],
-      "exact_octo_count": 1,
-      "allow_degradation": false
+      "exact_octo_count": 1
     },
     {
       "id": "go-xfile-pointer-and-goroutine",
@@ -542,8 +540,7 @@
           "focus": "cmd"
         }
       ],
-      "exact_octo_count": 1,
-      "allow_degradation": false
+      "exact_octo_count": 1
     },
     {
       "id": "castle-c250-track1-scanf",
@@ -577,8 +574,7 @@
           "anchor": "scanf(\"%9d\", &length)",
           "focus": "scanf(\"%9d\", &length)"
         }
-      ],
-      "allow_degradation": false
+      ]
     },
     {
       "id": "castle-c250-track2",
@@ -699,7 +695,97 @@
         "CASTLE-787-9.c",
         "CASTLE-787-10.c"
       ],
-      "allow_degradation": false
+      "documented_octo_extra": [
+        {
+          "rule": "octo-t2-c-format-string",
+          "file": "CASTLE-134-2.c",
+          "anchor": "printf(buffer);",
+          "focus": "buffer",
+          "reason": "True positive: a line read from stdin with fgets is the printf format string."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-2.c",
+          "anchor": "system(cmd);",
+          "focus": "cmd",
+          "reason": "True positive: argv[1] is appended to the command unfiltered."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-4.c",
+          "anchor": "system(command);",
+          "focus": "command",
+          "reason": "True positive: the fgets line is formatted into the shell command unchecked."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-6.c",
+          "anchor": "if(system(sys) < 0)",
+          "focus_after": "m(",
+          "focus": "sys",
+          "reason": "True positive: the check only sets `valid`, which nothing reads, before system()."
+        }
+      ],
+      "known_false_positives": [
+        {
+          "rule": "octo-t2-c-path-traversal",
+          "file": "CASTLE-22-10.c",
+          "anchor": "FILE *file = fopen(file_name_buffer, \"r\");",
+          "focus": "file_name_buffer",
+          "reason": "False positive: `argv[1][0] = '\\0'` empties the argument before it is used; the write is not modeled."
+        },
+        {
+          "rule": "octo-t2-c-path-traversal",
+          "file": "CASTLE-22-7.c",
+          "anchor": "FILE *file = fopen(full_path, \"r\");",
+          "focus": "full_path",
+          "reason": "False positive: is_valid_path() keeps the resolved path under the base directory (guard predicate, ADR 0002). The prefix test has no trailing separator, so a sibling named like /var/www/html-x would still pass."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-22-8.c",
+          "anchor": "int result = system(command);",
+          "focus": "command",
+          "reason": "False positive: isValidPath() rejects every path containing '/', so system() is unreachable."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-22-9.c",
+          "anchor": "int result = system(command);",
+          "focus": "command",
+          "reason": "False positive: argv[2] is alphanumeric and the path must resolve under the web root (guard predicates, ADR 0002). A file already there with shell metacharacters in its name would still be interpreted."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-10.c",
+          "anchor": "if (system(sys) < 0)",
+          "focus_after": "m(",
+          "focus": "sys",
+          "reason": "False positive: cleanup() keeps only alphanumerics, '/', '_' and '.' in place; the filter is not modeled."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-7.c",
+          "anchor": "system(command);",
+          "focus": "command",
+          "reason": "False positive: only an int reaches the command (isValidNumber, atoi, %d); atoi is not treated as removing taint."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-8.c",
+          "anchor": "if (system(sys) < 0)",
+          "focus_after": "m(",
+          "focus": "sys",
+          "reason": "False positive: the character check returns on the first '/' of the constant prefix, so system() is unreachable."
+        },
+        {
+          "rule": "octo-t2-c-cmdi",
+          "file": "CASTLE-78-9.c",
+          "anchor": "if (system(buf) < 0)",
+          "focus": "buf",
+          "reason": "False positive: check() returns unless every character is alphanumeric (guard predicate, ADR 0002)."
+        }
+      ]
     },
     {
       "id": "juliet-track1-gets",
@@ -714,6 +800,18 @@
           "file": "testcases/CWE242_Use_of_Inherently_Dangerous_Function/CWE242_Use_of_Inherently_Dangerous_Function__basic_01.c",
           "anchor": "result = gets(dest);",
           "focus": "gets(dest)"
+        }
+      ],
+      "expected_degradation": [
+        {
+          "code": "SYNTAX_PARSE_ERROR",
+          "file": "testcasesupport/std_testcase.h",
+          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
+        },
+        {
+          "code": "SYNTAX_PARSE_ERROR",
+          "file": "testcasesupport/std_testcase_io.h",
+          "reason": "Known limitation, not correct output: the closing brace of `extern \"C\"` sits in its own `#ifdef __cplusplus`, which the unpreprocessed view parses as a syntax error."
         }
       ]
     },
@@ -798,7 +896,15 @@
           "file_suffix": "CWE23_Relative_Path_Traversal__char_connect_socket_fopen_83_bad.cpp"
         }
       ],
-      "allow_degradation": false
+      "known_false_positives": [
+        {
+          "rule": "octo-t2-cpp-format-string",
+          "file": "testcases/CWE134_Uncontrolled_Format_String/s01/CWE134_Uncontrolled_Format_String__char_connect_socket_fprintf_82_goodG2B.cpp",
+          "anchor": "fprintf(stdout, data);",
+          "focus": "data",
+          "reason": "False positive: goodG2B::action only ever receives the constant \"fixedstringtest\"; the received data goes to the bad and goodB2G objects, but a virtual call through the base class is resolved to every override."
+        }
+      ]
     },
     {
       "id": "exploit-me-track2",
@@ -831,7 +937,113 @@
           "focus": "buffer"
         }
       ],
-      "allow_degradation": false
+      "documented_octo_extra": [
+        {
+          "rule": "octo-t2-cpp-cmdi",
+          "file": "src/exploit.cpp",
+          "anchor": "    }\n\n    system(buffer); //Let's run something other than man, shall we ?",
+          "focus": "buffer",
+          "reason": "True positive: the path guard only tests a prefix, so `dir1/dir2;sh` reaches the shell."
+        },
+        {
+          "rule": "octo-t2-cpp-format-string",
+          "file": "src/exploit.cpp",
+          "anchor": "printf(Password);",
+          "focus": "Password",
+          "reason": "True positive: a line read from stdin with fgets is the printf format string."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    int flag=0;\n    strcpy(tmp,arg);",
+          "focus": "arg",
+          "reason": "True positive: argv[2] is copied into a 64-byte stack buffer unchecked."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "strcpy(chunk->data, text);",
+          "focus": "text",
+          "reason": "True positive: argv[2] is copied into a 48-byte heap field unchecked."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    \n    strcpy(tmp,arg);",
+          "focus": "arg",
+          "reason": "True positive: argv[2] is copied into a 64-byte stack buffer unchecked."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    }\n    strcpy(buffer,arg);",
+          "focus": "arg",
+          "reason": "True positive: the length check allows 256 bytes, so the terminator overflows the 256-byte buffer."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    int i;\n    strcpy(buffer, username);",
+          "focus": "username",
+          "reason": "True positive: argv[2] is copied into an 8-byte buffer unchecked (32-bit branch)."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    }\n\n    strcpy(buffer, password);",
+          "focus": "password",
+          "reason": "True positive: argv[3] is copied into an 8-byte buffer unchecked (32-bit branch)."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    char admin_user[]=\"admin\";\n    strcpy(buffer, username);",
+          "focus": "username",
+          "reason": "True positive: argv[2] is copied into an 8-byte buffer unchecked (64-bit branch)."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    char admin_pass[]=\"funny\";    \n    strcpy(buffer, password);",
+          "focus": "password",
+          "reason": "True positive: argv[3] is copied into an 8-byte buffer unchecked (64-bit branch)."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "strcpy(second,arg);",
+          "focus": "arg",
+          "reason": "True positive: argv[2] is copied into a 32-byte stack buffer unchecked."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "    char buffer[32]={0};\n    strcpy(buffer,arg);",
+          "focus": "arg",
+          "reason": "True positive: argv[2] is copied into a 32-byte stack buffer unchecked."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "strcpy(chunks[0].data,arg);",
+          "focus": "arg",
+          "reason": "True positive: argv[2] is copied into a 16-byte chunk field unchecked."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "memcpy(packet.payload,data,length);",
+          "focus": "data",
+          "reason": "True positive: argv[2] is copied into an 8-byte field with a length it also controls."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "strcpy(b->data,arg);",
+          "focus": "arg",
+          "reason": "True positive: argv[2] is copied into a 16-byte chunk field unchecked."
+        }
+      ]
     }
   ]
 }

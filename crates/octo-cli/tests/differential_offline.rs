@@ -83,3 +83,61 @@ fn offline_differential_manifest_rules_and_buckets_pass() {
         "offline differential harness failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+/// A finding or degradation that `expectations.json` does not list must fail the harness, on
+/// scans that expect no parity with the reference engines too.
+#[test]
+fn unlisted_findings_and_degradation_fail_the_offline_harness() {
+    let root = repo_root();
+    let text = fs::read_to_string(root.join("tests/differential/expectations.json"))
+        .expect("read expectations.json");
+    let mut expectations: Value = serde_json::from_str(&text).expect("parse expectations.json");
+    let scan = |expectations: &mut Value, id: &str, key: &str| -> Vec<Value> {
+        let scans = expectations["scans"].as_array_mut().expect("scans");
+        let scan = scans.iter_mut().find(|s| s["id"] == id).expect(id);
+        let removed = scan.as_object_mut().expect(id).remove(key);
+        removed
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_else(|| panic!("{id} lists no {key}"))
+    };
+    scan(
+        &mut expectations,
+        "exploit-me-track2",
+        "documented_octo_extra",
+    );
+    scan(
+        &mut expectations,
+        "juliet-track1-gets",
+        "expected_degradation",
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "octoscanner_unlisted_{}_expectations.json",
+        std::process::id()
+    ));
+    fs::write(&path, expectations.to_string()).expect("write expectations copy");
+    let out = Command::new("python3")
+        .current_dir(&root)
+        .args([
+            "scripts/run_three_way_differential.py",
+            "--octoscanner-only",
+            "--octoscanner-bin",
+            bin_path(),
+            "--expectations",
+        ])
+        .arg(&path)
+        .output()
+        .expect("run scripts/run_three_way_differential.py --octoscanner-only");
+    let _ = fs::remove_file(&path);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("[exploit-me-track2] unlisted extra findings"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[juliet-track1-gets] unlisted analysis degradation"),
+        "{stderr}"
+    );
+}
