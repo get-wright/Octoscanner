@@ -235,7 +235,7 @@ fn direct_call_spec_matches(
                 return false;
             };
             let arg_span = ast_span_of(Some(a), arg.origin_ast, arg.origin.range);
-            if a.slice(arg_span).trim() != expected {
+            if !octo_core::literal_matches(a.language, expected, a.slice(arg_span)) {
                 return false;
             }
         }

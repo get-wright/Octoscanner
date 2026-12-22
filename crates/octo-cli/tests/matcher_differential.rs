@@ -335,3 +335,900 @@ fn differential_keyword_trie_overflow_over_64_keywords() {
     let src = "big_kw(1, kw_0=True, kw_63=True, kw_64=True, kw_69=True)\n";
     assert_full_parity("many_kws", &rules, src, FileId(0));
 }
+
+/// Runs one search rule through both matchers and checks the start lines of its findings.
+/// Every expected list is what Semgrep 1.178.0 reports for the same rule and source.
+fn assert_lines(language: LanguageId, formula: &str, source: &str, expected: &[u32]) {
+    let formula: String = formula.lines().map(|l| format!("    {l}\n")).collect();
+    let yaml = format!(
+        "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n{formula}"
+    );
+    let rules = compile_yaml("semantics.yaml", &yaml);
+    let lowered = parse_and_lower_file(FileId(0), language, Arc::<str>::from(source));
+    let limits = MatchLimits::default();
+    let lines = |findings: &[StructuralMatch]| -> Vec<u32> {
+        let set: BTreeSet<u32> = findings
+            .iter()
+            .map(|f| source[..f.span.start as usize].matches('\n').count() as u32 + 1)
+            .collect();
+        set.into_iter().collect()
+    };
+    let opt = match_file(&rules, &lowered.ast, FileId(0), &limits);
+    let naive = match_file_naive(&rules, &lowered.ast, FileId(0), &limits);
+    assert_eq!(
+        lines(&opt.findings),
+        expected,
+        "optimized: {yaml}\n{source}"
+    );
+    assert_eq!(lines(&naive.findings), expected, "naive: {yaml}\n{source}");
+}
+
+#[test]
+fn python_string_literals_ignore_quote_style_and_prefix() {
+    let src = r#"f("a")
+f('a')
+f(r"a")
+f(b"a")
+f(f"a")
+f("""a""")
+f('''a''')
+f(x)
+f("a" "b")
+f(f"a{x}")
+f(1)
+f("")
+f("ab")
+f('a\'b')
+f("a'b")
+"#;
+    let py = LanguageId::Python;
+    assert_lines(
+        py,
+        r#"pattern: f("...")"#,
+        src,
+        &[1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15],
+    );
+    assert_lines(
+        py,
+        r#"pattern: f('...')"#,
+        src,
+        &[1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 14, 15],
+    );
+    assert_lines(py, r#"pattern: f("a")"#, src, &[1, 2, 3, 4, 5, 6, 7]);
+    assert_lines(py, r#"pattern: f('a')"#, src, &[1, 2, 3, 4, 5, 6, 7]);
+    assert_lines(py, r#"pattern: f("""a""")"#, src, &[1, 2, 3, 4, 5, 6, 7]);
+    // A prefix written in the rule must be present in the code.
+    assert_lines(py, r#"pattern: f(r"a")"#, src, &[3]);
+    assert_lines(py, r#"pattern: f(b"a")"#, src, &[4]);
+    assert_lines(py, r#"pattern: f(b"...")"#, src, &[4]);
+    assert_lines(py, r#"pattern: f(f"...")"#, src, &[5, 10]);
+    // Implicit concatenation is one string.
+    assert_lines(py, r#"pattern: f("ab")"#, src, &[9, 13]);
+    assert_lines(py, r#"pattern: f("a'b")"#, src, &[14, 15]);
+}
+
+#[test]
+fn python_string_wildcard_works_wherever_a_literal_can_appear() {
+    let py = LanguageId::Python;
+    assert_lines(
+        py,
+        "patterns:\n- pattern: raw($Q)\n- pattern-not: raw(\"...\")",
+        "raw(\"SELECT 1\")\nraw(q)\nraw('x')\nraw(f\"a{q}\")\n",
+        &[2, 4],
+    );
+    assert_lines(
+        py,
+        r#"pattern: '"..." % $X'"#,
+        "\"a %s\" % b\n'c %s' % (d,)\nx % y\n\"a\" \"b\" % c\n",
+        &[1, 2, 4],
+    );
+    assert_lines(
+        py,
+        r#"pattern: '"..." + $X'"#,
+        "\"a\" + b\nc + d\n'a' + e\n",
+        &[1, 3],
+    );
+    assert_lines(
+        py,
+        r#"pattern: '"...".format(...)'"#,
+        "\"a {}\".format(b)\n'x'.format()\ns.format(b)\n",
+        &[1, 2],
+    );
+    assert_lines(py, r#"pattern: $D["..."]"#, "d[\"a\"]\nd[0]\nd[k]\n", &[1]);
+    assert_lines(
+        py,
+        r#"pattern: app.config["X"] = "...""#,
+        "app.config[\"X\"] = \"a\"\napp.config[\"X\"] = b\napp.config['X'] = 'a'\n",
+        &[1, 3],
+    );
+}
+
+#[test]
+fn metavariable_equality_ignores_quote_style_but_not_prefix() {
+    assert_lines(
+        LanguageId::Python,
+        "pattern: f($X, $X)",
+        "f(\"a\", 'a')\nf(\"a\", \"a\")\nf(\"a\", r\"a\")\nf(\"a\", b\"a\")\nf(\"a\", \"\"\"a\"\"\")\nf(\"a\", \"b\")\n",
+        &[1, 2, 5],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "pattern: f($X, $X)",
+        "package m\n\nfunc h() {\n\tf(\"a\", `a`)\n\tf(\"a\", \"b\")\n}\n",
+        &[4],
+    );
+}
+
+#[test]
+fn go_and_c_string_literals() {
+    let go = "package m\n\nfunc f() {\n\tf(\"a\")\n\tf(`a`)\n\tf('a')\n\tf(x)\n\tf(\"\")\n}\n";
+    assert_lines(LanguageId::Go, r#"pattern: f("...")"#, go, &[4, 5, 8]);
+    assert_lines(LanguageId::Go, r#"pattern: f("a")"#, go, &[4, 5]);
+    assert_lines(LanguageId::Go, "pattern: f(`a`)", go, &[4, 5]);
+
+    let c = "void g(void) {\n    f(\"a\");\n    f('a');\n    f(L\"a\");\n    f(\"a\" \"b\");\n    f(\"ab\");\n    f(x);\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_lines(lang, r#"pattern: f("...")"#, c, &[2, 4, 5, 6]);
+        assert_lines(lang, r#"pattern: f("a")"#, c, &[2, 4]);
+        assert_lines(lang, r#"pattern: f(L"a")"#, c, &[2, 4]);
+        assert_lines(lang, "pattern: f('a')", c, &[3]);
+        assert_lines(lang, r#"pattern: f("ab")"#, c, &[5, 6]);
+    }
+    assert_lines(
+        LanguageId::Cpp,
+        r#"pattern: f("...")"#,
+        "void g() {\n    f(R\"(a)\");\n    f(x);\n}\n",
+        &[2],
+    );
+}
+
+#[test]
+fn metavariable_inside_a_string_binds_its_content() {
+    let py = LanguageId::Python;
+    let src = r#"f("a")
+f('b')
+f(x)
+f(1)
+f(f"a{x}")
+f("")
+f(f"b")
+f(b"c")
+"#;
+    assert_lines(py, r#"pattern: f("$KEY")"#, src, &[1, 2, 6, 7, 8]);
+    assert_lines(py, r#"pattern: f(f"$KEY")"#, src, &[7]);
+    assert_lines(py, r#"pattern: f(b"$KEY")"#, src, &[8]);
+    // Two strings unify on their content, whatever their quotes and prefixes.
+    assert_lines(
+        py,
+        r#"pattern: f("$K", "$K")"#,
+        "f(\"x\", \"x\")\nf(\"x\", b\"x\")\nf(\"x\", 'x')\nf(\"x\", \"y\")\n",
+        &[1, 2, 3],
+    );
+    assert_lines(
+        py,
+        "patterns:\n- pattern: |\n    $X = \"$K\"\n    ...\n    g(\"$K\", ...)",
+        "x = \"x\"\ng('x', 1)\ny = 'y'\ng(\"z\")\n",
+        &[1],
+    );
+    assert_lines(
+        py,
+        "patterns:\n- pattern: f(\"$KEY\")\n- focus-metavariable: $KEY",
+        "f(\n  \"b\"\n)\nf(c)\n",
+        &[2],
+    );
+    assert_lines(
+        LanguageId::Go,
+        r#"pattern: f("$K")"#,
+        "package m\n\nfunc h() {\n\tf('a')\n\tf(`a`)\n\tf(x)\n}\n",
+        &[5],
+    );
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_lines(
+            lang,
+            r#"pattern: f("$KEY")"#,
+            "void h(void) {\n    f(\"a\");\n    f(x);\n    f('c');\n}\n",
+            &[2],
+        );
+    }
+    // Only a whole metavariable name is one; other text stays literal.
+    assert_lines(py, r#"pattern: f("$x")"#, "f(\"a\")\nf(\"$x\")\n", &[2]);
+}
+
+#[test]
+fn f_string_segments_accept_ellipses() {
+    let py = LanguageId::Python;
+    let src = "f(f\"a{b}c\")\nf(f\"a\")\nf(f\"{b}\")\nf(\"a\")\nf(f\"x {b} y\")\n";
+    assert_lines(py, r#"pattern: f(f"...{$X}...")"#, src, &[1, 3, 5]);
+    assert_lines(py, r#"pattern: f(f"...{...}...")"#, src, &[1, 3, 5]);
+    assert_lines(py, r#"pattern: f(f"a{...}...")"#, src, &[1]);
+    assert_lines(py, r#"pattern: f(f"...{b}c")"#, src, &[1]);
+    // `...` inside a longer segment is literal text.
+    assert_lines(
+        py,
+        r#"pattern: f(f"a...")"#,
+        "f(f\"a{b}c\")\nf(f\"a...\")\nf(f\"abc\")\n",
+        &[2],
+    );
+}
+
+#[test]
+fn python_containers_accept_ellipses() {
+    let py = LanguageId::Python;
+    let src = r#"a = [1, x, 2]
+b = [x]
+c = [1, 2]
+d = []
+e = (x,)
+f = {x}
+g = [x, *y]
+h = {"k": 1}
+i = {}
+j = {"a": 1, "k": x}
+k = [
+    1,
+    x]
+l = {**z}
+m = {1, 2}
+n = {**z, "k": 1}
+"#;
+    assert_lines(py, r#"pattern: "[..., x, ...]""#, src, &[1, 2, 7, 11]);
+    assert_lines(py, r#"pattern: "[...]""#, src, &[1, 2, 3, 4, 7, 11]);
+    assert_lines(py, r#"pattern: "{...}""#, src, &[6, 8, 9, 10, 14, 15, 16]);
+    assert_lines(py, r#"pattern: "[x, ...]""#, src, &[2, 7]);
+    assert_lines(py, r#"pattern: "[..., 2]""#, src, &[1, 3]);
+    assert_lines(py, r#"pattern: "[1, ..., 2]""#, src, &[1, 3]);
+    assert_lines(py, r#"pattern: "[$A, ...]""#, src, &[1, 2, 3, 7, 11]);
+    assert_lines(py, r#"pattern: "{..., x, ...}""#, src, &[6]);
+    assert_lines(
+        py,
+        r#"pattern: '{..., "k": $V, ...}'"#,
+        "h = {\"k\": 1}\ni = {}\nj = {\"a\": 1, \"k\": x}\nm = {1, 2}\n",
+        &[1, 3],
+    );
+}
+
+#[test]
+fn python_sets_and_dicts_match_in_any_order() {
+    let py = LanguageId::Python;
+    let src = r#"x = {"a": 1, "b": 2}
+y = {"b": 2, "a": 1}
+z = {"a": 1}
+w = {"a": 1, "b": 2, "c": 3}
+s = {1, 2}
+t = {2, 1}
+u = {1, 2, 3}
+"#;
+    assert_lines(py, r#"pattern: '{"a": 1, "b": 2}'"#, src, &[1, 2]);
+    assert_lines(py, r#"pattern: '{"b": $V, ...}'"#, src, &[1, 2, 4]);
+    assert_lines(py, r#"pattern: '{..., "b": 2}'"#, src, &[1, 2, 4]);
+    assert_lines(py, r#"pattern: "{1, 2}""#, src, &[5, 6]);
+    assert_lines(py, r#"pattern: "{..., 2, ...}""#, src, &[5, 6, 7]);
+    assert_lines(py, r#"pattern: "{2, ...}""#, src, &[5, 6, 7]);
+}
+
+#[test]
+fn class_patterns_accept_any_bases() {
+    let py = LanguageId::Python;
+    let src = r#"class A:
+    pass
+class B():
+    pass
+class C(X):
+    pass
+class D(X, Y):
+    pass
+class E(Y, X, metaclass=M):
+    pass
+class F(X):
+    pass
+"#;
+    let all = &[1, 3, 5, 7, 9, 11];
+    for header in ["class $C(...):", "class $C:", "class $C():"] {
+        assert_lines(py, &format!("pattern: |\n  {header}\n    ..."), src, all);
+    }
+    assert_lines(py, "pattern: |\n  class $C(X):\n    ...", src, &[5, 7, 11]);
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(X, ...):\n    ...",
+        src,
+        &[5, 7, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C($B):\n    ...",
+        src,
+        &[5, 7, 9, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(..., X):\n    ...",
+        src,
+        &[5, 7, 9, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(..., X, ...):\n    ...",
+        src,
+        &[5, 7, 9, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(..., Y, ...):\n    ...",
+        src,
+        &[7, 9],
+    );
+}
+
+#[test]
+fn keyword_arguments_match_in_any_order() {
+    let py = LanguageId::Python;
+    let src = r#"f(a=1, b=2)
+f(b=2, a=1)
+f(a=1, b=2, c=3)
+f(x, a=1, b=2)
+f(1, 2)
+f(a=1)
+f(c=3, b=2, a=1)
+f(x, b=2)
+f(b=2, x)
+f(a=1, *r)
+f(**k)
+f(2, a=1)
+"#;
+    assert_lines(py, "pattern: f(a=1, b=2)", src, &[1, 2]);
+    assert_lines(py, "pattern: f(b=2, a=1)", src, &[1, 2]);
+    assert_lines(py, "pattern: f(..., a=1, b=2, ...)", src, &[1, 2, 3, 4, 7]);
+    assert_lines(py, "pattern: f(a=$X, b=$Y)", src, &[1, 2]);
+    assert_lines(py, "pattern: f($X, b=2)", src, &[8]);
+    assert_lines(py, "pattern: f(b=2, ...)", src, &[1, 2, 3, 4, 7, 8, 9]);
+    assert_lines(py, "pattern: f(a=1, 2)", src, &[12]);
+    // A positional metavariable never takes a keyword argument.
+    assert_lines(py, "pattern: f($X)", src, &[11]);
+    assert_lines(py, "pattern: f($A, $B)", src, &[5]);
+    assert_lines(py, "pattern: f($X, ...)", src, &[4, 5, 8, 11, 12]);
+    assert_lines(py, "pattern: f(..., $X)", src, &[5, 9, 10, 11]);
+    assert_lines(
+        py,
+        "pattern: f(..., $X, ...)",
+        src,
+        &[4, 5, 8, 9, 10, 11, 12],
+    );
+}
+
+#[test]
+fn go_composite_literals_accept_ellipses() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+func f() {
+	a := tls.Config{InsecureSkipVerify: true}
+	b := tls.Config{A: 1, InsecureSkipVerify: true}
+	c := &tls.Config{InsecureSkipVerify: true, B: 2}
+	d := tls.Config{}
+	e := &tls.Config{A: 1}
+	g := map[string]int{"a": 1, "b": 2}
+	h := []int{1, 2, 3}
+	i := T{1, true}
+	j := []T{{A: 1}}
+	k := tls.Config{B: 2, A: 1}
+}
+"#;
+    for (pattern, expected) in [
+        (
+            "tls.Config{..., InsecureSkipVerify: true, ...}",
+            &[4, 5, 6][..],
+        ),
+        ("tls.Config{...}", &[4, 5, 6, 7, 8, 13]),
+        ("&tls.Config{..., InsecureSkipVerify: true, ...}", &[6]),
+        ("&tls.Config{...}", &[6, 8]),
+        ("tls.Config{A: 1, B: 2}", &[13]),
+        ("tls.Config{A: $X, ...}", &[5, 8, 13]),
+        ("$T{..., A: 1, ...}", &[5, 8, 13]),
+        ("map[string]int{...}", &[9]),
+        (r#"map[$K]$V{..., "a": 1, ...}"#, &[9]),
+        // Map entries, unlike struct fields, keep their order.
+        (r#"map[string]int{"b": 2, "a": 1}"#, &[]),
+        ("[]int{...}", &[10]),
+        ("[]int{..., 2, ...}", &[10]),
+        ("[]$T{..., 3}", &[10]),
+        ("T{..., true, ...}", &[11]),
+    ] {
+        assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
+    }
+}
+
+#[test]
+fn cpp_catch_ellipsis_matches_any_handler() {
+    let cpp = LanguageId::Cpp;
+    let src = r#"void m() {
+  try {
+    g();
+  } catch (const std::exception& e) {
+    h();
+  }
+  try {
+    g();
+  } catch (...) {
+    h();
+  }
+  try {
+    g();
+  } catch (int e) {
+    h();
+  } catch (...) {
+    k();
+  }
+  try {
+    g();
+  } catch (std::runtime_error e) {
+  }
+}
+"#;
+    for (pattern, expected) in [
+        ("try { ... } catch (...) { ... }", &[2, 7, 12, 19][..]),
+        ("try { ... } catch ($T $E) { ... }", &[2, 12, 19]),
+        ("try { ... } catch (int $E) { ... }", &[12]),
+        ("try { ... } catch (const std::exception& $E) { ... }", &[2]),
+        ("try { ... } catch (...) { }", &[19]),
+        ("try { ... } catch (...) { k(); }", &[12]),
+        (
+            "try { ... } catch (int $E) { ... } catch (...) { ... }",
+            &[12],
+        ),
+    ] {
+        assert_lines(cpp, &format!("pattern: '{pattern}'"), src, expected);
+    }
+}
+
+/// Semgrep also equates `import a.b` with `from a import b` and lets `import a` match submodules.
+/// That is import-name normalization, which this scanner does not do, so only the lines that
+/// name the module the same way are expected here.
+#[test]
+fn imports_match_aliased_and_multi_name_statements() {
+    let py = LanguageId::Python;
+    let src = r#"import a
+import a as z
+import a.b
+import a.b as c
+from a import b
+from a import b as c
+import x, a
+from a.b import c
+from a import b, d
+import a.bb
+import aa.b
+from a import (d,
+    b)
+def f():
+    import a.b
+from . import b
+from .a import b
+from a import *
+"#;
+    for (pattern, expected) in [
+        ("import a", &[1, 2, 7][..]),
+        ("import a.b", &[3, 4, 15]),
+        ("import $X", &[1, 2, 3, 4, 7, 10, 11, 15]),
+        ("import a as z", &[2]),
+        ("import $X as $Y", &[2, 4]),
+        ("import a.b as c", &[4]),
+        ("import x, a", &[7]),
+        ("from a import b", &[5, 6, 9, 12]),
+        ("from a import b as c", &[6]),
+        ("from a import $X", &[5, 6, 9, 12]),
+        ("from $M import b", &[5, 6, 9, 12, 16, 17]),
+        ("from a import d, b", &[9, 12]),
+    ] {
+        assert_lines(py, &format!("pattern: {pattern}"), src, expected);
+    }
+    // `import a, b` and `from a import b` have the same children and must not be conflated.
+    assert_lines(
+        py,
+        "pattern-either:\n- pattern: import a, b\n- pattern: from c import d",
+        "from a import b\nimport c, d\nimport a, b\nfrom c import d\n",
+        &[3, 4],
+    );
+    assert_lines(
+        py,
+        "patterns:\n- pattern-inside: |\n    import $M\n    ...\n- pattern: $M.f()",
+        "import a as z\nimport b\nb.f()\n",
+        &[3],
+    );
+}
+
+#[test]
+fn go_imports_match_inside_grouped_declarations() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+import "os"
+
+import (
+	"crypto/md5"
+	"fmt"
+	x "io"
+	_ "net/http/pprof"
+)
+"#;
+    for (pattern, expected) in [
+        (r#"import "os""#, &[3][..]),
+        (r#"import "crypto/md5""#, &[5]),
+        (r#"import "io""#, &[5]),
+        (r#"import x "io""#, &[5]),
+        (r#"import y "io""#, &[]),
+        (r#"import $N "io""#, &[5]),
+        (r#"import _ "net/http/pprof""#, &[5]),
+        (r#"import "$P""#, &[3, 5]),
+    ] {
+        assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
+    }
+    assert_lines(
+        go,
+        "patterns:\n- pattern-inside: |\n    import \"crypto/md5\"\n    ...\n- pattern: md5.New()",
+        "package m\n\nimport (\n\t\"crypto/md5\"\n\t\"fmt\"\n)\n\nfunc f() {\n\tmd5.New()\n}\n",
+        &[9],
+    );
+}
+
+#[test]
+fn function_patterns_match_annotated_python_functions() {
+    let py = LanguageId::Python;
+    let src = r#"def a():
+    pass
+def b() -> int:
+    pass
+async def c():
+    pass
+async def d() -> str:
+    pass
+def e(x: int, y=1) -> None:
+    pass
+class K:
+    def m(self) -> None:
+        pass
+"#;
+    for (header, expected) in [
+        ("def $F(...):", &[1, 3, 5, 7, 9, 12][..]),
+        ("async def $F(...):", &[5, 7]),
+        ("def $F(...) -> int:", &[3]),
+        ("def $F(...) -> $T:", &[3, 7, 9, 12]),
+        ("def $F():", &[1, 3, 5, 7]),
+        ("def $F($X, ...):", &[9, 12]),
+        ("def $F($X: int, $Y):", &[9]),
+        ("def $F(..., $Y=1, ...):", &[9]),
+        ("def e(x: int, y=1):", &[9]),
+    ] {
+        assert_lines(
+            py,
+            &format!("pattern: |\n  {header}\n    ..."),
+            src,
+            expected,
+        );
+    }
+    let blocks = "async def f():\n    async with a:\n        g()\n    async for x in y:\n        g()\n    with a:\n        g()\n    for x in y:\n        g()\n";
+    for (header, expected) in [
+        ("with a:", &[2, 6][..]),
+        ("async with a:", &[2]),
+        ("for $X in $Y:", &[4, 8]),
+        ("async for $X in $Y:", &[4]),
+    ] {
+        assert_lines(
+            py,
+            &format!("pattern: |\n  {header}\n    ..."),
+            blocks,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn go_function_patterns_match_methods_and_results() {
+    let go = LanguageId::Go;
+    let src = r#"package m
+
+func a() {}
+
+func b(x int) {
+	sink(x)
+}
+
+func c(x int) int {
+	sink(x)
+	return 1
+}
+
+func (r *R) d(x int) {
+	sink(x)
+}
+
+func (r R) e(x int, y string) (int, error) {
+	sink(x)
+	return 1, nil
+}
+
+func f[T any](x T) T {
+	return x
+}
+
+var g = func(x int) {
+	sink(x)
+}
+
+var h = func(x int) int {
+	sink(x)
+	return 1
+}
+"#;
+    for (header, expected) in [
+        ("func $F(...)", &[3, 5, 9, 14, 18, 23][..]),
+        ("func $F($X int)", &[5, 9]),
+        ("func $F(x int)", &[5, 9]),
+        ("func $F(...) int", &[9]),
+        ("func $F(...) $R", &[9, 18, 23]),
+        ("func ($R $T) $F(...)", &[14, 18]),
+        ("func $F(...) (int, error)", &[18]),
+        ("func $F(..., $X int, ...)", &[5, 9, 14, 18]),
+        ("func(...)", &[27, 31]),
+        ("func d(...)", &[14]),
+    ] {
+        assert_lines(
+            go,
+            &format!("pattern: |\n  {header} {{\n    ...\n  }}"),
+            src,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn c_function_patterns_ignore_storage_classes_and_qualifiers() {
+    let src = r#"int a(int x) {
+    sink(x);
+    return 0;
+}
+static int b(int x) {
+    sink(x);
+    return 0;
+}
+static inline void c(void) {
+}
+extern int d(char *s) {
+    return 0;
+}
+char *e(void) {
+    return 0;
+}
+int f(void);
+const int g(const char *s) {
+    return 0;
+}
+__attribute__((unused)) static int h(int x) { return x; }
+"#;
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        for (header, expected) in [
+            ("$T $F(...)", &[1, 5, 9, 11, 14, 18, 21][..]),
+            ("static $T $F(...)", &[1, 5, 9, 11, 14, 18, 21]),
+            ("int $F(...)", &[1, 5, 11, 18, 21]),
+            ("static int $F(...)", &[1, 5, 11, 18, 21]),
+            ("void $F(...)", &[9]),
+            ("$T $F($P $X)", &[1, 5, 11, 18, 21]),
+        ] {
+            assert_lines(
+                lang,
+                &format!("pattern: |\n  {header} {{\n    ...\n  }}"),
+                src,
+                expected,
+            );
+        }
+    }
+    let cpp = r#"class A {
+public:
+  A() : x(1) {}
+  ~A() {}
+  virtual int f() const override { return 1; }
+  static int g() { return 2; }
+  int *h() noexcept { return 0; }
+  int& i() { return x; }
+  int x;
+};
+template <typename T> T k(T v) { return v; }
+int A::l() { return 0; }
+[[nodiscard]] int n() { return 0; }
+constexpr int o() { return 0; }
+"#;
+    for (header, expected) in [
+        ("$T $F(...)", &[3, 4, 5, 6, 7, 8, 11, 12, 13, 14][..]),
+        ("int $F(...)", &[5, 6, 12, 13, 14]),
+    ] {
+        assert_lines(
+            LanguageId::Cpp,
+            &format!("pattern: |\n  {header} {{\n    ...\n  }}"),
+            cpp,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn if_patterns_without_else_match_statements_that_have_one() {
+    let py = LanguageId::Python;
+    let src = "def f(c, d):\n    if c:\n        g()\n    if c:\n        g()\n    else:\n        h()\n    if c:\n        g()\n    elif d:\n        h()\n    if d:\n        h()\n    else:\n        g()\n";
+    // Semgrep also matches `elif` as a nested `if` (line 10), which is not supported.
+    assert_lines(py, "pattern: |\n  if $C:\n    ...", src, &[2, 4, 8, 12]);
+    assert_lines(py, "pattern: |\n  if c:\n    g()", src, &[2, 4, 8]);
+    assert_lines(
+        py,
+        "pattern: |\n  if c:\n    ...\n  else:\n    ...",
+        src,
+        &[4, 8],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  if $C:\n    ...\n  elif $D:\n    ...",
+        src,
+        &[8],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "pattern: |\n  if $C {\n    ...\n  }",
+        "package m\nfunc f(){\n  if a { g() }\n  if a { g() } else { h() }\n  if x := y; a { g() }\n  if a { g() } else if b { h() }\n}\n",
+        &[3, 4, 5, 6],
+    );
+    assert_lines(
+        LanguageId::C,
+        "pattern: |\n  if ($C) { ... }",
+        "void f(){\n  if (a) { g(); }\n  if (a) { g(); } else { h(); }\n  if (a) g();\n  if (a) { g(); } else if (b) { h(); }\n}\n",
+        &[2, 3, 4, 5],
+    );
+    assert_lines(
+        LanguageId::Cpp,
+        "pattern: |\n  if ($C) { g(); }",
+        "void f(){\n  if (a) g();\n  if (a) { h(); } else { g(); }\n}\n",
+        &[2],
+    );
+}
+
+#[test]
+fn raise_patterns_without_from_match_chained_raises() {
+    let py = LanguageId::Python;
+    let src = "def f():\n    raise E()\n    raise E() from x\n    raise E\n    raise F(1) from None\n    raise\n";
+    assert_lines(py, "pattern: raise $E(...)", src, &[2, 3, 5]);
+    assert_lines(py, "pattern: raise $E", src, &[2, 3, 4, 5]);
+    assert_lines(py, "pattern: raise E() from $X", src, &[3]);
+    assert_lines(py, "pattern: raise ...", src, &[2, 3, 4, 5]);
+    assert_lines(py, "pattern: raise", src, &[6]);
+}
+
+#[test]
+fn statement_patterns_match_inside_the_value_of_a_simple_statement() {
+    let py = LanguageId::Python;
+    let bodies = [
+        "sink(1); y = 1",           // line 3
+        "x = foo(a, k=sink(1))",    // 6
+        "x = [sink(1)]",            // 9
+        "x = lambda: sink(1)",      // 12
+        "x = [sink(i) for i in y]", // 15
+        "x[sink(1)] = 2",           // 18
+        "x = 1 if sink(1) else 2",  // 21
+        "return foo(sink(1))",      // 24
+        "yield sink(1)",            // 27
+        "assert sink(1)",           // 30
+        "x: int = sink(1)",         // 33
+        "x += sink(1)",             // 36
+        "x = y = sink(1)",          // 39
+        "not sink(1)",              // 42
+        "if sink(1): pass",         // 45
+    ];
+    let src: String = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, body)| format!("def f{i}():\n    a = g()\n    {body}\n"))
+        .collect();
+    assert_lines(
+        py,
+        "pattern: |\n  a = g()\n  ...\n  sink($X)",
+        &src,
+        &[2, 5, 8, 23, 26, 32, 35, 38, 41],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  def $F():\n    ...\n    sink($X)",
+        "def a():\n    x = sink(1)\ndef b():\n    return sink(1)\ndef d():\n    if sink(1):\n        pass\ndef e():\n    for i in sink(1):\n        pass\n",
+        &[1, 3],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  $X = g()\n  ...\n  return sink($X)",
+        "def f():\n    a = g()\n    return sink(a)\n",
+        &[2],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  sink($X)\n  ...",
+        "def f():\n    r = sink(a)\n",
+        &[2],
+    );
+
+    let c = "void a(void) {\n    int x = g();\n    sink(x);\n}\nint b(void) {\n    int x = g();\n    return sink(x);\n}\nvoid c(void) {\n    int x = g();\n    int r = sink(x);\n}\nvoid d(void) {\n    int x = g();\n    r = sink(x);\n}\nvoid e(void) {\n    int x = g();\n    if (sink(x)) {}\n}\nvoid f(void) {\n    int x = g();\n    foo(1, sink(x));\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_lines(
+            lang,
+            "pattern: |\n  $T $X = g();\n  ...\n  sink($X);",
+            c,
+            &[2, 6, 10, 14, 22],
+        );
+        assert_lines(
+            lang,
+            "pattern: |\n  $T $X = g();\n  ...\n  $R = sink($X);",
+            c,
+            &[10, 14],
+        );
+        assert_lines(
+            lang,
+            "pattern: |\n  $R = sink($X);\n  ...\n  use($R);",
+            "void h(void) {\n    int r = sink(x);\n    use(r);\n}\n",
+            &[2],
+        );
+    }
+    let go = "package m\n\nfunc a() {\n\tx := g()\n\tr := sink(x)\n}\nfunc b() {\n\tx := g()\n\tvar r = sink(x)\n}\nfunc c() {\n\tx := g()\n\tdefer sink(x)\n}\n";
+    assert_lines(
+        LanguageId::Go,
+        "pattern: |\n  $X := g()\n  ...\n  sink($X)",
+        go,
+        &[4, 8],
+    );
+}
+
+#[test]
+fn cpp_new_expressions_and_calls_are_distinct() {
+    let cpp = LanguageId::Cpp;
+    let src = r#"void m() {
+  new Foo;
+  new Foo();
+  new Foo(1);
+  new Bar(1, 2);
+  new int[3];
+  Foo(1);
+  g(1);
+  new (buf) Foo(2);
+  auto p = new Foo{3};
+}
+"#;
+    for (pattern, expected) in [
+        ("new $T(...)", &[2, 3, 4, 5, 6, 9, 10][..]),
+        ("new $T", &[2, 3, 6]),
+        ("new Foo(...)", &[2, 3, 4, 9, 10]),
+        ("new Foo", &[2, 3]),
+        ("new Foo()", &[2, 3]),
+        ("new Foo($X)", &[4, 9, 10]),
+        ("$F(...)", &[7, 8]),
+        ("Foo(...)", &[7]),
+        ("new $T[$N]", &[6]),
+        ("$X = new $T(...)", &[10]),
+    ] {
+        assert_lines(cpp, &format!("pattern: '{pattern}'"), src, expected);
+    }
+    // A `new` rule and a call rule with the same children stay separate.
+    assert_lines(
+        cpp,
+        "pattern-either:\n- pattern: new Bar(...)\n- pattern: Foo(...)",
+        src,
+        &[5, 7],
+    );
+}
+
+#[test]
+fn go_func_literal_calls_accept_argument_ellipses() {
+    let src = "package m\n\nfunc f() {\n\tfunc() {\n\t\tg()\n\t}()\n\tfunc(x int) {\n\t\tg()\n\t}(1)\n}\n";
+    for (pattern, expected) in [
+        ("func() {\n    ...\n  }(...)", &[4][..]),
+        ("func(...) {\n    ...\n  }(...)", &[4, 7]),
+    ] {
+        assert_lines(
+            LanguageId::Go,
+            &format!("pattern: |\n  {pattern}"),
+            src,
+            expected,
+        );
+    }
+}

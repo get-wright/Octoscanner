@@ -18,7 +18,10 @@ enum FrameKind {
     },
     Paren,
     Bracket,
-    Brace,
+    Brace {
+        /// The display holds `key: value` entries.
+        is_dict: bool,
+    },
     FStringExpr {
         quote: u8,
         triple: bool,
@@ -277,6 +280,41 @@ fn next_non_ws_is_arg_end(bytes: &[u8], mut pos: usize) -> bool {
     pos < bytes.len() && matches!(bytes[pos], b',' | b')')
 }
 
+fn prev_non_ws(bytes: &[u8], pos: usize) -> Option<u8> {
+    bytes[..pos]
+        .iter()
+        .rev()
+        .find(|b| !b.is_ascii_whitespace())
+        .copied()
+}
+
+fn next_non_ws_is_entry_end(bytes: &[u8], pos: usize) -> bool {
+    bytes[pos..]
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b',' || b == b'}')
+}
+
+/// Whether the display opened just before `pos` has a `:` of its own, which makes it a dict.
+fn brace_holds_entries(bytes: &[u8], mut pos: usize) -> bool {
+    let mut depth = 0usize;
+    while pos < bytes.len() {
+        if let Some(delim) = match_string_start(bytes, pos) {
+            pos = scan_string_end(bytes, delim);
+            continue;
+        }
+        match bytes[pos] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b'}' if depth == 0 => return false,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => return true,
+            _ => {}
+        }
+        pos += 1;
+    }
+    false
+}
+
 fn is_python_keyword_non_callable(ident: &str) -> bool {
     matches!(
         ident,
@@ -477,6 +515,13 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             && (i == 0 || bytes[i - 1] != b'.')
             && (i + 3 == bytes.len() || bytes[i + 3] != b'.')
         {
+            // `...` between dict entries is spelled `**...` so the display still parses.
+            if matches!(frames.last(), Some(FrameKind::Brace { is_dict: true }))
+                && matches!(prev_non_ws(bytes, i), Some(b'{' | b','))
+                && next_non_ws_is_entry_end(bytes, i + 3)
+            {
+                rewritten.push_str("**");
+            }
             let kind = match frames.last() {
                 Some(FrameKind::ParamList {
                     at_param_start: true,
@@ -491,7 +536,7 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                     | FrameKind::CallArgList { .. }
                     | FrameKind::Paren
                     | FrameKind::Bracket
-                    | FrameKind::Brace,
+                    | FrameKind::Brace { .. },
                 ) => PatternHoleKind::Ellipsis,
                 _ if at_line_start => PatternHoleKind::StatementEllipsis,
                 _ => PatternHoleKind::Ellipsis,
@@ -585,7 +630,9 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             }
             b'{' => {
                 clear_arg_start(&mut frames);
-                frames.push(FrameKind::Brace);
+                frames.push(FrameKind::Brace {
+                    is_dict: brace_holds_entries(bytes, i + 1),
+                });
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);
                 i += 1;
                 at_line_start = false;
@@ -595,7 +642,7 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
                 continue;
             }
             b'}' => {
-                if matches!(frames.last(), Some(FrameKind::Brace)) {
+                if matches!(frames.last(), Some(FrameKind::Brace { .. })) {
                     frames.pop();
                 }
                 push_verbatim(&mut rewritten, &mut segments, i, i + 1);

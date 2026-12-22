@@ -2,6 +2,9 @@ use crate::compiler::{
     CompiledFormula, CompiledRule, CompiledRuleMeta, CompiledTaintClause,
     collect_raw_indirect_sink_hints,
 };
+use crate::semantics::{
+    Gap, content_wildcard, is_async, is_from_import, is_fstring_wildcard, is_gap, is_new_expression,
+};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
     NormalizedAst, ParsedPattern, PatternHoleKind, TaintClauseKind,
@@ -192,7 +195,8 @@ pub(crate) struct CompiledPattern {
 /// Node descriptor used strictly for exact structural deduplication across rules.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum CanonicalNode {
-    Hole(HoleKind, Option<u16>),
+    /// Kind, canonical slot and, for string-content holes, the required literal.
+    Hole(HoleKind, Option<u16>, Option<String>),
     Node {
         kind: AstNodeKind,
         detail: AstNodeDetail,
@@ -577,6 +581,12 @@ impl PlanBuilder {
                 let k = pat.ast.node(id).kind;
                 match k {
                     AstNodeKind::Hole { .. } | AstNodeKind::ExprStmt => None,
+                    // A C or C++ assignment also matches a declaration's initializer.
+                    AstNodeKind::Assign
+                        if matches!(pat.language, LanguageId::C | LanguageId::Cpp) =>
+                    {
+                        None
+                    }
                     other => Some(other),
                 }
             });
@@ -627,7 +637,20 @@ impl PlanBuilder {
         req_tokens: &mut FxHashSet<u32>,
     ) {
         let node = pat.ast.node(node_id);
-        if matches!(node.kind, AstNodeKind::Hole { .. }) {
+        let ellipsis_segment = node
+            .parent
+            .is_some_and(|p| pat.ast.node(p).kind == AstNodeKind::FormatString)
+            && is_gap(&pat.ast, node_id, Gap::Segments);
+        if matches!(node.kind, AstNodeKind::Hole { .. })
+            || is_fstring_wildcard(&pat.ast, node_id)
+            || ellipsis_segment
+        {
+            return;
+        }
+        // C and C++ `Operator` nodes are qualifiers, which a matching function may not have.
+        if node.kind == AstNodeKind::Operator
+            && matches!(pat.language, LanguageId::C | LanguageId::Cpp)
+        {
             return;
         }
         if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt) {
@@ -645,7 +668,14 @@ impl PlanBuilder {
 
     fn build_single_dispatch(&mut self, pat: &ParsedPattern, target: AstNodeId) -> DispatchSpec {
         let node = pat.ast.node(target);
-        if matches!(node.kind, AstNodeKind::Hole { .. }) {
+        // These match more than one node kind, so they cannot use a kind bucket.
+        if matches!(node.kind, AstNodeKind::Hole { .. }) || is_fstring_wildcard(&pat.ast, target) {
+            self.needs_all_matchable = true;
+            return DispatchSpec::AnyMatchable;
+        }
+
+        // Placement arguments move the type and arity, so `new` cannot use the call trie.
+        if is_new_expression(&pat.ast, target) {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;
         }
@@ -885,7 +915,8 @@ fn canonicalize_node(
 ) -> u32 {
     let node = pat.ast.node(node_id);
     if let AstNodeKind::Hole { kind, index } = node.kind {
-        let slot = if kind == HoleKind::Metavariable {
+        let binds = matches!(kind, HoleKind::Metavariable | HoleKind::StringContent);
+        let slot = if binds {
             if let Some(hole) = pat.holes.get(index as usize)
                 && let PatternHoleKind::Metavariable { name } = &hole.kind
             {
@@ -906,7 +937,9 @@ fn canonicalize_node(
             None
         };
         let cid = cnodes.len() as u32;
-        cnodes.push(CanonicalNode::Hole(kind, slot));
+        let wildcard =
+            (kind == HoleKind::StringContent).then(|| content_wildcard(&pat.ast, node_id));
+        cnodes.push(CanonicalNode::Hole(kind, slot, wildcard));
         return cid;
     }
 
@@ -944,7 +977,11 @@ fn canonicalize_node(
     ) {
         Some(pat.ast.op_text(node_id).to_string())
     } else {
-        None
+        // Text-only distinctions must keep otherwise identical patterns apart.
+        is_from_import(&pat.ast, node_id)
+            .then(|| "from".to_string())
+            .or_else(|| is_async(&pat.ast, node_id).then(|| "async".to_string()))
+            .or_else(|| is_new_expression(&pat.ast, node_id).then(|| "new".to_string()))
     };
 
     let cid = cnodes.len() as u32;

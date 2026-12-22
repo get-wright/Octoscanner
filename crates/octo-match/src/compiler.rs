@@ -1,9 +1,13 @@
 use crate::compiled_plan::CompiledPlan;
+use crate::semantics::{
+    content_wildcard, find_regex_string, is_new_expression, lift_string_metavariables,
+};
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    AstNodeKind, DirectCallPatternSpec, ExactnessDefaults, HoleKind, IndirectArgConstraint,
-    IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind, PatternLanguageHost,
-    RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity, TaintClauseKind,
+    AstNodeKind, ByteSpan, DirectCallPatternSpec, ExactnessDefaults, HoleKind,
+    IndirectArgConstraint, IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind,
+    PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity,
+    TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -298,7 +302,7 @@ fn extract_direct_call_hint(
             target = sk[0];
         }
     }
-    if pat.ast.node(target).kind != AstNodeKind::Call {
+    if pat.ast.node(target).kind != AstNodeKind::Call || is_new_expression(&pat.ast, target) {
         return None;
     }
     let call_kids = pat.ast.child_ids(target);
@@ -334,6 +338,22 @@ fn extract_direct_call_hint(
                     focus_arg_index = Some(arg_pos);
                 }
                 args.push(IndirectArgConstraint::Any);
+                arg_pos += 1;
+            }
+            AstNodeKind::Hole {
+                kind: HoleKind::StringContent,
+                index,
+            } => {
+                if let Some(mv_name) = focus_mv
+                    && let Some(hole) = pat.holes.get(index as usize)
+                    && let PatternHoleKind::Metavariable { name } = &hole.kind
+                    && name == mv_name
+                {
+                    focus_arg_index = Some(arg_pos);
+                }
+                args.push(IndirectArgConstraint::Literal(content_wildcard(
+                    &pat.ast, arg_id,
+                )));
                 arg_pos += 1;
             }
             AstNodeKind::Hole {
@@ -956,6 +976,20 @@ fn compile_single_rule(
         }
     }
 
+    if let Some(rule) = &compiled_rule
+        && let Some(name) = metavariable_in_string_and_code(rule)
+    {
+        errors.push(RuleConfigError::new(
+            RuleConfigErrorCode::UnsupportedOperator,
+            rule_id_opt.clone(),
+            index.location_from_span(rule_node.span),
+            Some(name.clone()),
+            format!(
+                "using `{name}` both inside a string (`\"{name}\"`) and as code is not supported in this profile"
+            ),
+        ));
+    }
+
     if errors.len() != err_count_before {
         return None;
     }
@@ -976,6 +1010,75 @@ fn compile_single_rule(
         },
         compiled_rule?,
     ))
+}
+
+/// A metavariable that one formula uses both as `"$X"` (string content) and as `$X` (code).
+/// Unifying the two is not supported.
+fn metavariable_in_string_and_code(rule: &CompiledRule) -> Option<String> {
+    let formulas: Vec<&CompiledFormula> = match rule {
+        CompiledRule::Search { formula } => vec![formula],
+        CompiledRule::Taint {
+            sources,
+            sanitizers,
+            sinks,
+        } => sources
+            .iter()
+            .chain(sanitizers)
+            .chain(sinks)
+            .map(|clause| &clause.formula)
+            .collect(),
+    };
+    formulas.into_iter().find_map(|formula| {
+        let (mut in_string, mut in_code) = (BTreeSet::new(), BTreeSet::new());
+        collect_metavariable_uses(formula, &mut in_string, &mut in_code);
+        in_string.intersection(&in_code).next().cloned()
+    })
+}
+
+fn collect_metavariable_uses(
+    formula: &CompiledFormula,
+    in_string: &mut BTreeSet<String>,
+    in_code: &mut BTreeSet<String>,
+) {
+    let mut scan = |patterns: &[ParsedPattern]| {
+        for pattern in patterns {
+            for node in &pattern.ast.nodes {
+                let AstNodeKind::Hole { kind, index } = node.kind else {
+                    continue;
+                };
+                let hole = pattern.holes.get(index as usize).map(|h| &h.kind);
+                let Some(PatternHoleKind::Metavariable { name }) = hole else {
+                    continue;
+                };
+                if kind == HoleKind::StringContent {
+                    in_string.insert(name.clone());
+                } else {
+                    in_code.insert(name.clone());
+                }
+            }
+        }
+    };
+    match formula {
+        CompiledFormula::Pattern { patterns } => scan(patterns),
+        CompiledFormula::Either { alternatives } => {
+            for alternative in alternatives {
+                collect_metavariable_uses(alternative, in_string, in_code);
+            }
+        }
+        CompiledFormula::Conjunction {
+            positives,
+            insides,
+            nots,
+            ..
+        } => {
+            for patterns in insides.iter().chain(nots) {
+                scan(patterns);
+            }
+            for positive in positives {
+                collect_metavariable_uses(positive, in_string, in_code);
+            }
+        }
+    }
 }
 
 fn extract_clause_meta(clauses: &[CompiledTaintClause]) -> Vec<CompiledTaintClauseMeta> {
@@ -1337,7 +1440,19 @@ fn compile_pattern_scalar(
 
     for &lang in ctx.languages {
         match ctx.host.parse_pattern(lang, raw) {
-            Ok(parsed) => {
+            Ok(mut parsed) => {
+                lift_string_metavariables(&mut parsed);
+                if let Some(literal) = find_regex_string(&parsed.ast) {
+                    let start = raw.find(literal).unwrap_or(0);
+                    let span = ByteSpan::new(start as u32, (start + literal.len()) as u32);
+                    ctx.push_error(
+                        RuleConfigErrorCode::UnsupportedOperator,
+                        ctx.index.location_in_scalar(value_node.span, raw, span),
+                        Some(literal.to_string()),
+                        "regex string patterns (`\"=~/.../\"`) are not supported in this profile",
+                    );
+                    return None;
+                }
                 let bset: FxHashSet<String> = parsed.bound_metavars.iter().cloned().collect();
                 match &mut guaranteed_bound {
                     None => guaranteed_bound = Some(bset),
