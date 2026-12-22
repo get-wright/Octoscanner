@@ -12,12 +12,13 @@ use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site}
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use crate::solver::TaintLimits;
 use octo_core::{
-    ByteSpan, CallResolution, CallSiteKey, CallTarget, FileId, FuncId, FunctionCfg, IlInstr,
-    IlInstrKind, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval, ProgramModel, Rval,
-    RvalKind, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
+    IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
+    ProgramModel, Rval, RvalKind, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{Hash, Hasher};
 
 /// Where a value's taint can come from, relative to one function: bit 0 is a rule source, bit
 /// `i + 1` is parameter `i`. Parameters past the last bit share it.
@@ -39,23 +40,76 @@ fn substitute(origins: Origins, actuals: &[Origins]) -> Origins {
 }
 
 /// What a caller observes of a function.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Effects {
     ret: Origins,
     /// Per parameter, what the function stores into the caller's argument.
     writes: BTreeMap<usize, Origins>,
 }
 
+type Gaps = BTreeMap<(FileId, ByteSpan, IncompleteCode), Origins>;
+
 /// The origins reaching each lossy site and each callee parameter of one function.
 #[derive(Default)]
 struct Facts {
-    gaps: BTreeMap<(FileId, ByteSpan, IncompleteCode), Origins>,
+    gaps: Gaps,
     flows: BTreeMap<(FuncId, usize), Origins>,
+}
+
+/// A function's identity across revisions, where [`FuncId`]s are renumbered.
+type FuncKey = (FileId, CallableId);
+
+fn key_of(model: &ProgramModel, fid: FuncId) -> FuncKey {
+    let meta = model.func(fid);
+    (meta.file, meta.callable)
+}
+
+/// What one visit of a function found, and what outside its file that depended on.
+#[derive(Clone, Debug)]
+struct FuncMemo {
+    links: u64,
+    effects: Effects,
+    gaps: Gaps,
+    flows: BTreeMap<(FuncKey, usize), Origins>,
+}
+
+/// What the pass keeps between revisions, so that an edit revisits only what it can change.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LostTaintMemo {
+    funcs: BTreeMap<FuncKey, FuncMemo>,
+}
+
+/// Fingerprints how the calls of `fid` resolve and what their targets' parameters are: all that
+/// its analysis reads from other files, apart from what those targets pass on.
+fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
+    let (file, callable) = key_of(model, fid);
+    let lo = CallSiteKey::new(file, callable, IlNodeId(0));
+    let hi = CallSiteKey::new(file, callable, IlNodeId(u32::MAX));
+    let mut hash = FxHasher::default();
+    for (key, site) in model.call_graph.sites.range(lo..=hi) {
+        key.instr.0.hash(&mut hash);
+        site.receiver_binds_self.hash(&mut hash);
+        std::mem::discriminant(&site.resolution).hash(&mut hash);
+        match &site.resolution {
+            CallResolution::Unresolved(code) => code.hash(&mut hash),
+            CallResolution::Resolved(targets)
+            | CallResolution::PolymorphicMayTaint(targets)
+            | CallResolution::FireAndForget(targets) => {
+                for &target in targets {
+                    let meta = model.func(target);
+                    key_of(model, target).hash(&mut hash);
+                    meta.param_count.hash(&mut hash);
+                    meta.param_names.hash(&mut hash);
+                }
+            }
+        }
+    }
+    hash.finish()
 }
 
 type Env = FxHashMap<VarBase, Origins>;
 
-/// The lost-taint pass of one rule. It can be fed the CFGs of `scope` in several visits, which
+/// The lost-taint pass of one rule. It can be fed the CFGs of its scope in several visits, which
 /// lets a caller drop each batch: only what a function passes on is kept.
 pub struct LostTaintPass<'a> {
     model: &'a ProgramModel,
@@ -64,12 +118,33 @@ pub struct LostTaintPass<'a> {
     limits: TaintLimits<'a>,
     effects: FxHashMap<FuncId, Effects>,
     facts: BTreeMap<FuncId, Facts>,
+    /// The functions still to visit.
+    pending: BTreeSet<FuncId>,
+    /// What a previous revision left, for a pass that only revisits what changed.
+    previous: Option<Previous>,
     /// The first function left unvisited because the deadline passed or the scan was cancelled.
     stopped: Option<FuncId>,
 }
 
+struct Previous {
+    effects: FxHashMap<FuncId, Effects>,
+    callers: FxHashMap<FuncId, Vec<FuncId>>,
+    /// The call cycle each function of the scope is part of, which is revisited as a whole.
+    cycle_of: FxHashMap<FuncId, usize>,
+    cycles: Vec<Vec<FuncId>>,
+}
+
+impl Previous {
+    fn queue(&self, fid: FuncId, pending: &mut BTreeSet<FuncId>) {
+        if let Some(&cycle) = self.cycle_of.get(&fid) {
+            pending.extend(self.cycles[cycle].iter().copied());
+        }
+    }
+}
+
 impl<'a> LostTaintPass<'a> {
-    /// `scope` is the rule's [`compute_lost_scope`](crate::compute_lost_scope).
+    /// A pass that has every function of `scope` to visit. `scope` is the rule's
+    /// [`compute_lost_scope`](crate::compute_lost_scope).
     pub fn new(
         model: &'a ProgramModel,
         library_models: &'a LibraryModelCatalog,
@@ -79,21 +154,98 @@ impl<'a> LostTaintPass<'a> {
         Self {
             model,
             library_models,
+            pending: scope.clone(),
             scope,
             limits,
             effects: FxHashMap::default(),
             facts: BTreeMap::new(),
+            previous: None,
             stopped: None,
         }
     }
 
-    /// The functions this pass has to see.
+    /// A pass that keeps what `memo` knows about the functions an edit to `dirty_files` cannot
+    /// have changed.
+    pub(crate) fn resume(
+        model: &'a ProgramModel,
+        library_models: &'a LibraryModelCatalog,
+        scope: BTreeSet<FuncId>,
+        limits: TaintLimits<'a>,
+        memo: &LostTaintMemo,
+        dirty_files: &BTreeSet<FileId>,
+    ) -> Self {
+        let mut pass = Self::new(model, library_models, scope, limits);
+        let cycles = compute_tarjan_sccs_subset(model, Some(&pass.scope));
+        let mut previous = Previous {
+            effects: FxHashMap::default(),
+            callers: FxHashMap::default(),
+            cycle_of: FxHashMap::default(),
+            cycles,
+        };
+        for (idx, cycle) in previous.cycles.iter().enumerate() {
+            for &fid in cycle {
+                previous.cycle_of.insert(fid, idx);
+            }
+        }
+        pass.pending.clear();
+        for &fid in &pass.scope {
+            for &callee in model.call_graph.callees_of(fid) {
+                previous.callers.entry(callee).or_default().push(fid);
+            }
+            let (file, callable) = key_of(model, fid);
+            let kept = memo.funcs.get(&(file, callable));
+            if let Some(kept) = kept {
+                previous.effects.insert(fid, kept.effects.clone());
+            }
+            match kept {
+                Some(kept)
+                    if !dirty_files.contains(&file) && kept.links == links_of(model, fid) =>
+                {
+                    pass.effects.insert(fid, kept.effects.clone());
+                    let flows = kept
+                        .flows
+                        .iter()
+                        .filter_map(|(&((file, callable), param), &origins)| {
+                            Some(((model.func_id(file, callable)?, param), origins))
+                        })
+                        .collect();
+                    let gaps = kept.gaps.clone();
+                    pass.facts.insert(fid, Facts { gaps, flows });
+                }
+                _ => previous.queue(fid, &mut pass.pending),
+            }
+        }
+        pass.previous = Some(previous);
+        pass
+    }
+
+    /// The functions this pass is about.
     pub fn scope(&self) -> &BTreeSet<FuncId> {
         &self.scope
     }
 
-    /// Analyzes the functions of `cfgs` that are in scope. Their callees in scope must be in
-    /// `cfgs` too or have been visited before, as
+    /// The files of `batch` that hold a function still to visit. A visit can queue more, in the
+    /// same batch or a later one.
+    pub fn files_to_visit(&self, batch: &[FileId]) -> BTreeSet<FileId> {
+        if self.stopped.is_some() {
+            return BTreeSet::new();
+        }
+        self.pending
+            .iter()
+            .map(|&fid| self.model.func(fid).file)
+            .filter(|file| batch.contains(file))
+            .collect()
+    }
+
+    /// Gives up on what is queued in `files`, whose CFGs could not be had.
+    pub fn skip(&mut self, files: &BTreeSet<FileId>) {
+        let model = self.model;
+        self.pending
+            .retain(|&fid| !files.contains(&model.func(fid).file));
+    }
+
+    /// Analyzes the queued functions of `cfgs`. Their callees in scope must be in `cfgs` too or
+    /// have been visited before, as
     /// [`callee_first_file_batches`](crate::callee_first_file_batches) arranges.
     pub fn visit(
         &mut self,
@@ -109,6 +261,13 @@ impl<'a> LostTaintPass<'a> {
             .collect();
 
         for scc in compute_tarjan_sccs_subset(model, Some(&present)) {
+            if !scc.iter().any(|fid| self.pending.contains(fid)) {
+                continue;
+            }
+            // A cycle starts over, or taint it passes around would outlive an edit.
+            for fid in &scc {
+                self.effects.remove(fid);
+            }
             let is_cyclic = scc.len() > 1
                 || scc
                     .first()
@@ -154,7 +313,53 @@ impl<'a> LostTaintPass<'a> {
                     break;
                 }
             }
+            for fid in &scc {
+                if cfgs.contains_key(fid) {
+                    self.pending.remove(fid);
+                }
+            }
+            let Some(previous) = &self.previous else {
+                continue;
+            };
+            for &fid in &scc {
+                if previous.effects.get(&fid) == self.effects.get(&fid) {
+                    continue;
+                }
+                for &caller in previous.callers.get(&fid).into_iter().flatten() {
+                    if !scc.contains(&caller) {
+                        previous.queue(caller, &mut self.pending);
+                    }
+                }
+            }
         }
+    }
+
+    /// [`finish`](Self::finish), leaving what was found in `memo` for the next revision. A
+    /// stopped pass leaves it empty.
+    pub(crate) fn finish_into(self, memo: &mut LostTaintMemo) -> Vec<IncompleteSiteKey> {
+        memo.funcs.clear();
+        if self.stopped.is_none() && !self.limits.should_stop() {
+            let model = self.model;
+            for (&fid, facts) in &self.facts {
+                if self.pending.contains(&fid) {
+                    continue;
+                }
+                let entry = FuncMemo {
+                    links: links_of(model, fid),
+                    effects: self.effects.get(&fid).cloned().unwrap_or_default(),
+                    gaps: facts.gaps.clone(),
+                    flows: facts
+                        .flows
+                        .iter()
+                        .map(|(&(callee, param), &origins)| {
+                            ((key_of(model, callee), param), origins)
+                        })
+                        .collect(),
+                };
+                memo.funcs.insert(key_of(model, fid), entry);
+            }
+        }
+        self.finish()
     }
 
     /// Returns the lossy sites that a tainted value reaches, each once and with no rule. A pass

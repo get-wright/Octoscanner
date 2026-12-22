@@ -16,7 +16,8 @@ pub use interproc::{
     AccessPath, CallableSpanTable, FileSpanMap, FunctionSummary, IncrementalRuleCache,
     IncrementalSolveInput, IncrementalSolveStats, InterprocFinding, InterprocOutput,
     compute_lost_scope, compute_relevant_funcs, compute_tarjan_sccs, solve_taint_flows,
-    solve_taint_rule, solve_taint_rule_incremental, solve_taint_rule_with_bound_specs,
+    solve_taint_flows_incremental, solve_taint_rule, solve_taint_rule_incremental,
+    solve_taint_rule_with_bound_specs,
 };
 pub use lost::{LostTaintPass, callee_first_file_batches};
 pub use models::{LibraryCallModel, LibraryModelCatalog};

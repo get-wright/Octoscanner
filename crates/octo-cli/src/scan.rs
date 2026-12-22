@@ -2648,7 +2648,13 @@ fn solve_and_collect_two_pass(
                         let cfgs = flow_cfgs.get(&fid).or_else(|| lowered.get(&fid))?;
                         Some((fid, cfgs))
                     });
-                    visit_lost_batch(&mut passes, program_model, files, &raw_specs);
+                    visit_lost_batch(
+                        &mut passes,
+                        program_model,
+                        files,
+                        &raw_specs,
+                        Some(ctx.pool),
+                    );
                 },
             );
         }
@@ -2663,12 +2669,13 @@ fn solve_and_collect_two_pass(
     true
 }
 
-/// Feeds the CFGs of one batch of files to the lost-taint pass of each rule.
-fn visit_lost_batch<'a>(
+/// Feeds the CFGs of one batch of files to the lost-taint pass of each rule, on `pool` if any.
+pub(crate) fn visit_lost_batch<'a>(
     passes: &mut [(RuleId, LostTaintPass<'_>)],
     program_model: &ProgramModel,
     files: impl Iterator<Item = (FileId, &'a FileCfgs)>,
     raw_specs: &FxHashMap<FileId, &[RawSpecMatch]>,
+    pool: Option<&rayon::ThreadPool>,
 ) {
     let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
     for (file_id, cfgs) in files {
@@ -2678,7 +2685,7 @@ fn visit_lost_batch<'a>(
             }
         }
     }
-    passes.par_iter_mut().for_each(|(rule_id, pass)| {
+    let visit = |(rule_id, pass): &mut (RuleId, LostTaintPass<'_>)| {
         let bound: BTreeMap<FuncId, BoundTaintSpecs> = cfg_map
             .iter()
             .filter(|(fid, _)| pass.scope().contains(fid))
@@ -2692,7 +2699,11 @@ fn visit_lost_batch<'a>(
             .collect();
         let bound = bound.iter().map(|(&fid, b)| (fid, b)).collect();
         pass.visit(&cfg_map, &bound);
-    });
+    };
+    match pool {
+        Some(pool) => pool.install(|| passes.par_iter_mut().for_each(visit)),
+        None => passes.iter_mut().for_each(visit),
+    }
 }
 
 /// Who runs the lost-taint pass of a solve.

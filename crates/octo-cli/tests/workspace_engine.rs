@@ -1381,6 +1381,148 @@ fn lost_taint_gaps_follow_the_first_and_last_sink_across_edits() {
     }
 }
 
+/// Watch revisits lost taint only where an edit can change it. What an untouched caller gets
+/// from an edited callee, and what a call cycle passes around, must still match a cold scan.
+#[test]
+fn revisited_lost_taint_matches_cold_scan_when_callees_change() {
+    for cap in [CacheConfig::default().max_bytes, 0] {
+        let pass_on = "def keep(x):\n    return x\n";
+        let drop = "def keep(x):\n    return \"c\"\n";
+        let ping_taints = "from pong import pong\n\ndef ping(out, n):\n    if n:\n        pong(out, n)\n    else:\n        out.append(src())\n";
+        let ping_clean = "from pong import pong\n\ndef ping(out, n):\n    if n:\n        pong(out, n)\n    else:\n        out.append(1)\n";
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            ("s.py", "def s():\n    sink(1)\n"),
+            ("keep.py", pass_on),
+            (
+                "a.py",
+                "from wrap import wrap\nfrom far import lose\n\ndef a():\n    lose(wrap(src()))\n",
+            ),
+            // Untouched throughout, and what it returns depends on the file that is edited.
+            (
+                "wrap.py",
+                "from keep import keep\n\ndef wrap(y):\n    return keep(y)\n",
+            ),
+            ("far.py", "def lose(x):\n    mystery(x)\n"),
+            ("ping.py", ping_taints),
+            (
+                "pong.py",
+                "from ping import ping\n\ndef pong(out, n):\n    ping(out, n - 1)\n",
+            ),
+            (
+                "b.py",
+                "from pong import pong\n\ndef b():\n    got = []\n    pong(got, 3)\n    mystery_b(got)\n",
+            ),
+            (
+                "n.py",
+                "from late import late\n\ndef n():\n    late(value=src())\n",
+            ),
+        ]);
+        let cfg = EngineConfig {
+            cache: CacheConfig { max_bytes: cap },
+            ..EngineConfig::default()
+        };
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: GAP_RULES,
+        }];
+        let mut engine = WorkspaceEngine::initialize(cfg, &rules, &adapter).unwrap();
+
+        let check = |label: &str, report: &ScanReport, exit, adapter: &_, lost: &[&str]| {
+            let label = format!("cap-{cap}: {label}");
+            assert_matches_cold(&label, report, exit, adapter, GAP_RULES, &[]);
+            let json = report_to_json(report);
+            let found: BTreeSet<&str> = json["completeness"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT")
+                .map(|d| d["file"].as_str().unwrap())
+                .collect();
+            assert_eq!(found, lost.iter().copied().collect(), "[{label}] {json}");
+        };
+        check(
+            "start",
+            &engine.last_result().report,
+            engine.last_result().exit_code,
+            &adapter,
+            &["b.py", "far.py", "n.py"],
+        );
+
+        for (label, path, content, lost) in [
+            (
+                "callee stops returning its argument",
+                "keep.py",
+                drop,
+                &["b.py", "n.py"][..],
+            ),
+            (
+                "and returns it again",
+                "keep.py",
+                pass_on,
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "far callee moves",
+                "far.py",
+                "# moved\ndef lose(x):\n    mystery(x)\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "callee gains a parameter before the used one",
+                "far.py",
+                "def lose(flag, x=None):\n    mystery(x)\n",
+                &["b.py", "n.py"],
+            ),
+            (
+                "and loses it",
+                "far.py",
+                "def lose(x):\n    mystery(x)\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "the source leaves a call cycle",
+                "ping.py",
+                ping_clean,
+                &["far.py", "n.py"],
+            ),
+            (
+                "and comes back",
+                "ping.py",
+                ping_taints,
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "the cycle is broken",
+                "pong.py",
+                "def pong(out, n):\n    pass\n",
+                &["far.py", "n.py"],
+            ),
+            (
+                "and closed again",
+                "pong.py",
+                "from ping import ping\n\ndef pong(out, n):\n    ping(out, n - 1)\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "the missing module appears, which resolves an untouched call",
+                "late.py",
+                "def late(value):\n    pass\n",
+                &["b.py", "far.py"],
+            ),
+            (
+                "its parameter is renamed, so the keyword binds nothing",
+                "late.py",
+                "def late(other):\n    pass\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+        ] {
+            adapter.write(path, content);
+            let result = engine.poll_and_apply(&mut adapter);
+            check(label, &result.report, result.exit_code, &adapter, lost);
+        }
+    }
+}
+
 #[test]
 fn toggling_taint_exactness_on_sanitizer_and_source_matches_cold_scan() {
     let make_rules = |src_exact: bool, san_exact: bool| {

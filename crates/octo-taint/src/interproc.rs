@@ -7,7 +7,7 @@
 //! so whitespace/body-span shifts never invalidate downstream callers (ADR 0005).
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
-use crate::lost::LostTaintPass;
+use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::solver::{TaintLimits, TaintTraceStep};
 use octo_core::{
@@ -1762,6 +1762,7 @@ pub struct IncrementalRuleCache {
         BTreeMap<(FileId, CallableId), BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>>,
     prev_param_names: BTreeMap<(FileId, CallableId), Vec<String>>,
     prev_is_cyclic: BTreeMap<(FileId, CallableId), bool>,
+    lost: LostTaintMemo,
 }
 
 impl IncrementalRuleCache {
@@ -1869,8 +1870,44 @@ impl IncrementalRuleCache {
         }
     }
 
+    /// Starts the rule's lost-taint pass from the cached endpoints, keeping what the previous
+    /// revision found about functions an edit to `dirty_files` cannot have changed. Run it
+    /// after the solve, and end it with [`keep_lost_taint`](Self::keep_lost_taint).
+    pub fn lost_taint_pass<'a>(
+        &self,
+        model: &'a ProgramModel,
+        library_models: &'a LibraryModelCatalog,
+        limits: TaintLimits<'a>,
+        dirty_files: &BTreeSet<FileId>,
+    ) -> LostTaintPass<'a> {
+        let endpoints = |keys: &BTreeSet<(FileId, CallableId)>| -> BTreeSet<FuncId> {
+            keys.iter()
+                .filter_map(|&(f, c)| model.func_id(f, c))
+                .collect()
+        };
+        let scope = compute_lost_scope(
+            model,
+            &endpoints(&self.fn_has_source),
+            &endpoints(&self.fn_has_sink),
+        );
+        LostTaintPass::resume(
+            model,
+            library_models,
+            scope,
+            limits,
+            &self.lost,
+            dirty_files,
+        )
+    }
+
+    /// Ends a [`lost_taint_pass`](Self::lost_taint_pass) and returns its gaps.
+    pub fn keep_lost_taint(&mut self, pass: LostTaintPass<'_>) -> Vec<IncompleteSiteKey> {
+        pass.finish_into(&mut self.lost)
+    }
+
     /// Updates cached source/sink presence for `dirty_files` and returns the exact set of
-    /// `FileId`s whose CFGs/RawSpecs may be needed to incrementally solve this rule.
+    /// `FileId`s whose CFGs/RawSpecs may be needed to solve this rule with
+    /// [`solve_taint_flows_incremental`].
     pub fn plan_needed_files(
         &mut self,
         model: &ProgramModel,
@@ -1901,8 +1938,7 @@ impl IncrementalRuleCache {
             .iter()
             .filter_map(|&(f, c)| model.func_id(f, c))
             .collect();
-        // The lost pass needs more files than the summary solve, never fewer.
-        let relevant = compute_lost_scope(model, &src_funcs, &sink_funcs);
+        let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
         relevant
             .into_iter()
             .map(|fid| model.func(fid).file)
@@ -2141,46 +2177,49 @@ fn apply_remaps_to_trace_data(
     updated
 }
 
-/// Runs the lost-taint pass over everything the cached sources can reach. It is cheap enough to
-/// run from scratch, so a watch update reports exactly what a cold scan would.
-fn lost_taint_of_cache(
-    input: &IncrementalSolveInput<'_>,
-    cache: &IncrementalRuleCache,
-) -> Vec<IncompleteSiteKey> {
-    let model = input.model;
-    let src_funcs: BTreeSet<FuncId> = cache
-        .fn_has_source
-        .iter()
-        .filter_map(|&(f, c)| model.func_id(f, c))
-        .collect();
-    let sink_funcs: BTreeSet<FuncId> = cache
-        .fn_has_sink
-        .iter()
-        .filter_map(|&(f, c)| model.func_id(f, c))
-        .collect();
-    let scope = compute_lost_scope(model, &src_funcs, &sink_funcs);
-    let owned: BTreeMap<FuncId, BoundTaintSpecs> = scope
-        .iter()
-        .filter_map(|&fid| {
-            let cfg = *input.cfgs.get(&fid)?;
-            let specs = input.raw_specs_by_file.get(&cfg.file)?;
-            specs
-                .iter()
-                .any(|s| s.rule_id == input.rule_id)
-                .then(|| (fid, bind_taint_specs(cfg, specs, input.rule_id)))
-        })
-        .collect();
-    let bound = owned.iter().map(|(&f, b)| (f, b)).collect();
-    let mut lost = LostTaintPass::new(model, input.library_models, scope, *input.limits);
-    lost.visit(input.cfgs, &bound);
-    lost.finish()
-}
-
 /// Incrementally solves context-sensitive interprocedural taint for one rule, reusing cached
 /// span-decoupled [`FunctionSummary`]s across revisions and enforcing Early Cutoff #2 (ADR 0005).
 ///
 /// Produces findings, summaries, and completeness diagnostics identical to [`solve_taint_rule`].
 pub fn solve_taint_rule_incremental(
+    input: &IncrementalSolveInput<'_>,
+    cache: &mut IncrementalRuleCache,
+) -> (InterprocOutput, IncrementalSolveStats) {
+    let (mut output, stats) = solve_taint_flows_incremental(input, cache);
+    let IncrementalSolveInput {
+        model,
+        cfgs,
+        raw_specs_by_file,
+        rule_id,
+        library_models,
+        limits,
+        dirty_files,
+        ..
+    } = *input;
+    let mut pass = cache.lost_taint_pass(model, library_models, *limits, dirty_files);
+    let owned: BTreeMap<FuncId, BoundTaintSpecs> = pass
+        .scope()
+        .iter()
+        .filter_map(|&fid| {
+            let cfg = *cfgs.get(&fid)?;
+            let specs = raw_specs_by_file.get(&cfg.file)?;
+            specs
+                .iter()
+                .any(|s| s.rule_id == rule_id)
+                .then(|| (fid, bind_taint_specs(cfg, specs, rule_id)))
+        })
+        .collect();
+    let bound = owned.iter().map(|(&f, b)| (f, b)).collect();
+    pass.visit(cfgs, &bound);
+    output.incomplete.extend(cache.keep_lost_taint(pass));
+    output.incomplete.sort_unstable();
+    output.incomplete.dedup();
+    (output, stats)
+}
+
+/// [`solve_taint_rule_incremental`] without lost taint, for a caller that runs
+/// [`IncrementalRuleCache::lost_taint_pass`] itself and so does not load its CFGs here.
+pub fn solve_taint_flows_incremental(
     input: &IncrementalSolveInput<'_>,
     cache: &mut IncrementalRuleCache,
 ) -> (InterprocOutput, IncrementalSolveStats) {
@@ -2214,8 +2253,6 @@ pub fn solve_taint_rule_incremental(
         rule_id,
         &mut prebound_specs,
     );
-
-    let lost = lost_taint_of_cache(input, cache);
 
     let (relevant_funcs, scc_order) = if cache.spec_files.is_empty() {
         if raw_specs_by_file.is_empty() && !cache.initialized {
@@ -2259,11 +2296,7 @@ pub fn solve_taint_rule_incremental(
             cache.prev_param_names.clear();
             cache.prev_is_cyclic.clear();
             cache.initialized = true;
-            let output = InterprocOutput {
-                incomplete: lost,
-                ..InterprocOutput::default()
-            };
-            return (output, stats);
+            return (InterprocOutput::default(), stats);
         }
         let sccs = compute_tarjan_sccs_subset(model, Some(&relevant));
         (relevant, sccs)
@@ -2659,7 +2692,7 @@ pub fn solve_taint_rule_incremental(
     // Ensure rule_id on cached findings/incomplete matches the active compiled RuleId.
     let mut all_findings: BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding> =
         BTreeMap::new();
-    let mut all_incomplete: BTreeSet<IncompleteSiteKey> = lost.into_iter().collect();
+    let mut all_incomplete: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
 
     for key in key_to_cur_fid.keys() {
         if let Some(findings) = cache.fn_findings.get_mut(key) {
