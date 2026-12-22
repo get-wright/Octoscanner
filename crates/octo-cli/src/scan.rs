@@ -23,9 +23,9 @@ use octo_lang::{
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits,
-    analyze_local_taint_with_hints, bind_taint_specs, bind_taint_specs_resolved,
-    compute_relevant_funcs, solve_taint_rule, solve_taint_rule_with_bound_specs,
+    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits, bind_taint_specs,
+    bind_taint_specs_resolved, compute_relevant_funcs, solve_taint_rule,
+    solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1263,7 +1263,6 @@ pub fn run_scan_with_cfg_threshold(
                 };
 
                 let mut search_findings = Vec::new();
-                let mut taint_findings = Vec::new();
                 let mut taint_data: Option<TaintFileData> = None;
                 let mut go_taint_data: Option<GoTaintFileData> = None;
                 let mut c_taint_data: Option<CTaintFileData> = None;
@@ -1539,21 +1538,6 @@ pub fn run_scan_with_cfg_threshold(
                                 raw_specs: match_out.raw_taint_specs,
                                 rule_endpoints,
                             });
-                        } else {
-                            let taint_out = analyze_local_taint_with_hints(
-                                &file_cfgs,
-                                &lowered.ast,
-                                &match_out.raw_taint_specs,
-                                &[],
-                                &default_library_models,
-                                &taint_limits,
-                            );
-                            record_incomplete(
-                                &mut acc.incomplete,
-                                taint_out.incomplete,
-                                bounded_by_scan,
-                            );
-                            taint_findings = taint_out.findings;
                         }
                     }
 
@@ -1562,7 +1546,7 @@ pub fn run_scan_with_cfg_threshold(
                     drop(lowered.ast);
                 }
 
-                if !search_findings.is_empty() || !taint_findings.is_empty() {
+                if !search_findings.is_empty() {
                     let mut pushed_tu_text = false;
                     let mut ensure_tu_text = |acc: &mut WorkerResult| {
                         if !pushed_tu_text {
@@ -1585,34 +1569,8 @@ pub fn run_scan_with_cfg_threshold(
                             });
                         }
                     }
-                    for tf in taint_findings {
-                        if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
-                            ensure_tu_text(&mut acc);
-                            let trace = tf
-                                .trace
-                                .into_iter()
-                                .map(|step| RawTraceStep {
-                                    kind: step.kind,
-                                    file: target.file_id,
-                                    rel_path: target.rel_path.clone(),
-                                    span: step.span,
-                                    message: step.message,
-                                })
-                                .collect();
-                            acc.findings.push(RawFinding {
-                                rule_id: tf.rule_id,
-                                rule_name: meta.rule_id.clone(),
-                                severity: meta.severity,
-                                message: meta.message.clone(),
-                                file: target.file_id,
-                                rel_path: target.rel_path.clone(),
-                                span: tf.sink_span,
-                                trace,
-                            });
-                        }
-                    }
                 } else {
-                    // Release source buffer immediately for files without structural/local findings (ADR 0005);
+                    // Release source buffer immediately for files without structural findings (ADR 0005);
                     // cross-file taint findings reload text on demand only for referenced files.
                     drop(text);
                 }
