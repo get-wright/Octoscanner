@@ -1090,3 +1090,273 @@ fn lost_taint_is_reported_only_when_the_program_has_a_sink() {
     assert_eq!(out.gaps(&files), gap_sites("a.py", &["mystery(src())"]));
     assert_eq!(out.code, 3);
 }
+
+#[test]
+fn straight_line_field_paths_stay_exact() {
+    let py = "\
+def parents(n):
+    sink(n.parent.parent.parent.name)
+def keys(cfg):
+    sink(cfg[\"a\"][\"b\"][\"c\"])
+def m(x):
+    x.id = src()
+    parents(x)
+    keys(x)
+def parents_hit(n):
+    sink(n.parent.parent.parent.name)
+def keys_hit(cfg):
+    sink(cfg[\"a\"][\"b\"][\"c\"])
+def hit(x, y):
+    x.parent.parent.parent.name = src()
+    parents_hit(x)
+    y[\"a\"][\"b\"][\"c\"] = src()
+    keys_hit(y)
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", py)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[10, 12]));
+
+    let go = "\
+package m
+
+func g(n *Node, m map[string]map[string]map[string]string) {
+	sink(n.parent.parent.parent.name)
+	sink(m[\"a\"][\"b\"][\"c\"])
+}
+func a(x *Node) {
+	x.id = src()
+	g(x, x)
+}
+";
+    let out = scan(
+        &taint_rule("go", &["src()"], &[], false),
+        &[("a.go", go)],
+        &[],
+    );
+    assert_eq!(out.findings(), BTreeSet::new());
+
+    let c = "\
+void g(struct node *n, char ***v) {
+	sink(n->parent->parent->parent->name);
+	sink(v[0][1][2]);
+}
+void a(struct node *x) {
+	x->id = src();
+	g(x, x);
+}
+";
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        let out = scan(
+            &taint_rule(language, &["src()"], &[], false),
+            &[(file, c)],
+            &[],
+        );
+        assert_eq!(out.findings(), BTreeSet::new(), "{language}");
+    }
+}
+
+#[test]
+fn a_loop_keeps_the_field_read_after_the_walk() {
+    let cases = [
+        (
+            "python",
+            "a.py",
+            "\
+def g(n):
+    while n:
+        sink(n.cmd)
+        n = n.next
+def other(n):
+    n.name = src()
+    g(n)
+",
+            "\
+def h(n):
+    while n:
+        sink(n.cmd)
+        n = n.next
+def deep(n):
+    n.next.next.next.cmd = src()
+    h(n)
+",
+            3,
+        ),
+        (
+            "go",
+            "a.go",
+            "\
+package m
+
+func g(n *Node) {
+	for n != nil {
+		sink(n.cmd)
+		n = n.next
+	}
+}
+func other(n *Node) {
+	n.name = src()
+	g(n)
+}
+",
+            "\
+package m
+
+func h(n *Node) {
+	for n != nil {
+		sink(n.cmd)
+		n = n.next
+	}
+}
+func deep(n *Node) {
+	n.next.next.next.cmd = src()
+	h(n)
+}
+",
+            5,
+        ),
+        (
+            "c",
+            "a.c",
+            "\
+void g(struct node *n) {
+	while (n) {
+		sink(n->cmd);
+		n = n->next;
+	}
+}
+void other(struct node *n) {
+	n->name = src();
+	g(n);
+}
+",
+            "\
+void h(struct node *n) {
+	while (n) {
+		sink(n->cmd);
+		n = n->next;
+	}
+}
+void deep(struct node *n) {
+	n->next->next->next->cmd = src();
+	h(n);
+}
+",
+            3,
+        ),
+        (
+            "cpp",
+            "a.cpp",
+            "\
+void g(Node *n) {
+	while (n) {
+		sink(n->cmd);
+		n = n->next;
+	}
+}
+void other(Node *n) {
+	n->name = src();
+	g(n);
+}
+",
+            "\
+void h(Node *n) {
+	while (n) {
+		sink(n->cmd);
+		n = n->next;
+	}
+}
+void deep(Node *n) {
+	n->next->next->next->cmd = src();
+	h(n);
+}
+",
+            3,
+        ),
+    ];
+    for (language, file, clean, tainted, line) in cases {
+        let rule = taint_rule(language, &["src()"], &[], false);
+        let out = scan(&rule, &[(file, clean)], &[]);
+        assert_eq!(out.findings(), BTreeSet::new(), "{language}");
+        assert_eq!(out.code, 0, "{language}: {}", out.report["completeness"]);
+        assert_eq!(
+            out.report["completeness"]["summary"]["degradation"],
+            serde_json::json!({}),
+            "{language}"
+        );
+        let out = scan(&rule, &[(file, tainted)], &[]);
+        assert_eq!(out.findings(), lines(file, &[line]), "{language}");
+        assert_eq!(
+            out.report["completeness"]["summary"]["degradation"],
+            serde_json::json!({}),
+            "{language}"
+        );
+    }
+}
+
+#[test]
+fn a_walk_by_recursion_or_over_several_fields_keeps_the_field_read_after_it() {
+    let code = "\
+def walk(n):
+    if n:
+        sink(n.cmd)
+        walk(n.next)
+def tree(n):
+    if n:
+        sink(n.cmd)
+        tree(n.left)
+        tree(n.right)
+def even(n):
+    sink(n.cmd)
+    odd(n.a)
+def odd(n):
+    even(n.b)
+def several(n, k):
+    while n:
+        sink(n.cmd)
+        if k == 1:
+            n = n.a
+        elif k == 2:
+            n = n.b
+        elif k == 3:
+            n = n.c
+        elif k == 4:
+            n = n.d
+        elif k == 5:
+            n = n.e
+        else:
+            n = n.f.g
+def clean(n):
+    n.name = src()
+    walk(n)
+    tree(n)
+    even(n)
+    several(n, 1)
+def walk_hit(n):
+    if n:
+        sink(n.cmd)
+        walk_hit(n.next)
+def tree_hit(n):
+    if n:
+        sink(n.cmd)
+        tree_hit(n.left)
+        tree_hit(n.right)
+def hit(n, m):
+    n.next.next.next.cmd = src()
+    walk_hit(n)
+    m.left.right.right.cmd = src()
+    tree_hit(m)
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &["--strict-complete"],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[38, 42]));
+    assert_eq!(
+        out.report["completeness"]["summary"]["degradation"],
+        serde_json::json!({})
+    );
+}

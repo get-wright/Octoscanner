@@ -9,6 +9,9 @@
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
+use crate::path::{
+    any_depth, covers, fold_repeats, has_repeat, is_any_depth, push_step, walks_cycle, widen,
+};
 use crate::solver::{TaintLimits, TaintTraceStep};
 use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
@@ -176,34 +179,6 @@ enum SymOrigin {
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
 
-/// Final step of a widened parameter path: everything reachable below the preceding offsets.
-/// No supported language allows this as a field name.
-const ANY_DEPTH_FIELD: &str = "*";
-
-fn any_depth() -> LvalOffset {
-    LvalOffset::Field(ANY_DEPTH_FIELD.to_string())
-}
-
-fn is_any_depth(off: &LvalOffset) -> bool {
-    matches!(off, LvalOffset::Field(name) if name == ANY_DEPTH_FIELD)
-}
-
-/// Returns the position of the first offset that occurs again later in `offsets`, or of the
-/// any-depth step. Such a path walks a cycle (`b.next.next`) and may be widened without loss.
-fn cycle_start(offsets: &[LvalOffset]) -> Option<usize> {
-    offsets
-        .iter()
-        .enumerate()
-        .position(|(i, off)| is_any_depth(off) || offsets[i + 1..].contains(off))
-}
-
-/// `offsets[..len]` followed by the any-depth step.
-fn widened_at(offsets: &[LvalOffset], len: usize) -> Vec<LvalOffset> {
-    let mut out = offsets[..len].to_vec();
-    out.push(any_depth());
-    out
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SymTaintSet {
     origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>>,
@@ -287,7 +262,7 @@ impl SymTaintSet {
             {
                 let idx = *param_idx as usize;
                 counts[idx] = counts[idx].saturating_add(1);
-                if cycle_start(offsets).is_none() {
+                if !walks_cycle(offsets) {
                     acyclic[idx] = acyclic[idx].saturating_add(1);
                 }
             }
@@ -325,8 +300,7 @@ impl SymTaintSet {
             };
             match self.origins.get_mut(&norm_origin) {
                 None => {
-                    self.origins.insert(norm_origin, steps.clone());
-                    changed = true;
+                    changed |= self.insert_uncovered(norm_origin, steps);
                 }
                 Some(existing) => {
                     if is_better_trace(steps, existing) {
@@ -388,9 +362,83 @@ impl SymTaintSet {
         }
     }
 
-    /// Extends every symbolic `Param` origin by reading field/index offset `off`. A walk that
-    /// takes the same step a third time (`b = b.next` in a loop, `f(x.next)`) is widened to any
-    /// depth so it converges; `max_depth` bounds the remaining acyclic paths.
+    /// Adds an origin this set does not hold yet, unless a repeating path already describes it.
+    /// A new repeating path replaces the paths it describes.
+    fn insert_uncovered(&mut self, origin: SymOrigin, steps: &[TaintTraceStep]) -> bool {
+        if let SymOrigin::Param { param_idx, offsets } = &origin {
+            let same_param = |o: &SymOrigin| match o {
+                SymOrigin::Param {
+                    param_idx: p,
+                    offsets,
+                } if p == param_idx => Some(offsets.clone()),
+                _ => None,
+            };
+            let covered = self.origins.keys().any(|o| {
+                matches!(o, SymOrigin::Param { param_idx: p, offsets: general }
+                    if p == param_idx && has_repeat(general) && covers(general, offsets))
+            });
+            if covered {
+                return false;
+            }
+            if has_repeat(offsets) {
+                self.origins.retain(|o, _| {
+                    same_param(o).is_none_or(|specific| !covers(offsets, &specific))
+                });
+            }
+        }
+        self.origins.insert(origin, steps.to_vec());
+        true
+    }
+
+    /// Rewrites the paths a loop has just derived from those in `seen`, the values it had on
+    /// entry, so that they converge. See [`widen`].
+    fn widen_from(&mut self, seen: &Self, max_depth: usize) {
+        let paths_of = |param: u32| {
+            seen.origins.keys().filter_map(move |o| match o {
+                SymOrigin::Param { param_idx, offsets } if *param_idx == param => {
+                    Some(offsets.as_slice())
+                }
+                _ => None,
+            })
+        };
+        let widened: Vec<(SymOrigin, SymOrigin)> = self
+            .origins
+            .keys()
+            .filter_map(|origin| {
+                let SymOrigin::Param { param_idx, offsets } = origin else {
+                    return None;
+                };
+                if seen.origins.contains_key(origin)
+                    || paths_of(*param_idx).any(|old| covers(old, offsets))
+                {
+                    return None;
+                }
+                let offsets = widen(offsets, paths_of(*param_idx), max_depth)?;
+                Some((
+                    origin.clone(),
+                    SymOrigin::Param {
+                        param_idx: *param_idx,
+                        offsets,
+                    },
+                ))
+            })
+            .collect();
+        for (from, to) in widened {
+            if let Some(steps) = self.origins.remove(&from) {
+                self.origins
+                    .entry(to)
+                    .and_modify(|cur| {
+                        if is_better_trace(&steps, cur) {
+                            cur.clone_from(&steps);
+                        }
+                    })
+                    .or_insert(steps);
+            }
+        }
+    }
+
+    /// Extends every symbolic `Param` origin by reading field/index offset `off`. A path past
+    /// `max_depth` that takes a step again is folded into a repeating one.
     fn project_offset(
         &self,
         off: &LvalOffset,
@@ -404,18 +452,13 @@ impl SymTaintSet {
                 SymOrigin::Param { param_idx, offsets } => {
                     let next = if self.is_param_widened(*param_idx) {
                         vec![any_depth()]
-                    } else if offsets.last().is_some_and(is_any_depth) {
-                        offsets.clone()
-                    } else if offsets.iter().filter(|o| *o == off).count() >= 2 {
-                        let first = offsets.iter().position(|o| o == off).unwrap_or(0);
-                        widened_at(offsets, first)
                     } else {
                         let mut next = offsets.clone();
-                        next.push(off.clone());
+                        push_step(&mut next, off);
                         if next.len() <= max_depth || is_any_depth(off) {
                             next
-                        } else if let Some(start) = cycle_start(&next) {
-                            widened_at(&next, start)
+                        } else if let Some(folded) = fold_repeats(&next) {
+                            folded
                         } else {
                             *depth_exceeded = true;
                             offsets.clone()
@@ -616,6 +659,9 @@ impl SymShape {
                 },
                 Some(_),
             ) => Self::collapsed_from_set(own.clone()),
+            (_, Some((head @ LvalOffset::Repeat(_), tail))) => {
+                self.read_repeated(head, tail, max_depth, depth_exceeded)
+            }
             (
                 Self::Obj {
                     own,
@@ -674,7 +720,106 @@ impl SymShape {
                         Self::from_set(proj).read_shape(tail, max_depth, depth_exceeded)
                     }
                 },
+                LvalOffset::Repeat(_) => unreachable!("read by `read_repeated`"),
             },
+        }
+    }
+
+    /// Reads `tail` one or more `repeat` steps down.
+    fn read_repeated(
+        &self,
+        repeat: &LvalOffset,
+        tail: &[LvalOffset],
+        max_depth: usize,
+        depth_exceeded: &mut bool,
+    ) -> Self {
+        let (
+            Self::Obj {
+                own,
+                fields,
+                dynamic_index,
+                clean_fields,
+                ..
+            },
+            LvalOffset::Repeat(steps),
+        ) = (self, repeat)
+        else {
+            return Self::Bot;
+        };
+        let mut out = Self::Bot;
+        // Whether some step reads what the value as a whole holds.
+        let mut inherits = false;
+        for step in steps {
+            let child = match step {
+                LvalOffset::Field(name) => {
+                    let child = fields.get(name);
+                    inherits |= child.is_none() && !clean_fields.contains(name);
+                    child
+                }
+                _ => {
+                    inherits = true;
+                    dynamic_index.as_deref()
+                }
+            };
+            if let Some(child) = child {
+                let here = child.read_shape(tail, max_depth, depth_exceeded);
+                out.join(&here, max_depth, depth_exceeded);
+                let below = child.read_shape_below(repeat, tail, max_depth, depth_exceeded);
+                out.join(&below, max_depth, depth_exceeded);
+            }
+        }
+        if inherits && !own.is_empty() {
+            let projected = own.project_offset(repeat, max_depth, depth_exceeded);
+            let rest = Self::from_set(projected).read_shape(tail, max_depth, depth_exceeded);
+            out.join(&rest, max_depth, depth_exceeded);
+        }
+        out
+    }
+
+    fn read_shape_below(
+        &self,
+        repeat: &LvalOffset,
+        tail: &[LvalOffset],
+        max_depth: usize,
+        depth_exceeded: &mut bool,
+    ) -> Self {
+        match self {
+            Self::Obj {
+                own,
+                collapsed: true,
+                ..
+            } => Self::collapsed_from_set(own.clone()),
+            _ => self.read_repeated(repeat, tail, max_depth, depth_exceeded),
+        }
+    }
+
+    /// Applies [`SymTaintSet::widen_from`] to every value also present in `seen`.
+    fn widen_from(&mut self, seen: &Self, max_depth: usize) {
+        let (
+            Self::Obj {
+                own,
+                fields,
+                dynamic_index,
+                ..
+            },
+            Self::Obj {
+                own: seen_own,
+                fields: seen_fields,
+                dynamic_index: seen_dynamic,
+                ..
+            },
+        ) = (self, seen)
+        else {
+            return;
+        };
+        own.widen_from(seen_own, max_depth);
+        for (name, shape) in fields {
+            if let Some(seen) = seen_fields.get(name) {
+                shape.widen_from(seen, max_depth);
+            }
+        }
+        if let (Some(shape), Some(seen)) = (dynamic_index, seen_dynamic) {
+            shape.widen_from(seen, max_depth);
         }
     }
 
@@ -789,6 +934,8 @@ impl SymShape {
             unreachable!()
         };
         match head {
+            // Only parameter paths repeat, and values are never written through one.
+            LvalOffset::Repeat(_) => unreachable!("written paths come from lowered code"),
             LvalOffset::Field(name) => {
                 if tail.is_empty() && val.is_empty() {
                     fields.remove(name);
@@ -1481,6 +1628,11 @@ fn solve(
                     remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
 
                 let existing = summaries.entry(fid).or_default();
+                let mut remapped_summary = remapped_summary;
+                if is_cyclic {
+                    let max_depth = limits.max_shape_depth as usize;
+                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
+                }
                 let changed = existing.join_from(&remapped_summary);
                 scc_changed |= changed;
             }
@@ -2562,6 +2714,11 @@ pub fn solve_taint_flows_incremental(
                     remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
 
                 let existing = summaries.entry(fid).or_default();
+                let mut remapped_summary = remapped_summary;
+                if is_cyclic {
+                    let max_depth = limits.max_shape_depth as usize;
+                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
+                }
                 let changed = existing.join_from(&remapped_summary);
                 scc_changed |= changed;
             }
@@ -2855,6 +3012,88 @@ fn merge_trace_data(
     (src_remap, sink_remap)
 }
 
+/// Rewrites the parameter paths one more round of a recursion added to `seen`, the summary of
+/// the rounds before it, so that the fixpoint converges. See [`widen`].
+fn widen_recursive_paths(
+    new: &mut FunctionSummary,
+    trace_data: &mut SummaryTraceData,
+    seen: &FunctionSummary,
+    max_depth: usize,
+) {
+    if seen.is_empty() {
+        return;
+    }
+    // `None` drops a path `seen` already describes, `Some` replaces or keeps it.
+    fn rewrite<'a>(
+        path: &AccessPath,
+        seen: impl Iterator<Item = &'a AccessPath> + Clone,
+        max_depth: usize,
+    ) -> Option<AccessPath> {
+        let paths = seen
+            .filter(|p| p.param_idx == path.param_idx)
+            .map(|p| p.offsets.as_slice());
+        if paths.clone().any(|p| covers(p, &path.offsets)) {
+            return None;
+        }
+        let offsets = widen(&path.offsets, paths, max_depth).unwrap_or(path.offsets.clone());
+        Some(AccessPath::new(path.param_idx, offsets))
+    }
+    fn rekey<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to: Option<K>) {
+        if let Some(steps) = map.remove(from)
+            && let Some(to) = to
+        {
+            upsert_shortest_trace(map, to, steps);
+        }
+    }
+
+    for (dst, sources) in &mut new.param_to_return {
+        let Some(old) = seen.param_to_return.get(dst) else {
+            continue;
+        };
+        for path in std::mem::take(sources) {
+            let to = rewrite(&path, old.iter(), max_depth);
+            if to.as_ref() != Some(&path) {
+                rekey(
+                    &mut trace_data.param_ret_traces,
+                    &(dst.clone(), path),
+                    to.clone().map(|p| (dst.clone(), p)),
+                );
+            }
+            sources.extend(to);
+        }
+    }
+    new.param_to_return.retain(|_, sources| !sources.is_empty());
+
+    for (path, sink_func, sink_id) in std::mem::take(&mut new.param_to_sink) {
+        let old = seen
+            .param_to_sink
+            .iter()
+            .filter(|(_, f, k)| (*f, *k) == (sink_func, sink_id))
+            .map(|(p, ..)| p);
+        let to = rewrite(&path, old, max_depth);
+        if to.as_ref() != Some(&path) {
+            rekey(
+                &mut trace_data.param_sink_traces,
+                &(path, sink_func, sink_id),
+                to.clone().map(|p| (p, sink_func, sink_id)),
+            );
+        }
+        new.param_to_sink
+            .extend(to.map(|p| (p, sink_func, sink_id)));
+    }
+
+    for (dst, sources) in &mut new.param_to_param_mutation {
+        let Some(old) = seen.param_to_param_mutation.get(dst) else {
+            continue;
+        };
+        for path in std::mem::take(sources) {
+            sources.extend(rewrite(&path, old.iter(), max_depth));
+        }
+    }
+    new.param_to_param_mutation
+        .retain(|_, sources| !sources.is_empty());
+}
+
 struct FnSolveEnv<'a> {
     model: &'a ProgramModel,
     summaries: &'a BTreeMap<FuncId, FunctionSummary>,
@@ -2926,6 +3165,7 @@ fn analyze_function_summary(
     worklist.push_back(cfg.entry);
     in_queue[cfg.entry.0 as usize] = true;
 
+    let loop_header = loop_headers(cfg.entry, &succs);
     let mut visits: Vec<u32> = vec![0; n];
     let mut cfg_budget_exceeded = false;
     let mut depth_exceeded = false;
@@ -3035,6 +3275,15 @@ fn analyze_function_summary(
                     in_envs[si] = Some(env.clone());
                     true
                 }
+                Some(existing) if loop_header[si] => {
+                    let mut incoming = env.clone();
+                    for (var, shape) in &mut incoming {
+                        if let Some(seen) = existing.get(var) {
+                            shape.widen_from(seen, ctx.max_shape_depth);
+                        }
+                    }
+                    join_sym_env(existing, &incoming, ctx.max_shape_depth, ctx.depth_exceeded)
+                }
                 Some(existing) => {
                     join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
                 }
@@ -3141,6 +3390,33 @@ fn analyze_function_summary(
         findings: findings.into_values().collect(),
         incomplete,
     }
+}
+
+/// The blocks some edge jumps back to, found by a depth-first walk from `entry`.
+fn loop_headers(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> Vec<bool> {
+    let mut header = vec![false; succs.len()];
+    // `false` while a block is on the walk's stack, `true` once it is finished.
+    let mut state: Vec<Option<bool>> = vec![None; succs.len()];
+    let mut stack = vec![(entry.0 as usize, 0)];
+    state[entry.0 as usize] = Some(false);
+    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+        let Some(&succ) = succs[block].get(*next) else {
+            state[block] = Some(true);
+            stack.pop();
+            continue;
+        };
+        *next += 1;
+        let succ = succ.0 as usize;
+        match state[succ] {
+            None => {
+                state[succ] = Some(false);
+                stack.push((succ, 0));
+            }
+            Some(false) => header[succ] = true,
+            Some(true) => {}
+        }
+    }
+    header
 }
 
 fn join_sym_env(

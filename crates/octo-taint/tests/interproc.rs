@@ -10,7 +10,7 @@ use octo_taint::{
     AccessPath, IncrementalRuleCache, IncrementalSolveInput, LibraryModelCatalog, TaintLimits,
     compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn orig(file: u32, start: u32, end: u32) -> OriginSpan {
     OriginSpan::direct(FileId(file), ByteSpan::new(start, end))
@@ -1564,7 +1564,14 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         &limits,
     );
     assert_eq!(out.incomplete, Vec::new());
-    // The walk `p0.next.next...` is summarized as anything below `p0`.
+    // The walk `p0.next.next...` is summarized as `p0` itself or `next` one or more times.
     let returned = &out.summaries[&FuncId(0)].param_to_return[&Vec::new()];
-    assert!(returned.contains(&AccessPath::new(0, vec![LvalOffset::Field("*".into())])));
+    let walk = LvalOffset::Repeat([LvalOffset::Field("next".into())].into());
+    assert_eq!(
+        *returned,
+        BTreeSet::from([
+            AccessPath::new(0, Vec::new()),
+            AccessPath::new(0, vec![walk])
+        ])
+    );
 }

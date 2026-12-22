@@ -80,6 +80,9 @@ pub enum LvalOffset {
     Field(String),
     /// Dynamic subscript or container element access (container-level, not index-specific).
     DynamicIndex,
+    /// One or more of these steps in any order, for a path a loop or recursion walks. Only the
+    /// taint solver's parameter paths contain it, never lowered code.
+    Repeat(Box<[LvalOffset]>),
 }
 
 /// Explicit assignable location: base variable plus zero or more field/index offsets.

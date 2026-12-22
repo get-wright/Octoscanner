@@ -1,0 +1,184 @@
+//! Field paths relative to a parameter, and how the ones that walk a cycle are summarized.
+//!
+//! A path is a list of [`LvalOffset`] steps. [`LvalOffset::Repeat`] stands for one or more of its
+//! steps, so `n.next.next...cmd` is `[Repeat(next), cmd]` and stays distinct from `n.name`.
+
+use octo_core::LvalOffset;
+
+/// Final step of a path that overflowed: everything reachable below the preceding offsets.
+/// No supported language allows this as a field name.
+const ANY_DEPTH_FIELD: &str = "*";
+
+pub(crate) fn any_depth() -> LvalOffset {
+    LvalOffset::Field(ANY_DEPTH_FIELD.to_string())
+}
+
+pub(crate) fn is_any_depth(off: &LvalOffset) -> bool {
+    matches!(off, LvalOffset::Field(name) if name == ANY_DEPTH_FIELD)
+}
+
+pub(crate) fn has_repeat(path: &[LvalOffset]) -> bool {
+    path.iter().any(|o| matches!(o, LvalOffset::Repeat(_)))
+}
+
+/// The steps `off` may take.
+fn atoms(off: &LvalOffset) -> &[LvalOffset] {
+    match off {
+        LvalOffset::Repeat(set) => set,
+        _ => std::slice::from_ref(off),
+    }
+}
+
+fn within(off: &LvalOffset, set: &[LvalOffset]) -> bool {
+    atoms(off).iter().all(|a| set.contains(a))
+}
+
+fn repeat_of<'a>(steps: impl IntoIterator<Item = &'a LvalOffset>) -> LvalOffset {
+    let mut set: Vec<LvalOffset> = steps.into_iter().flat_map(atoms).cloned().collect();
+    set.sort_unstable();
+    set.dedup();
+    LvalOffset::Repeat(set.into_boxed_slice())
+}
+
+/// Appends one step, merging it with a repeated part it is already covered by.
+pub(crate) fn push_step(path: &mut Vec<LvalOffset>, off: &LvalOffset) {
+    if path.last().is_some_and(is_any_depth) {
+        return;
+    }
+    match off {
+        LvalOffset::Repeat(set) => {
+            while path.last().is_some_and(|last| within(last, set)) {
+                path.pop();
+            }
+        }
+        _ => {
+            if matches!(path.last(), Some(LvalOffset::Repeat(set)) if set.contains(off)) {
+                return;
+            }
+        }
+    }
+    path.push(off.clone());
+}
+
+/// Whether every access `specific` describes is also described by `general`.
+pub(crate) fn covers(general: &[LvalOffset], specific: &[LvalOffset]) -> bool {
+    let Some((head, rest)) = general.split_first() else {
+        return specific.is_empty();
+    };
+    if is_any_depth(head) {
+        return true;
+    }
+    let Some((first, tail)) = specific.split_first() else {
+        return false;
+    };
+    match head {
+        LvalOffset::Repeat(set) => {
+            within(first, set) && (covers(rest, tail) || covers(general, tail))
+        }
+        _ => head == first && covers(rest, tail),
+    }
+}
+
+/// Whether some step of `path` is taken more than once, or the path is already summarized.
+pub(crate) fn walks_cycle(path: &[LvalOffset]) -> bool {
+    path.iter().enumerate().any(|(i, off)| {
+        is_any_depth(off) || matches!(off, LvalOffset::Repeat(_)) || path[i + 1..].contains(off)
+    })
+}
+
+/// Shortens `path` by turning the part that takes steps over again into one repeated step,
+/// keeping what comes before and after it. `None` when no step occurs twice.
+pub(crate) fn fold_repeats(path: &[LvalOffset]) -> Option<Vec<LvalOffset>> {
+    let repeated: Vec<bool> = path
+        .iter()
+        .enumerate()
+        .map(|(i, off)| {
+            atoms(off).iter().any(|a| {
+                path.iter()
+                    .enumerate()
+                    .any(|(j, other)| i != j && atoms(other).contains(a))
+            })
+        })
+        .collect();
+    let first = repeated.iter().position(|&r| r)?;
+    // The longest unbroken run of them, else everything from the first to the last.
+    let mut run = (first, repeated.iter().rposition(|&r| r)? + 1);
+    let mut best = 1;
+    let mut start = 0;
+    for (i, &r) in repeated.iter().chain([&false]).enumerate() {
+        if !r {
+            if i - start > best {
+                best = i - start;
+                run = (start, i);
+            }
+            start = i + 1;
+        }
+    }
+    let mut out = path[..run.0].to_vec();
+    push_step(&mut out, &repeat_of(&path[run.0..run.1]));
+    for off in &path[run.1..] {
+        push_step(&mut out, off);
+    }
+    Some(out)
+}
+
+/// The path to record instead of `new`, found by a loop or recursion that had already recorded
+/// `seen`: where `new` is one of those with steps inserted, the inserted steps repeat.
+/// `None` when `new` extends none of them.
+pub(crate) fn widen<'a>(
+    new: &[LvalOffset],
+    seen: impl Iterator<Item = &'a [LvalOffset]> + Clone,
+    max_depth: usize,
+) -> Option<Vec<LvalOffset>> {
+    if new.iter().any(is_any_depth) {
+        return None;
+    }
+    // The longest recorded path gives the smallest repeated part; its value breaks ties.
+    let (old, prefix) = seen
+        .clone()
+        .filter(|old| old.len() < new.len() && !old.iter().any(is_any_depth))
+        .filter_map(|old| {
+            let common = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+            let prefix = (0..=common).rev().find(|&u| new.ends_with(&old[u..]))?;
+            Some((old, prefix))
+        })
+        .max_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| b.0.cmp(a.0)))?;
+    let suffix = &old[prefix..];
+    let mut out = new[..prefix].to_vec();
+    // A repeated part right before the inserted steps is part of the same walk (`n.a` or `n.b`).
+    let mut start = out.len();
+    while start > 0 && matches!(out[start - 1], LvalOffset::Repeat(_)) {
+        start -= 1;
+    }
+    let step = repeat_of(
+        out[start..]
+            .iter()
+            .chain(&new[prefix..new.len() - suffix.len()]),
+    );
+    out.truncate(start);
+    push_step(&mut out, &step);
+    let at = out.len() - 1;
+    for off in suffix {
+        push_step(&mut out, off);
+    }
+
+    // Walks that differ only in which steps repeat join into one.
+    let mut set: Vec<LvalOffset> = atoms(&out[at]).to_vec();
+    for other in seen {
+        if other.len() == out.len()
+            && matches!(other[at], LvalOffset::Repeat(_))
+            && other[..at] == out[..at]
+            && other[at + 1..] == out[at + 1..]
+        {
+            set.extend_from_slice(atoms(&other[at]));
+        }
+    }
+    set.sort_unstable();
+    set.dedup();
+    out[at] = LvalOffset::Repeat(set.into_boxed_slice());
+
+    if out.len() > max_depth {
+        return fold_repeats(&out);
+    }
+    Some(out)
+}

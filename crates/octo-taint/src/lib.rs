@@ -6,6 +6,7 @@ mod bind;
 mod interproc;
 mod lost;
 mod models;
+mod path;
 mod solver;
 
 pub use bind::{
