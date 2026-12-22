@@ -1461,3 +1461,114 @@ fn go_grouped_parameters_are_separate_parameters() {
         &[3],
     );
 }
+
+#[test]
+fn a_statement_in_a_sequence_matches_only_where_semgrep_looks() {
+    assert_each(
+        LanguageId::Python,
+        "async def f0():\n    start()\n    sink(1)\nasync def f1():\n    start()\n    a[sink(1)]\nasync def f2():\n    start()\n    a[sink(1)] = 2\nasync def f3():\n    start()\n    a = sink(1)[0]\nasync def f4():\n    start()\n    a = a[1:sink(1)]\nasync def f5():\n    start()\n    sink(1).b\nasync def f6():\n    start()\n    x = sink(1).b()\nasync def f7():\n    start()\n    x = foo(a, k=sink(1))\nasync def f8():\n    start()\n    x = [sink(1)]\nasync def f9():\n    start()\n    x = {sink(1)}\nasync def f10():\n    start()\n    x = {\"a\": sink(1)}\nasync def f11():\n    start()\n    x = (sink(1), 2)\nasync def f12():\n    start()\n    x = -sink(1)\nasync def f13():\n    start()\n    x = not sink(1)\nasync def f14():\n    start()\n    x = 1 + foo(sink(1))\nasync def f15():\n    start()\n    x = sink(1) < b\nasync def f16():\n    start()\n    x = a < sink(1) < b\nasync def f17():\n    start()\n    x = lambda: sink(1)\nasync def f18():\n    start()\n    return sink(1)\nasync def f19():\n    start()\n    r = sink(1)\nasync def f20():\n    start()\n    raise sink(1)\nasync def f21():\n    start()\n    x = await sink(1)\nasync def f22():\n    start()\n    x = f\"{sink(1)}\"\nasync def f23():\n    start()\n    a += sink(1)\n",
+        &[(
+            "start()\n...\nsink($X)",
+            &[
+                2, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47, 56, 59, 65, 68, 71,
+            ],
+        )],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f0() {\n	start()\n	sink(1)\n}\nfunc f1() {\n	start()\n	x = a[sink(1)]\n}\nfunc f2() {\n	start()\n	_ = T{A: sink(1)}\n}\nfunc f3() {\n	start()\n	_ = []int{sink(1)}\n}\nfunc f4() {\n	start()\n	x = *sink(1)\n}\nfunc f5() {\n	start()\n	x = &T{sink(1)}\n}\nfunc f6() {\n	start()\n	x = sink(1)[0]\n}\nfunc f7() {\n	start()\n	x = sink(1)[1:2]\n}\nfunc f8() {\n	start()\n	x = <-sink(1)\n}\nfunc f9() {\n	start()\n	x = []T{{A: sink(1)}}\n}\nfunc f10() {\n	start()\n	if x := sink(1); x {}\n}\nfunc f11() {\n	start()\n	switch x := sink(1); x {}\n}\nfunc f12() {\n	start()\n	if x == sink(1) {}\n}\nfunc f13() {\n	start()\n	x = -sink(1)\n}\nfunc f14() {\n	start()\n	x := foo(sink(1))\n}\nfunc f15() {\n	start()\n	return sink(1)\n}\nfunc f16() {\n	start()\n	go sink(1)\n}\nfunc f17() {\n	start()\n	defer sink(1)\n}\n",
+        &[("start()\n...\nsink($X)", &[4, 44, 48, 56, 60, 64])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f0() {\n  start();\n  sink(1);\n}\nvoid f1() {\n  start();\n  x = a[sink(1)];\n}\nvoid f2() {\n  start();\n  x = *sink(1);\n}\nvoid f3() {\n  start();\n  x = &sink(1);\n}\nvoid f4() {\n  start();\n  x = sink(1)->b;\n}\nvoid f5() {\n  start();\n  x = sink(1)[0];\n}\nvoid f6() {\n  start();\n  x = sink(1), 2;\n}\nvoid f7() {\n  start();\n  x = sink(1).b;\n}\nvoid f8() {\n  start();\n  x = (char *)sink(1);\n}\nvoid f9() {\n  start();\n  label: sink(1);\n}\nvoid f10() {\n  start();\n  case_: sink(1);\n}\nvoid f11() {\n  start();\n  return sink(1);\n}\nvoid f12() {\n  start();\n  r = sink(1);\n}\nvoid f13() {\n  start();\n  int y = foo(sink(1));\n}\nvoid f14() {\n  start();\n  int y[] = {sink(1)};\n}\nvoid f15() {\n  start();\n  x = -sink(1);\n}\n",
+        &[(
+            "start();\n...\nsink($X);",
+            &[2, 30, 34, 38, 42, 46, 50, 54, 58, 62],
+        )],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f0() {\n  start();\n  sink(1);\n}\nvoid f1() {\n  start();\n  x = a[sink(1)];\n}\nvoid f2() {\n  start();\n  x = *sink(1);\n}\nvoid f3() {\n  start();\n  x = &sink(1);\n}\nvoid f4() {\n  start();\n  x = sink(1)->b;\n}\nvoid f5() {\n  start();\n  x = sink(1)[0];\n}\nvoid f6() {\n  start();\n  x = sink(1), 2;\n}\nvoid f7() {\n  start();\n  x = sink(1).b;\n}\nvoid f8() {\n  start();\n  x = (char *)sink(1);\n}\nvoid f9() {\n  start();\n  label: sink(1);\n}\nvoid f10() {\n  start();\n  case_: sink(1);\n}\nvoid f11() {\n  start();\n  return sink(1);\n}\nvoid f12() {\n  start();\n  r = sink(1);\n}\nvoid f13() {\n  start();\n  int y = foo(sink(1));\n}\nvoid f14() {\n  start();\n  int y[] = {sink(1)};\n}\nvoid f15() {\n  start();\n  x = -sink(1);\n}\nvoid f16() {\n  start();\n  throw sink(1);\n}\nvoid f17() {\n  start();\n  std::string x(sink(1));\n}\nvoid f18() {\n  start();\n  std::string x{sink(1)};\n}\nvoid f19() {\n  start();\n  Foo x(a, sink(1));\n}\nvoid f20() {\n  start();\n  std::vector<int> v{sink(1), 2};\n}\nvoid f21() {\n  start();\n  new Foo(sink(1));\n}\nvoid f22() {\n  start();\n  return new Foo(sink(1));\n}\nvoid f23() {\n  start();\n  auto p = new Foo(sink(1));\n}\nvoid f24() {\n  start();\n  x = sink(1)->y();\n}\n",
+        &[(
+            "start();\n...\nsink($X);",
+            &[
+                2, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74, 78, 82, 90, 94,
+            ],
+        )],
+    );
+}
+
+#[test]
+fn statement_patterns_look_through_labels_and_go_initializers() {
+    for (language, source, pattern) in [
+        (
+            LanguageId::Go,
+            "package m\n\nfunc f() {\n\tstart()\n\tif x := sink(1); x {}\n}\n",
+            "start()\n...\n$X := sink($Y)",
+        ),
+        (
+            LanguageId::Go,
+            "package m\n\nfunc f() {\n\tstart()\n\tswitch x := sink(1); x {}\n}\n",
+            "start()\n...\n$X := sink($Y)",
+        ),
+        (
+            LanguageId::Go,
+            "package m\n\nfunc f() {\n\tstart()\nL:\n\tx = sink(1)\n}\n",
+            "start()\n...\nx = sink($X)",
+        ),
+        (
+            LanguageId::C,
+            "void f() {\n  start();\n  label: x = sink(1);\n}\n",
+            "start();\n...\nx = sink(1);",
+        ),
+        (
+            LanguageId::C,
+            "void f() {\n  start();\n  L: return sink(1);\n}\n",
+            "start();\n...\nreturn sink($X);",
+        ),
+    ] {
+        let expected = source[..source.find("start").unwrap()]
+            .matches('\n')
+            .count() as u32
+            + 1;
+        assert_lines(language, &block(pattern), source, &[expected]);
+    }
+}
+
+#[test]
+fn returned_and_declared_values_are_searched_throughout() {
+    assert_each(
+        LanguageId::Python,
+        "def f0():\n    start()\n    return x[sink(1)]\ndef f1():\n    start()\n    return sink(1)[0]\ndef f2():\n    start()\n    return lambda: sink(1)\ndef f3():\n    start()\n    return [sink(1) for i in x]\ndef f4():\n    start()\n    return sink(1) if x else 0\ndef f5():\n    start()\n    return a < sink(1) < b\ndef f6():\n    start()\n    return f(a[sink(1)])\ndef f7():\n    start()\n    x: int = a[sink(1)]\ndef f8():\n    start()\n    x = f(a[sink(1)])\ndef f9():\n    start()\n    f(a[sink(1)])\ndef f10():\n    start()\n    x += a[sink(1)]\ndef f11():\n    start()\n    x = y = a[sink(1)]\ndef f12():\n    start()\n    yield a[sink(1)]\n",
+        &[("start()\n...\nsink($X)", &[2, 5, 8, 11, 14, 17, 20, 23])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f0() {\n\tstart()\n\treturn *sink(1)\n}\nfunc f1() {\n\tstart()\n\treturn a[sink(1)]\n}\nfunc f2() {\n\tstart()\n\treturn T{A: sink(1)}\n}\nfunc f3() {\n\tstart()\n\treturn sink(1)[0]\n}\nfunc f4() {\n\tstart()\n\treturn <-sink(1)\n}\nfunc f5() {\n\tstart()\n\treturn 1, a[sink(1)]\n}\nfunc f6() {\n\tstart()\n\tvar x = a[sink(1)]\n}\nfunc f7() {\n\tstart()\n\tvar y = T{A: sink(1)}\n}\nfunc f8() {\n\tstart()\n\tx := *sink(1)\n}\nfunc f9() {\n\tstart()\n\tx += a[sink(1)]\n}\nfunc f10() {\n\tstart()\n\tx = f(T{A: sink(1)})\n}\nfunc f11() {\n\tstart()\n\tf(a[sink(1)])\n}\nfunc f12() {\n\tstart()\n\tswitch t := sink(1).(type) {}\n}\n",
+        &[("start()\n...\nsink($X)", &[4, 8, 12, 16, 20, 24, 28, 32])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f0() {\n  start();\n  return *sink(1);\n}\nvoid f1() {\n  start();\n  return a[sink(1)];\n}\nvoid f2() {\n  start();\n  return sink(1)->b;\n}\nvoid f3() {\n  start();\n  return (sink(1), 2);\n}\nvoid f4() {\n  start();\n  int y = *sink(1);\n}\nvoid f5() {\n  start();\n  int y = a[sink(1)];\n}\nvoid f6() {\n  start();\n  int y = x ? sink(1) : 0;\n}\nvoid f7() {\n  start();\n  int y[] = {a[sink(1)]};\n}\nvoid f8() {\n  start();\n  int y = f(a[sink(1)]);\n}\nvoid f9() {\n  start();\n  return z = a[sink(1)];\n}\nvoid f10() {\n  start();\n  x = *sink(1);\n}\nvoid f11() {\n  start();\n  x = f(a[sink(1)]);\n}\nvoid f12() {\n  start();\n  f(a[sink(1)]);\n}\nvoid f13() {\n  start();\n  x += *sink(1);\n}\nvoid f14() {\n  start();\n  x = z = a[sink(1)];\n}\nvoid f15() {\n  start();\n  if (sink(1)) {}\n}\n",
+        &[(
+            "start();\n...\nsink($X);",
+            &[2, 6, 10, 14, 18, 22, 26, 30, 34, 38],
+        )],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f0() {\n  start();\n  return new Foo(a[sink(1)]);\n}\nvoid f1() {\n  start();\n  auto p = new Foo(*sink(1));\n}\nvoid f2() {\n  start();\n  Foo y{*sink(1)};\n}\nvoid f3() {\n  start();\n  return x ? sink(1) : 0;\n}\nvoid f4() {\n  start();\n  Foo y(a[sink(1)]);\n}\nvoid f5() {\n  start();\n  throw a[sink(1)];\n}\nvoid f6() {\n  start();\n  delete *sink(1);\n}\nvoid f7() {\n  start();\n  x = sink(1) ? 1 : 2;\n}\n",
+        &[("start();\n...\nsink($X);", &[2, 6, 10, 14])],
+    );
+}
+
+#[test]
+fn a_typed_go_var_is_searched_throughout() {
+    assert_lines(
+        LanguageId::Go,
+        &block("start()\n...\nsink($X)"),
+        "package m\n\nfunc f() {\n\tstart()\n\tvar y int = *sink(1)\n}\n",
+        &[4],
+    );
+}

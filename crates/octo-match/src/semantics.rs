@@ -1475,8 +1475,10 @@ pub(crate) fn keywords_allow(
 /// `(pattern, source)` pairs.
 ///
 /// A bare expression such as `sink($X)` matches inside the value of a simple statement:
-/// `r = sink(a)`, `return f(sink(a))`. In C and C++ an assignment also matches the
-/// initializer of a declaration.
+/// `r = sink(a)`, `return f(sink(a))`. A returned or declared value is searched throughout;
+/// elsewhere some expressions keep their parts to themselves. In C and C++ an assignment also matches the
+/// initializer of a declaration. A label and a Go `if` or `switch` initializer are looked
+/// through.
 pub(crate) fn statement_alternatives(
     pattern: &NormalizedAst,
     pat_stmt: AstNodeId,
@@ -1484,58 +1486,148 @@ pub(crate) fn statement_alternatives(
     src_stmt: AstNodeId,
 ) -> Vec<(AstNodeId, AstNodeId)> {
     let node = pattern.node(pat_stmt);
+    let mut out = Vec::new();
+    if let Some(inner) = wrapped_statement(source, src_stmt) {
+        out.push((pat_stmt, inner));
+        out.extend(statement_alternatives(pattern, pat_stmt, source, inner));
+    }
     match (node.kind, pattern.child_ids(pat_stmt)) {
         (AstNodeKind::ExprStmt, [wanted])
             if !matches!(pattern.node(*wanted).kind, AstNodeKind::Hole { .. }) =>
         {
             let kind = pattern.node(*wanted).kind;
             let is_call = |k| matches!(k, AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast);
-            let mut pending = statement_values(source, src_stmt);
-            let mut out = Vec::new();
-            while let Some(id) = pending.pop() {
-                let found = source.node(id).kind;
-                if matches!(
-                    found,
-                    AstNodeKind::Lambda
-                        | AstNodeKind::Comprehension
-                        | AstNodeKind::Conditional
-                        | AstNodeKind::Block
-                ) {
-                    continue;
+            for (value, throughout) in statement_values(source, src_stmt) {
+                let mut pending = vec![value];
+                while let Some(id) = pending.pop() {
+                    let found = source.node(id).kind;
+                    if found == kind || (is_call(found) && is_call(kind)) {
+                        out.push((*wanted, id));
+                    }
+                    if throughout || !is_closed_value(source, id) {
+                        pending.extend_from_slice(source.child_ids(id));
+                    }
                 }
-                if found == kind || (is_call(found) && is_call(kind)) {
-                    out.push((*wanted, id));
-                }
-                pending.extend_from_slice(source.child_ids(id));
             }
-            out
         }
         (AstNodeKind::Assign, _)
             if is_c_like(pattern.language)
                 && source.node(src_stmt).kind == AstNodeKind::Declaration =>
         {
-            source
-                .child_ids(src_stmt)
-                .iter()
-                .filter(|&&c| source.node(c).kind == AstNodeKind::Assign)
-                .map(|&c| (pat_stmt, c))
-                .collect()
+            out.extend(
+                source
+                    .child_ids(src_stmt)
+                    .iter()
+                    .filter(|&&c| source.node(c).kind == AstNodeKind::Assign)
+                    .map(|&c| (pat_stmt, c)),
+            );
         }
-        _ => Vec::new(),
+        _ => {}
+    }
+    out
+}
+
+/// The statement behind a label, or in front of a Go condition.
+fn wrapped_statement(source: &NormalizedAst, stmt: AstNodeId) -> Option<AstNodeId> {
+    let children = source.child_ids(stmt);
+    match source.node(stmt).kind {
+        AstNodeKind::Label | AstNodeKind::LabeledStmt => children.get(1).copied(),
+        AstNodeKind::If | AstNodeKind::Switch if source.language == LanguageId::Go => {
+            children.first().copied().filter(|&c| {
+                matches!(
+                    source.node(c).kind,
+                    AstNodeKind::ExprStmt | AstNodeKind::Assign | AstNodeKind::AugAssign
+                )
+                // `switch t := x.(type)` has no initializer.
+                && !source
+                    .slice(ByteSpan::new(source.node(c).span.end, source.node(stmt).span.end))
+                    .starts_with(".(type)")
+            })
+        }
+        _ => None,
     }
 }
 
-/// The expressions a simple statement evaluates for their value.
-fn statement_values(source: &NormalizedAst, stmt: AstNodeId) -> Vec<AstNodeId> {
+/// Expressions whose parts a statement pattern does not search.
+fn is_closed_value(source: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = source.node(id);
+    let language = source.language;
+    match node.kind {
+        AstNodeKind::Lambda
+        | AstNodeKind::Comprehension
+        | AstNodeKind::Conditional
+        | AstNodeKind::Block
+        | AstNodeKind::Subscript
+        | AstNodeKind::Slice
+        | AstNodeKind::Opaque(_) => true,
+        // `a < b < c`
+        AstNodeKind::Compare => {
+            language == LanguageId::Python
+                && source
+                    .child_ids(id)
+                    .iter()
+                    .filter(|&&c| source.node(c).kind == AstNodeKind::Operator)
+                    .count()
+                    > 1
+        }
+        // Dereferences and address-of.
+        AstNodeKind::UnaryOp => matches!(source.op_text(id), "*" | "&"),
+        AstNodeKind::Attribute => is_c_like(language) && source.op_text(id) == "->",
+        AstNodeKind::Container => match node.detail {
+            // A Go composite literal.
+            AstNodeDetail::Container(ContainerKind::List | ContainerKind::Pair) => {
+                language == LanguageId::Go
+            }
+            // A C comma expression.
+            AstNodeDetail::Container(ContainerKind::Tuple) => is_c_like(language),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The expressions a simple statement evaluates for their value, each with whether all of it
+/// is searched.
+fn statement_values(source: &NormalizedAst, stmt: AstNodeId) -> Vec<(AstNodeId, bool)> {
     let children = source.child_ids(stmt);
-    let assigned = |id: AstNodeId| source.child_ids(id).last().copied();
-    match source.node(stmt).kind {
-        AstNodeKind::ExprStmt | AstNodeKind::Return | AstNodeKind::Yield => children.to_vec(),
-        AstNodeKind::Assign | AstNodeKind::AugAssign => assigned(stmt).into_iter().collect(),
-        AstNodeKind::Declaration => children
+    let node = source.node(stmt);
+    let each = |ids: &[AstNodeId], throughout: bool| {
+        ids.iter().map(|&id| (id, throughout)).collect::<Vec<_>>()
+    };
+    let last = &children[children.len().saturating_sub(1)..];
+    match node.kind {
+        AstNodeKind::ExprStmt => children
+            .iter()
+            // Semgrep does not look into a `new` whose result is dropped.
+            .filter(|&&c| !is_new_expression(source, c))
+            .map(|&c| (c, false))
+            .collect(),
+        AstNodeKind::Return => each(children, true),
+        AstNodeKind::Yield => each(children, false),
+        // `throw`; Python's `raise` is not searched.
+        AstNodeKind::Raise if source.language == LanguageId::Cpp => each(children, false),
+        AstNodeKind::Assign => {
+            // A Go `var`, or a Python assignment with a type.
+            let declares = node.detail == AstNodeDetail::VarDecl
+                || (source.language == LanguageId::Python && children.len() == 3);
+            each(last, declares)
+        }
+        AstNodeKind::AugAssign => each(last, false),
+        AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor => children
             .iter()
             .filter(|&&c| source.node(c).kind == AstNodeKind::Assign)
-            .filter_map(|&c| assigned(c))
+            .flat_map(|&c| {
+                let parts = source.child_ids(c);
+                // `T x = v` and `T x{v}`, not the arguments of `T x(a, b)`.
+                let initializer = source.node(c).detail == AstNodeDetail::VarDecl
+                    || parts.first().is_some_and(|&name| {
+                        let start = source.node(name).span.end as usize;
+                        let rest =
+                            source.slice(ByteSpan::new(start as u32, source.node(c).span.end));
+                        rest.trim_start().starts_with(['=', '{'])
+                    });
+                each(parts.get(1..).unwrap_or_default(), initializer)
+            })
             .collect(),
         _ => Vec::new(),
     }
