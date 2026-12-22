@@ -4,6 +4,7 @@
 
 mod bind;
 mod interproc;
+mod lost;
 mod models;
 mod solver;
 

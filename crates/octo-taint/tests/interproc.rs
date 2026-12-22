@@ -78,6 +78,9 @@ fn mk_cfg(
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
+        chain_bases: Default::default(),
+        written_through: Default::default(),
+        captured: Default::default(),
         origin_ast: None,
     }
 }
@@ -1462,7 +1465,7 @@ fn pass_through_call_preserves_field_sensitivity() {
 }
 
 #[test]
-fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
+fn recursive_field_read_is_widened_and_converges_without_degradation() {
     // f0: walk(p0) { if cond: return p0; else: r = walk(p0.next); return r }
     let bb0 = BasicBlock {
         id: BasicBlockId(0),
@@ -1523,6 +1526,9 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
+        chain_bases: Default::default(),
+        written_through: Default::default(),
+        captured: Default::default(),
         origin_ast: None,
     };
     let mut cg = CallGraph::new();
@@ -1557,7 +1563,8 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         &LibraryModelCatalog::empty(),
         &limits,
     );
-    let codes: Vec<IncompleteCode> = out.incomplete.iter().map(|i| i.code).collect();
-    assert!(codes.contains(&IncompleteCode::ShapeDepthBudgetExceeded));
-    assert!(!codes.contains(&IncompleteCode::SccFixpointBudgetExceeded));
+    assert_eq!(out.incomplete, Vec::new());
+    // The walk `p0.next.next...` is summarized as anything below `p0`.
+    let returned = &out.summaries[&FuncId(0)].param_to_return[&Vec::new()];
+    assert!(returned.contains(&AccessPath::new(0, vec![LvalOffset::Field("*".into())])));
 }

@@ -55,6 +55,11 @@ pub struct BoundTaintSpecs {
     pub nonexact_source_spans: Vec<ByteSpan>,
     /// Sanitizer spans with `exact: false` so contained subexpression `Rval`s are sanitized.
     pub nonexact_sanitizer_spans: Vec<ByteSpan>,
+    /// Chain reads whose base is sanitized: the value read from the environment is clean, while
+    /// sources bound to a longer part of the chain still apply.
+    pub rval_base_cleared: BTreeSet<RvalKey>,
+    /// Matched source expressions. Calls inside one are described by the rule, not unresolved.
+    pub source_matches: BTreeSet<(FileId, ByteSpan)>,
 }
 
 impl BoundTaintSpecs {
@@ -68,6 +73,7 @@ impl BoundTaintSpecs {
             && self.sanitizers.is_empty()
             && self.rval_sanitizers.is_empty()
             && self.nonexact_sanitizer_spans.is_empty()
+            && self.rval_base_cleared.is_empty()
     }
 
     /// Returns true when at least one source (instruction, `Rval`, or non-exact span) is bound.
@@ -82,6 +88,17 @@ impl BoundTaintSpecs {
     #[inline]
     pub fn has_sink(&self) -> bool {
         !self.sinks.is_empty() || !self.term_sinks.is_empty()
+    }
+
+    /// Whether the rule already describes the call in `instr`: it is a sink or sanitizer, or
+    /// part of a matched source expression.
+    pub fn covers_call(&self, id: IlNodeId, file: FileId, span: ByteSpan) -> bool {
+        self.sinks.contains_key(&id)
+            || self.sanitizers.contains(&id)
+            || self
+                .source_matches
+                .iter()
+                .any(|&(f, s)| f == file && span_contains(s, span))
     }
 
     /// Checks if `span` lies strictly within any `nonexact` source span and returns that origin span.
@@ -116,6 +133,14 @@ impl BoundTaintSpecs {
         })
     }
 
+    /// Checks whether the base of a specific chain read is sanitized.
+    pub fn is_base_cleared(&self, rv: &Rval, ast_span: ByteSpan) -> bool {
+        self.rval_base_cleared.contains(&RvalKey {
+            origin_ast: rv.origin_ast,
+            span: ast_span,
+        })
+    }
+
     /// Remaps embedded header [`FileId`]s inside bound sources and sinks to canonical project [`FileId`]s.
     pub fn remap_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
         for srcs in self.sources.values_mut() {
@@ -128,6 +153,10 @@ impl BoundTaintSpecs {
                 s.file = map_file(s.file);
             }
         }
+        self.source_matches = std::mem::take(&mut self.source_matches)
+            .into_iter()
+            .map(|(file, span)| (map_file(file), span))
+            .collect();
         for sinks in self.sinks.values_mut() {
             for k in sinks {
                 k.report_file = map_file(k.report_file);
@@ -176,6 +205,8 @@ struct RvalSite {
     origin_ast: Option<AstNodeId>,
     span: ByteSpan,
     origin_range: ByteSpan,
+    /// A variable read, possibly through fields, subscripts or dereferences.
+    is_var: bool,
 }
 
 #[inline]
@@ -194,6 +225,7 @@ fn collect_rval_sites(
         origin_ast: rv.origin_ast,
         span: ast_span_of(ast, rv.origin_ast, rv.origin.range),
         origin_range: rv.origin.range,
+        is_var: matches!(rv.kind, RvalKind::Var(_)),
     });
     match &rv.kind {
         RvalKind::Var(_) | RvalKind::Literal => {}
@@ -373,6 +405,7 @@ fn bind_taint_specs_inner(
                     None => (spec.ast_node, spec.match_span),
                 };
                 let (src_file, src_span) = resolve_span(target_span);
+                bound.source_matches.insert((src_file, src_span));
                 if spec.exact {
                     if let Some(il_id) = select_exact_instr(&sites, target_ast, target_span) {
                         bound.sources.entry(il_id).or_default().push(BoundSource {
@@ -553,6 +586,17 @@ fn bind_taint_specs_inner(
         }
     }
 
+    bind_chain_bases(
+        cfg,
+        ast,
+        specs,
+        rule_id,
+        &rval_sites,
+        &resolve_span,
+        resolve_origins,
+        &mut bound,
+    );
+
     // Bind locally resolved indirect function-pointer calls (e.g. C `fn = popen; fn(user, "r");`)
     // against direct-call sink hints while honoring arity, literal args, `pattern-not`, and `pattern-inside`.
     if !cfg.indirect_call_targets.is_empty() && !indirect_sink_hints.is_empty() {
@@ -618,6 +662,84 @@ fn bind_taint_specs_inner(
     }
 
     bound
+}
+
+/// Binds sources and sanitizers that match a base expression of a chain read (`event` or
+/// `request.args` in `request.args["a"]`) onto the whole read. A source on the base taints every
+/// value read through it, and a sanitizer on the base cleans it (ADR 0001 exactness only decides
+/// what counts as a match). A source matching closer to the whole read wins over the sanitizer.
+#[allow(clippy::too_many_arguments)]
+fn bind_chain_bases(
+    cfg: &FunctionCfg,
+    ast: Option<&NormalizedAst>,
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    rval_sites: &[RvalSite],
+    resolve_span: &impl Fn(ByteSpan) -> (FileId, ByteSpan),
+    resolve_origins: bool,
+    bound: &mut BoundTaintSpecs,
+) {
+    let cfg_span = ast_span_of(ast, cfg.origin_ast, cfg.origin.range);
+    let specs: Vec<(&RawSpecMatch, AstNodeId, ByteSpan)> = specs
+        .iter()
+        .filter(|s| {
+            s.rule_id == rule_id
+                && s.role != TaintClauseKind::Sink
+                && span_contains(cfg_span, s.match_span)
+        })
+        .map(|s| match s.focus {
+            Some(f) => (s, f.node, f.span),
+            None => (s, s.ast_node, s.match_span),
+        })
+        .collect();
+    if specs.is_empty() {
+        return;
+    }
+    for rs in rval_sites.iter().filter(|rs| rs.is_var) {
+        let Some(mut node) = rs.origin_ast else {
+            continue;
+        };
+        let key = RvalKey {
+            origin_ast: rs.origin_ast,
+            span: if resolve_origins {
+                rs.origin_range
+            } else {
+                rs.span
+            },
+        };
+        // Walk from the whole read towards its base and stop at the first sanitized part.
+        while let Some(&(base, base_range)) = cfg.chain_bases.get(&node) {
+            node = base;
+            let base_span = ast_span_of(ast, Some(base), base_range);
+            let matching = specs.iter().filter(|&&(spec, target_ast, target_span)| {
+                if spec.exact {
+                    target_ast == base || target_span == base_span
+                } else {
+                    span_contains(target_span, base_span)
+                }
+            });
+            if matching
+                .clone()
+                .any(|(spec, ..)| spec.role == TaintClauseKind::Sanitizer)
+            {
+                bound.rval_base_cleared.insert(key);
+                break;
+            }
+            for &(spec, _, target_span) in matching {
+                let (file, span) = resolve_span(target_span);
+                let source = BoundSource {
+                    rule_id,
+                    file,
+                    span,
+                    exact: spec.exact,
+                };
+                let sources = bound.rval_sources.entry(key).or_default();
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+    }
 }
 
 /// Selects the matching non-synthetic instruction for an `exact: true` spec:

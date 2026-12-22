@@ -110,7 +110,8 @@ fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["schema_version"], "1.0");
-    assert_eq!(report["completeness"]["complete"], true);
+    // `taint.py` passes tainted values to functions no rule describes: each is a lost call.
+    assert_eq!(report["completeness"]["complete"], false);
     assert_eq!(report["completeness"]["has_degradation"], false);
     assert_eq!(
         report["completeness"]["summary"]["degradation"],
@@ -118,7 +119,7 @@ fn cli_passes_full_reference_structural_and_all_nine_oss_files() {
     );
     assert_eq!(
         report["completeness"]["summary"]["precision_gap"],
-        serde_json::json!({})
+        serde_json::json!({ "UNSUPPORTED_LANGUAGE_CONSTRUCT": 7 })
     );
 
     let actual: BTreeSet<(String, String, u32, u32)> = report["findings"]

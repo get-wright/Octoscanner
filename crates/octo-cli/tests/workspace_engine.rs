@@ -1121,6 +1121,177 @@ rules:
     );
 }
 
+const BASE_READ_RULES: &str = r#"
+rules:
+  - id: base-read
+    languages: [python, c]
+    mode: taint
+    message: tainted value reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: event
+        exact: true
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+#[test]
+fn reads_through_a_source_base_match_cold_scan_after_edits() {
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("h.py", "def helper(x):\n    sink(x)\n"),
+        ("m.py", "def g(event):\n    pass\n"),
+        ("c.c", "void f(char **event) {\n}\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: BASE_READ_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    for (label, path, content, findings) in [
+        (
+            "subscript across files",
+            "m.py",
+            "from h import helper\n\ndef g(event):\n    helper(event[\"a\"])\n",
+            1,
+        ),
+        (
+            "attribute in C",
+            "c.c",
+            "void f(struct E *event) {\n\tsink(event->a);\n}\n",
+            2,
+        ),
+        (
+            "helper loses its sink",
+            "h.py",
+            "def helper(x):\n    pass\n",
+            1,
+        ),
+    ] {
+        adapter.write(path, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            BASE_READ_RULES,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
+    }
+}
+
+const GAP_RULES: &str = r#"
+rules:
+  - id: lost-call
+    languages: [python, c]
+    mode: taint
+    message: tainted value reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+#[test]
+fn unresolved_call_gaps_match_cold_scan_across_edits() {
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("h.py", "def helper(value):\n    mystery(value)\n"),
+        ("m.py", "def g():\n    pass\n"),
+        ("c.c", "void f(void) {\n}\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: GAP_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    for (label, path, content, gaps) in [
+        (
+            "taint reaches a helper",
+            "m.py",
+            "from h import helper\n\ndef g():\n    helper(src())\n",
+            1,
+        ),
+        (
+            "helper moves without changing",
+            "h.py",
+            "# moved\n\n\ndef helper(value):\n    mystery(value)\n",
+            1,
+        ),
+        (
+            "unresolved call in C",
+            "c.c",
+            "void f(void) {\n\tmystery(src());\n}\n",
+            2,
+        ),
+        (
+            "helper moves again",
+            "h.py",
+            "def other():\n    pass\n\ndef helper(value):\n\n    mystery(value)\n",
+            2,
+        ),
+        (
+            "source removed",
+            "m.py",
+            "from h import helper\n\ndef g():\n    helper(1)\n",
+            1,
+        ),
+        (
+            "new file calls the helper with taint",
+            "n.py",
+            "from h import helper\n\ndef k():\n    helper(src())\n",
+            2,
+        ),
+        (
+            "helper drops the call without touching specs",
+            "h.py",
+            "def helper(value):\n    pass\n",
+            1,
+        ),
+        (
+            "helper gains a closure without touching specs",
+            "h.py",
+            "def helper(value):\n    def inner():\n        return value\n",
+            2,
+        ),
+        ("unrelated file", "u.py", "def u():\n    pass\n", 2),
+        (
+            "helper forwards to a second file",
+            "h.py",
+            "from i import inner\n\ndef helper(value):\n    inner(value)\n",
+            2,
+        ),
+        (
+            "second file appears",
+            "i.py",
+            "def inner(value):\n    mystery(value)\n",
+            2,
+        ),
+    ] {
+        adapter.write(path, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            GAP_RULES,
+            &[],
+        );
+        let json = report_to_json(&result.report);
+        let found =
+            json["completeness"]["summary"]["precision_gap"]["UNSUPPORTED_LANGUAGE_CONSTRUCT"]
+                .as_u64()
+                .unwrap_or(0);
+        assert_eq!(found, gaps, "[{label}] {json}");
+    }
+}
+
 #[test]
 fn toggling_taint_exactness_on_sanitizer_and_source_matches_cold_scan() {
     let make_rules = |src_exact: bool, san_exact: bool| {

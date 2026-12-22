@@ -1,0 +1,495 @@
+//! Finds the sites where tainted data leaves the analyzed code, so the loss is reported.
+//!
+//! The summary solver only visits functions on a source-to-sink flow. A value can also be lost
+//! off every such flow (an unresolved call may be the only route to a sink), so this pass visits
+//! every function a source can reach. It tracks only whether each variable is tainted, with no
+//! field paths or traces, which keeps it cheap enough to run over all of them.
+//!
+//! All results are precision-tier gaps: they never change a finding or the default exit code.
+
+use crate::bind::BoundTaintSpecs;
+use crate::interproc::compute_tarjan_sccs_subset;
+use crate::models::{LibraryModelCatalog, extract_buffer_lval};
+use octo_core::{
+    ByteSpan, CallResolution, CallSiteKey, CallTarget, FileId, FuncId, FunctionCfg, IlInstr,
+    IlInstrKind, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval, ProgramModel, Rval,
+    RvalKind, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Where a value's taint can come from, relative to one function: bit 0 is a rule source, bit
+/// `i + 1` is parameter `i`. Parameters past the last bit share it.
+type Origins = u64;
+
+const SOURCE: Origins = 1;
+
+fn param_bit(idx: usize) -> Origins {
+    1 << (idx.min(62) + 1)
+}
+
+/// Rewrites a callee's `origins` into the caller's, given the origins of each actual argument.
+fn substitute(origins: Origins, actuals: &[Origins]) -> Origins {
+    actuals
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| origins & param_bit(idx) != 0)
+        .fold(origins & SOURCE, |acc, (_, &actual)| acc | actual)
+}
+
+/// What a caller observes of a function.
+#[derive(Default)]
+struct Effects {
+    ret: Origins,
+    /// Per parameter, what the function stores into the caller's argument.
+    writes: BTreeMap<usize, Origins>,
+}
+
+/// The origins reaching each lossy site and each callee parameter of one function.
+#[derive(Default)]
+struct Facts {
+    gaps: BTreeMap<(FileId, ByteSpan, IncompleteCode), Origins>,
+    flows: BTreeMap<(FuncId, usize), Origins>,
+}
+
+type Env = FxHashMap<VarBase, Origins>;
+
+/// Returns the lossy sites in `scope` that a tainted value reaches, each once and with no rule.
+pub(crate) fn find_lost_taint(
+    model: &ProgramModel,
+    library_models: &LibraryModelCatalog,
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    scope: &BTreeSet<FuncId>,
+    bound: &BTreeMap<FuncId, &BoundTaintSpecs>,
+) -> Vec<IncompleteSiteKey> {
+    let empty = BoundTaintSpecs::default();
+    let mut effects: FxHashMap<FuncId, Effects> = FxHashMap::default();
+    let mut facts: BTreeMap<FuncId, Facts> = BTreeMap::new();
+
+    for scc in compute_tarjan_sccs_subset(model, Some(scope)) {
+        let is_cyclic = scc.len() > 1
+            || scc
+                .first()
+                .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
+        loop {
+            let mut changed = false;
+            for &fid in &scc {
+                let Some(&cfg) = cfgs.get(&fid) else {
+                    continue;
+                };
+                let specs = bound.get(&fid).copied().unwrap_or(&empty);
+                let mut function = Function {
+                    model,
+                    library_models,
+                    cfg,
+                    specs,
+                    is_module: model.func(fid).is_module,
+                    callees: &effects,
+                    effects: Effects::default(),
+                    facts: Facts::default(),
+                };
+                function.run();
+                let Function {
+                    effects: found,
+                    facts: fact,
+                    ..
+                } = function;
+                facts.insert(fid, fact);
+                let entry = effects.entry(fid).or_default();
+                changed |= found.ret & !entry.ret != 0;
+                entry.ret |= found.ret;
+                for (param, origins) in found.writes {
+                    let slot = entry.writes.entry(param).or_default();
+                    changed |= origins & !*slot != 0;
+                    *slot |= origins;
+                }
+            }
+            if !is_cyclic || !changed {
+                break;
+            }
+        }
+    }
+
+    // A parameter is tainted when any caller passes it a source or one of its tainted parameters.
+    let mut tainted: FxHashMap<FuncId, Origins> = FxHashMap::default();
+    let mut queue: VecDeque<FuncId> = facts.keys().copied().collect();
+    while let Some(fid) = queue.pop_front() {
+        let live = SOURCE | tainted.get(&fid).copied().unwrap_or(0);
+        let Some(fact) = facts.get(&fid) else {
+            continue;
+        };
+        for (&(callee, param), &origins) in &fact.flows {
+            if origins & live == 0 {
+                continue;
+            }
+            let slot = tainted.entry(callee).or_default();
+            if *slot & param_bit(param) == 0 {
+                *slot |= param_bit(param);
+                queue.push_back(callee);
+            }
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for (fid, fact) in &facts {
+        let live = SOURCE | tainted.get(fid).copied().unwrap_or(0);
+        for (&(file, span, code), &origins) in &fact.gaps {
+            if origins & live != 0 {
+                out.insert(IncompleteSiteKey::new(file, span, code, None));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+struct Function<'a> {
+    model: &'a ProgramModel,
+    library_models: &'a LibraryModelCatalog,
+    cfg: &'a FunctionCfg,
+    specs: &'a BoundTaintSpecs,
+    is_module: bool,
+    callees: &'a FxHashMap<FuncId, Effects>,
+    effects: Effects,
+    facts: Facts,
+}
+
+impl Function<'_> {
+    fn run(&mut self) {
+        let cfg = self.cfg;
+        let mut entry = Env::default();
+        for (idx, &param) in cfg.params.iter().enumerate() {
+            entry.insert(VarBase::Local(param), param_bit(idx));
+            if let Some(&span) = cfg.captured.get(&VarBase::Local(param)) {
+                self.unsupported(cfg.file, span, param_bit(idx));
+            }
+        }
+
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); cfg.blocks.len()];
+        for &(from, to, _) in &cfg.edges {
+            succs[from.0 as usize].push(to.0 as usize);
+        }
+        let mut in_envs: Vec<Option<Env>> = vec![None; cfg.blocks.len()];
+        in_envs[cfg.entry.0 as usize] = Some(entry);
+        let mut queued = vec![false; cfg.blocks.len()];
+        let mut queue = VecDeque::from([cfg.entry.0 as usize]);
+
+        // Origins only grow and there are finitely many, so this reaches a fixpoint.
+        while let Some(block_idx) = queue.pop_front() {
+            queued[block_idx] = false;
+            let Some(mut env) = in_envs[block_idx].clone() else {
+                continue;
+            };
+            let block = &cfg.blocks[block_idx];
+            for instr in &block.instrs {
+                self.instr(instr, &mut env);
+            }
+            match &block.terminator {
+                Terminator::Return(Some(value)) => self.effects.ret |= self.eval(value, &env),
+                // Exception handlers do not receive the thrown value.
+                Terminator::Throw(Some(value))
+                    if !self.specs.term_sinks.contains_key(&block.id) =>
+                {
+                    let origins = self.eval(value, &env);
+                    self.unsupported(value.origin.file, value.origin.range, origins);
+                }
+                _ => {}
+            }
+            for &succ in &succs[block_idx] {
+                let changed = match &mut in_envs[succ] {
+                    None => {
+                        in_envs[succ] = Some(env.clone());
+                        true
+                    }
+                    Some(existing) => {
+                        let mut changed = false;
+                        for (&base, &origins) in &env {
+                            let slot = existing.entry(base).or_default();
+                            changed |= origins & !*slot != 0;
+                            *slot |= origins;
+                        }
+                        changed
+                    }
+                };
+                if changed && !queued[succ] {
+                    queued[succ] = true;
+                    queue.push_back(succ);
+                }
+            }
+        }
+    }
+
+    fn gap(&mut self, file: FileId, span: ByteSpan, code: IncompleteCode, origins: Origins) {
+        if origins != 0 {
+            let code = if code.class() == IncompleteClass::PrecisionTierGap {
+                code
+            } else {
+                IncompleteCode::UnsupportedLanguageConstruct
+            };
+            *self.facts.gaps.entry((file, span, code)).or_default() |= origins;
+        }
+    }
+
+    fn unsupported(&mut self, file: FileId, span: ByteSpan, origins: Origins) {
+        let code = IncompleteCode::UnsupportedLanguageConstruct;
+        self.gap(file, span, code, origins);
+    }
+
+    fn eval(&self, value: &Rval, env: &Env) -> Origins {
+        let span = value.origin.range;
+        if self.specs.is_rval_sanitized(value, span) || self.specs.is_in_nonexact_sanitizer(span) {
+            return 0;
+        }
+        let origins = match &value.kind {
+            RvalKind::Var(_) if self.specs.is_base_cleared(value, span) => 0,
+            RvalKind::Var(lval) => env.get(&lval.base).copied().unwrap_or(0),
+            RvalKind::Literal => 0,
+            RvalKind::Unary(inner) => self.eval(inner, env),
+            RvalKind::Binary(left, right) => self.eval(left, env) | self.eval(right, env),
+            RvalKind::Container(items) | RvalKind::Format(items) => {
+                items.iter().fold(0, |acc, item| acc | self.eval(item, env))
+            }
+        };
+        let is_source = self.specs.sources_for_rval(value, span).is_some()
+            || self.specs.enclosing_nonexact_source(span).is_some();
+        origins | if is_source { SOURCE } else { 0 }
+    }
+
+    /// Sets `dst` to a value with `origins`.
+    fn assign(&mut self, instr: &IlInstr, dst: &Lval, origins: Origins, env: &mut Env) {
+        if !dst.offsets.is_empty() {
+            self.store(instr, dst.base, origins, env);
+            return;
+        }
+        if origins == 0 {
+            env.remove(&dst.base);
+            return;
+        }
+        env.insert(dst.base, origins);
+        // A plain reassignment of a parameter stays local unless it writes through a pointer.
+        if let VarBase::Local(symbol) = dst.base
+            && self.cfg.written_through.contains(&symbol)
+        {
+            self.record_write(dst.base, origins);
+        }
+        self.escape(instr, dst.base, origins);
+    }
+
+    /// Adds `origins` to what `base` holds: a field, element or out-parameter write.
+    fn store(&mut self, instr: &IlInstr, base: VarBase, origins: Origins, env: &mut Env) {
+        if origins == 0 || matches!(base, VarBase::Temp(_)) {
+            return;
+        }
+        *env.entry(base).or_default() |= origins;
+        self.record_write(base, origins);
+        self.escape(instr, base, origins);
+    }
+
+    fn record_write(&mut self, base: VarBase, origins: Origins) {
+        let params = &self.cfg.params;
+        if let VarBase::Local(symbol) = base
+            && let Some(idx) = params.iter().position(|&p| p == symbol)
+        {
+            *self.effects.writes.entry(idx).or_default() |= origins;
+        }
+    }
+
+    /// Reports taint stored where no flow is followed: a global written by a function, or a
+    /// variable that another callable captures.
+    fn escape(&mut self, instr: &IlInstr, base: VarBase, origins: Origins) {
+        let cfg = self.cfg;
+        if matches!(base, VarBase::Global(_)) && !self.is_module {
+            self.unsupported(instr.origin.file, instr.origin.range, origins);
+        } else if let Some(&span) = cfg.captured.get(&base) {
+            self.unsupported(cfg.file, span, origins);
+        }
+    }
+
+    fn instr(&mut self, instr: &IlInstr, env: &mut Env) {
+        let sanitized = self.specs.sanitizers.contains(&instr.id);
+        let source = if self.specs.sources.contains_key(&instr.id) {
+            SOURCE
+        } else {
+            0
+        };
+        match &instr.kind {
+            IlInstrKind::Assign { dst, src } => {
+                let origins = if sanitized {
+                    0
+                } else {
+                    self.eval(src, env) | source
+                };
+                self.assign(instr, dst, origins, env);
+            }
+            IlInstrKind::Opaque { inputs, dst, code } => {
+                let origins = if sanitized {
+                    0
+                } else {
+                    inputs
+                        .iter()
+                        .fold(0, |acc, input| acc | self.eval(input, env))
+                };
+                self.gap(instr.origin.file, instr.origin.range, *code, origins);
+                if let Some(dst) = dst {
+                    self.assign(instr, dst, origins, env);
+                }
+            }
+            IlInstrKind::Call(call) => {
+                let receiver = call.receiver.as_ref().map(|value| self.eval(value, env));
+                let args: Vec<Origins> = call.args.iter().map(|a| self.eval(a, env)).collect();
+                let kwargs: Vec<Origins> = call
+                    .kwargs
+                    .iter()
+                    .map(|(_, value)| self.eval(value, env))
+                    .collect();
+                let model = match &call.callee {
+                    CallTarget::Direct { name, .. } => self.library_models.model_for(name),
+                    CallTarget::Dynamic(_) => None,
+                };
+                let result = if sanitized {
+                    0
+                } else if source != 0 {
+                    let outs = model.map_or(&[][..], |m| m.source_out_args.select(&call.args));
+                    for lval in outs.iter().filter_map(extract_buffer_lval) {
+                        self.store(instr, lval.base, SOURCE, env);
+                    }
+                    SOURCE
+                } else {
+                    let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr.id);
+                    let site = self.model.call_graph.site(&key);
+                    let targets = match site.map(|s| &s.resolution) {
+                        Some(
+                            CallResolution::Resolved(targets)
+                            | CallResolution::PolymorphicMayTaint(targets)
+                            | CallResolution::FireAndForget(targets),
+                        ) => targets.as_slice(),
+                        _ => &[],
+                    };
+                    if let Some(site) = site
+                        && !targets.is_empty()
+                    {
+                        let binds_self = site.receiver_binds_self;
+                        let is_ctor = binds_self && call.receiver.is_none();
+                        let mut actuals: Vec<Origins> = Vec::new();
+                        let mut lvals: Vec<Option<Lval>> = Vec::new();
+                        if binds_self {
+                            actuals.push(receiver.unwrap_or(0));
+                            lvals.push(match &call.receiver {
+                                Some(value) => extract_buffer_lval(value),
+                                None => call.dst.clone(),
+                            });
+                        }
+                        actuals.extend(&args);
+                        lvals.extend(call.args.iter().map(extract_buffer_lval));
+
+                        let unpacked = call
+                            .kwargs
+                            .iter()
+                            .any(|(name, _)| name == UNPACKED_ARGS_MARKER);
+                        let fire_and_forget =
+                            matches!(site.resolution, CallResolution::FireAndForget(_));
+                        let mut result = 0;
+                        for &target in targets {
+                            let meta = self.model.func(target);
+                            let mut actuals = actuals.clone();
+                            // Variadic, `**` and unpacked arguments match no parameter.
+                            let mut unbound = 0;
+                            for ((name, _), &origins) in call.kwargs.iter().zip(&kwargs) {
+                                match meta.param_names.iter().position(|p| p == name) {
+                                    Some(idx) => {
+                                        if actuals.len() <= idx {
+                                            actuals.resize(idx + 1, 0);
+                                        }
+                                        actuals[idx] |= origins;
+                                    }
+                                    None => unbound |= origins,
+                                }
+                            }
+                            let first_unbound = if unpacked {
+                                usize::from(binds_self)
+                            } else {
+                                meta.param_count
+                            };
+                            unbound = actuals
+                                .iter()
+                                .skip(first_unbound)
+                                .fold(unbound, |acc, &o| acc | o);
+                            self.unsupported(instr.origin.file, instr.origin.range, unbound);
+
+                            for (idx, &origins) in actuals.iter().enumerate().take(meta.param_count)
+                            {
+                                if origins != 0 {
+                                    *self.facts.flows.entry((target, idx)).or_default() |= origins;
+                                }
+                            }
+                            let callees = self.callees;
+                            let Some(callee) = callees.get(&target) else {
+                                continue;
+                            };
+                            if !fire_and_forget {
+                                result |= substitute(callee.ret, &actuals);
+                            }
+                            for (&idx, &written) in &callee.writes {
+                                let origins = substitute(written, &actuals);
+                                if is_ctor && idx == 0 {
+                                    result |= origins;
+                                } else if let Some(Some(lval)) = lvals.get(idx) {
+                                    self.store(instr, lval.base, origins, env);
+                                }
+                            }
+                        }
+                        result
+                    } else {
+                        // A call the index could not resolve may hide a sink. `Resolved`
+                        // without targets is a builtin or a class with no constructor.
+                        let unresolved = match site.map(|s| &s.resolution) {
+                            Some(CallResolution::Unresolved(code)) => Some(*code),
+                            Some(_) => None,
+                            None => Some(IncompleteCode::UnsupportedLanguageConstruct),
+                        };
+                        let passed = args.iter().chain(&kwargs).fold(0, |acc, &o| acc | o);
+                        let inputs = passed | receiver.unwrap_or(0);
+                        // A method of a string literal (`", ".join(x)`) is a builtin.
+                        let on_literal = matches!(&call.callee,
+                            CallTarget::Direct { name, .. } if !name.contains('.'))
+                            && matches!(
+                                call.receiver.as_ref().map(|value| &value.kind),
+                                Some(RvalKind::Literal | RvalKind::Format(_))
+                            );
+                        if let Some(code) = unresolved
+                            && !on_literal
+                            && model.is_none()
+                            && !self.specs.covers_call(
+                                instr.id,
+                                instr.origin.file,
+                                instr.origin.range,
+                            )
+                        {
+                            self.gap(instr.origin.file, instr.origin.range, code, inputs);
+                        }
+                        if model.is_some_and(|m| m.mutates_receiver)
+                            && let Some(lval) = call.receiver.as_ref().and_then(extract_buffer_lval)
+                        {
+                            self.store(instr, lval.base, passed, env);
+                        }
+                        if model.is_some_and(|m| m.mutates_arg0_from_rest)
+                            && let Some(lval) = call.args.first().and_then(extract_buffer_lval)
+                        {
+                            let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
+                            self.store(instr, lval.base, rest, env);
+                        }
+                        if model.is_some_and(|m| !m.return_propagates) {
+                            0
+                        } else if let CallTarget::Dynamic(callee) = &call.callee {
+                            inputs | self.eval(callee, env)
+                        } else {
+                            inputs
+                        }
+                    }
+                };
+                if let Some(dst) = &call.dst {
+                    self.assign(instr, dst, result, env);
+                }
+            }
+        }
+    }
+}

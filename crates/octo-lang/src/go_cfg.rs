@@ -94,6 +94,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
         }
     }
 
+    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -189,8 +190,9 @@ fn lower_function_or_method<'a>(
         collect_go_params(ast, pn, fn_scope, resolver, &mut param_syms, true);
     }
     // Named return values live in the function scope as locals in Go.
+    let mut named_results = Vec::new();
     if let Some(res_n) = result_node {
-        collect_go_params(ast, res_n, fn_scope, resolver, &mut Vec::new(), false);
+        collect_go_params(ast, res_n, fn_scope, resolver, &mut named_results, false);
     }
     resolver
         .symbols
@@ -212,6 +214,7 @@ fn lower_function_or_method<'a>(
         file_id,
         resolver,
     );
+    builder.named_results = named_results;
     builder.lower_stmts(&body_stmts);
     nested_lambdas.append(&mut builder.nested_lambdas);
     let cfg = builder.finish();
@@ -543,6 +546,9 @@ struct CfgBuilder<'a, 'r> {
     /// Cleared at block boundaries and joins to stay sound.
     ptr_aliases: FxHashMap<SymbolId, SymbolId>,
     nested_lambdas: Vec<(AstNodeId, ScopeId)>,
+    /// Named result variables, returned by a bare `return`.
+    named_results: Vec<SymbolId>,
+    written_through: std::collections::BTreeSet<SymbolId>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -588,6 +594,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             defers: Vec::new(),
             ptr_aliases: FxHashMap::default(),
             nested_lambdas: Vec::new(),
+            named_results: Vec::new(),
+            written_through: Default::default(),
         }
     }
 
@@ -710,7 +718,26 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
+            chain_bases: Default::default(),
+            written_through: self.written_through,
+            captured: Default::default(),
             origin_ast: None,
+        }
+    }
+
+    /// The value of a bare `return` in a function with named results.
+    fn named_results_rval(&self, origin: OriginSpan) -> Option<Rval> {
+        let mut results: Vec<Rval> = self
+            .named_results
+            .iter()
+            .map(|&sym| {
+                let lv = Lval::local(sym, None, origin);
+                Rval::new(None, origin, RvalKind::Var(lv))
+            })
+            .collect();
+        match results.len() {
+            0 | 1 => results.pop(),
+            _ => Some(Rval::new(None, origin, RvalKind::Container(results))),
         }
     }
 
@@ -846,7 +873,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     );
                     Some(Rval::new(dst.origin_ast, dst.origin, RvalKind::Var(dst)))
                 } else {
-                    None
+                    self.named_results_rval(origin)
                 };
                 self.emit_defer_cleanup();
                 self.terminate_return(ret_val);
@@ -1033,6 +1060,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                             src: src.clone(),
                         },
                     );
+                } else {
+                    self.written_through
+                        .extend(crate::chain::written_through(self.ast, target, &ptr_lval));
                 }
                 self.emit(
                     Some(id),
@@ -1744,8 +1774,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let field_name = self.ast.node_text(kids[1]).to_string();
                 let mut base_lval = match base_rv.kind {
                     RvalKind::Var(lv) => lv,
+                    // An unmodeled base such as `os` in `os.Args[1]`: keep the inner read
+                    // so a source or sanitizer matching it still binds.
                     RvalKind::Literal => {
-                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                        return Rval::new(Some(id), origin, RvalKind::Unary(Box::new(base_rv)));
                     }
                     _ => {
                         let tmp = self.fresh_temp();
@@ -1777,8 +1809,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let _idx_rv = self.lower_expr(kids[1], false);
                 let mut base_lval = match base_rv.kind {
                     RvalKind::Var(lv) => lv,
+                    // An unmodeled base such as `os` in `os.Args[1]`: keep the inner read
+                    // so a source or sanitizer matching it still binds.
                     RvalKind::Literal => {
-                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                        return Rval::new(Some(id), origin, RvalKind::Unary(Box::new(base_rv)));
                     }
                     _ => {
                         let tmp = self.fresh_temp();

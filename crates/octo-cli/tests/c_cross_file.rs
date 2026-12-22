@@ -249,7 +249,14 @@ int main(int argc, char **argv) {
         run_scan_json(&rules, &proj, &["--compile-commands", &db_safe_str]);
     assert_eq!(code_safe, 0, "stderr: {stderr_safe}\njson: {json_safe}");
     assert_eq!(json_safe["findings"].as_array().unwrap().len(), 0);
-    assert_eq!(json_safe["completeness"]["complete"], true);
+    // Tainted `argv[1]` reaches the external `safe_exec`, the only thing left unfollowed.
+    assert_eq!(
+        json_safe["completeness"]["summary"],
+        serde_json::json!({
+            "degradation": {},
+            "precision_gap": { "UNSUPPORTED_LANGUAGE_CONSTRUCT": 1 }
+        })
+    );
 
     // 2. Explicit `--compile-commands` with `-UUSE_SAFE` -> `#else` vulnerable branch, ZERO ambiguity!
     let db_vuln_path = dir.join("db_vuln.json");
@@ -293,7 +300,10 @@ int main(int argc, char **argv) {
     let (code_flags, json_flags, _) = run_scan_json(&rules, &proj, &[]);
     assert_eq!(code_flags, 0);
     assert_eq!(json_flags["findings"].as_array().unwrap().len(), 0);
-    assert_eq!(json_flags["completeness"]["complete"], true);
+    assert_eq!(
+        json_flags["completeness"]["summary"],
+        json_safe["completeness"]["summary"]
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

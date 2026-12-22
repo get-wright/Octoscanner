@@ -2904,13 +2904,7 @@ impl<'a> GoResolver<'a> {
                     }
                     // Type conversion `pkg.MyType(x)` is not an unresolved call.
                     if pkg.types.contains_key(member) {
-                        return (
-                            CallResolution::Unresolved(
-                                IncompleteCode::UnsupportedLanguageConstruct,
-                            ),
-                            false,
-                            None,
-                        );
+                        return (CallResolution::Resolved(Vec::new()), false, None);
                     }
                 }
                 return (
@@ -3005,11 +2999,7 @@ impl<'a> GoResolver<'a> {
             || is_builtin_scalar_type(full_name)
             || full_name == "any"
         {
-            return (
-                CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                false,
-                None,
-            );
+            return (CallResolution::Resolved(Vec::new()), false, None);
         }
 
         // Same-package function (including multi-file same-package calls).
@@ -3019,11 +3009,7 @@ impl<'a> GoResolver<'a> {
             }
             // Local type conversion `MyType(x)`.
             if pkg.types.contains_key(full_name) {
-                return (
-                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                    false,
-                    None,
-                );
+                return (CallResolution::Resolved(Vec::new()), false, None);
             }
         }
 
@@ -3034,11 +3020,7 @@ impl<'a> GoResolver<'a> {
                     return (CallResolution::Resolved(vec![fid]), false, None);
                 }
                 if pkg.types.contains_key(full_name) {
-                    return (
-                        CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                        false,
-                        None,
-                    );
+                    return (CallResolution::Resolved(Vec::new()), false, None);
                 }
             }
         }
