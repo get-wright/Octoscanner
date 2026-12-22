@@ -310,6 +310,14 @@ int list(void) {
     assert_eq!(code_flags, 0);
     assert_eq!(json_flags["findings"].as_array().unwrap().len(), 0);
     assert_eq!(json_flags["completeness"]["complete"], true);
+    let (_, json_reported, _) = run_scan_json(&rules, &proj, &["--report-lost-taint"]);
+    assert_eq!(
+        json_reported["completeness"]["summary"],
+        serde_json::json!({
+            "degradation": {},
+            "precision_gap": { "UNSUPPORTED_LANGUAGE_CONSTRUCT": 1 }
+        })
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

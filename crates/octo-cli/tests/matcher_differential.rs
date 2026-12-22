@@ -2820,6 +2820,49 @@ fn known_differences_from_semgrep() {
 }
 
 #[test]
+fn throw_tuple_and_range_patterns_match_as_semgrep_does() {
+    let cpp = "void f() {\n  throw x;\n  throw;\n  throw Err(1);\n  throw new E();\n}\n";
+    assert_each(
+        LanguageId::Cpp,
+        cpp,
+        &[
+            ("throw;", &[3]),
+            ("throw Err(...);", &[4]),
+            ("throw new $T(...);", &[5]),
+        ],
+    );
+    // Semgrep also reports the bare `throw;` on line 3.
+    assert_each(LanguageId::Cpp, cpp, &[("throw $X;", &[2, 4, 5])]);
+    assert_each(
+        LanguageId::Python,
+        "a = (1, 2)\nb = 1, 2\nfoo((x, y))\nfoo(x, y)\nfor k, v in d:\n    pass\nfor (k, v) in d:\n    pass\n(p, q) = f()\np, q = f()\nc = ()\nd = (1,)\ne = (a, a)\ng = [1, 2]\n",
+        &[
+            ("(1, 2)", &[1, 2]),
+            ("(..., 2)", &[1, 2]),
+            ("foo(($A, $B))", &[3]),
+            ("($X, $X)", &[13]),
+            ("$X = ($A, $B)", &[1, 2, 13]),
+            ("($A, $B) = f()", &[9, 10]),
+            ("$A, $B = f()", &[9, 10]),
+            ("$X = ()", &[11]),
+            ("$X = ($A,)", &[12]),
+            ("for ($K, $V) in $D:\n    ...", &[5, 7]),
+            ("for $K, $V in $D:\n    ...", &[5, 7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tfor range xs {\n\t}\n\tfor i := range xs {\n\t}\n\tfor k, v := range m {\n\t}\n\tfor k, v = range m {\n\t}\n\tfor i = range xs {\n\t}\n\tfor x < 1 {\n\t}\n\tfor {\n\t}\n}\n",
+        &[
+            ("for range $X { ... }", &[4]),
+            ("for $K, $V = range $X { ... }", &[8, 10]),
+            ("for $K, $V := range $X { ... }", &[8, 10]),
+            ("for $I := range $X { ... }", &[6, 12]),
+        ],
+    );
+}
+
+#[test]
 fn a_switch_with_an_elided_body_matches_though_semgrep_reports_nothing() {
     let src = "void f() {\n  switch (a) {\n  case 1:\n    break;\n  }\n}\n";
     for lang in [LanguageId::C, LanguageId::Cpp] {
