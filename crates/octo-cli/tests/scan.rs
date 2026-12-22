@@ -728,3 +728,52 @@ fn unreadable_go_metadata_and_walk_errors_are_analysis_degradations() {
         assert_eq!(out.status.code(), Some(3));
     }
 }
+
+#[test]
+fn file_timeout_in_the_preprocessed_view_keeps_search_findings() {
+    let dir = TempDir::new("timeout_findings");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: c-flow
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: flow
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#,
+    );
+    // Small as written, far too large to preprocess within the limit once included.
+    dir.write(
+        "inc/big.h",
+        &"int declared_in_a_big_header;\n".repeat(60_000),
+    );
+    dir.write(
+        "src/main.c",
+        "#include <big.h>\nvoid f(char *b) { gets(b); }\n",
+    );
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--file-timeout", "0.05", "-I"])
+        .arg(dir.path().join("inc"))
+        .arg(dir.path().join("src"))
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !diagnostics(&report, "FILE_TIMEOUT_EXCEEDED").is_empty(),
+        "{}",
+        report["completeness"]
+    );
+    assert_eq!(rule_files(&report), pairs(&[("c-gets", "main.c")]));
+    assert_eq!(out.status.code(), Some(1));
+}

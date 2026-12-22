@@ -1367,92 +1367,93 @@ pub fn run_scan_with_cfg_threshold(
                             &local_header_rels,
                             bounded_by_scan,
                         );
-                        if lowered_exp.timed_out {
-                            return acc;
-                        }
-                        let exp_match = match_file_with_mode(
-                            &compiled,
-                            &lowered_exp.ast,
-                            target.file_id,
-                            &match_limits,
-                            Some(RuleMode::Taint),
-                            effective_deadline,
-                            Some(cancel.as_ref()),
-                        );
-                        if exp_match.cancelled || cancel.load(Ordering::Relaxed) {
-                            acc.cancelled = true;
-                            return acc;
-                        }
-                        let mapped_match_incomplete =
-                            exp_match.incomplete.into_iter().map(|mut key| {
-                                let orig = lowered_exp.ast.resolve_origin(key.span);
-                                key.file = orig.file;
-                                key.span = orig.range;
-                                key
-                            });
-                        record_incomplete_with_headers(
-                            &mut acc,
-                            mapped_match_incomplete,
-                            target.file_id,
-                            &local_header_rels,
-                            bounded_by_scan,
-                        );
-                        if is_cpp {
-                            // ADR 0005 batch memory discipline: the bounded preprocessor already
-                            // expanded local `#include`s into `lowered_exp.ast`, so every class
-                            // and destructor visible to this TU is present locally. Lower CFGs,
-                            // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
-                            let local_types = extract_cpp_known_types(&lowered_exp.ast);
-                            let (mut file_cfgs, mut summary) = lower_cpp_file_and_extract_summary(
+                        // A timeout here keeps the findings the search view already made.
+                        if !lowered_exp.timed_out {
+                            let exp_match = match_file_with_mode(
+                                &compiled,
+                                &lowered_exp.ast,
                                 target.file_id,
-                                &target.rel_path,
-                                &lowered_exp.ast,
-                                &local_types,
+                                &match_limits,
+                                Some(RuleMode::Taint),
+                                effective_deadline,
+                                Some(cancel.as_ref()),
                             );
-                            let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
-                                &file_cfgs,
-                                &lowered_exp.ast,
-                                &exp_match.raw_taint_specs,
-                                &exp_match.indirect_sink_hints,
-                                &mut summary.matched_indirect_sites,
-                            );
-                            file_cfgs.drop_symbols();
-                            cpp_taint_data = Some(CppTaintFileData {
-                                file_id: target.file_id,
-                                cfgs: file_cfgs,
-                                summary,
-                                bound_specs,
-                                rule_ids: cpp_rule_ids,
-                                local_header_rels,
-                            });
-                            drop(lowered_exp.ast);
-                        } else {
-                            let mut file_cfgs =
-                                lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
-                            let mut summary = extract_c_file_index_summary(
+                            if exp_match.cancelled || cancel.load(Ordering::Relaxed) {
+                                acc.cancelled = true;
+                                return acc;
+                            }
+                            let mapped_match_incomplete =
+                                exp_match.incomplete.into_iter().map(|mut key| {
+                                    let orig = lowered_exp.ast.resolve_origin(key.span);
+                                    key.file = orig.file;
+                                    key.span = orig.range;
+                                    key
+                                });
+                            record_incomplete_with_headers(
+                                &mut acc,
+                                mapped_match_incomplete,
                                 target.file_id,
-                                &target.rel_path,
-                                &lowered_exp.ast,
-                                &file_cfgs,
+                                &local_header_rels,
+                                bounded_by_scan,
                             );
-                            let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
-                                &file_cfgs,
-                                &lowered_exp.ast,
-                                &exp_match.raw_taint_specs,
-                                &exp_match.indirect_sink_hints,
-                                &mut summary.matched_indirect_sites,
-                            );
-                            file_cfgs.drop_symbols();
-                            c_taint_data = Some(CTaintFileData {
-                                file_id: target.file_id,
-                                cfgs: file_cfgs,
-                                summary,
-                                bound_specs,
-                                rule_ids: c_rule_ids,
-                                local_header_rels,
-                            });
-                            // Drop lowered expanded AST immediately after CFG, summary, and spec binding (ADR 0005).
-                            drop(lowered_exp.ast);
+                            if is_cpp {
+                                // ADR 0005 batch memory discipline: the bounded preprocessor already
+                                // expanded local `#include`s into `lowered_exp.ast`, so every class
+                                // and destructor visible to this TU is present locally. Lower CFGs,
+                                // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
+                                let local_types = extract_cpp_known_types(&lowered_exp.ast);
+                                let (mut file_cfgs, mut summary) =
+                                    lower_cpp_file_and_extract_summary(
+                                        target.file_id,
+                                        &target.rel_path,
+                                        &lowered_exp.ast,
+                                        &local_types,
+                                    );
+                                let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
+                                    &file_cfgs,
+                                    &lowered_exp.ast,
+                                    &exp_match.raw_taint_specs,
+                                    &exp_match.indirect_sink_hints,
+                                    &mut summary.matched_indirect_sites,
+                                );
+                                file_cfgs.drop_symbols();
+                                cpp_taint_data = Some(CppTaintFileData {
+                                    file_id: target.file_id,
+                                    cfgs: file_cfgs,
+                                    summary,
+                                    bound_specs,
+                                    rule_ids: cpp_rule_ids,
+                                    local_header_rels,
+                                });
+                                drop(lowered_exp.ast);
+                            } else {
+                                let mut file_cfgs =
+                                    lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
+                                let mut summary = extract_c_file_index_summary(
+                                    target.file_id,
+                                    &target.rel_path,
+                                    &lowered_exp.ast,
+                                    &file_cfgs,
+                                );
+                                let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
+                                    &file_cfgs,
+                                    &lowered_exp.ast,
+                                    &exp_match.raw_taint_specs,
+                                    &exp_match.indirect_sink_hints,
+                                    &mut summary.matched_indirect_sites,
+                                );
+                                file_cfgs.drop_symbols();
+                                c_taint_data = Some(CTaintFileData {
+                                    file_id: target.file_id,
+                                    cfgs: file_cfgs,
+                                    summary,
+                                    bound_specs,
+                                    rule_ids: c_rule_ids,
+                                    local_header_rels,
+                                });
+                                // Drop lowered expanded AST immediately after CFG, summary, and spec binding (ADR 0005).
+                                drop(lowered_exp.ast);
+                            }
                         }
                     }
                 } else {
