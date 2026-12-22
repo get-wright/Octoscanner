@@ -230,7 +230,7 @@ fn deduplicates_relative_and_absolute_rules_paths() {
     );
 }
 
-fn compile_pattern(language: &str, pattern: &str) -> Result<(), octo_core::RuleConfigError> {
+fn compile_pattern(language: &str, pattern: &str) -> Result<(), Box<octo_core::RuleConfigError>> {
     let yaml = format!(
         "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n    pattern: |-\n      {pattern}\n"
     );
@@ -242,7 +242,7 @@ fn compile_pattern(language: &str, pattern: &str) -> Result<(), octo_core::RuleC
         &LanguageRegistry::new(),
     )
     .map(|_| ())
-    .map_err(|mut errors| errors.remove(0))
+    .map_err(|mut errors| Box::new(errors.remove(0)))
 }
 
 #[test]
