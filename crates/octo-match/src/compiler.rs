@@ -1,6 +1,7 @@
 use crate::compiled_plan::CompiledPlan;
 use crate::semantics::{
-    content_wildcard, find_regex_string, is_new_expression, lift_string_metavariables,
+    content_wildcard, find_regex_string, hole_names, is_new_expression, lift_string_metavariables,
+    tokens,
 };
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
@@ -1568,9 +1569,15 @@ fn unbind_template_arguments(pattern: &mut ParsedPattern) -> Result<(), &'static
                 let Some((_, arguments)) = text.split_once('<') else {
                     continue;
                 };
-                if arguments.contains("__octo_hole_")
-                    && (text.matches("__octo_hole_e").count() > 0
-                        || has_several_arguments(arguments))
+                let arguments_tokens = tokens(arguments);
+                let mut placed = hole_names(pattern)
+                    .filter(|(name, _)| arguments_tokens.contains(name))
+                    .peekable();
+                if placed.peek().is_some()
+                    && (has_several_arguments(arguments)
+                        || placed.any(|(_, hole)| {
+                            !matches!(hole.kind, PatternHoleKind::Metavariable { .. })
+                        }))
                 {
                     return Err(
                         "only a single metavariable or concrete arguments are supported in a \

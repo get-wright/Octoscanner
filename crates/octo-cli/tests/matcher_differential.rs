@@ -1500,6 +1500,22 @@ fn placement_arguments_of_new_are_matched_when_the_rule_writes_them() {
     );
 }
 
+/// Only the pattern parser knows which names stand for metavariables.
+#[test]
+fn a_name_that_looks_like_a_placeholder_is_an_ordinary_template_argument() {
+    let src =
+        "void f() {\n  foo<int>(a);\n  foo<__octo_hole_x>(a);\n  foo<char>(__octo_hole_x);\n}\n";
+    assert_each(
+        LanguageId::Cpp,
+        src,
+        &[
+            ("foo<__octo_hole_x>($X)", &[3]),
+            ("foo<$T>(__octo_hole_x)", &[4]),
+            ("foo<$T>($X)", &[2, 3, 4]),
+        ],
+    );
+}
+
 #[test]
 fn c_assigned_names_are_the_declared_names() {
     let src = "void f() {\n  char *a = malloc(1);\n  free(a);\n}\nvoid g() {\n  int a[2] = {0};\n  free(a);\n}\nvoid h() {\n  int **a = malloc(1);\n  free(a);\n}\nvoid i() {\n  char *a = malloc(1);\n  free(*a);\n}\nvoid j() {\n  char &r = x;\n  free(r);\n}\n";

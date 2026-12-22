@@ -2,8 +2,8 @@ use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
-    is_loop_else, is_placeholder, keywords_allow, literal_nodes_match, match_span,
+    has_statement_gap, hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard,
+    is_gap, is_loop_else, is_placeholder, keywords_allow, literal_nodes_match, match_span,
     metavariable_target, statement_alternatives, string_content_matches,
     wildcard_container_matches, written_around_children,
 };
@@ -488,7 +488,7 @@ impl<'a> RuleMatcher<'a> {
 
         match pnode.kind {
             AstNodeKind::Identifier => {
-                if identifiers_match(&pat.ast, pat_id, self.ast, src_id) {
+                if identifiers_match(&pat.ast, pat_id, self.ast, src_id, &template_holes(pat)) {
                     vec![env.clone()]
                 } else {
                     Vec::new()
@@ -1040,4 +1040,10 @@ pub(crate) fn match_file_naive_with_control(
     }
 
     output
+}
+
+fn template_holes(pattern: &ParsedPattern) -> Vec<String> {
+    hole_names(pattern)
+        .map(|(name, _)| name.to_string())
+        .collect()
 }

@@ -351,6 +351,9 @@ fn rejects_template_argument_lists_that_cannot_be_matched() {
         octo_core::RuleConfigErrorCode::UnsupportedOperator,
         &[
             "static_cast<...>($X)",
+            // Text that looks like a placeholder makes the pattern parser pick other ones.
+            "foo<...>(__octo_hole_x)",
+            "foo<$T, $N>(__octo_hole_x)",
             "foo<$T, $N>($X)",
             "foo<char, $N>($X)",
             // A template argument binds nothing, so `$T` could not be unified.

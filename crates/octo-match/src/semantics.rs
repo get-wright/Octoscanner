@@ -758,9 +758,6 @@ fn unqualified(ast: &NormalizedAst, ids: &[AstNodeId]) -> Vec<AstNodeId> {
         .collect()
 }
 
-/// The prefix of the names that stand in for metavariables and `...` in rule text.
-const HOLE_PREFIX: &str = "__octo_hole_";
-
 /// Whether a C++ identifier with template arguments, which the lowering keeps as one leaf.
 pub(crate) fn is_template_name(ast: &NormalizedAst, text: &str) -> bool {
     ast.language == LanguageId::Cpp && text.contains('<') && !text.starts_with("operator")
@@ -771,7 +768,15 @@ pub(crate) fn template_base(text: &str) -> &str {
     text.split('<').next().unwrap_or(text).trim_end()
 }
 
-fn tokens(text: &str) -> Vec<&str> {
+/// The name the pattern parser wrote in place of each metavariable or `...`.
+pub(crate) fn hole_names(pattern: &ParsedPattern) -> impl Iterator<Item = (&str, &PatternHole)> {
+    pattern
+        .holes
+        .iter()
+        .map(|hole| (pattern.ast.slice(hole.rewritten_span), hole))
+}
+
+pub(crate) fn tokens(text: &str) -> Vec<&str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = Vec::new();
     let mut rest = text.trim_start();
@@ -806,12 +811,14 @@ fn is_one_argument(found: &[&str]) -> bool {
     depth == 0
 }
 
-fn tokens_match(wanted: &[&str], found: &[&str]) -> bool {
+fn tokens_match(wanted: &[&str], found: &[&str], holes: &[String]) -> bool {
     match wanted.split_first() {
         None => found.is_empty(),
-        Some((first, rest)) if first.starts_with(HOLE_PREFIX) => (1..=found.len())
-            .any(|end| is_one_argument(&found[..end]) && tokens_match(rest, &found[end..])),
-        Some((first, rest)) => found.first() == Some(first) && tokens_match(rest, &found[1..]),
+        Some((first, rest)) if holes.iter().any(|hole| hole == first) => (1..=found.len())
+            .any(|end| is_one_argument(&found[..end]) && tokens_match(rest, &found[end..], holes)),
+        Some((first, rest)) => {
+            found.first() == Some(first) && tokens_match(rest, &found[1..], holes)
+        }
     }
 }
 
@@ -822,13 +829,14 @@ pub(crate) fn identifiers_match(
     pat_id: AstNodeId,
     source: &NormalizedAst,
     src_id: AstNodeId,
+    holes: &[String],
 ) -> bool {
     let (wanted, found) = (pattern.node_text(pat_id), source.node_text(src_id));
     if wanted == found {
         return true;
     }
     if is_template_name(pattern, wanted) {
-        tokens_match(&tokens(wanted), &tokens(found))
+        tokens_match(&tokens(wanted), &tokens(found), holes)
     } else {
         is_template_name(source, found) && template_base(found) == wanted
     }

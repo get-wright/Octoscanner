@@ -3,9 +3,10 @@ use crate::compiler::{
     collect_raw_indirect_sink_hints,
 };
 use crate::semantics::{
-    Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, is_async,
-    is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import, is_fstring_wildcard,
-    is_gap, is_go_declaration, is_new_expression, is_prototype, is_template_name,
+    Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, hole_names,
+    is_async, is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import,
+    is_fstring_wildcard, is_gap, is_go_declaration, is_new_expression, is_prototype,
+    is_template_name,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -183,6 +184,8 @@ pub(crate) struct CompiledPattern {
     /// Maps `hole.index` -> canonical slot index (`u16::MAX` for non-metavariable holes).
     pub(crate) hole_to_slot: Vec<u16>,
     pub(crate) slot_count: u16,
+    /// The names standing for a metavariable inside a template name such as `f<$T>`.
+    pub(crate) template_holes: Vec<String>,
     pub(crate) root_children: Vec<AstNodeId>,
     /// Unwrapped single-node pattern target when `root_children.len() == 1`.
     pub(crate) single_target: Option<AstNodeId>,
@@ -600,6 +603,7 @@ impl PlanBuilder {
             ast: pat.ast.clone(),
             hole_to_slot,
             slot_count,
+            template_holes: hole_names(pat).map(|(name, _)| name.to_string()).collect(),
             root_children,
             single_target,
             required_kinds,

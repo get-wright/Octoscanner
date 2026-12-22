@@ -1031,7 +1031,7 @@ impl<'a> OptRuleMatcher<'a> {
 
         match pnode.kind {
             AstNodeKind::Identifier => {
-                if identifiers_match(&pat.ast, pat_id, self.ast, src_id) {
+                if identifiers_match(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
                     cont(self);
                 }
             }
