@@ -1,3 +1,10 @@
+//! Parity between the naive and optimized matchers, and the matching rules themselves.
+//!
+//! The two matchers share `octo-match/src/semantics.rs`, so their agreement cannot show that a
+//! shared rule is wrong. What verifies the shared rules are the hand-listed expectations below:
+//! every list of lines or positions is what Semgrep 1.178.0 reports for the same rule and source,
+//! including the lines it must not report. Where a list departs from Semgrep, a comment says so.
+
 use octo_core::{FileId, IncompleteCode, IncompleteSiteKey, LanguageId, RawSpecMatch};
 use octo_lang::{LanguageRegistry, parse_and_lower_file};
 use octo_match::{
@@ -1231,4 +1238,179 @@ fn go_func_literal_calls_accept_argument_ellipses() {
             expected,
         );
     }
+}
+
+/// A search rule whose only pattern is `pattern`, written as a block scalar.
+fn block(pattern: &str) -> String {
+    let body: String = pattern.lines().map(|l| format!("  {l}\n")).collect();
+    format!("pattern: |\n{body}")
+}
+
+/// Checks the start lines of each `(pattern, expected)` pair against one source.
+fn assert_each(language: LanguageId, source: &str, cases: &[(&str, &[u32])]) {
+    for (pattern, expected) in cases {
+        assert_lines(language, &block(pattern), source, expected);
+    }
+}
+
+#[test]
+fn c_pointer_and_reference_returns_are_distinct() {
+    let cpp = "int &r(int a){ return g; }\nchar *p(int a){ return 0; }\nint v(int a){ return 0; }\nchar **pp(int a){ return 0; }\nconst char *cp(int a){ return 0; }\nint *&pr(){ return g; }\nint &&rr(){ return g; }\nchar *A::m() { return 0; }\nint& A::n() const { return 0; }\n";
+    assert_each(
+        LanguageId::Cpp,
+        cpp,
+        &[
+            ("$T $F(...) { ... }", &[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            ("$T *$F(...) { ... }", &[2, 4, 5, 8]),
+            ("$T &$F(...) { ... }", &[1, 6, 9]),
+            ("$T &&$F(...) { ... }", &[7]),
+            ("$T **$F(...) { ... }", &[4]),
+            // Semgrep reports nothing for a reference-to-pointer rule; we match what it says.
+            ("$T *&$F(...) { ... }", &[6]),
+            ("const $T *$F(...) { ... }", &[5]),
+            ("int $F(...) { ... }", &[3]),
+            ("int *$F(...) { ... }", &[]),
+            ("int &$F(...) { ... }", &[1, 9]),
+            ("char *$F(...) { ... }", &[2, 5, 8]),
+            ("const char *$F(...) { ... }", &[5]),
+            ("const int *$F(...) { ... }", &[]),
+        ],
+    );
+    let c = "char *p(int a){ return 0; }\nint v(int a){ return 0; }\nchar **pp(int a){ return 0; }\nconst char *cp(int a){ return 0; }\nstatic int *s(void){ return 0; }\n";
+    assert_each(
+        LanguageId::C,
+        c,
+        &[
+            ("$T $F(...) { ... }", &[1, 2, 3, 4, 5]),
+            ("$T *$F(...) { ... }", &[1, 3, 4, 5]),
+            ("$T **$F(...) { ... }", &[3]),
+            ("const $T *$F(...) { ... }", &[4]),
+            ("int *$F(...) { ... }", &[5]),
+            ("char *$F(...) { ... }", &[1, 4]),
+            ("const char *$F(...) { ... }", &[4]),
+            ("const int *$F(...) { ... }", &[]),
+            ("$T *$F($P $X) { ... }", &[1, 3, 4]),
+        ],
+    );
+    for (lang, src, inside, pattern, expected) in [
+        (
+            LanguageId::Cpp,
+            cpp,
+            "$T *$F(...)",
+            "return 0;",
+            &[2, 4, 5, 8][..],
+        ),
+        (LanguageId::Cpp, cpp, "$T &$F(...)", "return g;", &[1, 6]),
+        (LanguageId::C, c, "$T *$F(...)", "return 0;", &[1, 3, 4, 5]),
+    ] {
+        assert_lines(
+            lang,
+            &format!(
+                "patterns:\n- pattern-inside: |\n    {inside} {{\n      ...\n    }}\n- pattern: {pattern}"
+            ),
+            src,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn c_qualifiers_written_in_a_rule_must_be_in_the_code() {
+    let src = "int a(void){}\nconst int b(void){}\nstatic int c(void){}\nstatic const int d(void){}\nint *e(void){}\nconst int *f(void){}\nint * const g(void){}\ninline int h(void){}\nextern int i(void){}\nvolatile int j(void){}\n";
+    let params = "int a(const char *s){}\nint b(char *s){}\nint c(int const x){}\nint d(int x){}\nint e(const int x){}\nint f(volatile int x){}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("int $F(...) { ... }", &[1, 2, 3, 4, 8, 9, 10]),
+                ("static int $F(...) { ... }", &[1, 2, 3, 4, 8, 9, 10]),
+                ("const int $F(...) { ... }", &[2, 4]),
+                ("volatile int $F(...) { ... }", &[10]),
+                ("const $T $F(...) { ... }", &[2, 4, 7]),
+                ("int *$F(...) { ... }", &[5, 6, 7]),
+                ("const int *$F(...) { ... }", &[6]),
+                ("int * const $F(...) { ... }", &[7]),
+            ],
+        );
+        assert_each(
+            lang,
+            params,
+            &[
+                ("$T $F(const char *$X) { ... }", &[1]),
+                ("$T $F(char *$X) { ... }", &[1, 2]),
+                ("$T $F(const int $X) { ... }", &[3, 5]),
+                ("$T $F(int $X) { ... }", &[3, 4, 5, 6]),
+                ("$T $F(const $P $X) { ... }", &[3, 5]),
+                ("$T $F(volatile int $X) { ... }", &[6]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn c_parameter_patterns_distinguish_pointers_and_references() {
+    let c = "int a(char *s){}\nint b(char s){}\nint c(const char *s){}\nint d(char **s){}\nint e(int s[]){}\n";
+    assert_each(
+        LanguageId::C,
+        c,
+        &[
+            ("$T $F(char *$X) { ... }", &[1, 3]),
+            ("$T $F($P $X) { ... }", &[1, 2, 3, 4, 5]),
+            ("$T $F($P *$X) { ... }", &[1, 3, 4]),
+        ],
+    );
+    let cpp = "int a(char &s){}\nint b(char s){}\nint c(const char &s){}\nint d(char *s){}\nint e(int &&s){}\n";
+    assert_each(
+        LanguageId::Cpp,
+        cpp,
+        &[
+            ("$T $F($P &$X) { ... }", &[1, 3]),
+            ("$T $F($P $X) { ... }", &[1, 2, 3, 4, 5]),
+        ],
+    );
+}
+
+#[test]
+fn c_declaration_patterns_follow_the_declared_type() {
+    let src = "void f() {\n  int a = g();\n  const int b = g();\n  static int c = g();\n  int *d = g();\n  const char *e = g();\n  char *h = g();\n  volatile int i = g();\n  char j[4] = g();\n  int k;\n  k = g();\n  int *m;\n  int n, o = g();\n}\n";
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        assert_each(
+            lang,
+            src,
+            &[
+                ("$T $X = g();", &[2, 3, 4, 5, 6, 7, 8, 9, 13]),
+                ("$T $X = $V;", &[2, 3, 4, 5, 6, 7, 8, 9, 13]),
+                ("int $X = g();", &[2, 3, 4, 8, 13]),
+                ("const int $X = g();", &[3]),
+                ("static int $X = g();", &[4]),
+                ("const $T $X = g();", &[3]),
+                ("int *$X = g();", &[5]),
+                ("$T *$X = g();", &[5, 6, 7]),
+                ("char *$X = g();", &[6, 7]),
+                ("const char *$X = g();", &[6]),
+                ("char $X[$N] = g();", &[9]),
+                ("$T $X;", &[10, 12, 13]),
+                ("int $X;", &[10, 13]),
+                ("$T *$X;", &[12]),
+                ("$X = g()", &[2, 3, 4, 5, 6, 7, 8, 9, 11, 13]),
+            ],
+        );
+    }
+}
+
+#[test]
+fn c_assigned_names_are_the_declared_names() {
+    let src = "void f() {\n  char *a = malloc(1);\n  free(a);\n}\nvoid g() {\n  int a[2] = {0};\n  free(a);\n}\nvoid h() {\n  int **a = malloc(1);\n  free(a);\n}\nvoid i() {\n  char *a = malloc(1);\n  free(*a);\n}\nvoid j() {\n  char &r = x;\n  free(r);\n}\n";
+    assert_each(
+        LanguageId::Cpp,
+        src,
+        &[
+            ("$X = $V;\n...\nfree($X);", &[2, 6, 10, 18]),
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("$T $X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("char *$X = malloc(...);\n...\nfree($X);", &[2]),
+            ("char $X = malloc(...);", &[]),
+        ],
+    );
 }

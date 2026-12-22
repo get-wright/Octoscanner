@@ -3,7 +3,8 @@ use crate::compiler::{
     collect_raw_indirect_sink_hints,
 };
 use crate::semantics::{
-    Gap, content_wildcard, is_async, is_from_import, is_fstring_wildcard, is_gap, is_new_expression,
+    Gap, content_wildcard, declarator_layer, is_async, is_from_import, is_fstring_wildcard, is_gap,
+    is_new_expression, is_prototype,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -653,7 +654,10 @@ impl PlanBuilder {
         {
             return;
         }
-        if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt) {
+        // A prototype also matches a class member, which is not a declaration node.
+        if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt)
+            && !is_prototype(&pat.ast, node_id)
+        {
             *required_kinds |= ast_kind_bit(node.kind);
         }
         if node.kind == AstNodeKind::Identifier {
@@ -670,6 +674,11 @@ impl PlanBuilder {
         let node = pat.ast.node(target);
         // These match more than one node kind, so they cannot use a kind bucket.
         if matches!(node.kind, AstNodeKind::Hole { .. }) || is_fstring_wildcard(&pat.ast, target) {
+            self.needs_all_matchable = true;
+            return DispatchSpec::AnyMatchable;
+        }
+
+        if is_prototype(&pat.ast, target) {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;
         }
@@ -982,6 +991,7 @@ fn canonicalize_node(
             .then(|| "from".to_string())
             .or_else(|| is_async(&pat.ast, node_id).then(|| "async".to_string()))
             .or_else(|| is_new_expression(&pat.ast, node_id).then(|| "new".to_string()))
+            .or_else(|| declarator_layer(&pat.ast, node_id).map(str::to_string))
     };
 
     let cid = cnodes.len() as u32;

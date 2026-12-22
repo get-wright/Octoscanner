@@ -243,6 +243,8 @@ pub(crate) enum Shape<'a> {
     /// One to one, in order.
     Exact,
     Steps(Vec<Step<'a>>),
+    /// Each alternative that matches contributes its bindings.
+    Any(Vec<Vec<Step<'a>>>),
 }
 
 fn ordered<'a>(pattern: &'a [AstNodeId], source: &'a [AstNodeId], gap: Gap) -> Step<'a> {
@@ -317,6 +319,14 @@ pub(crate) fn align<'a>(
             LanguageId::Go => align_go_function(pattern, pk, source, sk),
             LanguageId::C | LanguageId::Cpp => align_c_function(pattern, pk, source, sk),
         },
+        AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
+            if is_c_like(pattern.language) =>
+        {
+            align_c_declaration(pattern, pat_id, source, src_id)
+        }
+        AstNodeKind::Assign if is_c_like(pattern.language) => {
+            align_c_assign(pattern, pat_id, source, src_id)
+        }
         AstNodeKind::Lambda if pattern.language == LanguageId::Go => {
             align_go_literal(pattern, pk, sk)
         }
@@ -606,17 +616,6 @@ fn unqualified(ast: &NormalizedAst, ids: &[AstNodeId]) -> Vec<AstNodeId> {
         .collect()
 }
 
-/// The declarator inside any pointer and reference wrappers.
-fn inside_pointers(source: &NormalizedAst, mut id: AstNodeId) -> AstNodeId {
-    while source.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclPointer) {
-        match source.child_ids(id).last() {
-            Some(&inner) => id = inner,
-            None => break,
-        }
-    }
-    id
-}
-
 fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
     matches!(
         pattern.node(id).kind,
@@ -818,28 +817,245 @@ fn align_go_literal<'a>(
     }
 }
 
+fn detail_is(ast: &NormalizedAst, id: AstNodeId, container: ContainerKind) -> bool {
+    ast.node(id).detail == AstNodeDetail::Container(container)
+}
+
+/// The pointer, reference or array operator of a declarator layer.
+pub(crate) fn declarator_layer(ast: &NormalizedAst, id: AstNodeId) -> Option<&'static str> {
+    if detail_is(ast, id, ContainerKind::DeclArray) {
+        return Some("[]");
+    }
+    if !detail_is(ast, id, ContainerKind::DeclPointer) {
+        return None;
+    }
+    let text = ast.node_text(id);
+    Some(if text.starts_with("&&") {
+        "&&"
+    } else if text.starts_with('&') {
+        "&"
+    } else {
+        "*"
+    })
+}
+
+/// A declarator's layers from the outside in, and what they wrap: the name, or a function or
+/// parenthesized declarator. The last layer, next to the name, is the outermost part of the
+/// type: `int *&p` is a reference to a pointer.
+fn peel(ast: &NormalizedAst, mut id: AstNodeId) -> (Vec<AstNodeId>, Option<AstNodeId>) {
+    let mut layers = Vec::new();
+    while let Some(layer) = declarator_layer(ast, id) {
+        layers.push(id);
+        let children = ast.child_ids(id);
+        let inner = if layer == "[]" {
+            // `int []` has no name.
+            children
+                .first()
+                .filter(|_| !ast.node_text(id).starts_with('['))
+        } else {
+            children
+                .iter()
+                .rev()
+                .find(|&&c| ast.node(c).kind != AstNodeKind::Operator)
+        };
+        match inner {
+            Some(&inner) => id = inner,
+            None => return (layers, None),
+        }
+    }
+    (layers, Some(id))
+}
+
+/// Whether every type qualifier written on the rule's side is on the code's side too.
+fn qualifiers_present(
+    pattern: &NormalizedAst,
+    wanted: &[AstNodeId],
+    source: &NormalizedAst,
+    found: &[AstNodeId],
+    storage_too: bool,
+) -> bool {
+    let is_required = |ast: &NormalizedAst, id: AstNodeId| {
+        ast.node(id).kind == AstNodeKind::Operator
+            && (storage_too
+                || matches!(
+                    ast.node_text(id),
+                    "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" | "_Atomic"
+                ))
+    };
+    wanted
+        .iter()
+        .filter(|&&w| is_required(pattern, w))
+        .all(|&w| {
+            found
+                .iter()
+                .any(|&f| is_required(source, f) && source.node_text(f) == pattern.node_text(w))
+        })
+}
+
+/// The written type in front of a declarator.
+struct DeclaredType {
+    /// Qualifiers and storage classes.
+    specifiers: Vec<AstNodeId>,
+    /// The type itself; constructors and destructors have none.
+    base: Vec<AstNodeId>,
+    /// Pointer, reference and array layers, from the outside of the declarator in.
+    layers: Vec<AstNodeId>,
+}
+
+fn declared_type(
+    ast: &NormalizedAst,
+    before: &[AstNodeId],
+    layers: Vec<AstNodeId>,
+) -> DeclaredType {
+    let (specifiers, base) = unfiltered(ast, before)
+        .into_iter()
+        .partition(|&id| ast.node(id).kind == AstNodeKind::Operator);
+    DeclaredType {
+        specifiers,
+        base,
+        layers,
+    }
+}
+
+/// The steps to match the rule's type against the code's, or `None` if they differ. A lone
+/// metavariable type stands for any type, including its pointer and reference layers.
+fn match_type<'a>(
+    pattern: &'a NormalizedAst,
+    wanted: &DeclaredType,
+    source: &'a NormalizedAst,
+    found: &DeclaredType,
+    storage_too: bool,
+) -> Option<Vec<Step<'a>>> {
+    let mut steps = Vec::new();
+    let mut left = found.layers.len();
+    for &layer in wanted.layers.iter().rev() {
+        left = left.checked_sub(1)?;
+        let code = found.layers[left];
+        if declarator_layer(pattern, layer) != declarator_layer(source, code)
+            || !qualifiers_present(
+                pattern,
+                pattern.child_ids(layer),
+                source,
+                source.child_ids(code),
+                false,
+            )
+        {
+            return None;
+        }
+        // The size of an array, when the rule writes one.
+        if declarator_layer(pattern, layer) == Some("[]")
+            && let [.., _, size] = pattern.child_ids(layer)
+        {
+            match source.child_ids(code) {
+                [.., _, found_size] => steps.push(Step::Node(*size, *found_size)),
+                _ => return None,
+            }
+        }
+    }
+    let any_type = matches!(wanted.base.as_slice(), [only] if is_metavariable_hole(pattern, *only));
+    if any_type {
+        // The rule's qualifiers apply to what `$T` stands for.
+        let top: &[AstNodeId] = match found.layers[..left].last() {
+            Some(&layer) => source.child_ids(layer),
+            None => &found.specifiers,
+        };
+        if !qualifiers_present(pattern, &wanted.specifiers, source, top, storage_too) {
+            return None;
+        }
+        if let ([hole], [base]) = (wanted.base.as_slice(), found.base.as_slice()) {
+            steps.push(Step::Node(*hole, *base));
+        }
+    } else {
+        if left != 0
+            || wanted.base.len() != found.base.len()
+            || !qualifiers_present(
+                pattern,
+                &wanted.specifiers,
+                source,
+                &found.specifiers,
+                storage_too,
+            )
+        {
+            return None;
+        }
+        steps.extend(
+            wanted
+                .base
+                .iter()
+                .zip(&found.base)
+                .map(|(&p, &s)| Step::Node(p, s)),
+        );
+    }
+    Some(steps)
+}
+
+/// The children of a C or C++ node without attributes and `noexcept`.
+fn unfiltered(ast: &NormalizedAst, ids: &[AstNodeId]) -> Vec<AstNodeId> {
+    ids.iter()
+        .copied()
+        .filter(|&id| {
+            let text = ast.node_text(id);
+            !text.starts_with("__attribute__")
+                && !text.starts_with("[[")
+                && !text.starts_with("noexcept")
+        })
+        .collect()
+}
+
 struct CSignature {
-    return_type: Vec<AstNodeId>,
+    result: DeclaredType,
     declarator: AstNodeId,
     body: AstNodeId,
 }
 
-/// `[return type?, declarator, member initializers?, body]`, without qualifiers.
+/// The `-> T` of a function or lambda declarator.
+fn trailing_return(ast: &NormalizedAst, declarator: AstNodeId) -> Option<AstNodeId> {
+    ast.child_ids(declarator)
+        .iter()
+        .copied()
+        .find(|&c| detail_is(ast, c, ContainerKind::Other) && ast.node_text(c).starts_with("->"))
+}
+
+/// The type written after `->`, which takes the place of the one in front.
+fn trailing_type(ast: &NormalizedAst, trailing: AstNodeId) -> DeclaredType {
+    let written = ast.child_ids(trailing);
+    let parts = match written {
+        // `[qualifiers..., type, abstract declarator?]`
+        [descriptor] if detail_is(ast, *descriptor, ContainerKind::Other) => {
+            ast.child_ids(*descriptor)
+        }
+        _ => written,
+    };
+    match parts.split_last() {
+        Some((&last, before)) if declarator_layer(ast, last).is_some() => {
+            declared_type(ast, before, peel(ast, last).0)
+        }
+        _ => declared_type(ast, parts, Vec::new()),
+    }
+}
+
+/// `[return type?, declarator, member initializers?, body]`.
 fn c_signature(ast: &NormalizedAst, children: &[AstNodeId]) -> Option<CSignature> {
-    let children = unqualified(ast, children);
-    let declarator = children.iter().position(|&id| {
-        ast.node(inside_pointers(ast, id)).detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+    let children = unfiltered(ast, children);
+    let (at, layers, declarator) = children.iter().enumerate().find_map(|(at, &id)| {
+        let (layers, inner) = peel(ast, id);
+        let inner = inner.filter(|&d| detail_is(ast, d, ContainerKind::DeclFn))?;
+        Some((at, layers, inner))
     })?;
     let &body = children.last()?;
+    let result = match trailing_return(ast, declarator) {
+        Some(trailing) => trailing_type(ast, trailing),
+        None => declared_type(ast, &children[..at], layers),
+    };
     Some(CSignature {
-        return_type: children[..declarator].to_vec(),
-        declarator: children[declarator],
+        result,
+        declarator,
         body,
     })
 }
 
-/// A metavariable return type also covers pointer and reference returns, and the missing
-/// return type of constructors and destructors.
+/// Storage classes are neither required nor excluded on a function; the return type is matched
+/// like any declared type.
 fn align_c_function<'a>(
     pattern: &'a NormalizedAst,
     pk: &[AstNodeId],
@@ -849,44 +1065,200 @@ fn align_c_function<'a>(
     let (Some(rule), Some(code)) = (c_signature(pattern, pk), c_signature(source, sk)) else {
         return Shape::Exact;
     };
-    let any_type = matches!(
-        rule.return_type.as_slice(),
-        [only] if is_metavariable_hole(pattern, *only)
-    );
-    let declarator = if any_type {
-        inside_pointers(source, code.declarator)
-    } else {
-        code.declarator
-    };
-    let types = if any_type && code.return_type.is_empty() {
-        Shape::Steps(Vec::new())
-    } else {
-        pairwise(&rule.return_type, &code.return_type)
-    };
-    let Shape::Steps(mut steps) = types else {
+    let Some(mut steps) = match_type(pattern, &rule.result, source, &code.result, false) else {
         return Shape::Mismatch;
     };
-    steps.push(Step::Node(rule.declarator, declarator));
+    steps.push(Step::Node(rule.declarator, code.declarator));
     steps.push(Step::Node(rule.body, code.body));
     Shape::Steps(steps)
 }
 
-/// `$T $X` also declares pointer and reference parameters.
+/// `[specifiers..., type, specifiers..., declarators...]` of a parameter, declaration or member.
+fn split_declaration(
+    ast: &NormalizedAst,
+    children: &[AstNodeId],
+) -> (Vec<AstNodeId>, Vec<AstNodeId>) {
+    let children = unfiltered(ast, children);
+    let is_specifier = |&id: &AstNodeId| ast.node(id).kind == AstNodeKind::Operator;
+    let base = children
+        .iter()
+        .position(|id| !is_specifier(id))
+        .map_or(children.len(), |i| i + 1);
+    // `int const x`
+    let end = children[base..]
+        .iter()
+        .position(|id| !is_specifier(id))
+        .map_or(children.len(), |i| base + i);
+    (children[..end].to_vec(), children[end..].to_vec())
+}
+
+/// The type and the name of one declarator. `peel`ed layers belong to the type.
+fn match_declarator<'a>(
+    pattern: &'a NormalizedAst,
+    before: &[AstNodeId],
+    wanted: Option<AstNodeId>,
+    source: &'a NormalizedAst,
+    code_before: &[AstNodeId],
+    found: Option<AstNodeId>,
+    storage_too: bool,
+) -> Option<Vec<Step<'a>>> {
+    // `declarator = values...`
+    let split = |ast: &'a NormalizedAst, id: Option<AstNodeId>| match id {
+        Some(id) if ast.node(id).kind == AstNodeKind::Assign => {
+            let (&first, values) = ast.child_ids(id).split_first()?;
+            Some((Some(first), values))
+        }
+        other => Some((other, &[] as &[AstNodeId])),
+    };
+    let (wanted, values) = split(pattern, wanted)?;
+    let (found, found_values) = split(source, found)?;
+    if values.len() != found_values.len() {
+        return None;
+    }
+    let (layers, name) = wanted.map_or((Vec::new(), None), |id| peel(pattern, id));
+    let (code_layers, code_name) = found.map_or((Vec::new(), None), |id| peel(source, id));
+    let mut steps = match_type(
+        pattern,
+        &declared_type(pattern, before, layers),
+        source,
+        &declared_type(source, code_before, code_layers),
+        storage_too,
+    )?;
+    match (name, code_name) {
+        (Some(name), Some(code_name)) => {
+            // A metavariable stands for a name, not for a function pointer's declarator.
+            steps.push(Step::Node(name, code_name));
+        }
+        (None, None) => {}
+        _ => return None,
+    }
+    steps.extend(
+        values
+            .iter()
+            .zip(found_values)
+            .map(|(&p, &s)| Step::Node(p, s)),
+    );
+    Some(steps)
+}
+
 fn align_c_parameter<'a>(
     pattern: &'a NormalizedAst,
     pk: &[AstNodeId],
     source: &'a NormalizedAst,
     sk: &[AstNodeId],
 ) -> Shape<'a> {
-    let pk = unqualified(pattern, pk);
-    let mut sk = unqualified(source, sk);
-    if let ([kind, name], [_, declarator]) = (pk.as_slice(), sk.as_mut_slice())
-        && is_metavariable_hole(pattern, *kind)
-        && is_metavariable_hole(pattern, *name)
-    {
-        *declarator = inside_pointers(source, *declarator);
+    let (before, names) = split_declaration(pattern, pk);
+    let (code_before, code_names) = split_declaration(source, sk);
+    if names.len() > 1 || code_names.len() > 1 {
+        return Shape::Exact;
     }
-    pairwise(&pk, &sk)
+    match match_declarator(
+        pattern,
+        &before,
+        names.first().copied(),
+        source,
+        &code_before,
+        code_names.first().copied(),
+        false,
+    ) {
+        Some(steps) => Shape::Steps(steps),
+        None => Shape::Mismatch,
+    }
+}
+
+/// Whether the rule declaration declares a function: a prototype.
+pub(crate) fn is_prototype(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    matches!(
+        ast.node(id).kind,
+        AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
+    ) && ast.child_ids(id).iter().any(|&c| {
+        peel(ast, c)
+            .1
+            .is_some_and(|d| detail_is(ast, d, ContainerKind::DeclFn))
+    })
+}
+
+/// A rule declaring one name takes any declarator of the statement; its type is matched with
+/// that declarator's pointers and references.
+fn align_c_declaration<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    let (before, declarators) = split_declaration(pattern, pattern.child_ids(pat_id));
+    let (code_before, code_declarators) = split_declaration(source, source.child_ids(src_id));
+    if declarators.is_empty() {
+        return Shape::Exact;
+    }
+    // A function's storage class is not required of its prototype.
+    let storage_too = !is_prototype(pattern, pat_id);
+    let each = |wanted: AstNodeId, found: AstNodeId| {
+        match_declarator(
+            pattern,
+            &before,
+            Some(wanted),
+            source,
+            &code_before,
+            Some(found),
+            storage_too,
+        )
+    };
+    match declarators.as_slice() {
+        [one] => Shape::Any(
+            code_declarators
+                .iter()
+                .filter_map(|&found| each(*one, found))
+                .collect(),
+        ),
+        several => {
+            if several.len() != code_declarators.len() {
+                return Shape::Mismatch;
+            }
+            let mut steps = Vec::new();
+            for (&wanted, &found) in several.iter().zip(&code_declarators) {
+                match each(wanted, found) {
+                    Some(more) => steps.extend(more),
+                    None => return Shape::Mismatch,
+                }
+            }
+            Shape::Steps(steps)
+        }
+    }
+}
+
+/// `$X = v` also matches the initializer of `T *x = v`, where `$X` is the name `x`.
+fn align_c_assign<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    let declares = |ast: &NormalizedAst, id: AstNodeId| {
+        ast.node(id).parent.is_some_and(|p| {
+            matches!(
+                ast.node(p).kind,
+                AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
+            )
+        })
+    };
+    if declares(pattern, pat_id) || !declares(source, src_id) {
+        return Shape::Exact;
+    }
+    match (pattern.child_ids(pat_id), source.child_ids(src_id)) {
+        ([target, value], [declarator, found_value])
+            if declarator_layer(pattern, *target).is_none() =>
+        {
+            match peel(source, *declarator).1 {
+                Some(name) => Shape::Steps(vec![
+                    Step::Node(*target, name),
+                    Step::Node(*value, *found_value),
+                ]),
+                None => Shape::Exact,
+            }
+        }
+        _ => Shape::Exact,
+    }
 }
 
 fn pairwise<'a>(pk: &[AstNodeId], sk: &[AstNodeId]) -> Shape<'a> {

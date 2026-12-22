@@ -513,6 +513,13 @@ impl<'a> RuleMatcher<'a> {
                         env,
                     ),
                     Shape::Steps(steps) => self.run_steps(pat, &steps, env),
+                    Shape::Any(alternatives) => {
+                        let mut out = Vec::new();
+                        for steps in alternatives {
+                            out.extend(self.run_steps(pat, &steps, env));
+                        }
+                        out
+                    }
                 }
             }
         }

@@ -1040,6 +1040,11 @@ impl<'a> OptRuleMatcher<'a> {
                         self.match_exact_children(pat, pk, sk, 0, cont);
                     }
                     Shape::Steps(steps) => self.run_steps(pat, &steps, cont),
+                    Shape::Any(alternatives) => {
+                        for steps in alternatives {
+                            self.run_steps(pat, &steps, cont);
+                        }
+                    }
                 }
             }
         }
