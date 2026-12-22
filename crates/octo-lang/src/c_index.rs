@@ -795,11 +795,11 @@ pub fn extract_c_file_index_summary(
         let mut calls = Vec::new();
         for bb in &cfg.blocks {
             for instr in &bb.instrs {
-                let IlInstrKind::Call { callee, .. } = &instr.kind else {
+                let IlInstrKind::Call(call) = &instr.kind else {
                     continue;
                 };
                 let bound_fn_ptr_targets = cfg.indirect_call_targets.get(&instr.id).cloned();
-                let (direct_name, is_opaque_indirect) = match callee {
+                let (direct_name, is_opaque_indirect) = match &call.callee {
                     CallTarget::Direct {
                         name, origin_ast, ..
                     } => {
@@ -815,7 +815,7 @@ pub fn extract_c_file_index_summary(
                                     .and_then(|sid| file_cfgs.symbols.symbols.get(sid.0 as usize))
                                     .is_some_and(|info| !info.is_global)
                             });
-                            let is_global_fp = global_fn_ptr_vars.contains(name);
+                            let is_global_fp = global_fn_ptr_vars.contains(name.as_str());
                             let opaque =
                                 bound_fn_ptr_targets.is_none() && (is_local_var || is_global_fp);
                             (Some(name.clone()), opaque)

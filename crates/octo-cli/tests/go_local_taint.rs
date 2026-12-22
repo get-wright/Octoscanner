@@ -262,10 +262,8 @@ func f(a string) {
     loop {
         let bb = cfg.block(cur);
         for instr in &bb.instrs {
-            if let IlInstrKind::Call {
-                callee: CallTarget::Direct { name, .. },
-                ..
-            } = &instr.kind
+            if let IlInstrKind::Call(call) = &instr.kind
+                && let CallTarget::Direct { name, .. } = &call.callee
             {
                 visited.push(name.clone());
             }

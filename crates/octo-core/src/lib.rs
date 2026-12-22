@@ -22,9 +22,9 @@ pub use ids::{
     ScopeId, SymbolId, TempId,
 };
 pub use ir::{
-    BasicBlock, CallTarget, DirectCallPatternSpec, EdgeKind, FileCfgs, FileSymbols, FocusTarget,
-    FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint, IndirectSinkHint, Lval, LvalOffset,
-    RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator, VarBase,
+    BasicBlock, CallInstr, CallTarget, DirectCallPatternSpec, EdgeKind, FileCfgs, FileSymbols,
+    FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint, IndirectSinkHint, Lval,
+    LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator, VarBase,
 };
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,

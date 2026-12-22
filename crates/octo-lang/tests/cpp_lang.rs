@@ -146,12 +146,10 @@ void run(const char *src) {
     let mut calls = Vec::new();
     for bb in &run_cfg.blocks {
         for instr in &bb.instrs {
-            if let IlInstrKind::Call {
-                callee: octo_core::CallTarget::Direct { name, .. },
-                receiver,
-                ..
-            } = &instr.kind
+            if let IlInstrKind::Call(call) = &instr.kind
+                && let octo_core::CallTarget::Direct { name, .. } = &call.callee
             {
+                let receiver = &call.receiver;
                 let recv_sym = receiver.as_ref().and_then(|rv| match &rv.kind {
                     octo_core::RvalKind::Var(lv) => match lv.base {
                         octo_core::VarBase::Local(sid) => {

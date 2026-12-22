@@ -13,7 +13,8 @@ use crate::scan::{
 };
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
 use globset::GlobSet;
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::{Match, WalkBuilder};
 use octo_core::{
     LanguageId, ScanReport, render_human, render_json, render_json_compact, render_sarif,
     render_sarif_compact,
@@ -145,6 +146,154 @@ fn read_rule_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Vec<Strin
 // Filesystem-backed `WorkspaceSource` reusing `scan.rs` discovery & ignore rules
 // =============================================================================
 
+struct CachedIgnoreMatcher {
+    /// Per-directory compiled matcher containing `.gitignore` (when enabled) + `.octoscannerignore`.
+    dir_matchers: FxHashMap<PathBuf, Gitignore>,
+    /// Repo-level `.git/info/exclude` matcher paired with its repo root (when enabled).
+    git_exclude: Option<(PathBuf, Gitignore)>,
+    /// Global gitignore matcher (when enabled).
+    git_global: Option<Gitignore>,
+}
+
+impl CachedIgnoreMatcher {
+    fn build(probe_root: &Path, no_gitignore: bool) -> Self {
+        let mut dir_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
+        let mut git_exclude: Option<(PathBuf, Gitignore)> = None;
+
+        // Collect ancestor directories above `probe_root` for `.gitignore` / `.octoscannerignore` / `.git/info/exclude`.
+        for ancestor in probe_root.ancestors() {
+            if let Some(gi) = compile_dir_ignore(ancestor, no_gitignore) {
+                dir_matchers.insert(ancestor.to_path_buf(), gi);
+            }
+            if !no_gitignore && git_exclude.is_none() {
+                let exclude_file = ancestor.join(".git").join("info").join("exclude");
+                if exclude_file.is_file() {
+                    let mut builder = GitignoreBuilder::new(ancestor);
+                    if builder.add(&exclude_file).is_none()
+                        && let Ok(gi) = builder.build()
+                    {
+                        git_exclude = Some((ancestor.to_path_buf(), gi));
+                    }
+                }
+            }
+        }
+
+        // Walk subdirectories under `probe_root` once to index nested `.gitignore` / `.octoscannerignore`.
+        if probe_root.is_dir() {
+            let mut builder = WalkBuilder::new(probe_root);
+            builder
+                .standard_filters(false)
+                .hidden(false)
+                .ignore(false)
+                .parents(false)
+                .git_ignore(false)
+                .git_global(false)
+                .git_exclude(false)
+                .require_git(false)
+                .filter_entry(|entry| {
+                    if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                        return entry.file_name() != ".git";
+                    }
+                    true
+                });
+            for entry in builder.build().flatten() {
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    let dir = entry.path();
+                    if dir != probe_root
+                        && let Some(gi) = compile_dir_ignore(dir, no_gitignore)
+                    {
+                        dir_matchers.insert(dir.to_path_buf(), gi);
+                    }
+                }
+            }
+        }
+
+        let git_global = if no_gitignore {
+            None
+        } else {
+            let (gi, _) = Gitignore::global();
+            (!gi.is_empty()).then_some(gi)
+        };
+
+        Self {
+            dir_matchers,
+            git_exclude,
+            git_global,
+        }
+    }
+
+    fn is_ignored(&self, target: &Path, is_dir: bool) -> bool {
+        // Walk path components from `target` upward so a matching directory ignore rule prunes descendants.
+        let mut check_path = target;
+        let mut check_is_dir = is_dir;
+        loop {
+            match self.match_single(check_path, check_is_dir) {
+                Match::Ignore(_) => return true,
+                Match::Whitelist(_) => {
+                    if check_path == target {
+                        return false;
+                    }
+                }
+                Match::None => {}
+            }
+            match check_path.parent() {
+                Some(parent) if parent != check_path => {
+                    check_path = parent;
+                    check_is_dir = true;
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    fn match_single(&self, path: &Path, is_dir: bool) -> Match<&ignore::gitignore::Glob> {
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            if let Some(gi) = self.dir_matchers.get(dir) {
+                let m = gi.matched(path, is_dir);
+                if !m.is_none() {
+                    return m;
+                }
+            }
+            cur = dir.parent();
+        }
+        if let Some((repo_root, gi)) = &self.git_exclude
+            && path.starts_with(repo_root)
+        {
+            let m = gi.matched(path, is_dir);
+            if !m.is_none() {
+                return m;
+            }
+        }
+        if let Some(gi) = &self.git_global {
+            let m = gi.matched(path, is_dir);
+            if !m.is_none() {
+                return m;
+            }
+        }
+        Match::None
+    }
+}
+
+fn compile_dir_ignore(dir: &Path, no_gitignore: bool) -> Option<Gitignore> {
+    let gitignore_path = dir.join(".gitignore");
+    let octoignore_path = dir.join(".octoscannerignore");
+    let has_git = !no_gitignore && gitignore_path.is_file();
+    let has_octo = octoignore_path.is_file();
+    if !has_git && !has_octo {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    if has_git {
+        let _ = builder.add(&gitignore_path);
+    }
+    if has_octo {
+        let _ = builder.add(&octoignore_path);
+    }
+    builder.build().ok()
+}
+
 struct FsWorkspaceSource {
     roots: Vec<PathBuf>,
     probe_root: PathBuf,
@@ -154,6 +303,7 @@ struct FsWorkspaceSource {
     include_tests: bool,
     rel_to_abs: Mutex<FxHashMap<String, PathBuf>>,
     abs_to_rel: Mutex<FxHashMap<PathBuf, String>>,
+    ignore_matcher: Mutex<Option<CachedIgnoreMatcher>>,
     single_file_roots: BTreeSet<PathBuf>,
     cancel: Arc<AtomicBool>,
 }
@@ -186,6 +336,7 @@ impl FsWorkspaceSource {
             include_tests,
             rel_to_abs: Mutex::new(FxHashMap::default()),
             abs_to_rel: Mutex::new(FxHashMap::default()),
+            ignore_matcher: Mutex::new(None),
             single_file_roots,
             cancel,
         }
@@ -266,45 +417,29 @@ impl FsWorkspaceSource {
         self.probe_root.join(&norm)
     }
 
-    /// Returns `true` if `abs_path` is ignored by `.gitignore` or `.octoscannerignore`
-    /// under the active discovery configuration.
-    ///
-    /// Walks from the enclosing root directory (`depth >= 1`) with `filter_entry` pruning
-    /// unrelated siblings so `ignore` evaluates ignore rules against ancestors and `abs_path`.
-    fn is_ignored_by_ignore_files(&self, abs_path: &Path) -> bool {
-        if !abs_path.exists() {
-            return false;
+    fn invalidate_ignore_cache(&self) {
+        if let Ok(mut guard) = self.ignore_matcher.lock() {
+            *guard = None;
         }
-        let target = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
-        let walk_root = if target.starts_with(&self.probe_root) && target != self.probe_root {
-            self.probe_root.clone()
-        } else {
-            let Some(parent) = target.parent() else {
-                return false;
-            };
-            parent.to_path_buf()
+    }
+
+    /// Returns `true` if `abs_path` is ignored by `.gitignore` or `.octoscannerignore`
+    /// under the active discovery configuration using a cached compiled matcher hierarchy.
+    fn is_ignored_by_ignore_files(&self, abs_path: &Path) -> bool {
+        let meta = match fs::metadata(abs_path) {
+            Ok(m) => m,
+            Err(_) => return false,
         };
-        let target_cmp = target.clone();
-        let root_cmp = walk_root.clone();
-        let mut builder = WalkBuilder::new(&walk_root);
-        builder
-            .standard_filters(false)
-            .hidden(false)
-            .ignore(false)
-            .parents(true)
-            .add_custom_ignore_filename(".octoscannerignore")
-            .git_ignore(!self.no_gitignore)
-            .git_global(!self.no_gitignore)
-            .git_exclude(!self.no_gitignore)
-            .require_git(false)
-            .filter_entry(move |entry| {
-                let p = entry.path();
-                p == root_cmp || p == target_cmp || target_cmp.starts_with(p)
+        let target = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
+        let is_dir = meta.is_dir();
+
+        if let Ok(mut guard) = self.ignore_matcher.lock() {
+            let matcher = guard.get_or_insert_with(|| {
+                CachedIgnoreMatcher::build(&self.probe_root, self.no_gitignore)
             });
-        !builder
-            .build()
-            .flatten()
-            .any(|entry| entry.path() == target)
+            return matcher.is_ignored(&target, is_dir);
+        }
+        false
     }
 }
 
@@ -1260,6 +1395,9 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         };
 
         // 2. Apply ignore / overflow / source events.
+        if batch.ignore_dirty {
+            fs_source.invalidate_ignore_cache();
+        }
         let mut events_to_apply = batch.source_events;
         if batch.overflow || batch.ignore_dirty {
             events_to_apply.push(WatchEvent::Overflow);

@@ -15,6 +15,7 @@ use octo_core::{
     LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator, TraceStepKind,
     VarBase,
 };
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Semantic field/container path relative to a formal parameter or return value.
@@ -176,7 +177,7 @@ const MAX_SHAPE_NODES: usize = 32;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SymTaintSet {
-    origins: BTreeMap<SymOrigin, Vec<TaintTraceStep>>,
+    origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>>,
     /// Bitmask of `param_idx < 64` whose symbolic access paths were monotonically widened
     /// to the root parameter `Param { param_idx, offsets: [] }` to prevent combinatorial blowup.
     widened_params: u64,
@@ -192,7 +193,7 @@ impl SymTaintSet {
     }
 
     fn single(origin: SymOrigin, steps: Vec<TaintTraceStep>) -> Self {
-        let mut origins = BTreeMap::new();
+        let mut origins = FxHashMap::default();
         origins.insert(origin, steps);
         Self {
             origins,
@@ -328,7 +329,8 @@ impl SymTaintSet {
         if self.is_empty() {
             return Self::empty();
         }
-        let mut origins = BTreeMap::new();
+        let mut origins =
+            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
         for (origin, steps) in &self.origins {
             origins.insert(
                 origin.clone(),
@@ -350,7 +352,8 @@ impl SymTaintSet {
         if self.is_empty() {
             return Self::empty();
         }
-        let mut origins = BTreeMap::new();
+        let mut origins =
+            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
         for (origin, steps) in &self.origins {
             let mut next = steps.clone();
             for st in extra {
@@ -372,7 +375,8 @@ impl SymTaintSet {
         max_depth: usize,
         depth_exceeded: &mut bool,
     ) -> Self {
-        let mut origins = BTreeMap::new();
+        let mut origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>> =
+            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
         for (origin, steps) in &self.origins {
             let projected = match origin {
                 SymOrigin::Param { param_idx, offsets } => {
@@ -455,7 +459,7 @@ enum SymShape {
     Bot,
     Obj {
         own: SymTaintSet,
-        fields: BTreeMap<String, SymShape>,
+        fields: FxHashMap<String, SymShape>,
         dynamic_index: Option<Box<SymShape>>,
         clean_fields: BTreeSet<String>,
         /// Monotonic collapse flag: once node budget is exceeded, all nested field writes/joins
@@ -475,7 +479,7 @@ impl SymShape {
         } else {
             Self::Obj {
                 own: set,
-                fields: BTreeMap::new(),
+                fields: FxHashMap::default(),
                 dynamic_index: None,
                 clean_fields: BTreeSet::new(),
                 collapsed: false,
@@ -489,7 +493,7 @@ impl SymShape {
         } else {
             Self::Obj {
                 own: set,
-                fields: BTreeMap::new(),
+                fields: FxHashMap::default(),
                 dynamic_index: None,
                 clean_fields: BTreeSet::new(),
                 collapsed: true,
@@ -673,7 +677,7 @@ impl SymShape {
                     }
                     Self::from_set(folded)
                 } else {
-                    let new_fields: BTreeMap<String, Self> = fields
+                    let new_fields: FxHashMap<String, Self> = fields
                         .iter()
                         .filter_map(|(k, v)| {
                             let fv = v.fold_to_depth(max_depth - 1, depth_exceeded);
@@ -952,7 +956,7 @@ impl SymShape {
         if matches!(self, Self::Bot) {
             *self = Self::Obj {
                 own: SymTaintSet::empty(),
-                fields: BTreeMap::new(),
+                fields: FxHashMap::default(),
                 dynamic_index: None,
                 clean_fields: BTreeSet::new(),
                 collapsed: false,
@@ -1014,7 +1018,7 @@ impl SymShape {
     }
 }
 
-type SymEnv = BTreeMap<VarBase, SymShape>;
+type SymEnv = FxHashMap<VarBase, SymShape>;
 
 // =============================================================================
 // Deterministic callees-first Tarjan SCC computation
@@ -1133,7 +1137,7 @@ fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
 /// Computes the exact forward-closed set of functions that can participate in any
 /// source-to-sink interprocedural taint flow:
 /// `forward_reachable(reverse_reachable(src_funcs) ∩ reverse_reachable(sink_funcs))`.
-fn compute_relevant_funcs(
+pub fn compute_relevant_funcs(
     model: &ProgramModel,
     src_funcs: &BTreeSet<FuncId>,
     sink_funcs: &BTreeSet<FuncId>,
@@ -1540,23 +1544,17 @@ fn collect_rval_spans(rv: &Rval, out: &mut Vec<ByteSpan>) {
 fn collect_instr_rval_spans(instr: &IlInstr, out: &mut Vec<ByteSpan>) {
     match &instr.kind {
         IlInstrKind::Assign { src, .. } => collect_rval_spans(src, out),
-        IlInstrKind::Call {
-            callee,
-            receiver,
-            args,
-            kwargs,
-            ..
-        } => {
-            if let CallTarget::Dynamic(rv) = callee {
+        IlInstrKind::Call(call) => {
+            if let CallTarget::Dynamic(rv) = &call.callee {
                 collect_rval_spans(rv, out);
             }
-            if let Some(recv) = receiver {
+            if let Some(recv) = &call.receiver {
                 collect_rval_spans(recv, out);
             }
-            for a in args {
+            for a in &call.args {
                 collect_rval_spans(a, out);
             }
-            for (_, v) in kwargs {
+            for (_, v) in &call.kwargs {
                 collect_rval_spans(v, out);
             }
         }
@@ -1640,6 +1638,21 @@ impl IncrementalRuleCache {
     /// Clears all cached state so the next solve runs cold.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Pre-seeds known spec files and `(FileId, CallableId)` source/sink endpoints on cold init
+    /// so demand-driven initialization never needs to load CFGs for unreachable files while
+    /// preserving 100% soundness for future incremental edits.
+    pub fn seed_endpoints(
+        &mut self,
+        spec_files: BTreeSet<FileId>,
+        fn_has_source: BTreeSet<(FileId, CallableId)>,
+        fn_has_sink: BTreeSet<(FileId, CallableId)>,
+    ) {
+        self.spec_files = spec_files;
+        self.fn_has_source = fn_has_source;
+        self.fn_has_sink = fn_has_sink;
+        self.initialized = true;
     }
 
     fn sync_file_spec_presence(
@@ -2644,7 +2657,7 @@ fn analyze_function_summary(
     let max_poly = limits.max_polymorphic_targets.max(1) as usize;
 
     // Initialize formal parameters with symbolic taint origins.
-    let mut entry_env = SymEnv::new();
+    let mut entry_env = SymEnv::default();
     for (idx, &sym) in cfg.params.iter().enumerate() {
         let origin = SymOrigin::Param {
             param_idx: idx as u32,
@@ -2763,9 +2776,7 @@ fn analyze_function_summary(
         }
 
         // Prune dead temporary variables.
-        if let Some(live_bits) = cfg.live_out.get(bi)
-            && !live_bits.is_empty()
-        {
+        if let Some(live_bits) = cfg.live_out_for_block(bi) {
             env.retain(|base, _| match *base {
                 VarBase::Temp(t) => {
                     let idx = t.0 as usize;
@@ -3184,13 +3195,11 @@ impl<'a> InterprocTransferCtx<'a> {
         }
         for sink in &sinks {
             let taint = match &instr.kind {
-                IlInstrKind::Call {
-                    receiver,
-                    args,
-                    kwargs,
-                    callee,
-                    ..
-                } => {
+                IlInstrKind::Call(call) => {
+                    let receiver = &call.receiver;
+                    let args = &call.args;
+                    let kwargs = &call.kwargs;
+                    let callee = &call.callee;
                     if let Some(focus) = sink.focus {
                         let mut found = receiver
                             .as_ref()
@@ -3312,13 +3321,12 @@ impl<'a> InterprocTransferCtx<'a> {
                 let entry = env.entry(dst.base).or_insert_with(SymShape::bot);
                 entry.write(&dst.offsets, val, self.max_shape_depth, self.depth_exceeded);
             }
-            IlInstrKind::Call {
-                dst,
-                callee,
-                receiver,
-                args,
-                kwargs,
-            } => {
+            IlInstrKind::Call(call) => {
+                let dst = &call.dst;
+                let callee = &call.callee;
+                let receiver = &call.receiver;
+                let args = &call.args;
+                let kwargs = &call.kwargs;
                 let recv_shape = receiver.as_ref().map(|r| self.eval_rval(r, env));
                 let arg_shapes: Vec<SymShape> =
                     args.iter().map(|a| self.eval_rval(a, env)).collect();

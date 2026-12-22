@@ -311,23 +311,17 @@ fn bind_taint_specs_inner(
                 IlInstrKind::Assign { src, .. } => {
                     collect_rval_sites(ast, owner, src, &mut rval_sites)
                 }
-                IlInstrKind::Call {
-                    callee,
-                    receiver,
-                    args,
-                    kwargs,
-                    ..
-                } => {
-                    if let CallTarget::Dynamic(rv) = callee {
+                IlInstrKind::Call(call) => {
+                    if let CallTarget::Dynamic(rv) = &call.callee {
                         collect_rval_sites(ast, owner, rv, &mut rval_sites);
                     }
-                    if let Some(recv) = receiver {
+                    if let Some(recv) = &call.receiver {
                         collect_rval_sites(ast, owner, recv, &mut rval_sites);
                     }
-                    for a in args {
+                    for a in &call.args {
                         collect_rval_sites(ast, owner, a, &mut rval_sites);
                     }
-                    for (_, v) in kwargs {
+                    for (_, v) in &call.kwargs {
                         collect_rval_sites(ast, owner, v, &mut rval_sites);
                     }
                 }
@@ -553,9 +547,10 @@ fn bind_taint_specs_inner(
                 let Some(targets) = cfg.indirect_call_targets.get(&instr.id) else {
                     continue;
                 };
-                let IlInstrKind::Call { args, .. } = &instr.kind else {
+                let IlInstrKind::Call(call) = &instr.kind else {
                     continue;
                 };
+                let args = &call.args;
                 let call_ast_span = ast_span_of(ast, instr.origin_ast, instr.origin.range);
                 for hint in indirect_sink_hints {
                     if hint.rule_id != rule_id {

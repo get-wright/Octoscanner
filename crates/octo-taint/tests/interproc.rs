@@ -1,10 +1,10 @@
 //! Parser-free unit tests at `octo-taint`'s interprocedural interface.
 
 use octo_core::{
-    BasicBlock, BasicBlockId, ByteSpan, CallGraph, CallResolution, CallSiteKey, CallSiteMeta,
-    CallTarget, CallableId, EdgeKind, FileId, FuncId, FuncMeta, FunctionCfg, IlInstr, IlInstrKind,
-    IlNodeId, IncompleteCode, Lval, LvalOffset, OriginSpan, ProgramModel, RawSpecMatch, RuleId,
-    Rval, RvalKind, SymbolId, TaintClauseKind, TempId, Terminator, VarBase,
+    BasicBlock, BasicBlockId, ByteSpan, CallGraph, CallInstr, CallResolution, CallSiteKey,
+    CallSiteMeta, CallTarget, CallableId, EdgeKind, FileId, FuncId, FuncMeta, FunctionCfg, IlInstr,
+    IlInstrKind, IlNodeId, IncompleteCode, Lval, LvalOffset, OriginSpan, ProgramModel,
+    RawSpecMatch, RuleId, Rval, RvalKind, SymbolId, TaintClauseKind, TempId, Terminator, VarBase,
 };
 use octo_taint::{
     AccessPath, LibraryModelCatalog, TaintLimits, compute_tarjan_sccs, solve_taint_rule,
@@ -56,7 +56,7 @@ fn mk_cfg(
     let bb0 = BasicBlock {
         id: BasicBlockId(0),
         instrs,
-        terminator: Terminator::Return(ret),
+        terminator: Terminator::Return(ret.map(Box::new)),
     };
     let bb1 = BasicBlock {
         id: BasicBlockId(1),
@@ -74,6 +74,7 @@ fn mk_cfg(
         blocks: vec![bb0, bb1],
         edges: vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)],
         temp_count: 16,
+        live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
         origin_ast: None,
@@ -130,7 +131,7 @@ fn context_sensitivity_does_not_poison_clean_call() {
                 1,
                 0,
                 5,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(0), None, orig(1, 0, 5))),
                     callee: CallTarget::Direct {
                         name: "src".into(),
@@ -140,14 +141,14 @@ fn context_sensitivity_does_not_poison_clean_call() {
                     receiver: None,
                     args: vec![],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 1,
                 1,
                 10,
                 15,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(1), None, orig(1, 10, 15))),
                     callee: CallTarget::Direct {
                         name: "id".into(),
@@ -157,14 +158,14 @@ fn context_sensitivity_does_not_poison_clean_call() {
                     receiver: None,
                     args: vec![var_rv(0, 1, 13, 14, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 2,
                 1,
                 20,
                 27,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -174,7 +175,7 @@ fn context_sensitivity_does_not_poison_clean_call() {
                     receiver: None,
                     args: vec![var_rv(1, 1, 25, 26, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 3,
@@ -191,7 +192,7 @@ fn context_sensitivity_does_not_poison_clean_call() {
                 1,
                 40,
                 45,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(3), None, orig(1, 40, 45))),
                     callee: CallTarget::Direct {
                         name: "id".into(),
@@ -201,14 +202,14 @@ fn context_sensitivity_does_not_poison_clean_call() {
                     receiver: None,
                     args: vec![var_rv(2, 1, 43, 44, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 5,
                 1,
                 50,
                 57,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -218,7 +219,7 @@ fn context_sensitivity_does_not_poison_clean_call() {
                     receiver: None,
                     args: vec![var_rv(3, 1, 55, 56, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
         ],
         None,
@@ -327,7 +328,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                 1,
                 0,
                 5,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::temp(TempId(0), None, orig(1, 0, 5))),
                     callee: CallTarget::Direct {
                         name: "src".into(),
@@ -337,7 +338,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                     receiver: None,
                     args: vec![],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 1,
@@ -364,7 +365,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                 1,
                 20,
                 33,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(1), None, orig(1, 20, 33))),
                     callee: CallTarget::Direct {
                         name: "get_body".into(),
@@ -374,14 +375,14 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                     receiver: None,
                     args: vec![var_rv(0, 1, 29, 32, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 3,
                 1,
                 35,
                 42,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -391,7 +392,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                     receiver: None,
                     args: vec![var_rv(1, 1, 40, 41, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             // set_data(out, src())
             instr(
@@ -399,7 +400,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                 1,
                 45,
                 60,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "set_data".into(),
@@ -416,7 +417,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                         ),
                     ],
                     kwargs: vec![],
-                },
+                })),
             ),
             // sink(out.data) -> HIT
             instr(
@@ -424,7 +425,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                 1,
                 65,
                 79,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -434,7 +435,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                     receiver: None,
                     args: vec![var_rv(2, 1, 70, 78, vec![LvalOffset::Field("data".into())])],
                     kwargs: vec![],
-                },
+                })),
             ),
             // sink(out.safe) -> CLEAN
             instr(
@@ -442,7 +443,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                 1,
                 80,
                 94,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -452,7 +453,7 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
                     receiver: None,
                     args: vec![var_rv(2, 1, 85, 93, vec![LvalOffset::Field("safe".into())])],
                     kwargs: vec![],
-                },
+                })),
             ),
         ],
         None,
@@ -534,7 +535,7 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
             0,
             10,
             21,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(Lval::local(SymbolId(1), None, orig(0, 10, 21))),
                 callee: CallTarget::Direct {
                     name: "sanitize".into(),
@@ -544,7 +545,7 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
                 receiver: None,
                 args: vec![var_rv(0, 0, 19, 20, vec![])],
                 kwargs: vec![],
-            },
+            })),
         )],
         Some(var_rv(1, 0, 25, 26, vec![])),
         (0, 30),
@@ -569,7 +570,7 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
                 2,
                 0,
                 5,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(0), None, orig(2, 0, 5))),
                     callee: CallTarget::Direct {
                         name: "src".into(),
@@ -579,14 +580,14 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
                     receiver: None,
                     args: vec![],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 1,
                 2,
                 10,
                 23,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(1), None, orig(2, 10, 23))),
                     callee: CallTarget::Direct {
                         name: "safe_clean".into(),
@@ -596,14 +597,14 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
                     receiver: None,
                     args: vec![var_rv(0, 2, 21, 22, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 2,
                 2,
                 25,
                 32,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -613,14 +614,14 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
                     receiver: None,
                     args: vec![var_rv(1, 2, 30, 31, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 3,
                 2,
                 40,
                 47,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(2), None, orig(2, 40, 47))),
                     callee: CallTarget::Direct {
                         name: "poly".into(),
@@ -630,14 +631,14 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
                     receiver: None,
                     args: vec![var_rv(0, 2, 45, 46, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 4,
                 2,
                 50,
                 57,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -647,7 +648,7 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
                     receiver: None,
                     args: vec![var_rv(2, 2, 55, 56, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
         ],
         None,
@@ -727,7 +728,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
             0,
             5,
             9,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(Lval::local(SymbolId(1), None, orig(0, 5, 9))),
                 callee: CallTarget::Direct {
                     name: "b".into(),
@@ -737,7 +738,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
                 receiver: None,
                 args: vec![var_rv(0, 0, 7, 8, vec![])],
                 kwargs: vec![],
-            },
+            })),
         )],
         Some(var_rv(1, 0, 12, 13, vec![])),
         (0, 20),
@@ -752,7 +753,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
             1,
             5,
             9,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(Lval::local(SymbolId(1), None, orig(1, 5, 9))),
                 callee: CallTarget::Direct {
                     name: "c".into(),
@@ -762,7 +763,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
                 receiver: None,
                 args: vec![var_rv(0, 1, 7, 8, vec![])],
                 kwargs: vec![],
-            },
+            })),
         )],
         Some(var_rv(1, 1, 12, 13, vec![])),
         (0, 20),
@@ -777,7 +778,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
             2,
             5,
             9,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(Lval::local(SymbolId(1), None, orig(2, 5, 9))),
                 callee: CallTarget::Direct {
                     name: "a".into(),
@@ -787,7 +788,7 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
                 receiver: None,
                 args: vec![var_rv(0, 2, 7, 8, vec![])],
                 kwargs: vec![],
-            },
+            })),
         )],
         Some(var_rv(0, 2, 12, 13, vec![])),
         (0, 20),
@@ -971,7 +972,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
                 1,
                 0,
                 5,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(0), None, orig(1, 0, 5))),
                     callee: CallTarget::Direct {
                         name: "src".into(),
@@ -981,7 +982,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
                     receiver: None,
                     args: vec![],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 1,
@@ -1007,7 +1008,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
                 1,
                 20,
                 28,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(2), None, orig(1, 20, 28))),
                     callee: CallTarget::Direct {
                         name: "poly".into(),
@@ -1017,14 +1018,14 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
                     receiver: None,
                     args: vec![var_rv(1, 1, 25, 27, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 3,
                 1,
                 30,
                 37,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -1034,7 +1035,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
                     receiver: None,
                     args: vec![var_rv(2, 1, 35, 36, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
         ],
         None,
@@ -1118,7 +1119,7 @@ fn pass_through_call_preserves_field_sensitivity() {
                 1,
                 0,
                 5,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::temp(TempId(0), None, orig(1, 0, 5))),
                     callee: CallTarget::Direct {
                         name: "src".into(),
@@ -1128,7 +1129,7 @@ fn pass_through_call_preserves_field_sensitivity() {
                     receiver: None,
                     args: vec![],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 1,
@@ -1169,7 +1170,7 @@ fn pass_through_call_preserves_field_sensitivity() {
                 1,
                 35,
                 42,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: Some(Lval::local(SymbolId(1), None, orig(1, 35, 42))),
                     callee: CallTarget::Direct {
                         name: "id".into(),
@@ -1179,14 +1180,14 @@ fn pass_through_call_preserves_field_sensitivity() {
                     receiver: None,
                     args: vec![var_rv(0, 1, 38, 41, vec![])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 4,
                 1,
                 45,
                 59,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -1196,14 +1197,14 @@ fn pass_through_call_preserves_field_sensitivity() {
                     receiver: None,
                     args: vec![var_rv(1, 1, 50, 58, vec![LvalOffset::Field("body".into())])],
                     kwargs: vec![],
-                },
+                })),
             ),
             instr(
                 5,
                 1,
                 60,
                 74,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: "sink".into(),
@@ -1213,7 +1214,7 @@ fn pass_through_call_preserves_field_sensitivity() {
                     receiver: None,
                     args: vec![var_rv(1, 1, 65, 73, vec![LvalOffset::Field("safe".into())])],
                     kwargs: vec![],
-                },
+                })),
             ),
         ],
         None,
@@ -1260,7 +1261,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         id: BasicBlockId(0),
         instrs: vec![],
         terminator: Terminator::Branch {
-            cond: Rval::new(None, orig(0, 0, 1), RvalKind::Literal),
+            cond: Box::new(Rval::new(None, orig(0, 0, 1), RvalKind::Literal)),
             then_bb: BasicBlockId(1),
             else_bb: BasicBlockId(2),
         },
@@ -1268,7 +1269,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
     let bb1 = BasicBlock {
         id: BasicBlockId(1),
         instrs: vec![],
-        terminator: Terminator::Return(Some(var_rv(0, 0, 2, 4, vec![]))),
+        terminator: Terminator::Return(Some(Box::new(var_rv(0, 0, 2, 4, vec![])))),
     };
     let bb2 = BasicBlock {
         id: BasicBlockId(2),
@@ -1277,7 +1278,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
             0,
             5,
             18,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(Lval::local(SymbolId(1), None, orig(0, 5, 18))),
                 callee: CallTarget::Direct {
                     name: "walk".into(),
@@ -1287,9 +1288,9 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
                 receiver: None,
                 args: vec![var_rv(0, 0, 10, 17, vec![LvalOffset::Field("next".into())])],
                 kwargs: vec![],
-            },
+            })),
         )],
-        terminator: Terminator::Return(Some(var_rv(1, 0, 20, 21, vec![]))),
+        terminator: Terminator::Return(Some(Box::new(var_rv(1, 0, 20, 21, vec![])))),
     };
     let bb3 = BasicBlock {
         id: BasicBlockId(3),
@@ -1312,6 +1313,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
             (BasicBlockId(2), BasicBlockId(3), EdgeKind::Normal),
         ],
         temp_count: 4,
+        live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
         origin_ast: None,
