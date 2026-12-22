@@ -229,3 +229,39 @@ fn deduplicates_relative_and_absolute_rules_paths() {
         "stderr: {stderr}"
     );
 }
+
+fn compile_pattern(language: &str, pattern: &str) -> Result<(), octo_core::RuleConfigError> {
+    let yaml = format!(
+        "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n    pattern: |-\n      {pattern}\n"
+    );
+    compile_rules(
+        &[RuleSource {
+            file: "rules.yaml",
+            content: &yaml,
+        }],
+        &LanguageRegistry::new(),
+    )
+    .map(|_| ())
+    .map_err(|mut errors| errors.remove(0))
+}
+
+#[test]
+fn rejects_regex_string_patterns_in_every_language() {
+    for language in ["python", "go", "c", "cpp"] {
+        for pattern in [r#"f("=~/^ab.*/")"#, r#"f("=~/AB/i")"#] {
+            let error = compile_pattern(language, pattern).expect_err(pattern);
+            assert_eq!(
+                error.code,
+                octo_core::RuleConfigErrorCode::UnsupportedOperator
+            );
+            assert_eq!(error.rule_id.as_deref(), Some("r"));
+            assert_eq!(
+                error.span_text.as_deref(),
+                Some(&pattern[2..pattern.len() - 1])
+            );
+            assert_eq!((error.location.line, error.location.column), (7, 9));
+        }
+        // Without the closing slash it is an ordinary string.
+        compile_pattern(language, r#"f("=~abc")"#).unwrap();
+    }
+}

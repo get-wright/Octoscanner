@@ -1,9 +1,11 @@
 use crate::compiled_plan::CompiledPlan;
+use crate::semantics::find_regex_string;
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    AstNodeKind, DirectCallPatternSpec, ExactnessDefaults, HoleKind, IndirectArgConstraint,
-    IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind, PatternLanguageHost,
-    RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity, TaintClauseKind,
+    AstNodeKind, ByteSpan, DirectCallPatternSpec, ExactnessDefaults, HoleKind,
+    IndirectArgConstraint, IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind,
+    PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity,
+    TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -1338,6 +1340,17 @@ fn compile_pattern_scalar(
     for &lang in ctx.languages {
         match ctx.host.parse_pattern(lang, raw) {
             Ok(parsed) => {
+                if let Some(literal) = find_regex_string(&parsed.ast) {
+                    let start = raw.find(literal).unwrap_or(0);
+                    let span = ByteSpan::new(start as u32, (start + literal.len()) as u32);
+                    ctx.push_error(
+                        RuleConfigErrorCode::UnsupportedOperator,
+                        ctx.index.location_in_scalar(value_node.span, raw, span),
+                        Some(literal.to_string()),
+                        "regex string patterns (`\"=~/.../\"`) are not supported in this profile",
+                    );
+                    return None;
+                }
                 let bset: FxHashSet<String> = parsed.bound_metavars.iter().cloned().collect();
                 match &mut guaranteed_bound {
                     None => guaranteed_bound = Some(bset),

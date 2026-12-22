@@ -35,3 +35,24 @@ pub(crate) fn is_fstring_wildcard(pattern: &NormalizedAst, id: AstNodeId) -> boo
             matches!(parts.as_slice(), [p] if p.body == "..." && p.prefix.contains(['f', 'F']))
         })
 }
+
+/// Returns the first `"=~/regex/"` string in a parsed pattern. Regex operators are outside the
+/// supported profile and must not be matched as ordinary text.
+pub(crate) fn find_regex_string(pattern: &NormalizedAst) -> Option<&str> {
+    let ids = (0..pattern.nodes.len()).map(|i| AstNodeId(i as u32));
+    ids.filter(|&id| pattern.node(id).kind == AstNodeKind::Literal)
+        .map(|id| pattern.node_text(id))
+        .find(|text| {
+            match string_literal_parts(pattern.language, text) {
+                Some(parts) => parts.iter().any(|p| is_regex(&p.body)),
+                // A static f-string segment is bare text.
+                None => is_regex(text),
+            }
+        })
+}
+
+fn is_regex(body: &str) -> bool {
+    body.strip_prefix("=~/")
+        .and_then(|rest| rest.rsplit_once('/'))
+        .is_some_and(|(_, flags)| flags.bytes().all(|b| b.is_ascii_alphabetic()))
+}
