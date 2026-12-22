@@ -71,6 +71,9 @@ fn solve(limits: &TaintLimits<'_>) -> InterprocOutput {
         live_out_words: 0,
         live_out: vec![],
         indirect_call_targets: BTreeMap::new(),
+        captured: BTreeMap::new(),
+        chain_bases: Default::default(),
+        written_through: Default::default(),
     };
     let model = ProgramModel {
         funcs: vec![FuncMeta {
