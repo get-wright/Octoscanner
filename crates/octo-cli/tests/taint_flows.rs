@@ -1456,3 +1456,118 @@ def b():
     );
     assert_eq!(render(&rules, &no_sink, &["--format", "text"]), "");
 }
+
+/// The solver and the lost-taint pass bind a call's arguments the same way: where the one
+/// follows a value to a sink, the other reports it reaching an unresolved call.
+#[test]
+fn lost_taint_follows_values_wherever_a_finding_would() {
+    let python = "\
+def fill(out):
+    out.x = src()
+def positional():
+    got = Box()
+    fill(got)
+    USE(got.x)
+def keyword():
+    got = Box()
+    fill(out=got)
+    USE(got.x)
+class Box:
+    def load(self):
+        self.x = src()
+    def put(self, value):
+        self.x = value
+    def __init__(self, value=None, into=None):
+        self.x = value
+        if into:
+            into.x = src()
+def receiver():
+    got = Box()
+    got.load()
+    USE(got.x)
+def keyword_to_receiver():
+    got = Box()
+    got.put(value=src())
+    USE(got.x)
+def constructed():
+    USE(Box(src()).x)
+def constructed_by_keyword():
+    USE(Box(value=src()).x)
+def constructor_out_keyword():
+    got = Holder()
+    Box(into=got)
+    USE(got.x)
+def container():
+    got = []
+    got.append(src())
+    USE(got[0])
+def container_keyword():
+    got = {}
+    got.update(a=src())
+    USE(got)
+";
+    let go = "\
+package m
+
+func fill(out *Box) {
+	out.x = src()
+}
+func give() string {
+	return src()
+}
+func detached() {
+	var got Box
+	go fill(&got)
+	USE(got.x)
+}
+func dropped() {
+	var got string
+	go give()
+	USE(got)
+}
+";
+    for (language, file, code, hits) in [
+        (
+            "python",
+            "a.py",
+            python,
+            &[6, 10, 23, 27, 29, 31, 35, 39, 43][..],
+        ),
+        ("go", "a.go", go, &[12][..]),
+    ] {
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let solved = code.replace("USE(", "sink(");
+        let out = scan(&rules, &[(file, &solved)], &[]);
+        assert_eq!(out.findings(), lines(file, hits), "{language}");
+
+        // A sink elsewhere keeps the lost-taint pass running.
+        let sink = match language {
+            "python" => "\ndef elsewhere():\n    sink(1)\n",
+            _ => "\nfunc elsewhere() {\n\tsink(1)\n}\n",
+        };
+        let lost = code.replace("USE(", "unknown_fn(") + sink;
+        let out = scan(&rules, &[(file, &lost)], &[REPORT]);
+        let reported: BTreeSet<(String, u64)> = out.report["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let start = d["start_byte"].as_u64().unwrap() as usize;
+                let line = lost[..start].lines().count() as u64;
+                (
+                    file.to_string(),
+                    line + u64::from(lost[..start].ends_with('\n')),
+                )
+            })
+            .filter(|(_, line)| hits.contains(line) || lost_line(&lost, *line))
+            .collect();
+        assert_eq!(reported, lines(file, hits), "{language}");
+    }
+}
+
+/// Whether line `line` of `code` is one of the unresolved calls under test.
+fn lost_line(code: &str, line: u64) -> bool {
+    code.lines()
+        .nth(line as usize - 1)
+        .is_some_and(|l| l.contains("unknown_fn("))
+}

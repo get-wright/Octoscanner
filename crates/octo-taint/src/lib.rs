@@ -3,6 +3,7 @@
 //! This crate depends **only** on `octo-core` (workspace crate) and `rustc-hash` (ADR 0004).
 
 mod bind;
+mod call;
 mod interproc;
 mod lost;
 mod models;

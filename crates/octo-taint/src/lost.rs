@@ -8,6 +8,7 @@
 //! All results are precision-tier gaps: they never change a finding or the default exit code.
 
 use crate::bind::BoundTaintSpecs;
+use crate::call::{Binding, Input, filled_first_argument, filled_receiver};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use crate::solver::TaintLimits;
@@ -729,45 +730,29 @@ impl Function<'_> {
                     if let Some(site) = site
                         && !targets.is_empty()
                     {
-                        let binds_self = site.receiver_binds_self;
-                        let is_ctor = binds_self && call.receiver.is_none();
-                        let mut actuals: Vec<Origins> = Vec::new();
-                        let mut lvals: Vec<Option<Lval>> = Vec::new();
-                        if binds_self {
-                            actuals.push(receiver.unwrap_or(0));
-                            lvals.push(match &call.receiver {
-                                Some(value) => extract_buffer_lval(value),
-                                None => call.dst.clone(),
-                            });
-                        }
-                        actuals.extend(&args);
-                        lvals.extend(call.args.iter().map(extract_buffer_lval));
-
                         let unpacked = call
                             .kwargs
                             .iter()
                             .any(|(name, _)| name == UNPACKED_ARGS_MARKER);
-                        let fire_and_forget =
-                            matches!(site.resolution, CallResolution::FireAndForget(_));
+                        let passed = |input: &Input| match *input {
+                            Input::Receiver => receiver.unwrap_or(0),
+                            Input::Arg(i) => args.get(i).copied().unwrap_or(0),
+                            Input::Kwarg(i) => kwargs.get(i).copied().unwrap_or(0),
+                        };
                         let mut result = 0;
                         for &target in targets {
                             let meta = self.model.func(target);
-                            let mut actuals = actuals.clone();
+                            let binding = Binding::new(call, site, &meta.param_names);
+                            let actuals: Vec<Origins> = binding
+                                .params
+                                .iter()
+                                .map(|inputs| inputs.iter().fold(0, |acc, i| acc | passed(i)))
+                                .collect();
                             // Variadic, `**` and unpacked arguments match no parameter.
-                            let mut unbound = 0;
-                            for ((name, _), &origins) in call.kwargs.iter().zip(&kwargs) {
-                                match meta.param_names.iter().position(|p| p == name) {
-                                    Some(idx) => {
-                                        if actuals.len() <= idx {
-                                            actuals.resize(idx + 1, 0);
-                                        }
-                                        actuals[idx] |= origins;
-                                    }
-                                    None => unbound |= origins,
-                                }
-                            }
+                            let mut unbound =
+                                binding.unmatched.iter().fold(0, |acc, i| acc | passed(i));
                             let first_unbound = if unpacked {
-                                usize::from(binds_self)
+                                usize::from(site.receiver_binds_self)
                             } else {
                                 meta.param_count
                             };
@@ -787,14 +772,16 @@ impl Function<'_> {
                             let Some(callee) = callees.get(&target) else {
                                 continue;
                             };
-                            if !fire_and_forget {
+                            if binding.returns {
                                 result |= substitute(callee.ret, &actuals);
                             }
                             for (&idx, &written) in &callee.writes {
                                 let origins = substitute(written, &actuals);
-                                if is_ctor && idx == 0 {
+                                if binding.constructs && idx == 0 {
                                     result |= origins;
-                                } else if let Some(Some(lval)) = lvals.get(idx) {
+                                } else if let Some(lval) =
+                                    binding.written_to(call, idx, extract_buffer_lval)
+                                {
                                     self.store(instr, lval.base, origins, env);
                                 }
                             }
@@ -828,14 +815,10 @@ impl Function<'_> {
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);
                         }
-                        if model.is_some_and(|m| m.mutates_receiver)
-                            && let Some(lval) = call.receiver.as_ref().and_then(extract_buffer_lval)
-                        {
+                        if let Some(lval) = model.and_then(|m| filled_receiver(m, call)) {
                             self.store(instr, lval.base, passed, env);
                         }
-                        if model.is_some_and(|m| m.mutates_arg0_from_rest)
-                            && let Some(lval) = call.args.first().and_then(extract_buffer_lval)
-                        {
+                        if let Some(lval) = model.and_then(|m| filled_first_argument(m, call)) {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
                             self.store(instr, lval.base, rest, env);
                         }

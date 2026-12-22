@@ -7,6 +7,7 @@
 //! so whitespace/body-span shifts never invalidate downstream callers (ADR 0005).
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
+use crate::call::{Binding, Input, filled_first_argument, filled_receiver, passed_lval};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
@@ -3939,8 +3940,6 @@ impl<'a> InterprocTransferCtx<'a> {
                 // Look up resolved call targets in `ProgramModel::call_graph`.
                 let site_key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr.id);
                 if let Some(site_meta) = self.model.call_graph.site(&site_key) {
-                    let is_fire_and_forget =
-                        matches!(site_meta.resolution, CallResolution::FireAndForget(_));
                     let (mut targets, is_resolved) = match &site_meta.resolution {
                         CallResolution::Resolved(ts) => (ts.clone(), true),
                         CallResolution::PolymorphicMayTaint(ts)
@@ -3961,26 +3960,6 @@ impl<'a> InterprocTransferCtx<'a> {
                                 .push((instr.origin.file, instr.origin.range));
                         }
 
-                        // Build base positional actual-arg shapes (keyword args are mapped per-target below
-                        // since polymorphic targets may have distinct formal parameter names).
-                        let mut base_actual_shapes: Vec<SymShape> = Vec::new();
-                        let mut base_actual_lvals: Vec<Option<octo_core::Lval>> = Vec::new();
-                        let is_ctor_call = site_meta.receiver_binds_self && receiver.is_none();
-                        if site_meta.receiver_binds_self {
-                            if let Some(rs) = &recv_shape {
-                                base_actual_shapes.push(rs.clone());
-                                base_actual_lvals.push(receiver.as_ref().and_then(extract_lval));
-                            } else {
-                                // Constructor call `MyClass(arg0, ...)` binds `dst` as `self` (param 0).
-                                base_actual_shapes.push(SymShape::bot());
-                                base_actual_lvals.push(dst.clone());
-                            }
-                        }
-                        for (i, ash) in arg_shapes.iter().enumerate() {
-                            base_actual_shapes.push(ash.clone());
-                            base_actual_lvals.push(extract_lval(&args[i]));
-                        }
-
                         let call_step = TaintTraceStep {
                             kind: TraceStepKind::Call,
                             file: instr.origin.file,
@@ -3993,34 +3972,33 @@ impl<'a> InterprocTransferCtx<'a> {
                             let Some(tsum) = self.summaries.get(&target_fid) else {
                                 continue;
                             };
-                            let mut actual_shapes = base_actual_shapes.clone();
-                            let mut actual_lvals = base_actual_lvals.clone();
-                            if !kwargs.is_empty() {
-                                let target_meta = self.model.func(target_fid);
-                                for (kwi, (kw_name, _)) in kwargs.iter().enumerate() {
-                                    if let Some(pidx) =
-                                        target_meta.param_names.iter().position(|n| n == kw_name)
-                                    {
-                                        if actual_shapes.len() <= pidx {
-                                            actual_shapes.resize(pidx + 1, SymShape::bot());
-                                            actual_lvals.resize(pidx + 1, None);
-                                        }
-                                        actual_shapes[pidx].join(
-                                            &kwarg_shapes[kwi],
+                            let param_names = &self.model.func(target_fid).param_names;
+                            let binding = Binding::new(call, site_meta, param_names);
+                            let mut actual_shapes: Vec<SymShape> =
+                                Vec::with_capacity(binding.params.len());
+                            for inputs in &binding.params {
+                                let mut shape = SymShape::bot();
+                                for &input in inputs {
+                                    let passed = match input {
+                                        Input::Receiver => recv_shape.as_ref(),
+                                        Input::Arg(i) => arg_shapes.get(i),
+                                        Input::Kwarg(i) => kwarg_shapes.get(i),
+                                    };
+                                    if let Some(passed) = passed {
+                                        shape.join(
+                                            passed,
                                             self.max_shape_depth,
                                             self.depth_exceeded,
                                         );
-                                        if let RvalKind::Var(lv) = &kwargs[kwi].1.kind {
-                                            actual_lvals[pidx] = Some(lv.clone());
-                                        }
                                     }
                                 }
+                                actual_shapes.push(shape);
                             }
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
 
                             // 1. param -> return (skipped for FireAndForget calls such as `go f(x)`)
-                            if !is_fire_and_forget {
+                            if binding.returns {
                                 for (dst_off, src_paths) in &tsum.param_to_return {
                                     for ap in src_paths {
                                         let Some(ash) = actual_shapes.get(ap.param_idx as usize)
@@ -4208,7 +4186,7 @@ impl<'a> InterprocTransferCtx<'a> {
 
                             // 4. direct receiver / out-parameter mutations
                             for (mut_ap, src_paths) in &tsum.param_to_param_mutation {
-                                let is_ctor_self = is_ctor_call && mut_ap.param_idx == 0;
+                                let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
                                 if is_ctor_self {
                                     for sp in src_paths {
                                         let Some(ash) = actual_shapes.get(sp.param_idx as usize)
@@ -4247,14 +4225,11 @@ impl<'a> InterprocTransferCtx<'a> {
                                     }
                                     continue;
                                 }
-                                let Some(Some(dst_lv)) =
-                                    actual_lvals.get(mut_ap.param_idx as usize)
+                                let idx = mut_ap.param_idx as usize;
+                                let Some(dst_lv) = binding.written_to(call, idx, passed_lval)
                                 else {
                                     continue;
                                 };
-                                if matches!(dst_lv.base, VarBase::Temp(_)) {
-                                    continue;
-                                }
                                 let mut full_off = dst_lv.offsets.clone();
                                 full_off.extend(mut_ap.offsets.iter().cloned());
                                 for sp in src_paths {
@@ -4292,7 +4267,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 }
                             }
                             for (mut_ap, src_id) in &tsum.internal_source_to_param_mutation {
-                                let is_ctor_self = is_ctor_call && mut_ap.param_idx == 0;
+                                let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
                                 if let Some(td) = ttd
                                     && let Some(&(sfile, sspan, ref ssnip)) =
                                         td.source_meta.get(*src_id as usize)
@@ -4341,14 +4316,11 @@ impl<'a> InterprocTransferCtx<'a> {
                                         );
                                         continue;
                                     }
-                                    let Some(Some(dst_lv)) =
-                                        actual_lvals.get(mut_ap.param_idx as usize)
+                                    let idx = mut_ap.param_idx as usize;
+                                    let Some(dst_lv) = binding.written_to(call, idx, passed_lval)
                                     else {
                                         continue;
                                     };
-                                    if matches!(dst_lv.base, VarBase::Temp(_)) {
-                                        continue;
-                                    }
                                     let mut full_off = dst_lv.offsets.clone();
                                     full_off.extend(mut_ap.offsets.iter().cloned());
                                     self.note_write_through(dst_lv.base, &full_off);
@@ -4400,13 +4372,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     CallTarget::Dynamic(_) => None,
                 };
 
-                if call_model.is_some_and(|m| m.mutates_receiver)
-                    && let Some(Rval {
-                        kind: RvalKind::Var(recv_lval),
-                        ..
-                    }) = receiver
-                    && !matches!(recv_lval.base, VarBase::Temp(_))
-                {
+                if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call)) {
                     let flat_args = arg_shape.flatten_all(self.depth_exceeded);
                     if !flat_args.is_empty() {
                         let entry = env.entry(recv_lval.base).or_insert_with(SymShape::bot);
@@ -4437,11 +4403,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                if call_model.is_some_and(|m| m.mutates_arg0_from_rest)
-                    && args.len() >= 2
-                    && let Some(dst_lval) = crate::models::extract_buffer_lval(&args[0])
-                    && !matches!(dst_lval.base, VarBase::Temp(_))
-                {
+                if let Some(dst_lval) = call_model.and_then(|m| filled_first_argument(m, call)) {
                     let mut src_shape = SymShape::bot();
                     for ash in &arg_shapes[1..] {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
@@ -4512,14 +4474,5 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
-    }
-}
-
-/// Extracts an assignable [`octo_core::Lval`] from a direct variable or unary address-of (`&x`) rval.
-fn extract_lval(rv: &Rval) -> Option<octo_core::Lval> {
-    match &rv.kind {
-        RvalKind::Var(lv) => Some(lv.clone()),
-        RvalKind::Unary(inner) => extract_lval(inner),
-        _ => None,
     }
 }
