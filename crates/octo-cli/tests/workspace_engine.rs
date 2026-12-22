@@ -1118,6 +1118,68 @@ rules:
     );
 }
 
+const BASE_READ_RULES: &str = r#"
+rules:
+  - id: base-read
+    languages: [python, c]
+    mode: taint
+    message: tainted value reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: event
+        exact: true
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+#[test]
+fn reads_through_a_source_base_match_cold_scan_after_edits() {
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("h.py", "def helper(x):\n    sink(x)\n"),
+        ("m.py", "def g(event):\n    pass\n"),
+        ("c.c", "void f(char **event) {\n}\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: BASE_READ_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    for (label, path, content, findings) in [
+        (
+            "subscript across files",
+            "m.py",
+            "from h import helper\n\ndef g(event):\n    helper(event[\"a\"])\n",
+            1,
+        ),
+        (
+            "attribute in C",
+            "c.c",
+            "void f(struct E *event) {\n\tsink(event->a);\n}\n",
+            2,
+        ),
+        (
+            "helper loses its sink",
+            "h.py",
+            "def helper(x):\n    pass\n",
+            1,
+        ),
+    ] {
+        adapter.write(path, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            BASE_READ_RULES,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
+    }
+}
+
 #[test]
 fn toggling_taint_exactness_on_sanitizer_and_source_matches_cold_scan() {
     let make_rules = |src_exact: bool, san_exact: bool| {
