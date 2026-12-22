@@ -736,3 +736,46 @@ func f() {
         assert_lines(go, &format!("pattern: '{pattern}'"), src, expected);
     }
 }
+
+#[test]
+fn cpp_catch_ellipsis_matches_any_handler() {
+    let cpp = LanguageId::Cpp;
+    let src = r#"void m() {
+  try {
+    g();
+  } catch (const std::exception& e) {
+    h();
+  }
+  try {
+    g();
+  } catch (...) {
+    h();
+  }
+  try {
+    g();
+  } catch (int e) {
+    h();
+  } catch (...) {
+    k();
+  }
+  try {
+    g();
+  } catch (std::runtime_error e) {
+  }
+}
+"#;
+    for (pattern, expected) in [
+        ("try { ... } catch (...) { ... }", &[2, 7, 12, 19][..]),
+        ("try { ... } catch ($T $E) { ... }", &[2, 12, 19]),
+        ("try { ... } catch (int $E) { ... }", &[12]),
+        ("try { ... } catch (const std::exception& $E) { ... }", &[2]),
+        ("try { ... } catch (...) { }", &[19]),
+        ("try { ... } catch (...) { k(); }", &[12]),
+        (
+            "try { ... } catch (int $E) { ... } catch (...) { ... }",
+            &[12],
+        ),
+    ] {
+        assert_lines(cpp, &format!("pattern: '{pattern}'"), src, expected);
+    }
+}

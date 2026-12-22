@@ -293,6 +293,11 @@ pub(crate) fn align<'a>(
         AstNodeKind::FormatString => Shape::Steps(vec![ordered(pk, sk, Gap::Segments)]),
         AstNodeKind::Container => align_container(pattern, pat_id, sk),
         AstNodeKind::ClassDef => align_class(pattern, pk, source, sk),
+        AstNodeKind::Try if pattern.language == LanguageId::Cpp => align_try(pk, sk),
+        AstNodeKind::Except if pattern.language == LanguageId::Cpp => align_catch(pattern, pk, sk),
+        AstNodeKind::Parameter if is_c_like(pattern.language) => {
+            align_c_parameter(pattern, pk, source, sk)
+        }
         _ => Shape::Exact,
     }
 }
@@ -434,4 +439,101 @@ pub(crate) fn metavariable_target(source: &NormalizedAst, src_id: AstNodeId) -> 
         (AstNodeKind::ExprStmt, [only]) => Some(*only),
         _ => Some(src_id),
     }
+}
+
+fn is_c_like(language: LanguageId) -> bool {
+    matches!(language, LanguageId::C | LanguageId::Cpp)
+}
+
+/// `[block, handlers...]`: each of the rule's handlers takes one of the statement's, and the
+/// statement may have more.
+fn align_try<'a>(pk: &[AstNodeId], sk: &'a [AstNodeId]) -> Shape<'a> {
+    let (Some((&block, handlers)), Some((&src_block, src_handlers))) =
+        (pk.split_first(), sk.split_first())
+    else {
+        return Shape::Exact;
+    };
+    Shape::Steps(vec![
+        Step::Node(block, src_block),
+        Step::List {
+            keyed: handlers.to_vec(),
+            ordered: Cow::Borrowed(&[]),
+            sources: Cow::Borrowed(src_handlers),
+            gap: Gap::Arguments,
+            open: true,
+        },
+    ])
+}
+
+/// In a rule, `catch (...)` stands for any handler, not only the catch-all one.
+fn align_catch<'a>(pattern: &'a NormalizedAst, pk: &[AstNodeId], sk: &[AstNodeId]) -> Shape<'a> {
+    match (pk, sk) {
+        ([parameters, body], [.., src_body])
+            if pattern.child_ids(*parameters).is_empty()
+                && pattern.node_text(*parameters).contains("...") =>
+        {
+            Shape::Steps(vec![Step::Node(*body, *src_body)])
+        }
+        _ => Shape::Exact,
+    }
+}
+
+/// The children of a C or C++ node without storage classes, qualifiers and attributes, which a
+/// rule neither requires nor excludes.
+fn unqualified(ast: &NormalizedAst, ids: &[AstNodeId]) -> Vec<AstNodeId> {
+    ids.iter()
+        .copied()
+        .filter(|&id| {
+            let text = ast.node_text(id);
+            ast.node(id).kind != AstNodeKind::Operator
+                && !text.starts_with("__attribute__")
+                && !text.starts_with("[[")
+        })
+        .collect()
+}
+
+/// The declarator inside any pointer and reference wrappers.
+fn inside_pointers(source: &NormalizedAst, mut id: AstNodeId) -> AstNodeId {
+    while source.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclPointer) {
+        match source.child_ids(id).last() {
+            Some(&inner) => id = inner,
+            None => break,
+        }
+    }
+    id
+}
+
+fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
+    matches!(
+        pattern.node(id).kind,
+        AstNodeKind::Hole {
+            kind: HoleKind::Metavariable,
+            ..
+        }
+    )
+}
+
+/// `$T $X` also declares pointer and reference parameters.
+fn align_c_parameter<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    let pk = unqualified(pattern, pk);
+    let mut sk = unqualified(source, sk);
+    if let ([kind, name], [_, declarator]) = (pk.as_slice(), sk.as_mut_slice())
+        && is_metavariable_hole(pattern, *kind)
+        && is_metavariable_hole(pattern, *name)
+    {
+        *declarator = inside_pointers(source, *declarator);
+    }
+    pairwise(&pk, &sk)
+}
+
+fn pairwise<'a>(pk: &[AstNodeId], sk: &[AstNodeId]) -> Shape<'a> {
+    if pk.len() != sk.len() {
+        return Shape::Mismatch;
+    }
+    Shape::Steps(pk.iter().zip(sk).map(|(&p, &s)| Step::Node(p, s)).collect())
 }
