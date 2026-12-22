@@ -971,3 +971,68 @@ void c() {
     );
     assert_eq!(out.findings(), lines("a.cpp", &[2, 11]));
 }
+
+#[test]
+fn lost_taint_follows_returns_fields_and_out_parameters_across_functions() {
+    let python = "\
+import h
+
+class C:
+    def __init__(self, v):
+        self.v = v
+
+    def go(self):
+        mystery(self.v)
+
+def fetch():
+    return src()
+
+def constant(x):
+    return \"c\"
+
+def walk(x, n):
+    if n:
+        return walk(x, n - 1)
+    mystery_walk(x)
+
+def a():
+    C(src()).go()
+    obj = C(src())
+    obj.go()
+
+def b():
+    mystery_b(fetch())
+
+def c():
+    mystery_c(constant(src()))
+
+def d():
+    walk(src(), 3)
+
+def e():
+    safe = clean(src())
+    mystery_e(safe)
+";
+    let c = "\
+void fill(char *out) {
+	strcpy(out, src());
+}
+void a(void) {
+	char buf[64];
+	fill(buf);
+	mystery(buf);
+}
+";
+    let files = [("a.py", python), ("b.c", c)];
+    let out = scan(
+        &taint_rule("python, c", &["src()"], &["clean(...)"], false),
+        &files,
+        &[],
+    );
+    let mut expected = gap_sites(
+        "a.py",
+        &["mystery(self.v)", "mystery_walk(x)", "mystery_b(fetch())"],
+    );
+    expected.extend(gap_sites("b.c", &["mystery(buf)"]));
+    assert_eq!(out.gaps(&files), expected);
+}
