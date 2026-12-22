@@ -444,7 +444,7 @@ pub(crate) fn lower_cpp_file_with_types(
         &mut ctx,
     );
 
-    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast);
+    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast, &resolver.symbols);
     CppFileCfgs {
         file_cfgs: FileCfgs {
             file: file_id,
@@ -2383,6 +2383,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let live_out = Vec::new();
         let exit = self.cur_bb;
         let cfg = FunctionCfg {
+            param_spans: Vec::new(),
             callable: self.callable,
             file: self.file_id,
             name: self.name,

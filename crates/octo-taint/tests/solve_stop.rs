@@ -86,6 +86,7 @@ fn solve_functions(
         }
         let origin = orig(0, 100);
         cfgs.push(FunctionCfg {
+            param_spans: Vec::new(),
             callable: CallableId(idx),
             file: FileId(0),
             name: Some(format!("f{idx}")),

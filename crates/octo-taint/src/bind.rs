@@ -41,6 +41,8 @@ pub struct RvalKey {
 #[derive(Clone, Debug, Default)]
 pub struct BoundTaintSpecs {
     pub sources: BTreeMap<IlNodeId, Vec<BoundSource>>,
+    /// Sources matching a parameter's declaration, by parameter index.
+    pub param_sources: BTreeMap<usize, Vec<BoundSource>>,
     pub sanitizers: BTreeSet<IlNodeId>,
     /// Instructions strictly inside a `nonexact` (`exact: false`) sanitizer span.
     pub nonexact_sanitized_instrs: BTreeSet<IlNodeId>,
@@ -66,6 +68,7 @@ impl BoundTaintSpecs {
     /// Returns true when no sources, sinks, or sanitizers are bound.
     pub fn is_empty(&self) -> bool {
         self.sources.is_empty()
+            && self.param_sources.is_empty()
             && self.rval_sources.is_empty()
             && self.nonexact_source_spans.is_empty()
             && self.sinks.is_empty()
@@ -80,6 +83,7 @@ impl BoundTaintSpecs {
     #[inline]
     pub fn has_source(&self) -> bool {
         !self.sources.is_empty()
+            || !self.param_sources.is_empty()
             || !self.rval_sources.is_empty()
             || !self.nonexact_source_spans.is_empty()
     }
@@ -144,6 +148,11 @@ impl BoundTaintSpecs {
     /// Remaps embedded header [`FileId`]s inside bound sources and sinks to canonical project [`FileId`]s.
     pub fn remap_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
         for srcs in self.sources.values_mut() {
+            for s in srcs {
+                s.file = map_file(s.file);
+            }
+        }
+        for srcs in self.param_sources.values_mut() {
             for s in srcs {
                 s.file = map_file(s.file);
             }
@@ -393,6 +402,31 @@ fn bind_taint_specs_inner(
     for spec in specs {
         if spec.rule_id != rule_id {
             continue;
+        }
+        // Checked before containment: a matched definition can be wider than the callable
+        // (decorators, templates), while a parameter's span belongs to one callable only. The
+        // target is the parameter's name, or its declaration where that starts with the name
+        // (`x: str`, `x=None`). Only a focus picks out a declaration: a plain `x` pattern is a
+        // source wherever `x` is read, and would report the same flow twice.
+        if spec.role == TaintClauseKind::Source
+            && let Some(focus) = spec.focus
+        {
+            let target_span = focus.span;
+            for (index, &param_span) in cfg.param_spans.iter().enumerate() {
+                if target_span.start == param_span.start && target_span.end >= param_span.end {
+                    let (file, span) = resolve_span(target_span);
+                    bound
+                        .param_sources
+                        .entry(index)
+                        .or_default()
+                        .push(BoundSource {
+                            rule_id,
+                            file,
+                            span,
+                            exact: spec.exact,
+                        });
+                }
+            }
         }
         if !span_contains(cfg_span, spec.match_span) {
             continue;

@@ -3171,10 +3171,21 @@ fn analyze_function_summary(
             span: cfg.origin.range,
             message: format!("parameter #{idx}"),
         };
-        entry_env.insert(
-            VarBase::Local(sym),
-            SymShape::from_set(SymTaintSet::single(origin, vec![step])),
-        );
+        let mut set = SymTaintSet::single(origin, vec![step]);
+        for source in specs.param_sources.get(&idx).into_iter().flatten() {
+            let step = TaintTraceStep {
+                kind: TraceStepKind::Source,
+                file: source.file,
+                span: source.span,
+                message: snippet_from_texts(file_texts, source.file, source.span),
+            };
+            let origin = SymOrigin::Source {
+                file: source.file,
+                span: source.span,
+            };
+            set.insert_uncovered(origin, &[step]);
+        }
+        entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
     }
 
     let mut in_envs: Vec<Option<SymEnv>> = vec![None; n];

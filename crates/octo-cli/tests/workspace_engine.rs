@@ -2187,7 +2187,7 @@ fn an_edited_header_analyzed_through_its_includer_matches_cold_scan() {
         WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
     assert_eq!(engine.last_result().report.findings.len(), 1);
 
-    adapter.write("b.h", &format!("int longer_name;\n{body}"));
+    adapter.write("b.h", format!("int longer_name;\n{body}"));
     let result = engine.poll_and_apply(&mut adapter);
     assert_matches_cold(
         "header edited",

@@ -63,7 +63,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     // 2. Recursively discover and lower all FunctionDef bodies (preserving enclosing lexical scopes).
     lower_nested_function_defs(&mut ctx, root_children, mod_scope, &mut resolver);
 
-    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast);
+    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast, &resolver.symbols);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -670,6 +670,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let (live_out_words, live_out) =
             compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
         FunctionCfg {
+            param_spans: Vec::new(),
             callable: self.callable,
             file: self.file_id,
             name: self.name,

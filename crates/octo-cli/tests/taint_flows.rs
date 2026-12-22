@@ -1633,3 +1633,107 @@ void indirect(void (*fn)(int)) {
         assert_eq!(out.gaps(&files), gap_sites(file, &[indirect]), "{language}");
     }
 }
+
+#[test]
+fn a_parameter_can_be_a_source() {
+    let cases = [
+        (
+            "python",
+            "a.py",
+            "def handler($EVENT, ...):\n  ...",
+            "$EVENT",
+            "\
+def handler(event, context):
+    sink(event)
+    sink(event[\"a\"])
+    sink(context)
+def other(event):
+    sink(event)
+def handler(event: dict, context=None):
+    sink(event)
+def relay(value):
+    sink(value)
+def handler(event):
+    relay(event)
+",
+            vec![2, 3, 8, 10],
+        ),
+        (
+            "go",
+            "a.go",
+            "func handler($W http.ResponseWriter, $R *http.Request) {\n  ...\n}",
+            "$R",
+            "\
+package m
+
+import \"net/http\"
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	sink(r)
+	sink(r.URL.Path)
+	sink(w)
+}
+
+func other(w http.ResponseWriter, r *http.Request) {
+	sink(r)
+}
+",
+            vec![6, 7],
+        ),
+        (
+            "c",
+            "a.c",
+            "int main(int $C, char **$V) {\n  ...\n}",
+            "$V",
+            "\
+int main(int argc, char **argv) {
+    sink(argv);
+    sink(argv[1]);
+    sink(argc);
+    return 0;
+}
+int other(int argc, char **argv) {
+    sink(argv);
+    return 0;
+}
+",
+            vec![2, 3],
+        ),
+        (
+            "cpp",
+            "a.cpp",
+            "int main(int $C, char **$V) {\n  ...\n}",
+            "$V",
+            "\
+int main(int argc, char **argv) {
+    sink(argv);
+    sink(argv[1]);
+    sink(argc);
+    return 0;
+}
+",
+            vec![2, 3],
+        ),
+    ];
+    for (language, file, pattern, focus, code, sinks) in cases {
+        let indented = pattern.replace('\n', "\n              ");
+        let rules = format!(
+            "rules:
+  - id: flow
+    languages: [{language}]
+    mode: taint
+    message: flow
+    severity: ERROR
+    pattern-sources:
+      - patterns:
+          - pattern: |
+              {indented}
+          - focus-metavariable: {focus}
+    pattern-sinks:
+      - pattern: sink(...)
+"
+        );
+        let out = scan(&rules, &[(file, code)], &[]);
+        assert_eq!(out.findings(), lines(file, &sinks), "{language}");
+    }
+}

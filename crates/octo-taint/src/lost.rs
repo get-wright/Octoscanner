@@ -521,7 +521,12 @@ impl Function<'_> {
         let cfg = self.cfg;
         let mut entry = Env::default();
         for (idx, &param) in cfg.params.iter().enumerate() {
-            entry.insert(VarBase::Local(param), param_bit(idx));
+            let source = if self.specs.param_sources.contains_key(&idx) {
+                SOURCE
+            } else {
+                0
+            };
+            entry.insert(VarBase::Local(param), param_bit(idx) | source);
             if let Some(&span) = cfg.captured.get(&VarBase::Local(param)) {
                 self.unsupported(cfg.file, span, param_bit(idx));
             }

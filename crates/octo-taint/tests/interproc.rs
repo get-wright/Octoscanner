@@ -65,6 +65,7 @@ fn mk_cfg(
         terminator: Terminator::Return(None),
     };
     FunctionCfg {
+        param_spans: Vec::new(),
         callable: CallableId(callable),
         file: FileId(file),
         name: Some(name.to_string()),
@@ -1508,6 +1509,7 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         terminator: Terminator::Return(None),
     };
     let f_walk = FunctionCfg {
+        param_spans: Vec::new(),
         callable: CallableId(0),
         file: FileId(0),
         name: Some("walk".into()),

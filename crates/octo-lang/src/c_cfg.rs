@@ -79,7 +79,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
         }
     }
 
-    crate::chain::record_cfg_facts(&mut cfgs, ast);
+    crate::chain::record_cfg_facts(&mut cfgs, ast, &resolver.symbols);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -649,6 +649,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let (live_out_words, live_out) =
             crate::python_cfg::compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
         FunctionCfg {
+            param_spans: Vec::new(),
             callable: self.callable,
             file: self.file_id,
             name: self.name,

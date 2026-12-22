@@ -5,8 +5,8 @@
 //! table a source or sanitizer matching `a` or `a.b` would have no IL node to bind to.
 
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, CallTarget, FunctionCfg, IlInstrKind, Lval, NormalizedAst,
-    Rval, RvalKind, SymbolId, Terminator, VarBase,
+    AstNodeId, AstNodeKind, ByteSpan, CallTarget, FileSymbols, FunctionCfg, IlInstrKind, Lval,
+    NormalizedAst, Rval, RvalKind, SymbolId, Terminator, VarBase,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,10 +24,20 @@ pub(crate) fn written_through(
     }
 }
 
-/// Fills [`FunctionCfg::chain_bases`] for every chain read by `cfgs`.
-pub(crate) fn record_cfg_facts(cfgs: &mut [FunctionCfg], ast: &NormalizedAst) {
+/// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::captured`] and, for every chain read by
+/// `cfgs`, [`FunctionCfg::chain_bases`].
+pub(crate) fn record_cfg_facts(
+    cfgs: &mut [FunctionCfg],
+    ast: &NormalizedAst,
+    symbols: &FileSymbols,
+) {
     record_captures(cfgs);
     for cfg in cfgs {
+        cfg.param_spans = cfg
+            .params
+            .iter()
+            .map(|&param| symbols.symbol(param).def_span)
+            .collect();
         let mut reads: Vec<AstNodeId> = Vec::new();
         for_each_read(cfg, |rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {

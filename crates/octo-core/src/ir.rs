@@ -238,6 +238,8 @@ pub struct FunctionCfg {
     pub origin: OriginSpan,
     pub origin_ast: Option<AstNodeId>,
     pub params: Vec<SymbolId>,
+    /// Where each of `params` is declared, so a source can match the parameter itself.
+    pub param_spans: Vec<ByteSpan>,
     pub entry: BasicBlockId,
     pub exit: BasicBlockId,
     pub blocks: Vec<BasicBlock>,
