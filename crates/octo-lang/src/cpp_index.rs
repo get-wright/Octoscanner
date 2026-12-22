@@ -1050,6 +1050,20 @@ pub fn build_cpp_program_model_from_summaries(
                     continue;
                 }
 
+                // A cast or other built-in operator written as a call passes its value through.
+                if is_cpp_conversion(callee_clean) {
+                    call_graph.insert_site(
+                        site_key,
+                        CallSiteMeta {
+                            caller: caller_fid,
+                            resolution: CallResolution::Resolved(Vec::new()),
+                            receiver_binds_self: false,
+                            origin: call.origin,
+                        },
+                    );
+                    continue;
+                }
+
                 // Case D: Qualified (`ns::f`, `::f`, `Widget::helper`) or unqualified free call (`f`).
                 let mut candidate_idxs: Vec<usize> = Vec::new();
                 if let Some((scope, short)) = callee_clean.rsplit_once("::") {
@@ -1218,6 +1232,49 @@ pub fn build_cpp_program_model_from_summaries(
         resolved_roots: Vec::new(),
         incomplete: incomplete_set.into_iter().collect(),
     }
+}
+
+/// Whether a call by this name is a conversion to a built-in or standard type, or an operator
+/// spelled like a call. None of these names can be a function of the project.
+fn is_cpp_conversion(name: &str) -> bool {
+    let name = name.trim_start_matches("::");
+    let name = name.strip_prefix("std::").unwrap_or(name);
+    matches!(
+        name,
+        "static_cast"
+            | "dynamic_cast"
+            | "const_cast"
+            | "reinterpret_cast"
+            | "typeid"
+            | "noexcept"
+            | "decltype"
+            | "bool"
+            | "char"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "short"
+            | "int"
+            | "long"
+            | "signed"
+            | "unsigned"
+            | "float"
+            | "double"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+    )
 }
 
 /// Whether an unresolved call is a C or C++ library function whose effect is known: it only

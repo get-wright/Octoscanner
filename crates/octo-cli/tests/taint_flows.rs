@@ -1571,3 +1571,65 @@ fn lost_line(code: &str, line: u64) -> bool {
         .nth(line as usize - 1)
         .is_some_and(|l| l.contains("unknown_fn("))
 }
+
+#[test]
+fn conversions_are_not_unresolved_calls_and_pass_taint_through() {
+    let go = "\
+package m
+
+type Box struct{ v string }
+
+func a() {
+	x := src()
+	sink([]byte(x))
+	sink([]rune(x))
+	sink(interface{}(x))
+	sink([4]byte(x))
+	sink(map[string]int(x))
+	sink(chan int(x))
+	sink(struct{ a string }(x))
+	sink((*Box)(x))
+	sink((*string)(x))
+	sink((func(string))(x))
+	sink(([]byte)(x))
+}
+func indirect(fn *func(string)) {
+	(*fn)(src())
+}
+";
+    let cpp = "\
+struct Box { int v; };
+void a() {
+	auto x = src();
+	sink(static_cast<int>(x));
+	sink(dynamic_cast<Box *>(x));
+	sink(const_cast<char *>(x));
+	sink(reinterpret_cast<Box *>(x));
+	sink(int(x));
+	sink(unsigned(x));
+	sink(std::size_t(x));
+	sink(typeid(x));
+	sink(noexcept(x));
+}
+void indirect(void (*fn)(int)) {
+	(*fn)(src());
+}
+";
+    for (language, file, code, sinks, indirect) in [
+        ("go", "a.go", go, 7..18, "(*fn)(src())"),
+        ("cpp", "a.cpp", cpp, 4..13, "(*fn)(src())"),
+    ] {
+        let files = [(file, code)];
+        let out = scan(
+            &taint_rule(language, &["src()"], &[], false),
+            &files,
+            &[REPORT],
+        );
+        assert_eq!(
+            out.findings(),
+            sinks.map(|line| (file.to_string(), line)).collect(),
+            "{language}"
+        );
+        assert_eq!(out.gaps(&files), gap_sites(file, &[indirect]), "{language}");
+    }
+}
