@@ -5,14 +5,17 @@
 //! summaries/diagnostics, and ADR 0003 exit classification) against cold `octoscanner scan`.
 
 use octo_cli::engine::{
-    CacheConfig, EngineConfig, EngineUpdateError, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine,
+    CacheConfig, EngineConfig, EngineUpdateError, FileWatchAdapter, InMemoryWatchAdapter,
+    WatchEvent, WorkspaceEngine, WorkspaceSource,
 };
 use octo_core::{ExitCode, ScanReport, render_json};
 use octo_match::RuleSource;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1342,4 +1345,170 @@ fn sink_in_newly_added_file_is_found_once_a_later_edit_calls_it() {
         );
     }
     assert_eq!(engine.last_result().report.findings.len(), 1);
+}
+
+/// An in-memory workspace in which chosen files can stop being readable without any event.
+struct LockableSource {
+    files: InMemoryWatchAdapter,
+    locked: BTreeSet<String>,
+}
+
+impl WorkspaceSource for LockableSource {
+    fn read_file(&self, rel_path: &str, max_bytes: u64) -> Result<Option<Arc<str>>, String> {
+        if self.locked.contains(rel_path) {
+            return Err(format!("permission denied: {rel_path}"));
+        }
+        self.files.read_file(rel_path, max_bytes)
+    }
+
+    fn list_files(&self) -> Result<Vec<String>, String> {
+        self.files.list_files()
+    }
+
+    fn path_exists(&self, rel_path: &str) -> bool {
+        self.files.path_exists(rel_path)
+    }
+}
+
+/// Cold scan of the same workspace with the locked files made unreadable on disk.
+#[cfg(unix)]
+fn cold_scan_locked(source: &LockableSource, rules_yaml: &str) -> Option<(i32, Value)> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("cold_locked");
+    let rules_path = dir.0.join("rules.yaml");
+    fs::write(&rules_path, rules_yaml).unwrap();
+    let src_dir = dir.0.join("src");
+    for (rel, content) in source.files.files() {
+        let path = src_dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content.as_bytes()).unwrap();
+        if source.locked.contains(rel) {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&path).is_ok() {
+                // Privileged users read anything; the scenario cannot be set up for them.
+                return None;
+            }
+        }
+    }
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules_path)
+        .args(["--format", "json"])
+        .arg(&src_dir)
+        .output()
+        .unwrap();
+    Some((
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    ))
+}
+
+/// Locks `locked` behind the engine's back, edits `edited`, and requires the result of a cold
+/// scan of the same tree: the lost file is recorded, never silently skipped.
+#[cfg(unix)]
+fn assert_reread_failure_is_recorded(
+    files: &[(&str, &str)],
+    rules_yaml: &str,
+    locked: &str,
+    edited: (&str, &str),
+) {
+    let mut source = LockableSource {
+        files: InMemoryWatchAdapter::from_files(files.iter().copied()),
+        locked: BTreeSet::new(),
+    };
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: rules_yaml,
+    }];
+    let config = EngineConfig {
+        cache: CacheConfig { max_bytes: 0 },
+        ..EngineConfig::default()
+    };
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &source).unwrap();
+    assert!(!engine.last_result().report.findings.is_empty());
+
+    source.locked.insert(locked.to_string());
+    source.files.write(edited.0, edited.1);
+    let events = source.files.drain_events();
+    let result = engine.apply_events(&events, &source);
+
+    let Some((cold_code, cold)) = cold_scan_locked(&source, rules_yaml) else {
+        return;
+    };
+    let inc = report_to_json(&result.report);
+    assert_eq!(inc["completeness"], cold["completeness"], "{locked}");
+    assert_eq!(inc["findings"], cold["findings"], "{locked}");
+    assert_eq!(result.exit_code as i32, cold_code, "{locked}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_python_file_is_recorded_when_it_has_to_be_reread() {
+    assert_reread_failure_is_recorded(
+        &[
+            ("h.py", "def helper(x):\n    sink(x)\n"),
+            (
+                "m.py",
+                "from h import helper\n\ndef g():\n    helper(src())\n",
+            ),
+        ],
+        SRC_SINK_RULES,
+        "h.py",
+        (
+            "m.py",
+            "from h import helper\n\ndef g():\n    value = src()\n    helper(value)\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_go_file_is_recorded_when_it_has_to_be_reread() {
+    assert_reread_failure_is_recorded(
+        &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "h.go",
+                "package main\n\nfunc helper(x string) {\n\tsink(x)\n}\n",
+            ),
+            ("m.go", "package main\n\nfunc g() {\n\thelper(src())\n}\n"),
+        ],
+        &SRC_SINK_RULES.replace("python", "go"),
+        "h.go",
+        (
+            "m.go",
+            "package main\n\nfunc g() {\n\tvalue := src()\n\thelper(value)\n}\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_c_file_is_recorded_when_it_has_to_be_reread() {
+    assert_reread_failure_is_recorded(
+        &[
+            ("h.c", "void helper(char *x) {\n    sink(x);\n}\n"),
+            (
+                "m.c",
+                "void helper(char *x);\nvoid g(void) {\n    helper(src());\n}\n",
+            ),
+        ],
+        &SRC_SINK_RULES.replace("python", "c"),
+        "h.c",
+        (
+            "m.c",
+            "void helper(char *x);\nvoid g(void) {\n    char *v = src();\n    helper(v);\n}\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_file_with_search_findings_is_recorded_when_its_text_is_needed() {
+    assert_reread_failure_is_recorded(
+        &[("h.py", "eval(x)\n"), ("m.py", "clean()\n")],
+        MULTI_RULES,
+        "h.py",
+        ("m.py", "clean(1)\n"),
+    );
 }

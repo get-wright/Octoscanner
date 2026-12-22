@@ -1020,6 +1020,8 @@ pub struct WorkspaceEngine {
     last_result: Option<RevisionResult>,
     /// A full reconciliation against the source is still owed after a failed listing.
     reconcile_pending: bool,
+    /// A file that had to be re-read during the current revision could not be.
+    reread_failed: bool,
     /// Bounded Rayon thread pool owned by this engine when `config.jobs > 1`
     /// (`None` when `config.jobs <= 1` so `--jobs 1` never initializes Rayon's global pool).
     pool: Option<rayon::ThreadPool>,
@@ -1101,6 +1103,7 @@ impl WorkspaceEngine {
             cached_taint_incomplete: BTreeMap::new(),
             last_result: None,
             reconcile_pending: false,
+            reread_failed: false,
             pool,
         };
 
@@ -1558,7 +1561,12 @@ impl WorkspaceEngine {
 
         if diff.is_presentation_only() {
             stats.presentation_only_updates = diff.presentation_only.len();
-            let res = self.materialize_report(source, stats);
+            self.reread_failed = false;
+            let mut res = self.materialize_report(source, stats);
+            if self.reread_failed {
+                let all_files = self.invalidate_all();
+                res = self.run_revision(all_files, None, true, source, &mut stats);
+            }
             self.last_result = Some(res.clone());
             return Ok(res);
         }
@@ -1944,7 +1952,52 @@ impl WorkspaceEngine {
         self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
     }
 
+    /// Drops every derived artifact and returns all files, so the next pass re-reads them.
+    fn invalidate_all(&mut self) -> BTreeSet<FileId> {
+        for rec in self.files.values_mut() {
+            rec.digest = None;
+            rec.py_rule_endpoints = None;
+        }
+        self.artifacts = ByteLruCache::new(self.config.cache.max_bytes);
+        self.taint_caches.clear();
+        self.cached_taint_findings.clear();
+        self.cached_taint_incomplete.clear();
+        self.program_model = ProgramModel::default();
+        self.python_index_state = None;
+        self.go_metadata_dirty = true;
+        self.c_metadata_dirty = true;
+        self.go_dirty = true;
+        self.c_dirty = true;
+        self.cpp_dirty = true;
+        self.files.keys().copied().collect()
+    }
+
+    /// Runs one revision. If a file the revision relied on can no longer be read, what was
+    /// derived from it is stale: everything is redone, and the file is recorded as unread.
     fn run_revision(
+        &mut self,
+        candidate_dirty_files: BTreeSet<FileId>,
+        rule_subset: Option<(&BTreeSet<String>, &[RuleId])>,
+        force_index_rebuild: bool,
+        source: &dyn WorkspaceSource,
+        stats: &mut EngineStats,
+    ) -> RevisionResult {
+        self.reread_failed = false;
+        let result = self.run_revision_once(
+            candidate_dirty_files,
+            rule_subset,
+            force_index_rebuild,
+            source,
+            stats,
+        );
+        if !self.reread_failed {
+            return result;
+        }
+        let all_files = self.invalidate_all();
+        self.run_revision_once(all_files, None, true, source, stats)
+    }
+
+    fn run_revision_once(
         &mut self,
         candidate_dirty_files: BTreeSet<FileId>,
         rule_subset: Option<(&BTreeSet<String>, &[RuleId])>,
@@ -3997,7 +4050,10 @@ impl WorkspaceEngine {
         if let Some(CachedArtifact::Text(t)) = self.artifacts.get(&ArtifactKey::Text(fid)) {
             return Some(Arc::clone(t));
         }
-        let text = source.read_file(rel_path, max_bytes).ok().flatten()?;
+        let Ok(Some(text)) = source.read_file(rel_path, max_bytes) else {
+            self.reread_failed = true;
+            return None;
+        };
         let bytes = text.len();
         self.artifacts.insert(
             ArtifactKey::Text(fid),
@@ -4200,8 +4256,11 @@ impl WorkspaceEngine {
                         .map(Arc::<str>::from),
                     None => source.read_file(&rel_path, max_bytes).ok().flatten(),
                 };
-                if let Some(text) = text {
-                    text_store.insert(fid, text);
+                match text {
+                    Some(text) => {
+                        text_store.insert(fid, text);
+                    }
+                    None => self.reread_failed = true,
                 }
                 continue;
             }
