@@ -285,10 +285,9 @@ pub(crate) fn align<'a>(
             else {
                 return Shape::Mismatch;
             };
-            Shape::Steps(vec![
-                Step::Node(callee, src_callee),
-                ordered(args, src_args, Gap::Arguments),
-            ])
+            let mut steps = vec![Step::Node(callee, src_callee)];
+            align_arguments(pattern, args, src_args, &mut steps);
+            Shape::Steps(steps)
         }
         AstNodeKind::Parameters => Shape::Steps(vec![ordered(pk, sk, Gap::Parameters)]),
         AstNodeKind::FormatString => Shape::Steps(vec![ordered(pk, sk, Gap::Segments)]),
@@ -296,6 +295,42 @@ pub(crate) fn align<'a>(
         AstNodeKind::ClassDef => align_class(pattern, pk, source, sk),
         _ => Shape::Exact,
     }
+}
+
+/// Keyword arguments match by name wherever they are and the rest keep their order. As the
+/// rule's arguments are taken in turn, positionals written before its first keyword argument
+/// must take the leading arguments of the call.
+fn align_arguments<'a>(
+    pattern: &'a NormalizedAst,
+    args: &'a [AstNodeId],
+    sources: &'a [AstNodeId],
+    steps: &mut Vec<Step<'a>>,
+) {
+    let is_keyword = |&a: &AstNodeId| pattern.node(a).kind == AstNodeKind::KeywordArg;
+    if !args.iter().any(is_keyword) {
+        steps.push(ordered(args, sources, Gap::Arguments));
+        return;
+    }
+    let leading = args
+        .iter()
+        .take_while(|a| !is_keyword(a) && !is_gap(pattern, **a, Gap::Arguments))
+        .count()
+        .min(sources.len());
+    steps.extend(
+        args.iter()
+            .zip(sources)
+            .take(leading)
+            .map(|(&p, &s)| Step::Node(p, s)),
+    );
+    let (keyed, positional): (Vec<_>, Vec<_>) =
+        args[leading..].iter().copied().partition(is_keyword);
+    steps.push(Step::List {
+        keyed,
+        ordered: Cow::Owned(positional),
+        sources: Cow::Borrowed(&sources[leading..]),
+        gap: Gap::Arguments,
+        open: false,
+    });
 }
 
 fn align_container<'a>(
@@ -355,4 +390,15 @@ fn align_class<'a>(
         },
         Step::Node(*body, *src_body),
     ])
+}
+
+/// The node a plain `$X` binds when matched against `src_id`, or `None` where it binds nothing.
+pub(crate) fn metavariable_target(source: &NormalizedAst, src_id: AstNodeId) -> Option<AstNodeId> {
+    match (source.node(src_id).kind, source.child_ids(src_id)) {
+        // `$X` stands for a value, never for a `name=value` argument.
+        (AstNodeKind::KeywordArg, _) => None,
+        // Never the statement wrapper when there is an expression inside.
+        (AstNodeKind::ExprStmt, [only]) => Some(*only),
+        _ => Some(src_id),
+    }
 }

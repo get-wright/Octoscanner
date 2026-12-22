@@ -7,7 +7,8 @@ use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, literal_nodes_match, string_content_matches,
+    is_braces_wildcard, is_fstring_wildcard, is_gap, literal_nodes_match, metavariable_target,
+    string_content_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -937,13 +938,9 @@ impl<'a> OptRuleMatcher<'a> {
                         Some(s) if s != u16::MAX => s,
                         _ => return,
                     };
-                    let bind_target = if snode.kind == AstNodeKind::ExprStmt {
-                        let sk = self.ast.child_ids(src_id);
-                        if sk.len() == 1 { sk[0] } else { src_id }
-                    } else {
-                        src_id
-                    };
-                    self.bind_slot(slot, bind_target, cont);
+                    if let Some(bind_target) = metavariable_target(self.ast, src_id) {
+                        self.bind_slot(slot, bind_target, cont);
+                    }
                 }
                 HoleKind::Ellipsis => {
                     cont(self);

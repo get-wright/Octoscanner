@@ -2,7 +2,8 @@ use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, literal_nodes_match, string_content_matches,
+    is_braces_wildcard, is_fstring_wildcard, is_gap, literal_nodes_match, metavariable_target,
+    string_content_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -407,14 +408,10 @@ impl<'a> RuleMatcher<'a> {
                     let PatternHoleKind::Metavariable { name } = &hole.kind else {
                         return Vec::new();
                     };
-                    // Never bind a metavariable directly to an ExprStmt wrapper when an inner expression exists.
-                    let bind_target = if snode.kind == AstNodeKind::ExprStmt {
-                        let sk = self.ast.child_ids(src_id);
-                        if sk.len() == 1 { sk[0] } else { src_id }
-                    } else {
-                        src_id
-                    };
-                    env.bind(self.ast, name, bind_target).into_iter().collect()
+                    metavariable_target(self.ast, src_id)
+                        .and_then(|target| env.bind(self.ast, name, target))
+                        .into_iter()
+                        .collect()
                 }
                 HoleKind::Ellipsis => vec![env.clone()],
                 HoleKind::StringContent => {

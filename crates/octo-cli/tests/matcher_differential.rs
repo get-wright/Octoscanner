@@ -658,3 +658,39 @@ class F(X):
         &[7, 9],
     );
 }
+
+#[test]
+fn keyword_arguments_match_in_any_order() {
+    let py = LanguageId::Python;
+    let src = r#"f(a=1, b=2)
+f(b=2, a=1)
+f(a=1, b=2, c=3)
+f(x, a=1, b=2)
+f(1, 2)
+f(a=1)
+f(c=3, b=2, a=1)
+f(x, b=2)
+f(b=2, x)
+f(a=1, *r)
+f(**k)
+f(2, a=1)
+"#;
+    assert_lines(py, "pattern: f(a=1, b=2)", src, &[1, 2]);
+    assert_lines(py, "pattern: f(b=2, a=1)", src, &[1, 2]);
+    assert_lines(py, "pattern: f(..., a=1, b=2, ...)", src, &[1, 2, 3, 4, 7]);
+    assert_lines(py, "pattern: f(a=$X, b=$Y)", src, &[1, 2]);
+    assert_lines(py, "pattern: f($X, b=2)", src, &[8]);
+    assert_lines(py, "pattern: f(b=2, ...)", src, &[1, 2, 3, 4, 7, 8, 9]);
+    assert_lines(py, "pattern: f(a=1, 2)", src, &[12]);
+    // A positional metavariable never takes a keyword argument.
+    assert_lines(py, "pattern: f($X)", src, &[11]);
+    assert_lines(py, "pattern: f($A, $B)", src, &[5]);
+    assert_lines(py, "pattern: f($X, ...)", src, &[4, 5, 8, 11, 12]);
+    assert_lines(py, "pattern: f(..., $X)", src, &[5, 9, 10, 11]);
+    assert_lines(
+        py,
+        "pattern: f(..., $X, ...)",
+        src,
+        &[4, 5, 8, 9, 10, 11, 12],
+    );
+}
