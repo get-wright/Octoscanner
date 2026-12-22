@@ -814,7 +814,8 @@ fn rewrite_go_pattern(
                 i += 1;
                 at_stmt_start = false;
                 func_state = FuncState::None;
-                prev_can_call = false;
+                // A func literal can be called where it ends: `func() { ... }(...)`.
+                prev_can_call = true;
                 continue;
             }
             b',' => {

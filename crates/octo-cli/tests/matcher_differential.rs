@@ -1216,3 +1216,19 @@ fn cpp_new_expressions_and_calls_are_distinct() {
         &[5, 7],
     );
 }
+
+#[test]
+fn go_func_literal_calls_accept_argument_ellipses() {
+    let src = "package m\n\nfunc f() {\n\tfunc() {\n\t\tg()\n\t}()\n\tfunc(x int) {\n\t\tg()\n\t}(1)\n}\n";
+    for (pattern, expected) in [
+        ("func() {\n    ...\n  }(...)", &[4][..]),
+        ("func(...) {\n    ...\n  }(...)", &[4, 7]),
+    ] {
+        assert_lines(
+            LanguageId::Go,
+            &format!("pattern: |\n  {pattern}"),
+            src,
+            expected,
+        );
+    }
+}
