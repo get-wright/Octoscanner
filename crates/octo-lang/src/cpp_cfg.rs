@@ -444,7 +444,7 @@ pub(crate) fn lower_cpp_file_with_types(
         &mut ctx,
     );
 
-    crate::chain::record_chain_bases(&mut ctx.cfgs, ast);
+    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast);
     CppFileCfgs {
         file_cfgs: FileCfgs {
             file: file_id,
@@ -1236,7 +1236,19 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 // C++ `throw expr;`
                 let kids = self.ast.child_ids(id).to_vec();
                 if let Some(&k) = kids.first() {
-                    let _ = self.lower_expr(k);
+                    let thrown = self.lower_expr(k);
+                    // Catch parameters are not bound: a thrown value leaves the analysis here.
+                    self.push_instr_flags(
+                        Some(id),
+                        thrown.origin,
+                        false,
+                        true,
+                        IlInstrKind::Opaque {
+                            code: IncompleteCode::UnsupportedLanguageConstruct,
+                            inputs: vec![thrown],
+                            dst: None,
+                        },
+                    );
                 }
                 if let Some(try_tgt) = self.try_stack.last() {
                     let depth = try_tgt.raii_depth;
@@ -2333,8 +2345,24 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 let type_node = self.ast.child_ids(id).first().copied()?;
                 Some(normalize_cpp_type(self.ast.node_text(type_node)))
             }
+            AstNodeKind::Call => {
+                let callee = self.ast.child_ids(id).first().copied()?;
+                self.constructed_type(self.ast.node_text(callee).trim())
+            }
             _ => None,
         }
+    }
+
+    /// The object type built by calling `callee`: `S(..)` or `std::make_unique<S>(..)`.
+    fn constructed_type(&self, callee: &str) -> Option<String> {
+        if self.known_types.is_known_class(callee) {
+            return Some(callee.to_string());
+        }
+        let name = callee.strip_prefix("std::").unwrap_or(callee);
+        let (maker, rest) = name.split_once('<')?;
+        let pointee = rest.strip_suffix('>')?.trim();
+        (matches!(maker, "make_unique" | "make_shared") && self.known_types.is_known_class(pointee))
+            .then(|| format!("{pointee}*"))
     }
 
     fn finish(mut self) -> BuiltCppCfg {
@@ -2371,6 +2399,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
             written_through: self.written_through,
+            captured: Default::default(),
         };
         BuiltCppCfg {
             cfg,

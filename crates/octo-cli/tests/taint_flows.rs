@@ -691,3 +691,283 @@ def a():
     assert_eq!(out.findings(), lines("a.py", &[4]));
     assert_eq!(out.gaps(&files), gap_sites("a.py", &[]));
 }
+
+/// Each program loses a tainted value in a construct the engine does not model; the loss must be
+/// reported at `site`, once, and leave the default exit code alone.
+fn assert_lost_flow(language: &str, file: &str, code: &str, site: &str) {
+    let files = [(file, code)];
+    let rules = taint_rule(language, &["src()"], &[], false);
+    let out = scan(&rules, &files, &[]);
+    assert_eq!(out.findings(), BTreeSet::new(), "{code}");
+    assert!(
+        out.gaps(&files)
+            .contains(&(file.to_string(), site.to_string())),
+        "expected a gap at {site:?}, got {:?}\n{code}",
+        out.gaps(&files)
+    );
+    assert_eq!(out.code, 0, "{code}");
+    // The same code with a constant in place of the source loses nothing tainted.
+    let clean = code.replacen("src()", "\"c\"", usize::MAX) + unused_source(language);
+    let files = [(file, clean.as_str())];
+    let out = scan(&rules, &files, &["--strict-complete"]);
+    assert!(
+        !out.gaps(&files)
+            .iter()
+            .any(|(_, s)| s == &site.replace("src()", "\"c\"")),
+        "gap without taint: {:?}\n{clean}",
+        out.gaps(&files)
+    );
+}
+
+fn unused_source(language: &str) -> &'static str {
+    match language {
+        "python" => "\ndef unrelated():\n    return src()\n",
+        "go" => "\nfunc unrelated() string {\n\treturn src()\n}\n",
+        _ => "\nchar *unrelated(void) {\n\treturn src();\n}\n",
+    }
+}
+
+#[test]
+fn go_lost_flows_are_reported() {
+    assert_lost_flow(
+        "go",
+        "a.go",
+        "\
+package m
+
+func show(prefix string, rest ...string) {
+	sink(rest[1])
+}
+
+func a() {
+	show(\"x\", \"y\", src())
+}
+",
+        "show(\"x\", \"y\", src())",
+    );
+    assert_lost_flow(
+        "go",
+        "a.go",
+        "\
+package m
+
+var g string
+
+func set() {
+	g = src()
+}
+
+func use() {
+	sink(g)
+}
+",
+        "g = src()",
+    );
+}
+
+#[test]
+fn c_global_written_in_one_function_is_reported() {
+    assert_lost_flow(
+        "c",
+        "a.c",
+        "\
+char *g;
+void set(void) {
+	g = src();
+}
+void use(void) {
+	sink(g);
+}
+",
+        "g = src()",
+    );
+    assert_lost_flow(
+        "c",
+        "a.c",
+        "\
+char g[64];
+void set(void) {
+	strcpy(g, src());
+}
+void use(void) {
+	sink(g);
+}
+",
+        "strcpy(g, src())",
+    );
+}
+
+#[test]
+fn cpp_lost_flows_are_reported() {
+    assert_lost_flow(
+        "cpp",
+        "a.cpp",
+        "\
+void a() {
+	try {
+		throw src();
+	} catch (const char* e) {
+		sink(e);
+	}
+}
+",
+        "src()",
+    );
+    assert_lost_flow(
+        "cpp",
+        "a.cpp",
+        "\
+void a() {
+	std::vector<std::string> v;
+	v.push_back(src());
+	sink(v[0]);
+}
+",
+        "v.push_back(src())",
+    );
+}
+
+#[test]
+fn python_lost_flows_are_reported() {
+    for (code, site) in [
+        (
+            "\
+class E(Exception):
+    pass
+
+def a():
+    try:
+        raise E(src())
+    except E as e:
+        sink(e)
+",
+            "E(src())",
+        ),
+        (
+            "\
+def a():
+    try:
+        raise ValueError(src())
+    except ValueError as e:
+        sink(e)
+",
+            "ValueError(src())",
+        ),
+        (
+            "\
+def gen():
+    yield src()
+
+def a():
+    for x in gen():
+        sink(x)
+",
+            "yield src()",
+        ),
+        (
+            "\
+def f(*args):
+    sink(args[1])
+
+def a():
+    f(\"a\", src())
+",
+            "f(\"a\", src())",
+        ),
+        (
+            "\
+def f(**kwargs):
+    sink(kwargs[\"k\"])
+
+def a():
+    f(k=src())
+",
+            "f(k=src())",
+        ),
+        (
+            "\
+def f(a, b):
+    sink(b)
+
+def c():
+    xs = [\"a\", src()]
+    f(*xs)
+",
+            "f(*xs)",
+        ),
+        (
+            "\
+def a():
+    x = src()
+    def inner():
+        sink(x)
+    inner()
+",
+            "x",
+        ),
+        (
+            "\
+def a(x):
+    def inner():
+        sink(x)
+    inner()
+
+def b():
+    a(src())
+",
+            "x",
+        ),
+        (
+            "\
+g = None
+
+def set_it():
+    global g
+    g = src()
+
+def use():
+    sink(g)
+",
+            "g = src()",
+        ),
+        (
+            "\
+g = src()
+
+def use():
+    sink(g)
+",
+            "g",
+        ),
+    ] {
+        assert_lost_flow("python", "a.py", code, site);
+    }
+}
+
+#[test]
+fn cpp_methods_on_inferred_objects_are_followed() {
+    let code = "\
+struct S {
+	void run(const char* v) { sink(v); }
+	const char* get() { return src(); }
+};
+void a() {
+	auto u = S();
+	u.run(src());
+}
+void b() {
+	auto s = std::make_unique<S>();
+	sink(s->get());
+}
+void c() {
+	S* s = new S();
+	s->run(src());
+}
+";
+    let out = scan(
+        &taint_rule("cpp", &["src()"], &[], false),
+        &[("a.cpp", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cpp", &[2, 11]));
+}

@@ -8,7 +8,7 @@ use crate::ids::{
 use crate::rule::TaintClauseKind;
 use crate::span::{ByteSpan, OriginSpan};
 use rustc_hash::FxHashMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolved lexical symbol metadata stored inside [`FileSymbols`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,6 +149,10 @@ pub enum RvalKind {
     Format(Vec<Rval>),
 }
 
+/// Keyword name marking a call with `*`/`**` argument unpacking. Its value is a literal: the
+/// unpacked expressions stay in [`CallInstr::args`].
+pub const UNPACKED_ARGS_MARKER: &str = "*";
+
 /// Call target inside [`CallInstr`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CallTarget {
@@ -248,6 +252,9 @@ pub struct FunctionCfg {
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
+    /// Variables of this callable that another callable in the file reads without defining
+    /// (closures, module globals), with the span of one such read.
+    pub captured: BTreeMap<VarBase, ByteSpan>,
 }
 
 impl FunctionCfg {
@@ -442,6 +449,7 @@ impl FileCfgs {
                     size_of::<(AstNodeId, (AstNodeId, ByteSpan))>().saturating_add(1),
                 ));
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
+            bytes = bytes.saturating_add(cfg.captured.len().saturating_mul(32));
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes

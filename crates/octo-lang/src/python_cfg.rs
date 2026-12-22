@@ -6,7 +6,7 @@ use octo_core::{
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
     LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
-    SymbolInfo, TempId, Terminator, VarBase,
+    SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::FxHashMap;
 
@@ -63,7 +63,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     // 2. Recursively discover and lower all FunctionDef bodies (preserving enclosing lexical scopes).
     lower_nested_function_defs(&mut ctx, root_children, mod_scope, &mut resolver);
 
-    crate::chain::record_chain_bases(&mut ctx.cfgs, ast);
+    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -686,6 +686,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: Default::default(),
             written_through: Default::default(),
+            captured: Default::default(),
         }
     }
 
@@ -1430,6 +1431,20 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let kids = self.ast.child_ids(id).to_vec();
                 if let Some(&k) = kids.first() {
                     let inner = self.lower_expr(k, false);
+                    if node.kind == AstNodeKind::Yield {
+                        // Generators are not modeled: a yielded value leaves the analysis here.
+                        self.push_instr(
+                            Some(id),
+                            origin,
+                            false,
+                            true,
+                            IlInstrKind::Opaque {
+                                code: IncompleteCode::UnsupportedLanguageConstruct,
+                                inputs: vec![inner.clone()],
+                                dst: None,
+                            },
+                        );
+                    }
                     Rval::new(Some(id), origin, RvalKind::Unary(Box::new(inner)))
                 } else {
                     Rval::new(Some(id), origin, RvalKind::Literal)
@@ -1762,6 +1777,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
         let mut args = Vec::new();
         let mut kwargs = Vec::new();
+        let mut unpacked = false;
         for &arg in &kids[1..] {
             let anode = self.ast.node(arg);
             if anode.kind == AstNodeKind::KeywordArg {
@@ -1779,10 +1795,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             {
                 if let Some(&inner) = self.ast.child_ids(arg).first() {
                     args.push(self.lower_expr(inner, false));
+                    unpacked = true;
                 }
             } else {
                 args.push(self.lower_expr(arg, false));
             }
+        }
+
+        if unpacked {
+            let marker = Rval::new(None, origin, RvalKind::Literal);
+            kwargs.push((UNPACKED_ARGS_MARKER.to_string(), marker));
         }
 
         let t = self.fresh_temp();

@@ -13,7 +13,7 @@ use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
     FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteClass, IncompleteCode,
     IncompleteSiteKey, LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator,
-    TraceStepKind, VarBase,
+    TraceStepKind, UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1182,23 +1182,15 @@ fn is_degradation(code: IncompleteCode) -> bool {
     code.class() == IncompleteClass::AnalysisDegradation
 }
 
-/// Computes the functions that must be solved: those that can participate in a source-to-sink
-/// flow, plus those where a source can reach a call the analysis cannot follow.
+/// Computes the functions that must be solved: every one a source can reach, because taint can
+/// be lost (and must be reported) in a function that is on no flow to a sink.
 pub fn compute_relevant_funcs(
     model: &ProgramModel,
     src_funcs: &BTreeSet<FuncId>,
-    sink_funcs: &BTreeSet<FuncId>,
+    _sink_funcs: &BTreeSet<FuncId>,
 ) -> BTreeSet<FuncId> {
-    let mut ends = sink_funcs.clone();
-    ends.extend(
-        model
-            .call_graph
-            .sites
-            .values()
-            .filter(|site| matches!(site.resolution, CallResolution::Unresolved(_)))
-            .map(|site| site.caller),
-    );
-    compute_flow_funcs(model, src_funcs, &ends)
+    let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
+    compute_flow_funcs(model, src_funcs, &all)
 }
 
 /// The exact forward-closed set of functions on a flow from `src_funcs` to `sink_funcs`:
@@ -2845,9 +2837,13 @@ fn analyze_function_summary(
             continue;
         };
 
+        if bb_id == cfg.entry {
+            ctx.check_captured(&env);
+        }
         let block = cfg.block(bb_id);
         for instr in &block.instrs {
             ctx.transfer_instr(instr, &mut env);
+            ctx.check_escapes(instr, &env);
         }
 
         match &block.terminator {
@@ -2856,6 +2852,12 @@ fn analyze_function_summary(
             }
             Terminator::Throw(Some(rv)) => {
                 ctx.check_term_sinks(bb_id, rv, &env);
+                // Exception handlers do not receive the thrown value.
+                if !ctx.specs.term_sinks.contains_key(&bb_id) {
+                    let thrown = ctx.eval_rval(rv, &env).flatten_all(ctx.depth_exceeded);
+                    let code = IncompleteCode::UnsupportedLanguageConstruct;
+                    ctx.record_gap(rv.origin.file, rv.origin.range, code, &thrown);
+                }
             }
             Terminator::Return(Some(rv)) => {
                 ctx.check_term_sinks(bb_id, rv, &env);
@@ -3324,18 +3326,107 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
-    /// A tainted value reaches `instr`, whose effect this analysis does not follow.
-    fn record_gap(&mut self, instr: &IlInstr, code: IncompleteCode, taint: &SymTaintSet) {
+    /// A tainted value reaches a site whose effect this analysis does not follow.
+    fn record_gap(
+        &mut self,
+        file: FileId,
+        span: ByteSpan,
+        code: IncompleteCode,
+        taint: &SymTaintSet,
+    ) {
         if taint.is_empty() {
             return;
         }
-        let (file, span) = (instr.origin.file, instr.origin.range);
         let sink_id = self.local_td.intern_sink(SinkMeta {
             file,
             span,
             gap: Some(code),
         });
         self.record_gap_reach((file, span, code), taint, (self.func_id, sink_id));
+    }
+
+    /// Reports taint held by a variable that other callables read without receiving it.
+    fn check_captured(&mut self, env: &SymEnv) {
+        let cfg = self.cfg;
+        let is_module = self.model.func(self.func_id).is_module;
+        for (var, &span) in &cfg.captured {
+            // A function's write to a global is reported where it happens (`check_escapes`).
+            if (is_module || !matches!(var, VarBase::Global(_)))
+                && let Some(shape) = env.get(var)
+            {
+                let taint = shape.flatten_all(self.depth_exceeded);
+                let code = IncompleteCode::UnsupportedLanguageConstruct;
+                self.record_gap(cfg.file, span, code, &taint);
+            }
+        }
+    }
+
+    /// Reports taint that `instr` stored where this analysis does not follow it: a global
+    /// written by a function, or a variable a closure reads.
+    fn check_escapes(&mut self, instr: &IlInstr, env: &SymEnv) {
+        self.check_captured(env);
+        if self.model.func(self.func_id).is_module {
+            return;
+        }
+        // The variables this instruction can have written.
+        let written: Vec<VarBase> = match &instr.kind {
+            IlInstrKind::Assign { dst, .. } => vec![dst.base],
+            IlInstrKind::Call(call) => call
+                .dst
+                .iter()
+                .map(|d| d.base)
+                .chain(
+                    call.args
+                        .iter()
+                        .filter_map(crate::models::extract_buffer_lval)
+                        .map(|lv| lv.base)
+                        .filter(|base| self.written_through.contains(base)),
+                )
+                .collect(),
+            IlInstrKind::Opaque { dst, .. } => dst.iter().map(|d| d.base).collect(),
+        };
+        for base in written {
+            if matches!(base, VarBase::Global(_))
+                && let Some(shape) = env.get(&base)
+            {
+                let taint = shape.flatten_all(self.depth_exceeded);
+                let code = IncompleteCode::UnsupportedLanguageConstruct;
+                self.record_gap(instr.origin.file, instr.origin.range, code, &taint);
+            }
+        }
+    }
+
+    /// Reports tainted arguments that bind to no parameter of `target`: variadic and `**`
+    /// arguments, and unpacked `*`/`**` values, whose elements are not matched to parameters.
+    fn check_unbound_args(
+        &mut self,
+        instr: &IlInstr,
+        target: FuncId,
+        receivers: usize,
+        actual_shapes: &[SymShape],
+        kwargs: &[(String, Rval)],
+        kwarg_shapes: &[SymShape],
+    ) {
+        let meta = self.model.func(target);
+        let unpacked = kwargs.iter().any(|(name, _)| name == UNPACKED_ARGS_MARKER);
+        let first_unbound = if unpacked {
+            receivers
+        } else {
+            meta.param_count
+        };
+        let mut lost = SymTaintSet::empty();
+        for shape in actual_shapes.iter().skip(first_unbound) {
+            let taint = shape.flatten_all(self.depth_exceeded);
+            lost.union_from(&taint, self.depth_exceeded);
+        }
+        for ((name, _), shape) in kwargs.iter().zip(kwarg_shapes) {
+            if !meta.param_names.contains(name) {
+                let taint = shape.flatten_all(self.depth_exceeded);
+                lost.union_from(&taint, self.depth_exceeded);
+            }
+        }
+        let code = IncompleteCode::UnsupportedLanguageConstruct;
+        self.record_gap(instr.origin.file, instr.origin.range, code, &lost);
     }
 
     fn check_term_sinks(&mut self, bb_id: BasicBlockId, rv: &Rval, env: &SymEnv) {
@@ -3636,6 +3727,14 @@ impl<'a> InterprocTransferCtx<'a> {
                                     }
                                 }
                             }
+                            self.check_unbound_args(
+                                instr,
+                                target_fid,
+                                usize::from(site_meta.receiver_binds_self),
+                                &actual_shapes,
+                                kwargs,
+                                &kwarg_shapes,
+                            );
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
 
@@ -4048,7 +4147,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         reaching.join(rs, self.max_shape_depth, self.depth_exceeded);
                     }
                     let taint = reaching.flatten_all(self.depth_exceeded);
-                    self.record_gap(instr, code, &taint);
+                    self.record_gap(instr.origin.file, instr.origin.range, code, &taint);
                 }
 
                 if call_model.is_some_and(|m| m.mutates_receiver)
@@ -4149,7 +4248,15 @@ impl<'a> InterprocTransferCtx<'a> {
                     );
                 }
             }
-            IlInstrKind::Opaque { inputs, dst, .. } => {
+            IlInstrKind::Opaque { inputs, dst, code } => {
+                if !is_sanitized {
+                    let mut consumed = SymTaintSet::empty();
+                    for inp in inputs {
+                        let val = self.eval_rval(inp, env).flatten_all(self.depth_exceeded);
+                        consumed.union_from(&val, self.depth_exceeded);
+                    }
+                    self.record_gap(instr.origin.file, instr.origin.range, *code, &consumed);
+                }
                 if let Some(d) = dst {
                     let mut out = SymShape::bot();
                     if !is_sanitized {

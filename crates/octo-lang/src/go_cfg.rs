@@ -94,7 +94,7 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
         }
     }
 
-    crate::chain::record_chain_bases(&mut ctx.cfgs, ast);
+    crate::chain::record_cfg_facts(&mut ctx.cfgs, ast);
     FileCfgs {
         file: file_id,
         symbols: resolver.symbols,
@@ -720,6 +720,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: Default::default(),
             written_through: self.written_through,
+            captured: Default::default(),
             origin_ast: None,
         }
     }
