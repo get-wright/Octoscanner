@@ -2,7 +2,7 @@
 
 ## Status and conclusion
 
-The compatibility investigation is complete; the proposed scanner profile still needs the analysis-policy decisions and prototype evidence. No Rust engine exists yet, so this is not a claim that the scanner supports these rules.
+The compatibility investigation is complete; the proposed scanner profile still needs the analysis-policy decisions and prototype evidence. The Rust engine in `crates/` came later: [the pattern forms it supports](#pattern-forms-the-rust-engine-supports) are listed below. The other sections record the investigation and proposed profile, and are not by themselves a claim that the scanner supports these rules.
 
 Two independently run reference tools agree on all 24 manually specified findings in the current suite, but **Semgrep reports one additional finding that OpenGrep does not**. The difference concerns the returned value of an `exact: true` sanitizer. Full simultaneous behavior parity is therefore not a useful target even for this small suite.
 
@@ -200,7 +200,18 @@ C and C++:
 - Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
-- The engine matches where Semgrep reports nothing for primitive template arguments (`static_cast<int>`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
+- The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
+- A decorator pattern misses a function that has a second decorator.
+- Python: a subscript inside an annotation is not searched, so `List[$T]` does not match `def f(a: List[int])`.
+- Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
+- Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.
+- Go: `var $V struct { ... }` matches nothing.
+- Go: a `select` rule with one case matches only a `select` with one case.
+- C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
+- C++: `throw $X;` does not match a bare `throw;`, which Semgrep reports; write `throw;` as well.
+- C and C++: a statement sequence does not reach a statement nested without braces (the body of an unbraced `if`, `else` or loop), in a bare block, or in a `switch` case written without braces, and a sequence inside such a case does not match.
+- C and C++: `int $V;` misses struct and class members.
+- C and C++: a focus on a function-pointer parameter spans the whole declarator; Semgrep reports the name.
 
 ## Licensing and reuse
 

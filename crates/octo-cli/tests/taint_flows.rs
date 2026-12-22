@@ -1684,6 +1684,28 @@ struct P { int v; };
     }
 }
 
+/// A known limit: Semgrep also reports line 2.
+#[test]
+fn a_cpp_parameter_with_a_default_is_not_a_source() {
+    let rules = "rules:
+  - id: flow
+    languages: [cpp]
+    mode: taint
+    message: flow
+    severity: ERROR
+    pattern-sources:
+      - patterns:
+          - pattern: |
+              void $F($T $P) { ... }
+          - focus-metavariable: $P
+    pattern-sinks:
+      - pattern: sink(...)
+";
+    let code = "void f(int a) { sink(a); }\nvoid g(int b = 1) { sink(b); }\n";
+    let out = scan(rules, &[("a.cpp", code)], &[]);
+    assert_eq!(out.findings(), lines("a.cpp", &[1]));
+}
+
 #[test]
 fn a_parameter_can_be_a_source() {
     let cases = [

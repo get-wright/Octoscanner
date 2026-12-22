@@ -2808,7 +2808,8 @@ fn known_differences_from_semgrep() {
     // Semgrep reports nothing: the code has no `const` and no written type.
     let typed = [("const $X = 1", &[4][..]), ("var $X int = 1", &[4])];
     assert_each(LanguageId::Go, go, &typed);
-    // Semgrep reports nothing for a primitive template argument or a reference to a pointer.
+    // Semgrep reports nothing for a cast to a primitive type or a reference to a pointer. It
+    // does report a template call such as `foo<int>($X)`.
     assert_each(
         LanguageId::Cpp,
         "void f() {\n  a = static_cast<int>(b);\n}\nint *&g() {}\n",
@@ -2860,6 +2861,74 @@ fn throw_tuple_and_range_patterns_match_as_semgrep_does() {
             ("for $I := range $X { ... }", &[6, 12]),
         ],
     );
+}
+
+/// The contract's known limits. Each comment gives what Semgrep 1.178.0 reports.
+#[test]
+fn known_limits_of_the_supported_forms() {
+    let python = LanguageId::Python;
+    // [1, 5, 10] and [5, 10]: a function with a second decorator.
+    assert_each(
+        python,
+        "@app.route(\"/\")\ndef a():\n    pass\n\n@login\n@app.route(\"/\")\ndef b():\n    pass\n\n@app.route(\"/\")\n@login\ndef c():\n    pass\n",
+        &[
+            ("@app.route(...)\ndef $F(...):\n    ...", &[1]),
+            ("@login\ndef $F(...):\n    ...", &[]),
+        ],
+    );
+    // [1] and [2]: subscripts inside annotations.
+    let annotated = "def f(a: List[int]):\n    x: Tuple[int] = y\n";
+    assert_each(python, annotated, &[("List[$T]", &[]), ("Tuple[$T]", &[])]);
+    // [1], [2], [5] and [6].
+    assert_each(
+        python,
+        "a[:n]\na[n:]\n\ndef f():\n    yield x\n    yield from a\n",
+        &[("$X[:$N]", &[1, 2]), ("yield $X", &[5, 6])],
+    );
+    // [1], [1, 2] and [2].
+    assert_each(
+        python,
+        "a = 1, 2\nb = (3, 4)\n",
+        &[("1, 2", &[]), ("$A, $B", &[]), ("3, 4", &[])],
+    );
+    // [1] both times.
+    assert_each(python, "print(x)\n", &[("print $X", &[])]);
+    assert_each(python, "print x\n", &[("print($X)", &[])]);
+    let go = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
+    // [4].
+    assert_each(LanguageId::Go, go, &[("var $V struct { ... }", &[])]);
+    // [4, 8].
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tselect {\n\tcase <-a:\n\t\tg()\n\t}\n\tselect {\n\tcase <-a:\n\t\tg()\n\tcase <-b:\n\t\th()\n\t}\n}\n",
+        &[("select {\ncase <-$C:\n  g()\n}", &[4])],
+    );
+    // [1, 2]: a parameter with a default.
+    assert_each(
+        LanguageId::Cpp,
+        "void f(int a) {}\nvoid g(int b = 1) {}\n",
+        &[("void $F($T $P) { ... }", &[1])],
+    );
+    for lang in [LanguageId::C, LanguageId::Cpp] {
+        // [2, 6, 11, 18, 26, 31]: only the braced `if` is entered.
+        assert_each(
+            lang,
+            "void a() {\n  start();\n  if (x) {\n    sink(1);\n  }\n  start();\n  if (x)\n    sink(2);\n  else\n    y();\n  start();\n  if (x) {\n    y();\n  } else\n    sink(3);\n}\nvoid b() {\n  start();\n  {\n    sink(4);\n  }\n}\nvoid c() {\n  switch (x) {\n  case 1:\n    start();\n    sink(5);\n  }\n}\nvoid d() {\n  start();\n  switch (x) {\n  case 1:\n    sink(6);\n  }\n}\n",
+            &[("start();\n...\nsink($X);", &[2])],
+        );
+        // [2, 4]: struct members.
+        assert_each(
+            lang,
+            "struct S {\n  int a;\n};\nint b;\n",
+            &[("int $V;", &[4])],
+        );
+        // Semgrep reports `cb`, columns 15 to 17.
+        assert_focus(
+            lang,
+            "void f(void (*cb)(int)) {}\n",
+            &[("void $F($T $P) { ... }", "$P", &[(1, 13, 23)])],
+        );
+    }
 }
 
 #[test]
