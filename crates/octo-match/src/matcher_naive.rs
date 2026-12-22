@@ -1,9 +1,10 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
-    Gap, Shape, Step, align, align_go_grouped, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
-    metavariable_target, statement_alternatives, string_content_matches,
+    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
+    has_statement_gap, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
+    match_span, metavariable_target, statement_alternatives, string_content_matches,
+    wildcard_container_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -323,7 +324,7 @@ impl<'a> RuleMatcher<'a> {
                 for env in envs {
                     hits.push(MatchHit {
                         node: src_id,
-                        span: self.ast.node(src_id).span,
+                        span: match_span(&pat.ast, pat_target, self.ast, src_id),
                         focus: None,
                         env,
                     });
@@ -382,7 +383,7 @@ impl<'a> RuleMatcher<'a> {
         src_id: AstNodeId,
         env: &BindingEnv,
     ) -> Vec<BindingEnv> {
-        if let Some(shape) = align_go_grouped(&pat.ast, pat_id, self.ast, src_id) {
+        if let Some(shape) = align_loose(&pat.ast, pat_id, self.ast, src_id) {
             return match shape {
                 Shape::Steps(steps) => self.run_steps(pat, &steps, env),
                 _ => Vec::new(),
@@ -430,7 +431,7 @@ impl<'a> RuleMatcher<'a> {
                         .into_iter()
                         .collect()
                 }
-                HoleKind::Ellipsis => vec![env.clone()],
+                HoleKind::Ellipsis | HoleKind::StatementEllipsis => vec![env.clone()],
                 HoleKind::StringContent => {
                     let name = pat.holes.get(index as usize).map(|h| &h.kind);
                     let Some(PatternHoleKind::Metavariable { name }) = name else {
@@ -443,9 +444,7 @@ impl<'a> RuleMatcher<'a> {
                         .into_iter()
                         .collect()
                 }
-                HoleKind::StatementEllipsis
-                | HoleKind::ParameterEllipsis
-                | HoleKind::ArgumentEllipsis => Vec::new(),
+                HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis => Vec::new(),
             };
         }
 
@@ -453,7 +452,7 @@ impl<'a> RuleMatcher<'a> {
             return vec![env.clone()];
         }
 
-        if is_braces_wildcard(&pat.ast, pat_id, self.ast, src_id) {
+        if wildcard_container_matches(&pat.ast, pat_id, self.ast, src_id) {
             return vec![env.clone()];
         }
 
@@ -515,7 +514,8 @@ impl<'a> RuleMatcher<'a> {
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
-                let hits = self.match_stmt_sequence(pat, pk, sk, env, None, true);
+                let exact = !has_statement_gap(&pat.ast, pat_id);
+                let hits = self.match_stmt_sequence(pat, pk, sk, env, None, exact);
                 hits.into_iter().map(|(_, e)| e).collect()
             }
             AstNodeKind::Module => Vec::new(),
@@ -558,7 +558,8 @@ impl<'a> RuleMatcher<'a> {
             Step::Body(block, statement) => {
                 let pk = pat.ast.child_ids(*block);
                 let statements = std::slice::from_ref(statement);
-                let hits = self.match_stmt_sequence(pat, pk, statements, env, None, true);
+                let exact = !has_statement_gap(&pat.ast, *block);
+                let hits = self.match_stmt_sequence(pat, pk, statements, env, None, exact);
                 hits.into_iter().map(|(_, e)| e).collect()
             }
             Step::List {

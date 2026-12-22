@@ -1060,8 +1060,8 @@ constexpr int o() { return 0; }
 fn if_patterns_without_else_match_statements_that_have_one() {
     let py = LanguageId::Python;
     let src = "def f(c, d):\n    if c:\n        g()\n    if c:\n        g()\n    else:\n        h()\n    if c:\n        g()\n    elif d:\n        h()\n    if d:\n        h()\n    else:\n        g()\n";
-    // Semgrep also matches `elif` as a nested `if` (line 10), which is not supported.
-    assert_lines(py, "pattern: |\n  if $C:\n    ...", src, &[2, 4, 8, 12]);
+    // Line 10 is an `elif`, matched as a nested `if`.
+    assert_lines(py, "pattern: |\n  if $C:\n    ...", src, &[2, 4, 8, 10, 12]);
     assert_lines(py, "pattern: |\n  if c:\n    g()", src, &[2, 4, 8]);
     assert_lines(
         py,
@@ -1608,4 +1608,321 @@ fn either_branches_may_use_a_metavariable_as_string_or_code_independently() {
     ] {
         assert_lines(LanguageId::Python, formula, src, &[1, 2, 4, 5]);
     }
+}
+
+#[test]
+fn python_statement_forms_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x: 1\nb = lambda: 2\nc = lambda x, y: 3\nd = lambda v: v + 1\n",
+        &[("lambda $X: ...", &[1, 4]), ("lambda $X: $E", &[1, 4])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x, y: 1\nb = lambda x: 2\nc = lambda y, x: 3\n",
+        &[("lambda x, y: ...", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept ValueError:\n    h()\n\ntry:\n    g()\nexcept KeyError:\n    h()\nexcept ValueError:\n    i()\n\ntry:\n    g()\nexcept ValueError as e:\n    h()\nfinally:\n    z()\n\ntry:\n    g()\nexcept:\n    h()\n\ntry:\n    g()\nexcept (A, B):\n    h()\nelse:\n    k()\n",
+        &[
+            ("try:\n    ...\nexcept $E:\n    ...", &[1, 6]),
+            ("try:\n    ...\nexcept ValueError:\n    ...", &[1, 6]),
+            ("try:\n    ...\nexcept:\n    ...", &[20]),
+            ("try:\n    ...\nexcept $E as $N:\n    ...", &[]),
+            ("try:\n    ...\nfinally:\n    ...", &[13]),
+            ("try:\n    ...\nexcept ...:\n    ...", &[1, 6, 20]),
+            (
+                "try:\n    ...\nexcept KeyError:\n    ...\nexcept ValueError:\n    ...",
+                &[6],
+            ),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "with open(a) as f:\n    g()\nwith open(a) as f, open(b) as h:\n    g()\nwith lock:\n    g()\nwith x, open(a):\n    g()\nasync def t():\n    async with open(a) as f:\n        g()\n",
+        &[
+            ("with open($P) as $F:\n    ...", &[1, 3, 10]),
+            ("with open($P) as $F, open($Q) as $G:\n    ...", &[3]),
+            ("with open($P):\n    ...", &[7]),
+            ("with $X:\n    ...", &[1, 3, 5, 7, 10]),
+            ("with x, open(a):\n    ...", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "match v:\n    case 1:\n        g()\nmatch w:\n    case \"a\":\n        h()\n    case _:\n        g()\n",
+        &[
+            ("match $X:\n    case 1:\n        ...", &[1]),
+            ("match v:\n    case $P:\n        ...", &[1]),
+            ("match $X:\n    case _:\n        g()", &[4]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "while a:\n    g()\nelse:\n    h()\nwhile a:\n    g()\nfor i in x:\n    g()\nelse:\n    h()\nfor i in x:\n    g()\n",
+        &[
+            ("while $C:\n    ...\nelse:\n    ...", &[1]),
+            ("while $C:\n    ...", &[1, 5]),
+            ("for $I in $X:\n    ...", &[7, 11]),
+            ("for $I in $X:\n    ...\nelse:\n    ...", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "x = 1\ny: int = 2\nz: str\nw += 3\n",
+        &[
+            ("$X = $V", &[1, 2]),
+            ("$X = 2", &[2]),
+            ("$X: int = $V", &[2]),
+            ("$X: $T = $V", &[2]),
+            ("$X: $T", &[3]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def a(x=1):\n    pass\ndef b(x: int = 1):\n    pass\ndef c(y=1):\n    pass\ndef d(x: str):\n    pass\ndef e(x):\n    pass\n",
+        &[
+            ("def $F($X=$D):\n    ...", &[1, 3, 5]),
+            ("def $F(x=1):\n    ...", &[1, 3]),
+            ("def $F($X: int = $D):\n    ...", &[3]),
+            ("def $F($X: $T):\n    ...", &[3, 7]),
+            ("def $F($X):\n    ...", &[1, 3, 5, 7, 9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = [i for i in x]\nb = [1, 2]\nc = {i for i in x}\nd = {i: 1 for i in x}\ne = (i for i in x)\nf = {1, 2}\ng = {1: 2}\nh = []\n",
+        &[
+            ("[...]", &[1, 2, 8]),
+            ("{...}", &[3, 4, 6, 7]),
+            ("$X = [...]", &[1, 2, 8]),
+            ("[$Y for $Y in $Z]", &[1]),
+            ("[... for ... in $Z]", &[1]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "if a:\n    g()\nelif b:\n    h()\nif b:\n    h()\nif a:\n    g()\nelse:\n    if b:\n        h()\n",
+        &[
+            ("if b:\n    ...", &[3, 5, 10]),
+            ("if $C:\n    h()", &[3, 5, 10]),
+            ("if b:\n    h()", &[3, 5, 10]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "@x\ndef a():\n    pass\n@x()\ndef b():\n    pass\n@x(1)\ndef c():\n    pass\n@y\ndef d():\n    pass\n@m.x\ndef e():\n    pass\n",
+        &[
+            ("@x\ndef $F(...):\n    ...", &[1, 4]),
+            ("@x(...)\ndef $F(...):\n    ...", &[1, 4, 7]),
+            ("@x()\ndef $F(...):\n    ...", &[1, 4]),
+            ("@$D\ndef $F(...):\n    ...", &[1, 4, 10, 13]),
+            ("@$D(...)\ndef $F(...):\n    ...", &[1, 4, 7, 10, 13]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def f():\n    return\ndef g():\n    return 1\ndef h():\n    return None\ndef i():\n    return 1, 2\n",
+        &[
+            ("return ...", &[2, 4, 6, 8]),
+            ("return $X", &[4, 6, 8]),
+            ("return", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "x = 1\nfoo(x)\ny = foo(x)\nz += x\nif x == 2: pass\nf(k=x)\n",
+        &[
+            ("... = x", &[]),
+            ("... = foo(...)", &[3]),
+            ("$A = ...", &[1, 3]),
+            ("... == 2", &[5]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\n    h()\nexcept E:\n    pass\nif c:\n    g()\n    h()\nfor i in x:\n    g()\n    h()\n",
+        &[
+            ("if c:\n    ...\n    g()", &[6]),
+            ("if c:\n    g()\n    ...", &[6]),
+            ("if c:\n    g()", &[]),
+            ("if c:\n    h()", &[]),
+            ("if c:\n    ...\n    h()", &[6]),
+            ("for i in x:\n    g()", &[]),
+            ("for i in x:\n    ...\n    g()", &[9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "x = 1\nfoo()\nreturn_ = 2\nif a:\n    b\npass\n",
+        &[("if a:\n    $S", &[4]), ("x = 1\n$S", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def f():\n    a = 1\n    b = 2\ndef f():\n    a = 1\n    g()\ndef f():\n    a = 1\n    if x:\n        pass\ndef f():\n    a = 1\n    return 2\ndef f():\n    a = 1\n    pass\n",
+        &[("def f():\n    a = 1\n    $S", &[1, 4, 7, 11, 14])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept A:\n    h()\nexcept B:\n    i()\ntry:\n    g()\nexcept A:\n    h()\nfinally:\n    z()\ntry:\n    g()\nexcept A:\n    h()\nelse:\n    z()\ntry:\n    g()\nexcept A as e:\n    h()\ntry:\n    g()\n    k()\nexcept A:\n    h()\n    j()\ntry:\n    g()\nfinally:\n    z()\n",
+        &[
+            ("try:\n    ...\nexcept A:\n    ...", &[1, 23]),
+            ("try:\n    ...\nexcept B:\n    ...", &[1]),
+            (
+                "try:\n    ...\nexcept B:\n    ...\nexcept A:\n    ...",
+                &[1],
+            ),
+            ("try:\n    ...\nexcept A:\n    ...\nfinally:\n    ...", &[7]),
+            ("try:\n    ...\nexcept A:\n    ...\nelse:\n    ...", &[13]),
+            ("try:\n    ...\nexcept A as $E:\n    ...", &[19]),
+            ("try:\n    ...\nexcept A:\n    h()", &[1]),
+            ("try:\n    ...\nexcept A:\n    j()", &[]),
+            ("try:\n    g()\nexcept A:\n    ...", &[1]),
+            ("try:\n    ...\nfinally:\n    z()", &[7, 29]),
+            ("try:\n    ...\nexcept $E:\n    h()", &[1]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept (A, Exception) as e:\n    pass\ntry:\n    g()\nexcept Exception as e:\n    pass\ntry:\n    g()\nexcept Exception as e:\n    h()\n    pass\n",
+        &[("try:\n    ...\nexcept Exception as $E:\n    pass", &[5])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept Exception as e:\n    pass\ntry:\n    g()\nexcept (A, Exception):\n    pass\ntry:\n    g()\nexcept Exception:\n    pass\n",
+        &[("try:\n    ...\nexcept Exception:\n    ...", &[9])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "with a() as x, b() as y:\n    g()\nwith b() as y, a() as x:\n    g()\nwith a() as x, c(), b() as y:\n    g()\nwith a() as x:\n    with b() as y:\n        g()\nasync with a() as x:\n    g()\n",
+        &[
+            // Semgrep also reports line 7, two `with` statements nested by hand: a known
+            // limit.
+            ("with a() as $X, b() as $Y:\n    ...", &[1]),
+            ("with b() as $Y, a() as $X:\n    ...", &[3]),
+            ("with b() as $Y:\n    ...", &[1, 3, 5, 8]),
+            ("with $E as $N:\n    ...", &[1, 3, 5, 7, 8, 10]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "match v:\n    case 1:\n        g()\n    case \"a\":\n        h()\nmatch v:\n    case x if x > 0:\n        g()\n    case [a, b]:\n        h()\n    case Foo(x=1):\n        k()\n    case _:\n        g()\n",
+        &[
+            ("match $V:\n    case 1:\n        ...", &[1]),
+            ("match $V:\n    case \"a\":\n        ...", &[1]),
+            (
+                "match $V:\n    case 1:\n        ...\n    case \"a\":\n        ...",
+                &[1],
+            ),
+            (
+                "match $V:\n    case \"a\":\n        ...\n    case 1:\n        ...",
+                &[1],
+            ),
+            ("match $V:\n    case $P:\n        g()", &[1, 6]),
+            ("match $V:\n    case $P:\n        ...", &[1, 6]),
+            ("match $V:\n    case _:\n        ...", &[6]),
+            ("match $V:\n    case [a, b]:\n        ...", &[6]),
+            ("match $V:\n    case Foo(x=1):\n        ...", &[6]),
+            ("match $V:\n    case 2:\n        ...", &[]),
+            ("match v:\n    case 1:\n        h()", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "if a:\n    g()\nelif b:\n    h()\nelse:\n    k()\nif a:\n    g()\nelif b:\n    h()\nelif c:\n    i()\n",
+        &[
+            ("if b:\n    ...", &[3, 9]),
+            ("if b:\n    ...\nelse:\n    ...", &[3, 9]),
+            ("if b:\n    h()\nelse:\n    k()", &[3]),
+            ("if c:\n    ...", &[11]),
+            ("if b:\n    ...\nelif c:\n    ...", &[9]),
+            ("if $C:\n    ...\nelse:\n    ...", &[1, 3, 7, 9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "if c:\n    g()\n    h()\nif c:\n    h()\n    g()\nif c:\n    x()\n    g()\n    y()\n",
+        &[
+            ("if c:\n    g()\n    ...", &[1]),
+            ("if c:\n    ...\n    g()", &[1, 4, 7]),
+            ("if c:\n    ...\n    g()\n    ...", &[1, 4, 7]),
+            ("if c:\n    g()\n    ...\n    h()", &[1]),
+            ("if c:\n    x()\n    ...\n    y()", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def f():\n    a()\n    b()\ndef f():\n    b()\n    a()\ndef f():\n    x = 1\n    a()\n    c()\n",
+        &[
+            ("def f():\n    ...\n    a()", &[1, 4, 7]),
+            ("def f():\n    a()\n    ...", &[1]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "f = lambda: 1\ng = lambda x: x\nh = lambda x, y: x\ni = lambda *a: 1\n",
+        &[
+            ("lambda: ...", &[1]),
+            ("lambda $X: ...", &[2]),
+            ("lambda $X, $Y: ...", &[3]),
+            ("lambda *$A: ...", &[4]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = [i for i in x]\nfoo([])\nfoo([i for i in x])\nfoo({k: 1 for k in x})\nfoo((i for i in x))\nfoo(i for i in x)\n",
+        &[
+            ("foo([...])", &[2, 3, 6]),
+            ("foo({...})", &[4]),
+            ("[$X for $X in x]", &[1, 3, 6]),
+            ("{$X for $X in x}", &[]),
+            ("($X for $X in x)", &[5]),
+            ("{$K: 1 for $K in x}", &[4]),
+            ("foo($X for $X in x)", &[3, 6]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "try:\n    g()\nexcept A as e:\n    h()\ntry:\n    g()\nexcept:\n    h()\ntry:\n    g()\nexcept (A, B) as e:\n    h()\n",
+        &[("try:\n    ...\nexcept ...:\n    ...", &[1, 5, 9])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "match v:\n    case x if x > 0:\n        g()\nmatch v:\n    case x:\n        g()\nmatch v:\n    case 1 if a:\n        g()\n",
+        &[
+            ("match $V:\n    case x:\n        ...", &[1, 4]),
+            ("match $V:\n    case x if x > 0:\n        ...", &[1, 4]),
+            ("match $V:\n    case $P:\n        ...", &[1, 4, 7]),
+            ("match $V:\n    case $P if $C:\n        ...", &[1, 4, 7]),
+            ("match $V:\n    case 1:\n        ...", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x=1: 1\nb = lambda x, y=1: 1\n",
+        &[("lambda x: ...", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "a = lambda x=1: 1\nb = lambda x, y=1: 1\nc = lambda *, x: 1\n",
+        &[("lambda $X: ...", &[1])],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def a(x):\n    pass\ndef b(*, x):\n    pass\ndef c(x, /):\n    pass\n",
+        &[("def $F($X):\n    ...", &[1])],
+    );
+    assert_lines(
+        LanguageId::Python,
+        "patterns:\n- pattern: $S\n- pattern-inside: \"if a:\\n    ...\\n\"",
+        "x = 1\nfoo()\nreturn_ = 2\nif a:\n    b\npass\n",
+        &[4, 5],
+    );
+    assert_lines(
+        LanguageId::Python,
+        "patterns:\n- pattern-inside: \"if b:\\n    ...\\n\"\n- pattern: $F()",
+        "if a:\n    g()\nelif b:\n    h()\nelse:\n    k()\nif a:\n    g()\nelif b:\n    h()\nelif c:\n    i()\n",
+        &[4, 6, 10, 12],
+    );
 }

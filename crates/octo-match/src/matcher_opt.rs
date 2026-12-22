@@ -6,14 +6,15 @@ use crate::compiled_plan::{
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
-    Gap, Shape, Step, align, align_go_grouped, bound_node, content_binding, content_bindings_equal,
-    is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
-    metavariable_target, statement_alternatives, string_content_matches,
+    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
+    has_statement_gap, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
+    match_span, metavariable_target, statement_alternatives, string_content_matches,
+    wildcard_container_matches,
 };
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
-    IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch, RuleId, RuleMode,
-    literal_equal,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
+    IncompleteCode, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, RawSpecMatch,
+    RuleId, RuleMode, literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
@@ -285,6 +286,14 @@ impl FileIndex {
                 && is_matchable
                 && kidx < AST_KIND_COUNT
                 && let Some(b) = plan.kind_buckets[kidx]
+            {
+                by_kind[b as usize].push(id);
+            }
+            // An `elif` is also a candidate for `if` rules.
+            if needs_kinds
+                && ast.language == LanguageId::Python
+                && node.detail == AstNodeDetail::Clause(ClauseKind::Elif)
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::If)]
             {
                 by_kind[b as usize].push(id);
             }
@@ -681,7 +690,7 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         hits: &mut Vec<CachedPatternHit>,
     ) {
-        let src_span = self.ast.node(src_id).span;
+        let src_span = match_span(&pat.ast, pat_target, self.ast, src_id);
         let mark = self.scratch.mark();
         let first = hits.len();
         self.match_node(pat, pat_target, src_id, &mut |this| {
@@ -914,7 +923,7 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         cont: &mut dyn FnMut(&mut Self),
     ) {
-        if let Some(shape) = align_go_grouped(&pat.ast, pat_id, self.ast, src_id) {
+        if let Some(shape) = align_loose(&pat.ast, pat_id, self.ast, src_id) {
             if let Shape::Steps(steps) = shape {
                 self.run_steps(pat, &steps, cont);
             }
@@ -959,7 +968,7 @@ impl<'a> OptRuleMatcher<'a> {
                         self.bind_slot(slot, bind_target, cont);
                     }
                 }
-                HoleKind::Ellipsis => {
+                HoleKind::Ellipsis | HoleKind::StatementEllipsis => {
                     cont(self);
                 }
                 HoleKind::StringContent => {
@@ -972,9 +981,7 @@ impl<'a> OptRuleMatcher<'a> {
                     }
                     self.bind_slot(slot, content_binding(src_id), cont);
                 }
-                HoleKind::StatementEllipsis
-                | HoleKind::ParameterEllipsis
-                | HoleKind::ArgumentEllipsis => {}
+                HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis => {}
             }
             return;
         }
@@ -984,7 +991,7 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
-        if is_braces_wildcard(&pat.ast, pat_id, self.ast, src_id) {
+        if wildcard_container_matches(&pat.ast, pat_id, self.ast, src_id) {
             cont(self);
             return;
         }
@@ -1039,7 +1046,7 @@ impl<'a> OptRuleMatcher<'a> {
                     sk,
                     0,
                     None,
-                    true,
+                    !has_statement_gap(&pat.ast, pat_id),
                     &mut stmt_memo,
                     &mut |this, _end_byte| {
                         cont(this);
@@ -1099,7 +1106,7 @@ impl<'a> OptRuleMatcher<'a> {
                     std::slice::from_ref(statement),
                     0,
                     None,
-                    true,
+                    !has_statement_gap(&pat.ast, *block),
                     &mut stmt_memo,
                     &mut |this, _end_byte| next(this),
                 );

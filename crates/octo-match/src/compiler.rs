@@ -4,7 +4,7 @@ use crate::semantics::{
 };
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
-    AstNodeKind, ByteSpan, DirectCallPatternSpec, ExactnessDefaults, HoleKind,
+    AstNodeId, AstNodeKind, ByteSpan, DirectCallPatternSpec, ExactnessDefaults, HoleKind,
     IndirectArgConstraint, IndirectSinkHint, LanguageId, ParsedPattern, PatternHoleKind,
     PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity,
     TaintClauseKind,
@@ -1464,6 +1464,39 @@ fn compile_conjunction(
     ))
 }
 
+/// Text that parses into a tree no code can match, with the name of the form.
+fn unmatchable_form(pattern: &ParsedPattern) -> Option<&'static str> {
+    let ast = &pattern.ast;
+    let is_ellipsis = |id: AstNodeId| {
+        matches!(
+            ast.node(id).kind,
+            AstNodeKind::Hole {
+                kind: HoleKind::Ellipsis
+                    | HoleKind::StatementEllipsis
+                    | HoleKind::ParameterEllipsis
+                    | HoleKind::ArgumentEllipsis,
+                ..
+            }
+        )
+    };
+    let parent_of = |id: AstNodeId| ast.node(id).parent.map(|p| (p, ast.node(p).kind));
+    (0..ast.nodes.len() as u32)
+        .map(AstNodeId)
+        .filter(|&id| is_ellipsis(id) && ast.language == LanguageId::Python)
+        .find_map(|id| {
+            let (parent, kind) = parent_of(id)?;
+            // The hole stands among a lambda's parameters, not in its body.
+            if kind == AstNodeKind::Lambda && !ast.node_text(parent).starts_with("lambda") {
+                return Some("`...` as a lambda's parameters");
+            }
+            // `case ...:`
+            let case_pattern = matches!(kind, AstNodeKind::Opaque(_))
+                || (kind == AstNodeKind::Import
+                    && parent_of(parent).is_some_and(|(_, k)| matches!(k, AstNodeKind::Opaque(_))));
+            (case_pattern && ast.child_ids(parent).len() == 1).then_some("`case ...`")
+        })
+}
+
 fn compile_pattern_scalar(
     value_node: &MarkedYaml<'_>,
     ctx: &mut CompileCtx<'_, '_>,
@@ -1493,6 +1526,17 @@ fn compile_pattern_scalar(
                         ctx.index.location_in_scalar(value_node.span, raw, span),
                         Some(literal.to_string()),
                         "regex string patterns (`\"=~/.../\"`) are not supported in this profile",
+                    );
+                    return None;
+                }
+                if let Some(form) = unmatchable_form(&parsed) {
+                    let end = raw.trim_end().len() as u32;
+                    ctx.push_error(
+                        RuleConfigErrorCode::PatternParse,
+                        ctx.index
+                            .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
+                        Some(raw.trim_end().to_string()),
+                        format!("{form} is not a {lang} pattern"),
                     );
                     return None;
                 }

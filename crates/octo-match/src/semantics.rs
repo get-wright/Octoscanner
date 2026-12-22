@@ -261,20 +261,57 @@ fn ordered<'a>(pattern: &'a [AstNodeId], source: &'a [AstNodeId], gap: Gap) -> S
     }
 }
 
-/// Whether `{...}`, which stands for any set or dict, can match the source node.
-pub(crate) fn is_braces_wildcard(
+/// The opening bracket of a Python display or comprehension. A generator written as a call's
+/// only argument without parentheses of its own counts as a list.
+pub(crate) fn comprehension_bracket(ast: &NormalizedAst, id: AstNodeId) -> Option<char> {
+    let node = ast.node(id);
+    if ast.language != LanguageId::Python
+        || node.kind != AstNodeKind::Comprehension
+        || node.detail != AstNodeDetail::None
+    {
+        return None;
+    }
+    let first = ast.node_text(id).chars().next()?;
+    let in_call = node
+        .parent
+        .is_some_and(|p| ast.node(p).kind == AstNodeKind::Call);
+    let before = ast.slice(ByteSpan::new(0, node.span.start)).trim_end();
+    Some(
+        if first == '(' && in_call && !before.ends_with(['(', ',']) {
+            '['
+        } else {
+            first
+        },
+    )
+}
+
+/// Whether the rule is `[...]` or `{...}`, which also stand for comprehensions.
+pub(crate) fn is_container_wildcard(pattern: &NormalizedAst, id: AstNodeId) -> bool {
+    pattern.language == LanguageId::Python
+        && matches!(
+            pattern.node(id).detail,
+            AstNodeDetail::Container(ContainerKind::Set | ContainerKind::List)
+        )
+        && matches!(pattern.child_ids(id), [only] if is_gap(pattern, *only, Gap::Elements))
+}
+
+/// Whether `[...]` or `{...}` matches a source node of another kind: `{...}` also stands for
+/// any dict and for a set or dict comprehension, `[...]` for a list comprehension.
+pub(crate) fn wildcard_container_matches(
     pattern: &NormalizedAst,
     pat_id: AstNodeId,
     source: &NormalizedAst,
     src_id: AstNodeId,
 ) -> bool {
-    pattern.language == LanguageId::Python
-        && pattern.node(pat_id).detail == AstNodeDetail::Container(ContainerKind::Set)
-        && source.node(src_id).detail == AstNodeDetail::Container(ContainerKind::Dict)
-        && pattern
-            .child_ids(pat_id)
-            .iter()
-            .all(|&c| is_gap(pattern, c, Gap::Elements))
+    if !is_container_wildcard(pattern, pat_id) {
+        return false;
+    }
+    let bracket = comprehension_bracket(source, src_id);
+    if detail_is(pattern, pat_id, ContainerKind::Set) {
+        bracket == Some('{') || detail_is(source, src_id, ContainerKind::Dict)
+    } else {
+        bracket == Some('[')
+    }
 }
 
 pub(crate) fn align<'a>(
@@ -332,6 +369,57 @@ pub(crate) fn align<'a>(
             LanguageId::Go => align_go_function(pattern, pk, source, sk),
             LanguageId::C | LanguageId::Cpp => align_c_function(pattern, pk, source, sk),
         },
+        // A lambda's parameter list is lowered as a `Lambda` too, and is not one.
+        AstNodeKind::Lambda
+            if pattern.language == LanguageId::Python
+                && is_lambda_itself(pattern, pat_id) != is_lambda_itself(source, src_id) =>
+        {
+            Shape::Mismatch
+        }
+        AstNodeKind::Try if pattern.language == LanguageId::Python => {
+            align_python_try(pattern, pk, source, sk)
+        }
+        AstNodeKind::Except if pattern.language == LanguageId::Python => {
+            align_python_except(pattern, pk, source, sk)
+        }
+        AstNodeKind::With if pattern.language == LanguageId::Python => {
+            align_python_with(pattern, pk, source, sk)
+        }
+        AstNodeKind::Opaque(_) if pattern.language == LanguageId::Python => {
+            align_python_match(pattern, pat_id, source, src_id)
+        }
+        // A rule without `else` accepts a loop that has one.
+        AstNodeKind::Loop
+            if pattern.language == LanguageId::Python
+                && !pk.iter().any(|&c| is_else(pattern, c)) =>
+        {
+            let kept = sk.len() - usize::from(sk.last().is_some_and(|&c| is_else(source, c)));
+            pairwise(pk, &sk[..kept])
+        }
+        // `$X = v` also matches `x: T = v`, but not the bare annotation `x: T`.
+        AstNodeKind::Assign if pattern.language == LanguageId::Python && pk.len() == 2 => {
+            let annotation = |ast: &NormalizedAst, id| detail_is(ast, id, ContainerKind::Other);
+            match *sk {
+                [target, _, value] if !annotation(pattern, pk[1]) => {
+                    Shape::Steps(vec![Step::Node(pk[0], target), Step::Node(pk[1], value)])
+                }
+                [_, written] if !annotation(pattern, pk[1]) && annotation(source, written) => {
+                    Shape::Mismatch
+                }
+                _ => Shape::Exact,
+            }
+        }
+        // `return ...` also matches a bare `return`.
+        AstNodeKind::Return
+            if sk.is_empty() && matches!(pk, [only] if is_gap(pattern, *only, Gap::Elements)) =>
+        {
+            Shape::Steps(Vec::new())
+        }
+        AstNodeKind::Comprehension
+            if comprehension_bracket(pattern, pat_id) != comprehension_bracket(source, src_id) =>
+        {
+            Shape::Mismatch
+        }
         AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
             if is_c_like(pattern.language) =>
         {
@@ -659,9 +747,18 @@ fn align_if<'a>(
     source: &'a NormalizedAst,
     sk: &'a [AstNodeId],
 ) -> Shape<'a> {
-    let (Some(rule), Some(code)) = (if_parts(pattern, pk), if_parts(source, sk)) else {
-        return Shape::Exact;
-    };
+    match (if_parts(pattern, pk), if_parts(source, sk)) {
+        (Some(rule), Some(code)) => align_if_parts(pattern, rule, source, code),
+        _ => Shape::Exact,
+    }
+}
+
+fn align_if_parts<'a>(
+    pattern: &'a NormalizedAst,
+    rule: IfParts<'a>,
+    source: &'a NormalizedAst,
+    code: IfParts<'a>,
+) -> Shape<'a> {
     let mut steps = vec![Step::Node(rule.condition, code.condition)];
     if !rule.init.is_empty() {
         let Shape::Steps(init) = pairwise(rule.init, code.init) else {
@@ -694,6 +791,14 @@ fn align_if<'a>(
         steps.extend(otherwise);
     }
     Shape::Steps(steps)
+}
+
+/// Whether a rule block has a `...`, which leaves its end open.
+pub(crate) fn has_statement_gap(pattern: &NormalizedAst, block: AstNodeId) -> bool {
+    pattern
+        .child_ids(block)
+        .iter()
+        .any(|&s| is_statement_gap(pattern, s))
 }
 
 pub(crate) fn is_statement_gap(pattern: &NormalizedAst, id: AstNodeId) -> bool {
@@ -781,16 +886,30 @@ fn go_parameters(ast: &NormalizedAst, list: AstNodeId) -> Vec<AstNodeId> {
     out
 }
 
-/// Compares two Go parameters when either of them shares its type with other names.
-pub(crate) fn align_go_grouped<'a>(
+/// Comparisons between nodes whose kinds or shapes need not agree, made before kinds are
+/// compared and before expression statements are unwrapped.
+pub(crate) fn align_loose<'a>(
     pattern: &'a NormalizedAst,
     pat_id: AstNodeId,
     source: &'a NormalizedAst,
     src_id: AstNodeId,
 ) -> Option<Shape<'a>> {
-    if pattern.language != LanguageId::Go {
-        return None;
+    match pattern.language {
+        LanguageId::Go => align_go_grouped(pattern, pat_id, source, src_id),
+        LanguageId::Python => align_python_parameter(pattern, pat_id, source, src_id)
+            .or_else(|| align_decorator(pattern, pat_id, source, src_id))
+            .or_else(|| align_elif(pattern, pat_id, source, src_id)),
+        LanguageId::C | LanguageId::Cpp => None,
     }
+}
+
+/// Compares two Go parameters when either of them shares its type with other names.
+fn align_go_grouped<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
     let grouped = go_grouped_name(pattern, pat_id);
     let found = go_grouped_name(source, src_id);
     if grouped.is_none() && found.is_none() {
@@ -808,6 +927,175 @@ pub(crate) fn align_go_grouped<'a>(
         }
         None => Shape::Mismatch,
     })
+}
+
+/// An entry of a Python `def` or `lambda` parameter list.
+struct PythonParameter {
+    /// `""`, `"*"` or `"**"`.
+    splat: &'static str,
+    name: AstNodeId,
+    annotation: Option<AstNodeId>,
+    default: Option<AstNodeId>,
+}
+
+/// `None` for the separators `*` and `/`.
+fn python_parameter(ast: &NormalizedAst, id: AstNodeId) -> Option<PythonParameter> {
+    let children = ast.child_ids(id);
+    let plain = |splat, name| PythonParameter {
+        splat,
+        name,
+        annotation: None,
+        default: None,
+    };
+    if ast.node(id).kind != AstNodeKind::Parameter {
+        return Some(plain("", id));
+    }
+    let &first = children.first()?;
+    // A typed `*a: T` wraps the splat.
+    let mut out = if ast.node(first).kind == AstNodeKind::Parameter {
+        python_parameter(ast, first)?
+    } else {
+        let text = ast.node_text(id);
+        let splat = if text.starts_with("**") {
+            "**"
+        } else if text.starts_with('*') {
+            "*"
+        } else {
+            ""
+        };
+        plain(splat, first)
+    };
+    for &child in &children[1..] {
+        if detail_is(ast, child, ContainerKind::Other) {
+            out.annotation = Some(child);
+        } else {
+            out.default = Some(child);
+        }
+    }
+    Some(out)
+}
+
+fn is_lambda_itself(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node_text(id).starts_with("lambda")
+}
+
+/// Whether `id` is listed in the parameters of a `def` or a `lambda`.
+fn is_python_parameter(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).parent.is_some_and(|list| {
+        match ast.node(list).kind {
+            AstNodeKind::Parameters => true,
+            // A lambda's parameter list is lowered as a `Lambda` of its own.
+            AstNodeKind::Lambda => !is_lambda_itself(ast, list),
+            _ => false,
+        }
+    })
+}
+
+/// A rule parameter requires the annotation and default it writes and allows others, and its
+/// metavariable stands for the name.
+fn align_python_parameter<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
+    if !is_python_parameter(pattern, pat_id) || !is_python_parameter(source, src_id) {
+        return None;
+    }
+    let wanted = python_parameter(pattern, pat_id)?;
+    let Some(found) = python_parameter(source, src_id) else {
+        return Some(Shape::Mismatch);
+    };
+    if wanted.splat != found.splat {
+        return Some(Shape::Mismatch);
+    }
+    let mut steps = vec![Step::Name(wanted.name, found.name)];
+    for (wanted, found) in [
+        (wanted.annotation, found.annotation),
+        (wanted.default, found.default),
+    ] {
+        match (wanted, found) {
+            (Some(wanted), Some(found)) => steps.push(Step::Node(wanted, found)),
+            (Some(_), None) => return Some(Shape::Mismatch),
+            (None, _) => {}
+        }
+    }
+    Some(Shape::Steps(steps))
+}
+
+/// `@x` is `@x()`.
+fn align_decorator<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
+    if !is_decorator(pattern, pat_id) || !is_decorator(source, src_id) {
+        return None;
+    }
+    fn parts(ast: &NormalizedAst, decorator: AstNodeId) -> Option<(AstNodeId, &[AstNodeId])> {
+        let &expression = ast.child_ids(decorator).first()?;
+        match ast.node(expression).kind {
+            AstNodeKind::Call => {
+                let (&callee, args) = ast.child_ids(expression).split_first()?;
+                Some((callee, args))
+            }
+            _ => Some((expression, &[])),
+        }
+    }
+    let ((callee, args), (found, found_args)) = (parts(pattern, pat_id)?, parts(source, src_id)?);
+    let mut steps = vec![Step::Node(callee, found)];
+    align_arguments(pattern, args, found_args, &mut steps);
+    Some(Shape::Steps(steps))
+}
+
+pub(crate) fn is_decorator(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).detail == AstNodeDetail::Decorator
+}
+
+fn is_elif(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).detail == AstNodeDetail::Clause(ClauseKind::Elif)
+}
+
+/// An `elif` is matched as an `if` whose `else` part is the clauses after it.
+fn align_elif<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
+    if pattern.node(pat_id).kind != AstNodeKind::If || !is_elif(source, src_id) {
+        return None;
+    }
+    let siblings = source.child_ids(source.node(src_id).parent?);
+    let at = siblings.iter().position(|&c| c == src_id)?;
+    let &[condition, then] = source.child_ids(src_id) else {
+        return Some(Shape::Mismatch);
+    };
+    let code = IfParts {
+        init: &[],
+        condition,
+        then,
+        otherwise: &siblings[at + 1..],
+    };
+    let rule = if_parts(pattern, pattern.child_ids(pat_id))?;
+    Some(align_if_parts(pattern, rule, source, code))
+}
+
+/// The span reported for a match: an `if` found at an `elif` runs to the end of its chain.
+pub(crate) fn match_span(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    src_id: AstNodeId,
+) -> ByteSpan {
+    let node = source.node(src_id);
+    match node.parent {
+        Some(parent) if pattern.node(pat_id).kind == AstNodeKind::If && is_elif(source, src_id) => {
+            ByteSpan::new(node.span.start, source.node(parent).span.end)
+        }
+        _ => node.span,
+    }
 }
 
 /// A rule without a result accepts any. Without a receiver it also matches methods, whose
@@ -1312,6 +1600,205 @@ fn align_c_assign<'a>(
     }
 }
 
+fn is_else(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).detail == AstNodeDetail::Clause(ClauseKind::Else)
+}
+
+/// The rule's handlers are among the code's, in any order; `else` and `finally` must agree.
+/// A rule with only `finally` accepts any handlers.
+fn align_python_try<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    struct Parts {
+        handlers: Vec<AstNodeId>,
+        otherwise: Option<AstNodeId>,
+        finally: Option<AstNodeId>,
+    }
+    let parts = |ast: &NormalizedAst, children: &[AstNodeId]| Parts {
+        handlers: children
+            .iter()
+            .copied()
+            .filter(|&c| ast.node(c).kind == AstNodeKind::Except)
+            .collect(),
+        otherwise: children.iter().copied().find(|&c| is_else(ast, c)),
+        finally: children
+            .iter()
+            .copied()
+            .find(|&c| ast.node(c).kind == AstNodeKind::Finally),
+    };
+    let (Some(&body), Some(&found_body)) = (pk.first(), sk.first()) else {
+        return Shape::Exact;
+    };
+    let (rule, code) = (parts(pattern, pk), parts(source, sk));
+    let mut steps = vec![Step::Node(body, found_body)];
+    let only_finally =
+        rule.handlers.is_empty() && rule.otherwise.is_none() && rule.finally.is_some();
+    if only_finally {
+        if code.finally.is_none() {
+            return Shape::Mismatch;
+        }
+    } else {
+        if rule.otherwise.is_some() != code.otherwise.is_some()
+            || rule.finally.is_some() != code.finally.is_some()
+        {
+            return Shape::Mismatch;
+        }
+        steps.push(Step::List {
+            keyed: rule.handlers,
+            ordered: Cow::Owned(Vec::new()),
+            sources: Cow::Owned(code.handlers),
+            gap: Gap::Elements,
+            open: true,
+        });
+    }
+    for (wanted, found) in [
+        (rule.otherwise, code.otherwise),
+        (rule.finally, code.finally),
+    ] {
+        if let (Some(wanted), Some(found)) = (wanted, found) {
+            steps.push(Step::Node(wanted, found));
+        }
+    }
+    Shape::Steps(steps)
+}
+
+/// `except ...:` stands for any handler; a type written without `as` does not match one
+/// that names the exception.
+fn align_python_except<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    match (pk, sk) {
+        ([any, body], [.., found_body])
+            if matches!(pattern.node(*any).kind, AstNodeKind::Hole { .. })
+                && is_gap(pattern, *any, Gap::Elements) =>
+        {
+            Shape::Steps(vec![Step::Node(*body, *found_body)])
+        }
+        ([ty, _], [found, _])
+            if detail_is(source, *found, ContainerKind::AsPattern)
+                && !detail_is(pattern, *ty, ContainerKind::AsPattern) =>
+        {
+            Shape::Mismatch
+        }
+        _ => Shape::Exact,
+    }
+}
+
+/// The rule's items are a run of the statement's. `with a, b:` stands for `b` nested in `a`,
+/// so when items remain after the run the rule's body can only be `...`.
+fn align_python_with<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    let (&[clause, body], &[found_clause, found_body]) = (pk, sk) else {
+        return Shape::Exact;
+    };
+    let items = pattern.child_ids(clause);
+    let found = source.child_ids(found_clause);
+    let any_body = pattern
+        .child_ids(body)
+        .iter()
+        .all(|&s| is_statement_gap(pattern, s));
+    let Some(last_start) = found.len().checked_sub(items.len()) else {
+        return Shape::Mismatch;
+    };
+    Shape::Any(
+        (0..=last_start)
+            .filter(|&start| start == last_start || any_body)
+            .map(|start| {
+                let mut steps: Vec<Step> = items
+                    .iter()
+                    .zip(&found[start..])
+                    .map(|(&p, &s)| Step::Node(p, s))
+                    .collect();
+                if start == last_start {
+                    steps.push(Step::Node(body, found_body));
+                }
+                steps
+            })
+            .collect(),
+    )
+}
+
+/// `match` statements and their cases are lowered as unsupported constructs, told apart by
+/// their first word. The rule's cases are among the code's, in any order. As in Semgrep,
+/// guards are ignored.
+fn align_python_match<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    let (pk, sk) = (pattern.child_ids(pat_id), source.child_ids(src_id));
+    let is_match = |ast: &NormalizedAst, id| starts_with_keyword(ast.node_text(id), "match");
+    let is_case = |ast: &NormalizedAst, id| starts_with_keyword(ast.node_text(id), "case");
+    if pk.is_empty() && sk.is_empty() {
+        // Leaves such as `_` record only their text.
+        return if pattern.node_text(pat_id) == source.node_text(src_id) {
+            Shape::Exact
+        } else {
+            Shape::Mismatch
+        };
+    }
+    if is_match(pattern, pat_id) && is_match(source, src_id) {
+        let (&[subject, cases], &[found_subject, found_cases]) = (pk, sk) else {
+            return Shape::Exact;
+        };
+        return Shape::Steps(vec![
+            Step::Node(subject, found_subject),
+            Step::List {
+                keyed: pattern.child_ids(cases).to_vec(),
+                ordered: Cow::Owned(Vec::new()),
+                sources: Cow::Borrowed(source.child_ids(found_cases)),
+                gap: Gap::Elements,
+                open: true,
+            },
+        ]);
+    }
+    if !is_case(pattern, pat_id) || !is_case(source, src_id) {
+        return Shape::Exact;
+    }
+    let unguarded = |ast: &NormalizedAst, ids: &[AstNodeId]| -> Vec<AstNodeId> {
+        ids.iter()
+            .copied()
+            .filter(|&c| ast.node(c).kind != AstNodeKind::Comprehension)
+            .collect()
+    };
+    let (wanted, found) = (unguarded(pattern, pk), unguarded(source, sk));
+    if wanted.len() != found.len() {
+        return Shape::Mismatch;
+    }
+    Shape::Steps(
+        wanted
+            .iter()
+            .zip(&found)
+            .map(|(&p, &s)| match case_capture(pattern, p) {
+                Some(hole) => Step::Node(hole, s),
+                None => Step::Node(p, s),
+            })
+            .collect(),
+    )
+}
+
+/// The metavariable of a case pattern that is nothing else.
+pub(crate) fn case_capture(pattern: &NormalizedAst, mut id: AstNodeId) -> Option<AstNodeId> {
+    loop {
+        match (pattern.node(id).kind, pattern.child_ids(id)) {
+            (AstNodeKind::Hole { .. }, _) => return Some(id),
+            (AstNodeKind::Opaque(_) | AstNodeKind::Import, [only]) => id = *only,
+            _ => return None,
+        }
+    }
+}
+
 fn pairwise<'a>(pk: &[AstNodeId], sk: &[AstNodeId]) -> Shape<'a> {
     if pk.len() != sk.len() {
         return Shape::Mismatch;
@@ -1475,6 +1962,13 @@ pub(crate) fn statement_alternatives(
         out.extend(statement_alternatives(pattern, pat_stmt, source, inner));
     }
     match (node.kind, pattern.child_ids(pat_stmt)) {
+        // A lone `$S` stands for any statement.
+        (AstNodeKind::ExprStmt, [wanted])
+            if is_metavariable_hole(pattern, *wanted)
+                && source.node(src_stmt).kind != AstNodeKind::ExprStmt =>
+        {
+            out.push((*wanted, src_stmt));
+        }
         (AstNodeKind::ExprStmt, [wanted])
             if !matches!(pattern.node(*wanted).kind, AstNodeKind::Hole { .. }) =>
         {

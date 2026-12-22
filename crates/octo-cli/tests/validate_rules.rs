@@ -307,3 +307,28 @@ fn rejects_string_and_code_uses_that_can_bind_together() {
         assert_eq!(errors[0].span_text.as_deref(), Some("$X"));
     }
 }
+
+/// Checks that each pattern is rejected at compile time with the given code, naming the rule.
+fn assert_rejected(language: &str, code: octo_core::RuleConfigErrorCode, patterns: &[&str]) {
+    for pattern in patterns {
+        let indented = pattern.replace('\n', "\n      ");
+        let error = compile_pattern(language, &indented).expect_err(pattern);
+        assert_eq!(error.code, code, "{language}: {pattern}");
+        assert_eq!(error.rule_id.as_deref(), Some("r"), "{language}: {pattern}");
+        assert!(error.location.line >= 7, "{language}: {pattern}");
+        assert!(
+            !error.location.byte_span.is_empty(),
+            "{language}: {pattern}"
+        );
+    }
+}
+
+#[test]
+fn rejects_python_forms_that_have_no_meaning() {
+    // Semgrep cannot parse these either.
+    assert_rejected(
+        "python",
+        octo_core::RuleConfigErrorCode::PatternParse,
+        &["lambda ...: ...", "match $X:\n    case ...:\n        ..."],
+    );
+}

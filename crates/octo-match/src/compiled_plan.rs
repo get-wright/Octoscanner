@@ -3,7 +3,8 @@ use crate::compiler::{
     collect_raw_indirect_sink_hints,
 };
 use crate::semantics::{
-    Gap, content_wildcard, declarator_layer, is_async, is_from_import, is_fstring_wildcard, is_gap,
+    Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, is_async,
+    is_container_wildcard, is_decorator, is_from_import, is_fstring_wildcard, is_gap,
     is_new_expression, is_prototype,
 };
 use octo_core::{
@@ -654,6 +655,34 @@ impl PlanBuilder {
         {
             return;
         }
+        // Guards of a `case` are ignored.
+        if pat.language == LanguageId::Python
+            && node.kind == AstNodeKind::Comprehension
+            && node
+                .parent
+                .is_some_and(|p| matches!(pat.ast.node(p).kind, AstNodeKind::Opaque(_)))
+        {
+            return;
+        }
+        // `case $P` binds a pattern of any form.
+        if matches!(node.kind, AstNodeKind::Opaque(_)) && case_capture(&pat.ast, node_id).is_some()
+        {
+            return;
+        }
+        // `[...]` and `{...}` also stand for comprehensions and dicts.
+        if is_container_wildcard(&pat.ast, node_id) {
+            return;
+        }
+        // `@x()` and `@x(...)` also match a bare `@x`, which is not a call.
+        if is_decorator(&pat.ast, node_id)
+            && let [call] = pat.ast.child_ids(node_id)
+            && pat.ast.node(*call).kind == AstNodeKind::Call
+            && let [callee, args @ ..] = pat.ast.child_ids(*call)
+            && args.iter().all(|&a| is_gap(&pat.ast, a, Gap::Arguments))
+        {
+            self.collect_mandatory(pat, *callee, required_kinds, req_tokens);
+            return;
+        }
         // A prototype also matches a class member, which is not a declaration node.
         if !matches!(node.kind, AstNodeKind::Module | AstNodeKind::ExprStmt)
             && !is_prototype(&pat.ast, node_id)
@@ -678,7 +707,7 @@ impl PlanBuilder {
             return DispatchSpec::AnyMatchable;
         }
 
-        if is_prototype(&pat.ast, target) {
+        if is_prototype(&pat.ast, target) || is_container_wildcard(&pat.ast, target) {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;
         }
@@ -992,6 +1021,7 @@ fn canonicalize_node(
             .or_else(|| is_async(&pat.ast, node_id).then(|| "async".to_string()))
             .or_else(|| is_new_expression(&pat.ast, node_id).then(|| "new".to_string()))
             .or_else(|| declarator_layer(&pat.ast, node_id).map(str::to_string))
+            .or_else(|| comprehension_bracket(&pat.ast, node_id).map(String::from))
     };
 
     let cid = cnodes.len() as u32;
