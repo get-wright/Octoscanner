@@ -1355,10 +1355,14 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             return ExitCode::SUCCESS;
         }
 
-        let initial_events = os_adapter.wait_raw(Duration::from_millis(200));
+        let mut initial_events = os_adapter.wait_raw(Duration::from_millis(200));
         if cancel.load(Ordering::Relaxed) {
             eprintln!("cancelled: watch interrupted by signal");
             return ExitCode::from(130);
+        }
+        if initial_events.is_empty() {
+            // A move out of the watched tree reports only `from`; nothing else wakes us.
+            initial_events = os_adapter.flush_raw();
         }
         if initial_events.is_empty() {
             continue;

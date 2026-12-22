@@ -423,8 +423,17 @@ mod linux_inotify {
         root_dirs: BTreeSet<PathBuf>,
         /// Roots watched recursively (file roots only watch their parent directory).
         tree_roots: Vec<PathBuf>,
-        pending_moves: FxHashMap<u32, (PathBuf, bool)>,
+        pending_moves: FxHashMap<u32, PendingMove>,
         fallback_needed: bool,
+    }
+
+    /// A `IN_MOVED_FROM` still waiting for its `IN_MOVED_TO`.
+    struct PendingMove {
+        path: PathBuf,
+        is_dir: bool,
+        /// Watches of a moved directory tree, as `(wd, path relative to the moved directory)`.
+        /// A rename keeps them valid; a move out of the watched tree drops them.
+        watches: Vec<(libc::c_int, PathBuf)>,
     }
 
     impl InotifyWatcher {
@@ -610,9 +619,7 @@ mod linux_inotify {
             }
 
             if (mask & libc::IN_IGNORED) != 0 {
-                if let Some(old_path) = self.wd_to_path.remove(&ev.wd) {
-                    self.path_to_wd.remove(&old_path);
-                }
+                self.forget_watch(ev.wd);
                 return;
             }
 
@@ -628,17 +635,38 @@ mod linux_inotify {
             };
 
             if (mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)) != 0 {
-                self.wd_to_path.remove(&ev.wd);
-                self.path_to_wd.remove(&base_dir);
-                if self.root_dirs.contains(&base_dir) {
-                    out.push(RawWatchEvent::Overflow);
+                let is_root = self.root_dirs.contains(&base_dir);
+                // A directory moved below a watched parent keeps its watch: the parent's
+                // `IN_MOVED_FROM`/`IN_MOVED_TO` pair already updated or detached it.
+                let renamed_in_tree = (mask & libc::IN_DELETE_SELF) == 0
+                    && !is_root
+                    && base_dir
+                        .parent()
+                        .is_some_and(|p| self.path_to_wd.contains_key(p));
+                if !renamed_in_tree {
+                    self.forget_watch(ev.wd);
+                    if is_root {
+                        out.push(RawWatchEvent::Overflow);
+                    }
                 }
                 return;
             }
 
             if (mask & libc::IN_MOVED_FROM) != 0 {
                 if ev.cookie != 0 {
-                    self.pending_moves.insert(ev.cookie, (full_path, is_dir));
+                    let watches = if is_dir {
+                        self.detach_dir_watches(&full_path)
+                    } else {
+                        Vec::new()
+                    };
+                    self.pending_moves.insert(
+                        ev.cookie,
+                        PendingMove {
+                            path: full_path,
+                            is_dir,
+                            watches,
+                        },
+                    );
                 } else if !is_dir {
                     out.push(RawWatchEvent::Deleted(full_path));
                 }
@@ -647,15 +675,23 @@ mod linux_inotify {
 
             if (mask & libc::IN_MOVED_TO) != 0 {
                 if ev.cookie != 0
-                    && let Some((from, from_is_dir)) = self.pending_moves.remove(&ev.cookie)
+                    && let Some(moved) = self.pending_moves.remove(&ev.cookie)
                 {
-                    if from_is_dir || is_dir {
-                        self.rewrite_dir_watches(&from, &full_path);
+                    if moved.is_dir || is_dir {
+                        for (wd, suffix) in moved.watches {
+                            let path = if suffix.as_os_str().is_empty() {
+                                full_path.clone()
+                            } else {
+                                full_path.join(suffix)
+                            };
+                            self.wd_to_path.insert(wd, path.clone());
+                            self.path_to_wd.insert(path, wd);
+                        }
                         self.handle_new_dir(&full_path, out);
                         out.push(RawWatchEvent::Overflow);
                     } else {
                         out.push(RawWatchEvent::Renamed {
-                            from,
+                            from: moved.path,
                             to: full_path,
                         });
                     }
@@ -710,25 +746,25 @@ mod linux_inotify {
             }
         }
 
-        fn rewrite_dir_watches(&mut self, from: &Path, to: &Path) {
-            let updates: Vec<(libc::c_int, PathBuf, PathBuf)> = self
+        fn forget_watch(&mut self, wd: libc::c_int) {
+            if let Some(path) = self.wd_to_path.remove(&wd)
+                && self.path_to_wd.get(&path) == Some(&wd)
+            {
+                self.path_to_wd.remove(&path);
+            }
+        }
+
+        /// Unmaps the watches of `dir` and everything below it without removing them.
+        fn detach_dir_watches(&mut self, dir: &Path) -> Vec<(libc::c_int, PathBuf)> {
+            let moved: Vec<(libc::c_int, PathBuf)> = self
                 .wd_to_path
                 .iter()
-                .filter_map(|(&wd, path)| {
-                    let suffix = path.strip_prefix(from).ok()?;
-                    let new_path = if suffix.as_os_str().is_empty() {
-                        to.to_path_buf()
-                    } else {
-                        to.join(suffix)
-                    };
-                    Some((wd, path.clone(), new_path))
-                })
+                .filter_map(|(&wd, path)| Some((wd, path.strip_prefix(dir).ok()?.to_path_buf())))
                 .collect();
-            for (wd, old_path, new_path) in updates {
-                self.path_to_wd.remove(&old_path);
-                self.wd_to_path.insert(wd, new_path.clone());
-                self.path_to_wd.insert(new_path, wd);
+            for &(wd, _) in &moved {
+                self.forget_watch(wd);
             }
+            moved
         }
 
         fn remove_dir_watches_under(&mut self, dir: &Path) {
@@ -792,14 +828,17 @@ mod linux_inotify {
 
         fn flush_pending(&mut self) -> Vec<RawWatchEvent> {
             let mut out = Vec::new();
-            let pending: Vec<(PathBuf, bool)> =
-                self.pending_moves.drain().map(|(_, v)| v).collect();
-            for (path, is_dir) in pending {
-                if is_dir {
-                    self.remove_dir_watches_under(&path);
+            let pending: Vec<PendingMove> = self.pending_moves.drain().map(|(_, v)| v).collect();
+            for moved in pending {
+                if moved.is_dir {
+                    for (wd, _) in moved.watches {
+                        unsafe {
+                            libc::inotify_rm_watch(self.fd, wd);
+                        }
+                    }
                     out.push(RawWatchEvent::Overflow);
                 } else {
-                    out.push(RawWatchEvent::Deleted(path));
+                    out.push(RawWatchEvent::Deleted(moved.path));
                 }
             }
             out

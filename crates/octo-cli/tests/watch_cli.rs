@@ -1060,3 +1060,40 @@ fn watch_surfaces_discovery_error_instead_of_reporting_deletions() {
 fn polling_watch_surfaces_discovery_error_instead_of_reporting_deletions() {
     assert_discovery_error_is_not_a_deletion(&[("OCTOSCANNER_WATCH_POLL", "1")]);
 }
+
+#[test]
+fn watch_keeps_watching_a_renamed_directory_and_drops_one_moved_away() {
+    let dir = TempDir::new("dir_rename");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a/x.py", "eval(x)\n");
+    let src = dir.path().join("src");
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&initial), 1);
+
+    fs::rename(src.join("a"), src.join("b")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("renamed directory", &cold);
+    // Let the rename settle so the edit below is its own batch.
+    watch.drain(Duration::from_millis(600));
+
+    fs::write(src.join("b/x.py"), "eval(x)\neval(y)\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 2);
+    watch.expect("edit inside renamed directory", &cold);
+
+    // A directory created where the old one was is watched as well.
+    dir.write("src/a/y.py", "eval(z)\n");
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("reused directory name", &cold);
+    watch.drain(Duration::from_millis(600));
+
+    fs::rename(src.join("b"), dir.path().join("outside")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 1);
+    watch.expect("directory moved out", &cold);
+
+    // Edits under the moved directory are no longer part of the workspace.
+    watch.drain(Duration::from_millis(600));
+    fs::write(dir.path().join("outside/x.py"), "eval(q)\n").unwrap();
+    assert!(watch.drain(Duration::from_millis(600)).is_empty());
+}
