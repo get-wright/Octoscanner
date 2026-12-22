@@ -7,9 +7,9 @@ use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, is_fstring_wildcard, is_gap, is_placeholder, keywords_allow,
-    literal_nodes_match, match_span, metavariable_target, statement_alternatives,
-    string_content_matches, wildcard_container_matches,
+    has_statement_gap, identifiers_match, is_fstring_wildcard, is_gap, is_placeholder,
+    is_template_name, keywords_allow, literal_nodes_match, match_span, metavariable_target,
+    statement_alternatives, string_content_matches, template_base, wildcard_container_matches,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
@@ -212,6 +212,12 @@ impl FileIndex {
                 if let Some(tid) = plan.token_id(text) {
                     present_tokens.set(tid);
                 }
+                // `f<T>` is also an occurrence of `f`.
+                if is_template_name(ast, text)
+                    && let Some(tid) = plan.token_id(template_base(text))
+                {
+                    present_tokens.set(tid);
+                }
             }
 
             if needs_calls && is_call_node(kind) {
@@ -226,7 +232,7 @@ impl FileIndex {
                     match cnode.kind {
                         AstNodeKind::Identifier => {
                             if !plan.ident_callees.is_empty()
-                                && let Some(tok) = plan.token_id(ast.slice(cnode.span))
+                                && let Some(tok) = plan.token_id(callee_name(ast, cnode.span))
                                 && let Some(&bid) = plan.ident_callees.get(&tok)
                             {
                                 let b = bid.0 as usize;
@@ -244,7 +250,8 @@ impl FileIndex {
                             if ak.len() == 2 {
                                 let attr_node = ast.node(ak[1]);
                                 if attr_node.kind == AstNodeKind::Identifier
-                                    && let Some(attr_tok) = plan.token_id(ast.slice(attr_node.span))
+                                    && let Some(attr_tok) =
+                                        plan.token_id(callee_name(ast, attr_node.span))
                                 {
                                     if !plan.attr_callees.is_empty()
                                         && let Some(&bid) = plan.attr_callees.get(&attr_tok)
@@ -924,8 +931,15 @@ impl<'a> OptRuleMatcher<'a> {
         cont: &mut dyn FnMut(&mut Self),
     ) {
         if let Some(shape) = align_loose(&pat.ast, pat_id, self.ast, src_id) {
-            if let Shape::Steps(steps) = shape {
-                self.run_steps(pat, &steps, cont);
+            match shape {
+                Shape::Steps(steps) => self.run_steps(pat, &steps, cont),
+                Shape::Any(alternatives) => {
+                    for steps in alternatives {
+                        self.run_steps(pat, &steps, cont);
+                    }
+                }
+                // A loose comparison names its steps or fails.
+                Shape::Mismatch | Shape::Exact => {}
             }
             return;
         }
@@ -1011,7 +1025,7 @@ impl<'a> OptRuleMatcher<'a> {
 
         match pnode.kind {
             AstNodeKind::Identifier => {
-                if pat.ast.node_text(pat_id) == self.ast.node_text(src_id) {
+                if identifiers_match(&pat.ast, pat_id, self.ast, src_id) {
                     cont(self);
                 }
             }
@@ -1521,6 +1535,16 @@ impl<'a> OptRuleMatcher<'a> {
                 self.collect_descendant_blocks(child, out);
             }
         }
+    }
+}
+
+/// The name a call bucket is keyed by: `f` for a call of `f<T>`.
+fn callee_name(ast: &NormalizedAst, span: ByteSpan) -> &str {
+    let text = ast.slice(span);
+    if is_template_name(ast, text) {
+        template_base(text)
+    } else {
+        text
     }
 }
 

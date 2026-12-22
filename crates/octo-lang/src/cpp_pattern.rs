@@ -107,9 +107,16 @@ pub fn parse_cpp_pattern(source: &str) -> Result<ParsedPattern, PatternParseErro
 
     let rewritten_out = rewrite_cpp_pattern(source)?;
     let trimmed = source.trim_start();
+    // `[...](...) {}` also parses at the top level and as a statement without `;`, both times
+    // as something else than a lambda.
+    let lambda = trimmed.starts_with('[') && !trimmed.starts_with("[[");
     let prefer_top_level = looks_like_top_level_cpp(trimmed);
 
-    let attempt = if prefer_top_level {
+    let attempt = if lambda {
+        try_parse_wrapped(&rewritten_out, true)
+            .or_else(|| try_parse_wrapped(&rewritten_out, false))
+            .or_else(|| try_parse_top_level(&rewritten_out))
+    } else if prefer_top_level {
         try_parse_top_level(&rewritten_out)
             .or_else(|| try_parse_wrapped(&rewritten_out, false))
             .or_else(|| try_parse_wrapped(&rewritten_out, true))

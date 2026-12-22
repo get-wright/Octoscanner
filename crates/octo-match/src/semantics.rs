@@ -84,10 +84,11 @@ pub(crate) fn is_gap(pattern: &NormalizedAst, id: AstNodeId, gap: Gap) -> bool {
                 ..
             }
         ),
+        // A C or C++ list in front of no body records its `...` as an argument ellipsis.
         Gap::Parameters => matches!(
             node.kind,
             AstNodeKind::Hole {
-                kind: HoleKind::ParameterEllipsis,
+                kind: HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis,
                 ..
             }
         ),
@@ -382,6 +383,10 @@ pub(crate) fn align<'a>(
                 && is_lambda_itself(pattern, pat_id) != is_lambda_itself(source, src_id) =>
         {
             Shape::Mismatch
+        }
+        AstNodeKind::Loop if is_c_like(pattern.language) => align_c_loop(pattern, pk, source, sk),
+        AstNodeKind::Lambda if pattern.language == LanguageId::Cpp => {
+            align_cpp_lambda(pattern, pk, source, sk)
         }
         AstNodeKind::Loop if pattern.language == LanguageId::Go => {
             align_go_loop(pattern, pk, source, sk)
@@ -716,8 +721,86 @@ fn unqualified(ast: &NormalizedAst, ids: &[AstNodeId]) -> Vec<AstNodeId> {
                 && !text.starts_with("__attribute__")
                 && !text.starts_with("[[")
                 && !text.starts_with("noexcept")
+                // The signature compares a trailing return type.
+                && !text.starts_with("->")
         })
         .collect()
+}
+
+/// The prefix of the names that stand in for metavariables and `...` in rule text.
+const HOLE_PREFIX: &str = "__octo_hole_";
+
+/// Whether a C++ identifier with template arguments, which the lowering keeps as one leaf.
+pub(crate) fn is_template_name(ast: &NormalizedAst, text: &str) -> bool {
+    ast.language == LanguageId::Cpp && text.contains('<') && !text.starts_with("operator")
+}
+
+/// The name of `name<arguments>`.
+pub(crate) fn template_base(text: &str) -> &str {
+    text.split('<').next().unwrap_or(text).trim_end()
+}
+
+fn tokens(text: &str) -> Vec<&str> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let end = if is_word(first) {
+            rest.find(|c| !is_word(c)).unwrap_or(rest.len())
+        } else if rest.starts_with("::") {
+            2
+        } else {
+            first.len_utf8()
+        };
+        out.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    out
+}
+
+/// Whether `found` can be one template argument or name: brackets paired, no comma outside them.
+fn is_one_argument(found: &[&str]) -> bool {
+    let mut depth = 0usize;
+    for &token in found {
+        match token {
+            "<" | "(" | "[" => depth += 1,
+            ">" | ")" | "]" => match depth.checked_sub(1) {
+                Some(less) => depth = less,
+                None => return false,
+            },
+            "," if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn tokens_match(wanted: &[&str], found: &[&str]) -> bool {
+    match wanted.split_first() {
+        None => found.is_empty(),
+        Some((first, rest)) if first.starts_with(HOLE_PREFIX) => (1..=found.len())
+            .any(|end| is_one_argument(&found[..end]) && tokens_match(rest, &found[end..])),
+        Some((first, rest)) => found.first() == Some(first) && tokens_match(rest, &found[1..]),
+    }
+}
+
+/// Whether two identifiers are the same name. In C++ a rule name without template arguments
+/// matches any, and a metavariable among them stands for one of them.
+pub(crate) fn identifiers_match(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    src_id: AstNodeId,
+) -> bool {
+    let (wanted, found) = (pattern.node_text(pat_id), source.node_text(src_id));
+    if wanted == found {
+        return true;
+    }
+    if is_template_name(pattern, wanted) {
+        tokens_match(&tokens(wanted), &tokens(found))
+    } else {
+        is_template_name(source, found) && template_base(found) == wanted
+    }
 }
 
 fn is_metavariable_hole(pattern: &NormalizedAst, id: AstNodeId) -> bool {
@@ -929,8 +1012,159 @@ pub(crate) fn align_loose<'a>(
         LanguageId::Python => align_python_parameter(pattern, pat_id, source, src_id)
             .or_else(|| align_decorator(pattern, pat_id, source, src_id))
             .or_else(|| align_elif(pattern, pat_id, source, src_id)),
-        LanguageId::C | LanguageId::Cpp => None,
+        LanguageId::C | LanguageId::Cpp => align_member_prototype(pattern, pat_id, source, src_id),
     }
+}
+
+/// A prototype also matches a member function declared in a class, unless it is pure virtual.
+fn align_member_prototype<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
+    if !is_prototype(pattern, pat_id) || !detail_is(source, src_id, ContainerKind::StructField) {
+        return None;
+    }
+    let (_, declarators) = split_declaration(source, source.child_ids(src_id));
+    Some(
+        if declarators.len() == 1 && is_prototype_like(source, declarators[0]) {
+            align_c_declaration(pattern, pat_id, source, src_id)
+        } else {
+            Shape::Mismatch
+        },
+    )
+}
+
+fn is_prototype_like(ast: &NormalizedAst, declarator: AstNodeId) -> bool {
+    peel(ast, declarator)
+        .1
+        .is_some_and(|d| detail_is(ast, d, ContainerKind::DeclFn))
+}
+
+/// A lambda matches whatever it captures and whether or not it is `mutable`; its parameters
+/// and whether it writes a return type must agree.
+fn align_cpp_lambda<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &'a [AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &'a [AstNodeId],
+) -> Shape<'a> {
+    /// The parameter list, the return type and the body.
+    fn parts(
+        ast: &NormalizedAst,
+        children: &[AstNodeId],
+    ) -> Option<(Option<AstNodeId>, Option<AstNodeId>, AstNodeId)> {
+        let &body = children.last()?;
+        let declarator = children
+            .iter()
+            .copied()
+            .find(|&c| detail_is(ast, c, ContainerKind::DeclFn));
+        let parameters = declarator.and_then(|d| {
+            ast.child_ids(d)
+                .iter()
+                .copied()
+                .find(|&c| ast.node(c).kind == AstNodeKind::Parameters)
+        });
+        let result = declarator.and_then(|d| trailing_return(ast, d));
+        Some((parameters, result, body))
+    }
+    let (Some((parameters, result, body)), Some((found, found_result, found_body))) =
+        (parts(pattern, pk), parts(source, sk))
+    else {
+        return Shape::Exact;
+    };
+    let mut steps = match (result, found_result) {
+        (Some(wanted), Some(written)) => {
+            match match_type(
+                pattern,
+                &trailing_type(pattern, wanted),
+                source,
+                &trailing_type(source, written),
+                false,
+            ) {
+                Some(steps) => steps,
+                None => return Shape::Mismatch,
+            }
+        }
+        (None, None) => Vec::new(),
+        // `-> $T` also matches a lambda that leaves its return type to be deduced.
+        (Some(wanted), None)
+            if matches!(pattern.child_ids(wanted), [only]
+                if is_metavariable_hole(pattern, *only)) =>
+        {
+            Vec::new()
+        }
+        _ => return Shape::Mismatch,
+    };
+    steps.push(Step::List {
+        keyed: Vec::new(),
+        ordered: Cow::Borrowed(parameters.map_or(&[][..], |p| pattern.child_ids(p))),
+        sources: Cow::Borrowed(found.map_or(&[][..], |p| source.child_ids(p))),
+        gap: Gap::Parameters,
+        open: false,
+    });
+    steps.push(Step::Node(body, found_body));
+    Shape::Steps(steps)
+}
+
+/// Whether a `for` header is `declaration : range`.
+fn is_range_for(ast: &NormalizedAst, header: &[AstNodeId]) -> bool {
+    matches!(header, [.., declarator, range] if ast
+        .slice(ByteSpan::new(ast.node(*declarator).span.end, ast.node(*range).span.start))
+        .trim()
+        == ":")
+}
+
+/// A range `for` and a three-part one are different statements.
+fn align_c_loop<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &[AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &[AstNodeId],
+) -> Shape<'a> {
+    let (Some((&body, header)), Some((&found_body, found))) = (pk.split_last(), sk.split_last())
+    else {
+        return Shape::Exact;
+    };
+    if is_range_for(pattern, header) != is_range_for(source, found) {
+        return Shape::Mismatch;
+    }
+    if is_range_for(pattern, header) {
+        let (Some((&range, declaration)), Some((&found_range, found_declaration))) =
+            (header.split_last(), found.split_last())
+        else {
+            return Shape::Exact;
+        };
+        let (before, names) = split_declaration(pattern, declaration);
+        let (found_before, found_names) = split_declaration(source, found_declaration);
+        let Some(mut steps) = match_declarator(
+            pattern,
+            &before,
+            names.first().copied(),
+            source,
+            &found_before,
+            found_names.first().copied(),
+            false,
+        ) else {
+            return Shape::Mismatch;
+        };
+        steps.push(Step::Node(range, found_range));
+        steps.push(Step::Node(body, found_body));
+        return Shape::Steps(steps);
+    }
+    // A metavariable in place of a part does not stand for a declaration.
+    let declares = |(&p, &s): (&AstNodeId, &AstNodeId)| {
+        is_metavariable_hole(pattern, p)
+            && matches!(
+                source.node(s).kind,
+                AstNodeKind::Declaration | AstNodeKind::AmbiguousDeclOrCtor
+            )
+    };
+    if header.iter().zip(found).any(declares) {
+        return Shape::Mismatch;
+    }
+    Shape::Exact
 }
 
 /// Compares two Go parameters when either of them shares its type with other names.
@@ -1720,11 +1954,17 @@ fn match_declarator<'a>(
     }
     let (layers, name) = wanted.map_or((Vec::new(), None), |id| peel(pattern, id));
     let (code_layers, code_name) = found.map_or((Vec::new(), None), |id| peel(source, id));
+    let declared = |ast: &NormalizedAst, before, layers, name: Option<AstNodeId>| match name
+        .and_then(|name| trailing_return(ast, name))
+    {
+        Some(trailing) => trailing_type(ast, trailing),
+        None => declared_type(ast, before, layers),
+    };
     let mut steps = match_type(
         pattern,
-        &declared_type(pattern, before, layers),
+        &declared(pattern, before, layers, name),
         source,
-        &declared_type(source, code_before, code_layers),
+        &declared(source, code_before, code_layers, code_name),
         storage_too,
     )?;
     match (name, code_name) {

@@ -1527,6 +1527,70 @@ fn unmatchable_form(
         })
 }
 
+/// A metavariable among C++ template arguments stands for any one of them and binds nothing,
+/// so it cannot also be used elsewhere in the pattern.
+fn unbind_template_arguments(pattern: &mut ParsedPattern) -> Result<(), &'static str> {
+    if pattern.ast.language != LanguageId::Cpp {
+        return Ok(());
+    }
+    let ast = &pattern.ast;
+    let mut nodes: BTreeSet<u32> = BTreeSet::new();
+    for (index, node) in ast.nodes.iter().enumerate() {
+        match node.kind {
+            AstNodeKind::Hole { index, .. } => {
+                nodes.insert(index);
+            }
+            AstNodeKind::Identifier => {
+                let text = ast.node_text(AstNodeId(index as u32));
+                let Some((_, arguments)) = text.split_once('<') else {
+                    continue;
+                };
+                if arguments.contains("__octo_hole_")
+                    && (text.matches("__octo_hole_e").count() > 0
+                        || has_several_arguments(arguments))
+                {
+                    return Err(
+                        "only a single metavariable or concrete arguments are supported in a \
+                         template argument list",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut bound = BTreeSet::new();
+    let mut in_arguments = BTreeSet::new();
+    for (index, hole) in pattern.holes.iter().enumerate() {
+        if let PatternHoleKind::Metavariable { name } = &hole.kind {
+            if nodes.contains(&(index as u32)) {
+                bound.insert(name.clone());
+            } else {
+                in_arguments.insert(name.clone());
+            }
+        }
+    }
+    if in_arguments.intersection(&bound).next().is_some() {
+        return Err("a metavariable in a template argument cannot also be used elsewhere");
+    }
+    pattern
+        .bound_metavars
+        .retain(|name| !in_arguments.contains(name));
+    Ok(())
+}
+
+/// Whether `arguments>`, the text after a `<`, has a comma outside any nested brackets.
+fn has_several_arguments(arguments: &str) -> bool {
+    let mut depth = 0i32;
+    arguments.chars().any(|c| {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
+}
+
 fn compile_pattern_scalar(
     value_node: &MarkedYaml<'_>,
     ctx: &mut CompileCtx<'_, '_>,
@@ -1563,6 +1627,17 @@ fn compile_pattern_scalar(
                     let end = raw.trim_end().len() as u32;
                     ctx.push_error(
                         code,
+                        ctx.index
+                            .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
+                        Some(raw.trim_end().to_string()),
+                        message,
+                    );
+                    return None;
+                }
+                if let Err(message) = unbind_template_arguments(&mut parsed) {
+                    let end = raw.trim_end().len() as u32;
+                    ctx.push_error(
+                        RuleConfigErrorCode::UnsupportedOperator,
                         ctx.index
                             .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
                         Some(raw.trim_end().to_string()),

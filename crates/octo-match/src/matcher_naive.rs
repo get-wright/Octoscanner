@@ -2,8 +2,8 @@ use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, is_fstring_wildcard, is_gap, is_placeholder, keywords_allow,
-    literal_nodes_match, match_span, metavariable_target, statement_alternatives,
+    has_statement_gap, identifiers_match, is_fstring_wildcard, is_gap, is_placeholder,
+    keywords_allow, literal_nodes_match, match_span, metavariable_target, statement_alternatives,
     string_content_matches, wildcard_container_matches,
 };
 use octo_core::{
@@ -386,7 +386,11 @@ impl<'a> RuleMatcher<'a> {
         if let Some(shape) = align_loose(&pat.ast, pat_id, self.ast, src_id) {
             return match shape {
                 Shape::Steps(steps) => self.run_steps(pat, &steps, env),
-                _ => Vec::new(),
+                Shape::Any(alternatives) => alternatives
+                    .iter()
+                    .flat_map(|steps| self.run_steps(pat, steps, env))
+                    .collect(),
+                Shape::Mismatch | Shape::Exact => Vec::new(),
             };
         }
 
@@ -479,7 +483,7 @@ impl<'a> RuleMatcher<'a> {
 
         match pnode.kind {
             AstNodeKind::Identifier => {
-                if pat.ast.node_text(pat_id) == self.ast.node_text(src_id) {
+                if identifiers_match(&pat.ast, pat_id, self.ast, src_id) {
                     vec![env.clone()]
                 } else {
                     Vec::new()

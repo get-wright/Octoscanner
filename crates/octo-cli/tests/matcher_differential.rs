@@ -2062,3 +2062,250 @@ fn go_statement_forms_match_as_semgrep_does() {
         &[4, 5, 8, 9],
     );
 }
+
+#[test]
+fn c_and_cpp_statement_forms_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::C,
+        "int a(void);\nint *b(int x);\nstatic void c(char *s);\nint d(int x) { return x; }\nint e = 1;\nvoid f(void);\nextern int g(int);\n",
+        &[
+            ("$T $F(...);", &[1, 2, 3, 6, 7]),
+            ("int $F(...);", &[1, 7]),
+            ("void $F(...);", &[3, 6]),
+            ("$T *$F(...);", &[2]),
+            ("$T $F($P $X);", &[2, 3]),
+            ("int $F(int $X);", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "int a(void);\nint *b(int x);\nstatic void c(char *s);\nint d(int x) { return x; }\nint e = 1;\nvoid f(void);\nextern int g(int);\n",
+        &[
+            ("$T $F(...);", &[1, 2, 3, 6, 7]),
+            ("int $F(...);", &[1, 7]),
+            ("void $F(...);", &[3, 6]),
+            ("$T *$F(...);", &[2]),
+            ("$T $F($P $X);", &[2, 3]),
+            ("int $F(int $X);", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  char *a = malloc(1);\n  use(a);\n  free(a);\n}\nvoid g() {\n  char *b;\n  b = malloc(1);\n  free(b);\n}\nvoid h() {\n  char *c = malloc(1);\n  free(d);\n}\n",
+        &[
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 8]),
+            ("$T *$X = malloc(...);\n...\nfree($X);", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  char *a = malloc(1);\n  use(a);\n  free(a);\n}\nvoid g() {\n  char *b;\n  b = malloc(1);\n  free(b);\n}\nvoid h() {\n  char *c = malloc(1);\n  free(d);\n}\n",
+        &[
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 8]),
+            ("$T *$X = malloc(...);\n...\nfree($X);", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = static_cast<int>(x);\n  b = static_cast<char *>(y);\n  c = reinterpret_cast<int>(x);\n  d = dynamic_cast<D *>(x);\n  e = const_cast<int &>(x);\n  g = static_cast(x);\n  h = foo<int>(x);\n  i = (int)x;\n  j = int(x);\n}\n",
+        &[
+            ("static_cast<$T>($X)", &[2, 3]),
+            ("reinterpret_cast<$T>($X)", &[4]),
+            ("dynamic_cast<$T>($X)", &[5]),
+            ("const_cast<$T>($X)", &[6]),
+            ("static_cast<$T>(x)", &[2]),
+            ("foo<$T>($X)", &[8]),
+            ("foo<int>(x)", &[8]),
+            ("($T)$X", &[9]),
+            ("(int)$X", &[9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = std::make_unique<Foo>();\n  auto b = std::make_unique<Foo>(1, 2);\n  auto c = std::make_unique<Bar>(x);\n  auto d = std::make_shared<Foo>(x);\n  auto e = make_unique<Foo>(x);\n  std::make_unique<int[]>(n);\n}\n",
+        &[
+            ("std::make_unique<$T>(...)", &[2, 3, 4, 7]),
+            ("std::make_unique<Foo>(...)", &[2, 3]),
+            ("std::make_unique<$T>($X)", &[4, 7]),
+            ("std::make_shared<$T>(...)", &[5]),
+            ("make_unique<$T>(...)", &[6]),
+            ("$F<$T>(...)", &[6]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = [](int x) { return x; };\n  auto b = [&]() { g(); };\n  auto c = [=](int x, int y) { return x; };\n  run([this](auto v) { g(v); });\n  auto d = [x] { return x; };\n  auto e = [](int x) -> int { return x; };\n}\n",
+        &[
+            ("[...](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[&](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[=](...) { ... }", &[2, 3, 4, 5, 6]),
+            ("[...]($P $X) { ... }", &[2, 5]),
+            ("[...]() { ... }", &[3, 6]),
+            ("[] (int $X) { ... }", &[2]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "class A {\n  int a() {return 1;}\n  int b() const {return 1;}\n  auto c() -> int {return 1;}\n  auto d() const -> int {return 1;}\n  auto e() -> char * {return 0;}\n  auto f() {return 1;}\n  int g() noexcept {return 1;}\n};\n",
+        &[
+            ("$T $F(...) const { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("int $F(...) const { ... }", &[2, 3, 4, 5, 8]),
+            ("auto $F(...) -> $T { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("auto $F(...) -> int { ... }", &[2, 3, 4, 5, 8]),
+            ("$T $F(...) -> $R { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("auto $F(...) { ... }", &[7]),
+            ("$T $F(...) noexcept { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("$T $F(...) { ... }", &[2, 3, 4, 5, 6, 7, 8]),
+            ("$T $F(...) const;", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "class A {\n  int a() const;\n  virtual void b() = 0;\n  auto c() -> int;\n};\n",
+        &[
+            ("$T $F(...);", &[2, 4]),
+            ("$T $F(...) const;", &[2, 4]),
+            ("int $F(...);", &[2, 4]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  for (int i = 0; i < n; i++) { g(); }\n  for (i = 0; ; i++) { g(); }\n  for (;;) { g(); }\n  for (auto v : xs) { g(); }\n  while (x) { g(); }\n  do { g(); } while (x);\n}\n",
+        &[
+            ("for (...; ...; ...) { ... }", &[2]),
+            ("for ($A; $B; $C) { ... }", &[]),
+            ("for (;;) { ... }", &[4]),
+            ("for ($T $X : $C) { ... }", &[5]),
+            ("for (int $I = 0; ...; ...) { ... }", &[2]),
+            ("while ($C) { ... }", &[6]),
+            ("do { ... } while ($C);", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  if (a) { x = 1; }\n  if (b) { return; }\n  if (c) { g(); }\n  if (d) { int y; }\n  if (e) { for(;;){} }\n  if (h) { g(); k(); }\n}\n",
+        &[("if ($C) {\n  $S;\n}", &[2, 3, 4, 5, 6])],
+    );
+    assert_each(
+        LanguageId::C,
+        "int a() { return; }\nint b() { return 1; }\nvoid c(){ throw 1; }\n",
+        &[("return ...;", &[1, 2])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  if (c) {\n    g();\n    h();\n  }\n  if (c) {\n    h();\n    g();\n  }\n}\n",
+        &[
+            ("if (c) {\n  ...\n  g();\n}", &[2, 6]),
+            ("if (c) {\n  h();\n  ...\n}", &[6]),
+            ("if (c) {\n  g();\n}", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  if (a) { x = 1; }\n  if (b) { return; }\n  if (c) { g(); }\n  if (d) { int y; }\n  if (e) { for(;;){} }\n  if (h) { g(); k(); }\n}\n",
+        &[("if ($C) {\n  $S;\n}", &[2, 3, 4, 5, 6])],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "int a() { return; }\nint b() { return 1; }\nvoid c(){ throw 1; }\n",
+        &[("return ...;", &[1, 2])],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  if (c) {\n    g();\n    h();\n  }\n  if (c) {\n    h();\n    g();\n  }\n}\n",
+        &[
+            ("if (c) {\n  ...\n  g();\n}", &[2, 6]),
+            ("if (c) {\n  h();\n  ...\n}", &[6]),
+            ("if (c) {\n  g();\n}", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = static_cast<Foo>(x);\n  b = static_cast<char *>(y);\n  c = static_cast<int>(x);\n  d = static_cast<const char*>(p);\n  e = static_cast<Foo*>(p);\n  g = reinterpret_cast<Foo*>(p);\n  h = static_cast<ns::Bar<int>>(x);\n}\n",
+        &[
+            ("static_cast<$T>($X)", &[2, 3, 4, 5, 6, 8]),
+            ("static_cast<Foo>($X)", &[2]),
+            ("static_cast<$T *>($X)", &[3, 5, 6]),
+            ("static_cast<Foo *>($X)", &[6]),
+            ("static_cast<$T>(p)", &[5, 6]),
+            ("$F<$T>($X)", &[2, 3, 4, 5, 6, 7, 8]),
+            ("($T)$X", &[]),
+            ("static_cast<ns::Bar<$T>>($X)", &[8]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  a = foo<int>(x);\n  b = foo<char, 2>(x);\n  c = foo<Foo>(x);\n  d = foo(x);\n  e = o.foo<int>(x);\n  g = ns::foo<int>(x);\n  h = bar<int>(x);\n  std::vector<int> v;\n}\n",
+        &[
+            ("foo<int>($X)", &[2]),
+            ("foo<$T>($X)", &[2, 4]),
+            ("foo($X)", &[2, 3, 4, 5]),
+            ("foo(...)", &[2, 3, 4, 5]),
+            ("$O.foo<$T>($X)", &[6]),
+            ("ns::foo<$T>($X)", &[7]),
+            ("$NS::foo<int>($X)", &[7]),
+            ("std::vector<$T> $V;", &[9]),
+            ("std::vector<int> $V;", &[9]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = static_cast<char*>(y);\n  free(a);\n}\n",
+        &[("$X = static_cast<$T>($Y);\n...\nfree($X);", &[2])],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  auto a = [](int x) -> int { return x; };\n  auto b = [](int x) -> char * { return 0; };\n  auto c = [] { return 1; };\n  auto d = [](int x) mutable { return x; };\n}\n",
+        &[
+            ("[...](...) -> int { ... }", &[2]),
+            ("[...](...) -> $T { ... }", &[2, 3, 4, 5]),
+            ("[...](...) { ... }", &[4, 5]),
+            ("[...](int $X) -> int { ... }", &[2]),
+            ("[...](...) mutable { ... }", &[4, 5]),
+        ],
+    );
+    assert_each(
+        LanguageId::C,
+        "void f() {\n  for (int i = 0; i < n; i++) { g(); }\n  for (i = 0; i < n; i++) { g(); }\n  for (i = 0; ; i++) { g(); }\n  for (;;) { g(); }\n  for (auto v : xs) { g(); }\n  for (const auto &v : xs) { g(); }\n}\n",
+        &[
+            ("for (...; ...; ...) { ... }", &[2, 3]),
+            ("for ($A; $B; $C) { ... }", &[3]),
+            ("for ($I = 0; ...; ...) { ... }", &[3]),
+            ("for ($I = 0; $I < $N; $I++) { ... }", &[3]),
+            ("for (;;) { ... }", &[5]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  for (int i = 0; i < n; i++) { g(); }\n  for (i = 0; i < n; i++) { g(); }\n  for (i = 0; ; i++) { g(); }\n  for (;;) { g(); }\n  for (auto v : xs) { g(); }\n  for (const auto &v : xs) { g(); }\n}\n",
+        &[
+            ("for (...; ...; ...) { ... }", &[2, 3]),
+            ("for ($A; $B; $C) { ... }", &[3]),
+            ("for ($I = 0; ...; ...) { ... }", &[3]),
+            ("for ($I = 0; $I < $N; $I++) { ... }", &[3]),
+            ("for (;;) { ... }", &[5]),
+            ("for ($T $X : $C) { ... }", &[6, 7]),
+            ("for (auto $X : xs) { ... }", &[6]),
+        ],
+    );
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  char *a = malloc(1);\n  free(a);\n}\nvoid g() {\n  int a[2] = {0};\n  free(a);\n}\nvoid h() {\n  int **a = malloc(1);\n  free(a);\n}\nvoid i() {\n  char *a = malloc(1);\n  free(*a);\n}\nvoid j() {\n  char &r = x;\n  free(r);\n}\n",
+        &[
+            ("$X = $V;\n...\nfree($X);", &[2, 6, 10, 18]),
+            ("$X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("$X = malloc(...);", &[2, 10, 14]),
+            ("$X = $V;", &[2, 6, 10, 14, 18]),
+            ("$T $X = malloc(...);\n...\nfree($X);", &[2, 10]),
+            ("char *$X = malloc(...);\n...\nfree($X);", &[2]),
+            ("char $X = malloc(...);", &[]),
+        ],
+    );
+    assert_lines(
+        LanguageId::C,
+        "patterns:\n- pattern: $X = malloc(...)\n- focus-metavariable: $X",
+        "void f() {\n  char *\n    a = malloc(1);\n  int *b;\n  b =\n    malloc(2);\n}\n",
+        &[3, 5],
+    );
+}

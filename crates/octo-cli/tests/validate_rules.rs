@@ -343,3 +343,18 @@ fn rejects_forms_this_profile_cannot_match() {
     assert_rejected("c", code, &["...;", "{ ... }", ";"]);
     assert_rejected("cpp", code, &["{ ... }", ";"]);
 }
+
+#[test]
+fn rejects_template_argument_lists_that_cannot_be_matched() {
+    assert_rejected(
+        "cpp",
+        octo_core::RuleConfigErrorCode::UnsupportedOperator,
+        &[
+            "static_cast<...>($X)",
+            "foo<$T, $N>($X)",
+            "foo<char, $N>($X)",
+            // A template argument binds nothing, so `$T` could not be unified.
+            "$T $X = foo<$T>();",
+        ],
+    );
+}

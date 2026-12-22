@@ -5,7 +5,7 @@ use crate::compiler::{
 use crate::semantics::{
     Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, is_async,
     is_container_wildcard, is_decorator, is_from_import, is_fstring_wildcard, is_gap,
-    is_new_expression, is_prototype,
+    is_new_expression, is_prototype, is_template_name,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -655,6 +655,14 @@ impl PlanBuilder {
         {
             return;
         }
+        // A C++ lambda rule says nothing about captures, and an empty list accepts none.
+        if pat.language == LanguageId::Cpp && node.kind == AstNodeKind::Lambda {
+            *required_kinds |= ast_kind_bit(node.kind);
+            if let Some(&body) = pat.ast.child_ids(node_id).last() {
+                self.collect_mandatory(pat, body, required_kinds, req_tokens);
+            }
+            return;
+        }
         // A Go `K: V` also matches a composite element, which is not a label.
         if is_go_keyed_element(&pat.ast, node_id) {
             for &child in pat.ast.child_ids(node_id) {
@@ -700,8 +708,11 @@ impl PlanBuilder {
         }
         if node.kind == AstNodeKind::Identifier {
             let text = pat.ast.node_text(node_id);
-            let tid = self.intern_token(text);
-            req_tokens.insert(tid);
+            // Template arguments need not be written the same way in the code.
+            if !is_template_name(&pat.ast, text) {
+                let tid = self.intern_token(text);
+                req_tokens.insert(tid);
+            }
         }
         for &child in pat.ast.child_ids(node_id) {
             self.collect_mandatory(pat, child, required_kinds, req_tokens);
@@ -736,13 +747,19 @@ impl PlanBuilder {
         ) {
             let pk = pat.ast.child_ids(target);
             let bucket = match pk.first().map(|&id| (id, pat.ast.node(id).kind)) {
-                Some((callee_id, AstNodeKind::Identifier)) => {
+                // A template name in a rule is compared with its arguments.
+                Some((callee_id, AstNodeKind::Identifier))
+                    if !is_template_name(&pat.ast, pat.ast.node_text(callee_id)) =>
+                {
                     let tok = self.intern_token(pat.ast.node_text(callee_id));
                     self.intern_ident_callee(tok)
                 }
                 Some((callee_id, AstNodeKind::Attribute)) => {
                     let ak = pat.ast.child_ids(callee_id);
-                    if ak.len() == 2 && pat.ast.node(ak[1]).kind == AstNodeKind::Identifier {
+                    if ak.len() == 2
+                        && pat.ast.node(ak[1]).kind == AstNodeKind::Identifier
+                        && !is_template_name(&pat.ast, pat.ast.node_text(ak[1]))
+                    {
                         let attr_tok = self.intern_token(pat.ast.node_text(ak[1]));
                         if pat.ast.node(ak[0]).kind == AstNodeKind::Identifier {
                             let obj_tok = self.intern_token(pat.ast.node_text(ak[0]));
@@ -797,7 +814,9 @@ impl PlanBuilder {
         }
 
         let kind_bucket = self.intern_kind_bucket(node.kind);
-        let root_ident = if node.kind == AstNodeKind::Identifier {
+        let root_ident = if node.kind == AstNodeKind::Identifier
+            && !is_template_name(&pat.ast, pat.ast.node_text(target))
+        {
             Some(self.intern_token(pat.ast.node_text(target)))
         } else {
             None
