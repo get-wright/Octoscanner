@@ -2778,3 +2778,24 @@ fn a_go_declaration_pattern_matches_each_line_of_a_grouped_declaration() {
         ],
     );
 }
+
+#[test]
+fn a_repeated_metavariable_compares_what_is_written_between_the_parts() {
+    let src = "def f(a, n, b, i):\n    g(a[:n], a[n:])\n    g(a[:n], a[ : n])\n    g(f\"{i:02X}\", f\"{i:04X}\")\n    g(f\"{i:02X}\", f\"{i:02X}\")\n    g((yield from b), (yield b))\n    g((yield b), (yield b))\n    g(a[1:2:], a[1:2])\n    g(a[::n], a[:n])\n    g(f\"{i!r}\", f\"{i!s}\")\n    g(f\"{i=}\", f\"{i}\")\n    g(f\"a{i}\", f\"b{i}\")\n    g(f\"{i}\", F'{i}')\n    g([x for x in a], {x for x in a})\n    g((x for x in a), [x for x in a])\n";
+    assert_each(LanguageId::Python, src, &[("g($X, $X)", &[3, 5, 7, 8, 13])]);
+    let go = "package m\n\nfunc f(a []int, n int) {\n\tg(a[:n], a[n:])\n\tg(a[:n], a[:n])\n}\n";
+    assert_each(LanguageId::Go, go, &[("g($X, $X)", &[5])]);
+}
+
+#[test]
+fn a_statement_sequence_does_not_look_inside_a_loop_else() {
+    let src = "def f(l, m):\n    for a in l:\n        for b in m:\n            pass\n        else:\n            l.remove(a)\n    for a in l:\n        while m:\n            pass\n        else:\n            l.remove(a)\n    for a in l:\n        if m:\n            pass\n        else:\n            l.remove(a)\n    for a in l:\n        pass\n    else:\n        l.remove(a)\n";
+    assert_each(
+        LanguageId::Python,
+        src,
+        &[
+            ("for $E in $L:\n    ...\n    $L.remove(...)", &[12]),
+            ("for $E in $L:\n    ...\nelse:\n    $L.remove(...)", &[17]),
+        ],
+    );
+}

@@ -8,9 +8,9 @@ use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
     has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
-    is_placeholder, is_template_name, keywords_allow, literal_nodes_match, match_span,
-    metavariable_target, statement_alternatives, string_content_matches, template_base,
-    wildcard_container_matches,
+    is_loop_else, is_placeholder, is_template_name, keywords_allow, literal_nodes_match,
+    match_span, metavariable_target, statement_alternatives, string_content_matches, template_base,
+    wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
@@ -1535,6 +1535,9 @@ impl<'a> OptRuleMatcher<'a> {
             if !self.tick() {
                 return;
             }
+            if is_loop_else(self.ast, child) {
+                continue;
+            }
             if self.ast.node(child).kind == AstNodeKind::Block {
                 out.push(child);
             } else {
@@ -1695,6 +1698,14 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         | AstNodeKind::AugAssign
         | AstNodeKind::Attribute => {
             ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        }
+        AstNodeKind::Slice
+        | AstNodeKind::Yield
+        | AstNodeKind::Comprehension
+        | AstNodeKind::FormatString
+        | AstNodeKind::FormatInterpolation => {
+            written_around_children(ast, a) == written_around_children(ast, b)
+                && children_structurally_equal(ast, a, b)
         }
         _ => children_structurally_equal(ast, a, b),
     }

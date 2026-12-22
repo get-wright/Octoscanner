@@ -807,6 +807,50 @@ pub(crate) fn identifiers_match(
     }
 }
 
+/// A `...` does not look inside the `else` of a loop.
+pub(crate) fn is_loop_else(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let node = ast.node(id);
+    ast.language == LanguageId::Python
+        && node.detail == AstNodeDetail::Clause(ClauseKind::Else)
+        && node
+            .parent
+            .is_some_and(|p| ast.node(p).kind == AstNodeKind::Loop)
+}
+
+/// What a node writes around its children, which tells `a[:n]` from `a[n:]`, `yield` from
+/// `yield from`, and one format spec, f-string text or comprehension bracket from another.
+pub(crate) fn written_around_children(ast: &NormalizedAst, id: AstNodeId) -> String {
+    let node = ast.node(id);
+    let mut out = String::new();
+    let mut at = node.span.start;
+    let push = |out: &mut String, from: u32, to: u32| {
+        out.extend(
+            ast.slice(ByteSpan::new(from, to))
+                .chars()
+                .filter(|c| !c.is_whitespace()),
+        );
+    };
+    for &child in ast.child_ids(id) {
+        let span = ast.node(child).span;
+        push(&mut out, at, span.start.max(at));
+        out.push('\u{1}');
+        at = span.end.max(at);
+    }
+    push(&mut out, at, node.span.end);
+    match node.kind {
+        // An empty step says nothing: `a[1:2:]` is `a[1:2]`.
+        AstNodeKind::Slice => out.truncate(out.trim_end_matches(':').len()),
+        // Quote style and the case of the prefix do not matter.
+        AstNodeKind::FormatString => {
+            let prefix = out.len() - out.trim_start_matches(char::is_alphabetic).len();
+            out[..prefix].make_ascii_lowercase();
+            out = out.replace('\'', "\"");
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Whether the rule wrote `...` where it reads as Python's `Ellipsis`, as in `....close()`.
 pub(crate) fn is_ellipsis_literal(pattern: &NormalizedAst, id: AstNodeId) -> bool {
     pattern.node(id).detail == AstNodeDetail::Literal(LiteralKind::Ellipsis)

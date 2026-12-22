@@ -3,8 +3,9 @@ use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
     has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
-    is_placeholder, keywords_allow, literal_nodes_match, match_span, metavariable_target,
-    statement_alternatives, string_content_matches, wildcard_container_matches,
+    is_loop_else, is_placeholder, keywords_allow, literal_nodes_match, match_span,
+    metavariable_target, statement_alternatives, string_content_matches,
+    wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -855,6 +856,9 @@ impl<'a> RuleMatcher<'a> {
             if !self.tick() {
                 return;
             }
+            if is_loop_else(self.ast, child) {
+                continue;
+            }
             let kind = self.ast.node(child).kind;
             if kind == AstNodeKind::Block {
                 out.push(child);
@@ -902,6 +906,14 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         | AstNodeKind::AugAssign
         | AstNodeKind::Attribute => {
             ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        }
+        AstNodeKind::Slice
+        | AstNodeKind::Yield
+        | AstNodeKind::Comprehension
+        | AstNodeKind::FormatString
+        | AstNodeKind::FormatInterpolation => {
+            written_around_children(ast, a) == written_around_children(ast, b)
+                && children_structurally_equal(ast, a, b)
         }
         _ => children_structurally_equal(ast, a, b),
     }
