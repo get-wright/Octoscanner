@@ -1285,3 +1285,61 @@ fn overflow_and_syntax_error_exit_code_3_match_cold_scan() {
         &[],
     );
 }
+
+// =============================================================================
+// Watch must equal a cold scan (PR #17 review)
+// =============================================================================
+
+const SRC_SINK_RULES: &str = r#"
+rules:
+  - id: src-to-sink
+    languages: [python]
+    mode: taint
+    message: tainted value reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+/// A sink file that no source reaches yet must still be remembered when a later edit adds the
+/// source.
+#[test]
+fn sink_in_newly_added_file_is_found_once_a_later_edit_calls_it() {
+    let mut adapter =
+        InMemoryWatchAdapter::from_files([("m.py", "import missing\n\ndef g():\n    pass\n")]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    let steps: [(&str, &str, &str); 3] = [
+        ("add helper", "h.py", "def helper(x):\n    sink(x)\n"),
+        (
+            "call helper",
+            "m.py",
+            "from h import helper\n\ndef g():\n    helper(src())\n",
+        ),
+        (
+            "edit again",
+            "m.py",
+            "from h import helper\n\ndef g():\n    value = src()\n    helper(value)\n",
+        ),
+    ];
+    for (label, path, content) in steps {
+        adapter.write(path, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            SRC_SINK_RULES,
+            &[],
+        );
+    }
+    assert_eq!(engine.last_result().report.findings.len(), 1);
+}

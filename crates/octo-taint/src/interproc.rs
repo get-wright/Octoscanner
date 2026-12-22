@@ -1678,6 +1678,16 @@ impl IncrementalRuleCache {
         });
 
         for &file in files_to_check {
+            // A file with neither specs nor CFGs loaded says nothing about its endpoints:
+            // keep what an earlier sync recorded.
+            let loaded = raw_specs_by_file.contains_key(&file)
+                || model
+                    .local_to_func
+                    .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
+                    .any(|(_, fid)| cfgs.contains_key(fid));
+            if !loaded {
+                continue;
+            }
             let old_src: Vec<_> = self
                 .fn_has_source
                 .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
