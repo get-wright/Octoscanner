@@ -493,8 +493,18 @@ impl SymTaintSet {
     }
 }
 
+/// Shorter first. Among traces of one length, file ids decide only between steps that read the
+/// same: watch numbers a file by when it first saw it, and its traces must match a cold scan's.
 fn is_better_trace(candidate: &[TaintTraceStep], existing: &[TaintTraceStep]) -> bool {
-    candidate.len() < existing.len() || (candidate.len() == existing.len() && candidate < existing)
+    fn text(step: &TaintTraceStep) -> (TraceStepKind, ByteSpan, &str) {
+        (step.kind, step.span, &step.message)
+    }
+    candidate
+        .len()
+        .cmp(&existing.len())
+        .then_with(|| candidate.iter().map(text).cmp(existing.iter().map(text)))
+        .then_with(|| candidate.cmp(existing))
+        .is_lt()
 }
 
 fn append_trace_step(

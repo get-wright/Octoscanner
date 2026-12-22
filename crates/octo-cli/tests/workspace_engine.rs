@@ -2130,3 +2130,40 @@ fn a_file_written_and_moved_away_in_one_batch_matches_cold_scan() {
     );
     assert_eq!(result.report.findings.len(), 1);
 }
+
+/// Two translation units define the callee, so two traces tie. Which one is shown must not
+/// depend on the order in which watch first saw the files.
+#[test]
+fn a_tie_between_two_traces_matches_cold_scan_after_files_are_recreated() {
+    let rules_yaml = SRC_SINK_RULES.replace("[python]", "[c]");
+    let first = "\n\n\nchar *g(char *x) {\n    return x;\n}\n";
+    let second = "char *g(char *x) {\n    return x;\n}\n";
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("a.c", first),
+        (
+            "m.c",
+            "char *src(void);\nchar *g(char *x);\nvoid m(void) {\n    sink(g(src()));\n}\n",
+        ),
+        ("z.c", second),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    adapter.delete("a.c");
+    engine.poll_and_apply(&mut adapter);
+    adapter.write("a.c", first);
+    let result = engine.poll_and_apply(&mut adapter);
+    assert_matches_cold(
+        "recreated",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        &rules_yaml,
+        &[],
+    );
+    assert_eq!(result.report.findings.len(), 1);
+}
