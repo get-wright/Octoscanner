@@ -2,9 +2,9 @@ use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
-    match_span, metavariable_target, statement_alternatives, string_content_matches,
-    wildcard_container_matches,
+    has_statement_gap, is_fstring_wildcard, is_gap, is_placeholder, keywords_allow,
+    literal_nodes_match, match_span, metavariable_target, statement_alternatives,
+    string_content_matches, wildcard_container_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -418,6 +418,9 @@ impl<'a> RuleMatcher<'a> {
 
         // Pattern holes.
         if let AstNodeKind::Hole { kind, index } = pnode.kind {
+            if is_placeholder(self.ast, src_id) {
+                return Vec::new();
+            }
             return match kind {
                 HoleKind::Metavariable => {
                     let Some(hole) = pat.holes.get(index as usize) else {
@@ -554,6 +557,15 @@ impl<'a> RuleMatcher<'a> {
         let envs = match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, env),
             Step::Name(p, s) => self.match_plain(pat, *p, *s, env),
+            Step::Statements {
+                pattern,
+                source,
+                exact,
+                ..
+            } => {
+                let hits = self.match_stmt_sequence(pat, pattern, source, env, None, *exact);
+                hits.into_iter().map(|(_, e)| e).collect()
+            }
             Step::Arguments(args, sources) => self.match_arguments(pat, args, sources, env),
             Step::Body(block, statement) => {
                 let pk = pat.ast.child_ids(*block);

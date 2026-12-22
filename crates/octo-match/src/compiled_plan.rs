@@ -655,6 +655,15 @@ impl PlanBuilder {
         {
             return;
         }
+        // A Go `K: V` also matches a composite element, which is not a label.
+        if is_go_keyed_element(&pat.ast, node_id) {
+            for &child in pat.ast.child_ids(node_id) {
+                if pat.ast.node(child).kind == AstNodeKind::ExprStmt {
+                    self.collect_mandatory(pat, child, required_kinds, req_tokens);
+                }
+            }
+            return;
+        }
         // Guards of a `case` are ignored.
         if pat.language == LanguageId::Python
             && node.kind == AstNodeKind::Comprehension
@@ -707,7 +716,10 @@ impl PlanBuilder {
             return DispatchSpec::AnyMatchable;
         }
 
-        if is_prototype(&pat.ast, target) || is_container_wildcard(&pat.ast, target) {
+        if is_prototype(&pat.ast, target)
+            || is_container_wildcard(&pat.ast, target)
+            || is_go_keyed_element(&pat.ast, target)
+        {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;
         }
@@ -942,6 +954,10 @@ fn map_slots(
     remap
 }
 
+fn is_go_keyed_element(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language == LanguageId::Go && ast.node(id).kind == AstNodeKind::LabeledStmt
+}
+
 fn canonicalize_node(
     pat: &ParsedPattern,
     node_id: AstNodeId,
@@ -1010,6 +1026,7 @@ fn canonicalize_node(
         AstNodeKind::BinaryOp
             | AstNodeKind::UnaryOp
             | AstNodeKind::BoolOp
+            | AstNodeKind::Assign
             | AstNodeKind::AugAssign
             | AstNodeKind::Attribute
     ) {

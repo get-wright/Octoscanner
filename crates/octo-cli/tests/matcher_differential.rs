@@ -1926,3 +1926,139 @@ fn python_statement_forms_match_as_semgrep_does() {
         &[4, 6, 10, 12],
     );
 }
+
+#[test]
+fn go_statement_forms_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a() error { return nil }\nfunc b() (int, error) { return 0, nil }\nfunc c() (int, string, error) { return 0, \"\", nil }\nfunc d() (error, int) { return nil, 0 }\nfunc e() (n int, err error) { return }\nfunc f() int { return 0 }\nfunc g() {}\nfunc h() (error) { return nil }\n",
+        &[
+            ("func $F(...) (..., error) { ... }", &[4, 5, 7]),
+            ("func $F(...) error { ... }", &[3, 10]),
+            ("func $F(...) (error) { ... }", &[3, 10]),
+            ("func $F(...) (int, error) { ... }", &[4, 7]),
+            ("func $F(...) ($A, error) { ... }", &[4, 7]),
+            ("func $F(...) ($A, $B) { ... }", &[4, 6, 7]),
+            ("func $F(...) (error, ...) { ... }", &[6]),
+            ("func $F(...) (...) { ... }", &[4, 5, 6, 7]),
+            ("func $F(...) (..., $E, ...) { ... }", &[4, 5, 6, 7]),
+            ("func $F(...) $R { ... }", &[3, 4, 5, 6, 7, 8, 10]),
+            ("func $F(...) (n int, err error) { ... }", &[4, 7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tfor i := 0; i < n; i++ {\n\t\tg()\n\t}\n\tfor j := 1; j < n; j++ {\n\t}\n\tfor i := 0; ; {\n\t}\n\tfor x {\n\t}\n\tfor {\n\t}\n\tfor _, v := range xs {\n\t}\n\tfor k := range xs {\n\t}\n\tfor i = 0; i < 10; i += 2 {\n\t}\n}\n",
+        &[
+            ("for $I := 0; $I < $N; $I++ { ... }", &[4]),
+            ("for $I := 0; ...; ... { ... }", &[4]),
+            ("for ... { ... }", &[4, 7, 9, 11, 13, 15, 17, 19]),
+            ("for $X { ... }", &[11]),
+            ("for $I := $A; $C; $P { ... }", &[4, 7]),
+            ("for ...; $I < $N; ... { ... }", &[4, 7, 19]),
+            ("for $K := range $X { ... }", &[17]),
+            ("for $K, $V := range $X { ... }", &[15]),
+            ("for ...; ...; ... { ... }", &[4, 7, 19]),
+            ("for $I := range $X { ... }", &[17]),
+            ("for _, $V := range $X { ... }", &[15]),
+            ("for range $X { ... }", &[]),
+            ("for ; ; { ... }", &[13]),
+            ("for { ... }", &[13]),
+            ("for $I = 0; $I < 10; $I += $S { ... }", &[19]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\t_ = T{InsecureSkipVerify: true}\n\t_ = &tls.Config{MinVersion: 1, InsecureSkipVerify: true}\n\t_ = map[string]int{\"InsecureSkipVerify\": 1}\n\tx.InsecureSkipVerify = true\n\t_ = T{A: 1, B: T{InsecureSkipVerify: true}}\n\t_ = []T{{InsecureSkipVerify: true}}\n\t_ = map[string]bool{\"a\": true}\n}\n",
+        &[
+            ("InsecureSkipVerify: true", &[4, 5, 8, 9]),
+            ("InsecureSkipVerify: $V", &[4, 5, 8, 9]),
+            ("$K: true", &[4, 5, 8, 9]),
+            ("T{..., InsecureSkipVerify: true, ...}", &[4, 8]),
+            ("T{$K: true}", &[4, 8]),
+            ("T{InsecureSkipVerify: true}", &[4, 8]),
+            ("T{..., $K: $V, ...}", &[4, 8]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tif a {\n\t\tx := 1\n\t}\n\tif b {\n\t\treturn\n\t}\n\tif c {\n\t\tg()\n\t}\n\tif d {\n\t\tfor {}\n\t}\n}\n",
+        &[("if $C {\n  $S\n}", &[4, 7, 10, 13])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a() { return }\nfunc b() int { return 1 }\nfunc c() (int, int) { return 1, 2 }\n",
+        &[("return ...", &[3, 4, 5])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\ty = x\n\tz := x\n}\n",
+        &[("... = x", &[4, 5])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tif c {\n\t\tg()\n\t\th()\n\t}\n\tif c {\n\t\th()\n\t\tg()\n\t}\n}\n",
+        &[
+            ("if c {\n  ...\n  g()\n}", &[4, 8]),
+            ("if c {\n  h()\n  ...\n}", &[8]),
+            ("if c {\n  g()\n}", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tswitch a {\n\tcase 1:\n\t\tg()\n\t}\n\tswitch a {\n\tcase 2:\n\t\th()\n\tcase 1:\n\t\tg()\n\t\tk()\n\tdefault:\n\t}\n\tswitch a := b.(type) {\n\tcase int:\n\t\tg()\n\t}\n\tselect {\n\tcase <-c:\n\t\tg()\n\t}\n}\n",
+        &[
+            ("switch $X {\ncase $Y:\n  ...\n}", &[4, 8, 16]),
+            ("switch $X {\ncase 1:\n  ...\n}", &[4, 8]),
+            ("switch $X {\ncase 1:\n  g()\n}", &[4]),
+            ("switch $X {\ndefault:\n  ...\n}", &[8]),
+            ("select {\ncase <-$C:\n  ...\n}", &[20]),
+            ("switch $X := $Y.(type) {\ncase $T:\n  ...\n}", &[16]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\ti = 1\n\tif i = 0; i < n {\n\t}\n\tif i := 0; i < n {\n\t}\n\tif ok {\n\t}\n\tswitch i = 0; i {\n\t}\n}\n",
+        &[
+            ("if $I; $C {\n  ...\n}", &[5, 7]),
+            ("if $I := 0; $C {\n  ...\n}", &[7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tbreak L\n\tcontinue M\n\tgoto N\n\tbreak\n}\n",
+        &[("break $L", &[4]), ("continue $L", &[5]), ("goto $L", &[6])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a() error {\n\tx := func() (int, error) { return 0, nil }\n\ty := func() error { return nil }\n\tz := func(a int) {}\n}\n",
+        &[("func(...) (..., error) { ... }", &[4])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\ta := T{InsecureSkipVerify: true}\n\tb := map[string]bool{InsecureSkipVerify: true}\n\tc := map[string]bool{\"InsecureSkipVerify\": true}\nx:\n\ttrue()\n}\n",
+        &[("InsecureSkipVerify: true", &[4, 5]), ("$K: true", &[4, 5])],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tx = 1\n\ty := 1\n\tvar z = 1\n\tvar w int = 1\n\ta, b = 1, 2\n\tfor i = 0; i < 3; i++ {\n\t}\n\tfor j := 0; j < 3; j++ {\n\t}\n\tif v = 1; v {\n\t}\n}\n",
+        &[
+            ("$X := 1", &[5]),
+            ("for $I := 0; $I < 3; $I++ { ... }", &[11]),
+            ("for $I = 0; $I < 3; $I++ { ... }", &[9, 11]),
+            ("if $X := 1; $X { ... }", &[]),
+        ],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "patterns:\n- pattern-inside: tls.Config{...}\n- pattern: 'InsecureSkipVerify: true'",
+        "package m\n\nfunc f() {\n\t_ = T{InsecureSkipVerify: true}\n\t_ = &tls.Config{MinVersion: 1, InsecureSkipVerify: true}\n\t_ = map[string]int{\"InsecureSkipVerify\": 1}\n\tx.InsecureSkipVerify = true\n\t_ = T{A: 1, B: T{InsecureSkipVerify: true}}\n\t_ = []T{{InsecureSkipVerify: true}}\n\t_ = map[string]bool{\"a\": true}\n}\n",
+        &[5],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "patterns:\n- pattern-inside: $T{...}\n- pattern: 'InsecureSkipVerify: $V'\n- pattern-not: 'InsecureSkipVerify: false'",
+        "package m\n\nfunc f() {\n\t_ = T{InsecureSkipVerify: true}\n\t_ = &tls.Config{MinVersion: 1, InsecureSkipVerify: true}\n\t_ = map[string]int{\"InsecureSkipVerify\": 1}\n\tx.InsecureSkipVerify = true\n\t_ = T{A: 1, B: T{InsecureSkipVerify: true}}\n\t_ = []T{{InsecureSkipVerify: true}}\n\t_ = map[string]bool{\"a\": true}\n}\n",
+        &[4, 5, 8, 9],
+    );
+}

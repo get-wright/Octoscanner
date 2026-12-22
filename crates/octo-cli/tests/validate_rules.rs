@@ -332,3 +332,14 @@ fn rejects_python_forms_that_have_no_meaning() {
         &["lambda ...: ...", "match $X:\n    case ...:\n        ..."],
     );
 }
+
+#[test]
+fn rejects_forms_this_profile_cannot_match() {
+    let code = octo_core::RuleConfigErrorCode::UnsupportedOperator;
+    for language in ["python", "go", "c", "cpp"] {
+        assert_rejected(language, code, &["..."]);
+    }
+    assert_rejected("go", code, &["...;", "{ ... }", "{K: 1}"]);
+    assert_rejected("c", code, &["...;", "{ ... }", ";"]);
+    assert_rejected("cpp", code, &["{ ... }", ";"]);
+}

@@ -7,9 +7,9 @@ use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
-    match_span, metavariable_target, statement_alternatives, string_content_matches,
-    wildcard_container_matches,
+    has_statement_gap, is_fstring_wildcard, is_gap, is_placeholder, keywords_allow,
+    literal_nodes_match, match_span, metavariable_target, statement_alternatives,
+    string_content_matches, wildcard_container_matches,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
@@ -958,6 +958,9 @@ impl<'a> OptRuleMatcher<'a> {
         }
 
         if let AstNodeKind::Hole { kind, index } = pnode.kind {
+            if is_placeholder(self.ast, src_id) {
+                return;
+            }
             match kind {
                 HoleKind::Metavariable => {
                     let slot = match pat.hole_to_slot.get(index as usize).copied() {
@@ -1092,6 +1095,26 @@ impl<'a> OptRuleMatcher<'a> {
         match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, &mut next),
             Step::Name(p, s) => self.match_plain(pat, *p, *s, &mut next),
+            Step::Statements {
+                pattern,
+                source,
+                within,
+                exact,
+            } => {
+                let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+                self.match_stmt_sequence(
+                    pat,
+                    pattern,
+                    0,
+                    *within,
+                    source,
+                    0,
+                    None,
+                    *exact,
+                    &mut stmt_memo,
+                    &mut |this, _end_byte| next(this),
+                );
+            }
             Step::Arguments(args, sources) => {
                 let mut memo = FxHashSet::default();
                 self.match_arguments(pat, args, sources, &mut memo, &mut next);

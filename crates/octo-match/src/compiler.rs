@@ -1464,8 +1464,11 @@ fn compile_conjunction(
     ))
 }
 
-/// Text that parses into a tree no code can match, with the name of the form.
-fn unmatchable_form(pattern: &ParsedPattern) -> Option<&'static str> {
+/// Patterns that parse but that this profile cannot match, with the error each gets.
+fn unmatchable_form(
+    text: &str,
+    pattern: &ParsedPattern,
+) -> Option<(RuleConfigErrorCode, &'static str)> {
     let ast = &pattern.ast;
     let is_ellipsis = |id: AstNodeId| {
         matches!(
@@ -1479,21 +1482,48 @@ fn unmatchable_form(pattern: &ParsedPattern) -> Option<&'static str> {
             }
         )
     };
+    let unsupported = |message| Some((RuleConfigErrorCode::UnsupportedOperator, message));
+    if text.trim().trim_matches(';').trim().is_empty() {
+        return unsupported("an empty statement matches nothing");
+    }
+    let mut alone = ast.root;
+    while matches!(
+        ast.node(alone).kind,
+        AstNodeKind::Module | AstNodeKind::ExprStmt
+    ) {
+        match ast.child_ids(alone) {
+            [only] => alone = *only,
+            _ => break,
+        }
+    }
+    if is_ellipsis(alone) {
+        return unsupported("`...` on its own is not supported");
+    }
+    if ast.node(alone).kind == AstNodeKind::Block {
+        return unsupported("a braced block on its own is not supported");
+    }
+    if ast.language != LanguageId::Python {
+        return None;
+    }
     let parent_of = |id: AstNodeId| ast.node(id).parent.map(|p| (p, ast.node(p).kind));
+    let parse = |message| Some((RuleConfigErrorCode::PatternParse, message));
     (0..ast.nodes.len() as u32)
         .map(AstNodeId)
-        .filter(|&id| is_ellipsis(id) && ast.language == LanguageId::Python)
+        .filter(|&id| is_ellipsis(id))
         .find_map(|id| {
             let (parent, kind) = parent_of(id)?;
             // The hole stands among a lambda's parameters, not in its body.
             if kind == AstNodeKind::Lambda && !ast.node_text(parent).starts_with("lambda") {
-                return Some("`...` as a lambda's parameters");
+                return parse("`...` cannot be a lambda's parameters");
             }
             // `case ...:`
             let case_pattern = matches!(kind, AstNodeKind::Opaque(_))
                 || (kind == AstNodeKind::Import
                     && parent_of(parent).is_some_and(|(_, k)| matches!(k, AstNodeKind::Opaque(_))));
-            (case_pattern && ast.child_ids(parent).len() == 1).then_some("`case ...`")
+            if case_pattern && ast.child_ids(parent).len() == 1 {
+                return parse("`...` cannot be a case pattern");
+            }
+            None
         })
 }
 
@@ -1529,14 +1559,14 @@ fn compile_pattern_scalar(
                     );
                     return None;
                 }
-                if let Some(form) = unmatchable_form(&parsed) {
+                if let Some((code, message)) = unmatchable_form(raw, &parsed) {
                     let end = raw.trim_end().len() as u32;
                     ctx.push_error(
-                        RuleConfigErrorCode::PatternParse,
+                        code,
                         ctx.index
                             .location_in_scalar(value_node.span, raw, ByteSpan::new(0, end)),
                         Some(raw.trim_end().to_string()),
-                        format!("{form} is not a {lang} pattern"),
+                        message,
                     );
                     return None;
                 }

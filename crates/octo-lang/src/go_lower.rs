@@ -314,7 +314,11 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         // Check pattern hole substitution before standard identifier lowering.
         if matches!(
             kind_str,
-            "identifier" | "field_identifier" | "package_identifier" | "type_identifier"
+            "identifier"
+                | "field_identifier"
+                | "package_identifier"
+                | "type_identifier"
+                | "label_name"
         ) && let Some(hm) = self.hole_map
             && let Some(&(index, hole_kind)) = hm.get(&span)
         {
