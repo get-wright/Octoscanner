@@ -168,7 +168,10 @@ pub trait WorkspaceSource {
     fn read_file(&self, rel_path: &str, max_bytes: u64) -> Result<Option<Arc<str>>, String>;
 
     /// Lists all normalized relative paths currently in the workspace (used on `Overflow`).
-    fn list_files(&self) -> Vec<String>;
+    ///
+    /// Returns `Err` when the listing is incomplete, so that files which could not be listed
+    /// are never mistaken for deleted ones.
+    fn list_files(&self) -> Result<Vec<String>, String>;
 
     /// Checks whether a normalized relative path exists for `ProgramIndex` probing.
     fn path_exists(&self, rel_path: &str) -> bool;
@@ -231,8 +234,10 @@ impl ShadowWorkspaceDir {
     }
 
     fn sync_from(&mut self, source: &dyn WorkspaceSource, max_file_bytes: u64) {
-        let current: BTreeSet<String> = source
-            .list_files()
+        let Ok(listed) = source.list_files() else {
+            return;
+        };
+        let current: BTreeSet<String> = listed
             .into_iter()
             .map(|p| normalize_rel_path(&p))
             .filter(|rel| is_safe_relative_path(rel))
@@ -296,8 +301,8 @@ impl WorkspaceSource for InMemoryWatchAdapter {
         Ok(Some(Arc::clone(text)))
     }
 
-    fn list_files(&self) -> Vec<String> {
-        self.all_paths()
+    fn list_files(&self) -> Result<Vec<String>, String> {
+        Ok(self.all_paths())
     }
 
     fn path_exists(&self, rel_path: &str) -> bool {
@@ -643,6 +648,16 @@ pub struct RevisionResult {
     pub report: ScanReport,
     pub exit_code: ExitCode,
     pub stats: EngineStats,
+    /// Set when the revision was abandoned. `report` is then the last completed one and does
+    /// not reflect the events that were applied.
+    pub aborted: Option<RevisionAbort>,
+}
+
+/// Why a revision was abandoned without replacing the last completed report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RevisionAbort {
+    /// The workspace could not be listed completely. The next revision reconciles again.
+    Discovery(String),
 }
 
 /// Structured error returned when a mid-watch rule or metadata edit fails validation.
@@ -651,6 +666,8 @@ pub struct RevisionResult {
 pub enum EngineUpdateError {
     InvalidRules(Vec<RuleConfigError>),
     InvalidMetadata(String),
+    /// The workspace could not be listed completely.
+    Discovery(String),
 }
 
 // =============================================================================
@@ -737,6 +754,7 @@ fn discover_go_metadata_from_source(
     let mut metadata = GoWorkspaceMetadata::default();
     let mut found: Vec<String> = source
         .list_files()
+        .unwrap_or_default()
         .into_iter()
         .map(|p| normalize_rel_path(&p))
         .filter(|rel| {
@@ -978,6 +996,8 @@ pub struct WorkspaceEngine {
     cached_taint_findings: BTreeMap<String, Vec<RawFinding>>,
     cached_taint_incomplete: BTreeMap<String, Vec<IncompleteSiteKey>>,
     last_result: Option<RevisionResult>,
+    /// A full reconciliation against the source is still owed after a failed listing.
+    reconcile_pending: bool,
     /// Bounded Rayon thread pool owned by this engine when `config.jobs > 1`
     /// (`None` when `config.jobs <= 1` so `--jobs 1` never initializes Rayon's global pool).
     pool: Option<rayon::ThreadPool>,
@@ -1058,11 +1078,12 @@ impl WorkspaceEngine {
             cached_taint_findings: BTreeMap::new(),
             cached_taint_incomplete: BTreeMap::new(),
             last_result: None,
+            reconcile_pending: false,
             pool,
         };
 
         let mut stats = EngineStats::default();
-        let all_paths = source.list_files();
+        let all_paths = source.list_files().map_err(EngineUpdateError::Discovery)?;
         let mut dirty_files = BTreeSet::new();
         for raw_path in all_paths {
             let rel = normalize_rel_path(&raw_path);
@@ -1104,6 +1125,19 @@ impl WorkspaceEngine {
             .expect("WorkspaceEngine initialized")
     }
 
+    /// Whether an earlier listing failed, so the next revision must reconcile with the source.
+    pub fn reconcile_pending(&self) -> bool {
+        self.reconcile_pending
+    }
+
+    /// The last completed report, marked as abandoned for `reason`.
+    fn abandoned(&self, reason: RevisionAbort) -> RevisionResult {
+        let mut result = self.last_result().clone();
+        result.stats = EngineStats::default();
+        result.aborted = Some(reason);
+        result
+    }
+
     /// Returns the current resident [`ProgramModel`].
     pub fn program_model(&self) -> &ProgramModel {
         &self.program_model
@@ -1143,7 +1177,7 @@ impl WorkspaceEngine {
 
         let mut dirty_files: BTreeSet<FileId> = BTreeSet::new();
         let mut structure_changed = false;
-        let mut overflow = false;
+        let mut overflow = self.reconcile_pending;
 
         // Track net created/deleted/modified normalized paths across this revision.
         let mut added_paths: BTreeSet<String> = BTreeSet::new();
@@ -1186,11 +1220,16 @@ impl WorkspaceEngine {
         }
 
         if overflow {
-            let current_paths: BTreeSet<String> = source
-                .list_files()
-                .into_iter()
-                .map(|p| normalize_rel_path(&p))
-                .collect();
+            let listed = match source.list_files() {
+                Ok(listed) => listed,
+                Err(err) => {
+                    self.reconcile_pending = true;
+                    return self.abandoned(RevisionAbort::Discovery(err));
+                }
+            };
+            self.reconcile_pending = false;
+            let current_paths: BTreeSet<String> =
+                listed.into_iter().map(|p| normalize_rel_path(&p)).collect();
             let existing: BTreeSet<String> = self.path_to_id.keys().cloned().collect();
             for old in existing.difference(&current_paths) {
                 deleted_paths.insert(old.clone());
@@ -1436,6 +1475,12 @@ impl WorkspaceEngine {
             new_compiled.active_languages().iter().copied().collect();
         let newly_activated_langs: BTreeSet<LanguageId> =
             new_active.difference(&old_active).copied().collect();
+        // List before installing anything, so a failed listing leaves the old rules in place.
+        let listed_for_new_langs = if newly_activated_langs.is_empty() {
+            Vec::new()
+        } else {
+            source.list_files().map_err(EngineUpdateError::Discovery)?
+        };
         let had_taint_rules = self
             .compiled
             .rules()
@@ -1519,7 +1564,7 @@ impl WorkspaceEngine {
             }
         }
         if !newly_activated_langs.is_empty() {
-            for raw_path in source.list_files() {
+            for raw_path in listed_for_new_langs {
                 let rel = normalize_rel_path(&raw_path);
                 if self.should_skip_or_ignore(&rel) {
                     continue;
@@ -4169,6 +4214,7 @@ impl WorkspaceEngine {
             report,
             exit_code,
             stats,
+            aborted: None,
         }
     }
 

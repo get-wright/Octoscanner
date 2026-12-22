@@ -120,11 +120,11 @@ impl WorkspaceSource for DiskSource {
             .map_err(|e| e.to_string())
     }
 
-    fn list_files(&self) -> Vec<String> {
+    fn list_files(&self) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         Self::collect_recursive(&self.root, &self.root, &mut out);
         out.sort();
-        out
+        Ok(out)
     }
 
     fn path_exists(&self, rel_path: &str) -> bool {

@@ -2,8 +2,8 @@
 //! strictly OSI-permissive OS file watcher ([`crate::watcher`]).
 
 use crate::engine::{
-    CacheConfig, EngineConfig, EngineUpdateError, RevisionResult, WatchEvent, WorkspaceEngine,
-    WorkspaceSource,
+    CacheConfig, EngineConfig, EngineUpdateError, RevisionAbort, RevisionResult, WatchEvent,
+    WorkspaceEngine, WorkspaceSource,
 };
 use crate::scan::{
     DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, ScanConfig,
@@ -459,8 +459,8 @@ impl WorkspaceSource for FsWorkspaceSource {
             .map_err(|err| format!("failed to read `{}`: {err}", abs.display()))
     }
 
-    fn list_files(&self) -> Vec<String> {
-        self.discover_all().unwrap_or_default()
+    fn list_files(&self) -> Result<Vec<String>, String> {
+        self.discover_all()
     }
 
     fn path_exists(&self, rel_path: &str) -> bool {
@@ -1292,7 +1292,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             }
             return ExitCode::from(2);
         }
-        Err(EngineUpdateError::InvalidMetadata(msg)) => {
+        Err(EngineUpdateError::InvalidMetadata(msg) | EngineUpdateError::Discovery(msg)) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
         }
@@ -1409,11 +1409,21 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             fs_source.invalidate_ignore_cache();
         }
         let mut events_to_apply = batch.source_events;
-        if batch.overflow || batch.ignore_dirty {
+        if batch.overflow || batch.ignore_dirty || engine.reconcile_pending() {
             events_to_apply.push(WatchEvent::Overflow);
         }
+        // An abandoned reconciliation leaves the report stale: keep applying rule and
+        // metadata edits to the engine, but emit nothing until a revision completes.
+        let mut abandoned = false;
         if !events_to_apply.is_empty() {
-            latest_result = Some(engine.apply_events(&events_to_apply, &fs_source));
+            let result = engine.apply_events(&events_to_apply, &fs_source);
+            match &result.aborted {
+                Some(RevisionAbort::Discovery(msg)) => {
+                    eprintln!("error: {msg}");
+                    abandoned = true;
+                }
+                None => latest_result = Some(result),
+            }
         }
 
         // 3. On valid metadata changes (or external `-I` header edits), force re-analysis for
@@ -1449,7 +1459,10 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                                 eprintln!("{err}");
                             }
                         }
-                        Err(EngineUpdateError::InvalidMetadata(msg)) => {
+                        Err(
+                            EngineUpdateError::InvalidMetadata(msg)
+                            | EngineUpdateError::Discovery(msg),
+                        ) => {
                             eprintln!("error: {msg}");
                         }
                     }
@@ -1462,7 +1475,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             }
         }
 
-        if let Some(res) = latest_result {
+        if let Some(res) = latest_result.filter(|_| !abandoned) {
             cycle += 1;
             let changed: Vec<String> = batch.changed_labels.into_iter().collect();
             if let Err(err) = emit_cycle_output(

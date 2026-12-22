@@ -902,3 +902,161 @@ fn watch_ancestor_gitignore_matching_probe_root_does_not_ignore_watched_files() 
     let exit = send_sigterm_and_wait(&mut child);
     assert_eq!(exit.code(), Some(130));
 }
+
+// =============================================================================
+// Watch must equal a cold scan (PR #17 review)
+// =============================================================================
+
+fn cold_scan_json(rules: &Path, src: &Path, extra: &[&str]) -> (Option<i32>, Value) {
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(rules)
+        .args(["--format", "json"])
+        .args(extra)
+        .arg(src)
+        .output()
+        .unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "cold scan produced invalid JSON: {e}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), json)
+}
+
+struct Watch {
+    child: Child,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl Watch {
+    fn spawn(rules: &Path, src: &Path, extra: &[&str], envs: &[(&str, &str)]) -> (Self, Value) {
+        let mut child = Command::new(bin())
+            .envs(envs.iter().copied())
+            .args(["watch", "--rules"])
+            .arg(rules)
+            .args(["--format", "json", "--debounce-ms", "50"])
+            .args(extra)
+            .arg(src)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = spawn_line_reader(child.stdout.take().unwrap());
+        let stderr = spawn_line_reader(child.stderr.take().unwrap());
+        let line = recv_line_timeout(&stdout, Duration::from_secs(10), "initial cycle");
+        let initial = serde_json::from_str(&line).unwrap();
+        wait_for_stderr_contains(&stderr, "watching ", Duration::from_secs(5));
+        (
+            Self {
+                child,
+                stdout,
+                stderr,
+            },
+            initial,
+        )
+    }
+
+    /// Waits for a cycle whose findings and completeness equal the given cold scan.
+    fn expect(&self, label: &str, cold: &Value) -> Value {
+        let (_, json) = recv_json_matching(&self.stdout, Duration::from_secs(8), label, |v| {
+            v["findings"] == cold["findings"] && v["completeness"] == cold["completeness"]
+        });
+        json
+    }
+
+    /// Drains every cycle emitted within `window`.
+    fn drain(&self, window: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + window;
+        let mut out = Vec::new();
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(line) = self.stdout.recv_timeout(rem) else {
+                break;
+            };
+            out.push(serde_json::from_str(&line).unwrap());
+        }
+        out
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn finding_count(v: &Value) -> usize {
+    v["findings"].as_array().map_or(0, Vec::len)
+}
+
+/// Restores owner permissions on drop so a failing test can still clean up.
+#[cfg(unix)]
+struct Unreadable(PathBuf);
+
+#[cfg(unix)]
+impl Unreadable {
+    fn new(path: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = Self(path);
+        // Privileged users read anything; the scenario cannot be set up for them.
+        let readable = if guard.0.is_dir() {
+            fs::read_dir(&guard.0).is_ok()
+        } else {
+            fs::File::open(&guard.0).is_ok()
+        };
+        (!readable).then_some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if self.0.is_dir() { 0o755 } else { 0o644 };
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(mode));
+    }
+}
+
+#[cfg(unix)]
+fn assert_discovery_error_is_not_a_deletion(envs: &[(&str, &str)]) {
+    let dir = TempDir::new("discovery_error");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "eval(x)\n");
+    dir.write("src/sub/b.py", "eval(y)\n");
+    let src = dir.path().join("src");
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], envs);
+    assert_eq!(finding_count(&initial), 2);
+
+    let Some(guard) = Unreadable::new(src.join("sub")) else {
+        return;
+    };
+    fs::write(src.join(".gitignore"), "nothing-here\n").unwrap();
+    wait_for_stderr_contains(&watch.stderr, "error: ", Duration::from_secs(8));
+    for cycle in watch.drain(Duration::from_millis(600)) {
+        assert_eq!(finding_count(&cycle), 2, "findings lost: {cycle}");
+    }
+
+    // Once the tree is readable again the watcher reconciles with it.
+    drop(guard);
+    fs::write(src.join("a.py"), "eval(x)\neval(z)\n").unwrap();
+    let (code, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(code, Some(1));
+    assert_eq!(finding_count(&cold), 3);
+    watch.expect("readable again", &cold);
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_surfaces_discovery_error_instead_of_reporting_deletions() {
+    assert_discovery_error_is_not_a_deletion(&[]);
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_surfaces_discovery_error_instead_of_reporting_deletions() {
+    assert_discovery_error_is_not_a_deletion(&[("OCTOSCANNER_WATCH_POLL", "1")]);
+}
