@@ -8,7 +8,7 @@ use octo_core::{
 };
 use octo_taint::{
     AccessPath, IncrementalRuleCache, IncrementalSolveInput, LibraryModelCatalog, TaintLimits,
-    compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
+    compute_tarjan_sccs, solve_taint_flows_incremental, solve_taint_rule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1086,7 +1086,7 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
     let limits = TaintLimits::default();
     let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), "")]);
 
-    let (out1, _) = solve_taint_rule_incremental(
+    let (out1, _) = solve_taint_flows_incremental(
         &IncrementalSolveInput {
             model: &m1,
             cfgs: &BTreeMap::from([(FuncId(0), &c1), (FuncId(1), &k1)]),
@@ -1108,7 +1108,7 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
         2
     );
 
-    let (out2, stats2) = solve_taint_rule_incremental(
+    let (out2, stats2) = solve_taint_flows_incremental(
         &IncrementalSolveInput {
             model: &m2,
             cfgs: &BTreeMap::from([(FuncId(0), &c2), (FuncId(1), &k2)]),

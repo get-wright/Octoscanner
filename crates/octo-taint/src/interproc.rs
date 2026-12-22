@@ -1884,7 +1884,7 @@ fn terminator_rval(term: &Terminator) -> Option<&Rval> {
     }
 }
 
-/// Bundled inputs to [`solve_taint_rule_incremental`].
+/// Bundled inputs to [`solve_taint_flows_incremental`].
 pub struct IncrementalSolveInput<'a> {
     pub model: &'a ProgramModel,
     pub cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
@@ -1898,7 +1898,7 @@ pub struct IncrementalSolveInput<'a> {
     pub changed_span_maps: &'a BTreeMap<FileId, (&'a FileSpanMap, &'a FileSpanMap)>,
 }
 
-/// Observability counters returned by [`solve_taint_rule_incremental`].
+/// Observability counters returned by [`solve_taint_flows_incremental`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct IncrementalSolveStats {
     pub scc_solves: usize,
@@ -2359,45 +2359,8 @@ fn apply_remaps_to_trace_data(
 /// Incrementally solves context-sensitive interprocedural taint for one rule, reusing cached
 /// span-decoupled [`FunctionSummary`]s across revisions and enforcing Early Cutoff #2 (ADR 0005).
 ///
-/// Produces findings, summaries, and completeness diagnostics identical to [`solve_taint_rule`].
-pub fn solve_taint_rule_incremental(
-    input: &IncrementalSolveInput<'_>,
-    cache: &mut IncrementalRuleCache,
-) -> (InterprocOutput, IncrementalSolveStats) {
-    let (mut output, stats) = solve_taint_flows_incremental(input, cache);
-    let IncrementalSolveInput {
-        model,
-        cfgs,
-        raw_specs_by_file,
-        rule_id,
-        library_models,
-        limits,
-        dirty_files,
-        ..
-    } = *input;
-    let mut pass = cache.lost_taint_pass(model, library_models, *limits, dirty_files);
-    let owned: BTreeMap<FuncId, BoundTaintSpecs> = pass
-        .scope()
-        .iter()
-        .filter_map(|&fid| {
-            let cfg = *cfgs.get(&fid)?;
-            let specs = raw_specs_by_file.get(&cfg.file)?;
-            specs
-                .iter()
-                .any(|s| s.rule_id == rule_id)
-                .then(|| (fid, bind_taint_specs(cfg, specs, rule_id)))
-        })
-        .collect();
-    let bound = owned.iter().map(|(&f, b)| (f, b)).collect();
-    pass.visit(cfgs, &bound);
-    output.incomplete.extend(cache.keep_lost_taint(pass));
-    output.incomplete.sort_unstable();
-    output.incomplete.dedup();
-    (output, stats)
-}
-
-/// [`solve_taint_rule_incremental`] without lost taint, for a caller that runs
-/// [`IncrementalRuleCache::lost_taint_pass`] itself and so does not load its CFGs here.
+/// Produces findings, summaries, and completeness diagnostics identical to [`solve_taint_flows`].
+/// Lost taint is the caller's to add, with [`IncrementalRuleCache::lost_taint_pass`].
 pub fn solve_taint_flows_incremental(
     input: &IncrementalSolveInput<'_>,
     cache: &mut IncrementalRuleCache,
