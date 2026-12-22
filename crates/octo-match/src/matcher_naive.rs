@@ -1,7 +1,7 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
-    Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
+    Gap, Shape, Step, align, align_go_grouped, bound_node, content_binding, content_bindings_equal,
     is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
     metavariable_target, statement_alternatives, string_content_matches,
 };
@@ -382,6 +382,23 @@ impl<'a> RuleMatcher<'a> {
         src_id: AstNodeId,
         env: &BindingEnv,
     ) -> Vec<BindingEnv> {
+        if let Some(shape) = align_go_grouped(&pat.ast, pat_id, self.ast, src_id) {
+            return match shape {
+                Shape::Steps(steps) => self.run_steps(pat, &steps, env),
+                _ => Vec::new(),
+            };
+        }
+
+        self.match_plain(pat, pat_id, src_id, env)
+    }
+
+    fn match_plain(
+        &mut self,
+        pat: &ParsedPattern,
+        pat_id: AstNodeId,
+        src_id: AstNodeId,
+        env: &BindingEnv,
+    ) -> Vec<BindingEnv> {
         if !self.tick() {
             return Vec::new();
         }
@@ -536,6 +553,7 @@ impl<'a> RuleMatcher<'a> {
         };
         let envs = match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, env),
+            Step::Name(p, s) => self.match_plain(pat, *p, *s, env),
             Step::Body(block, statement) => {
                 let pk = pat.ast.child_ids(*block);
                 let statements = std::slice::from_ref(statement);

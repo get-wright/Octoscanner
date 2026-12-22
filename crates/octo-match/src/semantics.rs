@@ -224,6 +224,8 @@ pub(crate) fn content_bindings_equal(
 pub(crate) enum Step<'a> {
     /// A pattern node against a source node.
     Node(AstNodeId, AstNodeId),
+    /// The name of a Go parameter, compared as a plain node.
+    Name(AstNodeId, AstNodeId),
     /// The statements of a rule's block against a statement written without braces.
     Body(AstNodeId, AstNodeId),
     /// Every `keyed` pattern takes its own source node; `ordered` then matches the sources left,
@@ -285,6 +287,15 @@ pub(crate) fn align<'a>(
     match node.kind {
         AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast => {
             align_call(pattern, pat_id, source, src_id)
+        }
+        AstNodeKind::Parameters if pattern.language == LanguageId::Go => {
+            Shape::Steps(vec![Step::List {
+                keyed: Vec::new(),
+                ordered: Cow::Owned(go_parameters(pattern, pat_id)),
+                sources: Cow::Owned(go_parameters(source, src_id)),
+                gap: Gap::Parameters,
+                open: false,
+            }])
         }
         AstNodeKind::Parameters => Shape::Steps(vec![ordered(pk, sk, Gap::Parameters)]),
         AstNodeKind::FormatString => Shape::Steps(vec![ordered(pk, sk, Gap::Segments)]),
@@ -759,8 +770,65 @@ fn go_signature(ast: &NormalizedAst, children: &[AstNodeId]) -> Option<GoSignatu
     })
 }
 
-/// A rule without a result accepts any. Without a receiver it also matches methods, the
-/// receiver counting as one more parameter.
+/// Go declares several parameters in one list entry, `a, b int`: the name, if `id` is one.
+fn go_grouped_name(ast: &NormalizedAst, id: AstNodeId) -> Option<(AstNodeId, AstNodeId)> {
+    let parent = ast.node(id).parent?;
+    if ast.node(parent).kind != AstNodeKind::Parameter {
+        return None;
+    }
+    match ast.child_ids(parent) {
+        [names @ .., ty] if names.len() > 1 && names.contains(&id) => Some((id, *ty)),
+        _ => None,
+    }
+}
+
+/// The parameters of a Go list, one per declared name.
+fn go_parameters(ast: &NormalizedAst, list: AstNodeId) -> Vec<AstNodeId> {
+    let mut out = Vec::new();
+    for &entry in ast.child_ids(list) {
+        match ast.child_ids(entry) {
+            [names @ .., _]
+                if names.len() > 1 && ast.node(entry).kind == AstNodeKind::Parameter =>
+            {
+                out.extend_from_slice(names);
+            }
+            _ => out.push(entry),
+        }
+    }
+    out
+}
+
+/// Compares two Go parameters when either of them shares its type with other names.
+pub(crate) fn align_go_grouped<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
+    if pattern.language != LanguageId::Go {
+        return None;
+    }
+    let grouped = go_grouped_name(pattern, pat_id);
+    let found = go_grouped_name(source, src_id);
+    if grouped.is_none() && found.is_none() {
+        return None;
+    }
+    let parts = |ast: &NormalizedAst, id: AstNodeId| match ast.child_ids(id) {
+        [name, ty] if ast.node(id).kind == AstNodeKind::Parameter => Some((*name, *ty)),
+        _ => None,
+    };
+    // Anything but a parameter in the rule, such as a lone `$X`, matches as usual.
+    let (name, ty) = grouped.or_else(|| parts(pattern, pat_id))?;
+    Some(match found.or_else(|| parts(source, src_id)) {
+        Some((found_name, found_ty)) => {
+            Shape::Steps(vec![Step::Name(name, found_name), Step::Node(ty, found_ty)])
+        }
+        None => Shape::Mismatch,
+    })
+}
+
+/// A rule without a result accepts any. Without a receiver it also matches methods, whose
+/// receiver is not a parameter: only `...` passes over it.
 fn align_go_function<'a>(
     pattern: &'a NormalizedAst,
     pk: &[AstNodeId],
@@ -783,18 +851,18 @@ fn align_go_function<'a>(
         }
     }
     match code.receiver {
-        Some(receiver) if rule.receiver.is_none() => steps.push(Step::List {
-            keyed: Vec::new(),
-            ordered: Cow::Borrowed(pattern.child_ids(rule.parameters)),
-            sources: Cow::Owned(
-                [receiver, code.parameters]
-                    .iter()
-                    .flat_map(|&list| source.child_ids(list).iter().copied())
-                    .collect(),
-            ),
-            gap: Gap::Parameters,
-            open: false,
-        }),
+        // The receiver list itself matches no parameter pattern.
+        Some(receiver) if rule.receiver.is_none() => {
+            let mut sources = vec![receiver];
+            sources.extend(go_parameters(source, code.parameters));
+            steps.push(Step::List {
+                keyed: Vec::new(),
+                ordered: Cow::Owned(go_parameters(pattern, rule.parameters)),
+                sources: Cow::Owned(sources),
+                gap: Gap::Parameters,
+                open: false,
+            });
+        }
         _ => steps.push(Step::Node(rule.parameters, code.parameters)),
     }
     steps.push(Step::Node(rule.body, code.body));

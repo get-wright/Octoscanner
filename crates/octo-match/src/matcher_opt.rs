@@ -6,7 +6,7 @@ use crate::compiled_plan::{
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
-    Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
+    Gap, Shape, Step, align, align_go_grouped, bound_node, content_binding, content_bindings_equal,
     is_braces_wildcard, is_fstring_wildcard, is_gap, keywords_allow, literal_nodes_match,
     metavariable_target, statement_alternatives, string_content_matches,
 };
@@ -914,6 +914,23 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         cont: &mut dyn FnMut(&mut Self),
     ) {
+        if let Some(shape) = align_go_grouped(&pat.ast, pat_id, self.ast, src_id) {
+            if let Shape::Steps(steps) = shape {
+                self.run_steps(pat, &steps, cont);
+            }
+            return;
+        }
+
+        self.match_plain(pat, pat_id, src_id, cont)
+    }
+
+    fn match_plain(
+        &mut self,
+        pat: &CompiledPattern,
+        pat_id: AstNodeId,
+        src_id: AstNodeId,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
         if !self.tick() {
             return;
         }
@@ -1067,6 +1084,7 @@ impl<'a> OptRuleMatcher<'a> {
         };
         match step {
             Step::Node(p, s) => self.match_node(pat, *p, *s, &mut next),
+            Step::Name(p, s) => self.match_plain(pat, *p, *s, &mut next),
             Step::Body(block, statement) => {
                 let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
                 self.match_stmt_sequence(

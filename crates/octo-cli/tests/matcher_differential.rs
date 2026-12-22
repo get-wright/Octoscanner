@@ -1414,3 +1414,50 @@ fn c_assigned_names_are_the_declared_names() {
         ],
     );
 }
+
+#[test]
+fn a_go_receiver_is_not_a_parameter() {
+    let src = "package m\n\nfunc (r R) e() {}\nfunc h(a int) {}\nfunc (r *R) f(w http.ResponseWriter, q *http.Request) {}\nfunc g(w http.ResponseWriter, q *http.Request) {}\nfunc i() {}\nfunc (R) j(x int) {}\nfunc k(a, b int) {}\nfunc (r *http.Request) l() {}\nfunc (r R) n(a int) int { return a }\n";
+    assert_each(
+        LanguageId::Go,
+        src,
+        &[
+            ("func $F($X $T) { ... }", &[4]),
+            ("func $F(...) { ... }", &[3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            ("func $F() { ... }", &[7]),
+            ("func $F(..., $X *http.Request, ...) { ... }", &[5, 6]),
+            ("func $F(..., $X $T, ...) { ... }", &[4, 5, 6, 8, 9, 11]),
+            ("func $F($X $T, ...) { ... }", &[4, 6, 9]),
+            ("func $F(..., $X int, ...) { ... }", &[4, 8, 9, 11]),
+            ("func ($R $T) $F(...) { ... }", &[3, 5, 10, 11]),
+            ("func $F($A, $B $T) { ... }", &[9]),
+        ],
+    );
+    assert_lines(
+        LanguageId::Go,
+        "patterns:\n- pattern-inside: |\n    func $F(..., $X *http.Request, ...) {\n      ...\n    }\n- pattern: sink()",
+        "package m\n\nfunc (r *http.Request) a() {\n\tsink()\n}\nfunc b(r *http.Request) {\n\tsink()\n}\nfunc (s S) c(r *http.Request) {\n\tsink()\n}\n",
+        &[7, 10],
+    );
+}
+
+#[test]
+fn go_grouped_parameters_are_separate_parameters() {
+    let src = "package m\n\nfunc a(event string, n int) {\n}\n\nfunc c(x, event string) {\n}\n\nfunc d(string) {\n}\n";
+    assert_each(
+        LanguageId::Go,
+        src,
+        &[
+            ("func $H($A string, $B string) { ... }", &[6]),
+            ("func $H(..., event string, ...) { ... }", &[3, 6]),
+            ("func $H(..., $X string) { ... }", &[6]),
+            ("func $H($A, $B) { ... }", &[]),
+        ],
+    );
+    assert_lines(
+        LanguageId::Go,
+        &block("func $F(..., $X $T, ...) {\n  ...\n  sink($X)\n}"),
+        "package m\n\nfunc a(x, y string) {\n\tsink(y)\n}\n\nfunc b(x, y string) {\n\tsink(z)\n}\n",
+        &[3],
+    );
+}
