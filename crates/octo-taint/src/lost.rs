@@ -122,6 +122,8 @@ pub struct LostTaintPass<'a> {
     pending: BTreeSet<FuncId>,
     /// What a previous revision left, for a pass that only revisits what changed.
     previous: Option<Previous>,
+    /// [`links_of`] the functions a resumed pass has checked, to be kept without hashing again.
+    links: FxHashMap<FuncId, u64>,
     /// The first function left unvisited because the deadline passed or the scan was cancelled.
     stopped: Option<FuncId>,
 }
@@ -160,18 +162,19 @@ impl<'a> LostTaintPass<'a> {
             effects: FxHashMap::default(),
             facts: BTreeMap::new(),
             previous: None,
+            links: FxHashMap::default(),
             stopped: None,
         }
     }
 
-    /// A pass that keeps what `memo` knows about the functions an edit to `dirty_files` cannot
-    /// have changed.
+    /// A pass that takes from `memo` what it knows about the functions an edit to `dirty_files`
+    /// cannot have changed.
     pub(crate) fn resume(
         model: &'a ProgramModel,
         library_models: &'a LibraryModelCatalog,
         scope: BTreeSet<FuncId>,
         limits: TaintLimits<'a>,
-        memo: &LostTaintMemo,
+        memo: &mut LostTaintMemo,
         dirty_files: &BTreeSet<FileId>,
     ) -> Self {
         let mut pass = Self::new(model, library_models, scope, limits);
@@ -188,32 +191,33 @@ impl<'a> LostTaintPass<'a> {
             }
         }
         pass.pending.clear();
+        let mut funcs = std::mem::take(&mut memo.funcs);
         for &fid in &pass.scope {
             for &callee in model.call_graph.callees_of(fid) {
                 previous.callers.entry(callee).or_default().push(fid);
             }
             let (file, callable) = key_of(model, fid);
-            let kept = memo.funcs.get(&(file, callable));
-            if let Some(kept) = kept {
-                previous.effects.insert(fid, kept.effects.clone());
+            let Some(kept) = funcs.remove(&(file, callable)) else {
+                previous.queue(fid, &mut pass.pending);
+                continue;
+            };
+            previous.effects.insert(fid, kept.effects.clone());
+            let links = links_of(model, fid);
+            pass.links.insert(fid, links);
+            if dirty_files.contains(&file) || kept.links != links {
+                previous.queue(fid, &mut pass.pending);
+                continue;
             }
-            match kept {
-                Some(kept)
-                    if !dirty_files.contains(&file) && kept.links == links_of(model, fid) =>
-                {
-                    pass.effects.insert(fid, kept.effects.clone());
-                    let flows = kept
-                        .flows
-                        .iter()
-                        .filter_map(|(&((file, callable), param), &origins)| {
-                            Some(((model.func_id(file, callable)?, param), origins))
-                        })
-                        .collect();
-                    let gaps = kept.gaps.clone();
-                    pass.facts.insert(fid, Facts { gaps, flows });
-                }
-                _ => previous.queue(fid, &mut pass.pending),
-            }
+            pass.effects.insert(fid, kept.effects);
+            let flows = kept
+                .flows
+                .into_iter()
+                .filter_map(|(((file, callable), param), origins)| {
+                    Some(((model.func_id(file, callable)?, param), origins))
+                })
+                .collect();
+            let gaps = kept.gaps;
+            pass.facts.insert(fid, Facts { gaps, flows });
         }
         pass.previous = Some(previous);
         pass
@@ -336,37 +340,47 @@ impl<'a> LostTaintPass<'a> {
 
     /// [`finish`](Self::finish), leaving what was found in `memo` for the next revision. A
     /// stopped pass leaves it empty.
-    pub(crate) fn finish_into(self, memo: &mut LostTaintMemo) -> Vec<IncompleteSiteKey> {
+    pub(crate) fn finish_into(mut self, memo: &mut LostTaintMemo) -> Vec<IncompleteSiteKey> {
+        let out = self.gaps();
         memo.funcs.clear();
         if self.stopped.is_none() && !self.limits.should_stop() {
             let model = self.model;
-            for (&fid, facts) in &self.facts {
-                if self.pending.contains(&fid) {
-                    continue;
-                }
-                let entry = FuncMemo {
-                    links: links_of(model, fid),
-                    effects: self.effects.get(&fid).cloned().unwrap_or_default(),
-                    gaps: facts.gaps.clone(),
-                    flows: facts
-                        .flows
-                        .iter()
-                        .map(|(&(callee, param), &origins)| {
-                            ((key_of(model, callee), param), origins)
-                        })
-                        .collect(),
-                };
-                memo.funcs.insert(key_of(model, fid), entry);
-            }
+            memo.funcs = std::mem::take(&mut self.facts)
+                .into_iter()
+                .filter(|(fid, _)| !self.pending.contains(fid))
+                .map(|(fid, facts)| {
+                    let entry = FuncMemo {
+                        links: self
+                            .links
+                            .get(&fid)
+                            .copied()
+                            .unwrap_or_else(|| links_of(model, fid)),
+                        effects: self.effects.remove(&fid).unwrap_or_default(),
+                        gaps: facts.gaps,
+                        flows: facts
+                            .flows
+                            .into_iter()
+                            .map(|((callee, param), origins)| {
+                                ((key_of(model, callee), param), origins)
+                            })
+                            .collect(),
+                    };
+                    (key_of(model, fid), entry)
+                })
+                .collect();
         }
-        self.finish()
+        out
     }
 
     /// Returns the lossy sites that a tainted value reaches, each once and with no rule. A pass
     /// the deadline stopped also returns the timeout; what a cancelled one returns must be
     /// discarded.
     pub fn finish(self) -> Vec<IncompleteSiteKey> {
-        let facts = self.facts;
+        self.gaps()
+    }
+
+    fn gaps(&self) -> Vec<IncompleteSiteKey> {
+        let facts = &self.facts;
         // A parameter is tainted when any caller passes it a source or one of its tainted
         // parameters.
         let mut tainted: FxHashMap<FuncId, Origins> = FxHashMap::default();
@@ -389,7 +403,7 @@ impl<'a> LostTaintPass<'a> {
         }
 
         let mut out = BTreeSet::new();
-        for (fid, fact) in &facts {
+        for (fid, fact) in facts {
             let live = SOURCE | tainted.get(fid).copied().unwrap_or(0);
             for (&(file, span, code), &origins) in &fact.gaps {
                 if origins & live != 0 {

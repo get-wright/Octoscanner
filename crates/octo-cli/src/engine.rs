@@ -3958,7 +3958,7 @@ impl WorkspaceEngine {
         let library_models =
             std::mem::replace(&mut self.library_models_py, LibraryModelCatalog::empty());
         let mut passes: Vec<(RuleId, LostTaintPass<'_>)> = solved
-            .iter()
+            .iter_mut()
             .map(|(_, rule_id, cache, ..)| {
                 let pass = cache.lost_taint_pass(&model, &library_models, *limits, dirty_files);
                 (*rule_id, pass)

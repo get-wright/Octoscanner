@@ -1874,7 +1874,7 @@ impl IncrementalRuleCache {
     /// revision found about functions an edit to `dirty_files` cannot have changed. Run it
     /// after the solve, and end it with [`keep_lost_taint`](Self::keep_lost_taint).
     pub fn lost_taint_pass<'a>(
-        &self,
+        &mut self,
         model: &'a ProgramModel,
         library_models: &'a LibraryModelCatalog,
         limits: TaintLimits<'a>,
@@ -1895,7 +1895,7 @@ impl IncrementalRuleCache {
             library_models,
             scope,
             limits,
-            &self.lost,
+            &mut self.lost,
             dirty_files,
         )
     }
