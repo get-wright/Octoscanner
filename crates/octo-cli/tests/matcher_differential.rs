@@ -1178,3 +1178,41 @@ fn statement_patterns_match_inside_the_value_of_a_simple_statement() {
         &[4, 8],
     );
 }
+
+#[test]
+fn cpp_new_expressions_and_calls_are_distinct() {
+    let cpp = LanguageId::Cpp;
+    let src = r#"void m() {
+  new Foo;
+  new Foo();
+  new Foo(1);
+  new Bar(1, 2);
+  new int[3];
+  Foo(1);
+  g(1);
+  new (buf) Foo(2);
+  auto p = new Foo{3};
+}
+"#;
+    for (pattern, expected) in [
+        ("new $T(...)", &[2, 3, 4, 5, 6, 9, 10][..]),
+        ("new $T", &[2, 3, 6]),
+        ("new Foo(...)", &[2, 3, 4, 9, 10]),
+        ("new Foo", &[2, 3]),
+        ("new Foo()", &[2, 3]),
+        ("new Foo($X)", &[4, 9, 10]),
+        ("$F(...)", &[7, 8]),
+        ("Foo(...)", &[7]),
+        ("new $T[$N]", &[6]),
+        ("$X = new $T(...)", &[10]),
+    ] {
+        assert_lines(cpp, &format!("pattern: '{pattern}'"), src, expected);
+    }
+    // A `new` rule and a call rule with the same children stay separate.
+    assert_lines(
+        cpp,
+        "pattern-either:\n- pattern: new Bar(...)\n- pattern: Foo(...)",
+        src,
+        &[5, 7],
+    );
+}

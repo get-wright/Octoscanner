@@ -3,7 +3,7 @@ use crate::compiler::{
     collect_raw_indirect_sink_hints,
 };
 use crate::semantics::{
-    Gap, content_wildcard, is_async, is_from_import, is_fstring_wildcard, is_gap,
+    Gap, content_wildcard, is_async, is_from_import, is_fstring_wildcard, is_gap, is_new_expression,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -674,6 +674,12 @@ impl PlanBuilder {
             return DispatchSpec::AnyMatchable;
         }
 
+        // Placement arguments move the type and arity, so `new` cannot use the call trie.
+        if is_new_expression(&pat.ast, target) {
+            self.needs_all_matchable = true;
+            return DispatchSpec::AnyMatchable;
+        }
+
         if matches!(
             node.kind,
             AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast
@@ -975,6 +981,7 @@ fn canonicalize_node(
         is_from_import(&pat.ast, node_id)
             .then(|| "from".to_string())
             .or_else(|| is_async(&pat.ast, node_id).then(|| "async".to_string()))
+            .or_else(|| is_new_expression(&pat.ast, node_id).then(|| "new".to_string()))
     };
 
     let cid = cnodes.len() as u32;

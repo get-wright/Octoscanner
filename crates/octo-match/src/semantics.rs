@@ -282,14 +282,7 @@ pub(crate) fn align<'a>(
     let sk = source.child_ids(src_id);
     match node.kind {
         AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast => {
-            let (Some((&callee, args)), Some((&src_callee, src_args))) =
-                (pk.split_first(), sk.split_first())
-            else {
-                return Shape::Mismatch;
-            };
-            let mut steps = vec![Step::Node(callee, src_callee)];
-            align_arguments(pattern, args, src_args, &mut steps);
-            Shape::Steps(steps)
+            align_call(pattern, pat_id, source, src_id)
         }
         AstNodeKind::Parameters => Shape::Steps(vec![ordered(pk, sk, Gap::Parameters)]),
         AstNodeKind::FormatString => Shape::Steps(vec![ordered(pk, sk, Gap::Segments)]),
@@ -329,6 +322,95 @@ pub(crate) fn align<'a>(
         }
         _ => Shape::Exact,
     }
+}
+
+/// Whether a node is a C++ `new` expression, which is lowered like a call.
+pub(crate) fn is_new_expression(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language == LanguageId::Cpp && ast.node(id).kind == AstNodeKind::Call && {
+        let text = ast.node_text(id);
+        starts_with_keyword(text.strip_prefix("::").unwrap_or(text), "new")
+    }
+}
+
+/// The type and constructor arguments of a `new` expression: placement arguments are left out
+/// and a brace initializer counts as the argument list.
+fn new_operands(source: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
+    let mut operands = source.child_ids(id).to_vec();
+    let text = source.node_text(id);
+    let after_new = text
+        .split_once("new")
+        .map_or("", |(_, rest)| rest.trim_start());
+    if after_new.starts_with('(') {
+        let open = source.node(id).span.start + (text.len() - after_new.len()) as u32;
+        let mut depth = 0i32;
+        let close = after_new.bytes().position(|b| {
+            depth += i32::from(b == b'(') - i32::from(b == b')');
+            depth == 0
+        });
+        if let Some(close) = close {
+            let close = open + close as u32;
+            let placed = operands
+                .iter()
+                .take_while(|&&c| source.node(c).span.end <= close)
+                .count();
+            // `new (Foo)` parenthesizes the type and has no placement.
+            if placed < operands.len() {
+                operands.drain(..placed);
+            }
+        }
+    }
+    if let [_, list] = operands.as_slice()
+        && source.node(*list).detail == AstNodeDetail::Container(ContainerKind::List)
+    {
+        let list = *list;
+        operands.pop();
+        operands.extend_from_slice(source.child_ids(list));
+    }
+    operands
+}
+
+fn align_call<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    let new = is_new_expression(pattern, pat_id);
+    if new != is_new_expression(source, src_id) {
+        return Shape::Mismatch;
+    }
+    let Some((&callee, args)) = pattern.child_ids(pat_id).split_first() else {
+        return Shape::Mismatch;
+    };
+    let mut operands = if new {
+        Cow::Owned(new_operands(source, src_id))
+    } else {
+        Cow::Borrowed(source.child_ids(src_id))
+    };
+    // In `new $T`, an array bound is part of the type.
+    if new
+        && args.is_empty()
+        && is_metavariable_hole(pattern, callee)
+        && operands.len() == 2
+        && source.node_text(operands[1]).starts_with('[')
+    {
+        operands.to_mut().pop();
+    }
+    let Some(&src_callee) = operands.first() else {
+        return Shape::Mismatch;
+    };
+    let mut steps = vec![Step::Node(callee, src_callee)];
+    match operands {
+        Cow::Borrowed(all) => align_arguments(pattern, args, &all[1..], &mut steps),
+        Cow::Owned(all) => steps.push(Step::List {
+            keyed: Vec::new(),
+            ordered: Cow::Borrowed(args),
+            sources: Cow::Owned(all[1..].to_vec()),
+            gap: Gap::Arguments,
+            open: false,
+        }),
+    }
+    Shape::Steps(steps)
 }
 
 /// Keyword arguments match by name wherever they are and the rest keep their order. As the

@@ -1,5 +1,7 @@
 use crate::compiled_plan::CompiledPlan;
-use crate::semantics::{content_wildcard, find_regex_string, lift_string_metavariables};
+use crate::semantics::{
+    content_wildcard, find_regex_string, is_new_expression, lift_string_metavariables,
+};
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
     AstNodeKind, ByteSpan, DirectCallPatternSpec, ExactnessDefaults, HoleKind,
@@ -300,7 +302,7 @@ fn extract_direct_call_hint(
             target = sk[0];
         }
     }
-    if pat.ast.node(target).kind != AstNodeKind::Call {
+    if pat.ast.node(target).kind != AstNodeKind::Call || is_new_expression(&pat.ast, target) {
         return None;
     }
     let call_kids = pat.ast.child_ids(target);
