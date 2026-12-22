@@ -5,7 +5,7 @@ use crate::compiler::{
 use crate::semantics::{
     Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, is_async,
     is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import, is_fstring_wildcard,
-    is_gap, is_new_expression, is_prototype, is_template_name,
+    is_gap, is_go_declaration, is_new_expression, is_prototype, is_template_name,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -734,6 +734,7 @@ impl PlanBuilder {
         if is_prototype(&pat.ast, target)
             || is_container_wildcard(&pat.ast, target)
             || is_go_keyed_element(&pat.ast, target)
+            || is_go_declaration(&pat.ast, target)
         {
             self.needs_all_matchable = true;
             return DispatchSpec::AnyMatchable;

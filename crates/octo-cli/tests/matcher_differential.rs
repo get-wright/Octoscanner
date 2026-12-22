@@ -2688,6 +2688,9 @@ fn known_differences_from_semgrep() {
     // Semgrep also reports lines 4 and 5: a `var` declaration as `=`, and the tuple return.
     let go = "package m\nfunc f() (int, int) {\n\tx = 1\n\tvar y = 1\n\treturn 1, 2\n}\n";
     assert_each(LanguageId::Go, go, &[("$X = 1", &[3]), ("return $X", &[])]);
+    // Semgrep reports nothing: the code has no `const` and no written type.
+    let typed = [("const $X = 1", &[4][..]), ("var $X int = 1", &[4])];
+    assert_each(LanguageId::Go, go, &typed);
     // Semgrep reports nothing for a primitive template argument or a reference to a pointer.
     assert_each(
         LanguageId::Cpp,
@@ -2757,4 +2760,21 @@ fn c_switch_cases_are_among_the_codes_in_any_order() {
             ],
         );
     }
+}
+
+#[test]
+fn a_go_declaration_pattern_matches_each_line_of_a_grouped_declaration() {
+    let src = "package m\n\nvar (\n\ta = 1\n\tb = 2\n)\n\nconst (\n\tc = 3\n)\n\nvar d = 4\n\nfunc f() {\n\te := 5\n\te = 6\n}\n";
+    assert_each(
+        LanguageId::Go,
+        src,
+        &[
+            ("var $X = $V", &[4, 5, 9, 12]),
+            ("var $X = 2", &[5]),
+            ("const $X = 3", &[9]),
+            ("var (\n  $X = 2\n)", &[5]),
+            ("$X := $V", &[15]),
+            ("var $X = 6", &[]),
+        ],
+    );
 }

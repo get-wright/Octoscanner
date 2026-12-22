@@ -1017,12 +1017,53 @@ pub(crate) fn align_loose<'a>(
 ) -> Option<Shape<'a>> {
     match pattern.language {
         LanguageId::Go => align_go_grouped(pattern, pat_id, source, src_id)
-            .or_else(|| align_go_keyed_element(pattern, pat_id, source, src_id)),
+            .or_else(|| align_go_keyed_element(pattern, pat_id, source, src_id))
+            .or_else(|| align_go_spec(pattern, pat_id, source, src_id)),
         LanguageId::Python => align_python_parameter(pattern, pat_id, source, src_id)
             .or_else(|| align_decorator(pattern, pat_id, source, src_id))
             .or_else(|| align_elif(pattern, pat_id, source, src_id)),
         LanguageId::C | LanguageId::Cpp => align_member_prototype(pattern, pat_id, source, src_id),
     }
+}
+
+/// A rule declaring with `var` or `const`, which parses as a declaration of one assignment.
+pub(crate) fn is_go_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.language == LanguageId::Go
+        && ast.node(id).kind == AstNodeKind::Declaration
+        && matches!(
+            ast.child_ids(id),
+            [only] if ast.node(*only).detail == AstNodeDetail::VarDecl
+        )
+}
+
+/// A one-name declaration rule matches each line of a grouped `var ( )` or `const ( )` rather
+/// than the group as a whole.
+fn align_go_spec<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Option<Shape<'a>> {
+    if !is_go_declaration(pattern, pat_id) {
+        return None;
+    }
+    let is_group = |id: AstNodeId| {
+        source.node(id).kind == AstNodeKind::Declaration
+            && source
+                .node_text(id)
+                .trim_start_matches("var")
+                .trim_start_matches("const")
+                .trim_start()
+                .starts_with('(')
+    };
+    if is_group(src_id) {
+        return Some(Shape::Mismatch);
+    }
+    source
+        .node(src_id)
+        .parent
+        .is_some_and(is_group)
+        .then(|| Shape::Steps(vec![Step::Node(pattern.child_ids(pat_id)[0], src_id)]))
 }
 
 /// A prototype also matches a member function declared in a class, unless it is pure virtual.

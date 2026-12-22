@@ -166,7 +166,7 @@ Python:
 Go:
 
 - Calls, composite literals and `K: V` elements, imports, function literals.
-- Functions and methods (a receiver is not a parameter), grouped parameters, result lists.
+- Functions and methods (a receiver is not a parameter), grouped parameters, result lists, and each line of a grouped `var` or `const` declaration.
 - `if` and `switch` with initializers, `for` in all its header forms, `case` and `select` clauses, `:=` as distinct from `=`, labelled jumps, `return`.
 
 C and C++:
@@ -197,7 +197,7 @@ C and C++:
 - Import names are not resolved: `xml.sax.saxutils.escape(...)` does not match `escape` after `from xml.sax.saxutils import escape`, and `import a` does not match `from a import b`. This can turn a sanitizer into a false positive.
 - Constants are not propagated.
 - A `with` rule with two items does not match two nested `with` statements.
-- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values.
+- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
 - The engine matches where Semgrep reports nothing for primitive template arguments (`static_cast<int>`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
