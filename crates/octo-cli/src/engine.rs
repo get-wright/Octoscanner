@@ -7,11 +7,14 @@
 //! Uses zero `salsa` and zero OS-watcher dependencies (ADR 0004, ADR 0005); OS filesystem
 //! watching plugs in behind [`FileWatchAdapter`] (Ticket 08 / `#9`).
 
+use crate::headers::{
+    CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
+};
 use crate::scan::{
-    bind_tu_taint_specs, build_glob_set, classify_excluded_dir, compute_header_rel_path,
-    discover_go_metadata, filter_spec_covered_incomplete, hydrate_trace_snippets,
-    is_active_target_language, is_default_excluded_file, language_for_path, normalize_slashes,
-    record_incomplete, remap_tu_headers,
+    GoMetadataLoad, bind_tu_taint_specs, build_glob_set, classify_excluded_dir,
+    compute_header_rel_path, discover_go_metadata, filter_spec_covered_incomplete,
+    hydrate_trace_snippets, is_active_target_language, is_default_excluded_file, language_for_path,
+    normalize_slashes, record_incomplete, remap_tu_headers,
 };
 use octo_core::{
     ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
@@ -27,8 +30,8 @@ use octo_lang::{
     eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
     extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
-    parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod, parse_go_work,
-    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
+    parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
+    preprocess_and_lower_cpp_file,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
@@ -46,7 +49,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // =============================================================================
 // File-watch adapter seam (Ticket 08 plugs OS watcher behind this trait)
@@ -168,10 +171,25 @@ pub trait WorkspaceSource {
     fn read_file(&self, rel_path: &str, max_bytes: u64) -> Result<Option<Arc<str>>, String>;
 
     /// Lists all normalized relative paths currently in the workspace (used on `Overflow`).
-    fn list_files(&self) -> Vec<String>;
+    ///
+    /// Returns `Err` when the listing is incomplete, so that files which could not be listed
+    /// are never mistaken for deleted ones.
+    fn list_files(&self) -> Result<Vec<String>, String>;
+
+    /// Files and directories the last [`Self::list_files`] left out as default exclusions.
+    /// Sources that list everything need not implement this: the engine filters them itself.
+    fn skipped_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Checks whether a normalized relative path exists for `ProgramIndex` probing.
     fn path_exists(&self, rel_path: &str) -> bool;
+
+    /// Whether a changed file is scanned in its own right. Ignored files reach the engine
+    /// only because another file includes them.
+    fn is_target(&self, _rel_path: &str) -> bool {
+        true
+    }
 
     /// Returns the backing workspace directory on disk when this source is filesystem-backed.
     ///
@@ -231,8 +249,10 @@ impl ShadowWorkspaceDir {
     }
 
     fn sync_from(&mut self, source: &dyn WorkspaceSource, max_file_bytes: u64) {
-        let current: BTreeSet<String> = source
-            .list_files()
+        let Ok(listed) = source.list_files() else {
+            return;
+        };
+        let current: BTreeSet<String> = listed
             .into_iter()
             .map(|p| normalize_rel_path(&p))
             .filter(|rel| is_safe_relative_path(rel))
@@ -296,8 +316,8 @@ impl WorkspaceSource for InMemoryWatchAdapter {
         Ok(Some(Arc::clone(text)))
     }
 
-    fn list_files(&self) -> Vec<String> {
-        self.all_paths()
+    fn list_files(&self) -> Result<Vec<String>, String> {
+        Ok(self.all_paths())
     }
 
     fn path_exists(&self, rel_path: &str) -> bool {
@@ -489,6 +509,40 @@ enum ArtifactKey {
 }
 
 type BoundSpecsMap = BTreeMap<(CallableId, RuleId), BoundTaintSpecs>;
+impl ParsedFileUpdate {
+    /// Adds what analyzing the same header in its second language found. CFGs and bound specs
+    /// are keyed by file, so neither view's are kept: the solver rebuilds them per language.
+    fn add_view(&mut self, other: ParsedFileUpdate) {
+        self.parse_incomplete.extend(other.parse_incomplete);
+        self.match_incomplete.extend(other.match_incomplete);
+        self.header_incomplete.extend(other.header_incomplete);
+        self.header_abs_paths.extend(other.header_abs_paths);
+        self.included_headers.extend(other.included_headers);
+        self.missing_includes.extend(other.missing_includes);
+        let mut spare = u32::MAX;
+        for (id, rel) in other.local_header_rels {
+            // Only the paths matter here; keep both when the two views reuse an id.
+            if self.local_header_rels.get(&id).is_some_and(|r| *r != rel) {
+                self.local_header_rels.insert(FileId(spare), rel);
+                spare -= 1;
+            } else {
+                self.local_header_rels.insert(id, rel);
+            }
+        }
+        for (rule, hits) in other.structural_matches {
+            self.structural_matches
+                .entry(rule)
+                .or_default()
+                .extend(hits);
+        }
+        self.c_summary = self.c_summary.take().or(other.c_summary);
+        self.cpp_summary = self.cpp_summary.take().or(other.cpp_summary);
+        self.c_rule_ids.extend(other.c_rule_ids);
+        self.cfgs = None;
+        self.bound_specs = None;
+    }
+}
+
 type FileToProcess = (
     FileId,
     String,
@@ -582,6 +636,8 @@ pub struct EngineConfig {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
     pub cache: CacheConfig,
+    /// Set by the host to abandon the revision in progress (default none).
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for EngineConfig {
@@ -609,6 +665,7 @@ impl Default for EngineConfig {
             include_dirs: Vec::new(),
             defines: Vec::new(),
             cache: CacheConfig::default(),
+            cancel: None,
         }
     }
 }
@@ -643,6 +700,18 @@ pub struct RevisionResult {
     pub report: ScanReport,
     pub exit_code: ExitCode,
     pub stats: EngineStats,
+    /// Set when the revision was abandoned. `report` is then the last completed one and does
+    /// not reflect the events that were applied.
+    pub aborted: Option<RevisionAbort>,
+}
+
+/// Why a revision was abandoned without replacing the last completed report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RevisionAbort {
+    /// The workspace could not be listed completely. The next revision reconciles again.
+    Discovery(String),
+    /// [`EngineConfig::cancel`] was set. The next revision redoes all derived state.
+    Cancelled,
 }
 
 /// Structured error returned when a mid-watch rule or metadata edit fails validation.
@@ -651,6 +720,10 @@ pub struct RevisionResult {
 pub enum EngineUpdateError {
     InvalidRules(Vec<RuleConfigError>),
     InvalidMetadata(String),
+    /// The workspace could not be listed completely.
+    Discovery(String),
+    /// [`EngineConfig::cancel`] was set before the initial revision completed.
+    Cancelled,
 }
 
 // =============================================================================
@@ -687,8 +760,21 @@ impl ContentDigest {
 fn is_c_header_rel(rel: &str) -> bool {
     matches!(
         Path::new(rel).extension().and_then(|s| s.to_str()),
-        Some("h" | "hh" | "hpp" | "hxx")
+        Some("h" | "hh" | "hpp" | "hxx" | "ipp" | "inl" | "tpp")
     )
+}
+
+/// The file name an `#include` directive starting at `span` asks for.
+fn include_file_name(text: &str, span: ByteSpan) -> Option<String> {
+    let line = text.get(span.start as usize..)?.lines().next()?;
+    let open = line.find(['"', '<'])?;
+    let close = if line[open..].starts_with('<') {
+        '>'
+    } else {
+        '"'
+    };
+    let name = line[open + 1..].split(close).next()?;
+    Some(Path::new(name).file_name()?.to_str()?.to_string())
 }
 
 fn is_go_metadata_rel(rel: &str) -> bool {
@@ -730,13 +816,19 @@ fn build_go_target(config: &EngineConfig) -> GoTargetConfig {
 fn discover_go_metadata_from_source(
     source: &dyn WorkspaceSource,
     include_tests: bool,
-) -> GoWorkspaceMetadata {
+) -> GoMetadataLoad {
     if let Some(root) = source.root_dir() {
         return discover_go_metadata(root, include_tests);
     }
-    let mut metadata = GoWorkspaceMetadata::default();
-    let mut found: Vec<String> = source
-        .list_files()
+    let mut load = GoMetadataLoad::default();
+    let listed = match source.list_files() {
+        Ok(listed) => listed,
+        Err(err) => {
+            load.errors.push((PathBuf::from("go.mod"), err));
+            return load;
+        }
+    };
+    let mut found: Vec<String> = listed
         .into_iter()
         .map(|p| normalize_rel_path(&p))
         .filter(|rel| {
@@ -754,51 +846,39 @@ fn discover_go_metadata_from_source(
         })
         .collect();
     found.sort();
-    let mut seen_mod_dirs: BTreeSet<String> = BTreeSet::new();
-    for rel in found {
-        let Ok(Some(content)) = source.read_file(&rel, 16 * 1024 * 1024) else {
-            continue;
+    let add = |load: &mut GoMetadataLoad, rel: &str, rel_dir: &str| {
+        let content = match source.read_file(rel, 16 * 1024 * 1024) {
+            Ok(Some(content)) => Ok(content),
+            Ok(None) => Err("file is too large".to_string()),
+            Err(err) => Err(err),
         };
+        load.add(
+            PathBuf::from(rel),
+            rel_dir,
+            content.as_deref().map_err(String::clone),
+        );
+    };
+    for rel in found {
         let rel_dir = Path::new(&rel)
             .parent()
             .map(|p| normalize_rel_path(&normalize_slashes(p)))
             .unwrap_or_default();
-        match Path::new(&rel).file_name().and_then(|n| n.to_str()) {
-            Some("go.mod") => {
-                if let Some(m) = parse_go_mod(&rel_dir, &content) {
-                    seen_mod_dirs.insert(m.dir.clone());
-                    metadata.modules.push(m);
-                }
-            }
-            Some("go.work") => {
-                metadata.workspaces.push(parse_go_work(&rel_dir, &content));
-            }
-            _ => {}
-        }
+        add(&mut load, &rel, &rel_dir);
     }
     // Load member module `go.mod` files referenced by `go.work` `use` directives (matches `scan.rs`).
-    let use_dirs: Vec<String> = metadata
-        .workspaces
-        .iter()
-        .flat_map(|ws| ws.uses.iter().cloned())
-        .collect();
-    for use_dir in use_dirs {
-        if seen_mod_dirs.contains(&use_dir) {
-            continue;
-        }
+    for use_dir in load.unloaded_members() {
         let mod_rel = if use_dir.is_empty() {
             "go.mod".to_string()
         } else {
             format!("{use_dir}/go.mod")
         };
-        if let Ok(Some(content)) = source.read_file(&mod_rel, 16 * 1024 * 1024)
-            && let Some(m) = parse_go_mod(&use_dir, &content)
-        {
-            seen_mod_dirs.insert(m.dir.clone());
-            metadata.modules.push(m);
+        if load.errors.iter().any(|(p, _)| p == Path::new(&mod_rel)) {
+            continue;
         }
+        add(&mut load, &mod_rel, &use_dir);
     }
-    metadata
+    load.errors.sort();
+    load
 }
 
 struct HeaderIncompleteRecord {
@@ -811,8 +891,15 @@ struct HeaderIncompleteRecord {
 struct FileRecord {
     rel_path: String,
     language: LanguageId,
-    /// For `.h` headers, equals `Cpp` in C++-only projects and `C` otherwise (matches `scan.rs`).
+    /// The language the file is analyzed in: for `.h` headers, that of its includers
+    /// (matches `scan.rs`).
     effective_language: LanguageId,
+    /// The other language of a header analyzed in both C and C++.
+    secondary_language: Option<LanguageId>,
+    /// A C-family file no loaded rule applies to, kept only for what it `#include`s.
+    inactive: bool,
+    /// What header classification needs to know about a C-family file.
+    c_facts: Option<CFileFacts>,
     digest: Option<ContentDigest>,
     /// Whether this Go file is active under the configured `GOOS`/`GOARCH` build constraints.
     go_active: bool,
@@ -825,6 +912,8 @@ struct FileRecord {
     header_abs_paths: Vec<(String, PathBuf)>,
     /// Normalized relative paths of all `#include`d headers for header-edit invalidation.
     included_headers: BTreeSet<String>,
+    /// File names of `#include`s that did not resolve, so that creating one is noticed.
+    missing_includes: BTreeSet<String>,
     /// Mapping from TU-local preprocessor header `FileId` to normalized relative path.
     local_header_rels: FxHashMap<FileId, String>,
     /// Per-rule structural matches keyed by stable rule name.
@@ -849,6 +938,13 @@ struct FileRecord {
     span_map: Option<FileSpanMap>,
 }
 
+impl FileRecord {
+    fn analyzed_in(&self, language: LanguageId) -> bool {
+        !self.inactive
+            && (self.effective_language == language || self.secondary_language == Some(language))
+    }
+}
+
 struct ParsedFileUpdate {
     fid: FileId,
     effective_language: LanguageId,
@@ -860,6 +956,7 @@ struct ParsedFileUpdate {
     header_incomplete: Vec<HeaderIncompleteRecord>,
     header_abs_paths: Vec<(String, PathBuf)>,
     included_headers: BTreeSet<String>,
+    missing_includes: BTreeSet<String>,
     local_header_rels: FxHashMap<FileId, String>,
     structural_matches: BTreeMap<String, Vec<StructuralMatch>>,
     raw_specs: Option<Arc<BTreeMap<String, Vec<RawSpecMatch>>>>,
@@ -955,10 +1052,10 @@ pub struct WorkspaceEngine {
     skipped_paths: BTreeSet<String>,
     artifacts: ByteLruCache<ArtifactKey, CachedArtifact>,
     shadow_dir: Option<ShadowWorkspaceDir>,
-    cpp_header_mode: bool,
     program_model: ProgramModel,
     python_index_state: Option<PythonIndexState>,
     go_metadata: GoWorkspaceMetadata,
+    go_metadata_errors: Vec<(PathBuf, String)>,
     go_metadata_dirty: bool,
     go_program_model: ProgramModel,
     go_dirty: bool,
@@ -978,6 +1075,12 @@ pub struct WorkspaceEngine {
     cached_taint_findings: BTreeMap<String, Vec<RawFinding>>,
     cached_taint_incomplete: BTreeMap<String, Vec<IncompleteSiteKey>>,
     last_result: Option<RevisionResult>,
+    /// A full reconciliation against the source is still owed after a failed listing.
+    reconcile_pending: bool,
+    /// A file that had to be re-read during the current revision could not be.
+    reread_failed: bool,
+    /// A cancelled revision left derived state partly updated.
+    stale: bool,
     /// Bounded Rayon thread pool owned by this engine when `config.jobs > 1`
     /// (`None` when `config.jobs <= 1` so `--jobs 1` never initializes Rayon's global pool).
     pool: Option<rayon::ThreadPool>,
@@ -1035,10 +1138,10 @@ impl WorkspaceEngine {
             skipped_paths: BTreeSet::new(),
             artifacts: ByteLruCache::new(cache_cap),
             shadow_dir: None,
-            cpp_header_mode: false,
             program_model: ProgramModel::default(),
             python_index_state: None,
             go_metadata: GoWorkspaceMetadata::default(),
+            go_metadata_errors: Vec::new(),
             go_metadata_dirty: true,
             go_program_model: ProgramModel::default(),
             go_dirty: true,
@@ -1058,11 +1161,15 @@ impl WorkspaceEngine {
             cached_taint_findings: BTreeMap::new(),
             cached_taint_incomplete: BTreeMap::new(),
             last_result: None,
+            reconcile_pending: false,
+            reread_failed: false,
+            stale: false,
             pool,
         };
 
         let mut stats = EngineStats::default();
-        let all_paths = source.list_files();
+        let all_paths = source.list_files().map_err(EngineUpdateError::Discovery)?;
+        engine.skipped_paths = source.skipped_paths().into_iter().collect();
         let mut dirty_files = BTreeSet::new();
         for raw_path in all_paths {
             let rel = normalize_rel_path(&raw_path);
@@ -1072,13 +1179,13 @@ impl WorkspaceEngine {
             let Some(lang) = language_for_path(Path::new(&rel)) else {
                 continue;
             };
-            if !is_active_target_language(lang, engine.compiled.active_languages()) {
+            if !engine.tracks_language(lang) {
                 continue;
             }
             let fid = engine.intern_file_id(&rel);
             dirty_files.insert(fid);
         }
-        engine.refresh_cpp_header_mode();
+        engine.refresh_header_languages(&dirty_files, source);
 
         let need_shadow = source.root_dir().is_none()
             && (engine.config.compile_commands.is_some()
@@ -1092,7 +1199,9 @@ impl WorkspaceEngine {
                 Some(ShadowWorkspaceDir::new().map_err(EngineUpdateError::InvalidMetadata)?);
         }
 
-        let res = engine.run_revision(dirty_files, None, true, source, &mut stats);
+        let res = engine
+            .run_revision(dirty_files, None, true, source, &mut stats)
+            .ok_or(EngineUpdateError::Cancelled)?;
         engine.last_result = Some(res);
         Ok(engine)
     }
@@ -1102,6 +1211,29 @@ impl WorkspaceEngine {
         self.last_result
             .as_ref()
             .expect("WorkspaceEngine initialized")
+    }
+
+    /// Whether an earlier listing failed, so the next revision must reconcile with the source.
+    pub fn reconcile_pending(&self) -> bool {
+        self.reconcile_pending
+    }
+
+    /// Whether some translation unit includes `rel_path`, or asks for an include of that name
+    /// that has not resolved. Such a file matters whatever its extension or ignore status.
+    pub fn is_dependency(&self, rel_path: &str) -> bool {
+        let name = Path::new(rel_path).file_name().and_then(|s| s.to_str());
+        self.files.values().any(|rec| {
+            rec.included_headers.contains(rel_path)
+                || name.is_some_and(|n| rec.missing_includes.contains(n))
+        })
+    }
+
+    /// The last completed report, marked as abandoned for `reason`.
+    fn abandoned(&self, reason: RevisionAbort) -> RevisionResult {
+        let mut result = self.last_result().clone();
+        result.stats = EngineStats::default();
+        result.aborted = Some(reason);
+        result
     }
 
     /// Returns the current resident [`ProgramModel`].
@@ -1143,7 +1275,7 @@ impl WorkspaceEngine {
 
         let mut dirty_files: BTreeSet<FileId> = BTreeSet::new();
         let mut structure_changed = false;
-        let mut overflow = false;
+        let mut overflow = self.reconcile_pending;
 
         // Track net created/deleted/modified normalized paths across this revision.
         let mut added_paths: BTreeSet<String> = BTreeSet::new();
@@ -1186,11 +1318,17 @@ impl WorkspaceEngine {
         }
 
         if overflow {
-            let current_paths: BTreeSet<String> = source
-                .list_files()
-                .into_iter()
-                .map(|p| normalize_rel_path(&p))
-                .collect();
+            let listed = match source.list_files() {
+                Ok(listed) => listed,
+                Err(err) => {
+                    self.reconcile_pending = true;
+                    return self.abandoned(RevisionAbort::Discovery(err));
+                }
+            };
+            self.reconcile_pending = false;
+            self.skipped_paths = source.skipped_paths().into_iter().collect();
+            let current_paths: BTreeSet<String> =
+                listed.into_iter().map(|p| normalize_rel_path(&p)).collect();
             let existing: BTreeSet<String> = self.path_to_id.keys().cloned().collect();
             for old in existing.difference(&current_paths) {
                 deleted_paths.insert(old.clone());
@@ -1236,7 +1374,7 @@ impl WorkspaceEngine {
             if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
                 c_meta_changed = true;
             }
-            if is_c_header_rel(path) {
+            if is_c_header_rel(path) || self.is_dependency(path) {
                 header_structural_change = true;
             }
         }
@@ -1256,7 +1394,7 @@ impl WorkspaceEngine {
             if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
                 c_meta_changed = true;
             }
-            if is_c_header_rel(path) {
+            if is_c_header_rel(path) || self.is_dependency(path) {
                 header_structural_change = true;
             }
         }
@@ -1283,14 +1421,14 @@ impl WorkspaceEngine {
 
         // Apply additions.
         for rel in &added_paths {
-            if self.should_skip_or_ignore(rel) {
+            if self.should_skip_or_ignore(rel) || !source.is_target(rel) {
                 continue;
             }
             let Some(lang) = language_for_path(Path::new(rel)) else {
                 // Non-code file (e.g. pyproject.toml / setup.py) may still shadow probed_missing_paths.
                 continue;
             };
-            if !is_active_target_language(lang, self.compiled.active_languages()) {
+            if !self.tracks_language(lang) {
                 continue;
             }
             let fid = self.intern_file_id(rel);
@@ -1306,13 +1444,15 @@ impl WorkspaceEngine {
 
         // Apply modifications (may include files that were previously skipped or newly active).
         for rel in &modified_paths {
-            if self.should_skip_or_ignore(rel) {
+            if self.should_skip_or_ignore(rel)
+                || (!self.path_to_id.contains_key(rel) && !source.is_target(rel))
+            {
                 continue;
             }
             let Some(lang) = language_for_path(Path::new(rel)) else {
                 continue;
             };
-            if !is_active_target_language(lang, self.compiled.active_languages()) {
+            if !self.tracks_language(lang) {
                 continue;
             }
             let fid = self.intern_file_id(rel);
@@ -1385,24 +1525,11 @@ impl WorkspaceEngine {
             }
         }
 
-        if self.refresh_cpp_header_mode() {
-            for (&fid, rec) in &mut self.files {
-                if Path::new(&rec.rel_path)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    == Some("h")
-                {
-                    rec.digest = None;
-                    dirty_files.insert(fid);
-                    self.c_dirty = true;
-                    self.cpp_dirty = true;
-                }
-            }
-        }
+        let reclassified = self.refresh_header_languages(&dirty_files, source);
+        dirty_files.extend(reclassified);
 
-        let res = self.run_revision(dirty_files, None, structure_changed, source, &mut stats);
-        self.last_result = Some(res.clone());
-        res
+        let outcome = self.run_revision(dirty_files, None, structure_changed, source, &mut stats);
+        self.complete(outcome)
     }
 
     /// Atomically validates and applies a rule-set update.
@@ -1436,6 +1563,12 @@ impl WorkspaceEngine {
             new_compiled.active_languages().iter().copied().collect();
         let newly_activated_langs: BTreeSet<LanguageId> =
             new_active.difference(&old_active).copied().collect();
+        // List before installing anything, so a failed listing leaves the old rules in place.
+        let listed_for_new_langs = if newly_activated_langs.is_empty() {
+            Vec::new()
+        } else {
+            source.list_files().map_err(EngineUpdateError::Discovery)?
+        };
         let had_taint_rules = self
             .compiled
             .rules()
@@ -1479,9 +1612,13 @@ impl WorkspaceEngine {
 
         if diff.is_presentation_only() {
             stats.presentation_only_updates = diff.presentation_only.len();
-            let res = self.materialize_report(source, stats);
-            self.last_result = Some(res.clone());
-            return Ok(res);
+            self.reread_failed = false;
+            let mut outcome = Some(self.materialize_report(source, stats));
+            if self.reread_failed {
+                let all_files = self.invalidate_all();
+                outcome = self.run_revision(all_files, None, true, source, &mut stats);
+            }
+            return Ok(self.complete(outcome));
         }
 
         stats.rules_recompiled = diff.logic_changed.len() + diff.added.len();
@@ -1505,7 +1642,9 @@ impl WorkspaceEngine {
             let to_evict: Vec<(FileId, String)> = self
                 .files
                 .iter()
-                .filter(|(_, r)| deactivated_langs.contains(&r.language))
+                .filter(|(_, r)| {
+                    deactivated_langs.contains(&r.language) && !self.tracks_language(r.language)
+                })
                 .map(|(&fid, r)| (fid, r.rel_path.clone()))
                 .collect();
             for (fid, rel) in to_evict {
@@ -1519,14 +1658,14 @@ impl WorkspaceEngine {
             }
         }
         if !newly_activated_langs.is_empty() {
-            for raw_path in source.list_files() {
+            for raw_path in listed_for_new_langs {
                 let rel = normalize_rel_path(&raw_path);
                 if self.should_skip_or_ignore(&rel) {
                     continue;
                 }
                 if let Some(lang) = language_for_path(Path::new(&rel))
-                    && is_active_target_language(lang, self.compiled.active_languages())
-                    && newly_activated_langs.contains(&lang)
+                    && self.tracks_language(lang)
+                    && !self.path_to_id.contains_key(&rel)
                 {
                     let fid = self.intern_file_id(&rel);
                     dirty_files.insert(fid);
@@ -1534,21 +1673,9 @@ impl WorkspaceEngine {
                 }
             }
         }
-        let header_mode_flipped = self.refresh_cpp_header_mode();
-        if header_mode_flipped {
-            self.c_dirty = true;
-            self.cpp_dirty = true;
-            for (&fid, rec) in &mut self.files {
-                if Path::new(&rec.rel_path)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    == Some("h")
-                {
-                    rec.digest = None;
-                    dirty_files.insert(fid);
-                }
-            }
-        }
+        let reclassified = self.refresh_header_languages(&dirty_files, source);
+        structure_changed |= !reclassified.is_empty();
+        dirty_files.extend(reclassified);
 
         // For Go/C/C++ rule logic changes (or newly enabled taint / removals), mark affected
         // language files dirty so dual-view matching / bound specs / ProgramIndex stay identical
@@ -1579,7 +1706,7 @@ impl WorkspaceEngine {
         {
             self.c_dirty = true;
             for (&fid, rec) in &mut self.files {
-                if rec.effective_language == LanguageId::C {
+                if rec.analyzed_in(LanguageId::C) {
                     rec.digest = None;
                     dirty_files.insert(fid);
                 }
@@ -1592,7 +1719,7 @@ impl WorkspaceEngine {
         {
             self.cpp_dirty = true;
             for (&fid, rec) in &mut self.files {
-                if rec.effective_language == LanguageId::Cpp {
+                if rec.analyzed_in(LanguageId::Cpp) {
                     rec.digest = None;
                     dirty_files.insert(fid);
                 }
@@ -1613,15 +1740,14 @@ impl WorkspaceEngine {
             rec.py_rule_endpoints = None;
         }
 
-        let res = self.run_revision(
+        let outcome = self.run_revision(
             dirty_files,
             Some((&affected_names, &affected_ids)),
             structure_changed,
             source,
             &mut stats,
         );
-        self.last_result = Some(res.clone());
-        Ok(res)
+        Ok(self.complete(outcome))
     }
 
     /// Remaps shifted `RuleId`s by stable rule name, drops removed rules, and refreshes
@@ -1773,9 +1899,8 @@ impl WorkspaceEngine {
         }
         self.config.python_roots = normalized;
         let mut stats = EngineStats::default();
-        let res = self.run_revision(BTreeSet::new(), None, true, source, &mut stats);
-        self.last_result = Some(res.clone());
-        Ok(res)
+        let outcome = self.run_revision(BTreeSet::new(), None, true, source, &mut stats);
+        Ok(self.complete(outcome))
     }
 
     /// Forces re-analysis of all files belonging to `langs` (e.g., after a valid language
@@ -1803,36 +1928,82 @@ impl WorkspaceEngine {
             }
         }
         let mut stats = EngineStats::default();
-        let res = self.run_revision(dirty_files, None, true, source, &mut stats);
-        self.last_result = Some(res.clone());
-        res
+        let outcome = self.run_revision(dirty_files, None, true, source, &mut stats);
+        self.complete(outcome)
     }
 
-    /// Recomputes C++-only `.h` header classification to match cold `scan.rs`.
-    /// Returns `true` when the classification flipped.
-    fn refresh_cpp_header_mode(&mut self) -> bool {
-        let has_c_source_files = self.files.values().any(|r| {
-            r.language == LanguageId::C
-                && Path::new(&r.rel_path).extension().and_then(|e| e.to_str()) == Some("c")
-        });
-        let has_cpp_targets = self.files.values().any(|r| r.language == LanguageId::Cpp);
-        let new_mode = has_cpp_targets && !has_c_source_files;
-        let flipped = new_mode != self.cpp_header_mode;
-        self.cpp_header_mode = new_mode;
-        for rec in self.files.values_mut() {
-            rec.effective_language = if new_mode
-                && rec.language == LanguageId::C
-                && Path::new(&rec.rel_path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    == Some("h")
-            {
-                LanguageId::Cpp
-            } else {
-                rec.language
-            };
+    /// Whether files of `language` are kept: an active rule language, or any C-family file
+    /// while C or C++ rules are loaded (a header's language depends on its includers).
+    fn tracks_language(&self, language: LanguageId) -> bool {
+        let active = self.compiled.active_languages();
+        is_active_target_language(language, active)
+            || (is_c_family(language) && active.iter().copied().any(is_c_family))
+    }
+
+    /// Recomputes the languages of every C-family file, matching cold `scan.rs`. `changed`
+    /// files are re-read. Returns the files whose languages changed.
+    fn refresh_header_languages(
+        &mut self,
+        changed: &BTreeSet<FileId>,
+        source: &dyn WorkspaceSource,
+    ) -> BTreeSet<FileId> {
+        let has_headers = self.files.values().any(|r| is_shared_header(&r.rel_path));
+        for (fid, rec) in &mut self.files {
+            if !is_c_family(rec.language) {
+                continue;
+            }
+            if !has_headers {
+                rec.c_facts = None;
+            } else if rec.c_facts.is_none() || changed.contains(fid) {
+                let text = source.read_file(&rec.rel_path, self.config.max_file_bytes);
+                rec.c_facts = Some(match text {
+                    Ok(Some(text)) => c_file_facts(&text),
+                    _ => CFileFacts::default(),
+                });
+            }
         }
-        flipped
+
+        let members: Vec<FileId> = self
+            .files
+            .iter()
+            .filter(|(_, r)| is_c_family(r.language))
+            .map(|(&fid, _)| fid)
+            .collect();
+        let files: Vec<CFile<'_>> = members
+            .iter()
+            .map(|fid| {
+                let rec = &self.files[fid];
+                CFile {
+                    rel_path: &rec.rel_path,
+                    language: rec.language,
+                    facts: rec.c_facts.as_ref(),
+                }
+            })
+            .collect();
+        let languages = c_family_languages(&files, self.compiled.active_languages());
+
+        let mut reclassified = BTreeSet::new();
+        for (fid, views) in members.into_iter().zip(languages) {
+            let Some(rec) = self.files.get_mut(&fid) else {
+                continue;
+            };
+            let primary = views.first().copied().unwrap_or(rec.language);
+            let secondary = views.get(1).copied();
+            let inactive = views.is_empty();
+            if (primary, secondary, inactive)
+                == (rec.effective_language, rec.secondary_language, rec.inactive)
+            {
+                continue;
+            }
+            rec.effective_language = primary;
+            rec.secondary_language = secondary;
+            rec.inactive = inactive;
+            self.clear_file(fid);
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+            reclassified.insert(fid);
+        }
+        reclassified
     }
 
     // -------------------------------------------------------------------------
@@ -1840,14 +2011,23 @@ impl WorkspaceEngine {
     // -------------------------------------------------------------------------
 
     fn reset_unreadable_file(&mut self, fid: FileId, code: IncompleteCode) {
+        self.clear_file(fid);
+        if let Some(rec) = self.files.get_mut(&fid) {
+            rec.parse_incomplete =
+                vec![IncompleteSiteKey::new(fid, ByteSpan::new(0, 0), code, None)];
+        }
+    }
+
+    /// Drops everything derived from a file's contents.
+    fn clear_file(&mut self, fid: FileId) {
         if let Some(rec_mut) = self.files.get_mut(&fid) {
             rec_mut.digest = None;
-            rec_mut.parse_incomplete =
-                vec![IncompleteSiteKey::new(fid, ByteSpan::new(0, 0), code, None)];
+            rec_mut.parse_incomplete.clear();
             rec_mut.match_incomplete.clear();
             rec_mut.header_incomplete.clear();
             rec_mut.header_abs_paths.clear();
             rec_mut.included_headers.clear();
+            rec_mut.missing_includes.clear();
             rec_mut.local_header_rels.clear();
             rec_mut.structural_matches.clear();
             rec_mut.spec_match_spans.clear();
@@ -1864,7 +2044,77 @@ impl WorkspaceEngine {
         self.artifacts.remove(&ArtifactKey::BoundSpecs(fid));
     }
 
+    /// Drops every derived artifact and returns all files, so the next pass re-reads them.
+    fn invalidate_all(&mut self) -> BTreeSet<FileId> {
+        for rec in self.files.values_mut() {
+            rec.digest = None;
+            rec.py_rule_endpoints = None;
+        }
+        self.artifacts = ByteLruCache::new(self.config.cache.max_bytes);
+        self.taint_caches.clear();
+        self.cached_taint_findings.clear();
+        self.cached_taint_incomplete.clear();
+        self.program_model = ProgramModel::default();
+        self.python_index_state = None;
+        self.go_metadata_dirty = true;
+        self.c_metadata_dirty = true;
+        self.go_dirty = true;
+        self.c_dirty = true;
+        self.cpp_dirty = true;
+        self.files.keys().copied().collect()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.config
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Installs a completed revision, or returns the last one marked as cancelled.
+    fn complete(&mut self, outcome: Option<RevisionResult>) -> RevisionResult {
+        match outcome {
+            Some(result) => {
+                self.last_result = Some(result.clone());
+                result
+            }
+            None => self.abandoned(RevisionAbort::Cancelled),
+        }
+    }
+
+    /// Runs one revision, returning `None` if it was cancelled. If a file the revision relied
+    /// on can no longer be read, what was derived from it is stale: everything is redone, and
+    /// the file is recorded as unread.
     fn run_revision(
+        &mut self,
+        mut candidate_dirty_files: BTreeSet<FileId>,
+        mut rule_subset: Option<(&BTreeSet<String>, &[RuleId])>,
+        mut force_index_rebuild: bool,
+        source: &dyn WorkspaceSource,
+        stats: &mut EngineStats,
+    ) -> Option<RevisionResult> {
+        if self.stale {
+            candidate_dirty_files = self.invalidate_all();
+            rule_subset = None;
+            force_index_rebuild = true;
+        }
+        self.reread_failed = false;
+        let mut result = self.run_revision_once(
+            candidate_dirty_files,
+            rule_subset,
+            force_index_rebuild,
+            source,
+            stats,
+        );
+        if self.reread_failed && !self.cancelled() {
+            let all_files = self.invalidate_all();
+            result = self.run_revision_once(all_files, None, true, source, stats);
+        }
+        self.stale = self.cancelled();
+        (!self.stale).then_some(result)
+    }
+
+    fn run_revision_once(
         &mut self,
         candidate_dirty_files: BTreeSet<FileId>,
         rule_subset: Option<(&BTreeSet<String>, &[RuleId])>,
@@ -1873,11 +2123,14 @@ impl WorkspaceEngine {
         stats: &mut EngineStats,
     ) -> RevisionResult {
         let file_timeout = self.config.file_timeout;
+        let cancel_flag = self.config.cancel.clone();
+        let cancel = cancel_flag.as_deref();
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let parse_limits = ParseLimits {
             max_syntax_depth: self.config.max_syntax_depth,
             max_syntax_nodes: self.config.max_syntax_nodes,
             deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-            cancel: None,
+            cancel,
         };
         let match_limits = MatchLimits {
             max_states: self.config.max_match_states,
@@ -1888,6 +2141,8 @@ impl WorkspaceEngine {
             max_shape_depth: self.config.max_shape_depth,
             max_polymorphic_targets: self.config.max_polymorphic_targets,
             max_trace_hops: self.config.max_trace_hops,
+            deadline: None,
+            cancel,
         };
         let has_taint_rules = self
             .compiled
@@ -1918,22 +2173,19 @@ impl WorkspaceEngine {
 
         let go_target = build_go_target(&self.config);
         if has_go_rules && self.go_metadata_dirty {
-            self.go_metadata = discover_go_metadata_from_source(source, self.config.include_tests);
+            let load = discover_go_metadata_from_source(source, self.config.include_tests);
+            self.go_metadata = load.metadata;
+            self.go_metadata_errors = load.errors;
             self.go_metadata_dirty = false;
             self.go_dirty = true;
         } else if !has_go_rules {
             self.go_metadata = GoWorkspaceMetadata::default();
+            self.go_metadata_errors.clear();
             self.go_metadata_dirty = true;
         }
 
-        let has_c_targets = self
-            .files
-            .values()
-            .any(|r| r.effective_language == LanguageId::C);
-        let has_cpp_targets = self
-            .files
-            .values()
-            .any(|r| r.effective_language == LanguageId::Cpp);
+        let has_c_targets = self.files.values().any(|r| r.analyzed_in(LanguageId::C));
+        let has_cpp_targets = self.files.values().any(|r| r.analyzed_in(LanguageId::Cpp));
         let need_c_metadata = self.config.compile_commands.is_some()
             || (has_c_taint_rules && has_c_targets)
             || (has_cpp_taint_rules && has_cpp_targets);
@@ -2017,6 +2269,9 @@ impl WorkspaceEngine {
             let Some(rec) = self.files.get(&fid) else {
                 continue;
             };
+            if rec.inactive {
+                continue;
+            }
             let rel_path = rec.rel_path.clone();
             let language = rec.effective_language;
             let prev_digest = rec.digest;
@@ -2084,7 +2339,7 @@ impl WorkspaceEngine {
                 max_syntax_depth: parse_limits.max_syntax_depth,
                 max_syntax_nodes: parse_limits.max_syntax_nodes,
                 deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-                cancel: None,
+                cancel,
             };
 
             if language == LanguageId::Go {
@@ -2110,6 +2365,7 @@ impl WorkspaceEngine {
                         header_incomplete: Vec::new(),
                         header_abs_paths: Vec::new(),
                         included_headers: BTreeSet::new(),
+                        missing_includes: BTreeSet::new(),
                         local_header_rels: FxHashMap::default(),
                         structural_matches: BTreeMap::new(),
                         raw_specs: None,
@@ -2137,7 +2393,7 @@ impl WorkspaceEngine {
                     fid,
                     &match_limits,
                     file_limits.deadline,
-                    None,
+                    cancel,
                 );
                 let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> =
                     BTreeMap::new();
@@ -2174,6 +2430,7 @@ impl WorkspaceEngine {
                     header_incomplete: Vec::new(),
                     header_abs_paths: Vec::new(),
                     included_headers: BTreeSet::new(),
+                    missing_includes: BTreeSet::new(),
                     local_header_rels: FxHashMap::default(),
                     structural_matches,
                     raw_specs: if has_taint_rules {
@@ -2210,6 +2467,7 @@ impl WorkspaceEngine {
                 let mut header_incomplete = Vec::new();
                 let mut header_abs_paths = Vec::new();
                 let mut included_headers = BTreeSet::new();
+                let mut missing_includes = BTreeSet::new();
                 let mut local_header_rels = FxHashMap::default();
                 let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> =
                     BTreeMap::new();
@@ -2236,7 +2494,7 @@ impl WorkspaceEngine {
                             &match_limits,
                             Some(RuleMode::Search),
                             file_limits.deadline,
-                            None,
+                            cancel,
                         );
                         match_incomplete.extend(orig_match.incomplete);
                         for m in orig_match.findings {
@@ -2273,6 +2531,22 @@ impl WorkspaceEngine {
                         )
                     };
                     let tu_parent = tu_abs.as_deref().and_then(Path::parent);
+                    for site in &lowered_exp.incomplete {
+                        if site.code != IncompleteCode::MissingHeader {
+                            continue;
+                        }
+                        let origin = if site.file == fid {
+                            Some(&text)
+                        } else {
+                            lowered_exp
+                                .included_headers
+                                .iter()
+                                .find(|h| h.file_id == site.file)
+                                .map(|h| &h.text)
+                        };
+                        missing_includes
+                            .extend(origin.and_then(|t| include_file_name(t, site.span)));
+                    }
                     for hdr in lowered_exp.included_headers {
                         let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
                         included_headers.insert(hrel.clone());
@@ -2301,7 +2575,7 @@ impl WorkspaceEngine {
                             &match_limits,
                             Some(RuleMode::Taint),
                             file_limits.deadline,
-                            None,
+                            cancel,
                         );
                         for mut key in exp_match.incomplete {
                             let orig = lowered_exp.ast.resolve_origin(key.span);
@@ -2377,6 +2651,7 @@ impl WorkspaceEngine {
                     header_incomplete,
                     header_abs_paths,
                     included_headers,
+                    missing_includes,
                     local_header_rels,
                     structural_matches,
                     raw_specs: None,
@@ -2401,7 +2676,7 @@ impl WorkspaceEngine {
                 fid,
                 &match_limits,
                 file_limits.deadline,
-                None,
+                cancel,
             );
 
             let mut structural_matches: BTreeMap<String, Vec<StructuralMatch>> = BTreeMap::new();
@@ -2460,6 +2735,7 @@ impl WorkspaceEngine {
                 header_incomplete: Vec::new(),
                 header_abs_paths: Vec::new(),
                 included_headers: BTreeSet::new(),
+                missing_includes: BTreeSet::new(),
                 local_header_rels: FxHashMap::default(),
                 structural_matches,
                 raw_specs,
@@ -2475,12 +2751,39 @@ impl WorkspaceEngine {
             }
         };
 
+        let second_views: FxHashMap<FileId, LanguageId> = self
+            .files
+            .iter()
+            .filter_map(|(&fid, r)| Some((fid, r.secondary_language?)))
+            .collect();
+        let parse_views = |input: FileToProcess| {
+            if is_cancelled() {
+                return None;
+            }
+            let Some(&second) = second_views.get(&input.0) else {
+                return Some(parse_one(input));
+            };
+            let mut second_input = input.clone();
+            second_input.2 = second;
+            let mut parsed = parse_one(input);
+            parsed.add_view(parse_one(second_input));
+            Some(parsed)
+        };
+
         let parsed_results: Vec<ParsedFileUpdate> = if files_to_process.len() > 1
             && let Some(pool) = self.pool.as_ref()
         {
-            pool.install(|| files_to_process.into_par_iter().map(parse_one).collect())
+            pool.install(|| {
+                files_to_process
+                    .into_par_iter()
+                    .filter_map(parse_views)
+                    .collect()
+            })
         } else {
-            files_to_process.into_iter().map(parse_one).collect()
+            files_to_process
+                .into_iter()
+                .filter_map(parse_views)
+                .collect()
         };
 
         let mut fresh_bound_specs: FxHashMap<FileId, Arc<BoundSpecsMap>> = FxHashMap::default();
@@ -2519,7 +2822,6 @@ impl WorkspaceEngine {
                     changed_span_maps.insert(fid, (old_sm, new_sm));
                 }
 
-                rec.effective_language = parsed.effective_language;
                 rec.digest = Some(parsed.digest);
                 rec.go_active = parsed.go_active;
                 rec.parse_incomplete = parsed.parse_incomplete;
@@ -2527,6 +2829,7 @@ impl WorkspaceEngine {
                 rec.header_incomplete = parsed.header_incomplete;
                 rec.header_abs_paths = parsed.header_abs_paths;
                 rec.included_headers = parsed.included_headers;
+                rec.missing_includes = parsed.missing_includes;
                 rec.local_header_rels = parsed.local_header_rels;
                 rec.structural_matches = parsed.structural_matches;
                 rec.spec_match_spans = parsed
@@ -2615,6 +2918,9 @@ impl WorkspaceEngine {
                 .collect();
 
             for fid in unchanged_fids {
+                if is_cancelled() {
+                    break;
+                }
                 let (rel_path, language, go_active, needs_py_summary, needs_go_summary) = {
                     let rec = &self.files[&fid];
                     if !affected_langs.contains(&rec.effective_language) {
@@ -2652,7 +2958,7 @@ impl WorkspaceEngine {
                     max_syntax_depth: self.config.max_syntax_depth,
                     max_syntax_nodes: self.config.max_syntax_nodes,
                     deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-                    cancel: None,
+                    cancel,
                 };
                 let lowered =
                     parse_and_lower_file_with_limits(fid, language, Arc::clone(&text), &own_limits);
@@ -2662,7 +2968,7 @@ impl WorkspaceEngine {
                     fid,
                     &match_limits,
                     own_limits.deadline,
-                    None,
+                    cancel,
                 );
 
                 stats.files_rematched += 1;
@@ -2803,13 +3109,16 @@ impl WorkspaceEngine {
                 .map(|(&fid, r)| (fid, r.rel_path.clone()))
                 .collect();
             for (fid, rel_path) in missing_py_fids {
+                if is_cancelled() {
+                    break;
+                }
                 if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes) {
                     let own_limits = ParseLimits {
                         max_syntax_depth: self.config.max_syntax_depth,
                         max_syntax_nodes: self.config.max_syntax_nodes,
                         deadline: file_timeout
                             .and_then(|d| std::time::Instant::now().checked_add(d)),
-                        cancel: None,
+                        cancel,
                     };
                     let lowered = parse_and_lower_file_with_limits(
                         fid,
@@ -3044,6 +3353,9 @@ impl WorkspaceEngine {
                 > = FxHashMap::default();
 
                 for fid in needed_cfg_files {
+                    if is_cancelled() {
+                        break;
+                    }
                     let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
                         match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
                             Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
@@ -3071,7 +3383,7 @@ impl WorkspaceEngine {
                                 max_syntax_nodes: self.config.max_syntax_nodes,
                                 deadline: file_timeout
                                     .and_then(|d| std::time::Instant::now().checked_add(d)),
-                                cancel: None,
+                                cancel,
                             };
                             let lowered = parse_and_lower_file_with_limits(
                                 fid,
@@ -3105,7 +3417,7 @@ impl WorkspaceEngine {
                                     fid,
                                     &match_limits,
                                     None,
-                                    None,
+                                    cancel,
                                 );
                                 let mut grouped: BTreeMap<String, Vec<RawSpecMatch>> =
                                     BTreeMap::new();
@@ -3300,6 +3612,9 @@ impl WorkspaceEngine {
                     Arc<BTreeMap<String, Vec<RawSpecMatch>>>,
                 > = FxHashMap::default();
                 for &fid in &go_fids {
+                    if is_cancelled() {
+                        break;
+                    }
                     let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
                         match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
                             Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
@@ -3322,7 +3637,7 @@ impl WorkspaceEngine {
                                 max_syntax_nodes: self.config.max_syntax_nodes,
                                 deadline: file_timeout
                                     .and_then(|d| std::time::Instant::now().checked_add(d)),
-                                cancel: None,
+                                cancel,
                             };
                             let lowered = parse_and_lower_file_with_limits(
                                 fid,
@@ -3352,7 +3667,7 @@ impl WorkspaceEngine {
                                         fid,
                                         &match_limits,
                                         own_limits.deadline,
-                                        None,
+                                        cancel,
                                     );
                                     let mut grouped: BTreeMap<String, Vec<RawSpecMatch>> =
                                         BTreeMap::new();
@@ -3403,6 +3718,9 @@ impl WorkspaceEngine {
                     &mut probe,
                 );
                 stats.index_rebuilds += 1;
+                let mut go_model = std::mem::take(&mut self.go_program_model);
+                self.attribute_project_gap(&mut go_model, &go_fids);
+                self.go_program_model = go_model;
 
                 let go_file_paths: FxHashMap<FileId, String> = go_fids
                     .iter()
@@ -3539,6 +3857,19 @@ impl WorkspaceEngine {
         self.materialize_report(source, *stats)
     }
 
+    /// The index files a project-wide missing-metadata gap under its lowest `FileId`. A cold
+    /// scan numbers files in path order, which resident ids do not follow: use the first path.
+    fn attribute_project_gap(&self, model: &mut ProgramModel, fids: &[FileId]) {
+        let Some(&first) = fids.iter().min_by_key(|fid| &self.files[*fid].rel_path) else {
+            return;
+        };
+        for site in &mut model.incomplete {
+            if site.code == IncompleteCode::MissingBuildMetadata {
+                site.file = first;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn solve_c_family_taint(
         &mut self,
@@ -3548,7 +3879,7 @@ impl WorkspaceEngine {
         solve_extra_ids: &FxHashMap<String, FileId>,
         disk_root_ref: Option<&Path>,
         is_in_memory: bool,
-        taint_limits: &TaintLimits,
+        taint_limits: &TaintLimits<'_>,
         match_limits: &MatchLimits,
         source: &dyn WorkspaceSource,
         stats: &mut EngineStats,
@@ -3556,11 +3887,12 @@ impl WorkspaceEngine {
         let is_cpp = lang == LanguageId::Cpp;
         let max_file_bytes = self.config.max_file_bytes;
         let file_timeout = self.config.file_timeout;
+        let cancel = taint_limits.cancel;
         let fids: Vec<FileId> = self
             .files
             .iter()
             .filter(|(_, r)| {
-                r.effective_language == lang
+                r.analyzed_in(lang)
                     && if is_cpp {
                         r.cpp_summary.is_some()
                     } else {
@@ -3593,6 +3925,11 @@ impl WorkspaceEngine {
         let mut out_incomplete: Vec<HeaderIncompleteRecord> = Vec::new();
 
         for &fid in &fids {
+            if self.cancelled() {
+                break;
+            }
+            // A header analyzed in both languages has no cached CFGs: the cache is per file.
+            let two_views = self.files[&fid].secondary_language.is_some();
             let mut cfgs_opt = fresh_cfgs.get(&fid).cloned().or_else(|| {
                 match self.artifacts.get(&ArtifactKey::Cfgs(fid)) {
                     Some(CachedArtifact::Cfgs(c)) => Some(Arc::clone(c)),
@@ -3639,7 +3976,7 @@ impl WorkspaceEngine {
                     max_syntax_depth: self.config.max_syntax_depth,
                     max_syntax_nodes: self.config.max_syntax_nodes,
                     deadline: file_timeout.and_then(|d| std::time::Instant::now().checked_add(d)),
-                    cancel: None,
+                    cancel,
                 };
                 let lowered_exp = if is_cpp {
                     preprocess_and_lower_cpp_file(
@@ -3681,7 +4018,7 @@ impl WorkspaceEngine {
                         match_limits,
                         Some(RuleMode::Taint),
                         own_limits.deadline,
-                        None,
+                        cancel,
                     );
                     let (mut file_cfgs, bmap) = if is_cpp {
                         let local_types = extract_cpp_known_types(&lowered_exp.ast);
@@ -3725,16 +4062,18 @@ impl WorkspaceEngine {
                     let b_arc = Arc::new(bmap);
                     let cbytes = estimate_cfgs_bytes(&cfgs_arc);
                     let bbytes = estimate_bound_specs_bytes(&b_arc);
-                    self.artifacts.insert(
-                        ArtifactKey::Cfgs(fid),
-                        CachedArtifact::Cfgs(Arc::clone(&cfgs_arc)),
-                        cbytes,
-                    );
-                    self.artifacts.insert(
-                        ArtifactKey::BoundSpecs(fid),
-                        CachedArtifact::BoundSpecs(Arc::clone(&b_arc)),
-                        bbytes,
-                    );
+                    if !two_views {
+                        self.artifacts.insert(
+                            ArtifactKey::Cfgs(fid),
+                            CachedArtifact::Cfgs(Arc::clone(&cfgs_arc)),
+                            cbytes,
+                        );
+                        self.artifacts.insert(
+                            ArtifactKey::BoundSpecs(fid),
+                            CachedArtifact::BoundSpecs(Arc::clone(&b_arc)),
+                            bbytes,
+                        );
+                    }
                     cfgs_opt = Some(cfgs_arc);
                     bound_opt = Some(b_arc);
                 }
@@ -3803,6 +4142,8 @@ impl WorkspaceEngine {
             )
         };
         stats.index_rebuilds += 1;
+        let mut model = model;
+        self.attribute_project_gap(&mut model, &fids);
 
         let mut file_paths_all: FxHashMap<FileId, String> = self
             .files
@@ -3895,7 +4236,10 @@ impl WorkspaceEngine {
         if let Some(CachedArtifact::Text(t)) = self.artifacts.get(&ArtifactKey::Text(fid)) {
             return Some(Arc::clone(t));
         }
-        let text = source.read_file(rel_path, max_bytes).ok().flatten()?;
+        let Ok(Some(text)) = source.read_file(rel_path, max_bytes) else {
+            self.reread_failed = true;
+            return None;
+        };
         let bytes = text.len();
         self.artifacts.insert(
             ArtifactKey::Text(fid),
@@ -3935,14 +4279,16 @@ impl WorkspaceEngine {
             }
         }
         let mut metadata_error_rels: Vec<String> = Vec::new();
-        if let Some(meta) = self.c_build_metadata.as_ref() {
-            for (err_path, _err_msg) in &meta.metadata_errors {
-                let rel = compute_header_rel_path(err_path, disk_root, disk_root);
-                if !self.path_to_id.contains_key(&rel) {
-                    extra_paths.insert(rel.clone());
-                }
-                metadata_error_rels.push(rel);
+        let c_errors = self
+            .c_build_metadata
+            .iter()
+            .flat_map(|meta| &meta.metadata_errors);
+        for (err_path, _err_msg) in c_errors.chain(&self.go_metadata_errors) {
+            let rel = compute_header_rel_path(err_path, disk_root, disk_root);
+            if !self.path_to_id.contains_key(&rel) {
+                extra_paths.insert(rel.clone());
             }
+            metadata_error_rels.push(rel);
         }
         let extra_id_base = self.next_file_id + self.skipped_paths.len() as u32;
         let mut canonical_extra_ids: FxHashMap<String, FileId> = FxHashMap::default();
@@ -4088,16 +4434,30 @@ impl WorkspaceEngine {
             let Some(rel_path) = file_paths.get(&fid).cloned() else {
                 continue;
             };
+            // Only scan targets are re-read when they change, and the ids of other files are
+            // reassigned each revision: never cache the text of an included non-target.
+            if !self.files.contains_key(&fid) {
+                let text = match header_abs_by_id.get(&fid) {
+                    Some(abs) => crate::scan::read_bounded_utf8(abs, max_bytes)
+                        .ok()
+                        .flatten()
+                        .map(Arc::<str>::from),
+                    None => source.read_file(&rel_path, max_bytes).ok().flatten(),
+                };
+                match text {
+                    Some(text) => {
+                        text_store.insert(fid, text);
+                    }
+                    None => self.reread_failed = true,
+                }
+                continue;
+            }
             if let Some(CachedArtifact::Text(t)) = self.artifacts.peek(&ArtifactKey::Text(fid)) {
                 text_store.insert(fid, Arc::clone(t));
                 continue;
             }
             if let Some(text) = self.load_text_cached(fid, &rel_path, source, max_bytes) {
                 text_store.insert(fid, text);
-            } else if let Some(abs) = header_abs_by_id.get(&fid)
-                && let Ok(Some(content)) = crate::scan::read_bounded_utf8(abs, max_bytes)
-            {
-                text_store.insert(fid, Arc::<str>::from(content));
             }
         }
 
@@ -4169,6 +4529,7 @@ impl WorkspaceEngine {
             report,
             exit_code,
             stats,
+            aborted: None,
         }
     }
 
@@ -4186,6 +4547,9 @@ impl WorkspaceEngine {
                 rel_path: rel_path.to_string(),
                 language: lang,
                 effective_language: lang,
+                secondary_language: None,
+                inactive: false,
+                c_facts: None,
                 digest: None,
                 go_active: true,
                 parse_incomplete: Vec::new(),
@@ -4193,6 +4557,7 @@ impl WorkspaceEngine {
                 header_incomplete: Vec::new(),
                 header_abs_paths: Vec::new(),
                 included_headers: BTreeSet::new(),
+                missing_includes: BTreeSet::new(),
                 local_header_rels: FxHashMap::default(),
                 structural_matches: BTreeMap::new(),
                 spec_match_spans: BTreeMap::new(),

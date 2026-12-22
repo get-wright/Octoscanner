@@ -453,3 +453,371 @@ rules:
     assert_eq!(out_bad.status.code(), Some(2));
     assert!(out_bad.stdout.is_empty());
 }
+
+// =============================================================================
+// C/C++ header languages and extensions (PR #17 review)
+// =============================================================================
+
+const GETS_RULES: &str = r#"rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: cpp-gets
+    languages: [cpp]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+"#;
+
+const CPP_GETS_RULE: &str = r#"rules:
+  - id: cpp-gets
+    languages: [cpp]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+"#;
+
+const C_GETS_RULE: &str = r#"rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+"#;
+
+fn scan_tree(rules: &str, files: &[(&str, &str)]) -> (Option<i32>, Value) {
+    let dir = TempDir::new("headers");
+    let rules_path = dir.write("rules.yaml", rules);
+    let src = dir.path().join("src");
+    for (rel, content) in files {
+        dir.write(&format!("src/{rel}"), content);
+    }
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules_path)
+        .args(["--format", "json"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    let json = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    (out.status.code(), json)
+}
+
+/// `(rule, file)` of every finding, in report order.
+fn rule_files(report: &Value) -> Vec<(String, String)> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["rule"].as_str().unwrap().to_string(),
+                f["file"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(r, f)| (r.to_string(), f.to_string()))
+        .collect()
+}
+
+fn assert_no_degradation(report: &Value) {
+    assert_eq!(
+        report["completeness"]["has_degradation"], false,
+        "{}",
+        report["completeness"]
+    );
+}
+
+const CPP_HEADER: &str =
+    "namespace io {\nclass Reader {\npublic:\n    void read(char *b) { gets(b); }\n};\n}\n";
+const C_HEADER: &str = "static void read_c(char *b) { gets(b); }\n";
+
+#[test]
+fn header_only_project_is_scanned_as_cpp_under_cpp_rules() {
+    let (code, report) = scan_tree(CPP_GETS_RULE, &[("reader.h", CPP_HEADER)]);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "reader.h")]));
+    assert_no_degradation(&report);
+    assert_eq!(code, Some(1));
+
+    // Also when the header reads as C, and when C rules are loaded as well.
+    let (_, report) = scan_tree(CPP_GETS_RULE, &[("plain.h", C_HEADER)]);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "plain.h")]));
+    let (_, report) = scan_tree(GETS_RULES, &[("plain.h", C_HEADER)]);
+    assert_eq!(
+        rule_files(&report),
+        pairs(&[("c-gets", "plain.h"), ("cpp-gets", "plain.h")])
+    );
+}
+
+#[test]
+fn cpp_header_next_to_c_sources_is_not_parsed_as_c() {
+    let files = [
+        ("reader.h", CPP_HEADER),
+        (
+            "main.cpp",
+            "#include \"reader.h\"\nint main() { return 0; }\n",
+        ),
+        ("legacy.c", "int legacy(void) { return 0; }\n"),
+    ];
+    let (_, report) = scan_tree(GETS_RULES, &files);
+    assert_no_degradation(&report);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "reader.h")]));
+
+    // With only C rules the C++ header is out of their reach, not a syntax error.
+    let (code, report) = scan_tree(C_GETS_RULE, &files);
+    assert_no_degradation(&report);
+    assert_eq!(rule_files(&report), pairs(&[]));
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn header_is_analyzed_in_the_language_of_each_including_unit() {
+    let files = [
+        ("shared.h", C_HEADER),
+        ("c_only.h", "static void other(char *b) { gets(b); }\n"),
+        ("wrap.h", "#include \"shared.h\"\n"),
+        ("app.cpp", "#include \"wrap.h\"\nint main() { return 0; }\n"),
+        (
+            "lib.c",
+            "#include \"shared.h\"\n#include <c_only.h>\nint lib(void) { return 0; }\n",
+        ),
+    ];
+    let (_, report) = scan_tree(GETS_RULES, &files);
+    assert_eq!(
+        rule_files(&report),
+        pairs(&[
+            ("c-gets", "c_only.h"),
+            ("c-gets", "shared.h"),
+            ("cpp-gets", "shared.h"),
+        ])
+    );
+    // A C++ unit's header is scanned even though `.c` files are around but no C rule is loaded.
+    let (_, report) = scan_tree(CPP_GETS_RULE, &files);
+    assert_eq!(rule_files(&report), pairs(&[("cpp-gets", "shared.h")]));
+}
+
+#[test]
+fn further_cpp_extensions_are_scanned_and_modules_report_a_gap() {
+    for ext in ["cppm", "ixx", "ipp", "inl", "tpp"] {
+        let name = format!("unit.{ext}");
+        let (_, report) = scan_tree(CPP_GETS_RULE, &[(name.as_str(), C_HEADER)]);
+        assert_eq!(rule_files(&report), pairs(&[("cpp-gets", name.as_str())]));
+    }
+    for name in ["m.cppm", "m.ixx"] {
+        let module = "export module geo;\nimport std.core;\nint area(int w) { return w; }\n";
+        let (_, report) = scan_tree(CPP_GETS_RULE, &[(name, module)]);
+        assert!(
+            report["completeness"]["summary"]["precision_gap"]["UNSUPPORTED_LANGUAGE_CONSTRUCT"]
+                .as_u64()
+                .is_some(),
+            "{name}: {}",
+            report["completeness"]
+        );
+        assert_no_degradation(&report);
+    }
+}
+
+// =============================================================================
+// Lost analysis is reported (PR #17 review)
+// =============================================================================
+
+const GO_EXEC_RULE: &str = r#"rules:
+  - id: go-exec
+    languages: [go]
+    severity: ERROR
+    message: exec
+    pattern: exec.Command(...)
+"#;
+
+/// `(file, code)` of every diagnostic with the given code.
+fn diagnostics(report: &Value, code: &str) -> Vec<String> {
+    report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == code)
+        .map(|d| d["file"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn malformed_go_metadata_is_an_analysis_degradation() {
+    let main = ("main.go", "package main\n\nfunc main() {}\n");
+    for (name, content) in [
+        ("go.mod", "modul example.com/m\n"),
+        ("go.mod", "go 1.22\n"),
+        ("go.mod", "module example.com/m\n\nrequire (\n"),
+        ("go.work", "go 1.22\n\nuse (\n\t./a\n"),
+        ("sub/go.mod", "module \"unterminated\n"),
+        ("go.work", "go 1.22\n\nuse ./absent\n"),
+    ] {
+        let (code, report) = scan_tree(GO_EXEC_RULE, &[main, (name, content)]);
+        assert_eq!(
+            diagnostics(&report, "BUILD_METADATA_ERROR").len(),
+            1,
+            "{name} {content:?}: {}",
+            report["completeness"]
+        );
+        assert_eq!(code, Some(3), "{name} {content:?}");
+    }
+
+    // Valid files using every current directive, and the empty go.mod that carves a
+    // directory out of its parent module, are fine.
+    let (code, report) = scan_tree(
+        GO_EXEC_RULE,
+        &[
+            main,
+            (
+                "go.mod",
+                "module example.com/m\n\ngo 1.25\n\ntool example.com/x/cmd\n\nignore ./node_modules\n",
+            ),
+            ("carved/go.mod", ""),
+        ],
+    );
+    assert_eq!(diagnostics(&report, "BUILD_METADATA_ERROR").len(), 0);
+    assert_eq!(code, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_go_metadata_and_walk_errors_are_analysis_degradations() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("go_unreadable");
+    let rules = dir.write("rules.yaml", GO_EXEC_RULE);
+    dir.write("src/main.go", "package main\n\nfunc main() {}\n");
+    let go_mod = dir.write("src/go.mod", "module example.com/m\n");
+    // Ignored for targets, but still searched for module files.
+    dir.write("src/.gitignore", "data/\n");
+    dir.write("src/data/keep", "");
+    let data = dir.path().join("src/data");
+    let lock = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    for (path, restore) in [(&go_mod, 0o644), (&data, 0o755)] {
+        lock(path, 0o000);
+        let privileged = fs::File::open(&go_mod).is_ok() && fs::read_dir(&data).is_ok();
+        let out = Command::new(bin())
+            .args(["scan", "--rules"])
+            .arg(&rules)
+            .args(["--format", "json"])
+            .arg(dir.path().join("src"))
+            .output()
+            .unwrap();
+        lock(path, restore);
+        if privileged {
+            return;
+        }
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(
+            diagnostics(&report, "BUILD_METADATA_ERROR").len(),
+            1,
+            "{}: {}",
+            path.display(),
+            report["completeness"]
+        );
+        assert_eq!(out.status.code(), Some(3));
+    }
+}
+
+#[test]
+fn file_timeout_in_the_preprocessed_view_keeps_search_findings() {
+    let dir = TempDir::new("timeout_findings");
+    let rules = dir.write(
+        "rules.yaml",
+        r#"rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: c-flow
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: flow
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#,
+    );
+    // Small as written, far too large to preprocess within the limit once included.
+    dir.write(
+        "inc/big.h",
+        &"int declared_in_a_big_header;\n".repeat(60_000),
+    );
+    dir.write(
+        "src/main.c",
+        "#include <big.h>\nvoid f(char *b) { gets(b); }\n",
+    );
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--file-timeout", "0.05", "-I"])
+        .arg(dir.path().join("inc"))
+        .arg(dir.path().join("src"))
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !diagnostics(&report, "FILE_TIMEOUT_EXCEEDED").is_empty(),
+        "{}",
+        report["completeness"]
+    );
+    assert_eq!(rule_files(&report), pairs(&[("c-gets", "main.c")]));
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn build_constrained_files_are_named_but_ignored_ones_are_only_counted() {
+    let dir = TempDir::new("named_skips");
+    let rules = dir.write("rules.yaml", GO_EXEC_RULE);
+    dir.write("src/go.mod", "module example.com/m\n");
+    dir.write("src/main.go", "package main\n\nfunc main() {}\n");
+    dir.write("src/shell_windows.go", "package main\n");
+    dir.write("src/tagged.go", "//go:build never\n\npackage main\n");
+    dir.write("src/vendor/dep/dep.go", "package dep\n");
+
+    let render = |args: &[&str]| {
+        let out = Command::new(bin())
+            .args(["scan", "--rules"])
+            .arg(&rules)
+            .args(["--goos", "linux"])
+            .args(args)
+            .arg(dir.path().join("src"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let named = ["shell_windows.go", "tagged.go"];
+
+    let json: Value = serde_json::from_str(&render(&["--format", "json"])).unwrap();
+    assert_eq!(diagnostics(&json, "EXCLUDED_BY_BUILD_CONSTRAINT"), named);
+    assert_eq!(json["completeness"]["complete"], true);
+    assert_eq!(
+        json["completeness"]["summary"]["skipped_scope"]["EXCLUDED_BY_IGNORE_OR_VENDOR"],
+        1
+    );
+    assert!(diagnostics(&json, "EXCLUDED_BY_IGNORE_OR_VENDOR").is_empty());
+
+    let sarif = render(&["--format", "sarif"]);
+    let text = render(&["--verbose-incomplete"]);
+    for name in named {
+        assert!(sarif.contains(&format!("\"uri\": \"{name}\"")), "{sarif}");
+        assert!(text.contains(name), "{text}");
+    }
+    assert!(!sarif.contains("vendor/dep") && !text.contains("vendor"));
+    assert!(!text.contains("Incomplete analysis"), "{text}");
+    assert!(!render(&[]).contains("tagged.go"));
+}

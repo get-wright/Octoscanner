@@ -369,7 +369,11 @@ pub fn build_scan_report(
             }
             IncompleteClass::SkippedScope => {
                 *skip_counts.entry(key.code).or_insert(0) += 1;
-                continue;
+                // Build-constrained files are named; ignored and vendored ones are only
+                // counted, so that a dependency tree does not flood the report.
+                if key.code != IncompleteCode::ExcludedByBuildConstraint {
+                    continue;
+                }
             }
         }
         let file = file_paths
@@ -514,6 +518,9 @@ pub fn render_human(
         }
         if verbose_incomplete {
             for d in &report.completeness.diagnostics {
+                if d.class == IncompleteClass::SkippedScope {
+                    continue;
+                }
                 match &d.rule {
                     Some(rule) => writeln!(
                         out,
@@ -526,6 +533,14 @@ pub fn render_human(
                         d.class, d.code, d.file, d.start_byte, d.end_byte
                     )?,
                 }
+            }
+        }
+    }
+
+    if verbose_incomplete {
+        for d in &report.completeness.diagnostics {
+            if d.class == IncompleteClass::SkippedScope {
+                writeln!(out, "[{}] {} {}", d.class, d.code, d.file)?;
             }
         }
     }
@@ -887,6 +902,12 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
             locations: Vec::new(),
             associated_rule: None,
         });
+    }
+
+    for diag in &report.completeness.diagnostics {
+        if diag.class == IncompleteClass::SkippedScope {
+            notifications.push(sarif_diagnostic_notification(diag, "note"));
+        }
     }
 
     if skipped_total > 0 {

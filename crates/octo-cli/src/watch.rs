@@ -2,14 +2,14 @@
 //! strictly OSI-permissive OS file watcher ([`crate::watcher`]).
 
 use crate::engine::{
-    CacheConfig, EngineConfig, EngineUpdateError, RevisionResult, WatchEvent, WorkspaceEngine,
-    WorkspaceSource,
+    CacheConfig, EngineConfig, EngineUpdateError, RevisionAbort, RevisionResult, WatchEvent,
+    WorkspaceEngine, WorkspaceSource,
 };
 use crate::scan::{
     DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, ScanConfig,
-    ValidatedScanConfig, discover_targets, install_cancel_handler, language_for_path,
-    normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots, validate_scan_config,
-    write_output_atomic,
+    ValidatedScanConfig, check_go_metadata, discover_targets, install_cancel_handler,
+    language_for_path, normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots,
+    validate_scan_config, write_output_atomic,
 };
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
 use globset::GlobSet;
@@ -19,10 +19,7 @@ use octo_core::{
     LanguageId, ScanReport, render_human, render_json, render_json_compact, render_sarif,
     render_sarif_compact,
 };
-use octo_lang::{
-    FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag, parse_go_mod,
-    parse_go_work,
-};
+use octo_lang::{FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag};
 use octo_match::RuleSource;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,8 +147,11 @@ struct CachedIgnoreMatcher {
     /// Canonicalized watch root; ignore evaluation walks top-down strictly below this path
     /// (`depth >= 1`) so ancestor rules matching `probe_root` itself never prune files inside it.
     probe_root: PathBuf,
-    /// Per-directory compiled matcher containing `.gitignore` (when enabled) + `.octoscannerignore`.
-    dir_matchers: FxHashMap<PathBuf, Gitignore>,
+    /// Per-directory `.octoscannerignore` matchers. As in `scan`, a match in any of them
+    /// takes precedence over every `.gitignore`.
+    octo_matchers: FxHashMap<PathBuf, Gitignore>,
+    /// Per-directory `.gitignore` matchers (empty when gitignore handling is disabled).
+    git_matchers: FxHashMap<PathBuf, Gitignore>,
     /// Repo-level `.git/info/exclude` matcher paired with its canonicalized repo root (when enabled).
     git_exclude: Option<(PathBuf, Gitignore)>,
     /// Global gitignore matcher (when enabled).
@@ -161,16 +161,23 @@ struct CachedIgnoreMatcher {
 impl CachedIgnoreMatcher {
     fn build(probe_root: &Path, no_gitignore: bool) -> Self {
         let canon_root = fs::canonicalize(probe_root).unwrap_or_else(|_| probe_root.to_path_buf());
-        let mut dir_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
+        let mut octo_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
+        let mut git_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
+        let mut index_dir = |dir: &Path| {
+            if let Some(gi) = compile_ignore_file(dir, ".octoscannerignore") {
+                octo_matchers.insert(dir.to_path_buf(), gi);
+            }
+            if !no_gitignore && let Some(gi) = compile_ignore_file(dir, ".gitignore") {
+                git_matchers.insert(dir.to_path_buf(), gi);
+            }
+        };
         let mut git_exclude: Option<(PathBuf, Gitignore)> = None;
 
         // Index ignore files in `canon_root` and its enclosing repository ancestors so
         // repo-level rules apply to files inside `canon_root` (without testing `canon_root` itself).
         for ancestor in canon_root.ancestors() {
             let canon_anc = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
-            if let Some(gi) = compile_dir_ignore(&canon_anc, no_gitignore) {
-                dir_matchers.insert(canon_anc.clone(), gi);
-            }
+            index_dir(&canon_anc);
             if !no_gitignore && git_exclude.is_none() {
                 let exclude_file = canon_anc.join(".git").join("info").join("exclude");
                 if exclude_file.is_file() {
@@ -206,9 +213,7 @@ impl CachedIgnoreMatcher {
                     let dir = entry.path();
                     if dir != canon_root {
                         let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                        if let Some(gi) = compile_dir_ignore(&canon_dir, no_gitignore) {
-                            dir_matchers.insert(canon_dir, gi);
-                        }
+                        index_dir(&canon_dir);
                     }
                 }
             }
@@ -223,7 +228,8 @@ impl CachedIgnoreMatcher {
 
         Self {
             probe_root: canon_root,
-            dir_matchers,
+            octo_matchers,
+            git_matchers,
             git_exclude,
             git_global,
         }
@@ -256,15 +262,17 @@ impl CachedIgnoreMatcher {
     }
 
     fn match_single(&self, path: &Path, is_dir: bool) -> Match<&ignore::gitignore::Glob> {
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            if let Some(gi) = self.dir_matchers.get(dir) {
-                let m = gi.matched(path, is_dir);
-                if !m.is_none() {
-                    return m;
+        for matchers in [&self.octo_matchers, &self.git_matchers] {
+            let mut cur = path.parent();
+            while let Some(dir) = cur {
+                if let Some(gi) = matchers.get(dir) {
+                    let m = gi.matched(path, is_dir);
+                    if !m.is_none() {
+                        return m;
+                    }
                 }
+                cur = dir.parent();
             }
-            cur = dir.parent();
         }
         if let Some((repo_root, gi)) = &self.git_exclude
             && path.starts_with(repo_root)
@@ -284,21 +292,13 @@ impl CachedIgnoreMatcher {
     }
 }
 
-fn compile_dir_ignore(dir: &Path, no_gitignore: bool) -> Option<Gitignore> {
-    let gitignore_path = dir.join(".gitignore");
-    let octoignore_path = dir.join(".octoscannerignore");
-    let has_git = !no_gitignore && gitignore_path.is_file();
-    let has_octo = octoignore_path.is_file();
-    if !has_git && !has_octo {
+fn compile_ignore_file(dir: &Path, name: &str) -> Option<Gitignore> {
+    let file = dir.join(name);
+    if !file.is_file() {
         return None;
     }
     let mut builder = GitignoreBuilder::new(dir);
-    if has_git {
-        let _ = builder.add(&gitignore_path);
-    }
-    if has_octo {
-        let _ = builder.add(&octoignore_path);
-    }
+    let _ = builder.add(&file);
     builder.build().ok()
 }
 
@@ -313,6 +313,8 @@ struct FsWorkspaceSource {
     abs_to_rel: Mutex<FxHashMap<PathBuf, String>>,
     ignore_matcher: Mutex<Option<CachedIgnoreMatcher>>,
     single_file_roots: BTreeSet<PathBuf>,
+    /// Default exclusions found by the last successful discovery.
+    skipped: Mutex<Vec<String>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -346,6 +348,7 @@ impl FsWorkspaceSource {
             abs_to_rel: Mutex::new(FxHashMap::default()),
             ignore_matcher: Mutex::new(None),
             single_file_roots,
+            skipped: Mutex::new(Vec::new()),
             cancel,
         }
     }
@@ -380,6 +383,9 @@ impl FsWorkspaceSource {
         }
         if let Ok(mut guard) = self.abs_to_rel.lock() {
             *guard = new_a2r;
+        }
+        if let Ok(mut guard) = self.skipped.lock() {
+            *guard = discovery.skipped_paths;
         }
         Ok(list)
     }
@@ -459,8 +465,12 @@ impl WorkspaceSource for FsWorkspaceSource {
             .map_err(|err| format!("failed to read `{}`: {err}", abs.display()))
     }
 
-    fn list_files(&self) -> Vec<String> {
-        self.discover_all().unwrap_or_default()
+    fn list_files(&self) -> Result<Vec<String>, String> {
+        self.discover_all()
+    }
+
+    fn skipped_paths(&self) -> Vec<String> {
+        self.skipped.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     fn path_exists(&self, rel_path: &str) -> bool {
@@ -477,6 +487,10 @@ impl WorkspaceSource for FsWorkspaceSource {
 
     fn abs_path(&self, rel_path: &str) -> Option<PathBuf> {
         Some(self.abs_for_rel(rel_path))
+    }
+
+    fn is_target(&self, rel_path: &str) -> bool {
+        !self.is_ignored_by_ignore_files(&self.abs_for_rel(rel_path))
     }
 }
 
@@ -667,78 +681,6 @@ fn collect_watch_roots(config: &WatchConfig, probe_root: &Path) -> Vec<PathBuf> 
     roots.into_iter().collect()
 }
 
-fn strip_go_line_comment(raw_line: &str) -> &str {
-    let bytes = raw_line.as_bytes();
-    let mut in_quote = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && in_quote {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_quote = !in_quote;
-        } else if !in_quote && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            return &raw_line[..i];
-        }
-        i += 1;
-    }
-    raw_line
-}
-
-fn validate_go_directives(content: &str, allowed_keywords: &[&str]) -> Result<(), String> {
-    let mut depth = 0usize;
-    for (line_no, raw_line) in content.lines().enumerate() {
-        let line = strip_go_line_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if depth == 0 {
-            let kw = line.split_whitespace().next().unwrap_or("");
-            if !allowed_keywords.contains(&kw) {
-                return Err(format!(
-                    "line {}: unrecognized directive `{kw}`",
-                    line_no + 1
-                ));
-            }
-        }
-        let mut in_q = false;
-        let mut esc = false;
-        for ch in line.chars() {
-            if esc {
-                esc = false;
-                continue;
-            }
-            if in_q {
-                if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_q = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_q = true,
-                '(' => depth += 1,
-                ')' => {
-                    if depth == 0 {
-                        return Err(format!("line {}: unexpected `)`", line_no + 1));
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-        if in_q {
-            return Err(format!("line {}: unterminated string literal", line_no + 1));
-        }
-    }
-    if depth != 0 {
-        return Err("unclosed `(` block".to_string());
-    }
-    Ok(())
-}
-
 fn validate_compile_flags(content: &str) -> Result<(), String> {
     for (line_no, raw_line) in content.lines().enumerate() {
         let trimmed = raw_line.trim();
@@ -783,56 +725,14 @@ fn validate_metadata_files(
             continue;
         }
         match name {
-            "go.mod" => match fs::read_to_string(path) {
+            "go.mod" | "go.work" => match fs::read_to_string(path) {
                 Ok(content) => {
-                    if !content.trim().is_empty() {
-                        if let Err(msg) = validate_go_directives(
-                            &content,
-                            &[
-                                "module",
-                                "go",
-                                "require",
-                                "replace",
-                                "exclude",
-                                "retract",
-                                "toolchain",
-                                "godebug",
-                            ],
-                        ) {
-                            eprintln!(
-                                "error: invalid go.mod metadata in `{}`: {msg}",
-                                path.display()
-                            );
-                            all_ok = false;
-                        } else if parse_go_mod("", &content).is_none() {
-                            eprintln!(
-                                "error: invalid go.mod metadata in `{}`: missing valid `module` directive",
-                                path.display()
-                            );
-                            all_ok = false;
-                        }
-                    }
-                }
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {err}", path.display());
-                    all_ok = false;
-                }
-            },
-            "go.work" => match fs::read_to_string(path) {
-                Ok(content) => {
-                    if !content.trim().is_empty() {
-                        if let Err(msg) = validate_go_directives(
-                            &content,
-                            &["go", "use", "replace", "toolchain", "godebug"],
-                        ) {
-                            eprintln!(
-                                "error: invalid go.work metadata in `{}`: {msg}",
-                                path.display()
-                            );
-                            all_ok = false;
-                        } else {
-                            let _ = parse_go_work("", &content);
-                        }
+                    if let Err(msg) = check_go_metadata(name, &content) {
+                        eprintln!(
+                            "error: invalid {name} metadata in `{}`: {msg}",
+                            path.display()
+                        );
+                        all_ok = false;
                     }
                 }
                 Err(err) => {
@@ -1011,6 +911,7 @@ impl PendingBatch {
         events: Vec<RawWatchEvent>,
         classifier: &WatchClassifier,
         fs_source: &FsWorkspaceSource,
+        engine: &WorkspaceEngine,
     ) {
         for ev in events {
             match ev {
@@ -1021,13 +922,19 @@ impl PendingBatch {
                     self.changed_labels.insert("full rescan".to_string());
                 }
                 RawWatchEvent::Created(p) => {
-                    self.classify_single(&p, FileEventKind::Created, classifier, fs_source);
+                    self.classify_single(&p, FileEventKind::Created, classifier, fs_source, engine);
                 }
                 RawWatchEvent::Modified(p) => {
-                    self.classify_single(&p, FileEventKind::Modified, classifier, fs_source);
+                    self.classify_single(
+                        &p,
+                        FileEventKind::Modified,
+                        classifier,
+                        fs_source,
+                        engine,
+                    );
                 }
                 RawWatchEvent::Deleted(p) => {
-                    self.classify_single(&p, FileEventKind::Deleted, classifier, fs_source);
+                    self.classify_single(&p, FileEventKind::Deleted, classifier, fs_source, engine);
                 }
                 RawWatchEvent::Renamed { from, to } => {
                     let from_self = classifier.is_self_output(&from);
@@ -1035,14 +942,16 @@ impl PendingBatch {
                     if from_self && to_self {
                         continue;
                     }
-                    let from_special = !from_self
-                        && (classifier.is_rule_path(&from)
-                            || classifier.is_ignore_file(&from)
-                            || classifier.is_metadata_file(&from));
-                    let to_special = !to_self
-                        && (classifier.is_rule_path(&to)
-                            || classifier.is_ignore_file(&to)
-                            || classifier.is_metadata_file(&to));
+                    let is_special = |path: &Path| {
+                        classifier.is_rule_path(path)
+                            || classifier.is_ignore_file(path)
+                            || classifier.is_metadata_file(path)
+                            || fs_source
+                                .rel_for_abs(path)
+                                .is_some_and(|rel| engine.is_dependency(&rel))
+                    };
+                    let from_special = !from_self && is_special(&from);
+                    let to_special = !to_self && is_special(&to);
                     if from_special || to_special {
                         if !from_self {
                             self.classify_single(
@@ -1050,6 +959,7 @@ impl PendingBatch {
                                 FileEventKind::Deleted,
                                 classifier,
                                 fs_source,
+                                engine,
                             );
                         }
                         if !to_self {
@@ -1058,6 +968,7 @@ impl PendingBatch {
                                 FileEventKind::Created,
                                 classifier,
                                 fs_source,
+                                engine,
                             );
                         }
                         continue;
@@ -1113,6 +1024,7 @@ impl PendingBatch {
         kind: FileEventKind,
         classifier: &WatchClassifier,
         fs_source: &FsWorkspaceSource,
+        engine: &WorkspaceEngine,
     ) {
         if classifier.is_self_output(path) {
             return;
@@ -1154,18 +1066,19 @@ impl PendingBatch {
             return;
         };
         let is_pyproject = path.file_name().and_then(|s| s.to_str()) == Some("pyproject.toml");
-        if !is_pyproject && language_for_path(Path::new(&rel)).is_none() {
+        let is_dependency = engine.is_dependency(&rel);
+        if !is_pyproject && !is_dependency && language_for_path(Path::new(&rel)).is_none() {
             return;
         }
         match kind {
             FileEventKind::Created => {
-                if !fs_source.is_ignored_by_ignore_files(path) {
+                if is_dependency || !fs_source.is_ignored_by_ignore_files(path) {
                     self.changed_labels.insert(rel.clone());
                     self.source_events.push(WatchEvent::Created(rel));
                 }
             }
             FileEventKind::Modified => {
-                if !fs_source.is_ignored_by_ignore_files(path) {
+                if is_dependency || !fs_source.is_ignored_by_ignore_files(path) {
                     self.changed_labels.insert(rel.clone());
                     self.source_events.push(WatchEvent::Modified(rel));
                 }
@@ -1270,6 +1183,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         include_dirs: config.scan.include_dirs.clone(),
         defines: config.scan.defines.clone(),
         cache: CacheConfig::default(),
+        cancel: Some(Arc::clone(&cancel)),
     };
 
     let fs_source = FsWorkspaceSource::new(
@@ -1292,9 +1206,13 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             }
             return ExitCode::from(2);
         }
-        Err(EngineUpdateError::InvalidMetadata(msg)) => {
+        Err(EngineUpdateError::InvalidMetadata(msg) | EngineUpdateError::Discovery(msg)) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
+        }
+        Err(EngineUpdateError::Cancelled) => {
+            eprintln!("cancelled: watch interrupted by signal");
+            return ExitCode::from(130);
         }
     };
 
@@ -1355,17 +1273,21 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             return ExitCode::SUCCESS;
         }
 
-        let initial_events = os_adapter.wait_raw(Duration::from_millis(200));
+        let mut initial_events = os_adapter.wait_raw(Duration::from_millis(200));
         if cancel.load(Ordering::Relaxed) {
             eprintln!("cancelled: watch interrupted by signal");
             return ExitCode::from(130);
+        }
+        if initial_events.is_empty() {
+            // A move out of the watched tree reports only `from`; nothing else wakes us.
+            initial_events = os_adapter.flush_raw();
         }
         if initial_events.is_empty() {
             continue;
         }
 
         let mut batch = PendingBatch::new();
-        batch.absorb(initial_events, &classifier, &fs_source);
+        batch.absorb(initial_events, &classifier, &fs_source, &engine);
 
         // Coalesce burst filesystem events over the configured debounce window.
         let debounce_deadline = Instant::now() + debounce;
@@ -1377,12 +1299,12 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             let remaining = debounce_deadline.saturating_duration_since(Instant::now());
             let more = os_adapter.wait_raw(remaining.min(Duration::from_millis(50)));
             if !more.is_empty() {
-                batch.absorb(more, &classifier, &fs_source);
+                batch.absorb(more, &classifier, &fs_source, &engine);
             }
         }
         let flushed = os_adapter.flush_raw();
         if !flushed.is_empty() {
-            batch.absorb(flushed, &classifier, &fs_source);
+            batch.absorb(flushed, &classifier, &fs_source, &engine);
         }
 
         if batch.is_empty() {
@@ -1409,11 +1331,22 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             fs_source.invalidate_ignore_cache();
         }
         let mut events_to_apply = batch.source_events;
-        if batch.overflow || batch.ignore_dirty {
+        if batch.overflow || batch.ignore_dirty || engine.reconcile_pending() {
             events_to_apply.push(WatchEvent::Overflow);
         }
+        // An abandoned reconciliation leaves the report stale: keep applying rule and
+        // metadata edits to the engine, but emit nothing until a revision completes.
+        let mut abandoned = false;
         if !events_to_apply.is_empty() {
-            latest_result = Some(engine.apply_events(&events_to_apply, &fs_source));
+            let result = engine.apply_events(&events_to_apply, &fs_source);
+            match &result.aborted {
+                Some(RevisionAbort::Discovery(msg)) => {
+                    eprintln!("error: {msg}");
+                    abandoned = true;
+                }
+                Some(RevisionAbort::Cancelled) => abandoned = true,
+                None => latest_result = Some(result),
+            }
         }
 
         // 3. On valid metadata changes (or external `-I` header edits), force re-analysis for
@@ -1449,9 +1382,13 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                                 eprintln!("{err}");
                             }
                         }
-                        Err(EngineUpdateError::InvalidMetadata(msg)) => {
+                        Err(
+                            EngineUpdateError::InvalidMetadata(msg)
+                            | EngineUpdateError::Discovery(msg),
+                        ) => {
                             eprintln!("error: {msg}");
                         }
+                        Err(EngineUpdateError::Cancelled) => {}
                     }
                 }
                 Err(errs) => {
@@ -1462,7 +1399,13 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             }
         }
 
-        if let Some(res) = latest_result {
+        // A signal during the batch: never emit a partly applied revision.
+        if cancel.load(Ordering::Relaxed) {
+            eprintln!("cancelled: watch interrupted by signal");
+            return ExitCode::from(130);
+        }
+
+        if let Some(res) = latest_result.filter(|r| !abandoned && r.aborted.is_none()) {
             cycle += 1;
             let changed: Vec<String> = batch.changed_labels.into_iter().collect();
             if let Err(err) = emit_cycle_output(

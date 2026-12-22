@@ -1,3 +1,6 @@
+use crate::headers::{
+    CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
+};
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -20,9 +23,9 @@ use octo_lang::{
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits,
-    analyze_local_taint_with_hints, bind_taint_specs, bind_taint_specs_resolved,
-    compute_relevant_funcs, solve_taint_rule, solve_taint_rule_with_bound_specs,
+    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits, bind_taint_specs,
+    bind_taint_specs_resolved, compute_relevant_funcs, solve_taint_rule,
+    solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -85,7 +88,7 @@ pub(crate) struct TargetFile {
 
 pub(crate) struct DiscoveryOutput {
     pub(crate) targets: Vec<TargetFile>,
-    skipped_paths: Vec<String>,
+    pub(crate) skipped_paths: Vec<String>,
     pub(crate) probe_root: PathBuf,
     header_base_dir: Option<PathBuf>,
 }
@@ -498,6 +501,67 @@ fn record_incomplete_with_headers(
     }
 }
 
+/// Sets each C-family target to the language it is analyzed in, dropping those no loaded rule
+/// applies to. A header analyzed in both languages appears twice under one `FileId`.
+fn assign_c_family_languages(
+    pool: &rayon::ThreadPool,
+    targets: &mut Vec<TargetFile>,
+    active: &[LanguageId],
+    max_file_bytes: u64,
+) {
+    let has_headers = targets.iter().any(|t| is_shared_header(&t.rel_path));
+    let facts: Vec<Option<CFileFacts>> = pool.install(|| {
+        targets
+            .par_iter()
+            .map(|t| {
+                if !has_headers || !is_c_family(t.language) {
+                    return None;
+                }
+                let text = read_bounded_utf8(&t.abs_path, max_file_bytes);
+                Some(c_file_facts(&text.ok()??))
+            })
+            .collect()
+    });
+    let members: Vec<usize> = (0..targets.len())
+        .filter(|&i| is_c_family(targets[i].language))
+        .collect();
+    let files: Vec<CFile<'_>> = members
+        .iter()
+        .map(|&i| CFile {
+            rel_path: &targets[i].rel_path,
+            language: targets[i].language,
+            facts: facts[i].as_ref(),
+        })
+        .collect();
+    let mut languages: FxHashMap<usize, Vec<LanguageId>> = members
+        .iter()
+        .copied()
+        .zip(c_family_languages(&files, active))
+        .collect();
+
+    let mut kept = Vec::with_capacity(targets.len());
+    let mut second_views = Vec::new();
+    for (idx, mut target) in std::mem::take(targets).into_iter().enumerate() {
+        let views = languages.remove(&idx);
+        if views.as_ref().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        target.file_id = FileId(kept.len() as u32);
+        if let Some(views) = views {
+            target.language = views[0];
+            if let Some(&second) = views.get(1) {
+                second_views.push(TargetFile {
+                    language: second,
+                    ..target.clone()
+                });
+            }
+        }
+        kept.push(target);
+    }
+    kept.append(&mut second_views);
+    *targets = kept;
+}
+
 pub(crate) fn is_active_target_language(lang: LanguageId, active_langs: &[LanguageId]) -> bool {
     active_langs.contains(&lang)
 }
@@ -579,7 +643,7 @@ fn solve_and_materialize_prebound(
     program_model: &ProgramModel,
     files: &[PreboundFileRef<'_>],
     models: &LibraryModelCatalog,
-    taint_limits: &TaintLimits,
+    taint_limits: &TaintLimits<'_>,
     rule_meta_map: &FxHashMap<RuleId, CompiledRuleMeta>,
     file_paths: &FxHashMap<FileId, String>,
     file_abs_paths: &FxHashMap<FileId, PathBuf>,
@@ -966,27 +1030,6 @@ pub fn run_scan_with_cfg_threshold(
         return ExitCode::from(130);
     }
 
-    // In C++-only projects (no `.c` source files), treat `.h` headers as C++ so C++
-    // `mode: search` rules match `.h` headers and C++-only `.h` headers never emit spurious
-    // C `SyntaxParseError` degradations. Shared `.h` headers in mixed C/C++ projects are
-    // still analyzed inside each including TU in that TU's language (ADR 0002).
-    let has_c_source_files = discovery.targets.iter().any(|t| {
-        t.language == LanguageId::C && t.abs_path.extension().and_then(|e| e.to_str()) == Some("c")
-    });
-    let has_cpp_targets = discovery
-        .targets
-        .iter()
-        .any(|t| t.language == LanguageId::Cpp);
-    if has_cpp_targets && !has_c_source_files {
-        for t in &mut discovery.targets {
-            if t.language == LanguageId::C
-                && t.abs_path.extension().and_then(|e| e.to_str()) == Some("h")
-            {
-                t.language = LanguageId::Cpp;
-            }
-        }
-    }
-
     let pool = match rayon::ThreadPoolBuilder::new()
         .num_threads(config.jobs)
         .build()
@@ -997,6 +1040,13 @@ pub fn run_scan_with_cfg_threshold(
             return ExitCode::from(2);
         }
     };
+
+    assign_c_family_languages(
+        &pool,
+        &mut discovery.targets,
+        compiled.active_languages(),
+        config.max_file_bytes,
+    );
 
     let rule_meta: Vec<_> = compiled.rules().to_vec();
     let has_taint_rules = rule_meta.iter().any(|r| r.mode == RuleMode::Taint);
@@ -1058,6 +1108,8 @@ pub fn run_scan_with_cfg_threshold(
         max_shape_depth: config.max_shape_depth,
         max_polymorphic_targets: config.max_polymorphic_targets,
         max_trace_hops: config.max_trace_hops,
+        deadline: scan_deadline,
+        cancel: Some(cancel.as_ref()),
     };
     let library_models = LibraryModelCatalog::default_python();
     let c_models = LibraryModelCatalog::default_c();
@@ -1073,11 +1125,12 @@ pub fn run_scan_with_cfg_threshold(
         go_target.goarch = arch.clone();
     }
     go_target.include_tests = config.include_tests;
-    let go_metadata = if has_go_rules {
+    let go_load = if has_go_rules {
         discover_go_metadata(&probe_root, config.include_tests)
     } else {
-        GoWorkspaceMetadata::default()
+        GoMetadataLoad::default()
     };
+    let go_metadata = go_load.metadata;
 
     let mut file_paths: FxHashMap<FileId, String> = discovery
         .targets
@@ -1210,7 +1263,6 @@ pub fn run_scan_with_cfg_threshold(
                 };
 
                 let mut search_findings = Vec::new();
-                let mut taint_findings = Vec::new();
                 let mut taint_data: Option<TaintFileData> = None;
                 let mut go_taint_data: Option<GoTaintFileData> = None;
                 let mut c_taint_data: Option<CTaintFileData> = None;
@@ -1316,92 +1368,93 @@ pub fn run_scan_with_cfg_threshold(
                             &local_header_rels,
                             bounded_by_scan,
                         );
-                        if lowered_exp.timed_out {
-                            return acc;
-                        }
-                        let exp_match = match_file_with_mode(
-                            &compiled,
-                            &lowered_exp.ast,
-                            target.file_id,
-                            &match_limits,
-                            Some(RuleMode::Taint),
-                            effective_deadline,
-                            Some(cancel.as_ref()),
-                        );
-                        if exp_match.cancelled || cancel.load(Ordering::Relaxed) {
-                            acc.cancelled = true;
-                            return acc;
-                        }
-                        let mapped_match_incomplete =
-                            exp_match.incomplete.into_iter().map(|mut key| {
-                                let orig = lowered_exp.ast.resolve_origin(key.span);
-                                key.file = orig.file;
-                                key.span = orig.range;
-                                key
-                            });
-                        record_incomplete_with_headers(
-                            &mut acc,
-                            mapped_match_incomplete,
-                            target.file_id,
-                            &local_header_rels,
-                            bounded_by_scan,
-                        );
-                        if is_cpp {
-                            // ADR 0005 batch memory discipline: the bounded preprocessor already
-                            // expanded local `#include`s into `lowered_exp.ast`, so every class
-                            // and destructor visible to this TU is present locally. Lower CFGs,
-                            // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
-                            let local_types = extract_cpp_known_types(&lowered_exp.ast);
-                            let (mut file_cfgs, mut summary) = lower_cpp_file_and_extract_summary(
+                        // A timeout here keeps the findings the search view already made.
+                        if !lowered_exp.timed_out {
+                            let exp_match = match_file_with_mode(
+                                &compiled,
+                                &lowered_exp.ast,
                                 target.file_id,
-                                &target.rel_path,
-                                &lowered_exp.ast,
-                                &local_types,
+                                &match_limits,
+                                Some(RuleMode::Taint),
+                                effective_deadline,
+                                Some(cancel.as_ref()),
                             );
-                            let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
-                                &file_cfgs,
-                                &lowered_exp.ast,
-                                &exp_match.raw_taint_specs,
-                                &exp_match.indirect_sink_hints,
-                                &mut summary.matched_indirect_sites,
-                            );
-                            file_cfgs.drop_symbols();
-                            cpp_taint_data = Some(CppTaintFileData {
-                                file_id: target.file_id,
-                                cfgs: file_cfgs,
-                                summary,
-                                bound_specs,
-                                rule_ids: cpp_rule_ids,
-                                local_header_rels,
-                            });
-                            drop(lowered_exp.ast);
-                        } else {
-                            let mut file_cfgs =
-                                lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
-                            let mut summary = extract_c_file_index_summary(
+                            if exp_match.cancelled || cancel.load(Ordering::Relaxed) {
+                                acc.cancelled = true;
+                                return acc;
+                            }
+                            let mapped_match_incomplete =
+                                exp_match.incomplete.into_iter().map(|mut key| {
+                                    let orig = lowered_exp.ast.resolve_origin(key.span);
+                                    key.file = orig.file;
+                                    key.span = orig.range;
+                                    key
+                                });
+                            record_incomplete_with_headers(
+                                &mut acc,
+                                mapped_match_incomplete,
                                 target.file_id,
-                                &target.rel_path,
-                                &lowered_exp.ast,
-                                &file_cfgs,
+                                &local_header_rels,
+                                bounded_by_scan,
                             );
-                            let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
-                                &file_cfgs,
-                                &lowered_exp.ast,
-                                &exp_match.raw_taint_specs,
-                                &exp_match.indirect_sink_hints,
-                                &mut summary.matched_indirect_sites,
-                            );
-                            file_cfgs.drop_symbols();
-                            c_taint_data = Some(CTaintFileData {
-                                file_id: target.file_id,
-                                cfgs: file_cfgs,
-                                summary,
-                                bound_specs,
-                                rule_ids: c_rule_ids,
-                                local_header_rels,
-                            });
-                            // Drop lowered expanded AST immediately after CFG, summary, and spec binding (ADR 0005).
-                            drop(lowered_exp.ast);
+                            if is_cpp {
+                                // ADR 0005 batch memory discipline: the bounded preprocessor already
+                                // expanded local `#include`s into `lowered_exp.ast`, so every class
+                                // and destructor visible to this TU is present locally. Lower CFGs,
+                                // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
+                                let local_types = extract_cpp_known_types(&lowered_exp.ast);
+                                let (mut file_cfgs, mut summary) =
+                                    lower_cpp_file_and_extract_summary(
+                                        target.file_id,
+                                        &target.rel_path,
+                                        &lowered_exp.ast,
+                                        &local_types,
+                                    );
+                                let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
+                                    &file_cfgs,
+                                    &lowered_exp.ast,
+                                    &exp_match.raw_taint_specs,
+                                    &exp_match.indirect_sink_hints,
+                                    &mut summary.matched_indirect_sites,
+                                );
+                                file_cfgs.drop_symbols();
+                                cpp_taint_data = Some(CppTaintFileData {
+                                    file_id: target.file_id,
+                                    cfgs: file_cfgs,
+                                    summary,
+                                    bound_specs,
+                                    rule_ids: cpp_rule_ids,
+                                    local_header_rels,
+                                });
+                                drop(lowered_exp.ast);
+                            } else {
+                                let mut file_cfgs =
+                                    lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
+                                let mut summary = extract_c_file_index_summary(
+                                    target.file_id,
+                                    &target.rel_path,
+                                    &lowered_exp.ast,
+                                    &file_cfgs,
+                                );
+                                let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
+                                    &file_cfgs,
+                                    &lowered_exp.ast,
+                                    &exp_match.raw_taint_specs,
+                                    &exp_match.indirect_sink_hints,
+                                    &mut summary.matched_indirect_sites,
+                                );
+                                file_cfgs.drop_symbols();
+                                c_taint_data = Some(CTaintFileData {
+                                    file_id: target.file_id,
+                                    cfgs: file_cfgs,
+                                    summary,
+                                    bound_specs,
+                                    rule_ids: c_rule_ids,
+                                    local_header_rels,
+                                });
+                                // Drop lowered expanded AST immediately after CFG, summary, and spec binding (ADR 0005).
+                                drop(lowered_exp.ast);
+                            }
                         }
                     }
                 } else {
@@ -1485,21 +1538,6 @@ pub fn run_scan_with_cfg_threshold(
                                 raw_specs: match_out.raw_taint_specs,
                                 rule_endpoints,
                             });
-                        } else {
-                            let taint_out = analyze_local_taint_with_hints(
-                                &file_cfgs,
-                                &lowered.ast,
-                                &match_out.raw_taint_specs,
-                                &[],
-                                &default_library_models,
-                                &taint_limits,
-                            );
-                            record_incomplete(
-                                &mut acc.incomplete,
-                                taint_out.incomplete,
-                                bounded_by_scan,
-                            );
-                            taint_findings = taint_out.findings;
                         }
                     }
 
@@ -1508,7 +1546,7 @@ pub fn run_scan_with_cfg_threshold(
                     drop(lowered.ast);
                 }
 
-                if !search_findings.is_empty() || !taint_findings.is_empty() {
+                if !search_findings.is_empty() {
                     let mut pushed_tu_text = false;
                     let mut ensure_tu_text = |acc: &mut WorkerResult| {
                         if !pushed_tu_text {
@@ -1531,34 +1569,8 @@ pub fn run_scan_with_cfg_threshold(
                             });
                         }
                     }
-                    for tf in taint_findings {
-                        if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
-                            ensure_tu_text(&mut acc);
-                            let trace = tf
-                                .trace
-                                .into_iter()
-                                .map(|step| RawTraceStep {
-                                    kind: step.kind,
-                                    file: target.file_id,
-                                    rel_path: target.rel_path.clone(),
-                                    span: step.span,
-                                    message: step.message,
-                                })
-                                .collect();
-                            acc.findings.push(RawFinding {
-                                rule_id: tf.rule_id,
-                                rule_name: meta.rule_id.clone(),
-                                severity: meta.severity,
-                                message: meta.message.clone(),
-                                file: target.file_id,
-                                rel_path: target.rel_path.clone(),
-                                span: tf.sink_span,
-                                trace,
-                            });
-                        }
-                    }
                 } else {
-                    // Release source buffer immediately for files without structural/local findings (ADR 0005);
+                    // Release source buffer immediately for files without structural findings (ADR 0005);
                     // cross-file taint findings reload text on demand only for referenced files.
                     drop(text);
                 }
@@ -1617,9 +1629,12 @@ pub fn run_scan_with_cfg_threshold(
             }
         }
     }
-    let mut metadata_error_rels: Vec<String> =
-        Vec::with_capacity(c_build_metadata.metadata_errors.len());
-    for (err_path, err_msg) in &c_build_metadata.metadata_errors {
+    let mut metadata_error_rels: Vec<String> = Vec::new();
+    for (err_path, err_msg) in c_build_metadata
+        .metadata_errors
+        .iter()
+        .chain(&go_load.errors)
+    {
         eprintln!("warning: {err_msg}");
         let rel = compute_header_rel_path(err_path, header_base_dir.as_deref(), Some(&probe_root));
         if !target_id_by_rel.contains_key(&rel) {
@@ -2069,7 +2084,10 @@ impl<'a> TargetRegistry<'a> {
         let Some(lang) = language_for_path(path) else {
             return Ok(());
         };
-        if !self.active_set.contains(&lang) {
+        // Every C-family file is kept while C or C++ rules are loaded: a header's language
+        // depends on its includers, whichever rules they are analyzed by.
+        let family_active = is_c_family(lang) && self.active_set.iter().copied().any(is_c_family);
+        if !self.active_set.contains(&lang) && !family_active {
             return Ok(());
         }
         let rel_path = compute_rel_path(path, &canon, single_root, self.common_root.as_deref());
@@ -2471,7 +2489,9 @@ pub(crate) fn language_for_path(path: &Path) -> Option<LanguageId> {
         "py" | "pyi" => Some(LanguageId::Python),
         "go" => Some(LanguageId::Go),
         "c" | "h" => Some(LanguageId::C),
-        "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" => Some(LanguageId::Cpp),
+        "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "cppm" | "ixx" | "ipp" | "inl" | "tpp" => {
+            Some(LanguageId::Cpp)
+        }
         _ => None,
     }
 }
@@ -2487,7 +2507,7 @@ pub(crate) fn normalize_slashes(path: &Path) -> String {
 
 struct InterprocRunCtx<'a> {
     pool: &'a rayon::ThreadPool,
-    taint_limits: &'a TaintLimits,
+    taint_limits: &'a TaintLimits<'a>,
     rule_meta_map: &'a FxHashMap<RuleId, CompiledRuleMeta>,
     file_paths: &'a FxHashMap<FileId, String>,
     file_abs_paths: &'a FxHashMap<FileId, PathBuf>,
@@ -2649,10 +2669,173 @@ fn solve_and_collect_interproc_with_all_specs(
     acc.all_findings.extend(pending_taint_findings);
 }
 
-pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoWorkspaceMetadata {
-    let mut metadata = GoWorkspaceMetadata::default();
+fn strip_go_line_comment(raw_line: &str) -> &str {
+    let bytes = raw_line.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_quote {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return &raw_line[..i];
+        }
+        i += 1;
+    }
+    raw_line
+}
+
+fn validate_go_directives(content: &str, allowed_keywords: &[&str]) -> Result<(), String> {
+    let mut depth = 0usize;
+    for (line_no, raw_line) in content.lines().enumerate() {
+        let line = strip_go_line_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if depth == 0 {
+            let kw = line.split_whitespace().next().unwrap_or("");
+            if !allowed_keywords.contains(&kw) {
+                return Err(format!(
+                    "line {}: unrecognized directive `{kw}`",
+                    line_no + 1
+                ));
+            }
+        }
+        let mut in_q = false;
+        let mut esc = false;
+        for ch in line.chars() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if in_q {
+                if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_q = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_q = true,
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        return Err(format!("line {}: unexpected `)`", line_no + 1));
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if in_q {
+            return Err(format!("line {}: unterminated string literal", line_no + 1));
+        }
+    }
+    if depth != 0 {
+        return Err("unclosed `(` block".to_string());
+    }
+    Ok(())
+}
+
+/// Rejects a `go.mod` or `go.work` that would be silently misread. An empty file is allowed:
+/// an empty `go.mod` is how a directory is carved out of its parent module.
+pub(crate) fn check_go_metadata(name: &str, content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Ok(());
+    }
+    if name == "go.work" {
+        return validate_go_directives(content, &["go", "use", "replace", "toolchain", "godebug"]);
+    }
+    validate_go_directives(
+        content,
+        &[
+            "module",
+            "go",
+            "require",
+            "replace",
+            "exclude",
+            "retract",
+            "toolchain",
+            "godebug",
+            "tool",
+            "ignore",
+        ],
+    )?;
+    match parse_go_mod("", content) {
+        Some(_) => Ok(()),
+        None => Err("missing valid `module` directive".to_string()),
+    }
+}
+
+/// Go module metadata of a workspace, with the files and directories that could not be read.
+#[derive(Default)]
+pub(crate) struct GoMetadataLoad {
+    pub(crate) metadata: GoWorkspaceMetadata,
+    pub(crate) errors: Vec<(PathBuf, String)>,
+    module_dirs: BTreeSet<String>,
+}
+
+impl GoMetadataLoad {
+    /// Adds the `go.mod` or `go.work` found at `path`, in directory `rel_dir` of the workspace.
+    pub(crate) fn add(&mut self, path: PathBuf, rel_dir: &str, content: Result<&str, String>) {
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some("go.work") => "go.work",
+            _ => "go.mod",
+        };
+        let content = match content {
+            Ok(content) => content,
+            Err(err) => {
+                let msg = format!("failed to read `{}`: {err}", path.display());
+                self.errors.push((path, msg));
+                return;
+            }
+        };
+        if let Err(msg) = check_go_metadata(name, content) {
+            let msg = format!("invalid {name} metadata in `{}`: {msg}", path.display());
+            self.errors.push((path, msg));
+            return;
+        }
+        if name == "go.work" {
+            self.metadata
+                .workspaces
+                .push(parse_go_work(rel_dir, content));
+        } else if let Some(module) = parse_go_mod(rel_dir, content) {
+            self.module_dirs.insert(module.dir.clone());
+            self.metadata.modules.push(module);
+        }
+    }
+
+    /// Member directories named by `go.work` `use` directives whose `go.mod` was not found.
+    pub(crate) fn unloaded_members(&self) -> Vec<String> {
+        let members: BTreeSet<&String> = self
+            .metadata
+            .workspaces
+            .iter()
+            .flat_map(|ws| &ws.uses)
+            .filter(|dir| !self.module_dirs.contains(*dir))
+            .collect();
+        members.into_iter().cloned().collect()
+    }
+}
+
+fn walk_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            walk_error_path(err)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> GoMetadataLoad {
+    let mut load = GoMetadataLoad::default();
     if !probe_root.is_dir() {
-        return metadata;
+        return load;
     }
     let mut builder = WalkBuilder::new(probe_root);
     builder
@@ -2677,7 +2860,16 @@ pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> Go
     });
 
     let mut found_files: Vec<PathBuf> = Vec::new();
-    for entry in builder.build().flatten() {
+    for entry in builder.build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                let path = walk_error_path(&err).unwrap_or(probe_root).to_path_buf();
+                let msg = format!("failed to search for Go module files: {err}");
+                load.errors.push((path, msg));
+                continue;
+            }
+        };
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
@@ -2688,53 +2880,36 @@ pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> Go
     }
     found_files.sort();
 
-    let mut seen_mod_dirs: BTreeSet<String> = BTreeSet::new();
     for path in found_files {
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
         let rel_dir = path
             .parent()
             .and_then(|p| p.strip_prefix(probe_root).ok())
             .map(|p| normalize_rel_path(&normalize_slashes(p)))
             .unwrap_or_default();
-        match path.file_name().and_then(|n| n.to_str()) {
-            Some("go.mod") => {
-                if let Some(m) = parse_go_mod(&rel_dir, &content) {
-                    seen_mod_dirs.insert(m.dir.clone());
-                    metadata.modules.push(m);
-                }
-            }
-            Some("go.work") => {
-                metadata.workspaces.push(parse_go_work(&rel_dir, &content));
-            }
-            _ => {}
-        }
+        let content = fs::read_to_string(&path).map_err(|err| err.to_string());
+        load.add(path, &rel_dir, content.as_deref().map_err(String::clone));
     }
 
     // Load any member module `go.mod` files referenced by `go.work` `use` directives that were
     // outside the walked tree (e.g., sibling `../mod` or excluded subtrees).
-    let use_dirs: Vec<String> = metadata
-        .workspaces
-        .iter()
-        .flat_map(|ws| ws.uses.iter().cloned())
-        .collect();
-    for use_dir in use_dirs {
-        if seen_mod_dirs.contains(&use_dir) {
-            continue;
-        }
+    for use_dir in load.unloaded_members() {
         let mod_path = if use_dir.is_empty() {
             probe_root.join("go.mod")
         } else {
             probe_root.join(&use_dir).join("go.mod")
         };
-        if let Ok(content) = fs::read_to_string(&mod_path)
-            && let Some(m) = parse_go_mod(&use_dir, &content)
-        {
-            seen_mod_dirs.insert(m.dir.clone());
-            metadata.modules.push(m);
+        // A member that was walked but rejected is already reported.
+        if load.errors.iter().any(|(path, _)| *path == mod_path) {
+            continue;
         }
+        let content = fs::read_to_string(&mod_path).map_err(|err| err.to_string());
+        load.add(
+            mod_path,
+            &use_dir,
+            content.as_deref().map_err(String::clone),
+        );
     }
 
-    metadata
+    load.errors.sort();
+    load
 }

@@ -902,3 +902,347 @@ fn watch_ancestor_gitignore_matching_probe_root_does_not_ignore_watched_files() 
     let exit = send_sigterm_and_wait(&mut child);
     assert_eq!(exit.code(), Some(130));
 }
+
+// =============================================================================
+// Watch must equal a cold scan (PR #17 review)
+// =============================================================================
+
+fn cold_scan_json(rules: &Path, src: &Path, extra: &[&str]) -> (Option<i32>, Value) {
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(rules)
+        .args(["--format", "json"])
+        .args(extra)
+        .arg(src)
+        .output()
+        .unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "cold scan produced invalid JSON: {e}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), json)
+}
+
+struct Watch {
+    child: Child,
+    stdout: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl Watch {
+    fn spawn(rules: &Path, src: &Path, extra: &[&str], envs: &[(&str, &str)]) -> (Self, Value) {
+        let mut child = Command::new(bin())
+            .envs(envs.iter().copied())
+            .args(["watch", "--rules"])
+            .arg(rules)
+            .args(["--format", "json", "--debounce-ms", "50"])
+            .args(extra)
+            .arg(src)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = spawn_line_reader(child.stdout.take().unwrap());
+        let stderr = spawn_line_reader(child.stderr.take().unwrap());
+        let line = recv_line_timeout(&stdout, Duration::from_secs(10), "initial cycle");
+        let initial = serde_json::from_str(&line).unwrap();
+        wait_for_stderr_contains(&stderr, "watching ", Duration::from_secs(5));
+        (
+            Self {
+                child,
+                stdout,
+                stderr,
+            },
+            initial,
+        )
+    }
+
+    /// Waits for a cycle whose findings and completeness equal the given cold scan.
+    fn expect(&self, label: &str, cold: &Value) -> Value {
+        let (_, json) = recv_json_matching(&self.stdout, Duration::from_secs(8), label, |v| {
+            v["findings"] == cold["findings"] && v["completeness"] == cold["completeness"]
+        });
+        json
+    }
+
+    /// Drains every cycle emitted within `window`.
+    fn drain(&self, window: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + window;
+        let mut out = Vec::new();
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(line) = self.stdout.recv_timeout(rem) else {
+                break;
+            };
+            out.push(serde_json::from_str(&line).unwrap());
+        }
+        out
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn finding_count(v: &Value) -> usize {
+    v["findings"].as_array().map_or(0, Vec::len)
+}
+
+/// Restores owner permissions on drop so a failing test can still clean up.
+#[cfg(unix)]
+struct Unreadable(PathBuf);
+
+#[cfg(unix)]
+impl Unreadable {
+    fn new(path: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = Self(path);
+        // Privileged users read anything; the scenario cannot be set up for them.
+        let readable = if guard.0.is_dir() {
+            fs::read_dir(&guard.0).is_ok()
+        } else {
+            fs::File::open(&guard.0).is_ok()
+        };
+        (!readable).then_some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if self.0.is_dir() { 0o755 } else { 0o644 };
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(mode));
+    }
+}
+
+#[cfg(unix)]
+fn assert_discovery_error_is_not_a_deletion(envs: &[(&str, &str)]) {
+    let dir = TempDir::new("discovery_error");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "eval(x)\n");
+    dir.write("src/sub/b.py", "eval(y)\n");
+    let src = dir.path().join("src");
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], envs);
+    assert_eq!(finding_count(&initial), 2);
+
+    let Some(guard) = Unreadable::new(src.join("sub")) else {
+        return;
+    };
+    fs::write(src.join(".gitignore"), "nothing-here\n").unwrap();
+    wait_for_stderr_contains(&watch.stderr, "error: ", Duration::from_secs(8));
+    for cycle in watch.drain(Duration::from_millis(600)) {
+        assert_eq!(finding_count(&cycle), 2, "findings lost: {cycle}");
+    }
+
+    // Once the tree is readable again the watcher reconciles with it.
+    drop(guard);
+    fs::write(src.join("a.py"), "eval(x)\neval(z)\n").unwrap();
+    let (code, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(code, Some(1));
+    assert_eq!(finding_count(&cold), 3);
+    watch.expect("readable again", &cold);
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_surfaces_discovery_error_instead_of_reporting_deletions() {
+    assert_discovery_error_is_not_a_deletion(&[]);
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_surfaces_discovery_error_instead_of_reporting_deletions() {
+    assert_discovery_error_is_not_a_deletion(&[("OCTOSCANNER_WATCH_POLL", "1")]);
+}
+
+#[test]
+fn watch_keeps_watching_a_renamed_directory_and_drops_one_moved_away() {
+    let dir = TempDir::new("dir_rename");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a/x.py", "eval(x)\n");
+    let src = dir.path().join("src");
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&initial), 1);
+
+    fs::rename(src.join("a"), src.join("b")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("renamed directory", &cold);
+    // Let the rename settle so the edit below is its own batch.
+    watch.drain(Duration::from_millis(600));
+
+    fs::write(src.join("b/x.py"), "eval(x)\neval(y)\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 2);
+    watch.expect("edit inside renamed directory", &cold);
+
+    // A directory created where the old one was is watched as well.
+    dir.write("src/a/y.py", "eval(z)\n");
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("reused directory name", &cold);
+    watch.drain(Duration::from_millis(600));
+
+    fs::rename(src.join("b"), dir.path().join("outside")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 1);
+    watch.expect("directory moved out", &cold);
+
+    // Edits under the moved directory are no longer part of the workspace.
+    watch.drain(Duration::from_millis(600));
+    fs::write(dir.path().join("outside/x.py"), "eval(q)\n").unwrap();
+    assert!(watch.drain(Duration::from_millis(600)).is_empty());
+}
+
+const C_SYSTEM_TAINT: &str = r#"rules:
+  - id: c-env-to-system
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: environment reaches system
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#;
+
+fn assert_included_file_edits_match_cold(label: &str, gitignore: &str, include: &str) {
+    let dir = TempDir::new(label);
+    let rules = dir.write("rules.yaml", C_SYSTEM_TAINT);
+    if !gitignore.is_empty() {
+        dir.write("src/.gitignore", gitignore);
+    }
+    dir.write(
+        "src/main.c",
+        &format!(
+            "#include \"{include}\"\nchar *getenv(const char *);\nint main(void) {{\n    RUN(getenv(\"X\"));\n    return 0;\n}}\n"
+        ),
+    );
+    let src = dir.path().join("src");
+    let header = src.join(include);
+    fs::create_dir_all(header.parent().unwrap()).unwrap();
+
+    // The include is missing at first, then appears, changes, and disappears.
+    let (watch, _) = Watch::spawn(&rules, &src, &[], &[]);
+    for (step, content, findings) in [
+        ("created", Some("#define RUN(x) system(x)\n"), 1),
+        ("edited", Some("#define RUN(x) puts(x)\n"), 0),
+        ("edited back", Some("#define RUN(x) system(x)\n"), 1),
+        ("deleted", None, 0),
+    ] {
+        match content {
+            Some(content) => fs::write(&header, content).unwrap(),
+            None => fs::remove_file(&header).unwrap(),
+        }
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{step}: {cold}");
+        watch.expect(step, &cold);
+        watch.drain(Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn watch_follows_edits_to_an_included_file_with_an_unusual_extension() {
+    assert_included_file_edits_match_cold("inc_ext", "", "helper.inc");
+}
+
+#[test]
+fn watch_follows_edits_to_a_gitignored_header() {
+    assert_included_file_edits_match_cold("inc_ignored", "gen/\n", "gen/config.h");
+}
+
+#[test]
+fn watch_rereads_an_edited_external_include_header() {
+    let dir = TempDir::new("external_header");
+    let rules = dir.write("rules.yaml", C_SYSTEM_TAINT);
+    let header = dir.write(
+        "inc/run.h",
+        "static void run(char *c) {\n    system(c);\n}\n",
+    );
+    dir.write(
+        "src/main.c",
+        "#include <run.h>\nchar *getenv(const char *);\nint main(void) {\n    run(getenv(\"X\"));\n    return 0;\n}\n",
+    );
+    let src = dir.path().join("src");
+    let inc = dir.path().join("inc");
+    let include_args = ["-I", inc.to_str().unwrap()];
+    let (watch, initial) = Watch::spawn(&rules, &src, &include_args, &[]);
+    assert_eq!(finding_count(&initial), 1);
+
+    fs::write(
+        &header,
+        "/* moved down */\n\nstatic void run(char *command) {\n    system(command);\n}\n",
+    )
+    .unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &include_args);
+    assert_eq!(finding_count(&cold), 1);
+    watch.expect("shifted header", &cold);
+}
+
+#[test]
+fn watch_initial_cycle_reports_the_skipped_scope_of_a_cold_scan() {
+    let dir = TempDir::new("skipped_scope");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "clean()\n");
+    dir.write("src/vendor/v.py", "eval(v)\n");
+    dir.write("src/pkg/site-packages/s.py", "eval(s)\n");
+    let src = dir.path().join("src");
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(
+        cold["completeness"]["summary"]["skipped_scope"]["EXCLUDED_BY_IGNORE_OR_VENDOR"],
+        2
+    );
+
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(initial["completeness"], cold["completeness"]);
+
+    fs::write(src.join("a.py"), "eval(x)\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("edit", &cold);
+
+    fs::remove_dir_all(src.join("vendor")).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    watch.expect("vendor removed", &cold);
+}
+
+#[test]
+fn watch_gives_octoscannerignore_precedence_over_a_nested_gitignore() {
+    let dir = TempDir::new("ignore_precedence");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/.octoscannerignore", "!s/a.py\n");
+    dir.write("src/s/.gitignore", "a.py\n");
+    dir.write("src/s/a.py", "eval(x)\n");
+    let src = dir.path().join("src");
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&initial), 1);
+
+    fs::write(src.join("s/a.py"), "eval(x)\neval(y)\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 2);
+    watch.expect("edit", &cold);
+}
+
+#[test]
+fn watch_reports_malformed_go_metadata_like_scan() {
+    let dir = TempDir::new("go_metadata_error");
+    let rules = dir.write(
+        "rules.yaml",
+        "rules:\n  - id: go-exec\n    languages: [go]\n    severity: ERROR\n    message: exec\n    pattern: exec.Command(...)\n",
+    );
+    dir.write("src/main.go", "package main\n\nfunc main() {}\n");
+    dir.write("src/go.mod", "modul example.com/m\n");
+    let src = dir.path().join("src");
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(cold["completeness"]["has_degradation"], true);
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(initial["completeness"], cold["completeness"]);
+
+    fs::write(src.join("go.mod"), "module example.com/m\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(cold["completeness"]["has_degradation"], false);
+    watch.expect("fixed go.mod", &cold);
+}

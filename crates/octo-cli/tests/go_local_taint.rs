@@ -1,9 +1,6 @@
-use octo_core::{
-    BasicBlockId, CallTarget, FileId, IlInstrKind, IncompleteCode, LanguageId, Terminator,
-};
+use octo_core::{BasicBlockId, CallTarget, FileId, IlInstrKind, LanguageId, Terminator};
 use octo_lang::{LanguageRegistry, lower_file_to_cfgs, parse_and_lower_file};
 use octo_match::{MatchLimits, RuleSource, compile_rules, match_file};
-use octo_taint::{LibraryModelCatalog, TaintLimits, analyze_local_taint};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,54 +32,41 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn run_go_taint_in_mem(
-    rules_yaml: &str,
-    go_src: &str,
-) -> (Vec<(String, String)>, Vec<IncompleteCode>) {
-    let host = LanguageRegistry::new();
-    let compiled = compile_rules(
-        &[RuleSource {
-            file: "rules.yaml",
-            content: rules_yaml,
-        }],
-        &host,
-    )
-    .expect("rules must compile");
+/// Scans `go_src` with the binary. Returns `(rule, sink snippet)` pairs and diagnostic codes.
+fn run_go_taint_in_mem(rules_yaml: &str, go_src: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let dir = unique_tmp_dir("taint");
+    let rules = dir.join("rules.yaml");
+    fs::write(&rules, rules_yaml).unwrap();
+    let src = dir.join("main.go");
+    fs::write(&src, go_src).unwrap();
+    let out = Command::new(bin_path())
+        .args(["scan", "--format", "json", "--rules"])
+        .arg(&rules)
+        .arg(&src)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    let _ = fs::remove_dir_all(&dir);
 
-    let lowered = parse_and_lower_file(FileId(0), LanguageId::Go, Arc::from(go_src));
-    let match_out = match_file(&compiled, &lowered.ast, FileId(0), &MatchLimits::default());
-    let file_cfgs = lower_file_to_cfgs(&lowered.ast, FileId(0));
-    let taint_out = analyze_local_taint(
-        &file_cfgs,
-        &lowered.ast,
-        &match_out.raw_taint_specs,
-        &LibraryModelCatalog::empty(),
-        &TaintLimits::default(),
-    );
-
-    let rule_names: BTreeMap<_, _> = compiled
-        .rules()
+    let offset = |v: &Value| v.as_u64().unwrap() as usize;
+    let mut findings: Vec<(String, String)> = report["findings"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|r| (r.id, r.rule_id.clone()))
-        .collect();
-
-    let mut findings: Vec<(String, String)> = taint_out
-        .findings
-        .into_iter()
         .map(|f| {
-            let name = rule_names[&f.rule_id].clone();
-            let snippet = lowered.ast.slice(f.sink_span).to_string();
-            (name, snippet)
+            let name = f["rule"].as_str().unwrap().to_string();
+            let snippet = &go_src[offset(&f["start_byte"])..offset(&f["end_byte"])];
+            (name, snippet.to_string())
         })
         .collect();
     findings.sort();
 
-    let mut codes: Vec<IncompleteCode> = lowered
-        .incomplete
-        .into_iter()
-        .chain(match_out.incomplete)
-        .chain(taint_out.incomplete)
-        .map(|k| k.code)
+    let mut codes: Vec<String> = report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap().to_string())
         .collect();
     codes.sort();
     codes.dedup();
