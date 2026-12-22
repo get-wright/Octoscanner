@@ -1246,3 +1246,51 @@ fn watch_reports_malformed_go_metadata_like_scan() {
     assert_eq!(cold["completeness"]["has_degradation"], false);
     watch.expect("fixed go.mod", &cold);
 }
+
+/// A header beside the including file takes precedence over the `-I` one already resolved,
+/// whatever its extension or ignore status.
+fn assert_a_shadowing_header_matches_cold(label: &str, gitignore: &str, include: &str) {
+    let dir = TempDir::new(label);
+    let rules = dir.write("rules.yaml", C_SYSTEM_TAINT);
+    if !gitignore.is_empty() {
+        dir.write("src/.gitignore", gitignore);
+    }
+    dir.write(&format!("src/inc/{include}"), "#define RUN(x) system(x)\n");
+    dir.write(
+        "src/main.c",
+        &format!(
+            "#include \"{include}\"\nchar *getenv(const char *);\nint main(void) {{\n    RUN(getenv(\"X\"));\n    return 0;\n}}\n"
+        ),
+    );
+    let src = dir.path().join("src");
+    let header = src.join(include);
+    let inc = src.join("inc");
+    let include_args = ["-I", inc.to_str().unwrap()];
+
+    let (watch, initial) = Watch::spawn(&rules, &src, &include_args, &[]);
+    assert_eq!(finding_count(&initial), 1);
+    for (step, content, findings) in [
+        ("shadowed", Some("#define RUN(x) puts(x)\n"), 0),
+        ("unshadowed", None, 1),
+        ("shadowed again", Some("#define RUN(x) puts(x)\n"), 0),
+    ] {
+        match content {
+            Some(content) => fs::write(&header, content).unwrap(),
+            None => fs::remove_file(&header).unwrap(),
+        }
+        let (_, cold) = cold_scan_json(&rules, &src, &include_args);
+        assert_eq!(finding_count(&cold), findings, "{step}: {cold}");
+        watch.expect(step, &cold);
+        watch.drain(Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn watch_sees_a_new_file_that_shadows_an_included_one() {
+    assert_a_shadowing_header_matches_cold("shadow_ext", "", "x.inc");
+}
+
+#[test]
+fn watch_sees_a_gitignored_header_that_shadows_an_included_one() {
+    assert_a_shadowing_header_matches_cold("shadow_ignored", "/x.h\n", "x.h");
+}

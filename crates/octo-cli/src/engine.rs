@@ -1240,13 +1240,20 @@ impl WorkspaceEngine {
         self.reconcile_pending
     }
 
-    /// Whether some translation unit includes `rel_path`, or asks for an include of that name
-    /// that has not resolved. Such a file matters whatever its extension or ignore status.
+    /// Whether some translation unit includes `rel_path`, or has an include of that file name:
+    /// one that has not resolved, or one that a new file could now resolve ahead of the header
+    /// it found. Such a file matters whatever its extension or ignore status.
     pub fn is_dependency(&self, rel_path: &str) -> bool {
         let name = Path::new(rel_path).file_name().and_then(|s| s.to_str());
         self.files.values().any(|rec| {
             rec.included_headers.contains(rel_path)
-                || name.is_some_and(|n| rec.missing_includes.contains(n))
+                || name.is_some_and(|n| {
+                    rec.missing_includes.contains(n)
+                        || rec
+                            .included_headers
+                            .iter()
+                            .any(|header| Path::new(header).file_name() == Some(n.as_ref()))
+                })
         })
     }
 
