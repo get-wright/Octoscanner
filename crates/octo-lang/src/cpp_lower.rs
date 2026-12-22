@@ -648,7 +648,10 @@ impl<'t, 'h, 's, 'l> CppLowerer<'t, 'h, 's, 'l> {
         let kind_str = node.kind();
 
         // Skip comments and unnamed punctuation tokens (preserving key C++ specifier tokens via parent).
-        if kind_str == "comment" || !node.is_named() {
+        // A rule's `...` can stand where the grammar reads an unnamed variadic token.
+        let is_hole_token =
+            kind_str == "..." && self.hole_map.is_some_and(|hm| hm.contains_key(&span));
+        if kind_str == "comment" || (!node.is_named() && !is_hole_token) {
             return;
         }
 

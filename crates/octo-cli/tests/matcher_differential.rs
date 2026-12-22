@@ -2309,3 +2309,316 @@ fn c_and_cpp_statement_forms_match_as_semgrep_does() {
         &[3, 5],
     );
 }
+
+/// Checks, for each `(pattern, focus, spans)`, the `(line, column, end column)` of every match
+/// narrowed to the focused metavariable.
+fn assert_focus(language: LanguageId, source: &str, cases: &[FocusCase]) {
+    for (pattern, focus, expected) in cases {
+        let body: String = pattern.lines().map(|l| format!("        {l}\n")).collect();
+        let yaml = format!(
+            "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n    patterns:\n    - pattern: |\n{body}    - focus-metavariable: {focus}\n"
+        );
+        let rules = compile_yaml("focus.yaml", &yaml);
+        let lowered = parse_and_lower_file(FileId(0), language, Arc::<str>::from(source));
+        let position = |offset: u32| {
+            let before = &source[..offset as usize];
+            let line = before.matches('\n').count() as u32 + 1;
+            (
+                line,
+                (before.len() - before.rfind('\n').map_or(0, |i| i + 1)) as u32 + 1,
+            )
+        };
+        let spans = |findings: &[StructuralMatch]| -> Vec<(u32, u32, u32)> {
+            let set: BTreeSet<_> = findings
+                .iter()
+                .map(|f| {
+                    let (line, column) = position(f.span.start);
+                    (line, column, position(f.span.end).1)
+                })
+                .collect();
+            set.into_iter().collect()
+        };
+        let limits = MatchLimits::default();
+        let opt = match_file(&rules, &lowered.ast, FileId(0), &limits);
+        let naive = match_file_naive(&rules, &lowered.ast, FileId(0), &limits);
+        assert_eq!(
+            spans(&opt.findings),
+            *expected,
+            "optimized: {yaml}\n{source}"
+        );
+        assert_eq!(spans(&naive.findings), *expected, "naive: {yaml}\n{source}");
+    }
+}
+
+/// A pattern, the metavariable it focuses on and the expected spans.
+type FocusCase<'a> = (&'a str, &'a str, &'a [(u32, u32, u32)]);
+
+#[test]
+fn focused_parameters_bind_the_names_semgrep_binds() {
+    assert_focus(
+        LanguageId::Python,
+        "def a(event, ctx):\n    pass\ndef b(event: str, ctx):\n    pass\ndef c(event=None, ctx=None):\n    pass\ndef d(event: int = 1):\n    pass\ndef e():\n    pass\ndef f(self, event):\n    pass\ndef g(*args):\n    pass\ndef h(**kw):\n    pass\nasync def i(event) -> int:\n    pass\n",
+        &[
+            (
+                "def $H($EVENT, ...):\n    ...",
+                "$EVENT",
+                &[
+                    (1, 7, 12),
+                    (3, 7, 12),
+                    (5, 7, 12),
+                    (7, 7, 12),
+                    (11, 7, 11),
+                    (17, 13, 18),
+                ],
+            ),
+            (
+                "def $H(..., $EVENT, ...):\n    ...",
+                "$EVENT",
+                &[
+                    (1, 7, 12),
+                    (1, 14, 17),
+                    (3, 7, 12),
+                    (3, 19, 22),
+                    (5, 7, 12),
+                    (5, 19, 22),
+                    (7, 7, 12),
+                    (11, 7, 11),
+                    (11, 13, 18),
+                    (17, 13, 18),
+                ],
+            ),
+            (
+                "def $H(..., $EVENT):\n    ...",
+                "$EVENT",
+                &[
+                    (1, 14, 17),
+                    (3, 19, 22),
+                    (5, 19, 22),
+                    (7, 7, 12),
+                    (11, 13, 18),
+                    (17, 13, 18),
+                ],
+            ),
+            (
+                "def $H($A, $EVENT):\n    ...",
+                "$EVENT",
+                &[(1, 14, 17), (3, 19, 22), (5, 19, 22), (11, 13, 18)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::Go,
+        "package m\n\nfunc a(event string, n int) {\n}\n\nfunc (r R) b(event *Event) {\n}\n\nfunc c(x, event string) {\n}\n",
+        &[
+            (
+                "func $H($EVENT $T, ...) {\n  ...\n}",
+                "$EVENT",
+                &[(3, 8, 13), (9, 8, 9)],
+            ),
+            (
+                "func $H(..., $EVENT $T, ...) {\n  ...\n}",
+                "$EVENT",
+                &[(3, 8, 13), (3, 22, 23), (6, 14, 19), (9, 8, 9), (9, 11, 16)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::Go,
+        "package m\n\nfunc a(w http.ResponseWriter, req *http.Request) {\n}\n",
+        &[(
+            "func $H(..., $R *http.Request, ...) {\n  ...\n}",
+            "$R",
+            &[(3, 31, 34)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\th := func(w http.ResponseWriter, req *http.Request) {\n\t}\n}\n",
+        &[(
+            "func($W http.ResponseWriter, $R *http.Request) {\n  ...\n}",
+            "$R",
+            &[(4, 35, 38)],
+        )],
+    );
+    assert_focus(
+        LanguageId::C,
+        "int main(int argc, char **argv) {\n  return 0;\n}\nint main(int c, char *argv[]) {\n  return 0;\n}\n",
+        &[
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$V",
+                &[(1, 27, 31)],
+            ),
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$C",
+                &[(1, 14, 18)],
+            ),
+            (
+                "int main(int $C, char *$V[]) {\n  ...\n}",
+                "$V",
+                &[(4, 23, 27)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::C,
+        "void a(char *s) {\n}\nvoid b(const char *t, int n) {\n}\nvoid c(char **u) {\n}\n",
+        &[(
+            "$T $F(..., char *$P, ...) {\n  ...\n}",
+            "$P",
+            &[(1, 14, 15), (3, 20, 21)],
+        )],
+    );
+    assert_focus(
+        LanguageId::C,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\n",
+        &[(
+            "$T $F($P *$X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16)],
+        )],
+    );
+    assert_focus(
+        LanguageId::C,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\nvoid c(int u[]) {\n}\n",
+        &[(
+            "$T $F($P $X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16), (5, 12, 13)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "int main(int argc, char **argv) {\n  return 0;\n}\nint main(int c, char *argv[]) {\n  return 0;\n}\n",
+        &[
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$V",
+                &[(1, 27, 31)],
+            ),
+            (
+                "int main(int $C, char **$V) {\n  ...\n}",
+                "$C",
+                &[(1, 14, 18)],
+            ),
+            (
+                "int main(int $C, char *$V[]) {\n  ...\n}",
+                "$V",
+                &[(4, 23, 27)],
+            ),
+        ],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(char *s) {\n}\nvoid b(const char *t, int n) {\n}\nvoid c(char **u) {\n}\n",
+        &[(
+            "$T $F(..., char *$P, ...) {\n  ...\n}",
+            "$P",
+            &[(1, 14, 15), (3, 20, 21)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\n",
+        &[(
+            "$T $F($P *$X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(char *s) {\n}\nvoid b(char **t) {\n}\nvoid c(int u[]) {\n}\n",
+        &[(
+            "$T $F($P $X) {\n  ...\n}",
+            "$X",
+            &[(1, 14, 15), (3, 15, 16), (5, 12, 13)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void a(std::string &s) {\n}\nvoid b(const Foo &t) {\n}\n",
+        &[(
+            "$T $F($P &$X) {\n  ...\n}",
+            "$X",
+            &[(1, 21, 22), (3, 19, 20)],
+        )],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "void A::f(int v) {\n}\n",
+        &[("void $C::$F($P $X) {\n  ...\n}", "$X", &[(1, 15, 16)])],
+    );
+    assert_focus(
+        LanguageId::Cpp,
+        "class A {\n  void f(const std::string &v) {\n  }\n};\n",
+        &[("$T $F($P $X) {\n  ...\n}", "$X", &[(2, 29, 30)])],
+    );
+    assert_focus(
+        LanguageId::Python,
+        "def a(event, ctx):\n    pass\ndef b(event: str, ctx):\n    pass\ndef c(event=None, ctx=None):\n    pass\ndef d(event: int = 1):\n    pass\ndef g(*event):\n    pass\ndef h(**event):\n    pass\ndef i(x, *, event):\n    pass\n",
+        &[
+            ("def $F(..., $X: str, ...):\n    ...", "$X", &[(3, 7, 12)]),
+            (
+                "def $F(..., $X=None, ...):\n    ...",
+                "$X",
+                &[(5, 7, 12), (5, 19, 22)],
+            ),
+            ("def $F(..., *$X, ...):\n    ...", "$X", &[(9, 8, 13)]),
+        ],
+    );
+}
+
+#[test]
+fn parameter_patterns_match_as_semgrep_does() {
+    assert_each(
+        LanguageId::Python,
+        "def a(event, ctx):\n    pass\ndef b(event: str, ctx):\n    pass\ndef c(event=None, ctx=None):\n    pass\ndef d(event: int = 1):\n    pass\ndef g(*event):\n    pass\ndef h(**event):\n    pass\ndef i(x, *, event):\n    pass\n",
+        &[
+            ("def $F(event, ...):\n    ...", &[1, 3, 5, 7]),
+            ("def $F(..., event, ...):\n    ...", &[1, 3, 5, 7, 13]),
+            ("def $F(event: str, ...):\n    ...", &[3]),
+            ("def $F(event=None, ...):\n    ...", &[5]),
+            ("def $F(..., $X: str, ...):\n    ...", &[3]),
+            ("def $F(..., $X=None, ...):\n    ...", &[5]),
+            ("def $F(..., *$A, ...):\n    ...", &[9]),
+            ("def $F(..., **$A, ...):\n    ...", &[11]),
+            ("def $F(..., $X, ...):\n    ...", &[1, 3, 5, 7, 13]),
+            ("def $F($X, $Y):\n    ...", &[1, 3, 5]),
+            ("def $F(..., $X: $T, ...):\n    ...", &[3, 7]),
+        ],
+    );
+    assert_each(
+        LanguageId::Python,
+        "def a(x: str):\n    sink(x)\ndef b(x=1):\n    sink(x)\ndef c(x: int = 1):\n    sink(y)\n",
+        &[
+            ("def $F(..., $X, ...):\n    ...\n    sink($X)", &[1, 3]),
+            ("def $F(..., $X, ...):\n    ...", &[1, 3, 5]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a(event string, n int) {\n}\n\nfunc c(x, event string) {\n}\n\nfunc d(string) {\n}\n",
+        &[
+            ("func $H($EVENT, ...) { ... }", &[9]),
+            ("func $H(..., $EVENT, ...) { ... }", &[9]),
+            ("func $H(..., event string, ...) { ... }", &[3, 6]),
+            ("func $H($A, $B string) { ... }", &[6]),
+            ("func $H($A string, $B string) { ... }", &[6]),
+            ("func $H($A, $B) { ... }", &[]),
+            ("func $H(..., $X string) { ... }", &[6]),
+            ("func $H($X string) { ... }", &[]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc a(x, y string) {\n\tsink(y)\n}\n\nfunc b(x, y string) {\n\tsink(z)\n}\n",
+        &[("func $F(..., $X $T, ...) {\n  ...\n  sink($X)\n}", &[3])],
+    );
+    assert_each(
+        LanguageId::C,
+        "void a(char *s) {\n  sink(s);\n}\nvoid b(char **s) {\n  sink(*s);\n}\nvoid c(char s[]) {\n  sink(s);\n}\n",
+        &[("$T $F(..., $P $X, ...) {\n  ...\n  sink($X);\n}", &[1, 7])],
+    );
+}
