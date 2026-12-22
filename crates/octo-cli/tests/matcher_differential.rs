@@ -1469,6 +1469,38 @@ fn a_storage_class_written_on_a_prototype_must_be_in_the_code() {
 }
 
 #[test]
+fn placement_arguments_of_new_are_matched_when_the_rule_writes_them() {
+    let src = "void f() {\n  new T(1);\n  new (p) T(1);\n  a = new (p) T(1);\n  a = new T(1);\n  new (q) U(2, 3);\n  a = new (p, q) T(1);\n  new (std::nothrow) T(1);\n  a = new T;\n  a = new (p) T;\n  a = new int[3];\n  a = new (p) int[3];\n  a = new T{1};\n  a = new (p) T{1};\n  a = new (p) ns::T(x);\n  a = new (p) T();\n  p = new (buf) int(5);\n}\n";
+    assert_each(
+        LanguageId::Cpp,
+        src,
+        &[
+            ("new (p) $T(...)", &[3, 4, 10, 12, 14, 15, 16]),
+            ("new ($P) $T(...)", &[3, 4, 6, 8, 10, 12, 14, 15, 16, 17]),
+            ("new (p, q) $T(...)", &[7]),
+            ("new ($P, $Q) $T(...)", &[7]),
+            ("new (p, ...) $T(...)", &[3, 4, 7, 10, 12, 14, 15, 16]),
+            ("new (..., q) $T(...)", &[6, 7]),
+            (
+                "new (...) $T(...)",
+                &[3, 4, 6, 7, 8, 10, 12, 14, 15, 16, 17],
+            ),
+            ("new (std::nothrow) $T(...)", &[8]),
+            ("new (p) T(...)", &[3, 4, 10, 14, 16]),
+            ("new (p) T(1)", &[3, 4, 14]),
+            ("new ($P) T($X)", &[3, 4, 8, 14]),
+            ("new (p) $T", &[10, 12, 16]),
+            ("new (p) $T[$N]", &[12]),
+            ("$X = new (p) T(1);", &[4, 14]),
+            ("$X = new (p) $T(...)", &[4, 10, 12, 14, 15, 16]),
+            // A rule without placement arguments matches with or without them.
+            ("new T(1)", &[2, 3, 4, 5, 7, 8, 13, 14]),
+            ("new $T", &[9, 10, 11, 12, 16]),
+        ],
+    );
+}
+
+#[test]
 fn c_assigned_names_are_the_declared_names() {
     let src = "void f() {\n  char *a = malloc(1);\n  free(a);\n}\nvoid g() {\n  int a[2] = {0};\n  free(a);\n}\nvoid h() {\n  int **a = malloc(1);\n  free(a);\n}\nvoid i() {\n  char *a = malloc(1);\n  free(*a);\n}\nvoid j() {\n  char &r = x;\n  free(r);\n}\n";
     assert_each(

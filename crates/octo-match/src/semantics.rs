@@ -474,16 +474,16 @@ pub(crate) fn is_new_expression(ast: &NormalizedAst, id: AstNodeId) -> bool {
     }
 }
 
-/// The type and constructor arguments of a `new` expression: placement arguments are left out
-/// and a brace initializer counts as the argument list.
-fn new_operands(source: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
-    let mut operands = source.child_ids(id).to_vec();
-    let text = source.node_text(id);
+/// The placement arguments of a `new` expression, and its type and constructor arguments.
+fn split_placement(ast: &NormalizedAst, id: AstNodeId) -> (&[AstNodeId], &[AstNodeId]) {
+    let children = ast.child_ids(id);
+    let text = ast.node_text(id);
     let after_new = text
         .split_once("new")
         .map_or("", |(_, rest)| rest.trim_start());
+    let mut placed = 0;
     if after_new.starts_with('(') {
-        let open = source.node(id).span.start + (text.len() - after_new.len()) as u32;
+        let open = ast.node(id).span.start + (text.len() - after_new.len()) as u32;
         let mut depth = 0i32;
         let close = after_new.bytes().position(|b| {
             depth += i32::from(b == b'(') - i32::from(b == b')');
@@ -491,16 +491,23 @@ fn new_operands(source: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
         });
         if let Some(close) = close {
             let close = open + close as u32;
-            let placed = operands
+            placed = children
                 .iter()
-                .take_while(|&&c| source.node(c).span.end <= close)
+                .take_while(|&&c| ast.node(c).span.end <= close)
                 .count();
-            // `new (Foo)` parenthesizes the type and has no placement.
-            if placed < operands.len() {
-                operands.drain(..placed);
-            }
         }
     }
+    // `new (Foo)` parenthesizes the type and has no placement.
+    if placed == children.len() {
+        placed = 0;
+    }
+    children.split_at(placed)
+}
+
+/// The type and constructor arguments of a `new` expression in the code: a brace initializer
+/// counts as the argument list.
+fn new_operands(source: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
+    let mut operands = split_placement(source, id).1.to_vec();
     if let [_, list] = operands.as_slice()
         && source.node(*list).detail == AstNodeDetail::Container(ContainerKind::List)
     {
@@ -521,7 +528,12 @@ fn align_call<'a>(
     if new != is_new_expression(source, src_id) {
         return Shape::Mismatch;
     }
-    let Some((&callee, args)) = pattern.child_ids(pat_id).split_first() else {
+    let (placement, written) = if new {
+        split_placement(pattern, pat_id)
+    } else {
+        (&[][..], pattern.child_ids(pat_id))
+    };
+    let Some((&callee, args)) = written.split_first() else {
         return Shape::Mismatch;
     };
     let mut operands = if new {
@@ -541,7 +553,22 @@ fn align_call<'a>(
     let Some(&src_callee) = operands.first() else {
         return Shape::Mismatch;
     };
-    let mut steps = vec![Step::Node(callee, src_callee)];
+    let mut steps = Vec::new();
+    // A rule's placement arguments need the code to have some; one without ignores the code's.
+    if !placement.is_empty() {
+        let found = split_placement(source, src_id).0;
+        if found.is_empty() {
+            return Shape::Mismatch;
+        }
+        steps.push(Step::List {
+            keyed: Vec::new(),
+            ordered: Cow::Borrowed(placement),
+            sources: Cow::Borrowed(found),
+            gap: Gap::Arguments,
+            open: false,
+        });
+    }
+    steps.push(Step::Node(callee, src_callee));
     match operands {
         Cow::Borrowed(all) => align_arguments(pattern, args, &all[1..], &mut steps),
         Cow::Owned(all) => steps.push(Step::List {
