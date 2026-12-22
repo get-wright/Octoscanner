@@ -550,3 +550,111 @@ fn f_string_segments_accept_ellipses() {
         &[2],
     );
 }
+
+#[test]
+fn python_containers_accept_ellipses() {
+    let py = LanguageId::Python;
+    let src = r#"a = [1, x, 2]
+b = [x]
+c = [1, 2]
+d = []
+e = (x,)
+f = {x}
+g = [x, *y]
+h = {"k": 1}
+i = {}
+j = {"a": 1, "k": x}
+k = [
+    1,
+    x]
+l = {**z}
+m = {1, 2}
+n = {**z, "k": 1}
+"#;
+    assert_lines(py, r#"pattern: "[..., x, ...]""#, src, &[1, 2, 7, 11]);
+    assert_lines(py, r#"pattern: "[...]""#, src, &[1, 2, 3, 4, 7, 11]);
+    assert_lines(py, r#"pattern: "{...}""#, src, &[6, 8, 9, 10, 14, 15, 16]);
+    assert_lines(py, r#"pattern: "[x, ...]""#, src, &[2, 7]);
+    assert_lines(py, r#"pattern: "[..., 2]""#, src, &[1, 3]);
+    assert_lines(py, r#"pattern: "[1, ..., 2]""#, src, &[1, 3]);
+    assert_lines(py, r#"pattern: "[$A, ...]""#, src, &[1, 2, 3, 7, 11]);
+    assert_lines(py, r#"pattern: "{..., x, ...}""#, src, &[6]);
+    assert_lines(
+        py,
+        r#"pattern: '{..., "k": $V, ...}'"#,
+        "h = {\"k\": 1}\ni = {}\nj = {\"a\": 1, \"k\": x}\nm = {1, 2}\n",
+        &[1, 3],
+    );
+}
+
+#[test]
+fn python_sets_and_dicts_match_in_any_order() {
+    let py = LanguageId::Python;
+    let src = r#"x = {"a": 1, "b": 2}
+y = {"b": 2, "a": 1}
+z = {"a": 1}
+w = {"a": 1, "b": 2, "c": 3}
+s = {1, 2}
+t = {2, 1}
+u = {1, 2, 3}
+"#;
+    assert_lines(py, r#"pattern: '{"a": 1, "b": 2}'"#, src, &[1, 2]);
+    assert_lines(py, r#"pattern: '{"b": $V, ...}'"#, src, &[1, 2, 4]);
+    assert_lines(py, r#"pattern: '{..., "b": 2}'"#, src, &[1, 2, 4]);
+    assert_lines(py, r#"pattern: "{1, 2}""#, src, &[5, 6]);
+    assert_lines(py, r#"pattern: "{..., 2, ...}""#, src, &[5, 6, 7]);
+    assert_lines(py, r#"pattern: "{2, ...}""#, src, &[5, 6, 7]);
+}
+
+#[test]
+fn class_patterns_accept_any_bases() {
+    let py = LanguageId::Python;
+    let src = r#"class A:
+    pass
+class B():
+    pass
+class C(X):
+    pass
+class D(X, Y):
+    pass
+class E(Y, X, metaclass=M):
+    pass
+class F(X):
+    pass
+"#;
+    let all = &[1, 3, 5, 7, 9, 11];
+    for header in ["class $C(...):", "class $C:", "class $C():"] {
+        assert_lines(py, &format!("pattern: |\n  {header}\n    ..."), src, all);
+    }
+    assert_lines(py, "pattern: |\n  class $C(X):\n    ...", src, &[5, 7, 11]);
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(X, ...):\n    ...",
+        src,
+        &[5, 7, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C($B):\n    ...",
+        src,
+        &[5, 7, 9, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(..., X):\n    ...",
+        src,
+        &[5, 7, 9, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(..., X, ...):\n    ...",
+        src,
+        &[5, 7, 9, 11],
+    );
+    assert_lines(
+        py,
+        "pattern: |\n  class $C(..., Y, ...):\n    ...",
+        src,
+        &[7, 9],
+    );
+}

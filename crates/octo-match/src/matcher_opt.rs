@@ -6,8 +6,8 @@ use crate::compiled_plan::{
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
-    Gap, bound_node, content_binding, content_bindings_equal, is_fstring_wildcard, is_gap,
-    literal_nodes_match, string_content_matches,
+    Gap, Shape, Step, align, bound_node, content_binding, content_bindings_equal,
+    is_braces_wildcard, is_fstring_wildcard, is_gap, literal_nodes_match, string_content_matches,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -682,12 +682,17 @@ impl<'a> OptRuleMatcher<'a> {
     ) {
         let src_span = self.ast.node(src_id).span;
         let mark = self.scratch.mark();
+        let first = hits.len();
         self.match_node(pat, pat_target, src_id, &mut |this| {
-            hits.push(CachedPatternHit {
-                node: src_id,
-                span: src_span,
-                slots: this.scratch.snapshot(),
-            });
+            // Unordered elements can reach the same bindings in several ways.
+            let slots = this.scratch.snapshot();
+            if hits[first..].iter().all(|hit| hit.slots != slots) {
+                hits.push(CachedPatternHit {
+                    node: src_id,
+                    span: src_span,
+                    slots,
+                });
+            }
         });
         self.scratch.rollback_to(mark);
     }
@@ -965,6 +970,11 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
+        if is_braces_wildcard(&pat.ast, pat_id, self.ast, src_id) {
+            cont(self);
+            return;
+        }
+
         let compat = (is_call_node(pnode.kind) && is_call_node(snode.kind))
             || (is_decl_node(pnode.kind) && is_decl_node(snode.kind));
         if (pnode.kind != snode.kind && !compat) || pnode.detail != snode.detail {
@@ -999,23 +1009,6 @@ impl<'a> OptRuleMatcher<'a> {
                 let sk = self.ast.child_ids(src_id);
                 self.match_exact_children(pat, pk, sk, 0, cont);
             }
-            AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast => {
-                let pk = pat.ast.child_ids(pat_id);
-                let sk = self.ast.child_ids(src_id);
-                if pk.is_empty() || sk.is_empty() {
-                    return;
-                }
-                let p_args = &pk[1..];
-                let s_args = &sk[1..];
-                self.match_node(pat, pk[0], sk[0], &mut |this| {
-                    this.run_seq_with_ellipsis(pat, p_args, s_args, Gap::Arguments, cont);
-                });
-            }
-            AstNodeKind::Parameters => {
-                let pk = pat.ast.child_ids(pat_id);
-                let sk = self.ast.child_ids(src_id);
-                self.run_seq_with_ellipsis(pat, pk, sk, Gap::Parameters, cont);
-            }
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
@@ -1036,16 +1029,73 @@ impl<'a> OptRuleMatcher<'a> {
                 );
             }
             AstNodeKind::Module => {}
-            AstNodeKind::FormatString => {
-                let pk = pat.ast.child_ids(pat_id);
-                let sk = self.ast.child_ids(src_id);
-                self.run_seq_with_ellipsis(pat, pk, sk, Gap::Segments, cont);
-            }
             _ => {
-                let pk = pat.ast.child_ids(pat_id);
-                let sk = self.ast.child_ids(src_id);
-                self.match_exact_children(pat, pk, sk, 0, cont);
+                let ast = self.ast;
+                match align(&pat.ast, pat_id, ast, src_id) {
+                    Shape::Mismatch => {}
+                    Shape::Exact => {
+                        let pk = pat.ast.child_ids(pat_id);
+                        let sk = ast.child_ids(src_id);
+                        self.match_exact_children(pat, pk, sk, 0, cont);
+                    }
+                    Shape::Steps(steps) => self.run_steps(pat, &steps, cont),
+                }
             }
+        }
+    }
+
+    fn run_steps(
+        &mut self,
+        pat: &CompiledPattern,
+        steps: &[Step<'_>],
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        let Some((step, rest)) = steps.split_first() else {
+            cont(self);
+            return;
+        };
+        let mut next = |this: &mut Self| {
+            if !this.aborted() {
+                this.run_steps(pat, rest, cont);
+            }
+        };
+        match step {
+            Step::Node(p, s) => self.match_node(pat, *p, *s, &mut next),
+            Step::List {
+                keyed,
+                ordered,
+                sources,
+                gap,
+                open,
+            } => self.match_list(pat, keyed, ordered, sources, *gap, *open, &mut next),
+        }
+    }
+
+    /// Gives every `keyed` pattern its own source, then matches `ordered` against the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn match_list(
+        &mut self,
+        pat: &CompiledPattern,
+        keyed: &[AstNodeId],
+        ordered: &[AstNodeId],
+        sources: &[AstNodeId],
+        gap: Gap,
+        open: bool,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        let Some((&first, more)) = keyed.split_first() else {
+            self.run_seq_with_ellipsis(pat, ordered, sources, gap, open, cont);
+            return;
+        };
+        for (taken, &source) in sources.iter().enumerate() {
+            if !self.tick() {
+                return;
+            }
+            self.match_node(pat, first, source, &mut |this| {
+                let mut left = sources.to_vec();
+                left.remove(taken);
+                this.match_list(pat, more, ordered, &left, gap, open, cont);
+            });
         }
     }
 
@@ -1092,10 +1142,11 @@ impl<'a> OptRuleMatcher<'a> {
         pk: &[AstNodeId],
         sk: &[AstNodeId],
         gap: Gap,
+        open: bool,
         cont: &mut dyn FnMut(&mut Self),
     ) {
         let has_ellipsis = pk.iter().any(|&p| is_gap(&pat.ast, p, gap));
-        if !has_ellipsis {
+        if !has_ellipsis && !open {
             if !self.tick() {
                 return;
             }
@@ -1103,7 +1154,7 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
         let mut memo: FxHashSet<ArgMemoKey> = FxHashSet::default();
-        self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, gap, &mut memo, cont);
+        self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, gap, open, &mut memo, cont);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1166,7 @@ impl<'a> OptRuleMatcher<'a> {
         sk: &[AstNodeId],
         s_pos: usize,
         gap: Gap,
+        open: bool,
         memo: &mut FxHashSet<ArgMemoKey>,
         cont: &mut dyn FnMut(&mut Self),
     ) {
@@ -1122,7 +1174,7 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
         if p_pos == pk.len() {
-            if s_pos == sk.len() {
+            if s_pos == sk.len() || open {
                 cont(self);
             }
             return;
@@ -1142,10 +1194,10 @@ impl<'a> OptRuleMatcher<'a> {
         let first_p = pk[p_pos];
         if is_gap(&pat.ast, first_p, gap) {
             // Match 0 elements.
-            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, gap, memo, cont);
+            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, gap, open, memo, cont);
             // Or consume 1 element and keep ellipsis active.
             if s_pos < sk.len() && !self.aborted() {
-                self.match_seq_with_ellipsis(pat, pk, p_pos, sk, s_pos + 1, gap, memo, cont);
+                self.match_seq_with_ellipsis(pat, pk, p_pos, sk, s_pos + 1, gap, open, memo, cont);
             }
             return;
         }
@@ -1156,7 +1208,17 @@ impl<'a> OptRuleMatcher<'a> {
         let first_s = sk[s_pos];
         self.match_node(pat, first_p, first_s, &mut |this| {
             if !this.aborted() {
-                this.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos + 1, gap, memo, cont);
+                this.match_seq_with_ellipsis(
+                    pat,
+                    pk,
+                    p_pos + 1,
+                    sk,
+                    s_pos + 1,
+                    gap,
+                    open,
+                    memo,
+                    cont,
+                );
             }
         });
     }

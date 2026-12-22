@@ -318,6 +318,20 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             return;
         }
 
+        // The pattern rewriter spells a dict `...` as `**...`; keep only the ellipsis.
+        if kind_str == "dictionary_splat"
+            && self.hole_map.is_some()
+            && node
+                .named_child(0)
+                .and_then(|child| self.hole_map?.get(&node_span(child)))
+                .is_some_and(|&(_, kind)| {
+                    matches!(kind, HoleKind::Ellipsis | HoleKind::StatementEllipsis)
+                })
+        {
+            self.lower_children(cursor, parent, depth + 1, out);
+            return;
+        }
+
         // Expression statements: unwrap assigns, augmented assigns, yields, and pattern statement ellipses directly.
         if kind_str == "expression_statement" {
             let mut inner = Vec::new();

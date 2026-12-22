@@ -1,10 +1,14 @@
 //! Matching rules shared by the naive and optimized matchers, so both decide them the same way.
+//!
+//! [`align`] says how the children of a pattern node line up with the children of a source node;
+//! each matcher only has to execute the resulting [`Step`]s.
 
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, HoleKind, LanguageId, LiteralKind,
-    NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind, literal_matches,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, HoleKind, LanguageId,
+    LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind, literal_matches,
     string_literal_parts,
 };
+use std::borrow::Cow;
 
 /// Whether the literal at `pat_id` matches the literal at `src_id`.
 pub(crate) fn literal_nodes_match(
@@ -66,6 +70,8 @@ pub(crate) enum Gap {
     Parameters,
     /// Static segments of an f-string.
     Segments,
+    /// Elements of a list, tuple, set, dict or composite literal.
+    Elements,
 }
 
 pub(crate) fn is_gap(pattern: &NormalizedAst, id: AstNodeId, gap: Gap) -> bool {
@@ -86,6 +92,23 @@ pub(crate) fn is_gap(pattern: &NormalizedAst, id: AstNodeId, gap: Gap) -> bool {
             }
         ),
         Gap::Segments => node.kind == AstNodeKind::Literal && pattern.node_text(id) == "...",
+        Gap::Elements => {
+            // Go wraps each composite-literal element in a one-child list.
+            let id = match pattern.child_ids(id) {
+                [only] if node.detail == AstNodeDetail::Container(ContainerKind::List) => *only,
+                _ => id,
+            };
+            matches!(
+                pattern.node(id).kind,
+                AstNodeKind::Hole {
+                    kind: HoleKind::Ellipsis
+                        | HoleKind::StatementEllipsis
+                        | HoleKind::ArgumentEllipsis
+                        | HoleKind::ParameterEllipsis,
+                    ..
+                }
+            )
+        }
     }
 }
 
@@ -195,4 +218,141 @@ pub(crate) fn content_bindings_equal(
             .map(|parts| parts.iter().map(|p| p.body.as_ref()).collect::<String>())
     };
     Some(content(a) == content(b))
+}
+
+/// One obligation of an aligned node pair.
+pub(crate) enum Step<'a> {
+    /// A pattern node against a source node.
+    Node(AstNodeId, AstNodeId),
+    /// Every `keyed` pattern takes its own source node; `ordered` then matches the sources left,
+    /// in order. `open` allows sources to remain unmatched after `ordered`.
+    List {
+        keyed: Vec<AstNodeId>,
+        ordered: Cow<'a, [AstNodeId]>,
+        sources: Cow<'a, [AstNodeId]>,
+        gap: Gap,
+        open: bool,
+    },
+}
+
+/// How the children of two nodes of compatible kind correspond.
+pub(crate) enum Shape<'a> {
+    Mismatch,
+    /// One to one, in order.
+    Exact,
+    Steps(Vec<Step<'a>>),
+}
+
+fn ordered<'a>(pattern: &'a [AstNodeId], source: &'a [AstNodeId], gap: Gap) -> Step<'a> {
+    Step::List {
+        keyed: Vec::new(),
+        ordered: Cow::Borrowed(pattern),
+        sources: Cow::Borrowed(source),
+        gap,
+        open: false,
+    }
+}
+
+/// Whether `{...}`, which stands for any set or dict, can match the source node.
+pub(crate) fn is_braces_wildcard(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    src_id: AstNodeId,
+) -> bool {
+    pattern.language == LanguageId::Python
+        && pattern.node(pat_id).detail == AstNodeDetail::Container(ContainerKind::Set)
+        && source.node(src_id).detail == AstNodeDetail::Container(ContainerKind::Dict)
+        && pattern
+            .child_ids(pat_id)
+            .iter()
+            .all(|&c| is_gap(pattern, c, Gap::Elements))
+}
+
+pub(crate) fn align<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    let node = pattern.node(pat_id);
+    let pk = pattern.child_ids(pat_id);
+    let sk = source.child_ids(src_id);
+    match node.kind {
+        AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast => {
+            let (Some((&callee, args)), Some((&src_callee, src_args))) =
+                (pk.split_first(), sk.split_first())
+            else {
+                return Shape::Mismatch;
+            };
+            Shape::Steps(vec![
+                Step::Node(callee, src_callee),
+                ordered(args, src_args, Gap::Arguments),
+            ])
+        }
+        AstNodeKind::Parameters => Shape::Steps(vec![ordered(pk, sk, Gap::Parameters)]),
+        AstNodeKind::FormatString => Shape::Steps(vec![ordered(pk, sk, Gap::Segments)]),
+        AstNodeKind::Container => align_container(pattern, pat_id, sk),
+        AstNodeKind::ClassDef => align_class(pattern, pk, source, sk),
+        _ => Shape::Exact,
+    }
+}
+
+fn align_container<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    sk: &'a [AstNodeId],
+) -> Shape<'a> {
+    let AstNodeDetail::Container(container) = pattern.node(pat_id).detail else {
+        return Shape::Exact;
+    };
+    let pk = pattern.child_ids(pat_id);
+    let is_element_gap = |&c: &AstNodeId| is_gap(pattern, c, Gap::Elements);
+    match container {
+        ContainerKind::Set | ContainerKind::Dict if pattern.language == LanguageId::Python => {
+            let (gaps, keyed): (Vec<_>, Vec<_>) = pk.iter().copied().partition(is_element_gap);
+            Shape::Steps(vec![Step::List {
+                keyed,
+                ordered: Cow::Owned(gaps),
+                sources: Cow::Borrowed(sk),
+                gap: Gap::Elements,
+                open: false,
+            }])
+        }
+        ContainerKind::List | ContainerKind::Tuple if pk.iter().any(is_element_gap) => {
+            Shape::Steps(vec![ordered(pk, sk, Gap::Elements)])
+        }
+        _ => Shape::Exact,
+    }
+}
+
+/// `[name, bases..., body]`: the rule's bases only need to be a prefix of the class's bases.
+fn align_class<'a>(
+    pattern: &'a NormalizedAst,
+    pk: &'a [AstNodeId],
+    source: &'a NormalizedAst,
+    sk: &'a [AstNodeId],
+) -> Shape<'a> {
+    if pattern.language != LanguageId::Python {
+        return Shape::Exact;
+    }
+    let ([name, bases @ .., body], [src_name, src_bases @ .., src_body]) = (pk, sk) else {
+        return Shape::Exact;
+    };
+    if pattern.node(*body).kind != AstNodeKind::Block
+        || source.node(*src_body).kind != AstNodeKind::Block
+    {
+        return Shape::Exact;
+    }
+    Shape::Steps(vec![
+        Step::Node(*name, *src_name),
+        Step::List {
+            keyed: Vec::new(),
+            ordered: Cow::Borrowed(bases),
+            sources: Cow::Borrowed(src_bases),
+            gap: Gap::Arguments,
+            open: true,
+        },
+        Step::Node(*body, *src_body),
+    ])
 }
