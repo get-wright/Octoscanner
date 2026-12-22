@@ -23,9 +23,9 @@ use octo_lang::{
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits, bind_taint_specs,
-    bind_taint_specs_resolved, compute_relevant_funcs, solve_taint_rule,
-    solve_taint_rule_with_bound_specs,
+    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, LostTaintPass, TaintLimits,
+    bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches, compute_lost_scope,
+    compute_relevant_funcs, solve_taint_flows, solve_taint_rule, solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -94,7 +94,8 @@ pub(crate) struct DiscoveryOutput {
 }
 
 /// Minimum target-file count for a taint-active language before `run_scan` drops
-/// `FileCfgs` in Pass 1 and re-lowers only call-graph-relevant files in Pass 2.
+/// `FileCfgs` in Pass 1 and re-lowers only call-graph-relevant files in Pass 2. Also the
+/// number of files Pass 2 holds at a time to find lost taint.
 pub const TWO_PASS_CFG_THRESHOLD: usize = 128;
 
 fn collect_rule_endpoints(
@@ -122,36 +123,32 @@ fn collect_rule_endpoints(
     endpoints
 }
 
-fn compute_relevant_file_set<'a>(
+/// The functions of one rule that hold a source or a sink.
+#[derive(Default)]
+struct RuleEndpoints {
+    sources: BTreeSet<FuncId>,
+    sinks: BTreeSet<FuncId>,
+}
+
+fn endpoints_by_rule<'a>(
     model: &ProgramModel,
     endpoint_sets: impl Iterator<Item = (FileId, &'a [(RuleId, CallableId, bool, bool)])>,
-) -> BTreeSet<FileId> {
-    let mut src_by_rule: FxHashMap<RuleId, BTreeSet<FuncId>> = FxHashMap::default();
-    let mut sink_by_rule: FxHashMap<RuleId, BTreeSet<FuncId>> = FxHashMap::default();
-    let mut active_rules: BTreeSet<RuleId> = BTreeSet::new();
+) -> BTreeMap<RuleId, RuleEndpoints> {
+    let mut by_rule: BTreeMap<RuleId, RuleEndpoints> = BTreeMap::new();
     for (file_id, endpoints) in endpoint_sets {
         for &(rule_id, callable, has_src, has_sink) in endpoints {
             if let Some(fid) = model.func_id(file_id, callable) {
-                active_rules.insert(rule_id);
+                let rule = by_rule.entry(rule_id).or_default();
                 if has_src {
-                    src_by_rule.entry(rule_id).or_default().insert(fid);
+                    rule.sources.insert(fid);
                 }
                 if has_sink {
-                    sink_by_rule.entry(rule_id).or_default().insert(fid);
+                    rule.sinks.insert(fid);
                 }
             }
         }
     }
-    let empty = BTreeSet::new();
-    let mut relevant_files = BTreeSet::new();
-    for rule_id in active_rules {
-        let srcs = src_by_rule.get(&rule_id).unwrap_or(&empty);
-        let sinks = sink_by_rule.get(&rule_id).unwrap_or(&empty);
-        for fid in compute_relevant_funcs(model, srcs, sinks) {
-            relevant_files.insert(model.func(fid).file);
-        }
-    }
-    relevant_files
+    by_rule
 }
 
 struct Pass2RelowerResult {
@@ -1744,44 +1741,33 @@ pub fn run_scan_with_cfg_threshold(
             .map(|tf| (tf.file_id, tf.raw_specs.as_slice()))
             .collect();
         if py_two_pass {
-            let relevant_files = compute_relevant_file_set(
-                &program_model,
-                taint_files
-                    .iter()
-                    .map(|tf| (tf.file_id, tf.rule_endpoints.as_slice())),
-            );
-            let pass2 = relower_relevant_cfgs(
-                &pool,
-                &relevant_files,
-                LanguageId::Python,
-                &file_abs_paths,
-                &config,
+            let two_pass_files: Vec<TwoPassFile<'_>> = taint_files
+                .iter()
+                .map(|tf| TwoPassFile {
+                    file_id: tf.file_id,
+                    raw_specs: tf.raw_specs.as_slice(),
+                    rule_endpoints: tf.rule_endpoints.as_slice(),
+                })
+                .collect();
+            let relower = Relower {
+                lang: LanguageId::Python,
+                config: &config,
                 file_timeout,
                 scan_deadline,
-                cancel.as_ref(),
-            );
-            if pass2.cancelled || cancel.load(Ordering::Relaxed) {
+                cancel: cancel.as_ref(),
+            };
+            if !solve_and_collect_two_pass(
+                &interproc_ctx,
+                &program_model,
+                &two_pass_files,
+                &relower,
+                two_pass_threshold.max(1),
+                &library_models,
+                &mut interproc_acc,
+            ) {
                 eprintln!("cancelled: scan interrupted by signal");
                 return ExitCode::from(130);
             }
-            record_incomplete(interproc_acc.all_incomplete, pass2.incomplete, false);
-            let reloaded = pass2.cfgs;
-            let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = taint_files
-                .iter()
-                .filter_map(|tf| {
-                    reloaded
-                        .get(&tf.file_id)
-                        .map(|cfgs| (tf.file_id, cfgs, tf.raw_specs.as_slice()))
-                })
-                .collect();
-            solve_and_collect_interproc_with_all_specs(
-                &interproc_ctx,
-                &program_model,
-                &entries,
-                &all_raw_specs,
-                &library_models,
-                &mut interproc_acc,
-            );
         } else {
             let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = taint_files
                 .iter()
@@ -1797,6 +1783,7 @@ pub fn run_scan_with_cfg_threshold(
                 &entries,
                 &all_raw_specs,
                 &library_models,
+                LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );
         }
@@ -1828,44 +1815,33 @@ pub fn run_scan_with_cfg_threshold(
             .map(|gf| (gf.file_id, gf.raw_specs.as_slice()))
             .collect();
         if go_two_pass {
-            let relevant_files = compute_relevant_file_set(
-                &program_model,
-                go_files
-                    .iter()
-                    .map(|gf| (gf.file_id, gf.rule_endpoints.as_slice())),
-            );
-            let pass2 = relower_relevant_cfgs(
-                &pool,
-                &relevant_files,
-                LanguageId::Go,
-                &file_abs_paths,
-                &config,
+            let two_pass_files: Vec<TwoPassFile<'_>> = go_files
+                .iter()
+                .map(|gf| TwoPassFile {
+                    file_id: gf.file_id,
+                    raw_specs: gf.raw_specs.as_slice(),
+                    rule_endpoints: gf.rule_endpoints.as_slice(),
+                })
+                .collect();
+            let relower = Relower {
+                lang: LanguageId::Go,
+                config: &config,
                 file_timeout,
                 scan_deadline,
-                cancel.as_ref(),
-            );
-            if pass2.cancelled || cancel.load(Ordering::Relaxed) {
+                cancel: cancel.as_ref(),
+            };
+            if !solve_and_collect_two_pass(
+                &interproc_ctx,
+                &program_model,
+                &two_pass_files,
+                &relower,
+                two_pass_threshold.max(1),
+                &default_library_models,
+                &mut interproc_acc,
+            ) {
                 eprintln!("cancelled: scan interrupted by signal");
                 return ExitCode::from(130);
             }
-            record_incomplete(interproc_acc.all_incomplete, pass2.incomplete, false);
-            let reloaded = pass2.cfgs;
-            let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = go_files
-                .iter()
-                .filter_map(|gf| {
-                    reloaded
-                        .get(&gf.file_id)
-                        .map(|cfgs| (gf.file_id, cfgs, gf.raw_specs.as_slice()))
-                })
-                .collect();
-            solve_and_collect_interproc_with_all_specs(
-                &interproc_ctx,
-                &program_model,
-                &entries,
-                &all_raw_specs,
-                &default_library_models,
-                &mut interproc_acc,
-            );
         } else {
             let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = go_files
                 .iter()
@@ -1881,6 +1857,7 @@ pub fn run_scan_with_cfg_threshold(
                 &entries,
                 &all_raw_specs,
                 &default_library_models,
+                LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );
         }
@@ -2543,12 +2520,196 @@ pub(crate) fn filter_spec_covered_incomplete<'a>(
     })
 }
 
+/// A file of a two-pass scan: what pass 1 kept of it once its CFGs were dropped.
+struct TwoPassFile<'a> {
+    file_id: FileId,
+    raw_specs: &'a [RawSpecMatch],
+    rule_endpoints: &'a [(RuleId, CallableId, bool, bool)],
+}
+
+/// What it takes to lower a file again.
+struct Relower<'a> {
+    lang: LanguageId,
+    config: &'a ScanConfig,
+    file_timeout: Duration,
+    scan_deadline: Option<Instant>,
+    cancel: &'a AtomicBool,
+}
+
+impl Relower<'_> {
+    /// Lowers `files`, recording what could not be; `None` when the scan was cancelled.
+    fn run(
+        &self,
+        ctx: &InterprocRunCtx<'_>,
+        files: &BTreeSet<FileId>,
+        all_incomplete: &mut IncompleteCollector,
+    ) -> Option<FxHashMap<FileId, FileCfgs>> {
+        let pass2 = relower_relevant_cfgs(
+            ctx.pool,
+            files,
+            self.lang,
+            ctx.file_abs_paths,
+            self.config,
+            self.file_timeout,
+            self.scan_deadline,
+            self.cancel,
+        );
+        if pass2.cancelled || self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        record_incomplete(all_incomplete, pass2.incomplete, false);
+        Some(pass2.cfgs)
+    }
+}
+
+/// Solves taint for a language whose CFGs were dropped after pass 1. Summaries need the CFGs of
+/// the source-to-sink flows at once. Lost taint needs every function a source can reach, which
+/// can be most of the project, so those files are lowered and dropped a batch at a time.
+/// Returns `false` when the scan was cancelled.
+fn solve_and_collect_two_pass(
+    ctx: &InterprocRunCtx<'_>,
+    program_model: &ProgramModel,
+    files: &[TwoPassFile<'_>],
+    relower: &Relower<'_>,
+    batch_files: usize,
+    library_models: &LibraryModelCatalog,
+    acc: &mut InterprocAccum<'_>,
+) -> bool {
+    let endpoints = endpoints_by_rule(
+        program_model,
+        files.iter().map(|f| (f.file_id, f.rule_endpoints)),
+    );
+    let flow_files: BTreeSet<FileId> = endpoints
+        .values()
+        .flat_map(|e| compute_relevant_funcs(program_model, &e.sources, &e.sinks))
+        .map(|fid| program_model.func(fid).file)
+        .collect();
+    let Some(flow_cfgs) = relower.run(ctx, &flow_files, acc.all_incomplete) else {
+        return false;
+    };
+    let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = files
+        .iter()
+        .filter_map(|f| {
+            flow_cfgs
+                .get(&f.file_id)
+                .map(|cfgs| (f.file_id, cfgs, f.raw_specs))
+        })
+        .collect();
+    let all_raw_specs: Vec<(FileId, &[RawSpecMatch])> =
+        files.iter().map(|f| (f.file_id, f.raw_specs)).collect();
+    solve_and_collect_interproc_with_all_specs(
+        ctx,
+        program_model,
+        &entries,
+        &all_raw_specs,
+        library_models,
+        LostTaint::FoundByCaller,
+        acc,
+    );
+
+    let mut passes: Vec<(RuleId, LostTaintPass<'_>)> = endpoints
+        .iter()
+        .filter_map(|(&rule_id, e)| {
+            let scope = compute_lost_scope(program_model, &e.sources, &e.sinks);
+            (!scope.is_empty()).then(|| {
+                let pass = LostTaintPass::new(program_model, library_models, scope);
+                (rule_id, pass)
+            })
+        })
+        .collect();
+    let scope: BTreeSet<FuncId> = passes
+        .iter()
+        .flat_map(|(_, pass)| pass.scope().iter().copied())
+        .collect();
+    let raw_specs: FxHashMap<FileId, &[RawSpecMatch]> = all_raw_specs.iter().copied().collect();
+    // Each batch is lowered while the one before it is analyzed.
+    let mut batches = callee_first_file_batches(program_model, &scope, batch_files).into_iter();
+    let mut lower = |batch: Option<Vec<FileId>>| {
+        let batch = batch?;
+        let missing: BTreeSet<FileId> = batch
+            .iter()
+            .copied()
+            .filter(|fid| !flow_cfgs.contains_key(fid))
+            .collect();
+        Some((batch, relower.run(ctx, &missing, acc.all_incomplete)))
+    };
+    let cancelled = ctx.pool.install(|| {
+        let mut current = lower(batches.next());
+        while let Some((batch, lowered)) = current {
+            let Some(lowered) = lowered else {
+                return true;
+            };
+            let next = batches.next();
+            (current, ()) = rayon::join(
+                || lower(next),
+                || {
+                    let files = batch.iter().filter_map(|&fid| {
+                        let cfgs = flow_cfgs.get(&fid).or_else(|| lowered.get(&fid))?;
+                        Some((fid, cfgs))
+                    });
+                    visit_lost_batch(&mut passes, program_model, files, &raw_specs);
+                },
+            );
+        }
+        false
+    });
+    if cancelled {
+        return false;
+    }
+    for (_, pass) in passes {
+        record_incomplete(acc.all_incomplete, pass.finish(), false);
+    }
+    true
+}
+
+/// Feeds the CFGs of one batch of files to the lost-taint pass of each rule.
+fn visit_lost_batch<'a>(
+    passes: &mut [(RuleId, LostTaintPass<'_>)],
+    program_model: &ProgramModel,
+    files: impl Iterator<Item = (FileId, &'a FileCfgs)>,
+    raw_specs: &FxHashMap<FileId, &[RawSpecMatch]>,
+) {
+    let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
+    for (file_id, cfgs) in files {
+        for cfg in &cfgs.cfgs {
+            if let Some(fid) = program_model.func_id(file_id, cfg.callable) {
+                cfg_map.insert(fid, cfg);
+            }
+        }
+    }
+    passes.par_iter_mut().for_each(|(rule_id, pass)| {
+        let bound: BTreeMap<FuncId, BoundTaintSpecs> = cfg_map
+            .iter()
+            .filter(|(fid, _)| pass.scope().contains(fid))
+            .filter_map(|(&fid, cfg)| {
+                let specs = raw_specs.get(&cfg.file)?;
+                specs
+                    .iter()
+                    .any(|s| s.rule_id == *rule_id)
+                    .then(|| (fid, bind_taint_specs(cfg, specs, *rule_id)))
+            })
+            .collect();
+        let bound = bound.iter().map(|(&fid, b)| (fid, b)).collect();
+        pass.visit(&cfg_map, &bound);
+    });
+}
+
+/// Who runs the lost-taint pass of a solve.
+#[derive(Copy, Clone)]
+enum LostTaint {
+    /// The solve, over the CFGs it is given.
+    FoundBySolve,
+    /// The caller, because those are only the CFGs of the source-to-sink flows.
+    FoundByCaller,
+}
+
 fn solve_and_collect_interproc_with_all_specs(
     ctx: &InterprocRunCtx<'_>,
     program_model: &ProgramModel,
     entries: &[(FileId, &FileCfgs, &[RawSpecMatch])],
     all_raw_specs: &[(FileId, &[RawSpecMatch])],
     library_models: &LibraryModelCatalog,
+    lost: LostTaint,
     acc: &mut InterprocAccum<'_>,
 ) {
     let spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = all_raw_specs
@@ -2585,7 +2746,11 @@ fn solve_and_collect_interproc_with_all_specs(
         rule_ids
             .par_iter()
             .map(|&rule_id| {
-                solve_taint_rule(
+                let solve = match lost {
+                    LostTaint::FoundBySolve => solve_taint_rule,
+                    LostTaint::FoundByCaller => solve_taint_flows,
+                };
+                solve(
                     program_model,
                     &cfg_map,
                     &raw_specs_by_file,

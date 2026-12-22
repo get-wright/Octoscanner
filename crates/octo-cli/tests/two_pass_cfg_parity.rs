@@ -232,3 +232,82 @@ rules:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Two-pass scans find lost taint a few files at a time, so what a file gets from its callees
+/// must be known by the time it is visited, including through files that call each other.
+#[test]
+fn two_pass_reports_the_same_lost_taint_across_files() {
+    let dir = temp_dir("lost_chain");
+    // Taint comes back from `get`, goes down through `mid` and `far`, and is lost there.
+    write_file(&dir, "get.py", "def fetch():\n    return src()\n");
+    write_file(
+        &dir,
+        "a.py",
+        "from get import fetch\nfrom mid import forward\n\ndef a():\n    forward(fetch())\n",
+    );
+    write_file(
+        &dir,
+        "mid.py",
+        "from far import lose\n\ndef forward(x):\n    lose(x)\n",
+    );
+    write_file(&dir, "far.py", "def lose(x):\n    mystery(x)\n");
+    // Two files that call each other, with the value written back through an argument.
+    write_file(
+        &dir,
+        "ping.py",
+        "from pong import pong\n\ndef ping(out, n):\n    if n:\n        pong(out, n)\n    else:\n        out.append(src())\n",
+    );
+    write_file(
+        &dir,
+        "pong.py",
+        "from ping import ping\n\ndef pong(out, n):\n    ping(out, n - 1)\n",
+    );
+    write_file(
+        &dir,
+        "b.py",
+        "from pong import pong\n\ndef b():\n    got = []\n    pong(got, 3)\n    mystery_b(got)\n",
+    );
+    write_file(&dir, "s.py", "def s():\n    sink(1)\n");
+    let rules = r#"
+rules:
+  - id: flow
+    languages: [python]
+    severity: ERROR
+    mode: taint
+    message: flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+  - id: other
+    languages: [python]
+    severity: ERROR
+    mode: taint
+    message: other
+    pattern-sources:
+      - pattern: fetch()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+    let (c_single, j_single) = run_json(&dir, rules, usize::MAX, 1);
+    let report: serde_json::Value = serde_json::from_str(&j_single).unwrap();
+    let lost: Vec<&str> = report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT")
+        .map(|d| d["file"].as_str().unwrap())
+        .collect();
+    assert!(
+        lost.contains(&"far.py") && lost.contains(&"b.py"),
+        "{j_single}"
+    );
+    for (threshold, jobs) in [(0, 1), (0, 4), (2, 1)] {
+        let (code, json) = run_json(&dir, rules, threshold, jobs);
+        assert_eq!(code, c_single, "threshold {threshold}, jobs {jobs}");
+        assert_eq!(json, j_single, "threshold {threshold}, jobs {jobs}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

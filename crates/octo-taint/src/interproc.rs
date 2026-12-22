@@ -7,7 +7,7 @@
 //! so whitespace/body-span shifts never invalidate downstream callers (ADR 0005).
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
-use crate::lost::find_lost_taint;
+use crate::lost::LostTaintPass;
 use crate::models::LibraryModelCatalog;
 use crate::solver::{TaintLimits, TaintTraceStep};
 use octo_core::{
@@ -1169,30 +1169,25 @@ fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
     bound.has_sink()
 }
 
-/// Computes the functions whose IL a solve needs: every one a source can reach, because taint
-/// can be lost (and must be reported) in a function that is on no flow to a sink, plus one that
-/// holds a sink, so that a solve over these alone knows the program has one. A program without a
-/// sink needs none, since no lost value could have produced a finding.
-pub fn compute_relevant_funcs(
+/// Computes the functions the lost-taint pass has to visit: every one a source can reach,
+/// because taint can be lost (and must be reported) in a function that is on no flow to a sink.
+/// A program without a sink needs none, since no lost value could have produced a finding.
+pub fn compute_lost_scope(
     model: &ProgramModel,
     src_funcs: &BTreeSet<FuncId>,
     sink_funcs: &BTreeSet<FuncId>,
 ) -> BTreeSet<FuncId> {
-    let Some(&sink) = sink_funcs.first() else {
+    if sink_funcs.is_empty() {
         return BTreeSet::new();
-    };
-    let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
-    let mut relevant = compute_flow_funcs(model, src_funcs, &all);
-    if !relevant.is_empty() {
-        relevant.insert(sink);
     }
-    relevant
+    let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
+    compute_relevant_funcs(model, src_funcs, &all)
 }
 
-/// The exact forward-closed set of functions that can participate in any source-to-sink
-/// interprocedural taint flow, which are the only ones summaries are solved for:
+/// Computes the exact forward-closed set of functions that can participate in any
+/// source-to-sink interprocedural taint flow, which are the only ones summaries are solved for:
 /// `forward_reachable(reverse_reachable(src_funcs) ∩ reverse_reachable(sink_funcs))`.
-fn compute_flow_funcs(
+pub fn compute_relevant_funcs(
     model: &ProgramModel,
     src_funcs: &BTreeSet<FuncId>,
     sink_funcs: &BTreeSet<FuncId>,
@@ -1291,16 +1286,39 @@ pub fn solve_taint_rule(
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
 ) -> InterprocOutput {
-    let empty_prebound = BTreeMap::new();
     solve_taint_rule_with_bound_specs(
         model,
         cfgs,
-        &empty_prebound,
+        &BTreeMap::new(),
         raw_specs_by_file,
         file_texts,
         rule_id,
         library_models,
         limits,
+    )
+}
+
+/// [`solve_taint_rule`] without the lost-taint pass, for a caller that runs
+/// [`LostTaintPass`] itself and so only loads the CFGs of [`compute_relevant_funcs`] here.
+pub fn solve_taint_flows(
+    model: &ProgramModel,
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
+    file_texts: &BTreeMap<FileId, &str>,
+    rule_id: RuleId,
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+) -> InterprocOutput {
+    solve(
+        model,
+        cfgs,
+        &BTreeMap::new(),
+        raw_specs_by_file,
+        file_texts,
+        rule_id,
+        library_models,
+        limits,
+        false,
     )
 }
 
@@ -1316,6 +1334,31 @@ pub fn solve_taint_rule_with_bound_specs(
     rule_id: RuleId,
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
+) -> InterprocOutput {
+    solve(
+        model,
+        cfgs,
+        prebound_specs,
+        raw_specs_by_file,
+        file_texts,
+        rule_id,
+        library_models,
+        limits,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve(
+    model: &ProgramModel,
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    prebound_specs: &BTreeMap<FuncId, &BoundTaintSpecs>,
+    raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
+    file_texts: &BTreeMap<FileId, &str>,
+    rule_id: RuleId,
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+    find_lost: bool,
 ) -> InterprocOutput {
     let mut summaries: BTreeMap<FuncId, FunctionSummary> = BTreeMap::new();
     let mut trace_data: BTreeMap<FuncId, SummaryTraceData> = BTreeMap::new();
@@ -1358,19 +1401,18 @@ pub fn solve_taint_rule_with_bound_specs(
         owned_bound_specs.insert(fid, bound);
     }
 
-    let mut bound: BTreeMap<FuncId, &BoundTaintSpecs> =
-        owned_bound_specs.iter().map(|(&f, b)| (f, b)).collect();
-    bound.extend(prebound_specs);
-    incomplete_set.extend(find_lost_taint(
-        model,
-        library_models,
-        cfgs,
-        &compute_relevant_funcs(model, &src_funcs, &sink_funcs),
-        &bound,
-    ));
+    if find_lost {
+        let mut bound: BTreeMap<FuncId, &BoundTaintSpecs> =
+            owned_bound_specs.iter().map(|(&f, b)| (f, b)).collect();
+        bound.extend(prebound_specs);
+        let scope = compute_lost_scope(model, &src_funcs, &sink_funcs);
+        let mut lost = LostTaintPass::new(model, library_models, scope);
+        lost.visit(cfgs, &bound);
+        incomplete_set.extend(lost.finish());
+    }
 
     let scc_order = if has_any_spec {
-        let relevant = compute_flow_funcs(model, &src_funcs, &sink_funcs);
+        let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
         if relevant.is_empty() {
             return InterprocOutput {
                 incomplete: incomplete_set.into_iter().collect(),
@@ -1859,7 +1901,8 @@ impl IncrementalRuleCache {
             .iter()
             .filter_map(|&(f, c)| model.func_id(f, c))
             .collect();
-        let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
+        // The lost pass needs more files than the summary solve, never fewer.
+        let relevant = compute_lost_scope(model, &src_funcs, &sink_funcs);
         relevant
             .into_iter()
             .map(|fid| model.func(fid).file)
@@ -2115,7 +2158,7 @@ fn lost_taint_of_cache(
         .iter()
         .filter_map(|&(f, c)| model.func_id(f, c))
         .collect();
-    let scope = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
+    let scope = compute_lost_scope(model, &src_funcs, &sink_funcs);
     let owned: BTreeMap<FuncId, BoundTaintSpecs> = scope
         .iter()
         .filter_map(|&fid| {
@@ -2128,7 +2171,9 @@ fn lost_taint_of_cache(
         })
         .collect();
     let bound = owned.iter().map(|(&f, b)| (f, b)).collect();
-    find_lost_taint(model, input.library_models, input.cfgs, &scope, &bound)
+    let mut lost = LostTaintPass::new(model, input.library_models, scope);
+    lost.visit(input.cfgs, &bound);
+    lost.finish()
 }
 
 /// Incrementally solves context-sensitive interprocedural taint for one rule, reusing cached
@@ -2202,7 +2247,7 @@ pub fn solve_taint_rule_incremental(
             .iter()
             .filter_map(|&(f, c)| model.func_id(f, c))
             .collect();
-        let relevant = compute_flow_funcs(model, &src_funcs, &sink_funcs);
+        let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
         if relevant.is_empty() {
             cache.summaries.clear();
             cache.trace_data.clear();

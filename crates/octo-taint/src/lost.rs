@@ -54,92 +54,219 @@ struct Facts {
 
 type Env = FxHashMap<VarBase, Origins>;
 
-/// Returns the lossy sites in `scope` that a tainted value reaches, each once and with no rule.
-pub(crate) fn find_lost_taint(
-    model: &ProgramModel,
-    library_models: &LibraryModelCatalog,
-    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
-    scope: &BTreeSet<FuncId>,
-    bound: &BTreeMap<FuncId, &BoundTaintSpecs>,
-) -> Vec<IncompleteSiteKey> {
-    let empty = BoundTaintSpecs::default();
-    let mut effects: FxHashMap<FuncId, Effects> = FxHashMap::default();
-    let mut facts: BTreeMap<FuncId, Facts> = BTreeMap::new();
+/// The lost-taint pass of one rule. It can be fed the CFGs of `scope` in several visits, which
+/// lets a caller drop each batch: only what a function passes on is kept.
+pub struct LostTaintPass<'a> {
+    model: &'a ProgramModel,
+    library_models: &'a LibraryModelCatalog,
+    scope: BTreeSet<FuncId>,
+    effects: FxHashMap<FuncId, Effects>,
+    facts: BTreeMap<FuncId, Facts>,
+}
 
-    for scc in compute_tarjan_sccs_subset(model, Some(scope)) {
-        let is_cyclic = scc.len() > 1
-            || scc
-                .first()
-                .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
-        loop {
-            let mut changed = false;
-            for &fid in &scc {
-                let Some(&cfg) = cfgs.get(&fid) else {
-                    continue;
-                };
-                let specs = bound.get(&fid).copied().unwrap_or(&empty);
-                let mut function = Function {
-                    model,
-                    library_models,
-                    cfg,
-                    specs,
-                    is_module: model.func(fid).is_module,
-                    callees: &effects,
-                    effects: Effects::default(),
-                    facts: Facts::default(),
-                };
-                function.run();
-                let Function {
-                    effects: found,
-                    facts: fact,
-                    ..
-                } = function;
-                facts.insert(fid, fact);
-                let entry = effects.entry(fid).or_default();
-                changed |= found.ret & !entry.ret != 0;
-                entry.ret |= found.ret;
-                for (param, origins) in found.writes {
-                    let slot = entry.writes.entry(param).or_default();
-                    changed |= origins & !*slot != 0;
-                    *slot |= origins;
+impl<'a> LostTaintPass<'a> {
+    /// `scope` is the rule's [`compute_lost_scope`](crate::compute_lost_scope).
+    pub fn new(
+        model: &'a ProgramModel,
+        library_models: &'a LibraryModelCatalog,
+        scope: BTreeSet<FuncId>,
+    ) -> Self {
+        Self {
+            model,
+            library_models,
+            scope,
+            effects: FxHashMap::default(),
+            facts: BTreeMap::new(),
+        }
+    }
+
+    /// The functions this pass has to see.
+    pub fn scope(&self) -> &BTreeSet<FuncId> {
+        &self.scope
+    }
+
+    /// Analyzes the functions of `cfgs` that are in scope. Their callees in scope must be in
+    /// `cfgs` too or have been visited before, as
+    /// [`callee_first_file_batches`](crate::callee_first_file_batches) arranges.
+    pub fn visit(
+        &mut self,
+        cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+        bound: &BTreeMap<FuncId, &BoundTaintSpecs>,
+    ) {
+        let empty = BoundTaintSpecs::default();
+        let model = self.model;
+        let present: BTreeSet<FuncId> = cfgs
+            .keys()
+            .copied()
+            .filter(|fid| self.scope.contains(fid))
+            .collect();
+
+        for scc in compute_tarjan_sccs_subset(model, Some(&present)) {
+            let is_cyclic = scc.len() > 1
+                || scc
+                    .first()
+                    .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
+            loop {
+                let mut changed = false;
+                for &fid in &scc {
+                    let Some(&cfg) = cfgs.get(&fid) else {
+                        continue;
+                    };
+                    let specs = bound.get(&fid).copied().unwrap_or(&empty);
+                    let mut function = Function {
+                        model,
+                        library_models: self.library_models,
+                        cfg,
+                        specs,
+                        is_module: model.func(fid).is_module,
+                        callees: &self.effects,
+                        effects: Effects::default(),
+                        facts: Facts::default(),
+                    };
+                    function.run();
+                    let Function {
+                        effects: found,
+                        facts: fact,
+                        ..
+                    } = function;
+                    self.facts.insert(fid, fact);
+                    let entry = self.effects.entry(fid).or_default();
+                    changed |= found.ret & !entry.ret != 0;
+                    entry.ret |= found.ret;
+                    for (param, origins) in found.writes {
+                        let slot = entry.writes.entry(param).or_default();
+                        changed |= origins & !*slot != 0;
+                        *slot |= origins;
+                    }
+                }
+                if !is_cyclic || !changed {
+                    break;
                 }
             }
-            if !is_cyclic || !changed {
-                break;
-            }
         }
     }
 
-    // A parameter is tainted when any caller passes it a source or one of its tainted parameters.
-    let mut tainted: FxHashMap<FuncId, Origins> = FxHashMap::default();
-    let mut queue: VecDeque<FuncId> = facts.keys().copied().collect();
-    while let Some(fid) = queue.pop_front() {
-        let live = SOURCE | tainted.get(&fid).copied().unwrap_or(0);
-        let Some(fact) = facts.get(&fid) else {
+    /// Returns the lossy sites that a tainted value reaches, each once and with no rule.
+    pub fn finish(self) -> Vec<IncompleteSiteKey> {
+        let facts = self.facts;
+        // A parameter is tainted when any caller passes it a source or one of its tainted
+        // parameters.
+        let mut tainted: FxHashMap<FuncId, Origins> = FxHashMap::default();
+        let mut queue: VecDeque<FuncId> = facts.keys().copied().collect();
+        while let Some(fid) = queue.pop_front() {
+            let live = SOURCE | tainted.get(&fid).copied().unwrap_or(0);
+            let Some(fact) = facts.get(&fid) else {
+                continue;
+            };
+            for (&(callee, param), &origins) in &fact.flows {
+                if origins & live == 0 {
+                    continue;
+                }
+                let slot = tainted.entry(callee).or_default();
+                if *slot & param_bit(param) == 0 {
+                    *slot |= param_bit(param);
+                    queue.push_back(callee);
+                }
+            }
+        }
+
+        let mut out = BTreeSet::new();
+        for (fid, fact) in &facts {
+            let live = SOURCE | tainted.get(fid).copied().unwrap_or(0);
+            for (&(file, span, code), &origins) in &fact.gaps {
+                if origins & live != 0 {
+                    out.insert(IncompleteSiteKey::new(file, span, code, None));
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// Groups the files that define functions of `scope` into batches of at least `min_files` (the
+/// last may be smaller), ordered so that a function's callees are in its file's batch or an
+/// earlier one. Files that call each other share a batch.
+pub fn callee_first_file_batches(
+    model: &ProgramModel,
+    scope: &BTreeSet<FuncId>,
+    min_files: usize,
+) -> Vec<Vec<FileId>> {
+    let files: Vec<FileId> = scope
+        .iter()
+        .map(|&fid| model.func(fid).file)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let index = |file: FileId| files.binary_search(&file).ok();
+    let mut calls: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); files.len()];
+    for &fid in scope {
+        let Some(from) = index(model.func(fid).file) else {
             continue;
         };
-        for (&(callee, param), &origins) in &fact.flows {
-            if origins & live == 0 {
-                continue;
-            }
-            let slot = tainted.entry(callee).or_default();
-            if *slot & param_bit(param) == 0 {
-                *slot |= param_bit(param);
-                queue.push_back(callee);
+        for &callee in model.call_graph.callees_of(fid) {
+            if scope.contains(&callee)
+                && let Some(to) = index(model.func(callee).file)
+                && to != from
+            {
+                calls[from].insert(to);
             }
         }
     }
 
-    let mut out = BTreeSet::new();
-    for (fid, fact) in &facts {
-        let live = SOURCE | tainted.get(fid).copied().unwrap_or(0);
-        for (&(file, span, code), &origins) in &fact.gaps {
-            if origins & live != 0 {
-                out.insert(IncompleteSiteKey::new(file, span, code, None));
+    // Tarjan without recursion, since a chain of files can be as long as the project. It emits
+    // a component after every component it calls.
+    let calls: Vec<Vec<usize>> = calls.into_iter().map(|c| c.into_iter().collect()).collect();
+    let mut order = vec![usize::MAX; files.len()];
+    let mut low = vec![0; files.len()];
+    let mut on_stack = vec![false; files.len()];
+    let mut stack = Vec::new();
+    let mut next = 0;
+    let mut batches = Vec::new();
+    let mut batch: Vec<FileId> = Vec::new();
+    for root in 0..files.len() {
+        if order[root] != usize::MAX {
+            continue;
+        }
+        let mut frames = vec![(root, 0)];
+        while let Some(&mut (v, ref mut child)) = frames.last_mut() {
+            if *child == 0 && order[v] == usize::MAX {
+                order[v] = next;
+                low[v] = next;
+                next += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            }
+            if let Some(&w) = calls[v].get(*child) {
+                *child += 1;
+                if order[w] == usize::MAX {
+                    frames.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(order[w]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == order[v] {
+                while let Some(w) = stack.pop() {
+                    on_stack[w] = false;
+                    batch.push(files[w]);
+                    if w == v {
+                        break;
+                    }
+                }
+                if batch.len() >= min_files {
+                    batches.push(std::mem::take(&mut batch));
+                }
             }
         }
     }
-    out.into_iter().collect()
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 struct Function<'a> {

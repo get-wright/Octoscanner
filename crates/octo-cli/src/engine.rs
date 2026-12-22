@@ -39,7 +39,7 @@ use octo_match::{
 };
 use octo_taint::{
     BoundTaintSpecs, FileSpanMap, IncrementalRuleCache, IncrementalSolveInput, InterprocOutput,
-    LibraryModelCatalog, TaintLimits, bind_taint_specs, compute_relevant_funcs, solve_taint_rule,
+    LibraryModelCatalog, TaintLimits, bind_taint_specs, compute_lost_scope, solve_taint_rule,
     solve_taint_rule_incremental, solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
@@ -3298,7 +3298,7 @@ impl WorkspaceEngine {
                             self.taint_caches.insert(rule_name.clone(), cache);
                             seeded_fresh_rules.insert(rule_name.clone());
                             for func_id in
-                                compute_relevant_funcs(&self.program_model, &src_funcs, &sink_funcs)
+                                compute_lost_scope(&self.program_model, &src_funcs, &sink_funcs)
                             {
                                 needed_cfg_files.insert(self.program_model.func(func_id).file);
                             }
