@@ -2,9 +2,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -821,4 +823,103 @@ fn build_constrained_files_are_named_but_ignored_ones_are_only_counted() {
     assert!(!sarif.contains("vendor/dep") && !text.contains("vendor"));
     assert!(!text.contains("Incomplete analysis"), "{text}");
     assert!(!render(&[]).contains("tagged.go"));
+}
+
+/// `--timeout` expiring between the search matching and the taint solve: the report keeps the
+/// search findings and says the scan was cut short.
+///
+/// The moment does not depend on how fast the machine is. Once every file is matched, and before
+/// the solve, the scan writes the Python import roots it inferred (here from `lib/`) to stderr.
+/// The test hands it a full stderr pipe, so it waits there until the deadline has passed. All
+/// that must happen within the timeout is reading and matching one four-line file.
+#[cfg(unix)]
+#[test]
+fn scan_timeout_keeps_search_findings_and_is_reported() {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const FLOW: &str = r#"  - id: flow
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+    const SEARCH: &str = r#"  - id: no-eval
+    languages: [python]
+    severity: ERROR
+    message: eval
+    pattern: eval(...)
+"#;
+    let dir = TempDir::new("scan_timeout");
+    dir.write(
+        "src/lib/app.py",
+        "def run():\n    data = src()\n    sink(data)\n    eval(data)\n",
+    );
+    let both = dir.write("both.yaml", &format!("rules:\n{SEARCH}{FLOW}"));
+    let flow = dir.write("flow.yaml", &format!("rules:\n{FLOW}"));
+
+    let runs: Vec<_> = [both, flow]
+        .iter()
+        .map(|rules| {
+            let (stderr, full) = std::io::pipe().unwrap();
+            // Write whole pages until the pipe takes no more.
+            let (wrote, written) = std::sync::mpsc::channel();
+            let mut filler = full.try_clone().unwrap();
+            std::thread::spawn(move || {
+                while filler.write_all(&[b'.'; 4096]).is_ok() && wrote.send(()).is_ok() {}
+            });
+            while written.recv_timeout(Duration::from_millis(200)).is_ok() {}
+            let child = Command::new(bin())
+                .args(["scan", "--format", "json", "--jobs", "1", "--timeout"])
+                .arg(TIMEOUT.as_secs().to_string())
+                .arg("--rules")
+                .arg(rules)
+                .arg(dir.path().join("src"))
+                .stdout(Stdio::piped())
+                .stderr(full)
+                .spawn()
+                .unwrap();
+            (child, stderr, written)
+        })
+        .collect();
+    std::thread::sleep(2 * TIMEOUT);
+
+    let outcomes: Vec<(Option<i32>, Value)> = runs
+        .into_iter()
+        .map(|(child, mut stderr, written)| {
+            // Draining stderr lets the scan go on. The filler stops at its next write.
+            drop(written);
+            let drain = std::thread::spawn(move || {
+                let mut log = Vec::new();
+                stderr.read_to_end(&mut log).unwrap();
+                String::from_utf8_lossy(&log).into_owned()
+            });
+            let out = child.wait_with_output().unwrap();
+            let log = drain.join().unwrap();
+            assert!(log.contains("inferred Python import roots"), "{log}");
+            let report = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("invalid JSON ({e}): {log}"));
+            (out.status.code(), report)
+        })
+        .collect();
+
+    for (_, report) in &outcomes {
+        assert_eq!(report["completeness"]["complete"], false);
+        assert_eq!(report["completeness"]["has_degradation"], true);
+        assert!(
+            !diagnostics(report, "SCAN_TIMEOUT_EXCEEDED").is_empty(),
+            "{}",
+            report["completeness"]
+        );
+    }
+    // ADR 0003: findings take precedence; a degradation without any is exit 3.
+    let [(with_search, kept), (without, nothing)] = &outcomes[..] else {
+        unreachable!("two runs");
+    };
+    assert_eq!(rule_files(kept), pairs(&[("no-eval", "lib/app.py")]));
+    assert_eq!(*with_search, Some(1));
+    assert_eq!(rule_files(nothing), pairs(&[]));
+    assert_eq!(*without, Some(3));
 }
