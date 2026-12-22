@@ -1,6 +1,6 @@
 //! Language-agnostic intraprocedural taint engine for Octoscanner.
 //!
-//! This crate depends **only** on `octo-core` (ADR 0004).
+//! This crate depends **only** on `octo-core` (workspace crate) and `rustc-hash` (ADR 0004).
 
 mod bind;
 mod interproc;
@@ -15,7 +15,7 @@ pub use bind::{
 pub use interproc::{
     AccessPath, CallableSpanTable, FileSpanMap, FunctionSummary, IncrementalRuleCache,
     IncrementalSolveInput, IncrementalSolveStats, InterprocFinding, InterprocOutput,
-    compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
+    compute_relevant_funcs, compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
     solve_taint_rule_with_bound_specs,
 };
 pub use models::{LibraryCallModel, LibraryModelCatalog};

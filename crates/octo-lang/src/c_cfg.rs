@@ -7,11 +7,11 @@
 //! direct/struct-field function-pointer bindings.
 
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallTarget, CallableId,
-    ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg, IlInstr,
-    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval, LvalOffset,
-    NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
-    Terminator, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
+    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
+    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
+    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
+    SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -643,7 +643,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if !self.terminated {
             self.terminate(Terminator::Return(None));
         }
-        let live_out =
+        let (live_out_words, live_out) =
             crate::python_cfg::compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
         FunctionCfg {
             callable: self.callable,
@@ -657,6 +657,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             blocks: self.blocks,
             edges: self.edges,
             temp_count: self.next_temp_id,
+            live_out_words,
             live_out,
             indirect_call_targets: self.indirect_call_targets,
         }
@@ -758,7 +759,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             AstNodeKind::Return => {
                 let kids = self.ast.child_ids(id).to_vec();
                 let rv = kids.first().map(|&k| self.lower_expr(k));
-                self.terminate(Terminator::Return(rv));
+                self.terminate(Terminator::Return(rv.map(Box::new)));
             }
             AstNodeKind::Goto => {
                 if let Some(&label_node) = self.ast.child_ids(id).first() {
@@ -985,7 +986,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
 
         let saved_fp = self.fn_ptrs.clone();
         self.terminate(Terminator::Branch {
-            cond,
+            cond: Box::new(cond),
             then_bb,
             else_bb,
         });
@@ -1052,7 +1053,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         } else {
             let cond = self.lower_expr(cond_id);
             self.terminate(Terminator::Branch {
-                cond,
+                cond: Box::new(cond),
                 then_bb: body_bb,
                 else_bb: after_bb,
             });
@@ -1094,7 +1095,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         self.switch_to(cond_bb);
         let cond = self.lower_expr(kids[0]);
         self.terminate(Terminator::Branch {
-            cond,
+            cond: Box::new(cond),
             then_bb: body_bb,
             else_bb: after_bb,
         });
@@ -1138,7 +1139,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         self.switch_to(cond_bb);
         let cond = self.lower_expr(kids[1]);
         self.terminate(Terminator::Branch {
-            cond,
+            cond: Box::new(cond),
             then_bb: body_bb,
             else_bb: after_bb,
         });
@@ -1203,7 +1204,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     self.new_block()
                 };
                 self.terminate(Terminator::Branch {
-                    cond: cond_val.clone(),
+                    cond: Box::new(cond_val.clone()),
                     then_bb: case_bb,
                     else_bb: next_check,
                 });
@@ -1497,7 +1498,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     IncompleteCode::DynamicDispatchOrReflection,
                 );
             }
-            CallTarget::Dynamic(self.lower_expr(callee_id))
+            CallTarget::Dynamic(Box::new(self.lower_expr(callee_id)))
         };
 
         let mut args = Vec::with_capacity(kids.len().saturating_sub(1));
@@ -1512,13 +1513,13 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             origin,
             true,
             false,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(dst.clone()),
                 callee,
                 receiver: None,
                 args,
                 kwargs: Vec::new(),
-            },
+            })),
         );
 
         if let Some(targets) = bound_targets {

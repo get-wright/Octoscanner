@@ -1,7 +1,8 @@
 //! Recursive field- and container-level taint shapes and shortest-trace tracking.
 
 use octo_core::{ByteSpan, LvalOffset, TraceStepKind};
-use std::collections::{BTreeMap, BTreeSet};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 
 /// Canonical taint source origin inside a file.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -29,7 +30,7 @@ pub struct TraceStepEntry {
 /// trace explanations so cyclic CFGs always converge cleanly.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TaintSet {
-    pub origins: BTreeMap<TaintOrigin, Vec<TraceStepEntry>>,
+    pub origins: FxHashMap<TaintOrigin, Vec<TraceStepEntry>>,
 }
 
 impl TaintSet {
@@ -42,7 +43,7 @@ impl TaintSet {
     }
 
     pub fn single(origin: TaintOrigin, step: TraceStepEntry) -> Self {
-        let mut origins = BTreeMap::new();
+        let mut origins = FxHashMap::default();
         origins.insert(origin, vec![step]);
         Self { origins }
     }
@@ -76,7 +77,8 @@ impl TaintSet {
         if self.is_empty() {
             return Self::empty();
         }
-        let mut origins = BTreeMap::new();
+        let mut origins =
+            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
         for (&origin, steps) in &self.origins {
             let mut next = steps.clone();
             let duplicate_last = next
@@ -98,7 +100,7 @@ pub enum TaintShape {
     Bot,
     Obj {
         own: TaintSet,
-        fields: BTreeMap<String, TaintShape>,
+        fields: FxHashMap<String, TaintShape>,
         dynamic_index: Option<Box<TaintShape>>,
         clean_fields: BTreeSet<String>,
     },
@@ -115,7 +117,7 @@ impl TaintShape {
         } else {
             Self::Obj {
                 own: set,
-                fields: BTreeMap::new(),
+                fields: FxHashMap::default(),
                 dynamic_index: None,
                 clean_fields: BTreeSet::new(),
             }
@@ -364,7 +366,7 @@ impl TaintShape {
         if matches!(self, Self::Bot) {
             *self = Self::Obj {
                 own: TaintSet::empty(),
-                fields: BTreeMap::new(),
+                fields: FxHashMap::default(),
                 dynamic_index: None,
                 clean_fields: BTreeSet::new(),
             };
@@ -397,13 +399,13 @@ mod tests {
 
         let mut dst = TaintShape::Obj {
             own: own.clone(),
-            fields: BTreeMap::new(),
+            fields: FxHashMap::default(),
             dynamic_index: None,
             clean_fields: BTreeSet::from(["safe".to_string()]),
         };
         let src = TaintShape::Obj {
             own,
-            fields: BTreeMap::new(),
+            fields: FxHashMap::default(),
             dynamic_index: None,
             clean_fields: BTreeSet::new(),
         };

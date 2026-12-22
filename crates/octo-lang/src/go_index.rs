@@ -1838,12 +1838,11 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
     let mut calls = Vec::new();
     for bb in &cfg.blocks {
         for instr in &bb.instrs {
-            let IlInstrKind::Call {
-                callee, receiver, ..
-            } = &instr.kind
-            else {
+            let IlInstrKind::Call(call) = &instr.kind else {
                 continue;
             };
+            let callee = &call.callee;
+            let receiver = &call.receiver;
             let is_fire_and_forget = is_direct_spawn_call(ast, instr.origin_ast);
             let has_receiver = receiver
                 .as_ref()

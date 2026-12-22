@@ -803,3 +803,102 @@ fn os_watch_adapter_maps_relative_paths_and_drains_events() {
         "expected Modified(sub/a.py), got {evs:?}"
     );
 }
+
+#[test]
+fn watch_ignored_dir_whitelist_matches_cold_scan() {
+    let dir = TempDir::new("ignored_dir_whitelist");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    dir.write("src/.gitignore", "build/\n!build/keep.py\n");
+    let kept_in_ignored_dir = dir.write("src/build/keep.py", "clean()\n");
+    let app = dir.write("src/app.py", "clean()\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "60"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "initial NDJSON");
+    let json0: Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(json0["findings"].as_array().unwrap().len(), 0);
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    // Edit whitelisted file inside ignored `build/` dir, then edit tracked `app.py`.
+    // When `app.py` triggers a watch cycle, `build/keep.py` MUST still be absent from findings.
+    fs::write(&kept_in_ignored_dir, "eval(user_input)\n").unwrap();
+    thread::sleep(Duration::from_millis(120));
+    fs::write(&app, "eval(real_input)\n").unwrap();
+
+    let (_, json1) = recv_json_matching(&stdout_rx, Duration::from_secs(5), "app.py eval", |v| {
+        v["findings"].as_array().is_some_and(|a| !a.is_empty())
+    });
+    let files: Vec<&str> = json1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        files,
+        vec!["app.py"],
+        "build/keep.py inside ignored build/ must stay ignored"
+    );
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+}
+
+#[test]
+fn watch_ancestor_gitignore_matching_probe_root_does_not_ignore_watched_files() {
+    let dir = TempDir::new("ancestor_gitignore_root");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write(".gitignore", "watched_root/\n");
+    let src_dir = dir.path().join("watched_root");
+    fs::create_dir_all(&src_dir).unwrap();
+    let app = dir.write("watched_root/app.py", "clean()\n");
+
+    let mut child = Command::new(bin())
+        .args(["watch", "--rules"])
+        .arg(&rules)
+        .args(["--format", "json", "--debounce-ms", "60"])
+        .arg(&src_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+
+    let line0 = recv_line_timeout(&stdout_rx, Duration::from_secs(5), "initial NDJSON");
+    let json0: Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(json0["findings"].as_array().unwrap().len(), 0);
+    let _ = wait_for_stderr_contains(&stderr_rx, "watching ", Duration::from_secs(5));
+
+    // Even though `../.gitignore` ignores `watched_root/`, files inside the explicitly
+    // watched `probe_root` MUST still be scanned and emit findings.
+    fs::write(&app, "eval(user_input)\n").unwrap();
+    let (_, json1) = recv_json_matching(
+        &stdout_rx,
+        Duration::from_secs(5),
+        "watched_root app.py",
+        |v| {
+            v["findings"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0]["file"] == "app.py")
+        },
+    );
+    assert_eq!(json1["findings"][0]["rule"], "py-eval");
+
+    let exit = send_sigterm_and_wait(&mut child);
+    assert_eq!(exit.code(), Some(130));
+}

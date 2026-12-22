@@ -199,10 +199,10 @@ fn extract_summary_from_lowered(
         let mut calls = Vec::new();
         for bb in &cfg.blocks {
             for instr in &bb.instrs {
-                let IlInstrKind::Call { callee, args, .. } = &instr.kind else {
+                let IlInstrKind::Call(call) = &instr.kind else {
                     continue;
                 };
-                let callee_name = match callee {
+                let callee_name = match &call.callee {
                     CallTarget::Direct { name, .. } => Some(name.clone()),
                     CallTarget::Dynamic(_) => None,
                 };
@@ -218,7 +218,7 @@ fn extract_summary_from_lowered(
                     .call_arg_types
                     .get(&instr.id)
                     .cloned()
-                    .unwrap_or_else(|| vec![None; args.len()]);
+                    .unwrap_or_else(|| vec![None; call.args.len()]);
                 let receiver_type = meta.call_receiver_types.get(&instr.id).cloned();
 
                 calls.push(CppCallHint {
@@ -228,7 +228,7 @@ fn extract_summary_from_lowered(
                     is_dtor,
                     is_method,
                     arg_types,
-                    arg_count: args.len(),
+                    arg_count: call.args.len(),
                     receiver_type,
                     origin: instr.origin,
                 });

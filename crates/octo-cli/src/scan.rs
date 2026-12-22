@@ -21,8 +21,8 @@ use octo_lang::{
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
     BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, TaintLimits,
-    analyze_local_taint_with_hints, bind_taint_specs_resolved, solve_taint_rule,
-    solve_taint_rule_with_bound_specs,
+    analyze_local_taint_with_hints, bind_taint_specs, bind_taint_specs_resolved,
+    compute_relevant_funcs, solve_taint_rule, solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -90,11 +90,231 @@ pub(crate) struct DiscoveryOutput {
     header_base_dir: Option<PathBuf>,
 }
 
+/// Minimum target-file count for a taint-active language before `run_scan` drops
+/// `FileCfgs` in Pass 1 and re-lowers only call-graph-relevant files in Pass 2.
+pub const TWO_PASS_CFG_THRESHOLD: usize = 128;
+
+fn collect_rule_endpoints(
+    file_cfgs: &FileCfgs,
+    raw_specs: &[RawSpecMatch],
+) -> Vec<(RuleId, CallableId, bool, bool)> {
+    if raw_specs.is_empty() {
+        return Vec::new();
+    }
+    let mut rule_ids: BTreeSet<RuleId> = BTreeSet::new();
+    for spec in raw_specs {
+        rule_ids.insert(spec.rule_id);
+    }
+    let mut endpoints = Vec::new();
+    for rule_id in rule_ids {
+        for cfg in &file_cfgs.cfgs {
+            let bound = bind_taint_specs(cfg, raw_specs, rule_id);
+            let has_src = bound.has_source();
+            let has_sink = bound.has_sink();
+            if has_src || has_sink {
+                endpoints.push((rule_id, cfg.callable, has_src, has_sink));
+            }
+        }
+    }
+    endpoints
+}
+
+fn compute_relevant_file_set<'a>(
+    model: &ProgramModel,
+    endpoint_sets: impl Iterator<Item = (FileId, &'a [(RuleId, CallableId, bool, bool)])>,
+) -> BTreeSet<FileId> {
+    let mut src_by_rule: FxHashMap<RuleId, BTreeSet<FuncId>> = FxHashMap::default();
+    let mut sink_by_rule: FxHashMap<RuleId, BTreeSet<FuncId>> = FxHashMap::default();
+    let mut active_rules: BTreeSet<RuleId> = BTreeSet::new();
+    for (file_id, endpoints) in endpoint_sets {
+        for &(rule_id, callable, has_src, has_sink) in endpoints {
+            if let Some(fid) = model.func_id(file_id, callable) {
+                active_rules.insert(rule_id);
+                if has_src {
+                    src_by_rule.entry(rule_id).or_default().insert(fid);
+                }
+                if has_sink {
+                    sink_by_rule.entry(rule_id).or_default().insert(fid);
+                }
+            }
+        }
+    }
+    let empty = BTreeSet::new();
+    let mut relevant_files = BTreeSet::new();
+    for rule_id in active_rules {
+        let srcs = src_by_rule.get(&rule_id).unwrap_or(&empty);
+        let sinks = sink_by_rule.get(&rule_id).unwrap_or(&empty);
+        for fid in compute_relevant_funcs(model, srcs, sinks) {
+            relevant_files.insert(model.func(fid).file);
+        }
+    }
+    relevant_files
+}
+
+struct Pass2RelowerResult {
+    cfgs: FxHashMap<FileId, FileCfgs>,
+    incomplete: Vec<IncompleteSiteKey>,
+    cancelled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relower_relevant_cfgs(
+    pool: &rayon::ThreadPool,
+    relevant_files: &BTreeSet<FileId>,
+    lang: LanguageId,
+    file_abs_paths: &FxHashMap<FileId, PathBuf>,
+    config: &ScanConfig,
+    file_timeout: Duration,
+    scan_deadline: Option<Instant>,
+    cancel: &AtomicBool,
+) -> Pass2RelowerResult {
+    if relevant_files.is_empty() {
+        return Pass2RelowerResult {
+            cfgs: FxHashMap::default(),
+            incomplete: Vec::new(),
+            cancelled: false,
+        };
+    }
+    struct Pass2FileOutcome {
+        pair: Option<(FileId, FileCfgs)>,
+        incomplete: Vec<IncompleteSiteKey>,
+        cancelled: bool,
+    }
+    let files: Vec<FileId> = relevant_files.iter().copied().collect();
+    let per_file: Vec<Pass2FileOutcome> = pool.install(|| {
+        files
+            .par_iter()
+            .map(|&fid| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: Vec::new(),
+                        cancelled: true,
+                    };
+                }
+                if scan_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: vec![IncompleteSiteKey::new(
+                            fid,
+                            ByteSpan::new(0, 0),
+                            IncompleteCode::ScanTimeoutExceeded,
+                            None,
+                        )],
+                        cancelled: false,
+                    };
+                }
+                let Some(abs) = file_abs_paths.get(&fid) else {
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: vec![IncompleteSiteKey::new(
+                            fid,
+                            ByteSpan::new(0, 0),
+                            IncompleteCode::SourceReadError,
+                            None,
+                        )],
+                        cancelled: false,
+                    };
+                };
+                let content = match read_bounded_utf8(abs, config.max_file_bytes) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        return Pass2FileOutcome {
+                            pair: None,
+                            incomplete: vec![IncompleteSiteKey::new(
+                                fid,
+                                ByteSpan::new(0, 0),
+                                IncompleteCode::FileSizeLimitExceeded,
+                                None,
+                            )],
+                            cancelled: false,
+                        };
+                    }
+                    Err(_) => {
+                        return Pass2FileOutcome {
+                            pair: None,
+                            incomplete: vec![IncompleteSiteKey::new(
+                                fid,
+                                ByteSpan::new(0, 0),
+                                IncompleteCode::SourceReadError,
+                                None,
+                            )],
+                            cancelled: false,
+                        };
+                    }
+                };
+                let text = Arc::<str>::from(content);
+                let own_deadline = Instant::now().checked_add(file_timeout);
+                let (effective_deadline, bounded_by_scan) = match (scan_deadline, own_deadline) {
+                    (Some(sd), Some(od)) if sd <= od => (Some(sd), true),
+                    (Some(sd), None) => (Some(sd), true),
+                    (_, od) => (od, false),
+                };
+                let parse_limits = ParseLimits {
+                    max_syntax_depth: config.max_syntax_depth,
+                    max_syntax_nodes: config.max_syntax_nodes,
+                    deadline: effective_deadline,
+                    cancel: Some(cancel),
+                };
+                let lowered = parse_and_lower_file_with_limits(fid, lang, text, &parse_limits);
+                if lowered.cancelled || cancel.load(Ordering::Relaxed) {
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: Vec::new(),
+                        cancelled: true,
+                    };
+                }
+                if lowered.timed_out {
+                    let mut incs = Vec::new();
+                    for mut inc in lowered.incomplete {
+                        if bounded_by_scan && inc.code == IncompleteCode::FileTimeoutExceeded {
+                            inc.code = IncompleteCode::ScanTimeoutExceeded;
+                        }
+                        incs.push(inc);
+                    }
+                    return Pass2FileOutcome {
+                        pair: None,
+                        incomplete: incs,
+                        cancelled: false,
+                    };
+                }
+                let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                cfgs.drop_symbols();
+                drop(lowered.ast);
+                Pass2FileOutcome {
+                    pair: Some((fid, cfgs)),
+                    incomplete: Vec::new(),
+                    cancelled: false,
+                }
+            })
+            .collect()
+    });
+
+    let mut cfgs = FxHashMap::default();
+    let mut incomplete = Vec::new();
+    let mut cancelled = false;
+    for out in per_file {
+        if out.cancelled {
+            cancelled = true;
+        }
+        incomplete.extend(out.incomplete);
+        if let Some((fid, fc)) = out.pair {
+            cfgs.insert(fid, fc);
+        }
+    }
+    Pass2RelowerResult {
+        cfgs,
+        incomplete,
+        cancelled,
+    }
+}
+
 struct TaintFileData {
     file_id: FileId,
-    cfgs: FileCfgs,
+    cfgs: Option<FileCfgs>,
     summary: FileIndexSummary,
     raw_specs: Vec<RawSpecMatch>,
+    rule_endpoints: Vec<(RuleId, CallableId, bool, bool)>,
 }
 
 struct CTaintFileData {
@@ -124,9 +344,10 @@ struct HeaderIncomplete {
 
 struct GoTaintFileData {
     file_id: FileId,
-    cfgs: FileCfgs,
+    cfgs: Option<FileCfgs>,
     summary: GoFileIndexSummary,
     raw_specs: Vec<RawSpecMatch>,
+    rule_endpoints: Vec<(RuleId, CallableId, bool, bool)>,
 }
 
 struct WorkerResult {
@@ -682,6 +903,17 @@ pub fn run_scan(
     compiled: CompiledRuleSet,
     host: &LanguageRegistry,
 ) -> ExitCode {
+    run_scan_with_cfg_threshold(config, compiled, host, TWO_PASS_CFG_THRESHOLD)
+}
+
+/// Runs a batch scan with an explicit two-pass CFG lowering file-count threshold.
+/// Exposed so integration tests can assert byte-for-byte parity between single-pass and two-pass.
+pub fn run_scan_with_cfg_threshold(
+    config: ScanConfig,
+    compiled: CompiledRuleSet,
+    host: &LanguageRegistry,
+    two_pass_threshold: usize,
+) -> ExitCode {
     let ValidatedScanConfig {
         file_timeout,
         scan_deadline,
@@ -889,6 +1121,19 @@ pub fn run_scan(
     }
     let next_header_id_base = skipped_offset + skipped_count;
     let header_base_dir = discovery.header_base_dir.clone();
+
+    let py_target_count = discovery
+        .targets
+        .iter()
+        .filter(|t| t.language == LanguageId::Python)
+        .count();
+    let go_target_count = discovery
+        .targets
+        .iter()
+        .filter(|t| t.language == LanguageId::Go)
+        .count();
+    let py_two_pass = has_taint_rules && py_target_count >= two_pass_threshold;
+    let go_two_pass = has_taint_rules && go_target_count >= two_pass_threshold;
 
     let worker_result = pool.install(|| {
         discovery
@@ -1107,7 +1352,7 @@ pub fn run_scan(
                             // and destructor visible to this TU is present locally. Lower CFGs,
                             // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
                             let local_types = extract_cpp_known_types(&lowered_exp.ast);
-                            let (file_cfgs, mut summary) = lower_cpp_file_and_extract_summary(
+                            let (mut file_cfgs, mut summary) = lower_cpp_file_and_extract_summary(
                                 target.file_id,
                                 &target.rel_path,
                                 &lowered_exp.ast,
@@ -1120,6 +1365,7 @@ pub fn run_scan(
                                 &exp_match.indirect_sink_hints,
                                 &mut summary.matched_indirect_sites,
                             );
+                            file_cfgs.drop_symbols();
                             cpp_taint_data = Some(CppTaintFileData {
                                 file_id: target.file_id,
                                 cfgs: file_cfgs,
@@ -1130,7 +1376,8 @@ pub fn run_scan(
                             });
                             drop(lowered_exp.ast);
                         } else {
-                            let file_cfgs = lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
+                            let mut file_cfgs =
+                                lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
                             let mut summary = extract_c_file_index_summary(
                                 target.file_id,
                                 &target.rel_path,
@@ -1144,6 +1391,7 @@ pub fn run_scan(
                                 &exp_match.indirect_sink_hints,
                                 &mut summary.matched_indirect_sites,
                             );
+                            file_cfgs.drop_symbols();
                             c_taint_data = Some(CTaintFileData {
                                 file_id: target.file_id,
                                 cfgs: file_cfgs,
@@ -1189,7 +1437,7 @@ pub fn run_scan(
                     search_findings = match_out.findings;
 
                     if has_taint_rules {
-                        let file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                        let mut file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
                         if target.language == LanguageId::Python {
                             let summary = extract_file_index_summary(
                                 target.file_id,
@@ -1197,11 +1445,21 @@ pub fn run_scan(
                                 &lowered.ast,
                                 &file_cfgs,
                             );
+                            file_cfgs.drop_symbols();
+                            let (cfgs, rule_endpoints) = if py_two_pass {
+                                let eps =
+                                    collect_rule_endpoints(&file_cfgs, &match_out.raw_taint_specs);
+                                drop(file_cfgs);
+                                (None, eps)
+                            } else {
+                                (Some(file_cfgs), Vec::new())
+                            };
                             taint_data = Some(TaintFileData {
                                 file_id: target.file_id,
-                                cfgs: file_cfgs,
+                                cfgs,
                                 summary,
                                 raw_specs: match_out.raw_taint_specs,
+                                rule_endpoints,
                             });
                         } else if target.language == LanguageId::Go {
                             let summary = extract_go_file_summary(
@@ -1211,11 +1469,21 @@ pub fn run_scan(
                                 &file_cfgs,
                                 &go_target,
                             );
+                            file_cfgs.drop_symbols();
+                            let (cfgs, rule_endpoints) = if go_two_pass {
+                                let eps =
+                                    collect_rule_endpoints(&file_cfgs, &match_out.raw_taint_specs);
+                                drop(file_cfgs);
+                                (None, eps)
+                            } else {
+                                (Some(file_cfgs), Vec::new())
+                            };
                             go_taint_data = Some(GoTaintFileData {
                                 file_id: target.file_id,
-                                cfgs: file_cfgs,
+                                cfgs,
                                 summary,
                                 raw_specs: match_out.raw_taint_specs,
+                                rule_endpoints,
                             });
                         } else {
                             let taint_out = analyze_local_taint_with_hints(
@@ -1441,9 +1709,13 @@ pub fn run_scan(
             max_polymorphic_targets: config.max_polymorphic_targets,
         };
         let mut probe = FsPathProbe::new(probe_root.clone());
-        let program_index = ProgramIndex::python_only(py_config);
-        let program_model =
-            program_index.build_program_model(LanguageId::Python, &summaries, &mut probe);
+        let program_model = pool.install(|| {
+            ProgramIndex::python_only(py_config).build_program_model(
+                LanguageId::Python,
+                &summaries,
+                &mut probe,
+            )
+        });
         if !has_explicit_roots && program_model.resolved_roots.iter().any(|r| !r.is_empty()) {
             let labels: Vec<&str> = program_model
                 .resolved_roots
@@ -1452,17 +1724,67 @@ pub fn run_scan(
                 .collect();
             eprintln!("info: inferred Python import roots: {}", labels.join(", "));
         }
-        let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = taint_files
+        let all_raw_specs: Vec<(FileId, &[RawSpecMatch])> = taint_files
             .iter()
-            .map(|tf| (tf.file_id, &tf.cfgs, tf.raw_specs.as_slice()))
+            .map(|tf| (tf.file_id, tf.raw_specs.as_slice()))
             .collect();
-        solve_and_collect_interproc(
-            &interproc_ctx,
-            &program_model,
-            &entries,
-            &library_models,
-            &mut interproc_acc,
-        );
+        if py_two_pass {
+            let relevant_files = compute_relevant_file_set(
+                &program_model,
+                taint_files
+                    .iter()
+                    .map(|tf| (tf.file_id, tf.rule_endpoints.as_slice())),
+            );
+            let pass2 = relower_relevant_cfgs(
+                &pool,
+                &relevant_files,
+                LanguageId::Python,
+                &file_abs_paths,
+                &config,
+                file_timeout,
+                scan_deadline,
+                cancel.as_ref(),
+            );
+            if pass2.cancelled || cancel.load(Ordering::Relaxed) {
+                eprintln!("cancelled: scan interrupted by signal");
+                return ExitCode::from(130);
+            }
+            record_incomplete(interproc_acc.all_incomplete, pass2.incomplete, false);
+            let reloaded = pass2.cfgs;
+            let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = taint_files
+                .iter()
+                .filter_map(|tf| {
+                    reloaded
+                        .get(&tf.file_id)
+                        .map(|cfgs| (tf.file_id, cfgs, tf.raw_specs.as_slice()))
+                })
+                .collect();
+            solve_and_collect_interproc_with_all_specs(
+                &interproc_ctx,
+                &program_model,
+                &entries,
+                &all_raw_specs,
+                &library_models,
+                &mut interproc_acc,
+            );
+        } else {
+            let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = taint_files
+                .iter()
+                .filter_map(|tf| {
+                    tf.cfgs
+                        .as_ref()
+                        .map(|cfgs| (tf.file_id, cfgs, tf.raw_specs.as_slice()))
+                })
+                .collect();
+            solve_and_collect_interproc_with_all_specs(
+                &interproc_ctx,
+                &program_model,
+                &entries,
+                &all_raw_specs,
+                &library_models,
+                &mut interproc_acc,
+            );
+        }
     }
 
     if has_taint_rules && !worker_result.go_taint_files.is_empty() {
@@ -1479,20 +1801,74 @@ pub fn run_scan(
             max_polymorphic_targets: config.max_polymorphic_targets,
         };
         let mut probe = FsPathProbe::new(probe_root.clone());
-        let program_index = ProgramIndex::go_only(go_config);
-        let program_model =
-            program_index.build_program_model(LanguageId::Go, &summaries, &mut probe);
-        let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = go_files
+        let program_model = pool.install(|| {
+            ProgramIndex::go_only(go_config).build_program_model(
+                LanguageId::Go,
+                &summaries,
+                &mut probe,
+            )
+        });
+        let all_raw_specs: Vec<(FileId, &[RawSpecMatch])> = go_files
             .iter()
-            .map(|gf| (gf.file_id, &gf.cfgs, gf.raw_specs.as_slice()))
+            .map(|gf| (gf.file_id, gf.raw_specs.as_slice()))
             .collect();
-        solve_and_collect_interproc(
-            &interproc_ctx,
-            &program_model,
-            &entries,
-            &default_library_models,
-            &mut interproc_acc,
-        );
+        if go_two_pass {
+            let relevant_files = compute_relevant_file_set(
+                &program_model,
+                go_files
+                    .iter()
+                    .map(|gf| (gf.file_id, gf.rule_endpoints.as_slice())),
+            );
+            let pass2 = relower_relevant_cfgs(
+                &pool,
+                &relevant_files,
+                LanguageId::Go,
+                &file_abs_paths,
+                &config,
+                file_timeout,
+                scan_deadline,
+                cancel.as_ref(),
+            );
+            if pass2.cancelled || cancel.load(Ordering::Relaxed) {
+                eprintln!("cancelled: scan interrupted by signal");
+                return ExitCode::from(130);
+            }
+            record_incomplete(interproc_acc.all_incomplete, pass2.incomplete, false);
+            let reloaded = pass2.cfgs;
+            let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = go_files
+                .iter()
+                .filter_map(|gf| {
+                    reloaded
+                        .get(&gf.file_id)
+                        .map(|cfgs| (gf.file_id, cfgs, gf.raw_specs.as_slice()))
+                })
+                .collect();
+            solve_and_collect_interproc_with_all_specs(
+                &interproc_ctx,
+                &program_model,
+                &entries,
+                &all_raw_specs,
+                &default_library_models,
+                &mut interproc_acc,
+            );
+        } else {
+            let entries: Vec<(FileId, &FileCfgs, &[RawSpecMatch])> = go_files
+                .iter()
+                .filter_map(|gf| {
+                    gf.cfgs
+                        .as_ref()
+                        .map(|cfgs| (gf.file_id, cfgs, gf.raw_specs.as_slice()))
+                })
+                .collect();
+            solve_and_collect_interproc_with_all_specs(
+                &interproc_ctx,
+                &program_model,
+                &entries,
+                &all_raw_specs,
+                &default_library_models,
+                &mut interproc_acc,
+            );
+        }
     }
 
     if has_c_taint_rules && !worker_result.c_taint_files.is_empty() {
@@ -2147,16 +2523,17 @@ pub(crate) fn filter_spec_covered_incomplete<'a>(
     })
 }
 
-fn solve_and_collect_interproc(
+fn solve_and_collect_interproc_with_all_specs(
     ctx: &InterprocRunCtx<'_>,
     program_model: &ProgramModel,
     entries: &[(FileId, &FileCfgs, &[RawSpecMatch])],
+    all_raw_specs: &[(FileId, &[RawSpecMatch])],
     library_models: &LibraryModelCatalog,
     acc: &mut InterprocAccum<'_>,
 ) {
-    let spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = entries
+    let spec_spans_by_file: FxHashMap<FileId, Vec<ByteSpan>> = all_raw_specs
         .iter()
-        .map(|&(fid, _, specs)| (fid, specs.iter().map(|s| s.match_span).collect()))
+        .map(|&(fid, specs)| (fid, specs.iter().map(|s| s.match_span).collect()))
         .collect();
     let filtered_incomplete = filter_spec_covered_incomplete(
         program_model.incomplete.iter().copied(),
@@ -2169,8 +2546,10 @@ fn solve_and_collect_interproc(
     let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
     let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
 
-    for &(file_id, cfgs, raw_specs) in entries {
+    for &(file_id, raw_specs) in all_raw_specs {
         raw_specs_by_file.insert(file_id, raw_specs);
+    }
+    for &(file_id, cfgs, raw_specs) in entries {
         for spec in raw_specs {
             rule_ids_set.insert(spec.rule_id);
         }

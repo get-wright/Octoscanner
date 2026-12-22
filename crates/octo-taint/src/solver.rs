@@ -9,6 +9,7 @@ use octo_core::{
     IlInstrKind, IncompleteCode, IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch,
     RuleId, Terminator, TraceStepKind, VarBase,
 };
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Resource limits controlling intraprocedural and interprocedural taint solving.
@@ -64,7 +65,7 @@ pub struct LocalTaintOutput {
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
-type Env = BTreeMap<VarBase, TaintShape>;
+type Env = FxHashMap<VarBase, TaintShape>;
 
 /// Runs intraprocedural taint analysis across all callables in `file_cfgs` for every
 /// rule present in `raw_specs`.
@@ -170,7 +171,7 @@ fn analyze_local_taint_with_rule_and_hints(
 
     let n = cfg.blocks.len();
     let mut in_envs: Vec<Option<Env>> = vec![None; n];
-    in_envs[cfg.entry.0 as usize] = Some(Env::new());
+    in_envs[cfg.entry.0 as usize] = Some(Env::default());
 
     let mut succs: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
     for &(from, to, _) in &cfg.edges {
@@ -230,9 +231,7 @@ fn analyze_local_taint_with_rule_and_hints(
         }
 
         // Prune dead temporary variables using precomputed backward liveness bitsets.
-        if let Some(live_bits) = cfg.live_out.get(bi)
-            && !live_bits.is_empty()
-        {
+        if let Some(live_bits) = cfg.live_out_for_block(bi) {
             env.retain(|base, _| match *base {
                 VarBase::Temp(t) => {
                     let idx = t.0 as usize;
@@ -512,13 +511,11 @@ impl<'a> TransferCtx<'a> {
         let sinks_cloned = sinks.clone();
         for sink in &sinks_cloned {
             let taint = match &instr.kind {
-                IlInstrKind::Call {
-                    receiver,
-                    args,
-                    kwargs,
-                    callee,
-                    ..
-                } => {
+                IlInstrKind::Call(call) => {
+                    let receiver = &call.receiver;
+                    let args = &call.args;
+                    let kwargs = &call.kwargs;
+                    let callee = &call.callee;
                     if let Some(focus) = sink.focus {
                         let mut found = receiver
                             .as_ref()
@@ -622,13 +619,12 @@ impl<'a> TransferCtx<'a> {
                 let entry = env.entry(dst.base).or_insert_with(TaintShape::bot);
                 entry.write(&dst.offsets, val, self.max_shape_depth);
             }
-            IlInstrKind::Call {
-                dst,
-                callee,
-                receiver,
-                args,
-                kwargs,
-            } => {
+            IlInstrKind::Call(call) => {
+                let dst = &call.dst;
+                let callee = &call.callee;
+                let receiver = &call.receiver;
+                let args = &call.args;
+                let kwargs = &call.kwargs;
                 // Collect arg/kwarg taint (respecting nonexact spans inside args).
                 let mut arg_shape = TaintShape::bot();
                 for arg in args {

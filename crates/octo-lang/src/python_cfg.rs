@@ -2,11 +2,11 @@
 //! (Public IR Seam #2 per ADR 0004).
 
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallTarget, CallableId,
-    ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg, IlInstr,
-    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval, LvalOffset,
-    NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
-    Terminator, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
+    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
+    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
+    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
+    SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::FxHashMap;
 
@@ -25,8 +25,8 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let mod_scope = resolver.push_scope(None, true, None);
 
     // Pre-collect top-level declarations in module scope.
-    let root_children = ast.child_ids(ast.root).to_vec();
-    resolver.collect_scope_decls(mod_scope, &root_children);
+    let root_children = ast.child_ids(ast.root);
+    resolver.collect_scope_decls(mod_scope, root_children);
 
     let mut ctx = LoweringCtx {
         ast,
@@ -55,13 +55,13 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
             &mut resolver,
             &mut ctx.incomplete,
         );
-        builder.lower_block_stmts(&root_children);
+        builder.lower_block_stmts(root_children);
         builder.finish()
     };
     ctx.cfgs.push(mod_cfg);
 
     // 2. Recursively discover and lower all FunctionDef bodies (preserving enclosing lexical scopes).
-    lower_nested_function_defs(&mut ctx, &root_children, mod_scope, &mut resolver);
+    lower_nested_function_defs(&mut ctx, root_children, mod_scope, &mut resolver);
 
     FileCfgs {
         file: file_id,
@@ -94,13 +94,12 @@ fn lower_nested_function_defs<'a>(
                     &mut ctx.incomplete,
                 );
                 ctx.cfgs.push(cfg);
-                lower_nested_function_defs(ctx, &body_stmts, fn_scope, resolver);
+                lower_nested_function_defs(ctx, body_stmts, fn_scope, resolver);
             }
             AstNodeKind::Decorated => {
                 // Analyze underlying decorated function/class bodies conservatively (decorator
                 // indirection diagnostics are scoped to cross-file precision tier in Ticket 06).
-                let kids = ast.child_ids(id).to_vec();
-                for child in kids {
+                for &child in ast.child_ids(id) {
                     if matches!(
                         ast.node(child).kind,
                         AstNodeKind::FunctionDef | AstNodeKind::ClassDef
@@ -111,12 +110,12 @@ fn lower_nested_function_defs<'a>(
             }
             AstNodeKind::ClassDef => {
                 if let Some(body) = find_last_block(ast, id) {
-                    let body_stmts = ast.child_ids(body).to_vec();
-                    lower_nested_function_defs(ctx, &body_stmts, enclosing_scope, resolver);
+                    let body_stmts = ast.child_ids(body);
+                    lower_nested_function_defs(ctx, body_stmts, enclosing_scope, resolver);
                 }
             }
             _ => {
-                let kids = ast.child_ids(id).to_vec();
+                let kids = ast.child_ids(id);
                 if !kids.is_empty()
                     && matches!(
                         node.kind,
@@ -130,7 +129,7 @@ fn lower_nested_function_defs<'a>(
                             | AstNodeKind::Block
                     )
                 {
-                    lower_nested_function_defs(ctx, &kids, enclosing_scope, resolver);
+                    lower_nested_function_defs(ctx, kids, enclosing_scope, resolver);
                 }
             }
         }
@@ -153,7 +152,7 @@ fn lower_function_def<'a>(
     parent_scope: ScopeId,
     resolver: &mut SymbolResolver<'a>,
     incomplete: &mut Vec<IncompleteSiteKey>,
-) -> (FunctionCfg, ScopeId, Vec<AstNodeId>) {
+) -> (FunctionCfg, ScopeId, &'a [AstNodeId]) {
     let fn_scope = resolver.push_scope(Some(parent_scope), false, Some(callable));
     let kids = ast.child_ids(fn_id);
     let mut name = None;
@@ -180,10 +179,8 @@ fn lower_function_def<'a>(
         .callable_params
         .insert(callable, param_syms.clone());
 
-    let body_stmts = body_node
-        .map(|b| ast.child_ids(b).to_vec())
-        .unwrap_or_default();
-    resolver.collect_scope_decls(fn_scope, &body_stmts);
+    let body_stmts = body_node.map(|b| ast.child_ids(b)).unwrap_or(&[]);
+    resolver.collect_scope_decls(fn_scope, body_stmts);
 
     let mut builder = CfgBuilder::new(
         FnHeader {
@@ -199,7 +196,7 @@ fn lower_function_def<'a>(
         resolver,
         incomplete,
     );
-    builder.lower_block_stmts(&body_stmts);
+    builder.lower_block_stmts(body_stmts);
     (builder.finish(), fn_scope, body_stmts)
 }
 
@@ -669,7 +666,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         if !self.terminated {
             self.terminate(Terminator::Return(None));
         }
-        let live_out = compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
+        let (live_out_words, live_out) =
+            compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
         FunctionCfg {
             callable: self.callable,
             file: self.file_id,
@@ -682,6 +680,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             blocks: self.blocks,
             edges: self.edges,
             temp_count: self.next_temp_id,
+            live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
         }
@@ -790,17 +789,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     self.try_stack = saved_try;
                     if !self.terminated {
                         let term = if is_return {
-                            Terminator::Return(saved_rv)
+                            Terminator::Return(saved_rv.map(Box::new))
                         } else {
-                            Terminator::Throw(saved_rv)
+                            Terminator::Throw(saved_rv.map(Box::new))
                         };
                         self.terminate(term);
                     }
                 } else {
                     let term = if is_return {
-                        Terminator::Return(rv)
+                        Terminator::Return(rv.map(Box::new))
                     } else {
-                        Terminator::Throw(rv)
+                        Terminator::Throw(rv.map(Box::new))
                     };
                     self.terminate(term);
                 }
@@ -877,7 +876,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let then_bb = self.new_block();
             let else_bb = self.new_block();
             self.terminate(Terminator::Branch {
-                cond,
+                cond: Box::new(cond),
                 then_bb,
                 else_bb,
             });
@@ -963,7 +962,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
         let cond = header_fn(self);
         self.terminate(Terminator::Branch {
-            cond,
+            cond: Box::new(cond),
             then_bb: body_bb,
             else_bb: else_bb.unwrap_or(after_bb),
         });
@@ -1444,7 +1443,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     let else_bb = self.new_block();
                     let join_bb = self.new_block();
                     self.terminate(Terminator::Branch {
-                        cond: cond_rv,
+                        cond: Box::new(cond_rv),
                         then_bb,
                         else_bb,
                     });
@@ -1660,7 +1659,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     let cond = self.lower_expr(ckids[0], false);
                     let then_bb = self.new_block();
                     self.terminate(Terminator::Branch {
-                        cond,
+                        cond: Box::new(cond),
                         then_bb,
                         else_bb: join_bb,
                     });
@@ -1743,7 +1742,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         None,
                     ));
                     let rv = self.lower_expr(callee_node, false);
-                    (CallTarget::Dynamic(rv), None)
+                    (CallTarget::Dynamic(Box::new(rv)), None)
                 }
             }
             _ => {
@@ -1754,7 +1753,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     None,
                 ));
                 let rv = self.lower_expr(callee_node, false);
-                (CallTarget::Dynamic(rv), None)
+                (CallTarget::Dynamic(Box::new(rv)), None)
             }
         };
 
@@ -1789,13 +1788,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             origin,
             as_stmt_step,
             false,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(Lval::temp(t, Some(call_id), origin)),
                 callee,
                 receiver,
                 args,
                 kwargs,
-            },
+            })),
         );
 
         Rval::new(
@@ -1828,11 +1827,11 @@ pub(crate) fn compute_temp_liveness(
     blocks: &[BasicBlock],
     edges: &[(BasicBlockId, BasicBlockId, EdgeKind)],
     temp_count: u32,
-) -> Vec<Vec<u64>> {
+) -> (usize, Vec<u64>) {
     let n = blocks.len();
     let words = (temp_count as usize).div_ceil(64);
     if words == 0 {
-        return vec![Vec::new(); n];
+        return (0, Vec::new());
     }
 
     let mut uses = vec![vec![0u64; words]; n];
@@ -1853,26 +1852,20 @@ pub(crate) fn compute_temp_liveness(
                         set_bit(&mut defs[bi], t.0 as usize);
                     }
                 }
-                IlInstrKind::Call {
-                    dst,
-                    callee,
-                    receiver,
-                    args,
-                    kwargs,
-                } => {
-                    if let CallTarget::Dynamic(rv) = callee {
+                IlInstrKind::Call(call) => {
+                    if let CallTarget::Dynamic(rv) = &call.callee {
                         record_rval_temps(rv, &defs[bi], &mut uses[bi]);
                     }
-                    if let Some(rv) = receiver {
+                    if let Some(rv) = &call.receiver {
                         record_rval_temps(rv, &defs[bi], &mut uses[bi]);
                     }
-                    for a in args {
+                    for a in &call.args {
                         record_rval_temps(a, &defs[bi], &mut uses[bi]);
                     }
-                    for (_, v) in kwargs {
+                    for (_, v) in &call.kwargs {
                         record_rval_temps(v, &defs[bi], &mut uses[bi]);
                     }
-                    if let Some(d) = dst
+                    if let Some(d) = &call.dst
                         && let VarBase::Temp(t) = d.base
                     {
                         set_bit(&mut defs[bi], t.0 as usize);
@@ -1930,7 +1923,7 @@ pub(crate) fn compute_temp_liveness(
         }
     }
 
-    live_out
+    (words, live_out.into_iter().flatten().collect())
 }
 
 #[inline]
@@ -2020,8 +2013,9 @@ mod tests {
             },
         ];
         let edges = vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)];
-        let live_out = compute_temp_liveness(&blocks, &edges, 1);
-        assert_eq!(live_out[0][0] & 1, 1, "t0 must be live-out of block 0");
-        assert_eq!(live_out[1][0] & 1, 0, "t0 must not be live-out of block 1");
+        let (words, live_out) = compute_temp_liveness(&blocks, &edges, 1);
+        assert_eq!(words, 1);
+        assert_eq!(live_out[0] & 1, 1, "t0 must be live-out of block 0");
+        assert_eq!(live_out[1] & 1, 0, "t0 must not be live-out of block 1");
     }
 }

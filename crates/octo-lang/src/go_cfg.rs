@@ -11,9 +11,9 @@
 
 use crate::python_cfg::compute_temp_liveness;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallTarget, CallableId,
-    ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg, IlInstr,
-    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, Lval, LvalOffset,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
+    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
+    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, Lval, LvalOffset,
     NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
     Terminator, VarBase,
 };
@@ -638,7 +638,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         let from = self.current_bb;
         self.blocks[from.0 as usize].terminator = Terminator::Branch {
-            cond,
+            cond: Box::new(cond),
             then_bb,
             else_bb,
         };
@@ -652,7 +652,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             return;
         }
         let from = self.current_bb;
-        self.blocks[from.0 as usize].terminator = Terminator::Return(val);
+        self.blocks[from.0 as usize].terminator = Terminator::Return(val.map(Box::new));
         self.add_edge(from, self.exit_bb, EdgeKind::Normal);
         self.terminated = true;
         self.exited_via_return = true;
@@ -694,7 +694,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.terminate_goto(self.exit_bb, EdgeKind::Normal);
             }
         }
-        let live_out = compute_temp_liveness(&self.blocks, &self.edges, self.next_temp);
+        let (live_out_words, live_out) =
+            compute_temp_liveness(&self.blocks, &self.edges, self.next_temp);
         FunctionCfg {
             callable: self.callable,
             file: self.file_id,
@@ -706,6 +707,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             blocks: self.blocks,
             edges: self.edges,
             temp_count: self.next_temp,
+            live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             origin_ast: None,
@@ -736,13 +738,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     d.origin,
                     true,
                     false,
-                    IlInstrKind::Call {
+                    IlInstrKind::Call(Box::new(CallInstr {
                         dst: None,
                         callee: d.callee,
                         receiver: d.receiver,
                         args: d.args,
                         kwargs: Vec::new(),
-                    },
+                    })),
                 );
                 self.terminate_goto(next_bb, EdgeKind::Normal);
                 self.switch_to(next_bb);
@@ -752,13 +754,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     d.origin,
                     true,
                     false,
-                    IlInstrKind::Call {
+                    IlInstrKind::Call(Box::new(CallInstr {
                         dst: None,
                         callee: d.callee,
                         receiver: d.receiver,
                         args: d.args,
                         kwargs: Vec::new(),
-                    },
+                    })),
                 );
             }
         }
@@ -1150,7 +1152,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             captured_args.push(self.capture_defer_arg(rv));
         }
         let captured_callee = match callee {
-            CallTarget::Dynamic(rv) => CallTarget::Dynamic(self.capture_defer_arg(rv)),
+            CallTarget::Dynamic(rv) => CallTarget::Dynamic(Box::new(self.capture_defer_arg(*rv))),
             direct => direct,
         };
 
@@ -1703,10 +1705,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         recv,
                     )
                 } else {
-                    (CallTarget::Dynamic(self.lower_expr(fn_node, false)), None)
+                    (
+                        CallTarget::Dynamic(Box::new(self.lower_expr(fn_node, false))),
+                        None,
+                    )
                 }
             }
-            _ => (CallTarget::Dynamic(self.lower_expr(fn_node, false)), None),
+            _ => (
+                CallTarget::Dynamic(Box::new(self.lower_expr(fn_node, false))),
+                None,
+            ),
         }
     }
 
@@ -1866,13 +1874,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     origin,
                     as_stmt_step,
                     false,
-                    IlInstrKind::Call {
+                    IlInstrKind::Call(Box::new(CallInstr {
                         dst: Some(dst_lval.clone()),
                         callee,
                         receiver,
                         args,
                         kwargs: Vec::new(),
-                    },
+                    })),
                 );
                 Rval::new(Some(id), origin, RvalKind::Var(dst_lval))
             }

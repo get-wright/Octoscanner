@@ -148,7 +148,7 @@ pub enum RvalKind {
     Format(Vec<Rval>),
 }
 
-/// Call target inside [`IlInstrKind::Call`].
+/// Call target inside [`CallInstr`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CallTarget {
     /// Direct function/method name (e.g., `eval`, `subprocess.Popen`, `re.sub`).
@@ -158,7 +158,17 @@ pub enum CallTarget {
         origin: OriginSpan,
     },
     /// Dynamically computed callee expression.
-    Dynamic(Rval),
+    Dynamic(Box<Rval>),
+}
+
+/// Heap-boxed payload of [`IlInstrKind::Call`] to keep [`IlInstr`] compact.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallInstr {
+    pub dst: Option<Lval>,
+    pub callee: CallTarget,
+    pub receiver: Option<Rval>,
+    pub args: Vec<Rval>,
+    pub kwargs: Vec<(String, Rval)>,
 }
 
 /// Linearized 3-address instruction payload.
@@ -168,13 +178,7 @@ pub enum IlInstrKind {
         dst: Lval,
         src: Rval,
     },
-    Call {
-        dst: Option<Lval>,
-        callee: CallTarget,
-        receiver: Option<Rval>,
-        args: Vec<Rval>,
-        kwargs: Vec<(String, Rval)>,
-    },
+    Call(Box<CallInstr>),
     Opaque {
         code: IncompleteCode,
         inputs: Vec<Rval>,
@@ -200,12 +204,12 @@ pub struct IlInstr {
 pub enum Terminator {
     Goto(BasicBlockId),
     Branch {
-        cond: Rval,
+        cond: Box<Rval>,
         then_bb: BasicBlockId,
         else_bb: BasicBlockId,
     },
-    Return(Option<Rval>),
-    Throw(Option<Rval>),
+    Return(Option<Box<Rval>>),
+    Throw(Option<Box<Rval>>),
     Unreachable,
 }
 
@@ -231,8 +235,10 @@ pub struct FunctionCfg {
     pub blocks: Vec<BasicBlock>,
     pub edges: Vec<(BasicBlockId, BasicBlockId, EdgeKind)>,
     pub temp_count: u32,
-    /// Precomputed backward temporary liveness bitsets indexed by `BasicBlockId`.
-    pub live_out: Vec<Vec<u64>>,
+    /// Number of `u64` words per basic block in the flattened [`Self::live_out`] bitset.
+    pub live_out_words: usize,
+    /// Flattened backward temporary liveness bitsets (`blocks.len() * live_out_words` entries).
+    pub live_out: Vec<u64>,
     /// Locally resolved indirect function-pointer / struct-field call targets per `IlNodeId`.
     pub indirect_call_targets: std::collections::BTreeMap<IlNodeId, Vec<String>>,
 }
@@ -242,6 +248,18 @@ impl FunctionCfg {
     #[inline]
     pub fn block(&self, id: BasicBlockId) -> &BasicBlock {
         &self.blocks[id.0 as usize]
+    }
+
+    /// Returns the backward temporary liveness bitset for basic block index `bb_idx`,
+    /// or `None` when no temporaries are tracked (`live_out_words == 0`) or out of bounds.
+    #[inline]
+    pub fn live_out_for_block(&self, bb_idx: usize) -> Option<&[u64]> {
+        if self.live_out_words == 0 {
+            return None;
+        }
+        let start = bb_idx.checked_mul(self.live_out_words)?;
+        let end = start.checked_add(self.live_out_words)?;
+        self.live_out.get(start..end)
     }
 
     /// Remaps `OriginSpan.file` inside this CFG (for `#include`d header provenance) to
@@ -256,29 +274,23 @@ impl FunctionCfg {
                         dst.origin.file = map_file(dst.origin.file);
                         remap_rval_files(src, &map_file);
                     }
-                    IlInstrKind::Call {
-                        dst,
-                        callee,
-                        receiver,
-                        args,
-                        kwargs,
-                    } => {
-                        if let Some(d) = dst {
+                    IlInstrKind::Call(call) => {
+                        if let Some(d) = &mut call.dst {
                             d.origin.file = map_file(d.origin.file);
                         }
-                        match callee {
+                        match &mut call.callee {
                             CallTarget::Direct { origin, .. } => {
                                 origin.file = map_file(origin.file);
                             }
                             CallTarget::Dynamic(rv) => remap_rval_files(rv, &map_file),
                         }
-                        if let Some(r) = receiver {
+                        if let Some(r) = &mut call.receiver {
                             remap_rval_files(r, &map_file);
                         }
-                        for a in args {
+                        for a in &mut call.args {
                             remap_rval_files(a, &map_file);
                         }
-                        for (_, v) in kwargs {
+                        for (_, v) in &mut call.kwargs {
                             remap_rval_files(v, &map_file);
                         }
                     }
@@ -327,6 +339,200 @@ pub struct FileCfgs {
     pub symbols: FileSymbols,
     pub cfgs: Vec<FunctionCfg>,
     pub incomplete: Vec<IncompleteSiteKey>,
+}
+
+impl FileCfgs {
+    /// Frees the lexical symbol side-table once index summary extraction has completed.
+    /// `octo-taint` never reads `FileCfgs.symbols`.
+    pub fn drop_symbols(&mut self) {
+        self.symbols = FileSymbols::default();
+    }
+
+    /// Estimates owned heap memory usage of this [`FileCfgs`] for bounded cache eviction.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+
+        let mut bytes = size_of::<Self>();
+
+        // FileSymbols heap allocations.
+        bytes = bytes.saturating_add(
+            self.symbols
+                .scopes
+                .capacity()
+                .saturating_mul(size_of::<ScopeInfo>()),
+        );
+        bytes = bytes.saturating_add(
+            self.symbols
+                .symbols
+                .capacity()
+                .saturating_mul(size_of::<SymbolInfo>()),
+        );
+        for sym in &self.symbols.symbols {
+            bytes = bytes.saturating_add(sym.name.capacity());
+        }
+        // FxHashMap table overhead (bucket + 1-byte ctrl slot) with conservative load factor.
+        bytes = bytes.saturating_add(
+            self.symbols
+                .node_symbols
+                .capacity()
+                .saturating_mul(size_of::<(AstNodeId, SymbolId)>().saturating_add(1)),
+        );
+        bytes = bytes.saturating_add(
+            self.symbols
+                .callable_params
+                .capacity()
+                .saturating_mul(size_of::<(CallableId, Vec<SymbolId>)>().saturating_add(1)),
+        );
+        for params in self.symbols.callable_params.values() {
+            bytes = bytes.saturating_add(params.capacity().saturating_mul(size_of::<SymbolId>()));
+        }
+
+        // FunctionCfg heap allocations.
+        bytes = bytes.saturating_add(
+            self.cfgs
+                .capacity()
+                .saturating_mul(size_of::<FunctionCfg>()),
+        );
+        for cfg in &self.cfgs {
+            if let Some(name) = &cfg.name {
+                bytes = bytes.saturating_add(name.capacity());
+            }
+            bytes =
+                bytes.saturating_add(cfg.params.capacity().saturating_mul(size_of::<SymbolId>()));
+            bytes = bytes.saturating_add(cfg.edges.capacity().saturating_mul(size_of::<(
+                BasicBlockId,
+                BasicBlockId,
+                EdgeKind,
+            )>()));
+            bytes = bytes.saturating_add(cfg.live_out.capacity().saturating_mul(size_of::<u64>()));
+            bytes = bytes.saturating_add(
+                cfg.blocks
+                    .capacity()
+                    .saturating_mul(size_of::<BasicBlock>()),
+            );
+            for bb in &cfg.blocks {
+                bytes =
+                    bytes.saturating_add(bb.instrs.capacity().saturating_mul(size_of::<IlInstr>()));
+                for instr in &bb.instrs {
+                    bytes = bytes.saturating_add(il_instr_extra_heap_bytes(instr));
+                }
+                match &bb.terminator {
+                    Terminator::Branch { cond, .. }
+                    | Terminator::Return(Some(cond))
+                    | Terminator::Throw(Some(cond)) => {
+                        bytes = bytes
+                            .saturating_add(size_of::<Rval>())
+                            .saturating_add(rval_extra_heap_bytes(cond));
+                    }
+                    Terminator::Goto(_)
+                    | Terminator::Return(None)
+                    | Terminator::Throw(None)
+                    | Terminator::Unreachable => {}
+                }
+            }
+            // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
+            for targets in cfg.indirect_call_targets.values() {
+                bytes = bytes
+                    .saturating_add(64)
+                    .saturating_add(targets.capacity().saturating_mul(size_of::<String>()));
+                for t in targets {
+                    bytes = bytes.saturating_add(t.capacity());
+                }
+            }
+        }
+
+        bytes.saturating_add(
+            self.incomplete
+                .capacity()
+                .saturating_mul(size_of::<IncompleteSiteKey>()),
+        )
+    }
+}
+
+fn lval_extra_heap_bytes(lv: &Lval) -> usize {
+    let mut bytes = lv
+        .offsets
+        .capacity()
+        .saturating_mul(std::mem::size_of::<LvalOffset>());
+    for off in &lv.offsets {
+        if let LvalOffset::Field(name) = off {
+            bytes = bytes.saturating_add(name.capacity());
+        }
+    }
+    bytes
+}
+
+fn rval_extra_heap_bytes(rv: &Rval) -> usize {
+    match &rv.kind {
+        RvalKind::Var(lv) => lval_extra_heap_bytes(lv),
+        RvalKind::Literal => 0,
+        RvalKind::Unary(inner) => {
+            std::mem::size_of::<Rval>().saturating_add(rval_extra_heap_bytes(inner))
+        }
+        RvalKind::Binary(l, r) => std::mem::size_of::<Rval>()
+            .saturating_mul(2)
+            .saturating_add(rval_extra_heap_bytes(l))
+            .saturating_add(rval_extra_heap_bytes(r)),
+        RvalKind::Container(items) | RvalKind::Format(items) => {
+            let mut bytes = items.capacity().saturating_mul(std::mem::size_of::<Rval>());
+            for item in items {
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(item));
+            }
+            bytes
+        }
+    }
+}
+
+fn il_instr_extra_heap_bytes(instr: &IlInstr) -> usize {
+    use std::mem::size_of;
+
+    match &instr.kind {
+        IlInstrKind::Assign { dst, src } => {
+            lval_extra_heap_bytes(dst).saturating_add(rval_extra_heap_bytes(src))
+        }
+        IlInstrKind::Call(call) => {
+            let mut bytes = size_of::<CallInstr>();
+            if let Some(d) = &call.dst {
+                bytes = bytes.saturating_add(lval_extra_heap_bytes(d));
+            }
+            match &call.callee {
+                CallTarget::Direct { name, .. } => bytes = bytes.saturating_add(name.capacity()),
+                CallTarget::Dynamic(rv) => {
+                    bytes = bytes
+                        .saturating_add(size_of::<Rval>())
+                        .saturating_add(rval_extra_heap_bytes(rv));
+                }
+            }
+            if let Some(r) = &call.receiver {
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(r));
+            }
+            bytes = bytes.saturating_add(call.args.capacity().saturating_mul(size_of::<Rval>()));
+            for a in &call.args {
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(a));
+            }
+            bytes = bytes.saturating_add(
+                call.kwargs
+                    .capacity()
+                    .saturating_mul(size_of::<(String, Rval)>()),
+            );
+            for (k, v) in &call.kwargs {
+                bytes = bytes
+                    .saturating_add(k.capacity())
+                    .saturating_add(rval_extra_heap_bytes(v));
+            }
+            bytes
+        }
+        IlInstrKind::Opaque { inputs, dst, .. } => {
+            let mut bytes = inputs.capacity().saturating_mul(size_of::<Rval>());
+            for inp in inputs {
+                bytes = bytes.saturating_add(rval_extra_heap_bytes(inp));
+            }
+            if let Some(d) = dst {
+                bytes = bytes.saturating_add(lval_extra_heap_bytes(d));
+            }
+            bytes
+        }
+    }
 }
 
 /// Focused sub-target produced by `focus-metavariable`.

@@ -13,11 +13,11 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallTarget, CallableId,
-    ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg, IlInstr,
-    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval, LvalOffset,
-    NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
-    Terminator,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
+    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
+    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
+    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
+    SymbolInfo, TempId, Terminator,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -1060,7 +1060,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let idx = self.cur_bb.0 as usize;
         if !self.terminated[idx] {
             self.blocks[idx].terminator = Terminator::Branch {
-                cond,
+                cond: Box::new(cond),
                 then_bb,
                 else_bb,
             };
@@ -1075,7 +1075,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     fn emit_return(&mut self, val: Option<Rval>) {
         let idx = self.cur_bb.0 as usize;
         if !self.terminated[idx] {
-            self.blocks[idx].terminator = Terminator::Return(val);
+            self.blocks[idx].terminator = Terminator::Return(val.map(Box::new));
             self.terminated[idx] = true;
         }
     }
@@ -1104,7 +1104,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 origin,
                 false,
                 true,
-                IlInstrKind::Call {
+                IlInstrKind::Call(Box::new(CallInstr {
                     dst: None,
                     callee: CallTarget::Direct {
                         name: dtor_name,
@@ -1114,7 +1114,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     receiver: Some(recv_rv),
                     args: Vec::new(),
                     kwargs: Vec::new(),
-                },
+                })),
             );
             self.call_receiver_types.insert(instr_id, cls_ty);
             self.call_kind.insert(instr_id, CppCallKind::Dtor);
@@ -1739,7 +1739,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let instr_id = self.push_instr(
                         Some(decl_id),
                         origin,
-                        IlInstrKind::Call {
+                        IlInstrKind::Call(Box::new(CallInstr {
                             dst: Some(dst_lv),
                             callee: CallTarget::Direct {
                                 name: norm_type.to_string(),
@@ -1749,7 +1749,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                             receiver: None,
                             args: arg_rvals,
                             kwargs: Vec::new(),
-                        },
+                        })),
                     );
                     self.call_arg_types.insert(instr_id, arg_types);
                     self.call_kind
@@ -1785,7 +1785,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let instr_id = self.push_instr(
             Some(decl_id),
             origin,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(dst_lv),
                 callee: CallTarget::Direct {
                     name: ctor_name,
@@ -1795,7 +1795,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 receiver: None,
                 args: arg_rvals,
                 kwargs: Vec::new(),
-            },
+            })),
         );
         self.call_arg_types.insert(instr_id, arg_types);
         self.call_receiver_types
@@ -2158,7 +2158,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 } else {
                     let rv = self.lower_expr(callee_node);
                     (
-                        CallTarget::Dynamic(rv),
+                        CallTarget::Dynamic(Box::new(rv)),
                         None,
                         None,
                         CppCallKind::FreeOrQualified,
@@ -2209,7 +2209,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     // emit `CallTarget::Dynamic` so `cpp_index` emits an explicit Precision-tier gap.
                     let rv = self.lower_expr(callee_node);
                     (
-                        CallTarget::Dynamic(rv),
+                        CallTarget::Dynamic(Box::new(rv)),
                         None,
                         None,
                         CppCallKind::FreeOrQualified,
@@ -2229,7 +2229,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             } else {
                 let rv = self.lower_expr(callee_node);
                 (
-                    CallTarget::Dynamic(rv),
+                    CallTarget::Dynamic(Box::new(rv)),
                     None,
                     None,
                     CppCallKind::FreeOrQualified,
@@ -2241,13 +2241,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let instr_id = self.push_instr(
             Some(call_id),
             origin,
-            IlInstrKind::Call {
+            IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(dst_lv.clone()),
                 callee: target,
                 receiver,
                 args: arg_rvals,
                 kwargs: Vec::new(),
-            },
+            })),
         );
         self.call_arg_types.insert(instr_id, arg_types);
         if let Some(rt) = recv_type {
@@ -2320,7 +2320,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             self.emit_return(None);
         }
 
-        let live_out = vec![Vec::new(); self.blocks.len()];
+        let live_out_words = 0usize;
+        let live_out = Vec::new();
         let exit = self.cur_bb;
         let cfg = FunctionCfg {
             callable: self.callable,
@@ -2334,6 +2335,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             blocks: self.blocks,
             edges: self.edges,
             temp_count: self.next_temp,
+            live_out_words,
             live_out,
             indirect_call_targets: BTreeMap::new(),
         };
