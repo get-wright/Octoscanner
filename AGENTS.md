@@ -16,11 +16,11 @@ Single-context repo (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/
 
 ## Planning entry point
 
-For scanner design, ticket selection, or implementation readiness, start at `.scratch/sast-scanner/map.md`. The map links decisions and open questions; implementation begins after the relevant decisions become a spec and implementation tickets.
+For scanner design, start at the v1 spec, `.scratch/sast-scanner/spec.md`, and the ADRs in `docs/adr/`. `.scratch/sast-scanner/map.md` indexes the resolved decisions behind them. Implementation of new scanner behavior begins after the relevant decisions become a spec and implementation tickets.
 
 For test-corpus selection or copied OSS fixtures, read `docs/research/python-oss-test-corpus.md` for pinned upstream examples, licensing, and the distinction between original and derived fixtures.
 
-For rule compilation or compatibility testing, read `docs/research/rule-compatibility-contract.md` and `tests/conformance/reference/README.md`. They distinguish proposed scanner capabilities from reference evidence and preserve a known exact-sanitizer disagreement.
+For rule compilation or compatibility testing, read `docs/research/rule-compatibility-contract.md` and `tests/conformance/reference/README.md` for the reference evidence and the known exact-sanitizer disagreement. Both predate the Rust engine and describe it as not yet built; `crates/octo-match/` shows which rule features it supports.
 
 ## Implementation discipline
 
