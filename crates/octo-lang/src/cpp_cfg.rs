@@ -13,6 +13,7 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use crate::c_lower::type_property_inputs;
+use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
@@ -2562,25 +2563,7 @@ pub(crate) fn strip_ptr(ty: &str) -> &str {
 
 /// Whether `ty`, as [`normalize_cpp_type`] writes it, is a pointer or a built-in type.
 fn is_scalar_type(ty: &str) -> bool {
-    ty.ends_with('*')
-        || ty.split_whitespace().all(|word| {
-            matches!(
-                word,
-                "bool"
-                    | "char"
-                    | "wchar_t"
-                    | "char8_t"
-                    | "char16_t"
-                    | "char32_t"
-                    | "short"
-                    | "int"
-                    | "long"
-                    | "signed"
-                    | "unsigned"
-                    | "float"
-                    | "double"
-            )
-        })
+    ty.ends_with('*') || ty.split_whitespace().all(is_builtin_type_word)
 }
 
 pub(crate) fn strip_template_args(name: &str) -> &str {

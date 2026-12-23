@@ -46,8 +46,8 @@ pub struct LibraryCallModel {
 }
 
 impl LibraryCallModel {
-    /// A call whose result depends only on the types of its arguments.
-    const TYPE_PROPERTY: Self = Self {
+    /// A call whose result carries no taint, whatever it is given.
+    const UNTAINTED_RESULT: Self = Self {
         mutates_receiver: false,
         mutates_arg0_from_rest: false,
         replaces_buffer: false,
@@ -122,9 +122,11 @@ impl LibraryModelCatalog {
     /// - `strncpy` and `stpncpy` leave the terminator out when the source does not fit, and the
     ///   string then runs on into the old bytes.
     /// - `strcat` and `strncat` write after the old string.
+    /// - `scanf` and `fscanf` write what the format says, which this table does not see: `%c`
+    ///   writes one character and no terminator.
     ///
-    /// `fgets` and the `scanf` family leave the buffer alone when they fail; code that reads it
-    /// anyway is not modeled.
+    /// `fgets` leaves the buffer alone when it fails, and `snprintf` when it is given a size of 0;
+    /// code that reads the buffer anyway is not modeled.
     pub fn default_c() -> Self {
         let mut catalog = Self::empty();
         for (name, replaces_buffer) in [
@@ -155,8 +157,8 @@ impl LibraryModelCatalog {
         for (name, source_out_args, replaces_buffer) in [
             ("fgets", SourceOutArgs::Single(0), true),
             ("recv", SourceOutArgs::Single(1), false),
-            ("scanf", SourceOutArgs::From(1), true),
-            ("fscanf", SourceOutArgs::From(2), true),
+            ("scanf", SourceOutArgs::From(1), false),
+            ("fscanf", SourceOutArgs::From(2), false),
         ] {
             catalog.register(
                 name,
@@ -172,20 +174,21 @@ impl LibraryModelCatalog {
         // An operator on types that the grammar reads as a call.
         catalog.register(
             "__builtin_types_compatible_p",
-            LibraryCallModel::TYPE_PROPERTY,
+            LibraryCallModel::UNTAINTED_RESULT,
         );
         catalog
     }
 
     /// Creates the default Go catalog. A function is named by the quoted path of its package, as in
     /// `"net/http".Get`, whatever the file calls the package. No other call is spelled like that,
-    /// so a method with the same name is not mistaken for it.
+    /// so a method with the same name is not mistaken for it. A dot import (`import . "unsafe"`)
+    /// leaves the bare name, which is not looked up here.
     pub fn default_go() -> Self {
         let mut catalog = Self::empty();
         for name in ["Sizeof", "Alignof", "Offsetof"] {
             catalog.register(
                 format!("\"unsafe\".{name}"),
-                LibraryCallModel::TYPE_PROPERTY,
+                LibraryCallModel::UNTAINTED_RESULT,
             );
         }
         catalog

@@ -160,6 +160,9 @@ pub const UNPACKED_ARGS_MARKER: &str = "*";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CallTarget {
     /// Direct function/method name (e.g., `eval`, `subprocess.Popen`, `re.sub`).
+    ///
+    /// A Go function of an imported package is named by the quoted import path, as in
+    /// `"net/http".Get`, whatever the file calls the package.
     Direct {
         name: String,
         origin_ast: Option<AstNodeId>,
