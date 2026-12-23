@@ -1376,6 +1376,75 @@ def hit(n, m):
     );
 }
 
+/// The shape of a generated parser: one loop over many cases, each moving a value between shared
+/// variables. The solver has to settle the loop within its iteration budget.
+#[test]
+fn a_loop_over_many_cases_converges_within_the_iteration_budget() {
+    const CASES: usize = 20;
+    let mut code = String::from("package m\n\nfunc parse(p *P) {\n\tx := src()\n");
+    for i in 0..CASES {
+        code += &format!("\tv{i} := p.f{i}\n");
+    }
+    code += "\tfor p.more() {\n\t\tswitch p.tok() {\n";
+    for i in 0..CASES {
+        let from = (i + 1) % CASES;
+        code += &format!("\t\tcase {i}:\n\t\t\tv{i} = v{from}\n");
+    }
+    code += "\t\t}\n\t}\n\tsink(x + v0)\n";
+    let sink = code.lines().count() as u64;
+    code += "}\n";
+    let out = scan(
+        &taint_rule("go", &["src()"], &[], false),
+        &[("a.go", &code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.go", &[sink]));
+    let degradation = &out.report["completeness"]["summary"]["degradation"];
+    assert!(
+        degradation.get("LOCAL_FIXPOINT_BUDGET_EXCEEDED").is_none(),
+        "{degradation}"
+    );
+}
+
+/// A loop or a recursion that can step to twelve fields finds twelve walks at once. Together they
+/// must stay one walk over twelve fields, not overflow into "anything below the parameter".
+#[test]
+fn a_walk_over_many_fields_keeps_the_field_read_after_it() {
+    let fields = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let program = |tainted: &str| {
+        let mut code = String::from("def loop(n, k):\n    while n:\n        sink(n.cmd)\n");
+        code += "        if k == 0:\n            n = n.a\n";
+        for f in &fields[1..] {
+            code += &format!("        elif k == \"{f}\":\n            n = n.{f}\n");
+        }
+        code += "def recurse(n):\n    if n:\n        sink(n.cmd)\n";
+        for f in fields {
+            code += &format!("        recurse(n.{f})\n");
+        }
+        code + &format!("def main(n):\n    n.{tainted} = src()\n    loop(n, 1)\n    recurse(n)\n")
+    };
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let hits = |tainted: &str| {
+        let out = scan(&rules, &[("a.py", &program(tainted))], &[]);
+        assert_eq!(
+            out.report["completeness"]["summary"]["degradation"],
+            serde_json::json!({}),
+            "{tainted}"
+        );
+        out.findings()
+    };
+    assert_eq!(hits("name"), BTreeSet::new());
+    assert_eq!(hits("a.name"), BTreeSet::new());
+    let in_recursion = 3 + 2 * fields.len() as u64 + 3;
+    for tainted in ["cmd", "l.cmd", "a.l.f.a.cmd"] {
+        assert_eq!(
+            hits(tainted),
+            lines("a.py", &[3, in_recursion]),
+            "{tainted}"
+        );
+    }
+}
+
 const NOT_CHECKED: &str = "Note: lost taint was not checked. Pass --report-lost-taint to report \
                            where tainted data leaves the analyzed code.";
 

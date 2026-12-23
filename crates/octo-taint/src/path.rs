@@ -4,6 +4,7 @@
 //! steps, so `n.next.next...cmd` is `[Repeat(next), cmd]` and stays distinct from `n.name`.
 
 use octo_core::LvalOffset;
+use std::collections::BTreeMap;
 
 /// Final step of a path that overflowed: everything reachable below the preceding offsets.
 /// No supported language allows this as a field name.
@@ -181,4 +182,30 @@ pub(crate) fn widen<'a>(
         return fold_repeats(&out);
     }
     Some(out)
+}
+
+/// Joins walks that differ only in what one part repeats: `n.a+.x` and `n.b+.x` become one walk
+/// over `a` and `b`. [`widen`] does this against the paths recorded earlier; a loop or recursion
+/// over many fields also finds many walks at the same time, and each would step to every field
+/// again in the next round. Only walks with equal keys are joined.
+///
+/// The result describes everything its parts do, and does not depend on the order of `walks`.
+pub(crate) fn join_walks<K: Ord>(walks: &mut [(K, &mut Vec<LvalOffset>)]) {
+    let longest = walks.iter().map(|(_, path)| path.len()).max().unwrap_or(0);
+    for at in 0..longest {
+        let mut alike: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+        for (i, (key, path)) in walks.iter().enumerate() {
+            if matches!(path.get(at), Some(LvalOffset::Repeat(_))) {
+                let around = (key, &path[..at], &path[at + 1..]);
+                alike.entry(around).or_default().push(i);
+            }
+        }
+        let alike: Vec<Vec<usize>> = alike.into_values().filter(|g| g.len() > 1).collect();
+        for group in alike {
+            let joined = repeat_of(group.iter().map(|&i| &walks[i].1[at]));
+            for i in group {
+                walks[i].1[at] = joined.clone();
+            }
+        }
+    }
 }

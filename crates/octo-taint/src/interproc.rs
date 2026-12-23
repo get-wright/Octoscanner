@@ -11,7 +11,8 @@ use crate::call::{Binding, Input, filled_first_argument, filled_receiver, passed
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
-    any_depth, covers, fold_repeats, has_repeat, is_any_depth, push_step, walks_cycle, widen,
+    any_depth, covers, fold_repeats, has_repeat, is_any_depth, join_walks, push_step, walks_cycle,
+    widen,
 };
 use crate::solver::{TaintLimits, TaintTraceStep};
 use octo_core::{
@@ -405,7 +406,7 @@ impl SymTaintSet {
                 _ => None,
             })
         };
-        let widened: Vec<(SymOrigin, SymOrigin)> = self
+        let mut widened: Vec<(SymOrigin, u32, Vec<LvalOffset>)> = self
             .origins
             .keys()
             .filter_map(|origin| {
@@ -418,16 +419,13 @@ impl SymTaintSet {
                     return None;
                 }
                 let offsets = widen(offsets, paths_of(*param_idx), max_depth)?;
-                Some((
-                    origin.clone(),
-                    SymOrigin::Param {
-                        param_idx: *param_idx,
-                        offsets,
-                    },
-                ))
+                Some((origin.clone(), *param_idx, offsets))
             })
             .collect();
-        for (from, to) in widened {
+        let mut walks: Vec<_> = widened.iter_mut().map(|(_, p, to)| (*p, to)).collect();
+        join_walks(&mut walks);
+        for (from, param_idx, offsets) in widened {
+            let to = SymOrigin::Param { param_idx, offsets };
             if let Some(steps) = self.origins.remove(&from) {
                 self.origins
                     .entry(to)
@@ -3029,6 +3027,21 @@ fn widen_recursive_paths(
         let offsets = widen(&path.offsets, paths, max_depth).unwrap_or(path.offsets.clone());
         Some(AccessPath::new(path.param_idx, offsets))
     }
+    /// The paths of one set of `new`, each with what [`rewrite`] made of it, once the walks
+    /// among them are joined.
+    fn joined<K: Ord>(
+        mut rewritten: Vec<(K, AccessPath, Option<AccessPath>)>,
+    ) -> Vec<(K, AccessPath, Option<AccessPath>)> {
+        let mut walks: Vec<_> = rewritten
+            .iter_mut()
+            .filter_map(|(key, from, to)| {
+                let to = to.as_mut().filter(|to| *to != from)?;
+                Some(((&*key, to.param_idx), &mut to.offsets))
+            })
+            .collect();
+        join_walks(&mut walks);
+        rewritten
+    }
     fn rekey<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to: Option<K>) {
         if let Some(steps) = map.remove(from)
             && let Some(to) = to
@@ -3041,8 +3054,14 @@ fn widen_recursive_paths(
         let Some(old) = seen.param_to_return.get(dst) else {
             continue;
         };
-        for path in std::mem::take(sources) {
-            let to = rewrite(&path, old.iter(), max_depth);
+        let rewritten = std::mem::take(sources)
+            .into_iter()
+            .map(|path| {
+                let to = rewrite(&path, old.iter(), max_depth);
+                ((), path, to)
+            })
+            .collect();
+        for ((), path, to) in joined(rewritten) {
             if to.as_ref() != Some(&path) {
                 rekey(
                     &mut trace_data.param_ret_traces,
@@ -3055,13 +3074,19 @@ fn widen_recursive_paths(
     }
     new.param_to_return.retain(|_, sources| !sources.is_empty());
 
-    for (path, sink_func, sink_id) in std::mem::take(&mut new.param_to_sink) {
-        let old = seen
-            .param_to_sink
-            .iter()
-            .filter(|(_, f, k)| (*f, *k) == (sink_func, sink_id))
-            .map(|(p, ..)| p);
-        let to = rewrite(&path, old, max_depth);
+    let rewritten = std::mem::take(&mut new.param_to_sink)
+        .into_iter()
+        .map(|(path, sink_func, sink_id)| {
+            let old = seen
+                .param_to_sink
+                .iter()
+                .filter(|(_, f, k)| (*f, *k) == (sink_func, sink_id))
+                .map(|(p, ..)| p);
+            let to = rewrite(&path, old, max_depth);
+            ((sink_func, sink_id), path, to)
+        })
+        .collect();
+    for ((sink_func, sink_id), path, to) in joined(rewritten) {
         if to.as_ref() != Some(&path) {
             rekey(
                 &mut trace_data.param_sink_traces,
@@ -3077,9 +3102,14 @@ fn widen_recursive_paths(
         let Some(old) = seen.param_to_param_mutation.get(dst) else {
             continue;
         };
-        for path in std::mem::take(sources) {
-            sources.extend(rewrite(&path, old.iter(), max_depth));
-        }
+        let rewritten = std::mem::take(sources)
+            .into_iter()
+            .map(|path| {
+                let to = rewrite(&path, old.iter(), max_depth);
+                ((), path, to)
+            })
+            .collect();
+        sources.extend(joined(rewritten).into_iter().filter_map(|(.., to)| to));
     }
     new.param_to_param_mutation
         .retain(|_, sources| !sources.is_empty());
@@ -3162,12 +3192,15 @@ fn analyze_function_summary(
         }
     }
 
-    let mut worklist: VecDeque<BasicBlockId> = VecDeque::new();
-    let mut in_queue: Vec<bool> = vec![false; n];
-    worklist.push_back(cfg.entry);
-    in_queue[cfg.entry.0 as usize] = true;
+    // Always visit the earliest waiting block in reverse post-order, so that a block sees what
+    // all its predecessors have found, and a loop settles before the code after it is visited.
+    let BlockOrder {
+        order,
+        position,
+        loop_header,
+    } = block_order(cfg.entry, &succs);
+    let mut worklist: BTreeSet<u32> = BTreeSet::from([position[cfg.entry.0 as usize]]);
 
-    let loop_header = loop_headers(cfg.entry, &succs);
     let mut visits: Vec<u32> = vec![0; n];
     let mut cfg_budget_exceeded = false;
     let mut depth_exceeded = false;
@@ -3207,9 +3240,9 @@ fn analyze_function_summary(
         findings: &mut findings,
     };
 
-    while let Some(bb_id) = worklist.pop_front() {
+    while let Some(next) = worklist.pop_first() {
+        let bb_id = order[next as usize];
         let bi = bb_id.0 as usize;
-        in_queue[bi] = false;
         if visits[bi] >= limits.max_cfg_iters {
             cfg_budget_exceeded = true;
             continue;
@@ -3290,12 +3323,11 @@ fn analyze_function_summary(
                     join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
                 }
             };
-            if changed && !in_queue[si] {
+            if changed {
                 if visits[si] >= limits.max_cfg_iters {
                     cfg_budget_exceeded = true;
                 } else {
-                    worklist.push_back(succ_id);
-                    in_queue[si] = true;
+                    worklist.insert(position[si]);
                 }
             }
         }
@@ -3394,31 +3426,53 @@ fn analyze_function_summary(
     }
 }
 
-/// The blocks some edge jumps back to, found by a depth-first walk from `entry`.
-fn loop_headers(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> Vec<bool> {
-    let mut header = vec![false; succs.len()];
+/// The blocks reachable from a function's entry, in the order the fixpoint visits them.
+struct BlockOrder {
+    /// The blocks in reverse post-order.
+    order: Vec<BasicBlockId>,
+    /// The place of every block in `order`; meaningless for an unreachable one.
+    position: Vec<u32>,
+    /// Whether some edge jumps back to the block.
+    loop_header: Vec<bool>,
+}
+
+/// Orders the blocks by a depth-first walk from `entry`. Every edge that goes back in this order
+/// leads to a loop header.
+fn block_order(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> BlockOrder {
+    let mut loop_header = vec![false; succs.len()];
     // `false` while a block is on the walk's stack, `true` once it is finished.
     let mut state: Vec<Option<bool>> = vec![None; succs.len()];
-    let mut stack = vec![(entry.0 as usize, 0)];
+    // Successors are taken from the last, so that a loop's body comes before its exit.
+    let mut stack = vec![(entry, succs[entry.0 as usize].iter().rev())];
     state[entry.0 as usize] = Some(false);
-    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
-        let Some(&succ) = succs[block].get(*next) else {
-            state[block] = Some(true);
+    let mut order = Vec::with_capacity(succs.len());
+    while let Some((block, rest)) = stack.last_mut() {
+        let Some(&succ) = rest.next() else {
+            state[block.0 as usize] = Some(true);
+            order.push(*block);
             stack.pop();
             continue;
         };
-        *next += 1;
-        let succ = succ.0 as usize;
-        match state[succ] {
+        let i = succ.0 as usize;
+        match state[i] {
             None => {
-                state[succ] = Some(false);
-                stack.push((succ, 0));
+                state[i] = Some(false);
+                stack.push((succ, succs[i].iter().rev()));
             }
-            Some(false) => header[succ] = true,
+            Some(false) => loop_header[i] = true,
             Some(true) => {}
         }
     }
-    header
+    order.reverse();
+    let mut position = vec![0; succs.len()];
+    for (at, block) in (0..).zip(&order) {
+        position[block.0 as usize] = at;
+    }
+    BlockOrder {
+        order,
+        position,
+        loop_header,
+    }
 }
 
 fn join_sym_env(
