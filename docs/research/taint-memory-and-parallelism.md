@@ -2,9 +2,23 @@
 
 ## Status
 
-Research report, 2026-12-23, against `develop` at `6371d85`. It follows [runtime-and-memory-optimization.md](runtime-and-memory-optimization.md), which was tuned on Django; [section 2.4](#24-what-the-earlier-report-got-right-and-wrong) says what still holds. Nothing here is implemented in the repository.
+Research report, 2026-12-23, against `develop` at `6371d85`. It follows [runtime-and-memory-optimization.md](runtime-and-memory-optimization.md), which was tuned on Django; [section 2.4](#24-what-the-earlier-report-got-right-and-wrong) says what still holds. The body describes that commit; the note below says what has been built since.
 
-**Note, 2026-12-23.** The [diagnosis](taint-blowup-diagnosis.md) has since tested this on Prometheus and Redis. Sharing sets and traces alone takes the Go pack from 117 s to 22.5 s but does not fix Redis: the scan is still killed at 4 GB. What grows there is the number of parameter-to-sink facts in the function summaries, so the cap on facts per function is needed as well, and the order blocks are visited in matters more than either.
+**Note, 2026-12-23: what was built.** The [diagnosis](taint-blowup-diagnosis.md#9-what-was-implemented-2026-12-23) tested these ideas on Prometheus and Redis. Implemented since:
+
+- **Shared taint sets and linked traces** (option 1). Alone they take the Go pack from 117 s to 22.5 s but do not fix Redis, which was still killed at 4 GB.
+- **A cap on facts** (part of option 3): 128 paths per parameter and sink in a function summary. These facts were what grew on Redis. There is no cap on sources, which would lose findings.
+- **A time check before every instruction** (defect 1 in [section 2.3](#23-three-defects-to-fix-on-the-way)), and **better traces are passed on** inside a function (defect 2; not yet across the rounds of a recursion).
+- **Plain reverse post-order**, against the advice below, with first-in-first-out as a fallback.
+
+The advice against plain reverse post-order rests on one published outlier, 26 times more iterations on redis-server. It did not appear here. With everything else equal, block visits over all rules were [measured]:
+
+| | First-in-first-out | Reverse post-order |
+|---|---|---|
+| Redis 7.4.1, C pack | 1,516,180 visits, 5 functions cut short, 64.7 s | 702,329 visits, none cut short, 26.0 s |
+| Prometheus 0.308.0, Go pack | 643,639 visits, 5 functions cut short, 21.7 s | 173,995 visits, none cut short, 2.6 s |
+
+The likely reason is that the order only applies inside one function here [inferred]: callees are solved first and used as summaries, so no order has to serve a whole program, and a block is visited at most 100 times. The weakness itself is real. In nested loops the inner loop settles again on every pass of the outer one, and generated programs ran out of visits that way. Such a function is therefore solved once more in first-in-first-out order. No function of the two projects needs that.
 
 How claims are marked:
 
@@ -83,6 +97,8 @@ This fits the reported stack samples (cloning, joining and dropping `SymShape`, 
 
 ### 2.3 Three defects to fix on the way
 
+As of `6371d85`. The first is fixed, the second inside a function; see the note at the top.
+
 1. **Late stop.** `should_stop()` is called between components and between functions (`:1595`, `:1609`), never inside the block loop. Measured: with a 20 ms deadline, a single large function returned after **3.4 s**. This probably explains `--timeout 10` taking 58 s (inferred).
 2. **Trace choice depends on visit order.** When `union_from` (`:285`) finds a better trace for an origin it already has, it swaps the trace but does not report a change, so blocks and callers already processed keep the old one. That is repeatable only because the order is serial. Any parallel scheme inside a component must fix this first.
 3. **Recursive Tarjan.** `strongconnect` (`:1255`) recurses once per call-chain link, so a very long chain could overflow the stack (inferred). `callee_first_file_batches` in `lost.rs:425` already has a non-recursive version.
@@ -113,7 +129,7 @@ Effort: S = contained change in one module; M = several modules or a new interna
 | 3 | **Count-based caps** on sources and facts | Turns unbounded into bounded | Findings beyond the cap are lost and reported | S | Medium: caps need tuning | std | Same caps in both modes | Identical, because counts do not depend on timing |
 | 4 | **Interned ids and bitsets for origins** | Published: hash sets need 2.05x the memory and 4.21x the time | None | L | Medium | std | Ids must not leak into cached summaries | Identical if ids follow source order |
 | 5 | **One hop per fact, trace rebuilt on demand** | Removes traces from the solver state | None for findings; trace text may change once | M-L | Medium | std | Hop records need the span remapping used today | Makes parallel solving safe |
-| 6 | Hybrid worklist order | Published: 4.96x average speed-up over FIFO | None | S-M | Low; **plain reverse postorder can be much worse** | std | None | Identical |
+| 6 | Hybrid worklist order | Published: 4.96x average speed-up over FIFO | None | S-M | Low; published as much worse in one case with plain reverse postorder, which did not happen here (see the note at the top) | std | None | Identical |
 | 7 | Liveness for locals | Depends on function length | None if captures and escapes are respected | M | Medium: unsound if wrong | std | None | Identical |
 | 8 | Lower path depth per language | Large where fields nest deeply | More field confusion, so more false positives | S | Medium | none | None | Identical |
 | 9 | Drop finished component state; C/C++ file batches | Cuts retained data, not the live peak | None | M | Low | std | Watch must keep summaries | Identical |
@@ -158,7 +174,7 @@ An ECOOP 2024 study of IDE solvers agrees that layout matters most: better data 
 - FlowDroid keeps a predecessor pointer and "neighbours" for alternatives, and builds paths after solving ([`Abstraction.java:49-50`][fd-abs]).
 - Infer's trace is either immediate or "via this call, then that trace" ([`PulseTrace.mli`][infer-trace]).
 
-**Worklist order (option 6).** In MonoIFDS, plain reverse postorder averaged 5.32x faster than first-in-first-out, but needed **26x more iterations on redis-server**. Its hybrid order averaged 4.96x and avoided those outliers (section 5.3.3). Use the hybrid.
+**Worklist order (option 6).** In MonoIFDS, plain reverse postorder averaged 5.32x faster than first-in-first-out, but needed **26x more iterations on redis-server**. Its hybrid order averaged 4.96x and avoided those outliers (section 5.3.3). That suggested the hybrid; the note at the top says why plain reverse post-order with a fallback was built instead.
 
 **Path depth (option 8).** Semgrep limits polymorphic offsets to 1 ([`Limits_semgrep.ml:81`][sg-lim]). OpenGrep allows 4 in general but 2 for Go. Its source says set width "grows combinatorially with this bound" and that at 4 Grafana "crawled for minutes" ([`Limits_semgrep.ml:58-67`][og-lim], [`Taint_shape.ml:98-111`][og-shape]). Going from 1 to 2 there cost about 4x the time and removed 22 false positives out of 806 findings. The spec sets 8 here. After step one, try 2, 3 and 4 for Go and C before changing the default.
 
@@ -370,7 +386,7 @@ Peak memory is about *retained data + the sum of all running tasks*. Eight tasks
 |---|---|---|---|
 | 0 | Counters: component sizes, origins per set, shape nodes, steps, visits, rounds, bytes per function | Prometheus and Redis under a memory cap | The counters name the dominant factor. If it is not traces or copies, reorder using the table in section 1. |
 | 1 | Shared sets and linked traces; stop check in the block loop | Time, peak memory, stop delay; reports byte-identical | Output is unchanged, and stopping takes under 1 s |
-| 2 | Shared shapes and environments; hybrid worklist; changed members only | As above, plus visits per block | Redis finishes. If not, step 3 is urgent. |
+| 2 | Shared shapes and environments; worklist order (built: reverse post-order with a fallback); changed members only | As above, plus visits per block | Redis finishes. If not, step 3 is urgent. |
 | 3 | Counted caps, memory code, process budget | Findings lost per cap value; peak against budget | Redis and Prometheus complete or report incomplete within budget |
 | 4 | Ready-queue; findings pass; C/C++ file batches | Speed-up at 1, 4, 8 and 12 threads; peak per thread count | Go is still limited by one component: do 5. Otherwise skip it. |
 | 5 | Barrier rounds in large components | Rounds needed; speed-up; parity | Rounds stay under the limit |
@@ -393,7 +409,7 @@ At each step run the watch-against-cold suite, compare `--jobs 1` with `--jobs N
 | Catching allocation failure | Rust aborts by default, and Linux usually kills later instead |
 | Limits based on time or RSS as the *normal* control | Results would vary by machine and thread count |
 | Asynchronous iteration in recursive components | Widening makes the result depend on order ([Pikos, section 2][pikos]) |
-| Plain reverse postorder | 26x more iterations on redis-server in the MonoIFDS study |
+| Plain reverse postorder without a fallback | 26x more iterations on redis-server in the MonoIFDS study. Not seen here (see the note at the top), but nested loops can run out of visits |
 | BDDs before bitsets | At most 269 sources per procedure were observed; a bitset is simpler |
 | One solve shared by all rules, now | Sanitizers differ by rule, and it widens the state that is already too large |
 | `salsa` | Rejected by ADR 0005; nothing here changes that |
