@@ -2566,3 +2566,20 @@ void pointers(void) { Pointed *g[2] = {}; g[0] = src(); }
     );
     assert_eq!(out.findings(), lines("a.cpp", &[4, 5]));
 }
+
+/// `= delete` and `= default` are not empty bodies: the call goes to another function, or to one
+/// that the compiler writes.
+#[test]
+fn a_cpp_function_without_a_body_is_not_an_empty_one() {
+    let code = "\
+struct Path : Base { char *text() = delete; };
+void deleted(Path p) { p = src(); sink(p.Base::text()); }
+struct Copied { char *p; Copied() = default; Copied(const Copied &o) = default; };
+void defaulted(void) { Copied a; a = src(); Copied b(a); sink(b); }
+struct Empty { char *text() { return \"x\"; } };
+void empty(Empty p) { p = src(); sink(p.text()); }
+";
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let found = scan(&rules, &[("a.cpp", code)], &[]).findings();
+    assert_eq!(found, lines("a.cpp", &[2, 4]));
+}

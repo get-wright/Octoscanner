@@ -509,7 +509,7 @@ fn lower_scope_items<'a>(
                 ctx.class_name = prev_class;
                 ctx.is_template = prev_tpl;
             }
-            AstNodeKind::FunctionDef => {
+            AstNodeKind::FunctionDef if !is_deleted_or_defaulted(ast, kid) => {
                 lower_cpp_function(ast, file_id, kid, parent_scope, known_types, resolver, ctx);
             }
             AstNodeKind::Container
@@ -561,6 +561,14 @@ fn lower_scope_items<'a>(
 
     ctx.using_namespaces.truncate(saved_ns_len);
     ctx.using_decls.truncate(saved_decl_len);
+}
+
+/// Whether a function definition ends in `= delete`, `= default` or `= 0`, so that there is no
+/// body to follow.
+fn is_deleted_or_defaulted(ast: &NormalizedAst, fn_id: AstNodeId) -> bool {
+    ast.child_ids(fn_id).iter().any(|&kid| {
+        ast.node(kid).kind == AstNodeKind::Container && ast.node_text(kid).starts_with('=')
+    })
 }
 
 fn lower_cpp_function<'a>(
