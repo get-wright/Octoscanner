@@ -11,9 +11,11 @@ use crate::call::{Binding, Input, filled_first_argument, filled_receiver, passed
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
-    any_depth, covers, fold_repeats, has_repeat, is_any_depth, push_step, walks_cycle, widen,
+    any_depth, covers, fold_repeats, has_repeat, is_any_depth, join_walks, push_step, walks_cycle,
+    widen,
 };
 use crate::solver::{TaintLimits, TaintTraceStep};
+use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
     FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey,
@@ -21,7 +23,10 @@ use octo_core::{
     VarBase,
 };
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::ControlFlow;
+use std::sync::Arc;
 
 /// Semantic field/container path relative to a formal parameter or return value.
 ///
@@ -180,12 +185,40 @@ enum SymOrigin {
     },
 }
 
+/// What joining one value into another changed, the most important change last.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+enum Change {
+    #[default]
+    None,
+    /// Only the trace of taint that was there before.
+    Trace,
+    Taint,
+}
+
+impl Change {
+    fn taint_if(changed: bool) -> Self {
+        if changed { Self::Taint } else { Self::None }
+    }
+}
+
+impl std::ops::BitOrAssign for Change {
+    fn bitor_assign(&mut self, other: Self) {
+        *self = (*self).max(other);
+    }
+}
+
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
+/// Paths of one parameter a [`FunctionSummary`] lists for one sink. Every caller copies them, so
+/// without a limit they multiply with the sinks up the call graph. The limit is far above what
+/// ordinary code reaches: nothing is lost past it, but the paths are no longer told apart.
+const MAX_SINK_PATHS_PER_PARAM: usize = 128;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 struct SymTaintSet {
-    origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>>,
+    /// Every origin with its trace. Shared, because the state of a block is copied on every visit
+    /// and differs from the one before in a few variables.
+    origins: Arc<FxHashMap<SymOrigin, Trace>>,
     /// Bitmask of `param_idx < 64` whose symbolic access paths were monotonically widened
     /// to "anything below the parameter" to prevent combinatorial blowup.
     widened_params: u64,
@@ -200,13 +233,18 @@ impl SymTaintSet {
         self.origins.is_empty()
     }
 
-    fn single(origin: SymOrigin, steps: Vec<TaintTraceStep>) -> Self {
-        let mut origins = FxHashMap::default();
-        origins.insert(origin, steps);
+    fn single(origin: SymOrigin, trace: Trace) -> Self {
         Self {
-            origins,
+            origins: Arc::new(FxHashMap::from_iter([(origin, trace)])),
             widened_params: 0,
         }
+    }
+
+    /// The origins in an order that does not depend on how the set was built.
+    fn into_ordered(self) -> Vec<(SymOrigin, Trace)> {
+        let mut ordered: Vec<_> = Arc::unwrap_or_clone(self.origins).into_iter().collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        ordered
     }
 
     #[inline]
@@ -227,28 +265,25 @@ impl SymTaintSet {
             offsets: vec![any_depth()],
         };
         let had_root = self.origins.contains_key(&root);
-        let mut best_steps: Option<Vec<TaintTraceStep>> = None;
+        let mut best: Option<Trace> = None;
         let mut removed_any = false;
-        self.origins.retain(|origin, steps| {
+        let origins = Arc::make_mut(&mut self.origins);
+        origins.retain(|origin, trace| {
             if let SymOrigin::Param { param_idx: p, .. } = origin
                 && *p == param_idx
             {
-                let replace = match &best_steps {
-                    None => true,
-                    Some(cur) => is_better_trace(steps, cur),
-                };
-                if replace {
-                    best_steps = Some(steps.clone());
+                if best.as_ref().is_none_or(|cur| trace.is_better_than(cur)) {
+                    best = Some(trace.clone());
                 }
                 removed_any |= *origin != root;
                 return false;
             }
             true
         });
-        let Some(steps) = best_steps else {
+        let Some(trace) = best else {
             return newly_widened;
         };
-        self.origins.insert(root, steps);
+        origins.insert(root, trace);
         newly_widened || removed_any || !had_root
     }
 
@@ -281,18 +316,24 @@ impl SymTaintSet {
         widened
     }
 
-    /// Unions `other` into `self`. Returns `true` strictly when the abstract set grows.
-    fn union_from(&mut self, other: &Self, depth_exceeded: &mut bool) -> bool {
-        let mut changed = false;
+    /// Unions `other` into `self`. A better trace for an origin has to reach the blocks after this
+    /// one too, or the trace shown would depend on the order they are visited in. That happens
+    /// finitely often: a trace is only replaced by a shorter or, in a fixed order, an earlier one.
+    fn union_from(&mut self, other: &Self, depth_exceeded: &mut bool) -> Change {
+        if Arc::ptr_eq(&self.origins, &other.origins) && self.widened_params == other.widened_params
+        {
+            return Change::None;
+        }
+        let mut changed = Change::None;
         let new_widened = other.widened_params & !self.widened_params;
         if new_widened != 0 {
             for pidx in 0..64u32 {
                 if (new_widened & (1u64 << pidx)) != 0 {
-                    changed |= self.collapse_param(pidx);
+                    changed |= Change::taint_if(self.collapse_param(pidx));
                 }
             }
         }
-        for (origin, steps) in &other.origins {
+        for (origin, trace) in other.origins.iter() {
             let norm_origin = match origin {
                 SymOrigin::Param { param_idx, .. } if self.is_param_widened(*param_idx) => {
                     SymOrigin::Param {
@@ -302,20 +343,19 @@ impl SymTaintSet {
                 }
                 _ => origin.clone(),
             };
-            match self.origins.get_mut(&norm_origin) {
+            match self.origins.get(&norm_origin) {
                 None => {
-                    changed |= self.insert_uncovered(norm_origin, steps);
+                    changed |= Change::taint_if(self.insert_uncovered(norm_origin, trace));
                 }
                 Some(existing) => {
-                    if is_better_trace(steps, existing) {
-                        *existing = steps.clone();
+                    if trace.is_better_than(existing) {
+                        Arc::make_mut(&mut self.origins).insert(norm_origin, trace.clone());
+                        changed |= Change::Trace;
                     }
                 }
             }
         }
-        if self.enforce_param_width(depth_exceeded) {
-            changed = true;
-        }
+        changed |= Change::taint_if(self.enforce_param_width(depth_exceeded));
         changed
     }
 
@@ -325,21 +365,7 @@ impl SymTaintSet {
         max_hops: usize,
         trace_truncated: &mut bool,
     ) -> Self {
-        if self.is_empty() {
-            return Self::empty();
-        }
-        let mut origins =
-            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
-        for (origin, steps) in &self.origins {
-            origins.insert(
-                origin.clone(),
-                append_trace_step(steps, step, max_hops, trace_truncated),
-            );
-        }
-        Self {
-            origins,
-            widened_params: self.widened_params,
-        }
+        self.with_steps(std::slice::from_ref(step), max_hops, trace_truncated)
     }
 
     fn with_steps(
@@ -351,24 +377,21 @@ impl SymTaintSet {
         if self.is_empty() {
             return Self::empty();
         }
-        let mut origins =
-            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
-        for (origin, steps) in &self.origins {
-            let mut next = steps.clone();
-            for st in extra {
-                next = append_trace_step(&next, st, max_hops, trace_truncated);
-            }
-            origins.insert(origin.clone(), next);
-        }
+        let origins = self.origins.iter().map(|(origin, trace)| {
+            let trace = extra.iter().fold(trace.clone(), |trace, step| {
+                trace.with_step(step, max_hops, trace_truncated)
+            });
+            (origin.clone(), trace)
+        });
         Self {
-            origins,
+            origins: Arc::new(origins.collect()),
             widened_params: self.widened_params,
         }
     }
 
     /// Adds an origin this set does not hold yet, unless a repeating path already describes it.
     /// A new repeating path replaces the paths it describes.
-    fn insert_uncovered(&mut self, origin: SymOrigin, steps: &[TaintTraceStep]) -> bool {
+    fn insert_uncovered(&mut self, origin: SymOrigin, trace: &Trace) -> bool {
         if let SymOrigin::Param { param_idx, offsets } = &origin {
             let same_param = |o: &SymOrigin| match o {
                 SymOrigin::Param {
@@ -385,12 +408,12 @@ impl SymTaintSet {
                 return false;
             }
             if has_repeat(offsets) {
-                self.origins.retain(|o, _| {
+                Arc::make_mut(&mut self.origins).retain(|o, _| {
                     same_param(o).is_none_or(|specific| !covers(offsets, &specific))
                 });
             }
         }
-        self.origins.insert(origin, steps.to_vec());
+        Arc::make_mut(&mut self.origins).insert(origin, trace.clone());
         true
     }
 
@@ -405,7 +428,7 @@ impl SymTaintSet {
                 _ => None,
             })
         };
-        let widened: Vec<(SymOrigin, SymOrigin)> = self
+        let mut widened: Vec<(SymOrigin, u32, Vec<LvalOffset>)> = self
             .origins
             .keys()
             .filter_map(|origin| {
@@ -418,25 +441,18 @@ impl SymTaintSet {
                     return None;
                 }
                 let offsets = widen(offsets, paths_of(*param_idx), max_depth)?;
-                Some((
-                    origin.clone(),
-                    SymOrigin::Param {
-                        param_idx: *param_idx,
-                        offsets,
-                    },
-                ))
+                Some((origin.clone(), *param_idx, offsets))
             })
             .collect();
-        for (from, to) in widened {
-            if let Some(steps) = self.origins.remove(&from) {
-                self.origins
-                    .entry(to)
-                    .and_modify(|cur| {
-                        if is_better_trace(&steps, cur) {
-                            cur.clone_from(&steps);
-                        }
-                    })
-                    .or_insert(steps);
+        let mut walks: Vec<_> = widened.iter_mut().map(|(_, p, to)| (*p, to)).collect();
+        join_walks(&mut walks);
+        if widened.is_empty() {
+            return;
+        }
+        let origins = Arc::make_mut(&mut self.origins);
+        for (from, param_idx, offsets) in widened {
+            if let Some(trace) = origins.remove(&from) {
+                insert_best(origins, SymOrigin::Param { param_idx, offsets }, trace);
             }
         }
     }
@@ -449,9 +465,9 @@ impl SymTaintSet {
         max_depth: usize,
         depth_exceeded: &mut bool,
     ) -> Self {
-        let mut origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>> =
+        let mut origins =
             FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
-        for (origin, steps) in &self.origins {
+        for (origin, trace) in self.origins.iter() {
             let projected = match origin {
                 SymOrigin::Param { param_idx, offsets } => {
                     let next = if self.is_param_widened(*param_idx) {
@@ -475,71 +491,30 @@ impl SymTaintSet {
                 }
                 SymOrigin::Source { .. } => origin.clone(),
             };
-            match origins.get_mut(&projected) {
-                None => {
-                    origins.insert(projected, steps.clone());
-                }
-                Some(existing) => {
-                    if is_better_trace(steps, existing) {
-                        *existing = steps.clone();
-                    }
-                }
-            }
+            insert_best(&mut origins, projected, trace.clone());
         }
         Self {
-            origins,
+            origins: Arc::new(origins),
             widened_params: self.widened_params,
         }
     }
 }
 
-/// Shorter first. Among traces of one length, file ids decide only between steps that read the
-/// same: watch numbers a file by when it first saw it, and its traces must match a cold scan's.
-fn is_better_trace(candidate: &[TaintTraceStep], existing: &[TaintTraceStep]) -> bool {
-    fn text(step: &TaintTraceStep) -> (TraceStepKind, ByteSpan, &str) {
-        (step.kind, step.span, &step.message)
+/// Adds an origin, keeping the better trace if it is already there.
+fn insert_best(origins: &mut FxHashMap<SymOrigin, Trace>, origin: SymOrigin, trace: Trace) {
+    match origins.entry(origin) {
+        Entry::Vacant(v) => {
+            v.insert(trace);
+        }
+        Entry::Occupied(mut o) => {
+            if trace.is_better_than(o.get()) {
+                o.insert(trace);
+            }
+        }
     }
-    candidate
-        .len()
-        .cmp(&existing.len())
-        .then_with(|| candidate.iter().map(text).cmp(existing.iter().map(text)))
-        .then_with(|| candidate.cmp(existing))
-        .is_lt()
 }
 
-fn append_trace_step(
-    base: &[TaintTraceStep],
-    step: &TaintTraceStep,
-    max_hops: usize,
-    truncated: &mut bool,
-) -> Vec<TaintTraceStep> {
-    if let Some(last) = base.last()
-        && last.kind == step.kind
-        && last.file == step.file
-        && last.span == step.span
-    {
-        return base.to_vec();
-    }
-    let mut out = base.to_vec();
-    if max_hops == 0 {
-        *truncated = true;
-        return out;
-    }
-    // Reserve one slot for the eventual sink step when adding non-sink hops.
-    let limit = if step.kind == TraceStepKind::Sink {
-        max_hops
-    } else {
-        max_hops.saturating_sub(1).max(1)
-    };
-    if out.len() < limit {
-        out.push(step.clone());
-    } else {
-        *truncated = true;
-    }
-    out
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 enum SymShape {
     #[default]
     Bot,
@@ -1059,9 +1034,9 @@ impl SymShape {
         }
     }
 
-    fn join(&mut self, other: &Self, max_depth: usize, depth_exceeded: &mut bool) -> bool {
+    fn join(&mut self, other: &Self, max_depth: usize, depth_exceeded: &mut bool) -> Change {
         if matches!(other, Self::Bot) {
-            return false;
+            return Change::None;
         }
         if max_depth == 0 {
             if !other.is_empty() {
@@ -1069,7 +1044,7 @@ impl SymShape {
             }
             let flat = other.flatten_all(depth_exceeded);
             if flat.is_empty() {
-                return false;
+                return Change::None;
             }
             let Self::Obj { own, .. } = self.ensure_obj() else {
                 unreachable!()
@@ -1084,7 +1059,7 @@ impl SymShape {
             collapsed: o_collapsed,
         } = other
         else {
-            return false;
+            return Change::None;
         };
 
         if matches!(self, Self::Bot) {
@@ -1092,10 +1067,10 @@ impl SymShape {
             next.collapse_if_oversized(depth_exceeded);
             next.prune_empty();
             if matches!(next, Self::Bot) {
-                return false;
+                return Change::None;
             }
             *self = next;
-            return true;
+            return Change::Taint;
         }
         if let Self::Obj {
             own,
@@ -1110,7 +1085,7 @@ impl SymShape {
             let mut flat = self.flatten_all(depth_exceeded);
             flat.union_from(&other.flatten_all(depth_exceeded), depth_exceeded);
             *self = Self::collapsed_from_set(flat);
-            return true;
+            return Change::Taint;
         }
         let Self::Obj {
             own,
@@ -1127,12 +1102,12 @@ impl SymShape {
         let before_clean = clean_fields.len();
         clean_fields.retain(|k| o_clean.contains(k) && !o_fields.contains_key(k));
         if clean_fields.len() != before_clean {
-            changed = true;
+            changed = Change::Taint;
         }
 
         for (k, v) in o_fields {
             if !v.is_empty() && clean_fields.remove(k) {
-                changed = true;
+                changed = Change::Taint;
             }
             let entry = fields.entry(k.clone()).or_insert_with(Self::bot);
             changed |= entry.join(v, max_depth - 1, depth_exceeded);
@@ -1142,7 +1117,7 @@ impl SymShape {
             changed |= slot.join(od, max_depth - 1, depth_exceeded);
         }
         if self.collapse_if_oversized(depth_exceeded) {
-            changed = true;
+            changed = Change::Taint;
         }
         changed
     }
@@ -1602,15 +1577,14 @@ fn solve(
                 .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
         let round_cap = if is_cyclic { max_scc_rounds } else { 1 };
         let mut converged = false;
+        let mut stopped = false;
 
-        for _round in 0..round_cap {
+        'rounds: for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
                 if limits.should_stop() {
-                    incomplete_set.extend(stopped_site(model, scc, limits));
-                    // Cut short, not failed to converge.
-                    scc_changed = false;
-                    break;
+                    stopped = true;
+                    break 'rounds;
                 }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
@@ -1629,29 +1603,29 @@ fn solve(
                     library_models,
                     limits,
                 };
-                let mut fn_res = analyze_function_summary(fid, cfg, specs, &env);
+                let fn_res = analyze_function_summary(fid, cfg, specs, &env);
                 for inc in fn_res.incomplete {
                     incomplete_set.insert(inc);
                 }
                 for finding in fn_res.findings {
                     insert_shortest_interproc_finding(&mut findings, finding);
                 }
+                let Some((new_summary, new_traces)) = fn_res.summary else {
+                    stopped = true;
+                    break 'rounds;
+                };
 
-                // Remap `src_id`/`sink_id` into the merged `trace_data[fid]` ID space BEFORE
-                // joining into `summaries[fid]` so summary and trace-data IDs never drift.
-                let td = trace_data.entry(fid).or_default();
-                let (src_remap, sink_remap) = merge_trace_data(fid, td, &mut fn_res.trace_data);
-                let remapped_summary =
-                    remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
-
-                let existing = summaries.entry(fid).or_default();
-                let mut remapped_summary = remapped_summary;
-                if is_cyclic {
-                    let max_depth = limits.max_shape_depth as usize;
-                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
+                let merged = merge_summary(
+                    summaries.entry(fid).or_default(),
+                    trace_data.entry(fid).or_default(),
+                    new_summary,
+                    new_traces,
+                    is_cyclic.then_some(limits.max_shape_depth as usize),
+                );
+                scc_changed |= merged.grew;
+                if merged.sink_paths_exceeded {
+                    incomplete_set.insert(shape_budget_site(cfg, rule_id));
                 }
-                let changed = existing.join_from(&remapped_summary);
-                scc_changed |= changed;
             }
             if !scc_changed {
                 converged = true;
@@ -1659,6 +1633,14 @@ fn solve(
             }
         }
 
+        if stopped {
+            // The rounds so far do not add up to a summary of the component.
+            for fid in scc {
+                summaries.remove(fid);
+            }
+            incomplete_set.extend(stopped_site(model, scc, limits));
+            break;
+        }
         if is_cyclic && !converged {
             for &fid in scc {
                 let meta = model.func(fid);
@@ -2579,8 +2561,12 @@ pub fn solve_taint_flows_incremental(
     let mut new_scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>> =
         BTreeMap::new();
     let empty_bound = BoundTaintSpecs::default();
+    // The first component left unsolved because the deadline passed or the solve was cancelled,
+    // and what the visits of it had found by then.
+    let mut stopped_at: Option<usize> = None;
+    let mut stopped_findings: BTreeMap<FuncId, Vec<InterprocFinding>> = BTreeMap::new();
 
-    for scc in &scc_order {
+    for (at, scc) in scc_order.iter().enumerate() {
         let scc_keys: Vec<(FileId, CallableId)> = scc.iter().map(|fid| cur_keys[fid]).collect();
         let is_cyclic = scc.len() > 1
             || scc
@@ -2606,10 +2592,7 @@ pub fn solve_taint_flows_incremental(
         }
 
         if limits.should_stop() {
-            new_scc_incomplete.insert(
-                scc_keys,
-                stopped_site(model, scc, limits).into_iter().collect(),
-            );
+            stopped_at = Some(at);
             break;
         }
         stats.scc_solves += 1;
@@ -2645,11 +2628,12 @@ pub fn solve_taint_flows_incremental(
         let mut scc_findings: BTreeMap<FuncId, Vec<InterprocFinding>> = BTreeMap::new();
         let mut scc_incomplete_map: BTreeMap<FuncId, Vec<IncompleteSiteKey>> = BTreeMap::new();
 
-        for _round in 0..round_cap {
+        'rounds: for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
                 if limits.should_stop() {
-                    break;
+                    stopped_at = Some(at);
+                    break 'rounds;
                 }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
@@ -2664,7 +2648,7 @@ pub fn solve_taint_flows_incremental(
                     library_models,
                     limits,
                 };
-                let mut fn_res = analyze_function_summary(fid, cfg, specs, &env);
+                let fn_res = analyze_function_summary(fid, cfg, specs, &env);
                 stats.functions_solved += 1;
 
                 // Replace per-callable findings and incomplete diagnostics with latest round results
@@ -2692,25 +2676,27 @@ pub fn solve_taint_flows_incremental(
                     insert_shortest_interproc_finding(&mut merged_findings, finding);
                 }
                 *f_entry = merged_findings.into_values().collect();
+                let Some((new_summary, new_traces)) = fn_res.summary else {
+                    stopped_at = Some(at);
+                    break 'rounds;
+                };
 
                 let inc_entry = scc_incomplete_map.entry(fid).or_default();
                 let mut inc_set: BTreeSet<IncompleteSiteKey> = inc_entry.drain(..).collect();
                 inc_set.extend(fn_res.incomplete);
-                *inc_entry = inc_set.into_iter().collect();
 
-                let td = trace_data.entry(fid).or_default();
-                let (src_remap, sink_remap) = merge_trace_data(fid, td, &mut fn_res.trace_data);
-                let remapped_summary =
-                    remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
-
-                let existing = summaries.entry(fid).or_default();
-                let mut remapped_summary = remapped_summary;
-                if is_cyclic {
-                    let max_depth = limits.max_shape_depth as usize;
-                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
+                let merged = merge_summary(
+                    summaries.entry(fid).or_default(),
+                    trace_data.entry(fid).or_default(),
+                    new_summary,
+                    new_traces,
+                    is_cyclic.then_some(limits.max_shape_depth as usize),
+                );
+                scc_changed |= merged.grew;
+                if merged.sink_paths_exceeded {
+                    inc_set.insert(shape_budget_site(cfg, rule_id));
                 }
-                let changed = existing.join_from(&remapped_summary);
-                scc_changed |= changed;
+                *inc_entry = inc_set.into_iter().collect();
             }
             if !scc_changed {
                 converged = true;
@@ -2718,6 +2704,10 @@ pub fn solve_taint_flows_incremental(
             }
         }
 
+        if stopped_at.is_some() {
+            stopped_findings = scc_findings;
+            break;
+        }
         if is_cyclic {
             let mut inc = Vec::new();
             if !converged {
@@ -2801,6 +2791,27 @@ pub fn solve_taint_flows_incremental(
                 .fn_incomplete
                 .insert(key, scc_incomplete_map.remove(&fid).unwrap_or_default());
         }
+    }
+
+    // Forget what is cached about the components a stop left unsolved. Without a summary the next
+    // solve takes them up again, whatever was edited in between.
+    if let Some(at) = stopped_at {
+        for &fid in scc_order[at..].iter().flatten() {
+            let key = cur_keys[&fid];
+            summaries.remove(&fid);
+            cache.summaries.remove(&key);
+            cache.trace_data.remove(&key);
+            cache.fn_findings.remove(&key);
+            cache.fn_incomplete.remove(&key);
+        }
+        for (fid, found) in stopped_findings {
+            cache.fn_findings.insert(cur_keys[&fid], found);
+        }
+        let scc = &scc_order[at];
+        new_scc_incomplete.insert(
+            scc.iter().map(|fid| cur_keys[fid]).collect(),
+            stopped_site(model, scc, limits).into_iter().collect(),
+        );
     }
 
     // Materialize updated UTF-8 byte spans for un-solved cached callers via FileSpanMap remaps.
@@ -2928,79 +2939,110 @@ fn upsert_shortest_trace<K: Ord>(
     }
 }
 
-fn remap_summary_ids(
-    owner_fid: FuncId,
-    summary: &FunctionSummary,
-    src_remap: &BTreeMap<u32, u32>,
-    sink_remap: &BTreeMap<u32, u32>,
-) -> FunctionSummary {
-    let internal_source_to_return = summary
-        .internal_source_to_return
-        .iter()
-        .map(|(off, old_sid)| (off.clone(), *src_remap.get(old_sid).unwrap_or(old_sid)))
-        .collect();
-    let param_to_sink = summary
-        .param_to_sink
-        .iter()
-        .map(|(ap, sf, old_kid)| {
-            let new_kid = if *sf == owner_fid {
-                *sink_remap.get(old_kid).unwrap_or(old_kid)
-            } else {
-                *old_kid
-            };
-            (ap.clone(), *sf, new_kid)
-        })
-        .collect();
-    let internal_source_to_param_mutation = summary
-        .internal_source_to_param_mutation
-        .iter()
-        .map(|(ap, old_sid)| (ap.clone(), *src_remap.get(old_sid).unwrap_or(old_sid)))
-        .collect();
-    FunctionSummary {
-        param_to_return: summary.param_to_return.clone(),
-        internal_source_to_return,
-        param_to_sink,
-        param_to_param_mutation: summary.param_to_param_mutation.clone(),
-        internal_source_to_param_mutation,
+/// What [`merge_summary`] did to a function's summary.
+struct Merged {
+    /// Whether it holds a fact it did not hold before.
+    grew: bool,
+    /// Whether it exceeded [`MAX_SINK_PATHS_PER_PARAM`].
+    sink_paths_exceeded: bool,
+}
+
+/// Adds what one visit of a function found to what is `known` about it and to its `traces`.
+/// `recursive_depth` is the path depth limit for a function on a call cycle, whose new paths are
+/// widened so that the rounds converge.
+fn merge_summary(
+    known: &mut FunctionSummary,
+    traces: &mut SummaryTraceData,
+    mut new: FunctionSummary,
+    new_traces: SummaryTraceData,
+    recursive_depth: Option<usize>,
+) -> Merged {
+    // The new source ids are numbered from zero: bring them into the ID space of `traces` BEFORE
+    // joining, so summary and trace-data IDs never drift.
+    let src_remap = merge_trace_data(traces, new_traces);
+    remap_source_ids(&mut new, &src_remap);
+    if let Some(max_depth) = recursive_depth {
+        widen_recursive_paths(&mut new, traces, known, max_depth);
+    }
+    let grew = known.join_from(&new);
+    Merged {
+        grew,
+        sink_paths_exceeded: limit_sink_paths(known, traces),
     }
 }
 
-fn merge_trace_data(
-    owner_fid: FuncId,
-    dst: &mut SummaryTraceData,
-    src: &mut SummaryTraceData,
-) -> (BTreeMap<u32, u32>, BTreeMap<u32, u32>) {
-    let mut src_remap: BTreeMap<u32, u32> = BTreeMap::new();
-    for (old_id, (file, span, snip)) in src.source_meta.drain(..).enumerate() {
-        let new_id = dst.intern_source(file, span, snip);
-        src_remap.insert(old_id as u32, new_id);
+/// Replaces the paths of a parameter to a sink by "anything below the parameter" once there are
+/// more than [`MAX_SINK_PATHS_PER_PARAM`]. Returns whether it did.
+fn limit_sink_paths(summary: &mut FunctionSummary, traces: &mut SummaryTraceData) -> bool {
+    let mut counts: FxHashMap<(u32, FuncId, u32), usize> = FxHashMap::default();
+    for (path, func, sink) in &summary.param_to_sink {
+        *counts.entry((path.param_idx, *func, *sink)).or_default() += 1;
     }
-    let mut sink_remap: BTreeMap<u32, u32> = BTreeMap::new();
-    for (old_id, (file, span, snip)) in src.sink_meta.drain(..).enumerate() {
-        let new_id = dst.intern_sink(file, span, snip);
-        sink_remap.insert(old_id as u32, new_id);
+    counts.retain(|_, count| *count > MAX_SINK_PATHS_PER_PARAM);
+    if counts.is_empty() {
+        return false;
     }
+    type Facts = BTreeSet<(AccessPath, FuncId, u32)>;
+    let (over, within): (Facts, Facts) = std::mem::take(&mut summary.param_to_sink)
+        .into_iter()
+        .partition(|(path, func, sink)| counts.contains_key(&(path.param_idx, *func, *sink)));
+    summary.param_to_sink = within;
+    for key in over {
+        let any = AccessPath::new(key.0.param_idx, vec![any_depth()]);
+        let to = (any, key.1, key.2);
+        rekey_trace(&mut traces.param_sink_traces, &key, Some(to.clone()));
+        summary.param_to_sink.insert(to);
+    }
+    true
+}
 
-    for ((off, old_sid), steps) in std::mem::take(&mut src.internal_src_ret_traces) {
-        let new_sid = *src_remap.get(&old_sid).unwrap_or(&old_sid);
-        upsert_shortest_trace(&mut dst.internal_src_ret_traces, (off, new_sid), steps);
+/// Moves a trace along with its fact, or drops it when the fact has none to move to.
+fn rekey_trace<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to: Option<K>) {
+    if let Some(steps) = map.remove(from)
+        && let Some(to) = to
+    {
+        upsert_shortest_trace(map, to, steps);
     }
-    for (k, steps) in std::mem::take(&mut src.param_ret_traces) {
+}
+
+fn remap_source_ids(summary: &mut FunctionSummary, src_remap: &[u32]) {
+    summary.internal_source_to_return = std::mem::take(&mut summary.internal_source_to_return)
+        .into_iter()
+        .map(|(off, sid)| (off, src_remap[sid as usize]))
+        .collect();
+    summary.internal_source_to_param_mutation =
+        std::mem::take(&mut summary.internal_source_to_param_mutation)
+            .into_iter()
+            .map(|(ap, sid)| (ap, src_remap[sid as usize]))
+            .collect();
+}
+
+/// Merges the traces of one visit into those of earlier ones, and returns the merged id of every
+/// source of `src`. Sinks need none: a visit continues the sink ids of the earlier ones.
+fn merge_trace_data(dst: &mut SummaryTraceData, src: SummaryTraceData) -> Vec<u32> {
+    let src_remap: Vec<u32> = src
+        .source_meta
+        .into_iter()
+        .map(|(file, span, snip)| dst.intern_source(file, span, snip))
+        .collect();
+    dst.sink_meta = src.sink_meta;
+    dst.sink_id_by_loc = src.sink_id_by_loc;
+
+    for ((off, sid), steps) in src.internal_src_ret_traces {
+        let key = (off, src_remap[sid as usize]);
+        upsert_shortest_trace(&mut dst.internal_src_ret_traces, key, steps);
+    }
+    for (k, steps) in src.param_ret_traces {
         upsert_shortest_trace(&mut dst.param_ret_traces, k, steps);
     }
-    for ((p, sf, old_kid), steps) in std::mem::take(&mut src.param_sink_traces) {
-        let new_kid = if sf == owner_fid {
-            *sink_remap.get(&old_kid).unwrap_or(&old_kid)
-        } else {
-            old_kid
-        };
-        upsert_shortest_trace(&mut dst.param_sink_traces, (p, sf, new_kid), steps);
+    for (k, steps) in src.param_sink_traces {
+        upsert_shortest_trace(&mut dst.param_sink_traces, k, steps);
     }
-    for ((mp, old_sid), steps) in std::mem::take(&mut src.internal_src_mut_traces) {
-        let new_sid = *src_remap.get(&old_sid).unwrap_or(&old_sid);
-        upsert_shortest_trace(&mut dst.internal_src_mut_traces, (mp, new_sid), steps);
+    for ((mp, sid), steps) in src.internal_src_mut_traces {
+        let key = (mp, src_remap[sid as usize]);
+        upsert_shortest_trace(&mut dst.internal_src_mut_traces, key, steps);
     }
-    (src_remap, sink_remap)
+    src_remap
 }
 
 /// Rewrites the parameter paths one more round of a recursion added to `seen`, the summary of
@@ -3014,72 +3056,86 @@ fn widen_recursive_paths(
     if seen.is_empty() {
         return;
     }
-    // `None` drops a path `seen` already describes, `Some` replaces or keeps it.
-    fn rewrite<'a>(
-        path: &AccessPath,
-        seen: impl Iterator<Item = &'a AccessPath> + Clone,
+    /// Rewrites the `found` paths of each key by those `seen` under it, and calls `moved` with
+    /// every path that changed and what it became. A path that `seen` already describes is dropped.
+    fn widened<'a, K: Copy + Ord, S: Iterator<Item = &'a AccessPath> + Clone>(
+        found: impl Iterator<Item = (K, AccessPath)>,
+        seen: impl Fn(K) -> S,
         max_depth: usize,
-    ) -> Option<AccessPath> {
-        let paths = seen
-            .filter(|p| p.param_idx == path.param_idx)
-            .map(|p| p.offsets.as_slice());
-        if paths.clone().any(|p| covers(p, &path.offsets)) {
-            return None;
+        mut moved: impl FnMut(K, AccessPath, Option<AccessPath>),
+    ) -> Vec<(K, AccessPath)> {
+        let mut paths: Vec<(K, AccessPath, Option<AccessPath>)> = found
+            .map(|(key, from)| {
+                let seen = seen(key)
+                    .filter(|p| p.param_idx == from.param_idx)
+                    .map(|p| p.offsets.as_slice());
+                let to = (!seen.clone().any(|p| covers(p, &from.offsets))).then(|| {
+                    let offsets = widen(&from.offsets, seen, max_depth);
+                    AccessPath::new(from.param_idx, offsets.unwrap_or(from.offsets.clone()))
+                });
+                (key, from, to)
+            })
+            .collect();
+        let mut walks: Vec<_> = paths
+            .iter_mut()
+            .filter_map(|(key, from, to)| {
+                let to = to.as_mut().filter(|to| *to != from)?;
+                Some(((*key, to.param_idx), &mut to.offsets))
+            })
+            .collect();
+        join_walks(&mut walks);
+        let mut kept = Vec::new();
+        for (key, from, to) in paths {
+            kept.extend(to.clone().map(|to| (key, to)));
+            if to.as_ref() != Some(&from) {
+                moved(key, from, to);
+            }
         }
-        let offsets = widen(&path.offsets, paths, max_depth).unwrap_or(path.offsets.clone());
-        Some(AccessPath::new(path.param_idx, offsets))
-    }
-    fn rekey<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to: Option<K>) {
-        if let Some(steps) = map.remove(from)
-            && let Some(to) = to
-        {
-            upsert_shortest_trace(map, to, steps);
-        }
+        kept
     }
 
     for (dst, sources) in &mut new.param_to_return {
         let Some(old) = seen.param_to_return.get(dst) else {
             continue;
         };
-        for path in std::mem::take(sources) {
-            let to = rewrite(&path, old.iter(), max_depth);
-            if to.as_ref() != Some(&path) {
-                rekey(
-                    &mut trace_data.param_ret_traces,
-                    &(dst.clone(), path),
-                    to.clone().map(|p| (dst.clone(), p)),
-                );
-            }
-            sources.extend(to);
-        }
+        let found = std::mem::take(sources).into_iter().map(|path| ((), path));
+        let kept = widened(
+            found,
+            |()| old.iter(),
+            max_depth,
+            |(), from, to| {
+                let to = to.map(|to| (dst.clone(), to));
+                rekey_trace(&mut trace_data.param_ret_traces, &(dst.clone(), from), to);
+            },
+        );
+        sources.extend(kept.into_iter().map(|((), path)| path));
     }
     new.param_to_return.retain(|_, sources| !sources.is_empty());
 
-    for (path, sink_func, sink_id) in std::mem::take(&mut new.param_to_sink) {
-        let old = seen
+    let found = std::mem::take(&mut new.param_to_sink)
+        .into_iter()
+        .map(|(path, func, id)| ((func, id), path));
+    let old = |sink| {
+        let same_sink = seen
             .param_to_sink
             .iter()
-            .filter(|(_, f, k)| (*f, *k) == (sink_func, sink_id))
-            .map(|(p, ..)| p);
-        let to = rewrite(&path, old, max_depth);
-        if to.as_ref() != Some(&path) {
-            rekey(
-                &mut trace_data.param_sink_traces,
-                &(path, sink_func, sink_id),
-                to.clone().map(|p| (p, sink_func, sink_id)),
-            );
-        }
-        new.param_to_sink
-            .extend(to.map(|p| (p, sink_func, sink_id)));
-    }
+            .filter(move |(_, f, k)| (*f, *k) == sink);
+        same_sink.map(|(path, ..)| path)
+    };
+    let kept = widened(found, old, max_depth, |(func, id), from, to| {
+        let to = to.map(|to| (to, func, id));
+        rekey_trace(&mut trace_data.param_sink_traces, &(from, func, id), to);
+    });
+    new.param_to_sink
+        .extend(kept.into_iter().map(|((func, id), path)| (path, func, id)));
 
     for (dst, sources) in &mut new.param_to_param_mutation {
         let Some(old) = seen.param_to_param_mutation.get(dst) else {
             continue;
         };
-        for path in std::mem::take(sources) {
-            sources.extend(rewrite(&path, old.iter(), max_depth));
-        }
+        let found = std::mem::take(sources).into_iter().map(|path| ((), path));
+        let kept = widened(found, |()| old.iter(), max_depth, |_, _, _| {});
+        sources.extend(kept.into_iter().map(|((), path)| path));
     }
     new.param_to_param_mutation
         .retain(|_, sources| !sources.is_empty());
@@ -3096,8 +3152,10 @@ struct FnSolveEnv<'a> {
 }
 
 struct FnSummaryResult {
-    summary: FunctionSummary,
-    trace_data: SummaryTraceData,
+    /// `None` when the deadline or cancellation cut the visit short: what is known then is no
+    /// summary of the function, and must not be used or cached as one.
+    summary: Option<(FunctionSummary, SummaryTraceData)>,
+    /// Every flow found, also when the visit was cut short.
     findings: Vec<InterprocFinding>,
     incomplete: Vec<IncompleteSiteKey>,
 }
@@ -3134,7 +3192,7 @@ fn analyze_function_summary(
             span: cfg.origin.range,
             message: format!("parameter #{idx}"),
         };
-        let mut set = SymTaintSet::single(origin, vec![step]);
+        let mut set = SymTaintSet::single(origin, Trace::new(step));
         for source in specs.param_sources.get(&idx).into_iter().flatten() {
             let step = TaintTraceStep {
                 kind: TraceStepKind::Source,
@@ -3146,13 +3204,10 @@ fn analyze_function_summary(
                 file: source.file,
                 span: source.span,
             };
-            set.insert_uncovered(origin, &[step]);
+            set.insert_uncovered(origin, &Trace::new(step));
         }
         entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
     }
-
-    let mut in_envs: Vec<Option<SymEnv>> = vec![None; n];
-    in_envs[cfg.entry.0 as usize] = Some(entry_env);
 
     let mut succs: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
     for &(from, to, _) in &cfg.edges {
@@ -3162,20 +3217,22 @@ fn analyze_function_summary(
         }
     }
 
-    let mut worklist: VecDeque<BasicBlockId> = VecDeque::new();
-    let mut in_queue: Vec<bool> = vec![false; n];
-    worklist.push_back(cfg.entry);
-    in_queue[cfg.entry.0 as usize] = true;
-
-    let loop_header = loop_headers(cfg.entry, &succs);
-    let mut visits: Vec<u32> = vec![0; n];
+    let order = block_order(cfg.entry, &succs);
+    let max_visits = limits.max_cfg_iters;
+    let mut in_envs: Vec<Option<SymEnv>> = Vec::new();
     let mut cfg_budget_exceeded = false;
     let mut depth_exceeded = false;
     let mut trace_truncated = false;
     let mut poly_exceeded: Vec<(FileId, ByteSpan)> = Vec::new();
 
     let mut summary = FunctionSummary::default();
+    // Continue the sink ids of the rounds before: a fact that comes back through a recursive call
+    // already carries one, and must not be taken for another sink of this round.
     let mut local_td = SummaryTraceData::default();
+    if let Some(known) = trace_data_map.get(&func_id) {
+        local_td.sink_meta.clone_from(&known.sink_meta);
+        local_td.sink_id_by_loc.clone_from(&known.sink_id_by_loc);
+    }
     let mut findings: BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding> =
         BTreeMap::new();
     let mut ret_shape = SymShape::bot();
@@ -3207,98 +3264,85 @@ fn analyze_function_summary(
         findings: &mut findings,
     };
 
-    while let Some(bb_id) = worklist.pop_front() {
-        let bi = bb_id.0 as usize;
-        in_queue[bi] = false;
-        if visits[bi] >= limits.max_cfg_iters {
-            cfg_budget_exceeded = true;
-            continue;
-        }
-        visits[bi] += 1;
+    // Settling every loop before the code after it takes the fewest visits as a rule, but settles
+    // an inner loop again on each pass of the one around it. When a block runs out of visits that
+    // way, start over and take the blocks in turn, so that all loops share the passes. What the
+    // first attempt found is true and stays.
+    'attempts: for in_turn in [false, true] {
+        cfg_budget_exceeded = false;
+        in_envs = vec![None; n];
+        in_envs[cfg.entry.0 as usize] = Some(entry_env.clone());
+        let mut visits: Vec<u32> = vec![0; n];
+        let mut waiting = WaitingBlocks::new(&order, in_turn);
+        waiting.add(cfg.entry);
+        // Blocks that only got better traces wait until all taint has settled, and have visits of
+        // their own: a trace must never keep taint from being found.
+        let mut trace_visits: Vec<u32> = vec![0; n];
+        let mut waiting_for_trace = WaitingBlocks::new(&order, false);
 
-        let Some(mut env) = in_envs[bi].clone() else {
-            continue;
-        };
-
-        let block = cfg.block(bb_id);
-        for instr in &block.instrs {
-            ctx.transfer_instr(instr, &mut env);
-        }
-
-        match &block.terminator {
-            Terminator::Branch { cond, .. } => {
-                ctx.check_term_sinks(bb_id, cond, &env);
-            }
-            Terminator::Throw(Some(rv)) => {
-                ctx.check_term_sinks(bb_id, rv, &env);
-            }
-            Terminator::Return(Some(rv)) => {
-                ctx.check_term_sinks(bb_id, rv, &env);
-                let mut rv_shape = ctx.eval_rval(rv, &env);
-                if !rv_shape.is_empty() {
-                    let ret_step = TaintTraceStep {
-                        kind: TraceStepKind::Return,
-                        file: rv.origin.file,
-                        span: rv.origin.range,
-                        message: format!("return {}", ctx.snippet(rv.origin.file, rv.origin.range)),
-                    };
-                    rv_shape =
-                        rv_shape.with_step(&ret_step, ctx.max_trace_hops, ctx.trace_truncated);
-                    ret_shape.join(&rv_shape, ctx.max_shape_depth, ctx.depth_exceeded);
+        loop {
+            let bb_id = if let Some(block) = waiting.pop() {
+                visits[block.0 as usize] += 1;
+                waiting_for_trace.remove(block);
+                block
+            } else if let Some(block) = waiting_for_trace.pop() {
+                if trace_visits[block.0 as usize] >= max_visits {
+                    continue;
                 }
+                trace_visits[block.0 as usize] += 1;
+                block
+            } else {
+                break;
+            };
+            let bi = bb_id.0 as usize;
+            let Some(mut env) = in_envs[bi].clone() else {
+                continue;
+            };
+            if ctx
+                .visit_block(bb_id, &mut env, &mut ret_shape, limits)
+                .is_break()
+            {
+                return FnSummaryResult {
+                    summary: None,
+                    findings: findings.into_values().collect(),
+                    incomplete: Vec::new(),
+                };
             }
-            _ => {}
-        }
 
-        // Capture receiver / out-parameter mutations at exit-reaching blocks.
-        if matches!(
-            block.terminator,
-            Terminator::Return(_) | Terminator::Throw(_)
-        ) {
-            ctx.record_param_mutations(&env);
-        }
-
-        // Prune dead temporary variables.
-        if let Some(live_bits) = cfg.live_out_for_block(bi) {
-            env.retain(|base, _| match *base {
-                VarBase::Temp(t) => {
-                    let idx = t.0 as usize;
-                    let word = idx / 64;
-                    word < live_bits.len() && (live_bits[word] & (1u64 << (idx % 64))) != 0
-                }
-                VarBase::Local(_) | VarBase::Global(_) => true,
-            });
-        }
-
-        for &succ_id in &succs[bi] {
-            let si = succ_id.0 as usize;
-            let changed = match &mut in_envs[si] {
-                None => {
-                    in_envs[si] = Some(env.clone());
-                    true
-                }
-                Some(existing) if loop_header[si] => {
-                    let mut incoming = env.clone();
-                    for (var, shape) in &mut incoming {
-                        if let Some(seen) = existing.get(var) {
-                            shape.widen_from(seen, ctx.max_shape_depth);
+            for &succ_id in &succs[bi] {
+                let si = succ_id.0 as usize;
+                let changed = match &mut in_envs[si] {
+                    None => {
+                        in_envs[si] = Some(env.clone());
+                        Change::Taint
+                    }
+                    Some(existing) if order.loop_header[si] => {
+                        let mut incoming = env.clone();
+                        for (var, shape) in &mut incoming {
+                            if let Some(seen) = existing.get(var) {
+                                shape.widen_from(seen, ctx.max_shape_depth);
+                            }
+                        }
+                        join_sym_env(existing, &incoming, ctx.max_shape_depth, ctx.depth_exceeded)
+                    }
+                    Some(existing) => {
+                        join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
+                    }
+                };
+                match changed {
+                    Change::None => {}
+                    Change::Trace => waiting_for_trace.add(succ_id),
+                    Change::Taint if visits[si] < max_visits => waiting.add(succ_id),
+                    Change::Taint => {
+                        cfg_budget_exceeded = true;
+                        if !in_turn {
+                            continue 'attempts;
                         }
                     }
-                    join_sym_env(existing, &incoming, ctx.max_shape_depth, ctx.depth_exceeded)
-                }
-                Some(existing) => {
-                    join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
-                }
-            };
-            if changed && !in_queue[si] {
-                if visits[si] >= limits.max_cfg_iters {
-                    cfg_budget_exceeded = true;
-                } else {
-                    worklist.push_back(succ_id);
-                    in_queue[si] = true;
                 }
             }
         }
+        break;
     }
 
     // Also inspect `exit` block in case it was reached via exception edge without Return terminator.
@@ -3319,10 +3363,7 @@ fn analyze_function_summary(
         for (dst_off, taint_set) in paths {
             // Sort FxHashMap origins deterministically before interning canonical source IDs
             // so Early Cutoff #2 and FunctionSummary equality remain order-independent (ADR 0005).
-            let mut ordered_origins: Vec<(SymOrigin, Vec<TaintTraceStep>)> =
-                taint_set.origins.into_iter().collect();
-            ordered_origins.sort_by(|a, b| a.0.cmp(&b.0));
-            for (origin, steps) in ordered_origins {
+            for (origin, trace) in taint_set.into_ordered() {
                 match origin {
                     SymOrigin::Param { param_idx, offsets } => {
                         let ap = AccessPath::new(param_idx, offsets);
@@ -3334,7 +3375,7 @@ fn analyze_function_summary(
                         local_td
                             .param_ret_traces
                             .entry((dst_off.clone(), ap))
-                            .or_insert(steps);
+                            .or_insert_with(|| trace.to_vec());
                     }
                     SymOrigin::Source { file, span } => {
                         let snip = snippet_from_texts(file_texts, file, span);
@@ -3345,7 +3386,7 @@ fn analyze_function_summary(
                         local_td
                             .internal_src_ret_traces
                             .entry((dst_off.clone(), sid))
-                            .or_insert(steps);
+                            .or_insert_with(|| trace.to_vec());
                     }
                 }
             }
@@ -3362,12 +3403,7 @@ fn analyze_function_summary(
         ));
     }
     if depth_exceeded {
-        incomplete.push(IncompleteSiteKey::new(
-            cfg.origin.file,
-            cfg.origin.range,
-            IncompleteCode::ShapeDepthBudgetExceeded,
-            Some(rule_id),
-        ));
+        incomplete.push(shape_budget_site(cfg, rule_id));
     }
     if trace_truncated {
         incomplete.push(IncompleteSiteKey::new(
@@ -3387,38 +3423,117 @@ fn analyze_function_summary(
     }
 
     FnSummaryResult {
-        summary,
-        trace_data: local_td,
+        summary: Some((summary, local_td)),
         findings: findings.into_values().collect(),
         incomplete,
     }
 }
 
-/// The blocks some edge jumps back to, found by a depth-first walk from `entry`.
-fn loop_headers(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> Vec<bool> {
-    let mut header = vec![false; succs.len()];
+/// The diagnostic for paths or values of a function that were folded into less exact ones.
+fn shape_budget_site(cfg: &FunctionCfg, rule_id: RuleId) -> IncompleteSiteKey {
+    IncompleteSiteKey::new(
+        cfg.origin.file,
+        cfg.origin.range,
+        IncompleteCode::ShapeDepthBudgetExceeded,
+        Some(rule_id),
+    )
+}
+
+/// The blocks reachable from a function's entry in reverse post-order: each after the blocks that
+/// lead to it, except where a loop jumps back.
+struct BlockOrder {
+    /// The place of every block in the order; meaningless for an unreachable one.
+    position: Vec<usize>,
+    /// Whether some edge jumps back to the block.
+    loop_header: Vec<bool>,
+}
+
+/// The blocks of a function that have something new to pass on.
+struct WaitingBlocks<'a> {
+    order: &'a BlockOrder,
+    /// Whether to take them in the order they were added, instead of the earliest in `order`.
+    in_turn: bool,
+    added: usize,
+    /// The rank of every waiting block, which is its place in `ranked`.
+    rank: Vec<Option<usize>>,
+    ranked: BTreeSet<(usize, BasicBlockId)>,
+}
+
+impl<'a> WaitingBlocks<'a> {
+    fn new(order: &'a BlockOrder, in_turn: bool) -> Self {
+        Self {
+            order,
+            in_turn,
+            added: 0,
+            rank: vec![None; order.position.len()],
+            ranked: BTreeSet::new(),
+        }
+    }
+
+    fn add(&mut self, block: BasicBlockId) {
+        let i = block.0 as usize;
+        if self.rank[i].is_some() {
+            return;
+        }
+        self.added += 1;
+        let rank = if self.in_turn {
+            self.added
+        } else {
+            self.order.position[i]
+        };
+        self.rank[i] = Some(rank);
+        self.ranked.insert((rank, block));
+    }
+
+    fn remove(&mut self, block: BasicBlockId) {
+        if let Some(rank) = self.rank[block.0 as usize].take() {
+            self.ranked.remove(&(rank, block));
+        }
+    }
+
+    fn pop(&mut self) -> Option<BasicBlockId> {
+        let (_, block) = self.ranked.pop_first()?;
+        self.rank[block.0 as usize] = None;
+        Some(block)
+    }
+}
+
+/// Orders the blocks by a depth-first walk from `entry`. Every edge that goes back in this order
+/// leads to a loop header.
+fn block_order(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> BlockOrder {
+    let mut loop_header = vec![false; succs.len()];
     // `false` while a block is on the walk's stack, `true` once it is finished.
     let mut state: Vec<Option<bool>> = vec![None; succs.len()];
-    let mut stack = vec![(entry.0 as usize, 0)];
+    // Successors are taken from the last, so that a loop's body comes before its exit.
+    let mut stack = vec![(entry, succs[entry.0 as usize].iter().rev())];
     state[entry.0 as usize] = Some(false);
-    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
-        let Some(&succ) = succs[block].get(*next) else {
-            state[block] = Some(true);
+    let mut order = Vec::with_capacity(succs.len());
+    while let Some((block, rest)) = stack.last_mut() {
+        let Some(&succ) = rest.next() else {
+            state[block.0 as usize] = Some(true);
+            order.push(*block);
             stack.pop();
             continue;
         };
-        *next += 1;
-        let succ = succ.0 as usize;
-        match state[succ] {
+        let i = succ.0 as usize;
+        match state[i] {
             None => {
-                state[succ] = Some(false);
-                stack.push((succ, 0));
+                state[i] = Some(false);
+                stack.push((succ, succs[i].iter().rev()));
             }
-            Some(false) => header[succ] = true,
+            Some(false) => loop_header[i] = true,
             Some(true) => {}
         }
     }
-    header
+    order.reverse();
+    let mut position = vec![0; succs.len()];
+    for (at, block) in order.iter().enumerate() {
+        position[block.0 as usize] = at;
+    }
+    BlockOrder {
+        position,
+        loop_header,
+    }
 }
 
 fn join_sym_env(
@@ -3426,8 +3541,8 @@ fn join_sym_env(
     src: &SymEnv,
     max_depth: usize,
     depth_exceeded: &mut bool,
-) -> bool {
-    let mut changed = false;
+) -> Change {
+    let mut changed = Change::None;
     for (&var, shape) in src {
         if shape.is_empty() {
             continue;
@@ -3435,7 +3550,7 @@ fn join_sym_env(
         match dst.get_mut(&var) {
             None => {
                 dst.insert(var, shape.clone());
-                changed = true;
+                changed = Change::Taint;
             }
             Some(existing) => {
                 changed |= existing.join(shape, max_depth, depth_exceeded);
@@ -3505,7 +3620,7 @@ impl<'a> InterprocTransferCtx<'a> {
             span: source_span,
             message: self.snippet(source_file, source_span),
         };
-        SymShape::from_set(SymTaintSet::single(origin, vec![step]))
+        SymShape::from_set(SymTaintSet::single(origin, Trace::new(step)))
     }
 
     /// Notes a write of the whole value behind `base`, such as a callee filling a buffer the
@@ -3542,10 +3657,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     continue;
                 }
                 let mut_path = AccessPath::new(pidx as u32, dst_off);
-                let mut ordered_origins: Vec<(SymOrigin, Vec<TaintTraceStep>)> =
-                    taint_set.origins.into_iter().collect();
-                ordered_origins.sort_by(|a, b| a.0.cmp(&b.0));
-                for (origin, steps) in ordered_origins {
+                for (origin, trace) in taint_set.into_ordered() {
                     match origin {
                         SymOrigin::Param { param_idx, offsets } => {
                             // Ignore self-referential inherited field reads like `param0.f` -> `param0.f`.
@@ -3565,10 +3677,11 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.summary
                                 .internal_source_to_param_mutation
                                 .insert((mut_path.clone(), sid));
-                            self.local_td
-                                .internal_src_mut_traces
-                                .entry((mut_path.clone(), sid))
-                                .or_insert(steps);
+                            upsert_shortest_trace(
+                                &mut self.local_td.internal_src_mut_traces,
+                                (mut_path.clone(), sid),
+                                trace.to_vec(),
+                            );
                         }
                     }
                 }
@@ -3667,9 +3780,14 @@ impl<'a> InterprocTransferCtx<'a> {
             message: sink_snip,
         };
 
-        for (origin, steps) in &taint.origins {
-            let full_trace =
-                append_trace_step(steps, &sink_step, self.max_trace_hops, self.trace_truncated);
+        for (origin, trace) in taint.origins.iter() {
+            let mut full_trace = trace.to_vec_with_room(1);
+            push_trace_step(
+                &mut full_trace,
+                &sink_step,
+                self.max_trace_hops,
+                self.trace_truncated,
+            );
             match origin {
                 SymOrigin::Source { file, span } => {
                     insert_shortest_interproc_finding(
@@ -3701,6 +3819,77 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
+    }
+
+    /// Runs a block on `env`, the state on entry to it, and records what it finds. `env` becomes
+    /// the state to pass on. Breaks when the scan has to stop; one block of a generated function
+    /// can take seconds, so the time is checked before every instruction.
+    fn visit_block(
+        &mut self,
+        bb_id: BasicBlockId,
+        env: &mut SymEnv,
+        ret_shape: &mut SymShape,
+        limits: &TaintLimits<'_>,
+    ) -> ControlFlow<()> {
+        let block = self.cfg.block(bb_id);
+        for instr in &block.instrs {
+            if limits.should_stop() {
+                return ControlFlow::Break(());
+            }
+            self.transfer_instr(instr, env);
+        }
+        if limits.should_stop() {
+            return ControlFlow::Break(());
+        }
+
+        match &block.terminator {
+            Terminator::Branch { cond, .. } => {
+                self.check_term_sinks(bb_id, cond, env);
+            }
+            Terminator::Throw(Some(rv)) => {
+                self.check_term_sinks(bb_id, rv, env);
+            }
+            Terminator::Return(Some(rv)) => {
+                self.check_term_sinks(bb_id, rv, env);
+                let mut rv_shape = self.eval_rval(rv, env);
+                if !rv_shape.is_empty() {
+                    let ret_step = TaintTraceStep {
+                        kind: TraceStepKind::Return,
+                        file: rv.origin.file,
+                        span: rv.origin.range,
+                        message: format!(
+                            "return {}",
+                            self.snippet(rv.origin.file, rv.origin.range)
+                        ),
+                    };
+                    rv_shape =
+                        rv_shape.with_step(&ret_step, self.max_trace_hops, self.trace_truncated);
+                    ret_shape.join(&rv_shape, self.max_shape_depth, self.depth_exceeded);
+                }
+            }
+            _ => {}
+        }
+
+        // Capture receiver / out-parameter mutations at exit-reaching blocks.
+        if matches!(
+            block.terminator,
+            Terminator::Return(_) | Terminator::Throw(_)
+        ) {
+            self.record_param_mutations(env);
+        }
+
+        // Prune dead temporary variables.
+        if let Some(live_bits) = self.cfg.live_out_for_block(bb_id.0 as usize) {
+            env.retain(|base, _| match *base {
+                VarBase::Temp(t) => {
+                    let idx = t.0 as usize;
+                    let word = idx / 64;
+                    word < live_bits.len() && (live_bits[word] & (1u64 << (idx % 64))) != 0
+                }
+                VarBase::Local(_) | VarBase::Global(_) => true,
+            });
+        }
+        ControlFlow::Continue(())
     }
 
     fn check_term_sinks(&mut self, bb_id: BasicBlockId, rv: &Rval, env: &SymEnv) {
@@ -4054,8 +4243,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                                     message: ssnip.clone(),
                                                 }]
                                             });
-                                        steps = append_trace_step(
-                                            &steps,
+                                        push_trace_step(
+                                            &mut steps,
                                             &call_step,
                                             self.max_trace_hops,
                                             self.trace_truncated,
@@ -4064,8 +4253,10 @@ impl<'a> InterprocTransferCtx<'a> {
                                             file: sfile,
                                             span: sspan,
                                         };
-                                        let sshape =
-                                            SymShape::from_set(SymTaintSet::single(origin, steps));
+                                        let sshape = SymShape::from_set(SymTaintSet::single(
+                                            origin,
+                                            Trace::from_steps(steps),
+                                        ));
                                         if dst_off.is_empty() {
                                             target_ret.join(
                                                 &sshape,
@@ -4116,18 +4307,13 @@ impl<'a> InterprocTransferCtx<'a> {
                                     .and_then(|td| {
                                         td.param_sink_traces.get(&(ap.clone(), *sink_fid, *sink_id))
                                     })
-                                    .cloned()
-                                    .unwrap_or_default();
-                                for (origin, caller_steps) in read.origins {
-                                    let mut stitched = append_trace_step(
-                                        &caller_steps,
-                                        &call_step,
-                                        self.max_trace_hops,
-                                        self.trace_truncated,
-                                    );
-                                    for st in &callee_steps {
-                                        stitched = append_trace_step(
-                                            &stitched,
+                                    .map_or(&[][..], Vec::as_slice);
+                                for (origin, caller_trace) in read.origins.iter() {
+                                    let mut stitched =
+                                        caller_trace.to_vec_with_room(1 + callee_steps.len());
+                                    for st in std::iter::once(&call_step).chain(callee_steps) {
+                                        push_trace_step(
+                                            &mut stitched,
                                             st,
                                             self.max_trace_hops,
                                             self.trace_truncated,
@@ -4139,8 +4325,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                                 self.findings,
                                                 InterprocFinding {
                                                     rule_id: self.rule_id,
-                                                    source_file: file,
-                                                    source_span: span,
+                                                    source_file: *file,
+                                                    source_span: *span,
                                                     sink_file,
                                                     sink_span,
                                                     trace: stitched,
@@ -4148,7 +4334,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                             );
                                         }
                                         SymOrigin::Param { param_idx, offsets } => {
-                                            let caller_ap = AccessPath::new(param_idx, offsets);
+                                            let caller_ap =
+                                                AccessPath::new(*param_idx, offsets.clone());
                                             let key = (caller_ap, *sink_fid, *sink_id);
                                             self.summary.param_to_sink.insert(key.clone());
                                             match self.local_td.param_sink_traces.entry(key) {
@@ -4268,8 +4455,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                                 message: ssnip.clone(),
                                             }]
                                         });
-                                    steps = append_trace_step(
-                                        &steps,
+                                    push_trace_step(
+                                        &mut steps,
                                         &call_step,
                                         self.max_trace_hops,
                                         self.trace_truncated,
@@ -4279,7 +4466,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                             file: sfile,
                                             span: sspan,
                                         },
-                                        steps,
+                                        Trace::from_steps(steps),
                                     ));
                                     if is_ctor_self {
                                         let mut cur = target_ret.read_shape(

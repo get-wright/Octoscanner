@@ -9,6 +9,7 @@ mod lost;
 mod models;
 mod path;
 mod solver;
+mod trace;
 
 pub use bind::{
     BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_resolved,

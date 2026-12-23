@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -54,6 +55,10 @@ impl Scan {
     }
 }
 
+/// Far more than any scan here needs. A solver that no longer converges fails its test instead of
+/// running on.
+const SCAN_LIMIT: Duration = Duration::from_secs(60);
+
 fn run(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> std::process::Output {
     let dir = TempDir::new();
     let rules_path = dir.0.join("rules.yaml");
@@ -64,13 +69,33 @@ fn run(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> std::process::Out
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+    let [stdout, stderr] = ["stdout", "stderr"].map(|name| dir.0.join(name));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
         .args(["scan", "--rules"])
         .arg(&rules_path)
         .args(extra)
         .arg(&src)
-        .output()
-        .unwrap()
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > SCAN_LIMIT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the scan did not finish within {SCAN_LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    std::process::Output {
+        status,
+        stdout: fs::read(&stdout).unwrap(),
+        stderr: fs::read(&stderr).unwrap(),
+    }
 }
 
 /// What `scan` prints.
@@ -1374,6 +1399,182 @@ def hit(n, m):
         out.report["completeness"]["summary"]["degradation"],
         serde_json::json!({})
     );
+}
+
+/// The shape of a generated parser: one loop over many cases, each moving a value between shared
+/// variables. The solver has to settle the loop within its iteration budget.
+#[test]
+fn a_loop_over_many_cases_converges_within_the_iteration_budget() {
+    const CASES: usize = 20;
+    let mut code = String::from("package m\n\nfunc parse(p *P) {\n\tx := src()\n");
+    for i in 0..CASES {
+        code += &format!("\tv{i} := p.f{i}\n");
+    }
+    code += "\tfor p.more() {\n\t\tswitch p.tok() {\n";
+    for i in 0..CASES {
+        let from = (i + 1) % CASES;
+        code += &format!("\t\tcase {i}:\n\t\t\tv{i} = v{from}\n");
+    }
+    code += "\t\t}\n\t}\n\tsink(x + v0)\n";
+    let sink = code.lines().count() as u64;
+    code += "}\n";
+    let out = scan(
+        &taint_rule("go", &["src()"], &[], false),
+        &[("a.go", &code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.go", &[sink]));
+    let degradation = &out.report["completeness"]["summary"]["degradation"];
+    assert!(
+        degradation.get("LOCAL_FIXPOINT_BUDGET_EXCEEDED").is_none(),
+        "{degradation}"
+    );
+}
+
+/// A loop or a recursion that can step to twelve fields finds twelve walks at once. Together they
+/// must stay one walk over twelve fields, not overflow into "anything below the parameter".
+#[test]
+fn a_walk_over_many_fields_keeps_the_field_read_after_it() {
+    let fields = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let program = |tainted: &str| {
+        let mut code = String::from("def loop(n, k):\n    while n:\n        sink(n.cmd)\n");
+        code += "        if k == 0:\n            n = n.a\n";
+        for f in &fields[1..] {
+            code += &format!("        elif k == \"{f}\":\n            n = n.{f}\n");
+        }
+        code += "def recurse(n):\n    if n:\n        sink(n.cmd)\n";
+        for f in fields {
+            code += &format!("        recurse(n.{f})\n");
+        }
+        code + &format!("def main(n):\n    n.{tainted} = src()\n    loop(n, 1)\n    recurse(n)\n")
+    };
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let hits = |tainted: &str| {
+        let out = scan(&rules, &[("a.py", &program(tainted))], &[]);
+        assert_eq!(
+            out.report["completeness"]["summary"]["degradation"],
+            serde_json::json!({}),
+            "{tainted}"
+        );
+        out.findings()
+    };
+    assert_eq!(hits("name"), BTreeSet::new());
+    assert_eq!(hits("a.name"), BTreeSet::new());
+    let in_recursion = 3 + 2 * fields.len() as u64 + 3;
+    for tainted in ["cmd", "l.cmd", "a.l.f.a.cmd"] {
+        assert_eq!(
+            hits(tainted),
+            lines("a.py", &[3, in_recursion]),
+            "{tainted}"
+        );
+    }
+}
+
+/// A function that reaches its own sinks again through recursion keeps telling them apart: only
+/// `y` is ever tainted here, and only the first sink reads it.
+#[test]
+fn recursion_does_not_mix_up_the_sinks_of_a_function() {
+    let code = "\
+def show(n):
+    sink(name(n))
+    sink(n.x)
+def name(n):
+    show(n.b.c)
+    return n.y
+def main(t):
+    t.b.c.y = src()
+    name(t)
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[2]));
+}
+
+/// Two nested loops. Each pass of the outer one moves `sources` sources along the chain `r` into
+/// `s`, from which the inner loop hands them down `steps` variables, and moves the last source
+/// along the chain `d` until it reaches `q`, which the inner loop passes to the sink. Every source
+/// starts out in all variables of the inner loop when `known` is set, so that later passes bring
+/// it only shorter traces.
+fn nested_loops(sources: usize, steps: usize, known: bool) -> (String, u64) {
+    let mut code = String::from("def f(c, p):\n");
+    for i in 0..sources {
+        code += &format!("    r{i} = src()\n    d{i} = 0\n");
+    }
+    let all: Vec<String> = (0..sources).map(|i| format!("r{i}")).collect();
+    code += &format!("    q = p\n    s = 0\n    w = [{}]\n", all.join(", "));
+    for _ in 0..12 {
+        code += "    x = w\n    w = x\n";
+    }
+    for i in 0..=steps {
+        code += &format!("    v{i} = {}\n", if known { "w" } else { "0" });
+    }
+    code += "    while c():\n        while c():\n            sink(q)\n";
+    let sink = code.lines().count() as u64;
+    code += &format!("            if c() == 0:\n                v{steps} = s\n");
+    for i in 0..steps {
+        code += &format!(
+            "            elif c() == {i}:\n                v{i} = v{}\n",
+            i + 1
+        );
+    }
+    code += "        q = d0\n        s = r0\n";
+    for i in 1..sources {
+        code += &format!("        r{} = r{i}\n        d{} = d{i}\n", i - 1, i - 1);
+    }
+    code += &format!("        d{} = src()\n", sources - 1);
+    (code, sink)
+}
+
+/// Settling the inner loop again on every pass of the outer one, or handing a better trace
+/// through it, takes more visits than the iteration budget has. Neither may cut off taint that
+/// is still on its way.
+#[test]
+fn nested_loops_do_not_cut_off_taint_that_arrives_late() {
+    let rules = taint_rule("python", &["src()"], &[], false);
+    for (sources, steps, known) in [(12, 9, false), (16, 20, true)] {
+        let (code, sink) = nested_loops(sources, steps, known);
+        let out = scan(&rules, &[("a.py", &code)], &[]);
+        assert_eq!(out.findings(), lines("a.py", &[sink]), "known: {known}");
+        let degradation = &out.report["completeness"]["summary"]["degradation"];
+        assert!(
+            degradation.get("LOCAL_FIXPOINT_BUDGET_EXCEEDED").is_none(),
+            "known: {known}: {degradation}"
+        );
+    }
+}
+
+/// The shortest trace is shown also when the solver finds it last: here only once it has been
+/// through the loop, after a longer one has already gone on to the sink.
+#[test]
+fn a_shorter_trace_found_later_reaches_the_code_after_a_loop() {
+    let code = "\
+def f(c):
+    y = src()
+    a = y
+    b = a
+    x = b
+    while c():
+        x = y
+    z = x
+    sink(z)
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[9]));
+    let mut steps: Vec<u64> = out.report["findings"][0]["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["start_line"].as_u64().unwrap())
+        .collect();
+    steps.dedup();
+    assert_eq!(steps, [2, 7, 8, 9]);
 }
 
 const NOT_CHECKED: &str = "Note: lost taint was not checked. Pass --report-lost-taint to report \
