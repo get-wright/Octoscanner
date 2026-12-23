@@ -15,6 +15,7 @@ use crate::path::{
     widen,
 };
 use crate::solver::{TaintLimits, TaintTraceStep};
+use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
     FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey,
@@ -22,7 +23,9 @@ use octo_core::{
     VarBase,
 };
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 /// Semantic field/container path relative to a formal parameter or return value.
 ///
@@ -188,9 +191,11 @@ const MAX_SHAPE_NODES: usize = 32;
 /// ordinary code reaches: nothing is lost past it, but the paths are no longer told apart.
 const MAX_SINK_PATHS_PER_PARAM: usize = 128;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 struct SymTaintSet {
-    origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>>,
+    /// Every origin with its trace. Shared, because the state of a block is copied on every visit
+    /// and differs from the one before in a few variables.
+    origins: Arc<FxHashMap<SymOrigin, Trace>>,
     /// Bitmask of `param_idx < 64` whose symbolic access paths were monotonically widened
     /// to "anything below the parameter" to prevent combinatorial blowup.
     widened_params: u64,
@@ -205,13 +210,18 @@ impl SymTaintSet {
         self.origins.is_empty()
     }
 
-    fn single(origin: SymOrigin, steps: Vec<TaintTraceStep>) -> Self {
-        let mut origins = FxHashMap::default();
-        origins.insert(origin, steps);
+    fn single(origin: SymOrigin, trace: Trace) -> Self {
         Self {
-            origins,
+            origins: Arc::new(FxHashMap::from_iter([(origin, trace)])),
             widened_params: 0,
         }
+    }
+
+    /// The origins in an order that does not depend on how the set was built.
+    fn into_ordered(self) -> Vec<(SymOrigin, Trace)> {
+        let mut ordered: Vec<_> = Arc::unwrap_or_clone(self.origins).into_iter().collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        ordered
     }
 
     #[inline]
@@ -232,28 +242,25 @@ impl SymTaintSet {
             offsets: vec![any_depth()],
         };
         let had_root = self.origins.contains_key(&root);
-        let mut best_steps: Option<Vec<TaintTraceStep>> = None;
+        let mut best: Option<Trace> = None;
         let mut removed_any = false;
-        self.origins.retain(|origin, steps| {
+        let origins = Arc::make_mut(&mut self.origins);
+        origins.retain(|origin, trace| {
             if let SymOrigin::Param { param_idx: p, .. } = origin
                 && *p == param_idx
             {
-                let replace = match &best_steps {
-                    None => true,
-                    Some(cur) => is_better_trace(steps, cur),
-                };
-                if replace {
-                    best_steps = Some(steps.clone());
+                if best.as_ref().is_none_or(|cur| trace.is_better_than(cur)) {
+                    best = Some(trace.clone());
                 }
                 removed_any |= *origin != root;
                 return false;
             }
             true
         });
-        let Some(steps) = best_steps else {
+        let Some(trace) = best else {
             return newly_widened;
         };
-        self.origins.insert(root, steps);
+        origins.insert(root, trace);
         newly_widened || removed_any || !had_root
     }
 
@@ -288,6 +295,10 @@ impl SymTaintSet {
 
     /// Unions `other` into `self`. Returns `true` strictly when the abstract set grows.
     fn union_from(&mut self, other: &Self, depth_exceeded: &mut bool) -> bool {
+        if Arc::ptr_eq(&self.origins, &other.origins) && self.widened_params == other.widened_params
+        {
+            return false;
+        }
         let mut changed = false;
         let new_widened = other.widened_params & !self.widened_params;
         if new_widened != 0 {
@@ -297,7 +308,7 @@ impl SymTaintSet {
                 }
             }
         }
-        for (origin, steps) in &other.origins {
+        for (origin, trace) in other.origins.iter() {
             let norm_origin = match origin {
                 SymOrigin::Param { param_idx, .. } if self.is_param_widened(*param_idx) => {
                     SymOrigin::Param {
@@ -307,13 +318,13 @@ impl SymTaintSet {
                 }
                 _ => origin.clone(),
             };
-            match self.origins.get_mut(&norm_origin) {
+            match self.origins.get(&norm_origin) {
                 None => {
-                    changed |= self.insert_uncovered(norm_origin, steps);
+                    changed |= self.insert_uncovered(norm_origin, trace);
                 }
                 Some(existing) => {
-                    if is_better_trace(steps, existing) {
-                        *existing = steps.clone();
+                    if trace.is_better_than(existing) {
+                        Arc::make_mut(&mut self.origins).insert(norm_origin, trace.clone());
                     }
                 }
             }
@@ -330,21 +341,7 @@ impl SymTaintSet {
         max_hops: usize,
         trace_truncated: &mut bool,
     ) -> Self {
-        if self.is_empty() {
-            return Self::empty();
-        }
-        let mut origins =
-            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
-        for (origin, steps) in &self.origins {
-            origins.insert(
-                origin.clone(),
-                append_trace_step(steps, step, max_hops, trace_truncated),
-            );
-        }
-        Self {
-            origins,
-            widened_params: self.widened_params,
-        }
+        self.with_steps(std::slice::from_ref(step), max_hops, trace_truncated)
     }
 
     fn with_steps(
@@ -356,24 +353,21 @@ impl SymTaintSet {
         if self.is_empty() {
             return Self::empty();
         }
-        let mut origins =
-            FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
-        for (origin, steps) in &self.origins {
-            let mut next = steps.clone();
-            for st in extra {
-                next = append_trace_step(&next, st, max_hops, trace_truncated);
-            }
-            origins.insert(origin.clone(), next);
-        }
+        let origins = self.origins.iter().map(|(origin, trace)| {
+            let trace = extra.iter().fold(trace.clone(), |trace, step| {
+                trace.with_step(step, max_hops, trace_truncated)
+            });
+            (origin.clone(), trace)
+        });
         Self {
-            origins,
+            origins: Arc::new(origins.collect()),
             widened_params: self.widened_params,
         }
     }
 
     /// Adds an origin this set does not hold yet, unless a repeating path already describes it.
     /// A new repeating path replaces the paths it describes.
-    fn insert_uncovered(&mut self, origin: SymOrigin, steps: &[TaintTraceStep]) -> bool {
+    fn insert_uncovered(&mut self, origin: SymOrigin, trace: &Trace) -> bool {
         if let SymOrigin::Param { param_idx, offsets } = &origin {
             let same_param = |o: &SymOrigin| match o {
                 SymOrigin::Param {
@@ -390,12 +384,12 @@ impl SymTaintSet {
                 return false;
             }
             if has_repeat(offsets) {
-                self.origins.retain(|o, _| {
+                Arc::make_mut(&mut self.origins).retain(|o, _| {
                     same_param(o).is_none_or(|specific| !covers(offsets, &specific))
                 });
             }
         }
-        self.origins.insert(origin, steps.to_vec());
+        Arc::make_mut(&mut self.origins).insert(origin, trace.clone());
         true
     }
 
@@ -428,17 +422,13 @@ impl SymTaintSet {
             .collect();
         let mut walks: Vec<_> = widened.iter_mut().map(|(_, p, to)| (*p, to)).collect();
         join_walks(&mut walks);
+        if widened.is_empty() {
+            return;
+        }
+        let origins = Arc::make_mut(&mut self.origins);
         for (from, param_idx, offsets) in widened {
-            let to = SymOrigin::Param { param_idx, offsets };
-            if let Some(steps) = self.origins.remove(&from) {
-                self.origins
-                    .entry(to)
-                    .and_modify(|cur| {
-                        if is_better_trace(&steps, cur) {
-                            cur.clone_from(&steps);
-                        }
-                    })
-                    .or_insert(steps);
+            if let Some(trace) = origins.remove(&from) {
+                insert_best(origins, SymOrigin::Param { param_idx, offsets }, trace);
             }
         }
     }
@@ -451,9 +441,9 @@ impl SymTaintSet {
         max_depth: usize,
         depth_exceeded: &mut bool,
     ) -> Self {
-        let mut origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>> =
+        let mut origins =
             FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
-        for (origin, steps) in &self.origins {
+        for (origin, trace) in self.origins.iter() {
             let projected = match origin {
                 SymOrigin::Param { param_idx, offsets } => {
                     let next = if self.is_param_widened(*param_idx) {
@@ -477,71 +467,30 @@ impl SymTaintSet {
                 }
                 SymOrigin::Source { .. } => origin.clone(),
             };
-            match origins.get_mut(&projected) {
-                None => {
-                    origins.insert(projected, steps.clone());
-                }
-                Some(existing) => {
-                    if is_better_trace(steps, existing) {
-                        *existing = steps.clone();
-                    }
-                }
-            }
+            insert_best(&mut origins, projected, trace.clone());
         }
         Self {
-            origins,
+            origins: Arc::new(origins),
             widened_params: self.widened_params,
         }
     }
 }
 
-/// Shorter first. Among traces of one length, file ids decide only between steps that read the
-/// same: watch numbers a file by when it first saw it, and its traces must match a cold scan's.
-fn is_better_trace(candidate: &[TaintTraceStep], existing: &[TaintTraceStep]) -> bool {
-    fn text(step: &TaintTraceStep) -> (TraceStepKind, ByteSpan, &str) {
-        (step.kind, step.span, &step.message)
+/// Adds an origin, keeping the better trace if it is already there.
+fn insert_best(origins: &mut FxHashMap<SymOrigin, Trace>, origin: SymOrigin, trace: Trace) {
+    match origins.entry(origin) {
+        Entry::Vacant(v) => {
+            v.insert(trace);
+        }
+        Entry::Occupied(mut o) => {
+            if trace.is_better_than(o.get()) {
+                o.insert(trace);
+            }
+        }
     }
-    candidate
-        .len()
-        .cmp(&existing.len())
-        .then_with(|| candidate.iter().map(text).cmp(existing.iter().map(text)))
-        .then_with(|| candidate.cmp(existing))
-        .is_lt()
 }
 
-fn append_trace_step(
-    base: &[TaintTraceStep],
-    step: &TaintTraceStep,
-    max_hops: usize,
-    truncated: &mut bool,
-) -> Vec<TaintTraceStep> {
-    if let Some(last) = base.last()
-        && last.kind == step.kind
-        && last.file == step.file
-        && last.span == step.span
-    {
-        return base.to_vec();
-    }
-    let mut out = base.to_vec();
-    if max_hops == 0 {
-        *truncated = true;
-        return out;
-    }
-    // Reserve one slot for the eventual sink step when adding non-sink hops.
-    let limit = if step.kind == TraceStepKind::Sink {
-        max_hops
-    } else {
-        max_hops.saturating_sub(1).max(1)
-    };
-    if out.len() < limit {
-        out.push(step.clone());
-    } else {
-        *truncated = true;
-    }
-    out
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 enum SymShape {
     #[default]
     Bot,
@@ -3230,7 +3179,7 @@ fn analyze_function_summary(
             span: cfg.origin.range,
             message: format!("parameter #{idx}"),
         };
-        let mut set = SymTaintSet::single(origin, vec![step]);
+        let mut set = SymTaintSet::single(origin, Trace::new(step));
         for source in specs.param_sources.get(&idx).into_iter().flatten() {
             let step = TaintTraceStep {
                 kind: TraceStepKind::Source,
@@ -3242,7 +3191,7 @@ fn analyze_function_summary(
                 file: source.file,
                 span: source.span,
             };
-            set.insert_uncovered(origin, &[step]);
+            set.insert_uncovered(origin, &Trace::new(step));
         }
         entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
     }
@@ -3431,10 +3380,7 @@ fn analyze_function_summary(
         for (dst_off, taint_set) in paths {
             // Sort FxHashMap origins deterministically before interning canonical source IDs
             // so Early Cutoff #2 and FunctionSummary equality remain order-independent (ADR 0005).
-            let mut ordered_origins: Vec<(SymOrigin, Vec<TaintTraceStep>)> =
-                taint_set.origins.into_iter().collect();
-            ordered_origins.sort_by(|a, b| a.0.cmp(&b.0));
-            for (origin, steps) in ordered_origins {
+            for (origin, trace) in taint_set.into_ordered() {
                 match origin {
                     SymOrigin::Param { param_idx, offsets } => {
                         let ap = AccessPath::new(param_idx, offsets);
@@ -3446,7 +3392,7 @@ fn analyze_function_summary(
                         local_td
                             .param_ret_traces
                             .entry((dst_off.clone(), ap))
-                            .or_insert(steps);
+                            .or_insert_with(|| trace.to_vec());
                     }
                     SymOrigin::Source { file, span } => {
                         let snip = snippet_from_texts(file_texts, file, span);
@@ -3457,7 +3403,7 @@ fn analyze_function_summary(
                         local_td
                             .internal_src_ret_traces
                             .entry((dst_off.clone(), sid))
-                            .or_insert(steps);
+                            .or_insert_with(|| trace.to_vec());
                     }
                 }
             }
@@ -3643,7 +3589,7 @@ impl<'a> InterprocTransferCtx<'a> {
             span: source_span,
             message: self.snippet(source_file, source_span),
         };
-        SymShape::from_set(SymTaintSet::single(origin, vec![step]))
+        SymShape::from_set(SymTaintSet::single(origin, Trace::new(step)))
     }
 
     /// Notes a write of the whole value behind `base`, such as a callee filling a buffer the
@@ -3680,10 +3626,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     continue;
                 }
                 let mut_path = AccessPath::new(pidx as u32, dst_off);
-                let mut ordered_origins: Vec<(SymOrigin, Vec<TaintTraceStep>)> =
-                    taint_set.origins.into_iter().collect();
-                ordered_origins.sort_by(|a, b| a.0.cmp(&b.0));
-                for (origin, steps) in ordered_origins {
+                for (origin, trace) in taint_set.into_ordered() {
                     match origin {
                         SymOrigin::Param { param_idx, offsets } => {
                             // Ignore self-referential inherited field reads like `param0.f` -> `param0.f`.
@@ -3706,7 +3649,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.local_td
                                 .internal_src_mut_traces
                                 .entry((mut_path.clone(), sid))
-                                .or_insert(steps);
+                                .or_insert_with(|| trace.to_vec());
                         }
                     }
                 }
@@ -3805,9 +3748,14 @@ impl<'a> InterprocTransferCtx<'a> {
             message: sink_snip,
         };
 
-        for (origin, steps) in &taint.origins {
-            let full_trace =
-                append_trace_step(steps, &sink_step, self.max_trace_hops, self.trace_truncated);
+        for (origin, trace) in taint.origins.iter() {
+            let mut full_trace = trace.to_vec_with_room(1);
+            push_trace_step(
+                &mut full_trace,
+                &sink_step,
+                self.max_trace_hops,
+                self.trace_truncated,
+            );
             match origin {
                 SymOrigin::Source { file, span } => {
                     insert_shortest_interproc_finding(
@@ -4192,8 +4140,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                                     message: ssnip.clone(),
                                                 }]
                                             });
-                                        steps = append_trace_step(
-                                            &steps,
+                                        push_trace_step(
+                                            &mut steps,
                                             &call_step,
                                             self.max_trace_hops,
                                             self.trace_truncated,
@@ -4202,8 +4150,10 @@ impl<'a> InterprocTransferCtx<'a> {
                                             file: sfile,
                                             span: sspan,
                                         };
-                                        let sshape =
-                                            SymShape::from_set(SymTaintSet::single(origin, steps));
+                                        let sshape = SymShape::from_set(SymTaintSet::single(
+                                            origin,
+                                            Trace::from_steps(steps),
+                                        ));
                                         if dst_off.is_empty() {
                                             target_ret.join(
                                                 &sshape,
@@ -4254,18 +4204,13 @@ impl<'a> InterprocTransferCtx<'a> {
                                     .and_then(|td| {
                                         td.param_sink_traces.get(&(ap.clone(), *sink_fid, *sink_id))
                                     })
-                                    .cloned()
-                                    .unwrap_or_default();
-                                for (origin, caller_steps) in read.origins {
-                                    let mut stitched = append_trace_step(
-                                        &caller_steps,
-                                        &call_step,
-                                        self.max_trace_hops,
-                                        self.trace_truncated,
-                                    );
-                                    for st in &callee_steps {
-                                        stitched = append_trace_step(
-                                            &stitched,
+                                    .map_or(&[][..], Vec::as_slice);
+                                for (origin, caller_trace) in read.origins.iter() {
+                                    let mut stitched =
+                                        caller_trace.to_vec_with_room(1 + callee_steps.len());
+                                    for st in std::iter::once(&call_step).chain(callee_steps) {
+                                        push_trace_step(
+                                            &mut stitched,
                                             st,
                                             self.max_trace_hops,
                                             self.trace_truncated,
@@ -4277,8 +4222,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                                 self.findings,
                                                 InterprocFinding {
                                                     rule_id: self.rule_id,
-                                                    source_file: file,
-                                                    source_span: span,
+                                                    source_file: *file,
+                                                    source_span: *span,
                                                     sink_file,
                                                     sink_span,
                                                     trace: stitched,
@@ -4286,7 +4231,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                             );
                                         }
                                         SymOrigin::Param { param_idx, offsets } => {
-                                            let caller_ap = AccessPath::new(param_idx, offsets);
+                                            let caller_ap =
+                                                AccessPath::new(*param_idx, offsets.clone());
                                             let key = (caller_ap, *sink_fid, *sink_id);
                                             self.summary.param_to_sink.insert(key.clone());
                                             match self.local_td.param_sink_traces.entry(key) {
@@ -4406,8 +4352,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                                 message: ssnip.clone(),
                                             }]
                                         });
-                                    steps = append_trace_step(
-                                        &steps,
+                                    push_trace_step(
+                                        &mut steps,
                                         &call_step,
                                         self.max_trace_hops,
                                         self.trace_truncated,
@@ -4417,7 +4363,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                             file: sfile,
                                             span: sspan,
                                         },
-                                        steps,
+                                        Trace::from_steps(steps),
                                     ));
                                     if is_ctor_self {
                                         let mut cur = target_ret.read_shape(
