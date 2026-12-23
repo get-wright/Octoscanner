@@ -8,7 +8,9 @@
 //! All results are precision-tier gaps: they never change a finding or the default exit code.
 
 use crate::bind::BoundTaintSpecs;
-use crate::call::{Binding, Input, filled_first_argument, filled_receiver};
+use crate::call::{
+    Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument, filled_receiver,
+};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use crate::solver::TaintLimits;
@@ -652,6 +654,14 @@ impl Function<'_> {
         self.escape(instr, base, origins);
     }
 
+    /// Writes a value with `origins` to `buffer`.
+    fn fill(&mut self, instr: &IlInstr, buffer: &WrittenBuffer, origins: Origins, env: &mut Env) {
+        if buffer.replaced && buffer.lval.offsets.is_empty() {
+            env.remove(&buffer.lval.base);
+        }
+        self.store(instr, buffer.lval.base, origins, env);
+    }
+
     fn record_write(&mut self, base: VarBase, origins: Origins) {
         let params = &self.cfg.params;
         if let VarBase::Local(symbol) = base
@@ -716,9 +726,8 @@ impl Function<'_> {
                 let result = if sanitized {
                     0
                 } else if source != 0 {
-                    let outs = model.map_or(&[][..], |m| m.source_out_args.select(&call.args));
-                    for lval in outs.iter().filter_map(extract_buffer_lval) {
-                        self.store(instr, lval.base, SOURCE, env);
+                    for buffer in model.iter().flat_map(|&m| filled_by_source(m, call)) {
+                        self.fill(instr, &buffer, SOURCE, env);
                     }
                     SOURCE
                 } else {
@@ -823,9 +832,9 @@ impl Function<'_> {
                         if let Some(lval) = model.and_then(|m| filled_receiver(m, call)) {
                             self.store(instr, lval.base, passed, env);
                         }
-                        if let Some(lval) = model.and_then(|m| filled_first_argument(m, call)) {
+                        if let Some(buffer) = model.and_then(|m| filled_first_argument(m, call)) {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
-                            self.store(instr, lval.base, rest, env);
+                            self.fill(instr, &buffer, rest, env);
                         }
                         if model.is_some_and(|m| !m.return_propagates) {
                             0

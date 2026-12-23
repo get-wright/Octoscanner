@@ -2344,3 +2344,43 @@ fn an_edited_header_analyzed_through_its_includer_matches_cold_scan() {
         &[],
     );
 }
+
+/// Edits of how a helper writes to its buffer, which change what a caller in another file sees.
+#[test]
+fn an_edited_buffer_write_matches_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let helper =
+        |write: &str| format!("char *cat(char *s, char *t) {{\n    {write};\n    return s;\n}}\n");
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("cat.c", helper("strcpy(s, t)").as_str()),
+        (
+            "main.c",
+            "char *cat(char *s, char *t);\nvoid f(void) {\n    char *p = cat(src(), \"/n\");\n    sink(p);\n    mystery(p);\n}\n",
+        ),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert!(engine.last_result().report.findings.is_empty());
+
+    for (write, findings) in [
+        ("strcpy(s + 3, t)", 1),
+        ("strcpy(s, t)", 0),
+        ("memcpy(s, t, 3)", 1),
+        ("strcpy(s, \"x\")", 0),
+    ] {
+        adapter.write("cat.c", helper(write));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{write}");
+        assert_matches_cold(
+            write,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}

@@ -2058,7 +2058,14 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 if let Some(&inner) = kids.first() {
                     let op = self.ast.op_text(id).trim();
                     if op == "&" || op == "*" {
-                        return self.lower_expr(inner);
+                        let mut rv = self.lower_expr(inner);
+                        // `*p` reads through `p`, unlike `p`; the place is what tells them apart.
+                        if op == "*"
+                            && let RvalKind::Var(lv) = &mut rv.kind
+                        {
+                            lv.origin_ast = Some(id);
+                        }
+                        return rv;
                     }
                     let rv = self.lower_expr(inner);
                     return Rval::new(Some(id), origin, RvalKind::Unary(Box::new(rv)));

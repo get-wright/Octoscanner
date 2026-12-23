@@ -2010,3 +2010,117 @@ int main(int argc, char **argv) {
         assert_eq!(out.findings(), lines(file, &sinks), "{language}");
     }
 }
+
+/// Runs `write` on a tainted `s`, once inside one function and once in a helper that hands `s`
+/// back, and returns whether `s` is still tainted afterwards in each. The lost-taint pass has to
+/// agree with the findings.
+fn still_tainted_after(language: &str, write: &str) -> [bool; 2] {
+    let file = if language == "c" { "a.c" } else { "a.cpp" };
+    let code = format!(
+        "char *change(char *s, char *t, int n) {{ {write} return s; }}
+void within(char *t, int n) {{ char *s = src(); {write} USE_1(s); }}
+void across(char *t) {{ char *s = change(src(), t, 4); USE_2(s); }}
+void elsewhere(void) {{ sink(1); }}
+"
+    );
+    let rules = taint_rule(language, &["src()"], &["clean(...)"], false);
+    let sinks = code.replace("USE_1", "sink").replace("USE_2", "sink");
+    let found = scan(&rules, &[(file, &sinks)], &[]).findings();
+    let found = [2, 3].map(|line| found.contains(&(file.to_string(), line)));
+
+    let files = [(file, code.as_str())];
+    let lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+    let lost =
+        ["USE_1(s)", "USE_2(s)"].map(|call| lost.contains(&(file.to_string(), call.to_string())));
+    assert_eq!(lost, found, "lost taint in {language}: {write}");
+    found
+}
+
+#[test]
+fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
+    for language in ["c", "cpp"] {
+        for write in [
+            // Past the start, whatever the function.
+            "strcpy(s + 3, t);",
+            "stpcpy(s + strlen(s), t);",
+            "sprintf(s + 3, \"%s\", t);",
+            "snprintf(s + 3, n, \"%s\", t);",
+            "strcpy((char *)(s + n), \"x\");",
+            "strcpy(&s[3], t);",
+            "memcpy(s + 3, t, 4);",
+            "memmove(s + 3, t, n);",
+            // From the start, without replacing what comes after.
+            "memcpy(s, t, 4);",
+            "memmove(s, t, n);",
+            "strncpy(s, t, n);",
+            "stpncpy(s, t, n);",
+            "strcat(s, t);",
+            "strncat(s, t, n);",
+            // One of the strings a pointer to pointers leads to.
+            "strcpy(*(char **)s, t);",
+            "strcpy(*(char **)s, \"x\");",
+            "strcpy(**(char ***)s, t);",
+            // Only one of the two is written.
+            "strcpy(n ? s : t, t);",
+        ] {
+            let kept = still_tainted_after(language, write);
+            assert_eq!(kept, [true, true], "{language}: {write}");
+        }
+    }
+}
+
+#[test]
+fn a_write_of_the_whole_buffer_removes_its_taint() {
+    for language in ["c", "cpp"] {
+        for write in [
+            "strcpy(s, t);",
+            "strcpy(s, \"x\");",
+            "strcpy((char *)s, t);",
+            "stpcpy(s, t);",
+            "sprintf(s, \"%d\", 1);",
+            "snprintf(s, n, \"%s\", t);",
+            "strcpy(s, t); strcpy(s + 1, t);",
+            "s = t;",
+            "s = clean(s);",
+        ] {
+            let kept = still_tainted_after(language, write);
+            assert_eq!(kept, [false, false], "{language}: {write}");
+        }
+    }
+}
+
+/// A function that fills a buffer with a rule's source works like one that copies into it.
+#[test]
+fn a_source_read_into_part_of_a_buffer_keeps_the_taint_of_the_rest() {
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        let rules = taint_rule(
+            language,
+            &["src()", "fgets(...)", "recv(...)", "scanf(...)"],
+            &[],
+            false,
+        );
+        for (read, sources) in [
+            ("fgets(s + 3, 9, stdin);", 2),
+            ("recv(0, s + 3, 9, 0);", 2),
+            ("recv(0, s, 9, 0);", 2),
+            ("scanf(\"%s\", s + 3);", 2),
+            ("fgets(s, 9, stdin);", 1),
+            ("scanf(\"%s\", s);", 1),
+        ] {
+            let code = format!(
+                "char *change(char *s) {{ {read} return s; }}
+void within(void) {{ char *s = src(); {read} sink(s); }}
+void across(void) {{ char *s = change(src()); sink(s); }}
+"
+            );
+            let out = scan(&rules, &[(file, &code)], &[]);
+            // One finding per sink, whose trace names every source that reaches it.
+            for finding in out.report["findings"].as_array().unwrap() {
+                let trace = finding["trace"].as_array().unwrap();
+                let count = trace.iter().filter(|step| step["kind"] == "source").count();
+                assert_eq!(count, sources, "{language}: {read}");
+            }
+            assert_eq!(out.findings(), lines(file, &[2, 3]), "{language}: {read}");
+        }
+    }
+}

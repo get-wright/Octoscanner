@@ -90,6 +90,8 @@ pub enum LvalOffset {
 pub struct Lval {
     pub base: VarBase,
     pub offsets: Vec<LvalOffset>,
+    /// In C and C++ this differs from the origin of the [`Rval`] reading the place exactly when
+    /// the read is a dereference, which is lowered to the variable it goes through.
     pub origin_ast: Option<AstNodeId>,
     pub origin: OriginSpan,
 }

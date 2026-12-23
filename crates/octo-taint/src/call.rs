@@ -100,9 +100,53 @@ pub(crate) fn filled_receiver(model: LibraryCallModel, call: &CallInstr) -> Opti
         .filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
 }
 
+/// A buffer a modeled function writes to.
+pub(crate) struct WrittenBuffer {
+    pub(crate) lval: Lval,
+    /// Whether nothing of the value it held is left. Otherwise the write adds to its taint.
+    pub(crate) replaced: bool,
+}
+
+impl WrittenBuffer {
+    fn new(model: LibraryCallModel, arg: &Rval) -> Option<Self> {
+        let lval =
+            extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
+        Some(Self {
+            lval,
+            replaced: model.replaces_buffer && names_whole(arg),
+        })
+    }
+}
+
+/// Whether a write to the start of what `arg` points to is a write to the start of its variable or
+/// field. `buf` and `&buf` are; `buf + n` is somewhere in it, and `*p` is one of the things `p`
+/// leads to. A dereference is lowered to the variable it goes through, so it shows only in where
+/// the value and the place come from.
+fn names_whole(arg: &Rval) -> bool {
+    match &arg.kind {
+        RvalKind::Var(lval) => lval.origin_ast == arg.origin_ast,
+        RvalKind::Unary(inner) => names_whole(inner),
+        _ => false,
+    }
+}
+
 /// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`).
-pub(crate) fn filled_first_argument(model: LibraryCallModel, call: &CallInstr) -> Option<Lval> {
+pub(crate) fn filled_first_argument(
+    model: LibraryCallModel,
+    call: &CallInstr,
+) -> Option<WrittenBuffer> {
     (model.mutates_arg0_from_rest && call.args.len() >= 2)
-        .then(|| extract_buffer_lval(&call.args[0]))?
-        .filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
+        .then(|| WrittenBuffer::new(model, &call.args[0]))?
+}
+
+/// The buffers a modeled function fills when it is a taint source (`fgets(buf, n, f)`).
+pub(crate) fn filled_by_source(
+    model: LibraryCallModel,
+    call: &CallInstr,
+) -> impl Iterator<Item = WrittenBuffer> {
+    model
+        .source_out_args
+        .select(&call.args)
+        .iter()
+        .filter_map(move |arg| WrittenBuffer::new(model, arg))
 }

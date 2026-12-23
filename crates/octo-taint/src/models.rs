@@ -35,8 +35,10 @@ pub struct LibraryCallModel {
     pub mutates_receiver: bool,
     /// Whether taint from arguments `1..` mutates argument `0` (e.g., C `strcpy(dst, src)`).
     pub mutates_arg0_from_rest: bool,
-    /// Whether `mutates_arg0_from_rest` appends/joins into existing `arg[0]` taint instead of overwriting.
-    pub appends_arg0: bool,
+    /// Whether a write to the start of a buffer (argument `0` or a source out-parameter) replaces
+    /// the value it holds. If not, the call changes part of the value or adds to it, and the
+    /// taint it had stays.
+    pub replaces_buffer: bool,
     /// Whether receiver/argument taint propagates to the return value.
     pub return_propagates: bool,
     /// Buffer out-parameter(s) populated when this call matches a rule taint source.
@@ -76,7 +78,7 @@ impl LibraryModelCatalog {
                 LibraryCallModel {
                     mutates_receiver: true,
                     mutates_arg0_from_rest: false,
-                    appends_arg0: false,
+                    replaces_buffer: false,
                     return_propagates: false,
                     source_out_args: SourceOutArgs::None,
                 },
@@ -87,7 +89,7 @@ impl LibraryModelCatalog {
             LibraryCallModel {
                 mutates_receiver: true,
                 mutates_arg0_from_rest: false,
-                appends_arg0: false,
+                replaces_buffer: false,
                 return_propagates: true,
                 source_out_args: SourceOutArgs::None,
             },
@@ -101,55 +103,56 @@ impl LibraryModelCatalog {
     /// from arguments `1..` into the destination buffer at argument `0` as well as returning `dst`.
     /// Input functions like `fgets`, `recv`, `scanf`, and `fscanf` also populate buffer
     /// out-parameters when matched as rule taint sources.
+    ///
+    /// A function replaces the value of a buffer when it always leaves a complete one: it ends the
+    /// string it writes, so nothing that was there can still be read as part of it. The others:
+    /// - `memcpy`, `memmove` and `recv` write as many bytes as they are told or receive, and what
+    ///   follows those bytes is still there.
+    /// - `strncpy` and `stpncpy` leave the terminator out when the source does not fit, and the
+    ///   string then runs on into the old bytes.
+    /// - `strcat` and `strncat` write after the old string.
+    ///
+    /// `fgets` and the `scanf` family leave the buffer alone when they fail; code that reads it
+    /// anyway is not modeled.
     pub fn default_c() -> Self {
         let mut catalog = Self::empty();
-        for name in [
-            "strcpy",
-            "strncpy",
-            "memcpy",
-            "memmove",
-            "sprintf",
-            "snprintf",
-            "vsprintf",
-            "vsnprintf",
-            "stpcpy",
-            "stpncpy",
+        for (name, replaces_buffer) in [
+            ("strcpy", true),
+            ("stpcpy", true),
+            ("sprintf", true),
+            ("snprintf", true),
+            ("vsprintf", true),
+            ("vsnprintf", true),
+            ("strncpy", false),
+            ("stpncpy", false),
+            ("memcpy", false),
+            ("memmove", false),
+            ("strcat", false),
+            ("strncat", false),
         ] {
             catalog.register(
                 name,
                 LibraryCallModel {
                     mutates_receiver: false,
                     mutates_arg0_from_rest: true,
-                    appends_arg0: false,
+                    replaces_buffer,
                     return_propagates: true,
                     source_out_args: SourceOutArgs::None,
                 },
             );
         }
-        for name in ["strcat", "strncat"] {
-            catalog.register(
-                name,
-                LibraryCallModel {
-                    mutates_receiver: false,
-                    mutates_arg0_from_rest: true,
-                    appends_arg0: true,
-                    return_propagates: true,
-                    source_out_args: SourceOutArgs::None,
-                },
-            );
-        }
-        for (name, source_out_args) in [
-            ("fgets", SourceOutArgs::Single(0)),
-            ("recv", SourceOutArgs::Single(1)),
-            ("scanf", SourceOutArgs::From(1)),
-            ("fscanf", SourceOutArgs::From(2)),
+        for (name, source_out_args, replaces_buffer) in [
+            ("fgets", SourceOutArgs::Single(0), true),
+            ("recv", SourceOutArgs::Single(1), false),
+            ("scanf", SourceOutArgs::From(1), true),
+            ("fscanf", SourceOutArgs::From(2), true),
         ] {
             catalog.register(
                 name,
                 LibraryCallModel {
                     mutates_receiver: false,
                     mutates_arg0_from_rest: false,
-                    appends_arg0: false,
+                    replaces_buffer,
                     return_propagates: true,
                     source_out_args,
                 },

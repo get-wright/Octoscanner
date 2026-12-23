@@ -7,7 +7,10 @@
 //! so whitespace/body-span shifts never invalidate downstream callers (ADR 0005).
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
-use crate::call::{Binding, Input, filled_first_argument, filled_receiver, passed_lval};
+use crate::call::{
+    Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument, filled_receiver,
+    passed_lval,
+};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
@@ -19,8 +22,8 @@ use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
     FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey,
-    LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator, TraceStepKind,
-    VarBase,
+    Lval, LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator,
+    TraceStepKind, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
@@ -3623,8 +3626,25 @@ impl<'a> InterprocTransferCtx<'a> {
         SymShape::from_set(SymTaintSet::single(origin, Trace::new(step)))
     }
 
-    /// Notes a write of the whole value behind `base`, such as a callee filling a buffer the
-    /// caller passed in, so it propagates when `base` is a parameter.
+    /// Writes `val` to `buffer`, which keeps the taint it has unless the write replaces it.
+    fn fill_buffer(&mut self, buffer: &WrittenBuffer, mut val: SymShape, env: &mut SymEnv) {
+        let Lval { base, offsets, .. } = &buffer.lval;
+        if !val.is_empty() {
+            self.note_write_through(*base, offsets);
+        } else if !buffer.replaced {
+            return;
+        }
+        let entry = env.entry(*base).or_insert_with(SymShape::bot);
+        if !buffer.replaced {
+            let mut kept = entry.read_shape(offsets, self.max_shape_depth, self.depth_exceeded);
+            kept.join(&val, self.max_shape_depth, self.depth_exceeded);
+            val = kept;
+        }
+        entry.write(offsets, val, self.max_shape_depth, self.depth_exceeded);
+    }
+
+    /// Notes a write to the value behind `base`, such as a callee filling a buffer the caller
+    /// passed in, so it propagates when `base` is a parameter.
     fn note_write_through(&mut self, base: VarBase, offsets: &[LvalOffset]) {
         if offsets.is_empty() {
             self.written_through.insert(base);
@@ -4088,19 +4108,8 @@ impl<'a> InterprocTransferCtx<'a> {
                         CallTarget::Dynamic(_) => None,
                     };
                     if let Some(m) = call_model {
-                        for arg in m.source_out_args.select(args) {
-                            if let Some(buf_lval) = crate::models::extract_buffer_lval(arg)
-                                && !matches!(buf_lval.base, VarBase::Temp(_))
-                            {
-                                self.note_write_through(buf_lval.base, &buf_lval.offsets);
-                                let entry = env.entry(buf_lval.base).or_insert_with(SymShape::bot);
-                                entry.write(
-                                    &buf_lval.offsets,
-                                    out.clone(),
-                                    self.max_shape_depth,
-                                    self.depth_exceeded,
-                                );
-                            }
+                        for buffer in filled_by_source(m, call) {
+                            self.fill_buffer(&buffer, out.clone(), env);
                         }
                     }
                     if let Some(d) = dst {
@@ -4574,37 +4583,12 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                if let Some(dst_lval) = call_model.and_then(|m| filled_first_argument(m, call)) {
+                if let Some(buffer) = call_model.and_then(|m| filled_first_argument(m, call)) {
                     let mut src_shape = SymShape::bot();
                     for ash in &arg_shapes[1..] {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
                     }
-                    if !src_shape.is_empty() {
-                        self.note_write_through(dst_lval.base, &dst_lval.offsets);
-                        let appends = call_model.is_some_and(|m| m.appends_arg0);
-                        let entry = env.entry(dst_lval.base).or_insert_with(SymShape::bot);
-                        if appends {
-                            let mut combined = entry.read_shape(
-                                &dst_lval.offsets,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                            combined.join(&src_shape, self.max_shape_depth, self.depth_exceeded);
-                            entry.write(
-                                &dst_lval.offsets,
-                                combined,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                        } else {
-                            entry.write(
-                                &dst_lval.offsets,
-                                src_shape,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                        }
-                    }
+                    self.fill_buffer(&buffer, src_shape, env);
                 }
 
                 let ret_shape = if call_model.is_some_and(|m| !m.return_propagates) {
