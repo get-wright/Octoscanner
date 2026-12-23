@@ -6,6 +6,7 @@
 //! array subscripts, casts, address-of/dereference (`&x`, `*p`), and local
 //! direct/struct-field function-pointer bindings.
 
+use crate::c_lower::type_property_inputs;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
@@ -665,6 +666,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: self.indirect_call_targets,
             chain_bases: Default::default(),
+            whole_args: Default::default(),
             written_through: self.written_through,
             captured: Default::default(),
         }
@@ -1358,6 +1360,13 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 Rval::new(Some(id), origin, RvalKind::Literal)
             }
             AstNodeKind::UnaryOp => {
+                if let Some(inputs) = type_property_inputs(self.ast, id) {
+                    if inputs.is_empty() {
+                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                    }
+                    let inputs = inputs.iter().map(|&k| self.lower_expr(k)).collect();
+                    return Rval::new(Some(id), origin, RvalKind::Container(inputs));
+                }
                 let op = self.ast.op_text(id).to_string();
                 let kids = self.ast.child_ids(id).to_vec();
                 if op == "*"
@@ -1444,7 +1453,11 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             }
             AstNodeKind::Opaque(code) => {
                 self.record_incomplete(node.span, code);
-                let kids = self.ast.child_ids(id).to_vec();
+                let mut kids = self.ast.child_ids(id).to_vec();
+                // Only the type of its first operand selects the value of a `_Generic`.
+                if self.ast.node_text(id).starts_with("_Generic") && !kids.is_empty() {
+                    kids.remove(0);
+                }
                 let inputs: Vec<Rval> = kids.iter().map(|&k| self.lower_expr(k)).collect();
                 let tmp = self.fresh_temp();
                 let dst = Lval::temp(tmp, Some(id), origin);

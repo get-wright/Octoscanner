@@ -12,6 +12,8 @@
 //! - Templates (one generic callable summary per template definition)
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
+use crate::c_lower::type_property_inputs;
+use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
@@ -1909,10 +1911,22 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let kids = self.ast.child_ids(id).to_vec();
         let origin = self.ast.origin_span(id);
         if kids.len() < 2 {
-            return Rval::new(Some(id), origin, RvalKind::Literal);
+            // `x++` leaves the taint of `x` as it is.
+            return match kids.first() {
+                Some(&operand) => self.lower_expr(operand),
+                None => Rval::new(Some(id), origin, RvalKind::Literal),
+            };
         }
-        let rhs_rv = self.lower_expr(kids[1]);
+        let mut rhs_rv = self.lower_expr(kids[1]);
         if let Some(dst_lv) = self.lower_lval(kids[0]) {
+            if self.ast.node(id).kind == AstNodeKind::AugAssign {
+                let old = Rval::new(Some(kids[0]), dst_lv.origin, RvalKind::Var(dst_lv.clone()));
+                rhs_rv = Rval::new(
+                    Some(id),
+                    origin,
+                    RvalKind::Binary(Box::new(old), Box::new(rhs_rv)),
+                );
+            }
             self.written_through
                 .extend(crate::chain::written_through(self.ast, kids[0], &dst_lv));
             self.push_instr(
@@ -2054,6 +2068,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             AstNodeKind::Call => self.lower_call(id),
             AstNodeKind::Assign | AstNodeKind::AugAssign => self.lower_assign_expr(id),
             AstNodeKind::UnaryOp => {
+                if let Some(inputs) = type_property_inputs(self.ast, id) {
+                    if inputs.is_empty() {
+                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                    }
+                    let inputs = inputs.iter().map(|&k| self.lower_expr(k)).collect();
+                    return Rval::new(Some(id), origin, RvalKind::Container(inputs));
+                }
                 let kids = self.ast.child_ids(id).to_vec();
                 if let Some(&inner) = kids.first() {
                     let op = self.ast.op_text(id).trim();
@@ -2146,6 +2167,20 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             return Rval::new(Some(call_id), origin, RvalKind::Literal);
         };
         let arg_nodes = &kids[1..];
+
+        // Operators spelled like calls, whose value is a property of the operand's type.
+        let is_type_property = match self.ast.node_text(callee_node).trim() {
+            "noexcept" => true,
+            // An object of a polymorphic class is asked for its type at run time.
+            "typeid" => arg_nodes.iter().all(|&a| {
+                self.infer_expr_type(a)
+                    .is_some_and(|ty| is_scalar_type(&ty))
+            }),
+            _ => false,
+        };
+        if is_type_property {
+            return Rval::new(Some(call_id), origin, RvalKind::Literal);
+        }
 
         let mut arg_rvals = Vec::with_capacity(arg_nodes.len());
         let mut arg_types = Vec::with_capacity(arg_nodes.len());
@@ -2404,6 +2439,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out,
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
+            whole_args: Default::default(),
             written_through: self.written_through,
             captured: Default::default(),
         };
@@ -2523,6 +2559,11 @@ pub(crate) fn normalize_cpp_type(raw: &str) -> String {
 
 pub(crate) fn strip_ptr(ty: &str) -> &str {
     ty.trim_end_matches('*').trim()
+}
+
+/// Whether `ty`, as [`normalize_cpp_type`] writes it, is a pointer or a built-in type.
+fn is_scalar_type(ty: &str) -> bool {
+    ty.ends_with('*') || ty.split_whitespace().all(is_builtin_type_word)
 }
 
 pub(crate) fn strip_template_args(name: &str) -> &str {
@@ -2840,7 +2881,7 @@ fn full_decl_type(base: &str, ast: &NormalizedAst, decl_id: AstNodeId) -> String
     out
 }
 
-fn is_fn_proto(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn is_fn_proto(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let n = ast.node(id);
     if n.kind == AstNodeKind::Container
         && n.detail == AstNodeDetail::Container(ContainerKind::DeclFn)

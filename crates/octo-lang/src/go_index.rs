@@ -12,6 +12,7 @@
 //! missing build metadata, inactive build-constraint files, external interfaces,
 //! polymorphic target budget overflow, and cgo (`import "C"` / `C.*`) calls.
 
+use crate::go_cfg::spelled_callee;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
@@ -1214,6 +1215,25 @@ fn extract_imports(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<GoImpo
     }
 }
 
+/// The path of each package `ast` imports, by the name it is used under.
+pub(crate) fn named_imports(ast: &NormalizedAst) -> FxHashMap<String, String> {
+    let mut imports = Vec::new();
+    for &id in ast.child_ids(ast.root) {
+        if ast.node(id).kind == AstNodeKind::Import {
+            extract_imports(ast, id, &mut imports);
+        }
+    }
+    let named = imports.into_iter().filter_map(|import| {
+        let name = match import.alias {
+            GoImportAlias::Named(name) => name,
+            GoImportAlias::Default => default_import_qualifier(&import.path),
+            GoImportAlias::Dot | GoImportAlias::Blank => return None,
+        };
+        Some((name, import.path))
+    });
+    named.collect()
+}
+
 fn unquote_go_string(s: &str) -> String {
     let t = s.trim();
     if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
@@ -1871,7 +1891,11 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                 .as_ref()
                 .is_some_and(|rv| !matches!(rv.kind, RvalKind::Literal));
             match callee {
-                CallTarget::Direct { name, .. } => {
+                CallTarget::Direct {
+                    name, origin_ast, ..
+                } => {
+                    let name =
+                        origin_ast.map_or_else(|| name.clone(), |id| spelled_callee(ast, id));
                     let (receiver_expr, member_name) = match name.rfind('.') {
                         Some(idx) => (
                             Some(name[..idx].to_string()),

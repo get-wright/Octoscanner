@@ -128,6 +128,7 @@ impl SlowLoop {
             indirect_call_targets: BTreeMap::new(),
             captured: BTreeMap::new(),
             chain_bases: Default::default(),
+            whole_args: Default::default(),
             written_through: Default::default(),
         };
         let model = ProgramModel {

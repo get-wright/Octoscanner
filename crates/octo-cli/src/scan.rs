@@ -1114,7 +1114,7 @@ pub fn run_scan_with_cfg_threshold(
     };
     let library_models = LibraryModelCatalog::default_python();
     let c_models = LibraryModelCatalog::default_c();
-    let default_library_models = LibraryModelCatalog::empty();
+    let go_models = LibraryModelCatalog::default_go();
     let probe_root = discovery.probe_root.clone();
     let explicit_python_roots = resolve_explicit_python_roots(&config.python_roots, &probe_root);
     let has_go_rules = compiled.active_languages().contains(&LanguageId::Go);
@@ -1842,7 +1842,7 @@ pub fn run_scan_with_cfg_threshold(
                 &two_pass_files,
                 &relower,
                 two_pass_threshold.max(1),
-                &default_library_models,
+                &go_models,
                 &mut interproc_acc,
             ) {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1862,7 +1862,7 @@ pub fn run_scan_with_cfg_threshold(
                 &program_model,
                 &entries,
                 &all_raw_specs,
-                &default_library_models,
+                &go_models,
                 LostTaint::FoundBySolve,
                 &mut interproc_acc,
             );

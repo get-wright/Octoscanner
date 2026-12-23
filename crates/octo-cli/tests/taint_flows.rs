@@ -1818,7 +1818,8 @@ void indirect(void (*fn)(int)) {
 ";
     for (language, file, code, sinks, indirect) in [
         ("go", "a.go", go, 7..18, "(*fn)(src())"),
-        ("cpp", "a.cpp", cpp, 4..13, "(*fn)(src())"),
+        // The last line, `noexcept(x)`, depends on the type of `x` and not on its value.
+        ("cpp", "a.cpp", cpp, 4..12, "(*fn)(src())"),
     ] {
         let files = [(file, code)];
         let out = scan(
@@ -2009,4 +2010,471 @@ int main(int argc, char **argv) {
         let out = scan(&rules, &[(file, code)], &[]);
         assert_eq!(out.findings(), lines(file, &sinks), "{language}");
     }
+}
+
+/// Runs `write` on a tainted `s`, once inside one function and once in a helper that hands `s`
+/// back, and returns whether `s` is still tainted afterwards in each. The lost-taint pass has to
+/// agree with the findings.
+fn still_tainted_after(language: &str, write: &str) -> [bool; 2] {
+    let file = if language == "c" { "a.c" } else { "a.cpp" };
+    let code = format!(
+        "char *change(char *s, char *t, int n) {{ {write} return s; }}
+void within(char *t, int n) {{ char *s = src(); {write} USE_1(s); }}
+void across(char *t) {{ char *s = change(src(), t, 4); USE_2(s); }}
+void elsewhere(void) {{ sink(1); }}
+"
+    );
+    let rules = taint_rule(language, &["src()"], &["clean(...)"], false);
+    let sinks = code.replace("USE_1", "sink").replace("USE_2", "sink");
+    let found = scan(&rules, &[(file, &sinks)], &[]).findings();
+    let found = [2, 3].map(|line| found.contains(&(file.to_string(), line)));
+
+    let files = [(file, code.as_str())];
+    let lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+    let lost =
+        ["USE_1(s)", "USE_2(s)"].map(|call| lost.contains(&(file.to_string(), call.to_string())));
+    assert_eq!(lost, found, "lost taint in {language}: {write}");
+    found
+}
+
+#[test]
+fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
+    for language in ["c", "cpp"] {
+        for write in [
+            // Past the start, whatever the function.
+            "strcpy(s + 3, t);",
+            "stpcpy(s + strlen(s), t);",
+            "sprintf(s + 3, \"%s\", t);",
+            "snprintf(s + 3, n, \"%s\", t);",
+            "strcpy((char *)(s + n), \"x\");",
+            "strcpy(&s[3], t);",
+            "memcpy(s + 3, t, 4);",
+            "memmove(s + 3, t, n);",
+            // From the start, without replacing what comes after.
+            "memcpy(s, t, 4);",
+            "memmove(s, t, n);",
+            "strncpy(s, t, n);",
+            "stpncpy(s, t, n);",
+            "strcat(s, t);",
+            "strncat(s, t, n);",
+            // One of the strings a pointer to pointers leads to.
+            "strcpy(*(char **)s, t);",
+            "strcpy(*(char **)s, \"x\");",
+            "strcpy(**(char ***)s, t);",
+            // Behind a cast there may be a larger object than the string that is written.
+            "strcpy((char *)s, t);",
+            "sprintf((char *)&s, \"x\");",
+            // Only one of the two is written.
+            "strcpy(n ? s : t, t);",
+        ] {
+            let kept = still_tainted_after(language, write);
+            assert_eq!(kept, [true, true], "{language}: {write}");
+        }
+    }
+}
+
+#[test]
+fn a_write_of_the_whole_buffer_removes_its_taint() {
+    for language in ["c", "cpp"] {
+        for write in [
+            "strcpy(s, t);",
+            "strcpy(s, \"x\");",
+            "stpcpy(s, t);",
+            "sprintf(s, \"%d\", 1);",
+            "snprintf(s, n, \"%s\", t);",
+            "strcpy(s, t); strcpy(s + 1, t);",
+            "s = t;",
+            "s = clean(s);",
+        ] {
+            let kept = still_tainted_after(language, write);
+            assert_eq!(kept, [false, false], "{language}: {write}");
+        }
+    }
+}
+
+/// Scans `code` twice, with `USE` as the sink and as an unresolved call, and returns the lines
+/// where the taint arrives. The lost-taint pass has to agree with the findings.
+fn lines_reached(language: &str, code: &str) -> BTreeSet<u64> {
+    let file = if language == "c" { "a.c" } else { "a.cpp" };
+    let rules = taint_rule(language, &["src()"], &[], false);
+    let found = scan(&rules, &[(file, &code.replace("USE", "sink"))], &[]).findings();
+    let found: BTreeSet<u64> = found.into_iter().map(|(_, line)| line).collect();
+
+    let code = format!("{code}void elsewhere(void) {{ sink(1); }}\n");
+    let out = scan(&rules, &[(file, &code)], &[REPORT]);
+    let gaps = out.report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    let starts = gaps
+        .iter()
+        .map(|d| d["start_byte"].as_u64().unwrap() as usize);
+    let lost: BTreeSet<u64> = starts
+        .filter(|&start| code[start..].starts_with("USE("))
+        .map(|start| code[..start].matches('\n').count() as u64 + 1)
+        .collect();
+    assert_eq!(lost, found, "lost taint in {language}: {code}");
+    found
+}
+
+#[test]
+fn a_write_through_a_moved_pointer_keeps_what_is_before_it() {
+    for language in ["c", "cpp"] {
+        for moves in [
+            "s += strlen(s);",
+            "s = s + n;",
+            "s = stpcpy(s, t);",
+            "s = strchr(s, 0);",
+            "while (*s) s++;",
+            "while (*s++) ; s--;",
+            "if (n) s += n;",
+            "char *end = s + n; s = end;",
+            "*s++ = '.';",
+            "advance(&s);",
+            "for (int i = 0; i < n; i++) { strcpy(s, \",\"); s++; }",
+        ] {
+            let code = format!(
+                "void put(char *s, char *t, int n) {{ strcpy(s, t); {moves} strcpy(s, \"x\"); }}
+void across(void) {{ char b[99]; put(b, src(), 3); USE(b); }}
+void within(char *t, int n) {{ char *s = src(); {moves} strcpy(s, \"x\"); USE(s - 3); }}
+"
+            );
+            let reached = lines_reached(language, &code);
+            assert_eq!(reached, BTreeSet::from([2, 3]), "{language}: {moves}");
+        }
+        // Places that other code can move.
+        let code = "\
+struct C { char *p; };
+char *g;
+void add(struct C *c, char *t, int n) { strcpy(c->p, t); c->p += n; strcpy(c->p, \"x\"); }
+void field(struct C c) { add(&c, src(), 3); USE(c.p - 3); }
+void global(int n) { g = src(); g += n; strcpy(g, \"x\"); USE(g - 3); }
+void moved_elsewhere(void) { g = src(); advance(); strcpy(g, \"x\"); USE(g - 3); }
+void next(char **a) { a = src(); strcpy(*a++, \"x\"); USE(*a); }
+void inside(void) { char *s = src(); char *e = s + 3; strcpy(e, \"x\"); USE(e - 3); }
+";
+        let reached = lines_reached(language, code);
+        assert_eq!(reached, BTreeSet::from([4, 5, 6, 7, 8]), "{language}");
+    }
+}
+
+/// A C++ function can move a pointer it is passed by reference.
+#[test]
+fn a_cpp_reference_can_move_a_pointer() {
+    let code = "\
+void append(char *&p, char *t) { strcpy(p, t); p += strlen(t); }
+void put(char *s, char *t) { append(s, t); strcpy(s, \"x\"); }
+void across(void) { char b[9]; put(b, src()); USE(b); }
+void elsewhere_defined(char *t) { char *s = src(); obj.append(s, t); strcpy(s, \"x\"); USE(s - 3); }
+void alias(void) { char *s = src(); char *&r = s; r += 3; strcpy(s, \"x\"); USE(s - 3); }
+void an_array_stays(char *t) { char b[9]; append(b, src()); strcpy(b, \"x\"); USE(b); }
+void constructed(char *t) { char *s = src(); Appender a(s, t); strcpy(s, \"x\"); USE(s - 3); }
+void braces(void) { char *s = src(); char *&r{s}; r += 3; strcpy(s, \"x\"); USE(s - 3); }
+void parens(void) { char *s = src(); char *&r(s); r += 3; strcpy(s, \"x\"); USE(s - 3); }
+void library(char *t) { char *s = src(); std::puts(s); strcpy(s, \"x\"); USE(s); }
+";
+    assert_eq!(
+        lines_reached("cpp", code),
+        BTreeSet::from([3, 4, 5, 7, 8, 9])
+    );
+}
+
+/// Buffers that stay where they are are still replaced.
+#[test]
+fn a_write_to_an_array_or_an_unchanged_pointer_replaces_the_value() {
+    let code = "\
+void array(void) { char b[9] = \"\"; strcpy(b, src()); strcpy(b, \"x\"); USE(b); }
+void listed(void) { char b[9] = {0}; strcpy(b, src()); strcpy(b, \"x\"); USE(b); }
+void allocated(void) { char *p = malloc(9); strcpy(p, src()); strcpy(p, \"x\"); USE(p); }
+void assigned(void) { char *p; p = (char *)malloc(9); strcpy(p, src()); strcpy(p, \"x\"); USE(p); }
+void other_moves(char *t) { char b[9]; strcpy(b, src()); t++; strcpy(b, \"x\"); USE(b); }
+";
+    // The lost-taint pass keeps what a function ever wrote to its caller's buffer.
+    let across = "\
+void put(char *s, char *t) { strcpy(s, t); strcpy(s, \"x\"); }
+void across(void) { char b[9]; put(b, src()); sink(b); }
+";
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        assert_eq!(lines_reached(language, code), BTreeSet::new(), "{language}");
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let found = scan(&rules, &[(file, across)], &[]).findings();
+        assert_eq!(found, BTreeSet::new(), "{language}");
+    }
+}
+
+/// `x += y` holds both values, and `x++` still holds that of `x`.
+#[test]
+fn a_compound_assignment_keeps_the_taint_of_its_target() {
+    let operators = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let mut code = String::from("struct S { int f; int a[4]; };\n");
+        for op in operators {
+            code += &format!("void a(int y) {{ int x = src(); x {op} y; sink(x); }}\n");
+            code += &format!("void b(int x) {{ x {op} src(); sink(x); }}\n");
+            code += &format!("void c(int y) {{ int x = src(); sink(x {op} y); }}\n");
+            code += &format!(
+                "void d(struct S *s, int y) {{ s->f = src(); s->f {op} y; sink(s->f); }}\n"
+            );
+            code +=
+                &format!("void e(int *a, int y) {{ a[1] = src(); a[2] {op} y; sink(a[1]); }}\n");
+        }
+        for step in ["x++", "++x", "x--", "--x"] {
+            code += &format!("void a(void) {{ int x = src(); {step}; sink(x); }}\n");
+            code += &format!("void b(void) {{ int x = src(); sink({step}); }}\n");
+            code += &format!("void c(void) {{ int x = src(); int y = {step}; sink(y); }}\n");
+        }
+        code += "void d(struct S *s) { s->f = src(); sink(s->f++); }\n";
+        code += "void e(void) { char *p = src(); int c = *p++; sink(c); }\n";
+        code += "void f(void) { char *p = src(); int c = (*p)++; sink(c); }\n";
+        let expected = code
+            .lines()
+            .zip(1..)
+            .filter(|(line, _)| line.contains("sink("));
+        let expected = expected
+            .map(|(_, number)| (file.to_string(), number))
+            .collect();
+        assert_eq!(
+            scan(&rules, &[(file, &code)], &[]).findings(),
+            expected,
+            "{language}"
+        );
+    }
+    let code = "void a(void) {\n    std::string s = src();\n    s += \"x\";\n    sink(s);\n}\n";
+    let out = scan(
+        &taint_rule("cpp", &["src()"], &[], false),
+        &[("a.cpp", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cpp", &[4]));
+}
+
+/// A function that fills a buffer with a rule's source works like one that copies into it.
+#[test]
+fn a_source_read_into_part_of_a_buffer_keeps_the_taint_of_the_rest() {
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        let rules = taint_rule(
+            language,
+            &["src()", "fgets(...)", "recv(...)", "scanf(...)"],
+            &[],
+            false,
+        );
+        for (read, sources) in [
+            ("fgets(s + 3, 9, stdin);", 2),
+            ("recv(0, s + 3, 9, 0);", 2),
+            ("recv(0, s, 9, 0);", 2),
+            ("scanf(\"%s\", s + 3);", 2),
+            ("fgets(s, 9, stdin);", 1),
+            // `%c` writes one character, and the format is not looked at.
+            ("scanf(\"%c\", s);", 2),
+        ] {
+            let code = format!(
+                "char *change(char *s) {{ {read} return s; }}
+void within(void) {{ char *s = src(); {read} sink(s); }}
+void across(void) {{ char *s = change(src()); sink(s); }}
+"
+            );
+            let out = scan(&rules, &[(file, &code)], &[]);
+            // One finding per sink, whose trace names every source that reaches it.
+            for finding in out.report["findings"].as_array().unwrap() {
+                let trace = finding["trace"].as_array().unwrap();
+                let count = trace.iter().filter(|step| step["kind"] == "source").count();
+                assert_eq!(count, sources, "{language}: {read}");
+            }
+            assert_eq!(out.findings(), lines(file, &[2, 3]), "{language}: {read}");
+        }
+    }
+}
+
+/// Whether `sink(value)` is a finding, with a tainted `x` and `p`, and when `value` is computed by
+/// a helper from the same parameters.
+fn tainted_value(language: &str, value: &str) -> [bool; 2] {
+    let file = if language == "c" { "a.c" } else { "a.cpp" };
+    let code = format!(
+        "struct S {{ int a; char b[4]; }};
+int pick(int x, int *p, int z) {{ return {value}; }}
+void within(int z) {{ int x = src(); int *p = src(); sink({value}); }}
+void across(int z) {{ sink(pick(src(), src(), z)); }}
+"
+    );
+    let rules = taint_rule(language, &["src()"], &[], false);
+    let found = scan(&rules, &[(file, &code)], &[]).findings();
+    [3, 4].map(|line| found.contains(&(file.to_string(), line)))
+}
+
+#[test]
+fn a_value_that_depends_only_on_a_type_is_not_tainted() {
+    let shared = [
+        "sizeof(x)",
+        "sizeof x",
+        "sizeof(*p)",
+        "sizeof(src())",
+        "z * sizeof(p[0])",
+        "sizeof(int[sizeof(x)])",
+        "alignof(x)",
+        "__alignof__(x)",
+    ];
+    let c = [
+        "_Alignof(x)",
+        "_Alignof(int[x])",
+        "_Generic(x, int: z, default: 0)",
+        "__builtin_types_compatible_p(typeof(x), int)",
+    ];
+    let cpp = [
+        "noexcept(x)",
+        "noexcept(src())",
+        "typeid(x)",
+        "typeid(p)",
+        "typeid(*p).name()",
+    ];
+    for (language, only) in [("c", &c[..]), ("cpp", &cpp[..])] {
+        for value in shared.iter().chain(only) {
+            let found = tainted_value(language, value);
+            assert_eq!(found, [false, false], "{language}: {value}");
+        }
+    }
+}
+
+#[test]
+fn a_value_that_depends_on_more_than_a_type_stays_tainted() {
+    let shared = [
+        "x",
+        "sizeof(x) + x",
+        "x * sizeof(int)",
+        "p[sizeof(z)]",
+        // The size of a variable-length array is computed from its bounds.
+        "sizeof(int[x])",
+        "sizeof(int[4][x])",
+    ];
+    let c = ["_Generic(z, int: x, default: 0)"];
+    // The type an object has at run time, which its declaration does not tell.
+    let cpp = ["typeid(*(Base *)p)"];
+    for (language, only) in [("c", &c[..]), ("cpp", &cpp[..])] {
+        for value in shared.iter().chain(only) {
+            let found = tainted_value(language, value);
+            assert_eq!(found, [true, true], "{language}: {value}");
+        }
+    }
+}
+
+/// An operand that is not evaluated runs no sink and calls nothing, and its parts stay separate
+/// from the tainted values next to it.
+#[test]
+fn rules_match_in_and_around_an_operand_that_is_not_evaluated() {
+    let focused = |sink: &str| {
+        format!(
+            "patterns:
+          - pattern: {sink}
+          - focus-metavariable: $X"
+        )
+    };
+    let plain = |pattern: &str| format!("pattern: {pattern}");
+    for (source, sink, line, found) in [
+        ("src()", plain("sink(...)"), "z = sizeof(sink(x));", false),
+        (
+            "src()",
+            plain("sink(...)"),
+            "sink(sizeof(mystery(x)));",
+            false,
+        ),
+        ("y", plain("sink(...)"), "sink(sizeof(y));", false),
+        ("sizeof($A)", plain("sink(...)"), "sink(sizeof(z));", true),
+        (
+            "src()",
+            focused("copy($A, $B, $X)"),
+            "copy(z, z, sizeof(x));",
+            false,
+        ),
+        (
+            "src()",
+            focused("copy($A, $B, $X)"),
+            "copy(z, z, x * sizeof(z));",
+            true,
+        ),
+        ("src()", focused("sizeof($X)"), "z = sizeof(x);", false),
+        ("src()", focused("sizeof($X)"), "z = x + sizeof(z);", false),
+    ] {
+        for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+            let rules = format!(
+                "rules:
+  - id: flow
+    languages: [{language}]
+    mode: taint
+    message: flow
+    severity: ERROR
+    pattern-sources:
+      - pattern: {source}
+    pattern-sinks:
+      - {sink}
+"
+            );
+            let code =
+                format!("int f(int z) {{\n    int x = src();\n    {line}\n    sink(0); }}\n");
+            let files = [(file, code.as_str())];
+            let out = scan(&rules, &files, &[REPORT]);
+            let expected = if found {
+                lines(file, &[3])
+            } else {
+                lines(file, &[])
+            };
+            assert_eq!(out.findings(), expected, "{language}: {source}, {line}");
+            assert_eq!(out.gaps(&files), gap_sites(file, &[]), "{language}: {line}");
+        }
+    }
+}
+
+/// `unsafe.Sizeof` and its two siblings are known by the package they are imported from, not by
+/// how a call is spelled.
+#[test]
+fn go_type_properties_are_not_tainted() {
+    let code = "\
+package m
+
+import (
+	\"unsafe\"
+	u \"unsafe\"
+)
+
+type Box struct{ v int }
+
+func (b Box) Sizeof(x int) int { return b.v }
+
+func size(x int) uintptr {
+	return unsafe.Sizeof(x)
+}
+func same(x int) int {
+	return x + int(unsafe.Sizeof(x))
+}
+func a() {
+	x := src()
+	b := Box{v: src()}
+	sink(unsafe.Sizeof(x))
+	sink(unsafe.Alignof(x))
+	sink(unsafe.Offsetof(b.v))
+	sink(u.Sizeof(x))
+	sink(size(x))
+	sink(same(x))
+	sink(b.Sizeof(1))
+	sink(other.Sizeof(x))
+}
+func shadowed() {
+	unsafe := Box{v: src()}
+	sink(unsafe.Sizeof(1))
+}
+";
+    // Without the import, `unsafe` is some other name that the file does not explain.
+    let elsewhere = "\
+package m
+
+func c() {
+	sink(unsafe.Sizeof(src()))
+}
+";
+    let files = [("a.go", code), ("b.go", elsewhere)];
+    let out = scan(&taint_rule("go", &["src()"], &[], false), &files, &[REPORT]);
+    let mut expected = lines("a.go", &[26, 27, 28, 32]);
+    expected.extend(lines("b.go", &[4]));
+    assert_eq!(out.findings(), expected);
+    let mut lost = gap_sites("a.go", &["other.Sizeof(x)"]);
+    lost.extend(gap_sites("b.go", &["unsafe.Sizeof(src())"]));
+    assert_eq!(out.gaps(&files), lost);
 }

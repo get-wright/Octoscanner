@@ -2344,3 +2344,100 @@ fn an_edited_header_analyzed_through_its_includer_matches_cold_scan() {
         &[],
     );
 }
+
+/// Edits of how a helper writes to its buffer, which change what a caller in another file sees.
+#[test]
+fn an_edited_buffer_write_matches_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let helper =
+        |write: &str| format!("char *cat(char *s, char *t) {{\n    {write};\n    return s;\n}}\n");
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("cat.c", helper("strcpy(s, t)").as_str()),
+        (
+            "main.c",
+            "char *cat(char *s, char *t);\nvoid f(void) {\n    char *p = cat(src(), \"/n\");\n    sink(p);\n    mystery(p);\n}\n",
+        ),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert!(engine.last_result().report.findings.is_empty());
+
+    for (write, findings) in [
+        ("strcpy(s + 3, t)", 1),
+        ("strcpy(s, t)", 0),
+        ("memcpy(s, t, 3)", 1),
+        ("strcpy(s, \"x\")", 0),
+    ] {
+        adapter.write("cat.c", helper(write));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{write}");
+        assert_matches_cold(
+            write,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
+/// Edits of whether a helper returns its argument or only the size of its type.
+#[test]
+fn an_edited_type_property_matches_cold_scan() {
+    let c = |value: &str| format!("int size(int x) {{\n    return {value};\n}}\n");
+    let go = |value: &str| {
+        format!(
+            "package m\n\nimport u \"unsafe\"\n\nfunc size(x int) int {{\n\treturn int({value})\n}}\n"
+        )
+    };
+    let c_main = "int size(int x);\nvoid f(void) {\n    sink(size(src()));\n}\n";
+    let go_main = "package m\n\nfunc f() {\n\tsink(size(src()))\n}\n";
+    for (language, path, main, before, after) in [
+        ("c", "size.c", ("main.c", c_main), c("sizeof(x)"), c("x")),
+        (
+            "cpp",
+            "size.cpp",
+            ("main.cpp", c_main),
+            c("noexcept(x)"),
+            c("x"),
+        ),
+        (
+            "go",
+            "size.go",
+            ("main.go", go_main),
+            go("u.Sizeof(x)"),
+            go("x"),
+        ),
+    ] {
+        let rules_yaml = SRC_SINK_RULES.replace("python", language);
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            ("go.mod", "module m\n\ngo 1.22\n"),
+            (path, before.as_str()),
+            main,
+        ]);
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: &rules_yaml,
+        }];
+        let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+        assert!(engine.last_result().report.findings.is_empty());
+
+        for (content, findings) in [(&after, 1), (&before, 0)] {
+            adapter.write(path, content.as_str());
+            let result = engine.poll_and_apply(&mut adapter);
+            assert_eq!(result.report.findings.len(), findings, "{content}");
+            assert_matches_cold(
+                content,
+                &result.report,
+                result.exit_code,
+                &adapter,
+                &rules_yaml,
+                &["--report-lost-taint"],
+            );
+        }
+    }
+}

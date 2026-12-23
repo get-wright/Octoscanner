@@ -209,6 +209,9 @@ C and C++:
 - Go: a `select` rule with one case matches only a `select` with one case.
 - C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
 - C++: `throw $X;` does not match a bare `throw;`, which Semgrep reports; write `throw;` as well.
+- C and C++: taint does not pass through `sizeof`, `alignof` or `offsetof`, and a source or sink inside the operand is ignored, because the operand is not evaluated. The same holds in C for the controlling expression of `_Generic`, and in C++ for `noexcept` and for `typeid` of a pointer or built-in type. `sizeof(int[n])` depends on `n`. The size of a variable declared as `int a[n]` also does, and its operand is evaluated, but the engine follows neither.
+- Go: taint does not pass through `unsafe.Sizeof`, `unsafe.Alignof` or `unsafe.Offsetof`, under any name the package is imported by, except with a dot import.
+- C and C++: a library function that writes a complete string (`strcpy`, `sprintf`, `fgets`) removes the old taint of a buffer only when its argument is an array, or a local pointer or parameter that nothing before the call can have moved. Through a field, a global, a cast, an offset or a pointer that may have moved, it adds the new taint and keeps the old. This reports a buffer that was in fact overwritten, but does not lose the part before the pointer.
 - C and C++: a statement sequence does not reach a statement nested without braces (the body of an unbraced `if`, `else` or loop), in a bare block, or in a `switch` case written without braces, and a sequence inside such a case does not match.
 - C and C++: `int $V;` misses struct and class members.
 - C and C++: a focus on a function-pointer parameter spans the whole declarator; Semgrep reports the name.

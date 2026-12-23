@@ -788,3 +788,49 @@ fn classify_c_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         _ => return None,
     })
 }
+
+/// What the value of a `sizeof`, `alignof` or `offsetof` expression is computed from, or `None`
+/// when `id` is another expression. It is a property of a type, so the operand is not evaluated
+/// and its value plays no part. The one exception is the bounds of a variable-length array type,
+/// as in `sizeof(int[n])`.
+pub(crate) fn type_property_inputs(ast: &NormalizedAst, id: AstNodeId) -> Option<Vec<AstNodeId>> {
+    // The spellings the C and C++ grammars accept. All other unary operators are lowered from
+    // nodes that start with a symbol, `not` or `compl`.
+    const OTHERS: [&str; 5] = ["alignof", "_Alignof", "_alignof", "__alignof", "offsetof"];
+    let text = ast.node_text(id);
+    let is_sizeof = text.starts_with("sizeof");
+    if ast.node(id).kind != AstNodeKind::UnaryOp
+        || !(is_sizeof || OTHERS.iter().any(|name| text.starts_with(name)))
+    {
+        return None;
+    }
+    let mut bounds = Vec::new();
+    if is_sizeof {
+        let declarators = ast.child_ids(id).iter().flat_map(|&ty| ast.child_ids(ty));
+        for &declarator in declarators {
+            collect_array_bounds(ast, declarator, &mut bounds);
+        }
+    }
+    Some(bounds)
+}
+
+/// Adds the bounds of every array type that the declarator `id` builds to `out`.
+fn collect_array_bounds(ast: &NormalizedAst, id: AstNodeId, out: &mut Vec<AstNodeId>) {
+    use ContainerKind::{DeclArray, DeclFn, DeclParen, DeclPointer};
+    let AstNodeDetail::Container(kind @ (DeclArray | DeclFn | DeclParen | DeclPointer)) =
+        ast.node(id).detail
+    else {
+        return;
+    };
+    for &child in ast.child_ids(id) {
+        let is_type = matches!(
+            ast.node(child).detail,
+            AstNodeDetail::Container(DeclArray | DeclFn | DeclParen | DeclPointer)
+        );
+        if is_type {
+            collect_array_bounds(ast, child, out);
+        } else if kind == DeclArray {
+            out.push(child);
+        }
+    }
+}

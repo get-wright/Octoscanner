@@ -1247,16 +1247,37 @@ pub fn build_cpp_program_model_from_summaries(
 fn is_cpp_conversion(name: &str) -> bool {
     let name = name.trim_start_matches("::");
     let name = name.strip_prefix("std::").unwrap_or(name);
+    is_builtin_type_word(name)
+        || matches!(
+            name,
+            "static_cast"
+                | "dynamic_cast"
+                | "const_cast"
+                | "reinterpret_cast"
+                | "typeid"
+                | "noexcept"
+                | "decltype"
+                | "size_t"
+                | "ssize_t"
+                | "ptrdiff_t"
+                | "intptr_t"
+                | "uintptr_t"
+                | "int8_t"
+                | "int16_t"
+                | "int32_t"
+                | "int64_t"
+                | "uint8_t"
+                | "uint16_t"
+                | "uint32_t"
+                | "uint64_t"
+        )
+}
+
+/// Whether `word` is one of the keywords that name a built-in type, alone or together.
+pub(crate) fn is_builtin_type_word(word: &str) -> bool {
     matches!(
-        name,
-        "static_cast"
-            | "dynamic_cast"
-            | "const_cast"
-            | "reinterpret_cast"
-            | "typeid"
-            | "noexcept"
-            | "decltype"
-            | "bool"
+        word,
+        "bool"
             | "char"
             | "wchar_t"
             | "char8_t"
@@ -1269,19 +1290,6 @@ fn is_cpp_conversion(name: &str) -> bool {
             | "unsigned"
             | "float"
             | "double"
-            | "size_t"
-            | "ssize_t"
-            | "ptrdiff_t"
-            | "intptr_t"
-            | "uintptr_t"
-            | "int8_t"
-            | "int16_t"
-            | "int32_t"
-            | "int64_t"
-            | "uint8_t"
-            | "uint16_t"
-            | "uint32_t"
-            | "uint64_t"
     )
 }
 

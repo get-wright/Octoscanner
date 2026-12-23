@@ -4,10 +4,14 @@
 //! Lowering collapses `a.b["c"]` into one [`Lval`](octo_core::Lval) over `a`, so without this
 //! table a source or sanitizer matching `a` or `a.b` would have no IL node to bind to.
 
+use crate::c_index::is_known_c_stdlib_fn;
+use crate::cpp_cfg::is_fn_proto;
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, CallTarget, FileSymbols, FunctionCfg, IlInstrKind, Lval,
-    NormalizedAst, Rval, RvalKind, SymbolId, Terminator, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallTarget, ContainerKind, FileSymbols,
+    FunctionCfg, IlInstrKind, LanguageId, Lval, NormalizedAst, Rval, RvalKind, SymbolId,
+    Terminator, VarBase,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The symbol written through when assigning to `target` lowered as `dst` (`*p = v`).
@@ -24,8 +28,8 @@ pub(crate) fn written_through(
     }
 }
 
-/// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::captured`] and, for every chain read by
-/// `cfgs`, [`FunctionCfg::chain_bases`].
+/// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::captured`], [`FunctionCfg::whole_args`] and,
+/// for every chain read by `cfgs`, [`FunctionCfg::chain_bases`].
 pub(crate) fn record_cfg_facts(
     cfgs: &mut [FunctionCfg],
     ast: &NormalizedAst,
@@ -38,6 +42,7 @@ pub(crate) fn record_cfg_facts(
             .iter()
             .map(|&param| symbols.symbol(param).def_span)
             .collect();
+        cfg.whole_args = whole_args(cfg, ast, symbols);
         let mut reads: Vec<AstNodeId> = Vec::new();
         for_each_read(cfg, |rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {
@@ -52,6 +57,152 @@ pub(crate) fn record_cfg_facts(
                 node = base;
             }
         }
+    }
+}
+
+/// What [`FunctionCfg::whole_args`] holds.
+///
+/// An array names its whole value. A pointer does until something that may run before the call can
+/// have moved it: a second definition, one from a value that may itself be a moved pointer, taking
+/// its address, or passing it to something that is not known to take it by value (a C++ reference
+/// or a macro). A global can move in any function, and a field through any pointer to its object,
+/// so they never do. This goes by the names in the syntax tree, because code that is not lowered
+/// can move a pointer too.
+fn whole_args(
+    cfg: &FunctionCfg,
+    ast: &NormalizedAst,
+    symbols: &FileSymbols,
+) -> FxHashSet<AstNodeId> {
+    let mut whole = FxHashSet::default();
+    let Some(root) = cfg.origin_ast else {
+        return whole;
+    };
+    if !matches!(ast.language, LanguageId::C | LanguageId::Cpp) {
+        return whole;
+    }
+    let params = cfg.params.iter().map(|&p| symbols.symbol(p).name.as_str());
+    let mut defined: FxHashSet<&str> = params.collect();
+    let mut arrays: FxHashSet<&str> = FxHashSet::default();
+    // Where each name may first have moved.
+    let mut moved: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut has_goto = false;
+    // Each node with the start of the outermost loop around it, whose body runs again.
+    let mut pending = vec![(root, None)];
+    while let Some((id, outer_loop)) = pending.pop() {
+        let node = ast.node(id);
+        let kids = ast.child_ids(id);
+        let in_loop = outer_loop.or((node.kind == AstNodeKind::Loop).then_some(node.span.start));
+        // In reverse, so that definitions are met in the order of the source.
+        pending.extend(kids.iter().rev().map(|&kid| (kid, in_loop)));
+        let from = in_loop.unwrap_or(node.span.end);
+        let mut moves = |place: AstNodeId| {
+            if let Some(name) = declared_name(ast, place) {
+                moved
+                    .entry(name)
+                    .and_modify(|at| *at = from.min(*at))
+                    .or_insert(from);
+            }
+        };
+        match (node.kind, kids) {
+            (AstNodeKind::Assign, &[target, value, ..]) => {
+                if let Some(name) = declared_name(ast, target)
+                    && (!defined.insert(name) || !is_new_value(ast, value))
+                {
+                    moves(target);
+                }
+                // `T &r = p` lets `r` move `p`.
+                if ast.node_text(target).contains('&') {
+                    subtree(ast, value).into_iter().for_each(moves);
+                }
+            }
+            // `T r(p)` may keep a reference to `p`. For a built-in `T` it parses as a prototype.
+            (AstNodeKind::AmbiguousDeclOrCtor, _) => {
+                subtree(ast, id).into_iter().for_each(moves);
+            }
+            (AstNodeKind::Declaration, items) if items.iter().any(|&i| is_fn_proto(ast, i)) => {
+                subtree(ast, id).into_iter().for_each(moves);
+            }
+            (AstNodeKind::AugAssign, &[target, ..]) => moves(target),
+            (AstNodeKind::UnaryOp, &[operand, ..]) if ast.op_text(id).trim() == "&" => {
+                moves(operand);
+            }
+            (AstNodeKind::Call, &[callee, ref args @ ..]) => {
+                let callee = ast.node_text(callee);
+                if !is_known_c_stdlib_fn(callee.strip_prefix("std::").unwrap_or(callee)) {
+                    args.iter().copied().for_each(moves);
+                }
+            }
+            (AstNodeKind::Container, &[name, ..])
+                if node.detail == AstNodeDetail::Container(ContainerKind::DeclArray) =>
+            {
+                arrays.extend(declared_name(ast, name));
+            }
+            (AstNodeKind::Goto, _) => has_goto = true,
+            _ => {}
+        }
+    }
+    let span = ast.node(root).span;
+    for_each_read(cfg, |rv, lval| {
+        let (VarBase::Local(var), Some(arg)) = (lval.base, rv.origin_ast) else {
+            return;
+        };
+        let node = ast.node(arg);
+        let is_arg = node.kind == AstNodeKind::Identifier
+            && node.parent.is_some_and(|call| {
+                ast.node(call).kind == AstNodeKind::Call && ast.child_ids(call)[0] != arg
+            });
+        let info = symbols.symbol(var);
+        let name = info.name.as_str();
+        // A closure sees only its own part of what happens to a variable it captures.
+        let is_own = span.start <= info.def_span.start && info.def_span.end <= span.end;
+        // An array parameter is a pointer, and so may be another variable of the same name.
+        let is_array = arrays.contains(name) && !defined.contains(name);
+        let has_moved = moved
+            .get(name)
+            .is_some_and(|&from| has_goto || from <= node.span.start);
+        if is_arg && is_own && lval.offsets.is_empty() && (is_array || !has_moved) {
+            whole.insert(arg);
+        }
+    });
+    whole
+}
+
+/// `id` and everything below it.
+fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
+    let mut found = vec![id];
+    let mut next = 0;
+    while let Some(&id) = found.get(next) {
+        found.extend(ast.child_ids(id));
+        next += 1;
+    }
+    found
+}
+
+/// The variable that `p` or the declarator `*p` names. An array is not returned, as it is never
+/// assigned and cannot be moved.
+fn declared_name(ast: &NormalizedAst, mut target: AstNodeId) -> Option<&str> {
+    use ContainerKind::{DeclParen, DeclPointer};
+    while matches!(
+        ast.node(target).detail,
+        AstNodeDetail::Container(DeclParen | DeclPointer)
+    ) {
+        let mut kids = ast.child_ids(target).iter();
+        target = *kids.find(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)?;
+    }
+    (ast.node(target).kind == AstNodeKind::Identifier).then(|| ast.node_text(target))
+}
+
+/// Whether `value` is taken to point at the start of a value. A copy of another pointer may not,
+/// if that one has moved. A call may return such a pointer too, but usually returns what it
+/// allocates.
+fn is_new_value(ast: &NormalizedAst, value: AstNodeId) -> bool {
+    match ast.node(value).kind {
+        AstNodeKind::Cast => match ast.child_ids(value).last() {
+            Some(&inner) => is_new_value(ast, inner),
+            None => false,
+        },
+        AstNodeKind::Call | AstNodeKind::Literal => true,
+        _ => false,
     }
 }
 

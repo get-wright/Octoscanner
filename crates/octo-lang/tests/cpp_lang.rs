@@ -5,7 +5,8 @@ use octo_core::{
 use octo_lang::{
     CppIndexConfig, CppProjectTypes, IndexedFileSummary, LanguageRegistry, ParseLimits,
     PreprocConfig, ProgramIndex, extract_cpp_known_types, lower_cpp_file_and_extract_summary,
-    lower_file_to_cfgs, parse_and_lower_file, preprocess_and_lower_cpp_file,
+    lower_file_to_cfgs, parse_and_lower_file, preprocess_and_lower_c_file,
+    preprocess_and_lower_cpp_file,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -313,6 +314,47 @@ void caller(Base *b, const char *tainted) {
                 .iter()
                 .any(|&tid| model.func(tid).name.as_deref() == Some("id"))
     }));
+}
+
+/// The arguments of the calls to `copy` that name a whole value, in the order of the source.
+fn whole_arguments(language: LanguageId, body: &str) -> Vec<String> {
+    let src = format!("struct S {{ char f[4]; }};\nvoid f(char *p, int n) {{ {body} }}\n");
+    let src: Arc<str> = Arc::from(src.as_str());
+    let (pp, limits) = (PreprocConfig::default(), ParseLimits::default());
+    let ast = if language == LanguageId::C {
+        preprocess_and_lower_c_file(FileId(0), None, src, &pp, &limits).ast
+    } else {
+        preprocess_and_lower_cpp_file(FileId(0), None, src, &pp, &limits).ast
+    };
+    let file = lower_file_to_cfgs(&ast, FileId(0));
+    let mut nodes: Vec<_> = file.cfgs.iter().flat_map(|cfg| &cfg.whole_args).collect();
+    nodes.sort_by_key(|&&id| ast.node(id).span.start);
+    nodes
+        .iter()
+        .map(|&&id| ast.node_text(id).to_string())
+        .collect()
+}
+
+#[test]
+fn an_argument_names_a_whole_value_only_where_its_variable_cannot_have_moved() {
+    for language in [LanguageId::C, LanguageId::Cpp] {
+        for (body, whole) in [
+            ("puts(p);", vec!["p"]),
+            ("puts(*p); puts(&p); puts(p + n); puts((char *)p);", vec![]),
+            ("puts(((struct S *)p)->f); puts(p[0]);", vec![]),
+            ("puts(p); p += n; puts(p);", vec!["p"]),
+            ("while (n--) { puts(p); p++; }", vec![]),
+            ("char b[4]; other(b); puts(b);", vec!["b", "b"]),
+            ("other(p); puts(p);", vec!["p"]),
+            ("again: puts(p); p++; goto again;", vec![]),
+        ] {
+            assert_eq!(
+                whole_arguments(language, body),
+                whole,
+                "{language:?}: {body}"
+            );
+        }
+    }
 }
 
 #[test]

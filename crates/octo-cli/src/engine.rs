@@ -1063,7 +1063,7 @@ pub struct WorkspaceEngine {
     rule_meta_by_name: BTreeMap<String, CompiledRuleMeta>,
     library_models_py: LibraryModelCatalog,
     library_models_c: LibraryModelCatalog,
-    library_models_empty: LibraryModelCatalog,
+    library_models_go: LibraryModelCatalog,
     next_file_id: u32,
     path_to_id: BTreeMap<String, FileId>,
     files: BTreeMap<FileId, FileRecord>,
@@ -1152,7 +1152,7 @@ impl WorkspaceEngine {
             rule_meta_by_name,
             library_models_py: LibraryModelCatalog::default_python(),
             library_models_c: LibraryModelCatalog::default_c(),
-            library_models_empty: LibraryModelCatalog::empty(),
+            library_models_go: LibraryModelCatalog::default_go(),
             next_file_id: 0,
             path_to_id: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -3760,7 +3760,7 @@ impl WorkspaceEngine {
                             &raw_specs_by_file,
                             &file_texts_map,
                             rid,
-                            &self.library_models_empty,
+                            &self.library_models_go,
                             &taint_limits,
                         )
                     })
