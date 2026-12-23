@@ -14,7 +14,8 @@ pub mod span;
 
 pub use ast::{
     AstNode, AstNodeDetail, AstNodeKind, ClauseKind, ContainerKind, HoleKind, JumpKind,
-    LiteralKind, LoopKind, NormalizedAst,
+    LiteralKind, LoopKind, NormalizedAst, StringPart, literal_equal, literal_matches,
+    string_literal_parts,
 };
 pub use completeness::{IncompleteClass, IncompleteCode, IncompleteCollector, IncompleteSiteKey};
 pub use ids::{
@@ -24,7 +25,8 @@ pub use ids::{
 pub use ir::{
     BasicBlock, CallInstr, CallTarget, DirectCallPatternSpec, EdgeKind, FileCfgs, FileSymbols,
     FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint, IndirectSinkHint, Lval,
-    LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator, VarBase,
+    LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator,
+    UNPACKED_ARGS_MARKER, VarBase,
 };
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,
@@ -36,9 +38,10 @@ pub use program::{
 };
 pub use report::{
     CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,
-    JSON_SCHEMA_VERSION, RawFinding, RawTraceStep, ReportHeader, RuleDescriptor, SARIF_SCHEMA_URI,
-    ScanReport, TraceStep, TraceStepKind, build_scan_report, classify_exit_code, render_human,
-    render_json, render_json_compact, render_sarif, render_sarif_compact,
+    JSON_SCHEMA_VERSION, LOST_TAINT_FLAG, LostTaintNotChecked, RawFinding, RawTraceStep,
+    ReportHeader, RuleDescriptor, SARIF_SCHEMA_URI, ScanReport, TraceStep, TraceStepKind,
+    build_scan_report, classify_exit_code, render_human, render_json, render_json_compact,
+    render_sarif, render_sarif_compact,
 };
 pub use rule::{
     ExactnessDefaults, RuleConfigError, RuleConfigErrorCode, RuleMode, Severity, TaintClauseKind,

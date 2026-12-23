@@ -314,7 +314,11 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         // Check pattern hole substitution before standard identifier lowering.
         if matches!(
             kind_str,
-            "identifier" | "field_identifier" | "package_identifier" | "type_identifier"
+            "identifier"
+                | "field_identifier"
+                | "package_identifier"
+                | "type_identifier"
+                | "label_name"
         ) && let Some(hm) = self.hole_map
             && let Some(&(index, hole_kind)) = hm.get(&span)
         {
@@ -347,27 +351,37 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             return;
         }
 
-        // Unwrap `parameter_declaration` around a lone `ParameterEllipsis` hole so `octo-match`
-        // sees the sequence hole directly under `Parameters`.
+        // Lift rule `...` holes out of `parameter_declaration` so `octo-match` sees sequence
+        // holes directly under `Parameters`. Go lets names share a type, so `..., $X int`
+        // parses the `...` as one of the names.
         if kind_str == "parameter_declaration" && self.hole_map.is_some() {
             let mut inner = Vec::new();
             self.lower_children(cursor, parent, depth + 1, &mut inner);
-            if inner.len() == 1
-                && matches!(
-                    self.nodes[inner[0].0 as usize].kind,
-                    AstNodeKind::Hole {
-                        kind: HoleKind::ParameterEllipsis,
-                        ..
-                    }
-                )
-            {
-                out.push(inner[0]);
+            let holes = inner
+                .iter()
+                .take_while(|id| {
+                    matches!(
+                        self.nodes[id.0 as usize].kind,
+                        AstNodeKind::Hole {
+                            kind: HoleKind::ParameterEllipsis,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            out.extend(inner.drain(..holes));
+            if inner.is_empty() {
                 return;
             }
             if !self.has_node_budget(span) {
                 out.extend(inner);
                 return;
             }
+            let span = if holes == 0 {
+                span
+            } else {
+                ByteSpan::new(self.nodes[inner[0].0 as usize].span.start, span.end)
+            };
             let id = self.push_node(
                 AstNodeKind::Parameter,
                 span,

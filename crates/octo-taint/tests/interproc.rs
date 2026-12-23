@@ -8,9 +8,9 @@ use octo_core::{
 };
 use octo_taint::{
     AccessPath, IncrementalRuleCache, IncrementalSolveInput, LibraryModelCatalog, TaintLimits,
-    compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
+    compute_tarjan_sccs, solve_taint_flows_incremental, solve_taint_rule,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn orig(file: u32, start: u32, end: u32) -> OriginSpan {
     OriginSpan::direct(FileId(file), ByteSpan::new(start, end))
@@ -65,6 +65,7 @@ fn mk_cfg(
         terminator: Terminator::Return(None),
     };
     FunctionCfg {
+        param_spans: Vec::new(),
         callable: CallableId(callable),
         file: FileId(file),
         name: Some(name.to_string()),
@@ -78,6 +79,9 @@ fn mk_cfg(
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
+        chain_bases: Default::default(),
+        written_through: Default::default(),
+        captured: Default::default(),
         origin_ast: None,
     }
 }
@@ -1082,7 +1086,7 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
     let limits = TaintLimits::default();
     let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), "")]);
 
-    let (out1, _) = solve_taint_rule_incremental(
+    let (out1, _) = solve_taint_flows_incremental(
         &IncrementalSolveInput {
             model: &m1,
             cfgs: &BTreeMap::from([(FuncId(0), &c1), (FuncId(1), &k1)]),
@@ -1104,7 +1108,7 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
         2
     );
 
-    let (out2, stats2) = solve_taint_rule_incremental(
+    let (out2, stats2) = solve_taint_flows_incremental(
         &IncrementalSolveInput {
             model: &m2,
             cfgs: &BTreeMap::from([(FuncId(0), &c2), (FuncId(1), &k2)]),
@@ -1283,6 +1287,7 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
         max_shape_depth: 1,
         max_polymorphic_targets: 2,
         max_trace_hops: 2,
+        ..TaintLimits::default()
     };
     let out = solve_taint_rule(
         &model,
@@ -1461,7 +1466,7 @@ fn pass_through_call_preserves_field_sensitivity() {
 }
 
 #[test]
-fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
+fn recursive_field_read_is_widened_and_converges_without_degradation() {
     // f0: walk(p0) { if cond: return p0; else: r = walk(p0.next); return r }
     let bb0 = BasicBlock {
         id: BasicBlockId(0),
@@ -1504,6 +1509,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         terminator: Terminator::Return(None),
     };
     let f_walk = FunctionCfg {
+        param_spans: Vec::new(),
         callable: CallableId(0),
         file: FileId(0),
         name: Some("walk".into()),
@@ -1522,6 +1528,9 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
+        chain_bases: Default::default(),
+        written_through: Default::default(),
+        captured: Default::default(),
         origin_ast: None,
     };
     let mut cg = CallGraph::new();
@@ -1545,6 +1554,7 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         max_shape_depth: 3,
         max_polymorphic_targets: 32,
         max_trace_hops: 32,
+        ..TaintLimits::default()
     };
     let out = solve_taint_rule(
         &model,
@@ -1555,7 +1565,15 @@ fn recursive_field_read_folds_at_max_shape_depth_and_converges() {
         &LibraryModelCatalog::empty(),
         &limits,
     );
-    let codes: Vec<IncompleteCode> = out.incomplete.iter().map(|i| i.code).collect();
-    assert!(codes.contains(&IncompleteCode::ShapeDepthBudgetExceeded));
-    assert!(!codes.contains(&IncompleteCode::SccFixpointBudgetExceeded));
+    assert_eq!(out.incomplete, Vec::new());
+    // The walk `p0.next.next...` is summarized as `p0` itself or `next` one or more times.
+    let returned = &out.summaries[&FuncId(0)].param_to_return[&Vec::new()];
+    let walk = LvalOffset::Repeat([LvalOffset::Field("next".into())].into());
+    assert_eq!(
+        *returned,
+        BTreeSet::from([
+            AccessPath::new(0, Vec::new()),
+            AccessPath::new(0, vec![walk])
+        ])
+    );
 }

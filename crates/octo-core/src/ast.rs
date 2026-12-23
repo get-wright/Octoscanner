@@ -2,6 +2,7 @@ use crate::completeness::IncompleteCode;
 use crate::ids::{AstNodeId, FileId, LanguageId};
 use crate::span::{ByteSpan, ExpansionTable, OriginSpan, SpanMap};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,6 +14,8 @@ pub enum HoleKind {
     StatementEllipsis,
     ParameterEllipsis,
     ArgumentEllipsis,
+    /// A string literal holding a whole metavariable (`"$KEY"`): binds the string's content.
+    StringContent,
 }
 
 /// Typed literal subtype discriminator.
@@ -317,5 +320,194 @@ impl NormalizedAst {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+}
+
+/// One quoted part of a string literal token; implicit concatenation yields several.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StringPart<'a> {
+    /// Letters before the opening quote (`rb`, `L`, `u8`, `R`), or empty.
+    pub prefix: &'a str,
+    /// Text between the quotes, with Python's simple escapes resolved.
+    pub body: Cow<'a, str>,
+}
+
+/// Splits a string literal token into its quoted parts.
+///
+/// Returns `None` for anything that is not entirely a string literal, including C, C++ and Go
+/// character literals.
+pub fn string_literal_parts(language: LanguageId, text: &str) -> Option<Vec<StringPart<'_>>> {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    let mut parts = Vec::new();
+    loop {
+        pos = skip_trivia(language, text, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphanumeric() {
+            pos += 1;
+        }
+        let prefix = &text[start..pos];
+        let quote = *bytes.get(pos)?;
+        let python = language == LanguageId::Python;
+        let body = if quote == b'"' && language == LanguageId::Cpp && prefix.ends_with('R') {
+            let open = pos + 1 + text[pos + 1..].find('(')?;
+            let close = format!("){}\"", &text[pos + 1..open]);
+            let end = open + 1 + text[open + 1..].find(&close)?;
+            pos = end + close.len();
+            Cow::Borrowed(&text[open + 1..end])
+        } else if quote == b'"'
+            || (python && quote == b'\'')
+            || (language == LanguageId::Go && quote == b'`')
+        {
+            let width = if python && bytes[pos..].starts_with(&[quote; 3]) {
+                3
+            } else {
+                1
+            };
+            let body_start = pos + width;
+            let mut end = body_start;
+            loop {
+                if bytes.get(end..end + width)?.iter().all(|&b| b == quote) {
+                    break;
+                }
+                end += if bytes[end] == b'\\' && quote != b'`' {
+                    2
+                } else {
+                    1
+                };
+            }
+            pos = end + width;
+            let raw = text.get(body_start..end)?;
+            if python && !prefix.contains(['r', 'R']) && raw.contains('\\') {
+                Cow::Owned(unescape_python(raw))
+            } else {
+                Cow::Borrowed(raw)
+            }
+        } else {
+            return None;
+        };
+        parts.push(StringPart { prefix, body });
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn skip_trivia(language: LanguageId, text: &str, mut pos: usize) -> usize {
+    loop {
+        let rest = &text[pos..];
+        let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\\');
+        pos += rest.len() - trimmed.len();
+        let line_comment = if language == LanguageId::Python {
+            "#"
+        } else {
+            "//"
+        };
+        if trimmed.starts_with(line_comment) {
+            pos += trimmed.find('\n').unwrap_or(trimmed.len());
+        } else if language != LanguageId::Python && trimmed.starts_with("/*") {
+            pos += trimmed.find("*/").map_or(trimmed.len(), |i| i + 2);
+        } else {
+            return pos;
+        }
+    }
+}
+
+fn unescape_python(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\n') => {}
+            Some(e @ ('\\' | '\'' | '"')) => out.push(e),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn concat_bodies<'a>(parts: &'a [StringPart<'_>]) -> Cow<'a, str> {
+    match parts {
+        [one] => Cow::Borrowed(one.body.as_ref()),
+        _ => Cow::Owned(parts.iter().map(|p| p.body.as_ref()).collect()),
+    }
+}
+
+fn is_f_prefix(prefix: &str) -> bool {
+    prefix.contains(['f', 'F'])
+}
+
+/// Whether the literal written in a rule matches a literal in the code, as in Semgrep 1.178.0.
+///
+/// `"..."` stands for any string. Quote style is irrelevant; a prefix written in the rule must be
+/// present in the code, except in C and C++ where string prefixes are ignored.
+pub fn literal_matches(language: LanguageId, pattern: &str, source: &str) -> bool {
+    let (pattern, source) = (pattern.trim(), source.trim());
+    let Some(wanted) = string_literal_parts(language, pattern) else {
+        return pattern == source;
+    };
+    let c_like = matches!(language, LanguageId::C | LanguageId::Cpp);
+    let any_string = |p: &StringPart<'_>| p.body == "..." && (c_like || p.prefix.is_empty());
+    let found = string_literal_parts(language, source);
+    let Some(found) = found else {
+        // A C concatenation through a macro (`"a" PRIx64`) is still a string.
+        let unprefixed = source.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        return wanted.len() == 1 && any_string(&wanted[0]) && !unprefixed.starts_with('\'');
+    };
+    let part_matches = |p: &StringPart<'_>, parts: &[StringPart<'_>]| {
+        if any_string(p) {
+            return true;
+        }
+        if language == LanguageId::Cpp {
+            // A raw string only equals a raw string.
+            if p.prefix.ends_with('R') != parts.iter().any(|s| s.prefix.ends_with('R')) {
+                return false;
+            }
+        } else if !c_like && !p.prefix.is_empty() {
+            if p.body == "..." && is_f_prefix(p.prefix) {
+                return parts.iter().any(|s| is_f_prefix(s.prefix));
+            }
+            if parts[0].prefix != p.prefix {
+                return false;
+            }
+            if p.body == "..." {
+                return true;
+            }
+        }
+        p.body == concat_bodies(parts)
+    };
+    match wanted.as_slice() {
+        [one] => part_matches(one, &found),
+        several => {
+            several.len() == found.len()
+                && several
+                    .iter()
+                    .zip(&found)
+                    .all(|(p, s)| part_matches(p, std::slice::from_ref(s)))
+        }
+    }
+}
+
+/// Whether two literals in the code are the same value, for metavariable unification.
+pub fn literal_equal(language: LanguageId, a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    match (
+        string_literal_parts(language, a),
+        string_literal_parts(language, b),
+    ) {
+        (Some(x), Some(y)) => x[0].prefix == y[0].prefix && concat_bodies(&x) == concat_bodies(&y),
+        _ => a == b,
     }
 }

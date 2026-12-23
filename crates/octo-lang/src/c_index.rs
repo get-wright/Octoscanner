@@ -1000,7 +1000,7 @@ pub fn build_c_program_model_from_summaries(
     probe: &mut dyn PathExistenceProbe,
 ) -> ProgramModel {
     let mut sorted: Vec<&CFileIndexSummary> = summaries.iter().collect();
-    sorted.sort_unstable_by_key(|s| s.file_id);
+    sorted.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let mut probed_missing_paths = config.probed_missing_paths.clone();
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
@@ -1313,6 +1313,38 @@ pub fn build_c_program_model_from_summaries(
         }
     }
 
+    // Record every remaining call: the solver reports the ones a tainted value reaches.
+    for summary in &sorted {
+        for f in &summary.funcs {
+            let Some(&caller) = local_to_func.get(&(summary.file_id, f.callable)) else {
+                continue;
+            };
+            for call in &f.calls {
+                let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
+                if call_graph.site(&site_key).is_some() {
+                    continue;
+                }
+                let is_stdlib = call
+                    .direct_name
+                    .as_deref()
+                    .is_some_and(is_known_c_stdlib_fn)
+                    || call
+                        .bound_fn_ptr_targets
+                        .as_ref()
+                        .is_some_and(|names| names.iter().all(|n| is_known_c_stdlib_fn(n)));
+                call_graph.insert_site(
+                    site_key,
+                    CallSiteMeta {
+                        caller,
+                        resolution: unknown_callee_resolution(is_stdlib),
+                        receiver_binds_self: false,
+                        origin: call.origin,
+                    },
+                );
+            }
+        }
+    }
+
     ProgramModel {
         funcs,
         local_to_func,
@@ -1323,7 +1355,17 @@ pub fn build_c_program_model_from_summaries(
     }
 }
 
-fn is_known_c_stdlib_fn(name: &str) -> bool {
+/// Resolution of a call to code outside the project: a library function with known behaviour
+/// resolves to nothing, anything else is unresolved.
+pub(crate) fn unknown_callee_resolution(is_known_library_fn: bool) -> CallResolution {
+    if is_known_library_fn {
+        CallResolution::Resolved(Vec::new())
+    } else {
+        CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct)
+    }
+}
+
+pub(crate) fn is_known_c_stdlib_fn(name: &str) -> bool {
     matches!(
         name,
         "system"

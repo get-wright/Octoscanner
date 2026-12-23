@@ -52,3 +52,6 @@ A routine **Incomplete analysis** event caused by code constructs or dynamic sem
 
 **Precision tier**:
 A documented per-language contract stating which cross-file resolution and data-flow semantics are promised versus reported as **Incomplete analysis**.
+
+**Lost taint**:
+Tainted data reaching a call or construct past which the analysis does not follow it. Reported on request as a **Precision-tier gap**.

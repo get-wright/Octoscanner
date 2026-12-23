@@ -7,7 +7,12 @@
 //! so whitespace/body-span shifts never invalidate downstream callers (ADR 0005).
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
+use crate::call::{Binding, Input, filled_first_argument, filled_receiver, passed_lval};
+use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
+use crate::path::{
+    any_depth, covers, fold_repeats, has_repeat, is_any_depth, push_step, walks_cycle, widen,
+};
 use crate::solver::{TaintLimits, TaintTraceStep};
 use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
@@ -154,6 +159,9 @@ pub struct InterprocOutput {
     pub incomplete: Vec<IncompleteSiteKey>,
     /// Deterministic callees-first Tarjan SCC order executed by the solver.
     pub scc_order: Vec<Vec<FuncId>>,
+    /// Whether the lost-taint pass would have had something to do but was not asked for
+    /// ([`TaintLimits::find_lost_taint`]).
+    pub lost_taint_skipped: bool,
 }
 
 // =============================================================================
@@ -179,7 +187,7 @@ const MAX_SHAPE_NODES: usize = 32;
 struct SymTaintSet {
     origins: FxHashMap<SymOrigin, Vec<TaintTraceStep>>,
     /// Bitmask of `param_idx < 64` whose symbolic access paths were monotonically widened
-    /// to the root parameter `Param { param_idx, offsets: [] }` to prevent combinatorial blowup.
+    /// to "anything below the parameter" to prevent combinatorial blowup.
     widened_params: u64,
 }
 
@@ -214,13 +222,15 @@ impl SymTaintSet {
         let newly_widened = (self.widened_params & bit) == 0;
         self.widened_params |= bit;
 
+        let root = SymOrigin::Param {
+            param_idx,
+            offsets: vec![any_depth()],
+        };
+        let had_root = self.origins.contains_key(&root);
         let mut best_steps: Option<Vec<TaintTraceStep>> = None;
         let mut removed_any = false;
         self.origins.retain(|origin, steps| {
-            if let SymOrigin::Param {
-                param_idx: p,
-                offsets,
-            } = origin
+            if let SymOrigin::Param { param_idx: p, .. } = origin
                 && *p == param_idx
             {
                 let replace = match &best_steps {
@@ -230,49 +240,41 @@ impl SymTaintSet {
                 if replace {
                     best_steps = Some(steps.clone());
                 }
-                if !offsets.is_empty() {
-                    removed_any = true;
-                    return false;
-                }
+                removed_any |= *origin != root;
+                return false;
             }
             true
         });
-        if let Some(steps) = best_steps {
-            let root = SymOrigin::Param {
-                param_idx,
-                offsets: Vec::new(),
-            };
-            match self.origins.get_mut(&root) {
-                None => {
-                    self.origins.insert(root, steps);
-                    return true;
-                }
-                Some(existing) => {
-                    if is_better_trace(&steps, existing) {
-                        *existing = steps;
-                    }
-                }
-            }
-        }
-        newly_widened || removed_any
+        let Some(steps) = best_steps else {
+            return newly_widened;
+        };
+        self.origins.insert(root, steps);
+        newly_widened || removed_any || !had_root
     }
 
+    /// Widens parameters with too many distinct paths. Only paths that walk no cycle count as
+    /// overflow: collapsing cyclic walks is the expected way for them to converge.
     fn enforce_param_width(&mut self, depth_exceeded: &mut bool) -> bool {
         if self.origins.len() <= MAX_SYM_PARAM_PATHS_PER_PARAM {
             return false;
         }
         let mut counts = [0u16; 64];
+        let mut acyclic = [0u16; 64];
         for origin in self.origins.keys() {
-            if let SymOrigin::Param { param_idx, .. } = origin
+            if let SymOrigin::Param { param_idx, offsets } = origin
                 && *param_idx < 64
             {
-                counts[*param_idx as usize] = counts[*param_idx as usize].saturating_add(1);
+                let idx = *param_idx as usize;
+                counts[idx] = counts[idx].saturating_add(1);
+                if !walks_cycle(offsets) {
+                    acyclic[idx] = acyclic[idx].saturating_add(1);
+                }
             }
         }
         let mut widened = false;
         for (pidx, &cnt) in counts.iter().enumerate() {
             if cnt as usize > MAX_SYM_PARAM_PATHS_PER_PARAM {
-                *depth_exceeded = true;
+                *depth_exceeded |= acyclic[pidx] as usize > MAX_SYM_PARAM_PATHS_PER_PARAM;
                 widened |= self.collapse_param(pidx as u32);
             }
         }
@@ -292,20 +294,17 @@ impl SymTaintSet {
         }
         for (origin, steps) in &other.origins {
             let norm_origin = match origin {
-                SymOrigin::Param { param_idx, offsets }
-                    if !offsets.is_empty() && self.is_param_widened(*param_idx) =>
-                {
+                SymOrigin::Param { param_idx, .. } if self.is_param_widened(*param_idx) => {
                     SymOrigin::Param {
                         param_idx: *param_idx,
-                        offsets: Vec::new(),
+                        offsets: vec![any_depth()],
                     }
                 }
                 _ => origin.clone(),
             };
             match self.origins.get_mut(&norm_origin) {
                 None => {
-                    self.origins.insert(norm_origin, steps.clone());
-                    changed = true;
+                    changed |= self.insert_uncovered(norm_origin, steps);
                 }
                 Some(existing) => {
                     if is_better_trace(steps, existing) {
@@ -367,8 +366,83 @@ impl SymTaintSet {
         }
     }
 
-    /// Extends every symbolic `Param` origin by reading field/index offset `off`,
-    /// folding at `max_depth` so recursive field reads (`f(x.next)`) always converge.
+    /// Adds an origin this set does not hold yet, unless a repeating path already describes it.
+    /// A new repeating path replaces the paths it describes.
+    fn insert_uncovered(&mut self, origin: SymOrigin, steps: &[TaintTraceStep]) -> bool {
+        if let SymOrigin::Param { param_idx, offsets } = &origin {
+            let same_param = |o: &SymOrigin| match o {
+                SymOrigin::Param {
+                    param_idx: p,
+                    offsets,
+                } if p == param_idx => Some(offsets.clone()),
+                _ => None,
+            };
+            let covered = self.origins.keys().any(|o| {
+                matches!(o, SymOrigin::Param { param_idx: p, offsets: general }
+                    if p == param_idx && has_repeat(general) && covers(general, offsets))
+            });
+            if covered {
+                return false;
+            }
+            if has_repeat(offsets) {
+                self.origins.retain(|o, _| {
+                    same_param(o).is_none_or(|specific| !covers(offsets, &specific))
+                });
+            }
+        }
+        self.origins.insert(origin, steps.to_vec());
+        true
+    }
+
+    /// Rewrites the paths a loop has just derived from those in `seen`, the values it had on
+    /// entry, so that they converge. See [`widen`].
+    fn widen_from(&mut self, seen: &Self, max_depth: usize) {
+        let paths_of = |param: u32| {
+            seen.origins.keys().filter_map(move |o| match o {
+                SymOrigin::Param { param_idx, offsets } if *param_idx == param => {
+                    Some(offsets.as_slice())
+                }
+                _ => None,
+            })
+        };
+        let widened: Vec<(SymOrigin, SymOrigin)> = self
+            .origins
+            .keys()
+            .filter_map(|origin| {
+                let SymOrigin::Param { param_idx, offsets } = origin else {
+                    return None;
+                };
+                if seen.origins.contains_key(origin)
+                    || paths_of(*param_idx).any(|old| covers(old, offsets))
+                {
+                    return None;
+                }
+                let offsets = widen(offsets, paths_of(*param_idx), max_depth)?;
+                Some((
+                    origin.clone(),
+                    SymOrigin::Param {
+                        param_idx: *param_idx,
+                        offsets,
+                    },
+                ))
+            })
+            .collect();
+        for (from, to) in widened {
+            if let Some(steps) = self.origins.remove(&from) {
+                self.origins
+                    .entry(to)
+                    .and_modify(|cur| {
+                        if is_better_trace(&steps, cur) {
+                            cur.clone_from(&steps);
+                        }
+                    })
+                    .or_insert(steps);
+            }
+        }
+    }
+
+    /// Extends every symbolic `Param` origin by reading field/index offset `off`. A path past
+    /// `max_depth` that takes a step again is folded into a repeating one.
     fn project_offset(
         &self,
         off: &LvalOffset,
@@ -380,21 +454,23 @@ impl SymTaintSet {
         for (origin, steps) in &self.origins {
             let projected = match origin {
                 SymOrigin::Param { param_idx, offsets } => {
-                    if self.is_param_widened(*param_idx) {
-                        SymOrigin::Param {
-                            param_idx: *param_idx,
-                            offsets: Vec::new(),
-                        }
-                    } else if offsets.len() >= max_depth {
-                        *depth_exceeded = true;
-                        origin.clone()
+                    let next = if self.is_param_widened(*param_idx) {
+                        vec![any_depth()]
                     } else {
                         let mut next = offsets.clone();
-                        next.push(off.clone());
-                        SymOrigin::Param {
-                            param_idx: *param_idx,
-                            offsets: next,
+                        push_step(&mut next, off);
+                        if next.len() <= max_depth || is_any_depth(off) {
+                            next
+                        } else if let Some(folded) = fold_repeats(&next) {
+                            folded
+                        } else {
+                            *depth_exceeded = true;
+                            offsets.clone()
                         }
+                    };
+                    SymOrigin::Param {
+                        param_idx: *param_idx,
+                        offsets: next,
                     }
                 }
                 SymOrigin::Source { .. } => origin.clone(),
@@ -417,8 +493,18 @@ impl SymTaintSet {
     }
 }
 
+/// Shorter first. Among traces of one length, file ids decide only between steps that read the
+/// same: watch numbers a file by when it first saw it, and its traces must match a cold scan's.
 fn is_better_trace(candidate: &[TaintTraceStep], existing: &[TaintTraceStep]) -> bool {
-    candidate.len() < existing.len() || (candidate.len() == existing.len() && candidate < existing)
+    fn text(step: &TaintTraceStep) -> (TraceStepKind, ByteSpan, &str) {
+        (step.kind, step.span, &step.message)
+    }
+    candidate
+        .len()
+        .cmp(&existing.len())
+        .then_with(|| candidate.iter().map(text).cmp(existing.iter().map(text)))
+        .then_with(|| candidate.cmp(existing))
+        .is_lt()
 }
 
 fn append_trace_step(
@@ -574,6 +660,11 @@ impl SymShape {
         match (self, offsets.split_first()) {
             (Self::Bot, _) => Self::Bot,
             (_, None) => self.clone(),
+            // Any depth below this value: all of its taint, and any path of a parameter in it.
+            (_, Some((head, _))) if is_any_depth(head) => {
+                let all = self.flatten_all(depth_exceeded);
+                Self::from_set(all.project_offset(head, max_depth, depth_exceeded))
+            }
             (
                 Self::Obj {
                     own,
@@ -582,6 +673,9 @@ impl SymShape {
                 },
                 Some(_),
             ) => Self::collapsed_from_set(own.clone()),
+            (_, Some((head @ LvalOffset::Repeat(_), tail))) => {
+                self.read_repeated(head, tail, max_depth, depth_exceeded)
+            }
             (
                 Self::Obj {
                     own,
@@ -640,7 +734,106 @@ impl SymShape {
                         Self::from_set(proj).read_shape(tail, max_depth, depth_exceeded)
                     }
                 },
+                LvalOffset::Repeat(_) => unreachable!("read by `read_repeated`"),
             },
+        }
+    }
+
+    /// Reads `tail` one or more `repeat` steps down.
+    fn read_repeated(
+        &self,
+        repeat: &LvalOffset,
+        tail: &[LvalOffset],
+        max_depth: usize,
+        depth_exceeded: &mut bool,
+    ) -> Self {
+        let (
+            Self::Obj {
+                own,
+                fields,
+                dynamic_index,
+                clean_fields,
+                ..
+            },
+            LvalOffset::Repeat(steps),
+        ) = (self, repeat)
+        else {
+            return Self::Bot;
+        };
+        let mut out = Self::Bot;
+        // Whether some step reads what the value as a whole holds.
+        let mut inherits = false;
+        for step in steps {
+            let child = match step {
+                LvalOffset::Field(name) => {
+                    let child = fields.get(name);
+                    inherits |= child.is_none() && !clean_fields.contains(name);
+                    child
+                }
+                _ => {
+                    inherits = true;
+                    dynamic_index.as_deref()
+                }
+            };
+            if let Some(child) = child {
+                let here = child.read_shape(tail, max_depth, depth_exceeded);
+                out.join(&here, max_depth, depth_exceeded);
+                let below = child.read_shape_below(repeat, tail, max_depth, depth_exceeded);
+                out.join(&below, max_depth, depth_exceeded);
+            }
+        }
+        if inherits && !own.is_empty() {
+            let projected = own.project_offset(repeat, max_depth, depth_exceeded);
+            let rest = Self::from_set(projected).read_shape(tail, max_depth, depth_exceeded);
+            out.join(&rest, max_depth, depth_exceeded);
+        }
+        out
+    }
+
+    fn read_shape_below(
+        &self,
+        repeat: &LvalOffset,
+        tail: &[LvalOffset],
+        max_depth: usize,
+        depth_exceeded: &mut bool,
+    ) -> Self {
+        match self {
+            Self::Obj {
+                own,
+                collapsed: true,
+                ..
+            } => Self::collapsed_from_set(own.clone()),
+            _ => self.read_repeated(repeat, tail, max_depth, depth_exceeded),
+        }
+    }
+
+    /// Applies [`SymTaintSet::widen_from`] to every value also present in `seen`.
+    fn widen_from(&mut self, seen: &Self, max_depth: usize) {
+        let (
+            Self::Obj {
+                own,
+                fields,
+                dynamic_index,
+                ..
+            },
+            Self::Obj {
+                own: seen_own,
+                fields: seen_fields,
+                dynamic_index: seen_dynamic,
+                ..
+            },
+        ) = (self, seen)
+        else {
+            return;
+        };
+        own.widen_from(seen_own, max_depth);
+        for (name, shape) in fields {
+            if let Some(seen) = seen_fields.get(name) {
+                shape.widen_from(seen, max_depth);
+            }
+        }
+        if let (Some(shape), Some(seen)) = (dynamic_index, seen_dynamic) {
+            shape.widen_from(seen, max_depth);
         }
     }
 
@@ -755,6 +948,8 @@ impl SymShape {
             unreachable!()
         };
         match head {
+            // Only parameter paths repeat, and values are never written through one.
+            LvalOffset::Repeat(_) => unreachable!("written paths come from lowered code"),
             LvalOffset::Field(name) => {
                 if tail.is_empty() && val.is_empty() {
                     fields.remove(name);
@@ -1034,7 +1229,7 @@ pub fn compute_tarjan_sccs(model: &ProgramModel) -> Vec<Vec<FuncId>> {
 
 /// Computes callees-first Tarjan SCCs restricted to a forward-closed `subset` of callables
 /// (or all callables in `model` when `subset` is `None`).
-fn compute_tarjan_sccs_subset(
+pub(crate) fn compute_tarjan_sccs_subset(
     model: &ProgramModel,
     subset: Option<&BTreeSet<FuncId>>,
 ) -> Vec<Vec<FuncId>> {
@@ -1135,8 +1330,23 @@ fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
     bound.has_sink()
 }
 
+/// Computes the functions the lost-taint pass has to visit: every one a source can reach,
+/// because taint can be lost (and must be reported) in a function that is on no flow to a sink.
+/// A program without a sink needs none, since no lost value could have produced a finding.
+pub fn compute_lost_scope(
+    model: &ProgramModel,
+    src_funcs: &BTreeSet<FuncId>,
+    sink_funcs: &BTreeSet<FuncId>,
+) -> BTreeSet<FuncId> {
+    if sink_funcs.is_empty() {
+        return BTreeSet::new();
+    }
+    let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
+    compute_relevant_funcs(model, src_funcs, &all)
+}
+
 /// Computes the exact forward-closed set of functions that can participate in any
-/// source-to-sink interprocedural taint flow:
+/// source-to-sink interprocedural taint flow, which are the only ones summaries are solved for:
 /// `forward_reachable(reverse_reachable(src_funcs) ∩ reverse_reachable(sink_funcs))`.
 pub fn compute_relevant_funcs(
     model: &ProgramModel,
@@ -1237,16 +1447,39 @@ pub fn solve_taint_rule(
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
 ) -> InterprocOutput {
-    let empty_prebound = BTreeMap::new();
     solve_taint_rule_with_bound_specs(
         model,
         cfgs,
-        &empty_prebound,
+        &BTreeMap::new(),
         raw_specs_by_file,
         file_texts,
         rule_id,
         library_models,
         limits,
+    )
+}
+
+/// [`solve_taint_rule`] without the lost-taint pass, for a caller that runs
+/// [`LostTaintPass`] itself and so only loads the CFGs of [`compute_relevant_funcs`] here.
+pub fn solve_taint_flows(
+    model: &ProgramModel,
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
+    file_texts: &BTreeMap<FileId, &str>,
+    rule_id: RuleId,
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+) -> InterprocOutput {
+    solve(
+        model,
+        cfgs,
+        &BTreeMap::new(),
+        raw_specs_by_file,
+        file_texts,
+        rule_id,
+        library_models,
+        limits,
+        false,
     )
 }
 
@@ -1262,6 +1495,31 @@ pub fn solve_taint_rule_with_bound_specs(
     rule_id: RuleId,
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
+) -> InterprocOutput {
+    solve(
+        model,
+        cfgs,
+        prebound_specs,
+        raw_specs_by_file,
+        file_texts,
+        rule_id,
+        library_models,
+        limits,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve(
+    model: &ProgramModel,
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    prebound_specs: &BTreeMap<FuncId, &BoundTaintSpecs>,
+    raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
+    file_texts: &BTreeMap<FileId, &str>,
+    rule_id: RuleId,
+    library_models: &LibraryModelCatalog,
+    limits: &TaintLimits,
+    find_lost: bool,
 ) -> InterprocOutput {
     let mut summaries: BTreeMap<FuncId, FunctionSummary> = BTreeMap::new();
     let mut trace_data: BTreeMap<FuncId, SummaryTraceData> = BTreeMap::new();
@@ -1304,10 +1562,26 @@ pub fn solve_taint_rule_with_bound_specs(
         owned_bound_specs.insert(fid, bound);
     }
 
+    let lost_taint_skipped =
+        find_lost && !limits.find_lost_taint && !src_funcs.is_empty() && !sink_funcs.is_empty();
+    if find_lost && limits.find_lost_taint {
+        let mut bound: BTreeMap<FuncId, &BoundTaintSpecs> =
+            owned_bound_specs.iter().map(|(&f, b)| (f, b)).collect();
+        bound.extend(prebound_specs);
+        let scope = compute_lost_scope(model, &src_funcs, &sink_funcs);
+        let mut lost = LostTaintPass::new(model, library_models, scope, *limits);
+        lost.visit(cfgs, &bound);
+        incomplete_set.extend(lost.finish());
+    }
+
     let scc_order = if has_any_spec {
         let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
         if relevant.is_empty() {
-            return InterprocOutput::default();
+            return InterprocOutput {
+                incomplete: incomplete_set.into_iter().collect(),
+                lost_taint_skipped,
+                ..InterprocOutput::default()
+            };
         }
         compute_tarjan_sccs_subset(model, Some(&relevant))
     } else {
@@ -1318,6 +1592,10 @@ pub fn solve_taint_rule_with_bound_specs(
     let max_scc_rounds = limits.max_scc_rounds.max(1);
 
     for scc in &scc_order {
+        if limits.should_stop() {
+            incomplete_set.extend(stopped_site(model, scc, limits));
+            break;
+        }
         let is_cyclic = scc.len() > 1
             || scc
                 .first()
@@ -1328,6 +1606,12 @@ pub fn solve_taint_rule_with_bound_specs(
         for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
+                if limits.should_stop() {
+                    incomplete_set.extend(stopped_site(model, scc, limits));
+                    // Cut short, not failed to converge.
+                    scc_changed = false;
+                    break;
+                }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
                 };
@@ -1361,6 +1645,11 @@ pub fn solve_taint_rule_with_bound_specs(
                     remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
 
                 let existing = summaries.entry(fid).or_default();
+                let mut remapped_summary = remapped_summary;
+                if is_cyclic {
+                    let max_depth = limits.max_shape_depth as usize;
+                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
+                }
                 let changed = existing.join_from(&remapped_summary);
                 scc_changed |= changed;
             }
@@ -1388,7 +1677,27 @@ pub fn solve_taint_rule_with_bound_specs(
         summaries,
         incomplete: incomplete_set.into_iter().collect(),
         scc_order,
+        lost_taint_skipped,
     }
+}
+
+/// The diagnostic for a solve cut short before finishing `scc`. Only a deadline is recorded:
+/// a cancelled solve is discarded by its caller.
+pub(crate) fn stopped_site(
+    model: &ProgramModel,
+    scc: &[FuncId],
+    limits: &TaintLimits<'_>,
+) -> Option<IncompleteSiteKey> {
+    limits
+        .deadline
+        .filter(|&d| std::time::Instant::now() >= d)?;
+    let file = model.func(*scc.first()?).file;
+    Some(IncompleteSiteKey::new(
+        file,
+        ByteSpan::new(0, 0),
+        IncompleteCode::ScanTimeoutExceeded,
+        None,
+    ))
 }
 
 // =============================================================================
@@ -1575,7 +1884,7 @@ fn terminator_rval(term: &Terminator) -> Option<&Rval> {
     }
 }
 
-/// Bundled inputs to [`solve_taint_rule_incremental`].
+/// Bundled inputs to [`solve_taint_flows_incremental`].
 pub struct IncrementalSolveInput<'a> {
     pub model: &'a ProgramModel,
     pub cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
@@ -1583,13 +1892,13 @@ pub struct IncrementalSolveInput<'a> {
     pub file_texts: &'a BTreeMap<FileId, &'a str>,
     pub rule_id: RuleId,
     pub library_models: &'a LibraryModelCatalog,
-    pub limits: &'a TaintLimits,
+    pub limits: &'a TaintLimits<'a>,
     pub dirty_files: &'a BTreeSet<FileId>,
     /// `(old_span_map, new_span_map)` pairs for dirty files that retained a prior [`FileSpanMap`].
     pub changed_span_maps: &'a BTreeMap<FileId, (&'a FileSpanMap, &'a FileSpanMap)>,
 }
 
-/// Observability counters returned by [`solve_taint_rule_incremental`].
+/// Observability counters returned by [`solve_taint_flows_incremental`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct IncrementalSolveStats {
     pub scc_solves: usize,
@@ -1623,6 +1932,7 @@ pub struct IncrementalRuleCache {
         BTreeMap<(FileId, CallableId), BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>>,
     prev_param_names: BTreeMap<(FileId, CallableId), Vec<String>>,
     prev_is_cyclic: BTreeMap<(FileId, CallableId), bool>,
+    lost: LostTaintMemo,
 }
 
 impl IncrementalRuleCache {
@@ -1678,6 +1988,16 @@ impl IncrementalRuleCache {
         });
 
         for &file in files_to_check {
+            // A file with neither specs nor CFGs loaded says nothing about its endpoints:
+            // keep what an earlier sync recorded.
+            let loaded = raw_specs_by_file.contains_key(&file)
+                || model
+                    .local_to_func
+                    .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
+                    .any(|(_, fid)| cfgs.contains_key(fid));
+            if !loaded {
+                continue;
+            }
             let old_src: Vec<_> = self
                 .fn_has_source
                 .range((file, CallableId(0))..=(file, CallableId(u32::MAX)))
@@ -1720,8 +2040,53 @@ impl IncrementalRuleCache {
         }
     }
 
+    /// Whether a source and a sink of the rule are both in `model`, so that the lost-taint pass
+    /// has something to do.
+    pub fn has_source_and_sink(&self, model: &ProgramModel) -> bool {
+        let present = |keys: &BTreeSet<(FileId, CallableId)>| {
+            keys.iter().any(|&(f, c)| model.func_id(f, c).is_some())
+        };
+        present(&self.fn_has_source) && present(&self.fn_has_sink)
+    }
+
+    /// Starts the rule's lost-taint pass from the cached endpoints, keeping what the previous
+    /// revision found about functions an edit to `dirty_files` cannot have changed. Run it
+    /// after the solve, and end it with [`keep_lost_taint`](Self::keep_lost_taint).
+    pub fn lost_taint_pass<'a>(
+        &mut self,
+        model: &'a ProgramModel,
+        library_models: &'a LibraryModelCatalog,
+        limits: TaintLimits<'a>,
+        dirty_files: &BTreeSet<FileId>,
+    ) -> LostTaintPass<'a> {
+        let endpoints = |keys: &BTreeSet<(FileId, CallableId)>| -> BTreeSet<FuncId> {
+            keys.iter()
+                .filter_map(|&(f, c)| model.func_id(f, c))
+                .collect()
+        };
+        let scope = compute_lost_scope(
+            model,
+            &endpoints(&self.fn_has_source),
+            &endpoints(&self.fn_has_sink),
+        );
+        LostTaintPass::resume(
+            model,
+            library_models,
+            scope,
+            limits,
+            &mut self.lost,
+            dirty_files,
+        )
+    }
+
+    /// Ends a [`lost_taint_pass`](Self::lost_taint_pass) and returns its gaps.
+    pub fn keep_lost_taint(&mut self, pass: LostTaintPass<'_>) -> Vec<IncompleteSiteKey> {
+        pass.finish_into(&mut self.lost)
+    }
+
     /// Updates cached source/sink presence for `dirty_files` and returns the exact set of
-    /// `FileId`s whose CFGs/RawSpecs may be needed to incrementally solve this rule.
+    /// `FileId`s whose CFGs/RawSpecs may be needed to solve this rule with
+    /// [`solve_taint_flows_incremental`].
     pub fn plan_needed_files(
         &mut self,
         model: &ProgramModel,
@@ -1994,8 +2359,9 @@ fn apply_remaps_to_trace_data(
 /// Incrementally solves context-sensitive interprocedural taint for one rule, reusing cached
 /// span-decoupled [`FunctionSummary`]s across revisions and enforcing Early Cutoff #2 (ADR 0005).
 ///
-/// Produces findings, summaries, and completeness diagnostics identical to [`solve_taint_rule`].
-pub fn solve_taint_rule_incremental(
+/// Produces findings, summaries, and completeness diagnostics identical to [`solve_taint_flows`].
+/// Lost taint is the caller's to add, with [`IncrementalRuleCache::lost_taint_pass`].
+pub fn solve_taint_flows_incremental(
     input: &IncrementalSolveInput<'_>,
     cache: &mut IncrementalRuleCache,
 ) -> (InterprocOutput, IncrementalSolveStats) {
@@ -2239,6 +2605,13 @@ pub fn solve_taint_rule_incremental(
             continue;
         }
 
+        if limits.should_stop() {
+            new_scc_incomplete.insert(
+                scc_keys,
+                stopped_site(model, scc, limits).into_iter().collect(),
+            );
+            break;
+        }
         stats.scc_solves += 1;
 
         // Pre-bind taint specs only for callables in this dirty SCC that were not already bound.
@@ -2275,6 +2648,9 @@ pub fn solve_taint_rule_incremental(
         for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
+                if limits.should_stop() {
+                    break;
+                }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
                 };
@@ -2328,6 +2704,11 @@ pub fn solve_taint_rule_incremental(
                     remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
 
                 let existing = summaries.entry(fid).or_default();
+                let mut remapped_summary = remapped_summary;
+                if is_cyclic {
+                    let max_depth = limits.max_shape_depth as usize;
+                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
+                }
                 let changed = existing.join_from(&remapped_summary);
                 scc_changed |= changed;
             }
@@ -2501,6 +2882,7 @@ pub fn solve_taint_rule_incremental(
             summaries,
             incomplete: all_incomplete.into_iter().collect(),
             scc_order,
+            lost_taint_skipped: false,
         },
         stats,
     )
@@ -2621,6 +3003,88 @@ fn merge_trace_data(
     (src_remap, sink_remap)
 }
 
+/// Rewrites the parameter paths one more round of a recursion added to `seen`, the summary of
+/// the rounds before it, so that the fixpoint converges. See [`widen`].
+fn widen_recursive_paths(
+    new: &mut FunctionSummary,
+    trace_data: &mut SummaryTraceData,
+    seen: &FunctionSummary,
+    max_depth: usize,
+) {
+    if seen.is_empty() {
+        return;
+    }
+    // `None` drops a path `seen` already describes, `Some` replaces or keeps it.
+    fn rewrite<'a>(
+        path: &AccessPath,
+        seen: impl Iterator<Item = &'a AccessPath> + Clone,
+        max_depth: usize,
+    ) -> Option<AccessPath> {
+        let paths = seen
+            .filter(|p| p.param_idx == path.param_idx)
+            .map(|p| p.offsets.as_slice());
+        if paths.clone().any(|p| covers(p, &path.offsets)) {
+            return None;
+        }
+        let offsets = widen(&path.offsets, paths, max_depth).unwrap_or(path.offsets.clone());
+        Some(AccessPath::new(path.param_idx, offsets))
+    }
+    fn rekey<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to: Option<K>) {
+        if let Some(steps) = map.remove(from)
+            && let Some(to) = to
+        {
+            upsert_shortest_trace(map, to, steps);
+        }
+    }
+
+    for (dst, sources) in &mut new.param_to_return {
+        let Some(old) = seen.param_to_return.get(dst) else {
+            continue;
+        };
+        for path in std::mem::take(sources) {
+            let to = rewrite(&path, old.iter(), max_depth);
+            if to.as_ref() != Some(&path) {
+                rekey(
+                    &mut trace_data.param_ret_traces,
+                    &(dst.clone(), path),
+                    to.clone().map(|p| (dst.clone(), p)),
+                );
+            }
+            sources.extend(to);
+        }
+    }
+    new.param_to_return.retain(|_, sources| !sources.is_empty());
+
+    for (path, sink_func, sink_id) in std::mem::take(&mut new.param_to_sink) {
+        let old = seen
+            .param_to_sink
+            .iter()
+            .filter(|(_, f, k)| (*f, *k) == (sink_func, sink_id))
+            .map(|(p, ..)| p);
+        let to = rewrite(&path, old, max_depth);
+        if to.as_ref() != Some(&path) {
+            rekey(
+                &mut trace_data.param_sink_traces,
+                &(path, sink_func, sink_id),
+                to.clone().map(|p| (p, sink_func, sink_id)),
+            );
+        }
+        new.param_to_sink
+            .extend(to.map(|p| (p, sink_func, sink_id)));
+    }
+
+    for (dst, sources) in &mut new.param_to_param_mutation {
+        let Some(old) = seen.param_to_param_mutation.get(dst) else {
+            continue;
+        };
+        for path in std::mem::take(sources) {
+            sources.extend(rewrite(&path, old.iter(), max_depth));
+        }
+    }
+    new.param_to_param_mutation
+        .retain(|_, sources| !sources.is_empty());
+}
+
 struct FnSolveEnv<'a> {
     model: &'a ProgramModel,
     summaries: &'a BTreeMap<FuncId, FunctionSummary>,
@@ -2628,7 +3092,7 @@ struct FnSolveEnv<'a> {
     file_texts: &'a BTreeMap<FileId, &'a str>,
     rule_id: RuleId,
     library_models: &'a LibraryModelCatalog,
-    limits: &'a TaintLimits,
+    limits: &'a TaintLimits<'a>,
 }
 
 struct FnSummaryResult {
@@ -2670,10 +3134,21 @@ fn analyze_function_summary(
             span: cfg.origin.range,
             message: format!("parameter #{idx}"),
         };
-        entry_env.insert(
-            VarBase::Local(sym),
-            SymShape::from_set(SymTaintSet::single(origin, vec![step])),
-        );
+        let mut set = SymTaintSet::single(origin, vec![step]);
+        for source in specs.param_sources.get(&idx).into_iter().flatten() {
+            let step = TaintTraceStep {
+                kind: TraceStepKind::Source,
+                file: source.file,
+                span: source.span,
+                message: snippet_from_texts(file_texts, source.file, source.span),
+            };
+            let origin = SymOrigin::Source {
+                file: source.file,
+                span: source.span,
+            };
+            set.insert_uncovered(origin, &[step]);
+        }
+        entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
     }
 
     let mut in_envs: Vec<Option<SymEnv>> = vec![None; n];
@@ -2692,6 +3167,7 @@ fn analyze_function_summary(
     worklist.push_back(cfg.entry);
     in_queue[cfg.entry.0 as usize] = true;
 
+    let loop_header = loop_headers(cfg.entry, &succs);
     let mut visits: Vec<u32> = vec![0; n];
     let mut cfg_budget_exceeded = false;
     let mut depth_exceeded = false;
@@ -2704,6 +3180,11 @@ fn analyze_function_summary(
         BTreeMap::new();
     let mut ret_shape = SymShape::bot();
 
+    let mut written_through: BTreeSet<VarBase> = cfg
+        .written_through
+        .iter()
+        .map(|&sym| VarBase::Local(sym))
+        .collect();
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,
@@ -2720,6 +3201,7 @@ fn analyze_function_summary(
         depth_exceeded: &mut depth_exceeded,
         trace_truncated: &mut trace_truncated,
         poly_exceeded: &mut poly_exceeded,
+        written_through: &mut written_through,
         summary: &mut summary,
         local_td: &mut local_td,
         findings: &mut findings,
@@ -2794,6 +3276,15 @@ fn analyze_function_summary(
                 None => {
                     in_envs[si] = Some(env.clone());
                     true
+                }
+                Some(existing) if loop_header[si] => {
+                    let mut incoming = env.clone();
+                    for (var, shape) in &mut incoming {
+                        if let Some(seen) = existing.get(var) {
+                            shape.widen_from(seen, ctx.max_shape_depth);
+                        }
+                    }
+                    join_sym_env(existing, &incoming, ctx.max_shape_depth, ctx.depth_exceeded)
                 }
                 Some(existing) => {
                     join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
@@ -2903,6 +3394,33 @@ fn analyze_function_summary(
     }
 }
 
+/// The blocks some edge jumps back to, found by a depth-first walk from `entry`.
+fn loop_headers(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> Vec<bool> {
+    let mut header = vec![false; succs.len()];
+    // `false` while a block is on the walk's stack, `true` once it is finished.
+    let mut state: Vec<Option<bool>> = vec![None; succs.len()];
+    let mut stack = vec![(entry.0 as usize, 0)];
+    state[entry.0 as usize] = Some(false);
+    while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+        let Some(&succ) = succs[block].get(*next) else {
+            state[block] = Some(true);
+            stack.pop();
+            continue;
+        };
+        *next += 1;
+        let succ = succ.0 as usize;
+        match state[succ] {
+            None => {
+                state[succ] = Some(false);
+                stack.push((succ, 0));
+            }
+            Some(false) => header[succ] = true,
+            Some(true) => {}
+        }
+    }
+    header
+}
+
 fn join_sym_env(
     dst: &mut SymEnv,
     src: &SymEnv,
@@ -2964,6 +3482,8 @@ struct InterprocTransferCtx<'a> {
     depth_exceeded: &'a mut bool,
     trace_truncated: &'a mut bool,
     poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
+    /// Variables whose whole value the caller observes when they are parameters.
+    written_through: &'a mut BTreeSet<VarBase>,
     summary: &'a mut FunctionSummary,
     local_td: &'a mut SummaryTraceData,
     findings: &'a mut BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding>,
@@ -2988,6 +3508,14 @@ impl<'a> InterprocTransferCtx<'a> {
         SymShape::from_set(SymTaintSet::single(origin, vec![step]))
     }
 
+    /// Notes a write of the whole value behind `base`, such as a callee filling a buffer the
+    /// caller passed in, so it propagates when `base` is a parameter.
+    fn note_write_through(&mut self, base: VarBase, offsets: &[LvalOffset]) {
+        if offsets.is_empty() {
+            self.written_through.insert(base);
+        }
+    }
+
     fn record_param_mutations(&mut self, env: &SymEnv) {
         let func_meta = self.model.func(self.func_id);
         for (pidx, &sym) in self.cfg.params.iter().enumerate() {
@@ -3008,8 +3536,9 @@ impl<'a> InterprocTransferCtx<'a> {
                 &mut paths,
             );
             for (dst_off, taint_set) in paths {
-                if dst_off.is_empty() {
-                    // Only record mutations of fields/containers on parameters (not simple local reassignments).
+                if dst_off.is_empty() && !self.written_through.contains(&VarBase::Local(sym)) {
+                    // A plain reassignment of a parameter stays local; only field, container and
+                    // write-through mutations reach the caller.
                     continue;
                 }
                 let mut_path = AccessPath::new(pidx as u32, dst_off);
@@ -3054,6 +3583,7 @@ impl<'a> InterprocTransferCtx<'a> {
             return SymShape::bot();
         }
         let mut shape = match &rv.kind {
+            RvalKind::Var(_) if self.specs.is_base_cleared(rv, rv.origin.range) => SymShape::bot(),
             RvalKind::Var(lval) => env.get(&lval.base).map_or_else(SymShape::bot, |s| {
                 s.read_shape(&lval.offsets, self.max_shape_depth, self.depth_exceeded)
             }),
@@ -3373,6 +3903,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             if let Some(buf_lval) = crate::models::extract_buffer_lval(arg)
                                 && !matches!(buf_lval.base, VarBase::Temp(_))
                             {
+                                self.note_write_through(buf_lval.base, &buf_lval.offsets);
                                 let entry = env.entry(buf_lval.base).or_insert_with(SymShape::bot);
                                 entry.write(
                                     &buf_lval.offsets,
@@ -3393,8 +3924,6 @@ impl<'a> InterprocTransferCtx<'a> {
                 // Look up resolved call targets in `ProgramModel::call_graph`.
                 let site_key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr.id);
                 if let Some(site_meta) = self.model.call_graph.site(&site_key) {
-                    let is_fire_and_forget =
-                        matches!(site_meta.resolution, CallResolution::FireAndForget(_));
                     let (mut targets, is_resolved) = match &site_meta.resolution {
                         CallResolution::Resolved(ts) => (ts.clone(), true),
                         CallResolution::PolymorphicMayTaint(ts)
@@ -3415,26 +3944,6 @@ impl<'a> InterprocTransferCtx<'a> {
                                 .push((instr.origin.file, instr.origin.range));
                         }
 
-                        // Build base positional actual-arg shapes (keyword args are mapped per-target below
-                        // since polymorphic targets may have distinct formal parameter names).
-                        let mut base_actual_shapes: Vec<SymShape> = Vec::new();
-                        let mut base_actual_lvals: Vec<Option<octo_core::Lval>> = Vec::new();
-                        let is_ctor_call = site_meta.receiver_binds_self && receiver.is_none();
-                        if site_meta.receiver_binds_self {
-                            if let Some(rs) = &recv_shape {
-                                base_actual_shapes.push(rs.clone());
-                                base_actual_lvals.push(receiver.as_ref().and_then(extract_lval));
-                            } else {
-                                // Constructor call `MyClass(arg0, ...)` binds `dst` as `self` (param 0).
-                                base_actual_shapes.push(SymShape::bot());
-                                base_actual_lvals.push(dst.clone());
-                            }
-                        }
-                        for (i, ash) in arg_shapes.iter().enumerate() {
-                            base_actual_shapes.push(ash.clone());
-                            base_actual_lvals.push(extract_lval(&args[i]));
-                        }
-
                         let call_step = TaintTraceStep {
                             kind: TraceStepKind::Call,
                             file: instr.origin.file,
@@ -3447,34 +3956,33 @@ impl<'a> InterprocTransferCtx<'a> {
                             let Some(tsum) = self.summaries.get(&target_fid) else {
                                 continue;
                             };
-                            let mut actual_shapes = base_actual_shapes.clone();
-                            let mut actual_lvals = base_actual_lvals.clone();
-                            if !kwargs.is_empty() {
-                                let target_meta = self.model.func(target_fid);
-                                for (kwi, (kw_name, _)) in kwargs.iter().enumerate() {
-                                    if let Some(pidx) =
-                                        target_meta.param_names.iter().position(|n| n == kw_name)
-                                    {
-                                        if actual_shapes.len() <= pidx {
-                                            actual_shapes.resize(pidx + 1, SymShape::bot());
-                                            actual_lvals.resize(pidx + 1, None);
-                                        }
-                                        actual_shapes[pidx].join(
-                                            &kwarg_shapes[kwi],
+                            let param_names = &self.model.func(target_fid).param_names;
+                            let binding = Binding::new(call, site_meta, param_names);
+                            let mut actual_shapes: Vec<SymShape> =
+                                Vec::with_capacity(binding.params.len());
+                            for inputs in &binding.params {
+                                let mut shape = SymShape::bot();
+                                for &input in inputs {
+                                    let passed = match input {
+                                        Input::Receiver => recv_shape.as_ref(),
+                                        Input::Arg(i) => arg_shapes.get(i),
+                                        Input::Kwarg(i) => kwarg_shapes.get(i),
+                                    };
+                                    if let Some(passed) = passed {
+                                        shape.join(
+                                            passed,
                                             self.max_shape_depth,
                                             self.depth_exceeded,
                                         );
-                                        if let RvalKind::Var(lv) = &kwargs[kwi].1.kind {
-                                            actual_lvals[pidx] = Some(lv.clone());
-                                        }
                                     }
                                 }
+                                actual_shapes.push(shape);
                             }
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
 
                             // 1. param -> return (skipped for FireAndForget calls such as `go f(x)`)
-                            if !is_fire_and_forget {
+                            if binding.returns {
                                 for (dst_off, src_paths) in &tsum.param_to_return {
                                     for ap in src_paths {
                                         let Some(ash) = actual_shapes.get(ap.param_idx as usize)
@@ -3662,7 +4170,7 @@ impl<'a> InterprocTransferCtx<'a> {
 
                             // 4. direct receiver / out-parameter mutations
                             for (mut_ap, src_paths) in &tsum.param_to_param_mutation {
-                                let is_ctor_self = is_ctor_call && mut_ap.param_idx == 0;
+                                let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
                                 if is_ctor_self {
                                     for sp in src_paths {
                                         let Some(ash) = actual_shapes.get(sp.param_idx as usize)
@@ -3701,14 +4209,11 @@ impl<'a> InterprocTransferCtx<'a> {
                                     }
                                     continue;
                                 }
-                                let Some(Some(dst_lv)) =
-                                    actual_lvals.get(mut_ap.param_idx as usize)
+                                let idx = mut_ap.param_idx as usize;
+                                let Some(dst_lv) = binding.written_to(call, idx, passed_lval)
                                 else {
                                     continue;
                                 };
-                                if matches!(dst_lv.base, VarBase::Temp(_)) {
-                                    continue;
-                                }
                                 let mut full_off = dst_lv.offsets.clone();
                                 full_off.extend(mut_ap.offsets.iter().cloned());
                                 for sp in src_paths {
@@ -3728,6 +4233,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                         self.max_trace_hops,
                                         self.trace_truncated,
                                     );
+                                    self.note_write_through(dst_lv.base, &full_off);
                                     let entry =
                                         env.entry(dst_lv.base).or_insert_with(SymShape::bot);
                                     let mut cur = entry.read_shape(
@@ -3745,7 +4251,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 }
                             }
                             for (mut_ap, src_id) in &tsum.internal_source_to_param_mutation {
-                                let is_ctor_self = is_ctor_call && mut_ap.param_idx == 0;
+                                let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
                                 if let Some(td) = ttd
                                     && let Some(&(sfile, sspan, ref ssnip)) =
                                         td.source_meta.get(*src_id as usize)
@@ -3794,16 +4300,14 @@ impl<'a> InterprocTransferCtx<'a> {
                                         );
                                         continue;
                                     }
-                                    let Some(Some(dst_lv)) =
-                                        actual_lvals.get(mut_ap.param_idx as usize)
+                                    let idx = mut_ap.param_idx as usize;
+                                    let Some(dst_lv) = binding.written_to(call, idx, passed_lval)
                                     else {
                                         continue;
                                     };
-                                    if matches!(dst_lv.base, VarBase::Temp(_)) {
-                                        continue;
-                                    }
                                     let mut full_off = dst_lv.offsets.clone();
                                     full_off.extend(mut_ap.offsets.iter().cloned());
+                                    self.note_write_through(dst_lv.base, &full_off);
                                     let entry =
                                         env.entry(dst_lv.base).or_insert_with(SymShape::bot);
                                     let mut cur = entry.read_shape(
@@ -3852,13 +4356,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     CallTarget::Dynamic(_) => None,
                 };
 
-                if call_model.is_some_and(|m| m.mutates_receiver)
-                    && let Some(Rval {
-                        kind: RvalKind::Var(recv_lval),
-                        ..
-                    }) = receiver
-                    && !matches!(recv_lval.base, VarBase::Temp(_))
-                {
+                if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call)) {
                     let flat_args = arg_shape.flatten_all(self.depth_exceeded);
                     if !flat_args.is_empty() {
                         let entry = env.entry(recv_lval.base).or_insert_with(SymShape::bot);
@@ -3889,16 +4387,13 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                if call_model.is_some_and(|m| m.mutates_arg0_from_rest)
-                    && args.len() >= 2
-                    && let Some(dst_lval) = crate::models::extract_buffer_lval(&args[0])
-                    && !matches!(dst_lval.base, VarBase::Temp(_))
-                {
+                if let Some(dst_lval) = call_model.and_then(|m| filled_first_argument(m, call)) {
                     let mut src_shape = SymShape::bot();
                     for ash in &arg_shapes[1..] {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
                     }
                     if !src_shape.is_empty() {
+                        self.note_write_through(dst_lval.base, &dst_lval.offsets);
                         let appends = call_model.is_some_and(|m| m.appends_arg0);
                         let entry = env.entry(dst_lval.base).or_insert_with(SymShape::bot);
                         if appends {
@@ -3963,14 +4458,5 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
-    }
-}
-
-/// Extracts an assignable [`octo_core::Lval`] from a direct variable or unary address-of (`&x`) rval.
-fn extract_lval(rv: &Rval) -> Option<octo_core::Lval> {
-    match &rv.kind {
-        RvalKind::Var(lv) => Some(lv.clone()),
-        RvalKind::Unary(inner) => extract_lval(inner),
-        _ => None,
     }
 }

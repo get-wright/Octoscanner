@@ -1,11 +1,13 @@
-//! Language-agnostic intraprocedural taint engine for Octoscanner.
+//! Language-agnostic taint engine for Octoscanner.
 //!
 //! This crate depends **only** on `octo-core` (workspace crate) and `rustc-hash` (ADR 0004).
 
 mod bind;
+mod call;
 mod interproc;
+mod lost;
 mod models;
-mod shape;
+mod path;
 mod solver;
 
 pub use bind::{
@@ -15,13 +17,10 @@ pub use bind::{
 pub use interproc::{
     AccessPath, CallableSpanTable, FileSpanMap, FunctionSummary, IncrementalRuleCache,
     IncrementalSolveInput, IncrementalSolveStats, InterprocFinding, InterprocOutput,
-    compute_relevant_funcs, compute_tarjan_sccs, solve_taint_rule, solve_taint_rule_incremental,
-    solve_taint_rule_with_bound_specs,
+    compute_lost_scope, compute_relevant_funcs, compute_tarjan_sccs, solve_taint_flows,
+    solve_taint_flows_incremental, solve_taint_rule, solve_taint_rule_with_bound_specs,
 };
+pub use lost::{LostTaintPass, callee_first_file_batches};
 pub use models::{LibraryCallModel, LibraryModelCatalog};
 pub use octo_core::ExactnessDefaults;
-pub use shape::{TaintOrigin, TaintSet, TaintShape, TraceStepEntry};
-pub use solver::{
-    LocalTaintOutput, TaintFinding, TaintLimits, TaintTraceStep, analyze_local_taint,
-    analyze_local_taint_with_hints, analyze_local_taint_with_rule,
-};
+pub use solver::{TaintLimits, TaintTraceStep};

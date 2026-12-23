@@ -8,6 +8,7 @@ mod c_index;
 mod c_lower;
 mod c_pattern;
 mod c_preproc;
+mod chain;
 mod cpp_cfg;
 mod cpp_index;
 mod cpp_lower;

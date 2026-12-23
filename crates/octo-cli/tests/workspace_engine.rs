@@ -5,15 +5,18 @@
 //! summaries/diagnostics, and ADR 0003 exit classification) against cold `octoscanner scan`.
 
 use octo_cli::engine::{
-    CacheConfig, EngineConfig, EngineUpdateError, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine,
+    CacheConfig, EngineConfig, EngineUpdateError, FileWatchAdapter, InMemoryWatchAdapter,
+    RevisionAbort, WatchEvent, WorkspaceEngine, WorkspaceSource,
 };
 use octo_core::{ExitCode, ScanReport, render_json};
 use octo_match::RuleSource;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -1118,6 +1121,428 @@ rules:
     );
 }
 
+const BASE_READ_RULES: &str = r#"
+rules:
+  - id: base-read
+    languages: [python, c]
+    mode: taint
+    message: tainted value reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: event
+        exact: true
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+#[test]
+fn reads_through_a_source_base_match_cold_scan_after_edits() {
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("h.py", "def helper(x):\n    sink(x)\n"),
+        ("m.py", "def g(event):\n    pass\n"),
+        ("c.c", "void f(char **event) {\n}\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: BASE_READ_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    for (label, path, content, findings) in [
+        (
+            "subscript across files",
+            "m.py",
+            "from h import helper\n\ndef g(event):\n    helper(event[\"a\"])\n",
+            1,
+        ),
+        (
+            "attribute in C",
+            "c.c",
+            "void f(struct E *event) {\n\tsink(event->a);\n}\n",
+            2,
+        ),
+        (
+            "helper loses its sink",
+            "h.py",
+            "def helper(x):\n    pass\n",
+            1,
+        ),
+    ] {
+        adapter.write(path, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            BASE_READ_RULES,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
+    }
+}
+
+fn reporting() -> EngineConfig {
+    EngineConfig {
+        report_lost_taint: true,
+        ..EngineConfig::default()
+    }
+}
+
+const GAP_RULES: &str = r#"
+rules:
+  - id: lost-call
+    languages: [python, c]
+    mode: taint
+    message: tainted value reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+#[test]
+fn unresolved_call_gaps_match_cold_scan_across_edits() {
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("h.py", "def helper(value):\n    mystery(value)\n"),
+        ("m.py", "def g():\n    pass\n"),
+        ("c.c", "void f(void) {\n}\n"),
+        ("s.py", "def s():\n    sink(1)\n"),
+        ("s.c", "void s(void) {\n\tsink(1);\n}\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: GAP_RULES,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+
+    for (label, path, content, gaps) in [
+        (
+            "taint reaches a helper",
+            "m.py",
+            "from h import helper\n\ndef g():\n    helper(src())\n",
+            1,
+        ),
+        (
+            "helper moves without changing",
+            "h.py",
+            "# moved\n\n\ndef helper(value):\n    mystery(value)\n",
+            1,
+        ),
+        (
+            "unresolved call in C",
+            "c.c",
+            "void f(void) {\n\tmystery(src());\n}\n",
+            2,
+        ),
+        (
+            "helper moves again",
+            "h.py",
+            "def other():\n    pass\n\ndef helper(value):\n\n    mystery(value)\n",
+            2,
+        ),
+        (
+            "source removed",
+            "m.py",
+            "from h import helper\n\ndef g():\n    helper(1)\n",
+            1,
+        ),
+        (
+            "new file calls the helper with taint",
+            "n.py",
+            "from h import helper\n\ndef k():\n    helper(src())\n",
+            2,
+        ),
+        (
+            "helper drops the call without touching specs",
+            "h.py",
+            "def helper(value):\n    pass\n",
+            1,
+        ),
+        (
+            "helper gains a closure without touching specs",
+            "h.py",
+            "def helper(value):\n    def inner():\n        return value\n",
+            2,
+        ),
+        ("unrelated file", "u.py", "def u():\n    pass\n", 2),
+        (
+            "helper forwards to a second file",
+            "h.py",
+            "from i import inner\n\ndef helper(value):\n    inner(value)\n",
+            2,
+        ),
+        (
+            "second file appears",
+            "i.py",
+            "def inner(value):\n    mystery(value)\n",
+            2,
+        ),
+    ] {
+        adapter.write(path, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            GAP_RULES,
+            &["--report-lost-taint"],
+        );
+        let json = report_to_json(&result.report);
+        let found =
+            json["completeness"]["summary"]["precision_gap"]["UNSUPPORTED_LANGUAGE_CONSTRUCT"]
+                .as_u64()
+                .unwrap_or(0);
+        assert_eq!(found, gaps, "[{label}] {json}");
+    }
+}
+
+/// Lost taint is only reported while the program has a sink, so the edit that adds the first
+/// one, or removes the last one, changes the gaps of files it did not touch.
+#[test]
+fn lost_taint_gaps_follow_the_first_and_last_sink_across_edits() {
+    for cap in [CacheConfig::default().max_bytes, 0] {
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            ("h.py", "def helper(value):\n    mystery(value)\n"),
+            (
+                "m.py",
+                "from h import helper\n\ndef g():\n    helper(src())\n",
+            ),
+            ("u.py", "def u():\n    pass\n"),
+            ("c.c", "void f(void) {\n\tmystery(src());\n}\n"),
+        ]);
+        let cfg = EngineConfig {
+            cache: CacheConfig { max_bytes: cap },
+            ..reporting()
+        };
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: GAP_RULES,
+        }];
+        let mut engine = WorkspaceEngine::initialize(cfg, &rules, &adapter).unwrap();
+
+        let check = |label: &str, report: &ScanReport, exit, adapter: &_, gaps: u64| {
+            let label = format!("cap-{cap}: {label}");
+            assert_matches_cold(
+                &label,
+                report,
+                exit,
+                adapter,
+                GAP_RULES,
+                &["--report-lost-taint"],
+            );
+            let json = report_to_json(report);
+            let found =
+                json["completeness"]["summary"]["precision_gap"]["UNSUPPORTED_LANGUAGE_CONSTRUCT"]
+                    .as_u64()
+                    .unwrap_or(0);
+            assert_eq!(found, gaps, "[{label}] {json}");
+        };
+        check(
+            "no sink",
+            &engine.last_result().report,
+            engine.last_result().exit_code,
+            &adapter,
+            0,
+        );
+
+        let no_sink = "def u():\n    pass\n";
+        let sink = "def u():\n    sink(1)\n";
+        for (label, path, content, gaps) in [
+            ("unconnected file gains a sink", "u.py", Some(sink), 1),
+            ("unrelated edit keeps the gap", "n.py", Some(no_sink), 1),
+            ("last sink removed", "u.py", Some(no_sink), 0),
+            ("new file has a sink", "s.py", Some(sink), 1),
+            ("file with the last sink deleted", "s.py", None, 0),
+            (
+                "the source file gains a sink",
+                "m.py",
+                Some(
+                    "from h import helper\n\ndef g():\n    helper(src())\n\ndef s():\n    sink(1)\n",
+                ),
+                1,
+            ),
+            (
+                "and loses it",
+                "m.py",
+                Some("from h import helper\n\ndef g():\n    helper(src())\n"),
+                0,
+            ),
+            (
+                "first sink in C",
+                "s.c",
+                Some("void s(void) {\n\tsink(1);\n}\n"),
+                1,
+            ),
+            (
+                "last sink in C removed",
+                "s.c",
+                Some("void s(void) {\n}\n"),
+                0,
+            ),
+        ] {
+            match content {
+                Some(content) => adapter.write(path, content),
+                None => adapter.delete(path),
+            }
+            let result = engine.poll_and_apply(&mut adapter);
+            check(label, &result.report, result.exit_code, &adapter, gaps);
+        }
+    }
+}
+
+/// Watch revisits lost taint only where an edit can change it. What an untouched caller gets
+/// from an edited callee, and what a call cycle passes around, must still match a cold scan.
+#[test]
+fn revisited_lost_taint_matches_cold_scan_when_callees_change() {
+    for cap in [CacheConfig::default().max_bytes, 0] {
+        let pass_on = "def keep(x):\n    return x\n";
+        let drop = "def keep(x):\n    return \"c\"\n";
+        let ping_taints = "from pong import pong\n\ndef ping(out, n):\n    if n:\n        pong(out, n)\n    else:\n        out.append(src())\n";
+        let ping_clean = "from pong import pong\n\ndef ping(out, n):\n    if n:\n        pong(out, n)\n    else:\n        out.append(1)\n";
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            ("s.py", "def s():\n    sink(1)\n"),
+            ("keep.py", pass_on),
+            (
+                "a.py",
+                "from wrap import wrap\nfrom far import lose\n\ndef a():\n    lose(wrap(src()))\n",
+            ),
+            // Untouched throughout, and what it returns depends on the file that is edited.
+            (
+                "wrap.py",
+                "from keep import keep\n\ndef wrap(y):\n    return keep(y)\n",
+            ),
+            ("far.py", "def lose(x):\n    mystery(x)\n"),
+            ("ping.py", ping_taints),
+            (
+                "pong.py",
+                "from ping import ping\n\ndef pong(out, n):\n    ping(out, n - 1)\n",
+            ),
+            (
+                "b.py",
+                "from pong import pong\n\ndef b():\n    got = []\n    pong(got, 3)\n    mystery_b(got)\n",
+            ),
+            (
+                "n.py",
+                "from late import late\n\ndef n():\n    late(value=src())\n",
+            ),
+        ]);
+        let cfg = EngineConfig {
+            cache: CacheConfig { max_bytes: cap },
+            ..reporting()
+        };
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: GAP_RULES,
+        }];
+        let mut engine = WorkspaceEngine::initialize(cfg, &rules, &adapter).unwrap();
+
+        let check = |label: &str, report: &ScanReport, exit, adapter: &_, lost: &[&str]| {
+            let label = format!("cap-{cap}: {label}");
+            assert_matches_cold(
+                &label,
+                report,
+                exit,
+                adapter,
+                GAP_RULES,
+                &["--report-lost-taint"],
+            );
+            let json = report_to_json(report);
+            let found: BTreeSet<&str> = json["completeness"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT")
+                .map(|d| d["file"].as_str().unwrap())
+                .collect();
+            assert_eq!(found, lost.iter().copied().collect(), "[{label}] {json}");
+        };
+        check(
+            "start",
+            &engine.last_result().report,
+            engine.last_result().exit_code,
+            &adapter,
+            &["b.py", "far.py", "n.py"],
+        );
+
+        for (label, path, content, lost) in [
+            (
+                "callee stops returning its argument",
+                "keep.py",
+                drop,
+                &["b.py", "n.py"][..],
+            ),
+            (
+                "and returns it again",
+                "keep.py",
+                pass_on,
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "far callee moves",
+                "far.py",
+                "# moved\ndef lose(x):\n    mystery(x)\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "callee gains a parameter before the used one",
+                "far.py",
+                "def lose(flag, x=None):\n    mystery(x)\n",
+                &["b.py", "n.py"],
+            ),
+            (
+                "and loses it",
+                "far.py",
+                "def lose(x):\n    mystery(x)\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "the source leaves a call cycle",
+                "ping.py",
+                ping_clean,
+                &["far.py", "n.py"],
+            ),
+            (
+                "and comes back",
+                "ping.py",
+                ping_taints,
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "the cycle is broken",
+                "pong.py",
+                "def pong(out, n):\n    pass\n",
+                &["far.py", "n.py"],
+            ),
+            (
+                "and closed again",
+                "pong.py",
+                "from ping import ping\n\ndef pong(out, n):\n    ping(out, n - 1)\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+            (
+                "the missing module appears, which resolves an untouched call",
+                "late.py",
+                "def late(value):\n    pass\n",
+                &["b.py", "far.py"],
+            ),
+            (
+                "its parameter is renamed, so the keyword binds nothing",
+                "late.py",
+                "def late(other):\n    pass\n",
+                &["b.py", "far.py", "n.py"],
+            ),
+        ] {
+            adapter.write(path, content);
+            let result = engine.poll_and_apply(&mut adapter);
+            check(label, &result.report, result.exit_code, &adapter, lost);
+        }
+    }
+}
+
 #[test]
 fn toggling_taint_exactness_on_sanitizer_and_source_matches_cold_scan() {
     let make_rules = |src_exact: bool, san_exact: bool| {
@@ -1282,6 +1707,554 @@ fn overflow_and_syntax_error_exit_code_3_match_cold_scan() {
         engine.last_result().exit_code,
         &adapter,
         MULTI_RULES,
+        &[],
+    );
+}
+
+// =============================================================================
+// Watch must equal a cold scan (PR #17 review)
+// =============================================================================
+
+const SRC_SINK_RULES: &str = r#"
+rules:
+  - id: src-to-sink
+    languages: [python]
+    mode: taint
+    message: tainted value reaches sink
+    severity: ERROR
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+/// A sink file that no source reaches yet must still be remembered when a later edit adds the
+/// source.
+#[test]
+fn sink_in_newly_added_file_is_found_once_a_later_edit_calls_it() {
+    let mut adapter =
+        InMemoryWatchAdapter::from_files([("m.py", "import missing\n\ndef g():\n    pass\n")]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    let steps: [(&str, &str, &str); 3] = [
+        ("add helper", "h.py", "def helper(x):\n    sink(x)\n"),
+        (
+            "call helper",
+            "m.py",
+            "from h import helper\n\ndef g():\n    helper(src())\n",
+        ),
+        (
+            "edit again",
+            "m.py",
+            "from h import helper\n\ndef g():\n    value = src()\n    helper(value)\n",
+        ),
+    ];
+    for (label, path, content) in steps {
+        adapter.write(path, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            SRC_SINK_RULES,
+            &[],
+        );
+    }
+    assert_eq!(engine.last_result().report.findings.len(), 1);
+}
+
+/// An in-memory workspace in which chosen files can stop being readable without any event.
+struct LockableSource {
+    files: InMemoryWatchAdapter,
+    locked: BTreeSet<String>,
+}
+
+impl WorkspaceSource for LockableSource {
+    fn read_file(&self, rel_path: &str, max_bytes: u64) -> Result<Option<Arc<str>>, String> {
+        if self.locked.contains(rel_path) {
+            return Err(format!("permission denied: {rel_path}"));
+        }
+        self.files.read_file(rel_path, max_bytes)
+    }
+
+    fn list_files(&self) -> Result<Vec<String>, String> {
+        self.files.list_files()
+    }
+
+    fn path_exists(&self, rel_path: &str) -> bool {
+        self.files.path_exists(rel_path)
+    }
+}
+
+/// Cold scan of the same workspace with the locked files made unreadable on disk.
+#[cfg(unix)]
+fn cold_scan_locked(source: &LockableSource, rules_yaml: &str) -> Option<(i32, Value)> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("cold_locked");
+    let rules_path = dir.0.join("rules.yaml");
+    fs::write(&rules_path, rules_yaml).unwrap();
+    let src_dir = dir.0.join("src");
+    for (rel, content) in source.files.files() {
+        let path = src_dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content.as_bytes()).unwrap();
+        if source.locked.contains(rel) {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&path).is_ok() {
+                // Privileged users read anything; the scenario cannot be set up for them.
+                return None;
+            }
+        }
+    }
+    let out = Command::new(bin())
+        .args(["scan", "--rules"])
+        .arg(&rules_path)
+        .args(["--format", "json"])
+        .arg(&src_dir)
+        .output()
+        .unwrap();
+    Some((
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    ))
+}
+
+/// Locks `locked` behind the engine's back, edits `edited`, and requires the result of a cold
+/// scan of the same tree: the lost file is recorded, never silently skipped.
+#[cfg(unix)]
+fn assert_reread_failure_is_recorded(
+    files: &[(&str, &str)],
+    rules_yaml: &str,
+    locked: &str,
+    edited: (&str, &str),
+) {
+    let mut source = LockableSource {
+        files: InMemoryWatchAdapter::from_files(files.iter().copied()),
+        locked: BTreeSet::new(),
+    };
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: rules_yaml,
+    }];
+    let config = EngineConfig {
+        cache: CacheConfig { max_bytes: 0 },
+        ..EngineConfig::default()
+    };
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &source).unwrap();
+    assert!(!engine.last_result().report.findings.is_empty());
+
+    source.locked.insert(locked.to_string());
+    source.files.write(edited.0, edited.1);
+    let events = source.files.drain_events();
+    let result = engine.apply_events(&events, &source);
+
+    let Some((cold_code, cold)) = cold_scan_locked(&source, rules_yaml) else {
+        return;
+    };
+    let inc = report_to_json(&result.report);
+    assert_eq!(inc["completeness"], cold["completeness"], "{locked}");
+    assert_eq!(inc["findings"], cold["findings"], "{locked}");
+    assert_eq!(result.exit_code as i32, cold_code, "{locked}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_python_file_is_recorded_when_it_has_to_be_reread() {
+    assert_reread_failure_is_recorded(
+        &[
+            ("h.py", "def helper(x):\n    sink(x)\n"),
+            (
+                "m.py",
+                "from h import helper\n\ndef g():\n    helper(src())\n",
+            ),
+        ],
+        SRC_SINK_RULES,
+        "h.py",
+        (
+            "m.py",
+            "from h import helper\n\ndef g():\n    value = src()\n    helper(value)\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_go_file_is_recorded_when_it_has_to_be_reread() {
+    assert_reread_failure_is_recorded(
+        &[
+            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+            (
+                "h.go",
+                "package main\n\nfunc helper(x string) {\n\tsink(x)\n}\n",
+            ),
+            ("m.go", "package main\n\nfunc g() {\n\thelper(src())\n}\n"),
+        ],
+        &SRC_SINK_RULES.replace("python", "go"),
+        "h.go",
+        (
+            "m.go",
+            "package main\n\nfunc g() {\n\tvalue := src()\n\thelper(value)\n}\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_c_file_is_recorded_when_it_has_to_be_reread() {
+    assert_reread_failure_is_recorded(
+        &[
+            ("h.c", "void helper(char *x) {\n    sink(x);\n}\n"),
+            (
+                "m.c",
+                "void helper(char *x);\nvoid g(void) {\n    helper(src());\n}\n",
+            ),
+        ],
+        &SRC_SINK_RULES.replace("python", "c"),
+        "h.c",
+        (
+            "m.c",
+            "void helper(char *x);\nvoid g(void) {\n    char *v = src();\n    helper(v);\n}\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_file_with_search_findings_is_recorded_when_its_text_is_needed() {
+    assert_reread_failure_is_recorded(
+        &[("h.py", "eval(x)\n"), ("m.py", "clean()\n")],
+        MULTI_RULES,
+        "h.py",
+        ("m.py", "clean(1)\n"),
+    );
+}
+
+const C_AND_CPP_RULES: &str = r#"
+rules:
+  - id: c-gets
+    languages: [c]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: cpp-gets
+    languages: [cpp]
+    severity: ERROR
+    message: gets
+    pattern: gets(...)
+  - id: c-flow
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+  - id: cpp-flow
+    languages: [cpp]
+    mode: taint
+    severity: ERROR
+    message: flow
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+/// A header's language follows its includers as they come and go, as in a cold scan.
+#[test]
+fn header_language_follows_includers_across_edits() {
+    let header = "static void h(char *b) {\n    gets(b);\n    sink(src());\n}\n";
+    let initial = InMemoryWatchAdapter::from_files([("shared.h", header)]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: C_AND_CPP_RULES,
+    }];
+    let config = EngineConfig {
+        cache: CacheConfig { max_bytes: 0 },
+        ..EngineConfig::default()
+    };
+    for config in [EngineConfig::default(), config] {
+        let mut adapter = initial.clone();
+        let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+        let check = |label: &str, engine: &WorkspaceEngine, adapter: &InMemoryWatchAdapter| {
+            let result = engine.last_result();
+            assert_matches_cold(
+                label,
+                &result.report,
+                result.exit_code,
+                adapter,
+                C_AND_CPP_RULES,
+                &[],
+            );
+        };
+        check("header only", &engine, &adapter);
+        assert_eq!(engine.last_result().report.findings.len(), 4);
+
+        let unit = "#include \"shared.h\"\nint main(void) { return 0; }\n";
+        for (label, path, content) in [
+            ("c unit", "lib.c", Some(unit)),
+            ("cpp unit", "app.cpp", Some(unit)),
+            ("c unit stops including", "lib.c", Some("int x;\n")),
+            ("c unit removed", "lib.c", None),
+            ("header edited", "shared.h", Some("class A {};\n")),
+            ("header restored", "shared.h", Some(header)),
+            ("cpp unit removed", "app.cpp", None),
+        ] {
+            match content {
+                Some(content) => adapter.write(path, content),
+                None => adapter.delete(path),
+            }
+            engine.poll_and_apply(&mut adapter);
+            check(label, &engine, &adapter);
+        }
+    }
+}
+
+/// A header analyzed in both C and C++ is solved again in both after each kind of change.
+#[test]
+fn a_header_analyzed_as_c_and_cpp_is_solved_again_in_both() {
+    let header = "static void h(void) {\n    sink(src());\n}\n";
+    let emptied = "static void h(void) {\n}\n";
+    let oversized = format!("{header}/* {} */\n", "x".repeat(200));
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: C_AND_CPP_RULES,
+    }];
+    let config = EngineConfig {
+        max_file_bytes: 150,
+        ..EngineConfig::default()
+    };
+    let mut adapter = InMemoryWatchAdapter::from_files([("d.h", header)]);
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 2);
+
+    for (label, content, findings) in [
+        ("body emptied", Some(emptied), 0),
+        ("body restored", Some(header), 2),
+        ("over the size limit", Some(oversized.as_str()), 0),
+        ("under the size limit again", Some(header), 2),
+        (
+            "C++ only",
+            Some("class K {};\nstatic void h(void) {\n    sink(src());\n}\n"),
+            1,
+        ),
+        ("both again", Some(header), 2),
+        ("deleted", None, 0),
+    ] {
+        match content {
+            Some(content) => adapter.write("d.h", content),
+            None => adapter.delete("d.h"),
+        }
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            C_AND_CPP_RULES,
+            &["--max-file-bytes", "150"],
+        );
+        assert_eq!(result.report.findings.len(), findings, "{label}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_header_analyzed_as_c_and_cpp_keeps_no_findings() {
+    let header = "static void h(void) {\n    sink(src());\n}\n";
+    assert_reread_failure_is_recorded(
+        &[("d.h", header)],
+        C_AND_CPP_RULES,
+        "d.h",
+        ("d.h", "static void h(void) {\n}\n"),
+    );
+}
+
+/// A cancelled revision is not a completed one: the last report stands, and the next revision
+/// redoes the work.
+#[test]
+fn cancelled_revision_keeps_the_last_report_and_is_redone() {
+    let mut adapter = InMemoryWatchAdapter::from_files([("app.py", "eval(x)\n")]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: MULTI_RULES,
+    }];
+    let cancel = Arc::new(AtomicBool::new(true));
+    let config = EngineConfig {
+        cancel: Some(Arc::clone(&cancel)),
+        ..EngineConfig::default()
+    };
+    let initial = WorkspaceEngine::initialize(config.clone(), &rules, &adapter);
+    assert!(matches!(initial, Err(EngineUpdateError::Cancelled)));
+
+    cancel.store(false, Ordering::Relaxed);
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+    let before = report_to_json(&engine.last_result().report);
+
+    cancel.store(true, Ordering::Relaxed);
+    adapter.write("app.py", "eval(x)\neval(y)\n");
+    adapter.write("new.py", "eval(z)\n");
+    let cancelled = engine.poll_and_apply(&mut adapter);
+    assert_eq!(cancelled.aborted, Some(RevisionAbort::Cancelled));
+    assert_eq!(report_to_json(&cancelled.report), before);
+    assert_eq!(report_to_json(&engine.last_result().report), before);
+
+    cancel.store(false, Ordering::Relaxed);
+    adapter.write("other.py", "clean()\n");
+    let result = engine.poll_and_apply(&mut adapter);
+    assert_eq!(result.aborted, None);
+    assert_eq!(result.report.findings.len(), 3);
+    assert_matches_cold(
+        "after cancellation",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        MULTI_RULES,
+        &[],
+    );
+}
+
+#[test]
+fn a_new_module_that_changes_import_resolution_matches_cold_scan() {
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("sub/d.py", "from a import h\n\ndef g():\n    h(src())\n"),
+        ("sub/deep/a.py", "def other():\n    pass\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    for (label, content, findings) in [
+        ("module appears", Some("def h(x):\n    sink(x)\n"), 1),
+        ("module changes", Some("def h(x):\n    pass\n"), 0),
+        ("and back", Some("def h(x):\n    sink(x)\n"), 1),
+        ("module goes", None, 0),
+    ] {
+        match content {
+            Some(content) => adapter.write("a.py", content),
+            None => adapter.delete("a.py"),
+        }
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            SRC_SINK_RULES,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
+    }
+}
+
+/// A directory renamed soon after a file in it was written arrives as the write of the old path
+/// followed by a request to reconcile with the listing.
+#[test]
+fn a_file_written_and_moved_away_in_one_batch_matches_cold_scan() {
+    let mut adapter = InMemoryWatchAdapter::from_files([("m.py", "def g():\n    pass\n")]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    adapter.write("sub2/d.py", "def g():\n    sink(src())\n");
+    adapter.drain_events();
+    let result = engine.apply_events(
+        &[
+            WatchEvent::Created("sub/d.py".to_string()),
+            WatchEvent::Modified("sub/d.py".to_string()),
+            WatchEvent::Created("sub2/d.py".to_string()),
+            WatchEvent::Overflow,
+        ],
+        &adapter,
+    );
+    assert_matches_cold(
+        "written then moved",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        SRC_SINK_RULES,
+        &[],
+    );
+    assert_eq!(result.report.findings.len(), 1);
+}
+
+/// Two translation units define the callee, so two traces tie. Which one is shown must not
+/// depend on the order in which watch first saw the files.
+#[test]
+fn a_tie_between_two_traces_matches_cold_scan_after_files_are_recreated() {
+    let rules_yaml = SRC_SINK_RULES.replace("[python]", "[c]");
+    let first = "\n\n\nchar *g(char *x) {\n    return x;\n}\n";
+    let second = "char *g(char *x) {\n    return x;\n}\n";
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("a.c", first),
+        (
+            "m.c",
+            "char *src(void);\nchar *g(char *x);\nvoid m(void) {\n    sink(g(src()));\n}\n",
+        ),
+        ("z.c", second),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    adapter.delete("a.c");
+    engine.poll_and_apply(&mut adapter);
+    adapter.write("a.c", first);
+    let result = engine.poll_and_apply(&mut adapter);
+    assert_matches_cold(
+        "recreated",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        &rules_yaml,
+        &[],
+    );
+    assert_eq!(result.report.findings.len(), 1);
+}
+
+/// A header analyzed only through the file that includes it is not re-parsed on its own, but
+/// its text is still reread for the report.
+#[test]
+fn an_edited_header_analyzed_through_its_includer_matches_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("[python]", "[c]");
+    // The `class` makes this a C++ header, so only the C includer reads it as C.
+    let body = "class K {};\nstatic void m(void) { sink(src()); }\n";
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("b.h", format!("int k;\n{body}").as_str()),
+        ("c.c", "#include \"b.h\"\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 1);
+
+    adapter.write("b.h", format!("int longer_name;\n{body}"));
+    let result = engine.poll_and_apply(&mut adapter);
+    assert_matches_cold(
+        "header edited",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        &rules_yaml,
         &[],
     );
 }

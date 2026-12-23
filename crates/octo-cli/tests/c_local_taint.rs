@@ -484,6 +484,17 @@ rules:
               }
           - pattern: popen($CMD, "r")
           - focus-metavariable: $CMD
+  - id: c-popen-any-mode
+    languages: [c]
+    mode: taint
+    severity: ERROR
+    message: popen with any literal mode
+    pattern-sources:
+      - pattern: getenv($K)
+    pattern-sinks:
+      - patterns:
+          - pattern: popen($CMD, "...")
+          - focus-metavariable: $CMD
   - id: c-popen-excluded
     languages: [c]
     mode: taint
@@ -533,6 +544,11 @@ rules:
             .any(|(r, l)| *r == "c-popen-inside-target" && *l != 23),
         "pattern-inside must restrict indirect fn-ptr matches: {pairs:?}"
     );
+
+    // `"..."` stands for any string literal in indirect sink hints too.
+    for line in [5, 11, 23, 29] {
+        assert!(pairs.contains(&("c-popen-any-mode", line)), "got {pairs:?}");
+    }
 
     assert!(
         !pairs.iter().any(|(r, _)| *r == "c-popen-excluded"),

@@ -228,6 +228,9 @@ int run_cmd(const char *c) {
 int main(int argc, char **argv) {
     return run_cmd(argv[1]);
 }
+int list(void) {
+    return system("ls");
+}
 "#,
     )
     .unwrap();
@@ -250,6 +253,19 @@ int main(int argc, char **argv) {
     assert_eq!(code_safe, 0, "stderr: {stderr_safe}\njson: {json_safe}");
     assert_eq!(json_safe["findings"].as_array().unwrap().len(), 0);
     assert_eq!(json_safe["completeness"]["complete"], true);
+    // Tainted `argv[1]` reaches the external `safe_exec`, the only thing left unfollowed.
+    let (_, json_reported, _) = run_scan_json(
+        &rules,
+        &proj,
+        &["--compile-commands", &db_safe_str, "--report-lost-taint"],
+    );
+    assert_eq!(
+        json_reported["completeness"]["summary"],
+        serde_json::json!({
+            "degradation": {},
+            "precision_gap": { "UNSUPPORTED_LANGUAGE_CONSTRUCT": 1 }
+        })
+    );
 
     // 2. Explicit `--compile-commands` with `-UUSE_SAFE` -> `#else` vulnerable branch, ZERO ambiguity!
     let db_vuln_path = dir.join("db_vuln.json");
@@ -294,6 +310,14 @@ int main(int argc, char **argv) {
     assert_eq!(code_flags, 0);
     assert_eq!(json_flags["findings"].as_array().unwrap().len(), 0);
     assert_eq!(json_flags["completeness"]["complete"], true);
+    let (_, json_reported, _) = run_scan_json(&rules, &proj, &["--report-lost-taint"]);
+    assert_eq!(
+        json_reported["completeness"]["summary"],
+        serde_json::json!({
+            "degradation": {},
+            "precision_gap": { "UNSUPPORTED_LANGUAGE_CONSTRUCT": 1 }
+        })
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

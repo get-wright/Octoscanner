@@ -9,6 +9,7 @@
 //! - Constructor & destructor resolution with `receiver_binds_self: true`
 //! - Internal linkage isolation (`static` and anonymous `namespace { ... }`).
 
+use crate::c_index::{is_known_c_stdlib_fn, unknown_callee_resolution};
 use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
     extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
@@ -444,7 +445,7 @@ pub fn build_cpp_program_model_from_summaries(
     probe: &mut dyn PathExistenceProbe,
 ) -> ProgramModel {
     let mut sorted: Vec<&CppFileIndexSummary> = summaries.iter().collect();
-    sorted.sort_unstable_by_key(|s| s.file_id);
+    sorted.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let mut probed_missing_paths = config.probed_missing_paths.clone();
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
@@ -816,8 +817,16 @@ pub fn build_cpp_program_model_from_summaries(
                 };
                 let callee_clean = strip_template_args(raw_callee);
 
+                // A cast to a class with a constructor constructs it, like `W(x)`.
+                let cast_builds_class = callee_clean == "static_cast"
+                    && call.receiver_type.as_deref().is_some_and(|target| {
+                        let cls = resolve_class_name(target, &f.namespace);
+                        let short = short_cpp_name(&cls).to_string();
+                        methods_by_class_name.contains_key(&(cls, short))
+                    });
+
                 // Case A: Constructor call (`Widget w(src);` or `new Widget(src)`).
-                if call.is_ctor {
+                if call.is_ctor || cast_builds_class {
                     let cls_raw = call.receiver_type.as_deref().unwrap_or_else(|| {
                         callee_clean
                             .rsplit_once("::")
@@ -1049,6 +1058,20 @@ pub fn build_cpp_program_model_from_summaries(
                     continue;
                 }
 
+                // A cast or other built-in operator written as a call passes its value through.
+                if is_cpp_conversion(callee_clean) {
+                    call_graph.insert_site(
+                        site_key,
+                        CallSiteMeta {
+                            caller: caller_fid,
+                            resolution: CallResolution::Resolved(Vec::new()),
+                            receiver_binds_self: false,
+                            origin: call.origin,
+                        },
+                    );
+                    continue;
+                }
+
                 // Case D: Qualified (`ns::f`, `::f`, `Widget::helper`) or unqualified free call (`f`).
                 let mut candidate_idxs: Vec<usize> = Vec::new();
                 if let Some((scope, short)) = callee_clean.rsplit_once("::") {
@@ -1185,6 +1208,30 @@ pub fn build_cpp_program_model_from_summaries(
         }
     }
 
+    // Record every remaining call: the solver reports the ones a tainted value reaches.
+    for summary in &sorted {
+        for f in &summary.funcs {
+            let Some(&caller) = local_to_func.get(&(summary.file_id, f.callable)) else {
+                continue;
+            };
+            for call in &f.calls {
+                let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
+                if call_graph.site(&site_key).is_some() {
+                    continue;
+                }
+                call_graph.insert_site(
+                    site_key,
+                    CallSiteMeta {
+                        caller,
+                        resolution: unknown_callee_resolution(is_known_library_call(call)),
+                        receiver_binds_self: false,
+                        origin: call.origin,
+                    },
+                );
+            }
+        }
+    }
+
     ProgramModel {
         funcs,
         local_to_func,
@@ -1193,4 +1240,81 @@ pub fn build_cpp_program_model_from_summaries(
         resolved_roots: Vec::new(),
         incomplete: incomplete_set.into_iter().collect(),
     }
+}
+
+/// Whether a call by this name is a conversion to a built-in or standard type, or an operator
+/// spelled like a call. None of these names can be a function of the project.
+fn is_cpp_conversion(name: &str) -> bool {
+    let name = name.trim_start_matches("::");
+    let name = name.strip_prefix("std::").unwrap_or(name);
+    matches!(
+        name,
+        "static_cast"
+            | "dynamic_cast"
+            | "const_cast"
+            | "reinterpret_cast"
+            | "typeid"
+            | "noexcept"
+            | "decltype"
+            | "bool"
+            | "char"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "short"
+            | "int"
+            | "long"
+            | "signed"
+            | "unsigned"
+            | "float"
+            | "double"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+    )
+}
+
+/// Whether an unresolved call is a C or C++ library function whose effect is known: it only
+/// returns a value derived from its receiver and arguments.
+fn is_known_library_call(call: &CppCallHint) -> bool {
+    let Some(name) = call.callee_name.as_deref() else {
+        return false;
+    };
+    let name = strip_template_args(name);
+    if call.is_method {
+        let on_std_type = call
+            .receiver_type
+            .as_deref()
+            .is_some_and(|t| t.starts_with("std::") || t.starts_with("string"));
+        return on_std_type
+            && matches!(
+                short_cpp_name(name),
+                "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
+            );
+    }
+    let name = name.trim_start_matches("::");
+    let name = name.strip_prefix("std::").unwrap_or(name);
+    is_known_c_stdlib_fn(name)
+        || matches!(
+            name,
+            "move"
+                | "forward"
+                | "to_string"
+                | "string"
+                | "string_view"
+                | "make_pair"
+                | "make_unique"
+                | "make_shared"
+        )
 }

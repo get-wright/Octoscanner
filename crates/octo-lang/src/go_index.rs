@@ -941,6 +941,10 @@ pub struct GoCallHint {
     pub origin: OriginSpan,
     pub callee_name: Option<String>,
     pub is_dynamic: bool,
+    /// The call is written as a conversion to a type, so it calls nothing.
+    pub is_conversion: bool,
+    /// The `T` of `(*T)(x)`, to be looked up: it is a conversion if `T` is a type.
+    pub pointer_conversion: Option<String>,
     pub has_receiver: bool,
     pub is_fire_and_forget: bool,
     /// When `callee_name` is `pkg.Func` or `recv.Method`, holds `(prefix, member)`.
@@ -1810,28 +1814,47 @@ fn is_direct_spawn_call(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> b
     matches!(p.kind, AstNodeKind::Opaque(_)) && p.detail == AstNodeDetail::Spawn
 }
 
-fn is_go_type_conversion_call(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> bool {
-    let Some(call_id) = origin_ast else {
-        return false;
-    };
+/// How a call whose callee is not a name can be a conversion.
+enum GoConversion {
+    /// The callee is written as a type (`[]byte(x)`, `map[string]int(x)`, `interface{}(x)`).
+    Type,
+    /// `(*T)(x)`, which converts if `T` names a type and calls through it otherwise.
+    Pointer(String),
+}
+
+fn go_conversion(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> Option<GoConversion> {
+    let call_id = origin_ast?;
     if !matches!(
         ast.node(call_id).kind,
         AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast
     ) {
-        return false;
+        return None;
     }
-    let Some(&fn_node) = ast.child_ids(call_id).first() else {
-        return false;
-    };
-    let txt = ast.node_text(fn_node).trim();
-    txt.starts_with("[]")
-        || txt.starts_with('[')
-        || txt.starts_with("map[")
-        || txt.starts_with("chan ")
-        || txt.starts_with("<-chan ")
-        || txt.starts_with("(*")
-        || txt.starts_with("interface")
-        || txt.starts_with("struct")
+    let &fn_node = ast.child_ids(call_id).first()?;
+    let mut txt = ast.node_text(fn_node).trim();
+    while let Some(inner) = txt.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        txt = inner.trim();
+    }
+    if let Some(name) = txt.strip_prefix('*') {
+        return Some(GoConversion::Pointer(name.trim().to_string()));
+    }
+    // Indexing a literal (`[]func(){f}[0](x)`) and calling one (`func() {}()`) also start so.
+    // A type lowers to an `Other` container and a composite literal to a list.
+    let is_type = ast.node(fn_node).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && [
+            "[",
+            "map[",
+            "chan ",
+            "<-chan ",
+            "func(",
+            "interface{",
+            "interface {",
+            "struct{",
+            "struct {",
+        ]
+        .iter()
+        .any(|prefix| txt.starts_with(prefix));
+    is_type.then_some(GoConversion::Type)
 }
 
 fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Vec<GoCallHint> {
@@ -1861,6 +1884,8 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                         origin: instr.origin,
                         callee_name: Some(name.clone()),
                         is_dynamic: false,
+                        is_conversion: false,
+                        pointer_conversion: None,
                         has_receiver,
                         is_fire_and_forget,
                         receiver_expr,
@@ -1868,14 +1893,17 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                     });
                 }
                 CallTarget::Dynamic(_) => {
-                    if is_go_type_conversion_call(ast, instr.origin_ast) {
-                        continue;
-                    }
+                    let conversion = go_conversion(ast, instr.origin_ast);
                     calls.push(GoCallHint {
                         instr: instr.id,
                         origin: instr.origin,
                         callee_name: None,
                         is_dynamic: true,
+                        is_conversion: matches!(conversion, Some(GoConversion::Type)),
+                        pointer_conversion: match conversion {
+                            Some(GoConversion::Pointer(name)) => Some(name),
+                            _ => None,
+                        },
                         has_receiver,
                         is_fire_and_forget,
                         receiver_expr: None,
@@ -2208,6 +2236,24 @@ pub fn build_go_program_model_from_summaries(
 
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
+            if call.is_conversion
+                || call
+                    .pointer_conversion
+                    .as_deref()
+                    .is_some_and(|name| resolver.names_type(s, &env, name))
+            {
+                // Like a builtin: the value passes through and there is nothing to follow.
+                model.call_graph.insert_site(
+                    site_key,
+                    CallSiteMeta {
+                        caller: *caller_fid,
+                        resolution: CallResolution::Resolved(Vec::new()),
+                        receiver_binds_self: false,
+                        origin: call.origin,
+                    },
+                );
+                continue;
+            }
             if call.is_dynamic {
                 incomplete_set.insert(IncompleteSiteKey::new(
                     s.file_id,
@@ -2876,6 +2922,25 @@ impl<'a> GoResolver<'a> {
         (CallResolution::PolymorphicMayTaint(candidates), diag)
     }
 
+    /// Whether `name` (`T` or `pkg.T`) is a type rather than a value. A member of a package
+    /// outside the project is taken for one, since `(*pkg.Name)(x)` converts to it.
+    fn names_type(&self, file: &GoFileIndexSummary, env: &FileImportEnv, name: &str) -> bool {
+        if let Some((package, member)) = name.split_once('.') {
+            return match env.named.get(package) {
+                Some(dir) => self
+                    .packages
+                    .get(dir)
+                    .is_some_and(|p| p.types.contains_key(member)),
+                None => env.external_named.contains(package),
+            };
+        }
+        is_builtin_scalar_type(name)
+            || self
+                .packages
+                .get(&file.pkg_dir)
+                .is_some_and(|p| p.types.contains_key(name))
+    }
+
     fn resolve_call(
         &self,
         file: &GoFileIndexSummary,
@@ -2904,13 +2969,7 @@ impl<'a> GoResolver<'a> {
                     }
                     // Type conversion `pkg.MyType(x)` is not an unresolved call.
                     if pkg.types.contains_key(member) {
-                        return (
-                            CallResolution::Unresolved(
-                                IncompleteCode::UnsupportedLanguageConstruct,
-                            ),
-                            false,
-                            None,
-                        );
+                        return (CallResolution::Resolved(Vec::new()), false, None);
                     }
                 }
                 return (
@@ -3005,11 +3064,7 @@ impl<'a> GoResolver<'a> {
             || is_builtin_scalar_type(full_name)
             || full_name == "any"
         {
-            return (
-                CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                false,
-                None,
-            );
+            return (CallResolution::Resolved(Vec::new()), false, None);
         }
 
         // Same-package function (including multi-file same-package calls).
@@ -3019,11 +3074,7 @@ impl<'a> GoResolver<'a> {
             }
             // Local type conversion `MyType(x)`.
             if pkg.types.contains_key(full_name) {
-                return (
-                    CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                    false,
-                    None,
-                );
+                return (CallResolution::Resolved(Vec::new()), false, None);
             }
         }
 
@@ -3034,11 +3085,7 @@ impl<'a> GoResolver<'a> {
                     return (CallResolution::Resolved(vec![fid]), false, None);
                 }
                 if pkg.types.contains_key(full_name) {
-                    return (
-                        CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-                        false,
-                        None,
-                    );
+                    return (CallResolution::Resolved(Vec::new()), false, None);
                 }
             }
         }

@@ -365,6 +365,7 @@ def main() -> int:
         help="Run offline manifest/rule/Bucket A+B+C checks using only octoscanner",
     )
     parser.add_argument("--output", type=Path, help="Write deterministic JSON report")
+    parser.add_argument("--expectations", type=Path, default=EXPECTATIONS_PATH)
     args = parser.parse_args()
 
     if args.output:
@@ -382,7 +383,7 @@ def main() -> int:
         return 2
 
     manifest = json.loads(MANIFEST_PATH.read_text())
-    expectations = json.loads(EXPECTATIONS_PATH.read_text())
+    expectations = json.loads(args.expectations.read_text())
     three_way = not args.octoscanner_only
 
     checked_files, manifest_errors = verify_manifest(manifest)
@@ -395,9 +396,14 @@ def main() -> int:
             "required_bucket_b_octo_advantage",
             "documented_non_vuln_matches",
             "documented_octo_extra",
+            "known_false_positives",
         ):
             for s in scan.get(key, []):
                 resolve_anchor_span(td, s)
+        for key in ("documented_octo_extra", "known_false_positives", "expected_degradation"):
+            for s in scan.get(key, []):
+                if not s.get("reason"):
+                    raise ValueError(f"{scan['id']}: every {key} entry needs a reason: {s}")
     rule_errors = validate_rule_tracks(octo_exe, expectations)
 
     sg_exe = og_exe = None
@@ -446,9 +452,17 @@ def main() -> int:
             )
 
         errors: list[str] = []
-        if scan.get("allow_degradation") is False and completeness.get("has_degradation"):
+        listed_degradation = {
+            (d["code"], d["file"]) for d in scan.get("expected_degradation", [])
+        }
+        degradation = {
+            (d.get("code"), d.get("file"))
+            for d in completeness.get("diagnostics", [])
+            if d.get("class") == "analysis_degradation"
+        }
+        if degradation - listed_degradation:
             errors.append(
-                f"unexpected analysis degradation: {completeness.get('summary', {}).get('degradation')}"
+                f"unlisted analysis degradation: {sorted(degradation - listed_degradation)}"
             )
 
         # Resolve curated expectations
@@ -465,7 +479,24 @@ def main() -> int:
         doc_extra = {
             resolve_anchor_span(target_dir, s) for s in scan.get("documented_octo_extra", [])
         }
+        known_false = {
+            resolve_anchor_span(target_dir, s) for s in scan.get("known_false_positives", [])
+        }
+        # A listed entry that no longer occurs would hide its return.
+        for key, stale in (
+            ("documented_octo_extra", doc_extra - octo_findings),
+            ("known_false_positives", known_false - octo_findings),
+            ("expected_degradation", listed_degradation - degradation),
+        ):
+            if stale:
+                errors.append(f"listed {key} no longer reported: {sorted(stale)}")
+
         allowed_for_parity = bucket_a_expected | doc_non_vuln
+        # Scans expecting no parity may report more than the buckets, but only judged findings.
+        listed = allowed_for_parity | bucket_b_expected | doc_extra | known_false
+        unlisted = (
+            [] if scan.get("expect_parity_3way") else sorted(octo_findings - listed)
+        )
 
         # Bucket A checks (always enforce unexpected-FP checks when expect_parity_3way is set)
         def _norm_ref(fset: set[Finding]) -> set[Finding]:
@@ -490,6 +521,11 @@ def main() -> int:
             extra_octo = sorted(octo_findings - allowed_for_parity)
             if extra_octo:
                 errors.append(f"unexpected extra findings in octoscanner: {extra_octo}")
+        if unlisted:
+            errors.append(
+                f"unlisted extra findings in octoscanner (judge each, then list it in "
+                f"expectations.json): {unlisted}"
+            )
 
         consensus_set = bucket_a_expected & octo_findings
         if three_way and bucket_a_expected:
@@ -597,7 +633,9 @@ def main() -> int:
         # Per-finding classifications
         unexpected_fn = sorted((bucket_a_expected | bucket_b_expected) - octo_findings)
         unexpected_fp = (
-            sorted(octo_findings - allowed_for_parity) if scan.get("expect_parity_3way") else []
+            sorted(octo_findings - allowed_for_parity)
+            if scan.get("expect_parity_3way")
+            else unlisted
         )
         classified_findings = []
         for f in sorted(octo_findings):
@@ -605,12 +643,12 @@ def main() -> int:
                 cls = "consensus"
             elif f in octo_adv_set:
                 cls = "octo_advantage"
+            elif f in known_false:
+                cls = "known_false_positive"
             elif f in doc_non_vuln or f in doc_extra:
                 cls = "documented_delta"
-            elif scan.get("expect_parity_3way"):
-                cls = "unexpected_fp"
             else:
-                cls = "additional_octo_finding"
+                cls = "unexpected_fp"
             classified_findings.append({**f.to_dict(), "classification": cls})
 
         row = {

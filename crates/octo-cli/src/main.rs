@@ -79,6 +79,11 @@ struct ScanArgs {
     /// Exit with code 3 on any incomplete-analysis event (including routine precision-tier gaps).
     #[arg(long = "strict-complete")]
     strict_complete: bool,
+    /// Also report where tainted data leaves the analyzed code (unresolved calls and unmodeled
+    /// flows) as precision-tier gaps. Off by default: it can add half again to the time of a scan.
+    /// Implied by `--strict-complete`.
+    #[arg(long = "report-lost-taint")]
+    report_lost_taint: bool,
     /// Maximum source file size in bytes before skipping with `FILE_SIZE_LIMIT_EXCEEDED`.
     #[arg(long = "max-file-bytes", default_value_t = 2_097_152)]
     max_file_bytes: u64,
@@ -146,6 +151,7 @@ fn build_scan_config(args: ScanArgs) -> (Vec<PathBuf>, ScanConfig) {
         include_tests: args.include_tests,
         verbose_incomplete: args.verbose_incomplete,
         strict_complete: args.strict_complete,
+        report_lost_taint: args.report_lost_taint,
         max_file_bytes: args.max_file_bytes,
         max_syntax_depth: args.max_syntax_depth,
         max_syntax_nodes: args.max_syntax_nodes,

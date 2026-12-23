@@ -5,9 +5,17 @@ use crate::compiled_plan::{
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::semantics::{
+    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
+    has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
+    is_loop_else, is_placeholder, is_template_name, keywords_allow, literal_nodes_match,
+    match_span, metavariable_target, statement_alternatives, string_content_matches, template_base,
+    wildcard_container_matches, written_around_children,
+};
 use octo_core::{
-    AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
-    IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch, RuleId, RuleMode,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
+    IncompleteCode, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, RawSpecMatch,
+    RuleId, RuleMode, literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
@@ -205,6 +213,12 @@ impl FileIndex {
                 if let Some(tid) = plan.token_id(text) {
                     present_tokens.set(tid);
                 }
+                // `f<T>` is also an occurrence of `f`.
+                if is_template_name(ast, text)
+                    && let Some(tid) = plan.token_id(template_base(text))
+                {
+                    present_tokens.set(tid);
+                }
             }
 
             if needs_calls && is_call_node(kind) {
@@ -219,7 +233,7 @@ impl FileIndex {
                     match cnode.kind {
                         AstNodeKind::Identifier => {
                             if !plan.ident_callees.is_empty()
-                                && let Some(tok) = plan.token_id(ast.slice(cnode.span))
+                                && let Some(tok) = plan.token_id(callee_name(ast, cnode.span))
                                 && let Some(&bid) = plan.ident_callees.get(&tok)
                             {
                                 let b = bid.0 as usize;
@@ -237,7 +251,8 @@ impl FileIndex {
                             if ak.len() == 2 {
                                 let attr_node = ast.node(ak[1]);
                                 if attr_node.kind == AstNodeKind::Identifier
-                                    && let Some(attr_tok) = plan.token_id(ast.slice(attr_node.span))
+                                    && let Some(attr_tok) =
+                                        plan.token_id(callee_name(ast, attr_node.span))
                                 {
                                     if !plan.attr_callees.is_empty()
                                         && let Some(&bid) = plan.attr_callees.get(&attr_tok)
@@ -279,6 +294,14 @@ impl FileIndex {
                 && is_matchable
                 && kidx < AST_KIND_COUNT
                 && let Some(b) = plan.kind_buckets[kidx]
+            {
+                by_kind[b as usize].push(id);
+            }
+            // An `elif` is also a candidate for `if` rules.
+            if needs_kinds
+                && ast.language == LanguageId::Python
+                && node.detail == AstNodeDetail::Clause(ClauseKind::Elif)
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::If)]
             {
                 by_kind[b as usize].push(id);
             }
@@ -610,6 +633,7 @@ impl<'a> OptRuleMatcher<'a> {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
                         if let Some(target_id) = m.slots.get(fslot as usize).copied().flatten() {
+                            let target_id = bound_node(target_id);
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
                                 node: m.node,
@@ -674,14 +698,19 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         hits: &mut Vec<CachedPatternHit>,
     ) {
-        let src_span = self.ast.node(src_id).span;
+        let src_span = match_span(&pat.ast, pat_target, self.ast, src_id);
         let mark = self.scratch.mark();
+        let first = hits.len();
         self.match_node(pat, pat_target, src_id, &mut |this| {
-            hits.push(CachedPatternHit {
-                node: src_id,
-                span: src_span,
-                slots: this.scratch.snapshot(),
-            });
+            // Unordered elements can reach the same bindings in several ways.
+            let slots = this.scratch.snapshot();
+            if hits[first..].iter().all(|hit| hit.slots != slots) {
+                hits.push(CachedPatternHit {
+                    node: src_id,
+                    span: src_span,
+                    slots,
+                });
+            }
         });
         self.scratch.rollback_to(mark);
     }
@@ -902,6 +931,30 @@ impl<'a> OptRuleMatcher<'a> {
         src_id: AstNodeId,
         cont: &mut dyn FnMut(&mut Self),
     ) {
+        if let Some(shape) = align_loose(&pat.ast, pat_id, self.ast, src_id) {
+            match shape {
+                Shape::Steps(steps) => self.run_steps(pat, &steps, cont),
+                Shape::Any(alternatives) => {
+                    for steps in alternatives {
+                        self.run_steps(pat, &steps, cont);
+                    }
+                }
+                // A loose comparison names its steps or fails.
+                Shape::Mismatch | Shape::Exact => {}
+            }
+            return;
+        }
+
+        self.match_plain(pat, pat_id, src_id, cont)
+    }
+
+    fn match_plain(
+        &mut self,
+        pat: &CompiledPattern,
+        pat_id: AstNodeId,
+        src_id: AstNodeId,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
         if !self.tick() {
             return;
         }
@@ -919,38 +972,50 @@ impl<'a> OptRuleMatcher<'a> {
             }
         }
 
+        if is_ellipsis_literal(&pat.ast, pat_id) {
+            cont(self);
+            return;
+        }
+
         if let AstNodeKind::Hole { kind, index } = pnode.kind {
+            if is_placeholder(self.ast, src_id) {
+                return;
+            }
             match kind {
                 HoleKind::Metavariable => {
                     let slot = match pat.hole_to_slot.get(index as usize).copied() {
                         Some(s) if s != u16::MAX => s,
                         _ => return,
                     };
-                    let bind_target = if snode.kind == AstNodeKind::ExprStmt {
-                        let sk = self.ast.child_ids(src_id);
-                        if sk.len() == 1 { sk[0] } else { src_id }
-                    } else {
-                        src_id
-                    };
-                    if let Some(existing) = self.scratch.slots[slot as usize] {
-                        if nodes_structurally_equal(self.ast, existing, bind_target) {
-                            cont(self);
-                        }
-                    } else {
-                        let mark = self.scratch.mark();
-                        self.scratch.slots[slot as usize] = Some(bind_target);
-                        self.scratch.rollback.push(slot);
-                        cont(self);
-                        self.scratch.rollback_to(mark);
+                    if let Some(bind_target) = metavariable_target(self.ast, src_id) {
+                        self.bind_slot(slot, bind_target, cont);
                     }
                 }
-                HoleKind::Ellipsis => {
+                HoleKind::Ellipsis | HoleKind::StatementEllipsis => {
                     cont(self);
                 }
-                HoleKind::StatementEllipsis
-                | HoleKind::ParameterEllipsis
-                | HoleKind::ArgumentEllipsis => {}
+                HoleKind::StringContent => {
+                    let slot = match pat.hole_to_slot.get(index as usize).copied() {
+                        Some(s) if s != u16::MAX => s,
+                        _ => return,
+                    };
+                    if !string_content_matches(&pat.ast, pat_id, self.ast, src_id) {
+                        return;
+                    }
+                    self.bind_slot(slot, content_binding(src_id), cont);
+                }
+                HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis => {}
             }
+            return;
+        }
+
+        if snode.kind == AstNodeKind::FormatString && is_fstring_wildcard(&pat.ast, pat_id) {
+            cont(self);
+            return;
+        }
+
+        if wildcard_container_matches(&pat.ast, pat_id, self.ast, src_id) {
+            cont(self);
             return;
         }
 
@@ -960,14 +1025,18 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
+        if !keywords_allow(&pat.ast, pat_id, self.ast, src_id) {
+            return;
+        }
+
         match pnode.kind {
             AstNodeKind::Identifier => {
-                if pat.ast.node_text(pat_id) == self.ast.node_text(src_id) {
+                if identifiers_match(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
                     cont(self);
                 }
             }
             AstNodeKind::Literal => {
-                if pat.ast.node_text(pat_id).trim() == self.ast.node_text(src_id).trim() {
+                if literal_nodes_match(&pat.ast, pat_id, self.ast, src_id) {
                     cont(self);
                 }
             }
@@ -988,29 +1057,6 @@ impl<'a> OptRuleMatcher<'a> {
                 let sk = self.ast.child_ids(src_id);
                 self.match_exact_children(pat, pk, sk, 0, cont);
             }
-            AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast => {
-                let pk = pat.ast.child_ids(pat_id);
-                let sk = self.ast.child_ids(src_id);
-                if pk.is_empty() || sk.is_empty() {
-                    return;
-                }
-                let p_args = &pk[1..];
-                let s_args = &sk[1..];
-                self.match_node(pat, pk[0], sk[0], &mut |this| {
-                    this.run_seq_with_ellipsis(
-                        pat,
-                        p_args,
-                        s_args,
-                        HoleKind::ArgumentEllipsis,
-                        cont,
-                    );
-                });
-            }
-            AstNodeKind::Parameters => {
-                let pk = pat.ast.child_ids(pat_id);
-                let sk = self.ast.child_ids(src_id);
-                self.run_seq_with_ellipsis(pat, pk, sk, HoleKind::ParameterEllipsis, cont);
-            }
             AstNodeKind::Block => {
                 let pk = pat.ast.child_ids(pat_id);
                 let sk = self.ast.child_ids(src_id);
@@ -1023,7 +1069,7 @@ impl<'a> OptRuleMatcher<'a> {
                     sk,
                     0,
                     None,
-                    true,
+                    !has_statement_gap(&pat.ast, pat_id),
                     &mut stmt_memo,
                     &mut |this, _end_byte| {
                         cont(this);
@@ -1032,10 +1078,186 @@ impl<'a> OptRuleMatcher<'a> {
             }
             AstNodeKind::Module => {}
             _ => {
-                let pk = pat.ast.child_ids(pat_id);
-                let sk = self.ast.child_ids(src_id);
-                self.match_exact_children(pat, pk, sk, 0, cont);
+                let ast = self.ast;
+                match align(&pat.ast, pat_id, ast, src_id) {
+                    Shape::Mismatch => {}
+                    Shape::Exact => {
+                        let pk = pat.ast.child_ids(pat_id);
+                        let sk = ast.child_ids(src_id);
+                        self.match_exact_children(pat, pk, sk, 0, cont);
+                    }
+                    Shape::Steps(steps) => self.run_steps(pat, &steps, cont),
+                    Shape::Any(alternatives) => {
+                        for steps in alternatives {
+                            self.run_steps(pat, &steps, cont);
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    fn run_steps(
+        &mut self,
+        pat: &CompiledPattern,
+        steps: &[Step<'_>],
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        let Some((step, rest)) = steps.split_first() else {
+            cont(self);
+            return;
+        };
+        let mut next = |this: &mut Self| {
+            if !this.aborted() {
+                this.run_steps(pat, rest, cont);
+            }
+        };
+        match step {
+            Step::Node(p, s) => self.match_node(pat, *p, *s, &mut next),
+            Step::Name(p, s) => self.match_plain(pat, *p, *s, &mut next),
+            Step::Statements {
+                pattern,
+                source,
+                within,
+                exact,
+            } => {
+                let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+                self.match_stmt_sequence(
+                    pat,
+                    pattern,
+                    0,
+                    *within,
+                    source,
+                    0,
+                    None,
+                    *exact,
+                    &mut stmt_memo,
+                    &mut |this, _end_byte| next(this),
+                );
+            }
+            Step::Arguments(args, sources) => {
+                let mut memo = FxHashSet::default();
+                self.match_arguments(pat, args, sources, &mut memo, &mut next);
+            }
+            Step::Body(block, statement) => {
+                let mut stmt_memo: FxHashSet<StmtMemoKey> = FxHashSet::default();
+                self.match_stmt_sequence(
+                    pat,
+                    pat.ast.child_ids(*block),
+                    0,
+                    *statement,
+                    std::slice::from_ref(statement),
+                    0,
+                    None,
+                    !has_statement_gap(&pat.ast, *block),
+                    &mut stmt_memo,
+                    &mut |this, _end_byte| next(this),
+                );
+            }
+            Step::List {
+                keyed,
+                ordered,
+                sources,
+                gap,
+                open,
+            } => self.match_list(pat, keyed, ordered, sources, *gap, *open, &mut next),
+        }
+    }
+
+    /// Gives every `keyed` pattern its own source, then matches `ordered` against the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn match_list(
+        &mut self,
+        pat: &CompiledPattern,
+        keyed: &[AstNodeId],
+        ordered: &[AstNodeId],
+        sources: &[AstNodeId],
+        gap: Gap,
+        open: bool,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        let Some((&first, more)) = keyed.split_first() else {
+            self.run_seq_with_ellipsis(pat, ordered, sources, gap, open, cont);
+            return;
+        };
+        for (taken, &source) in sources.iter().enumerate() {
+            if !self.tick() {
+                return;
+            }
+            self.match_node(pat, first, source, &mut |this| {
+                let mut left = sources.to_vec();
+                left.remove(taken);
+                this.match_list(pat, more, ordered, &left, gap, open, cont);
+            });
+        }
+    }
+
+    /// Takes the rule's arguments in turn, each from what the call has left. `memo` holds the
+    /// states already tried, so several ellipses do not multiply each other.
+    fn match_arguments(
+        &mut self,
+        pat: &CompiledPattern,
+        args: &[AstNodeId],
+        left: &[AstNodeId],
+        memo: &mut FxHashSet<(usize, Vec<AstNodeId>, SlotEnv)>,
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        if !self.tick() {
+            return;
+        }
+        let Some((&first, more)) = args.split_first() else {
+            if left.is_empty() {
+                cont(self);
+            }
+            return;
+        };
+        if !memo.insert((args.len(), left.to_vec(), self.scratch.snapshot())) {
+            return;
+        }
+        if is_gap(&pat.ast, first, Gap::Arguments) {
+            // A last `...` takes whatever is left.
+            if more.is_empty() {
+                cont(self);
+                return;
+            }
+            for taken in 0..=left.len() {
+                if self.aborted() {
+                    return;
+                }
+                self.match_arguments(pat, more, &left[taken..], memo, cont);
+            }
+            return;
+        }
+        // A positional argument can only take the first one left.
+        let choices = if pat.ast.node(first).kind == AstNodeKind::KeywordArg {
+            left.len()
+        } else {
+            left.len().min(1)
+        };
+        for taken in 0..choices {
+            if self.aborted() {
+                return;
+            }
+            self.match_node(pat, first, left[taken], &mut |this| {
+                let mut rest = left.to_vec();
+                rest.remove(taken);
+                this.match_arguments(pat, more, &rest, memo, cont);
+            });
+        }
+    }
+
+    /// Runs `cont` with `slot` bound to `node`, if that agrees with any earlier binding.
+    fn bind_slot(&mut self, slot: u16, node: AstNodeId, cont: &mut dyn FnMut(&mut Self)) {
+        if let Some(existing) = self.scratch.slots[slot as usize] {
+            if nodes_structurally_equal(self.ast, existing, node) {
+                cont(self);
+            }
+        } else {
+            let mark = self.scratch.mark();
+            self.scratch.slots[slot as usize] = Some(node);
+            self.scratch.rollback.push(slot);
+            cont(self);
+            self.scratch.rollback_to(mark);
         }
     }
 
@@ -1066,16 +1288,12 @@ impl<'a> OptRuleMatcher<'a> {
         pat: &CompiledPattern,
         pk: &[AstNodeId],
         sk: &[AstNodeId],
-        ellipsis_kind: HoleKind,
+        gap: Gap,
+        open: bool,
         cont: &mut dyn FnMut(&mut Self),
     ) {
-        let has_ellipsis = pk.iter().any(|&p| {
-            matches!(
-                pat.ast.node(p).kind,
-                AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
-            )
-        });
-        if !has_ellipsis {
+        let has_ellipsis = pk.iter().any(|&p| is_gap(&pat.ast, p, gap));
+        if !has_ellipsis && !open {
             if !self.tick() {
                 return;
             }
@@ -1083,7 +1301,7 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
         let mut memo: FxHashSet<ArgMemoKey> = FxHashSet::default();
-        self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, ellipsis_kind, &mut memo, cont);
+        self.match_seq_with_ellipsis(pat, pk, 0, sk, 0, gap, open, &mut memo, cont);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1094,7 +1312,8 @@ impl<'a> OptRuleMatcher<'a> {
         p_pos: usize,
         sk: &[AstNodeId],
         s_pos: usize,
-        ellipsis_kind: HoleKind,
+        gap: Gap,
+        open: bool,
         memo: &mut FxHashSet<ArgMemoKey>,
         cont: &mut dyn FnMut(&mut Self),
     ) {
@@ -1102,7 +1321,7 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
         if p_pos == pk.len() {
-            if s_pos == sk.len() {
+            if s_pos == sk.len() || open {
                 cont(self);
             }
             return;
@@ -1120,24 +1339,12 @@ impl<'a> OptRuleMatcher<'a> {
         }
 
         let first_p = pk[p_pos];
-        if matches!(
-            pat.ast.node(first_p).kind,
-            AstNodeKind::Hole { kind, .. } if kind == ellipsis_kind
-        ) {
+        if is_gap(&pat.ast, first_p, gap) {
             // Match 0 elements.
-            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, ellipsis_kind, memo, cont);
+            self.match_seq_with_ellipsis(pat, pk, p_pos + 1, sk, s_pos, gap, open, memo, cont);
             // Or consume 1 element and keep ellipsis active.
             if s_pos < sk.len() && !self.aborted() {
-                self.match_seq_with_ellipsis(
-                    pat,
-                    pk,
-                    p_pos,
-                    sk,
-                    s_pos + 1,
-                    ellipsis_kind,
-                    memo,
-                    cont,
-                );
+                self.match_seq_with_ellipsis(pat, pk, p_pos, sk, s_pos + 1, gap, open, memo, cont);
             }
             return;
         }
@@ -1154,7 +1361,8 @@ impl<'a> OptRuleMatcher<'a> {
                     p_pos + 1,
                     sk,
                     s_pos + 1,
-                    ellipsis_kind,
+                    gap,
+                    open,
                     memo,
                     cont,
                 );
@@ -1299,7 +1507,7 @@ impl<'a> OptRuleMatcher<'a> {
         }
         let stmt_id = src_stmts[s_pos];
         let stmt_end = self.ast.node(stmt_id).span.end;
-        self.match_node(pat, first_p, stmt_id, &mut |this| {
+        let mut next = |this: &mut Self| {
             if !this.aborted() {
                 this.match_stmt_sequence(
                     pat,
@@ -1314,7 +1522,11 @@ impl<'a> OptRuleMatcher<'a> {
                     cont,
                 );
             }
-        });
+        };
+        self.match_node(pat, first_p, stmt_id, &mut next);
+        for (p, s) in statement_alternatives(&pat.ast, first_p, self.ast, stmt_id) {
+            self.match_node(pat, p, s, &mut next);
+        }
     }
 
     /// Collects descendant `Block` nodes strictly inside `root_stmt` (never escaping upward).
@@ -1323,12 +1535,25 @@ impl<'a> OptRuleMatcher<'a> {
             if !self.tick() {
                 return;
             }
+            if is_loop_else(self.ast, child) {
+                continue;
+            }
             if self.ast.node(child).kind == AstNodeKind::Block {
                 out.push(child);
             } else {
                 self.collect_descendant_blocks(child, out);
             }
         }
+    }
+}
+
+/// The name a call bucket is keyed by: `f` for a call of `f<T>`.
+fn callee_name(ast: &NormalizedAst, span: ByteSpan) -> &str {
+    let text = ast.slice(span);
+    if is_template_name(ast, text) {
+        template_base(text)
+    } else {
+        text
     }
 }
 
@@ -1455,6 +1680,9 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
     if a == b {
         return true;
     }
+    if let Some(equal) = content_bindings_equal(ast, a, b) {
+        return equal;
+    }
     let na = ast.node(a);
     let nb = ast.node(b);
     if na.kind != nb.kind || na.detail != nb.detail {
@@ -1462,7 +1690,7 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
     }
     match na.kind {
         AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
-        AstNodeKind::Literal => ast.node_text(a).trim() == ast.node_text(b).trim(),
+        AstNodeKind::Literal => literal_equal(ast.language, ast.node_text(a), ast.node_text(b)),
         AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
@@ -1470,6 +1698,14 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         | AstNodeKind::AugAssign
         | AstNodeKind::Attribute => {
             ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        }
+        AstNodeKind::Slice
+        | AstNodeKind::Yield
+        | AstNodeKind::Comprehension
+        | AstNodeKind::FormatString
+        | AstNodeKind::FormatInterpolation => {
+            written_around_children(ast, a) == written_around_children(ast, b)
+                && children_structurally_equal(ast, a, b)
         }
         _ => children_structurally_equal(ast, a, b),
     }

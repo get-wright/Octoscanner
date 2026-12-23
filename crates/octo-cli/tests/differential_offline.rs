@@ -83,3 +83,136 @@ fn offline_differential_manifest_rules_and_buckets_pass() {
         "offline differential harness failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+/// A finding or degradation that `expectations.json` does not list must fail the harness, on
+/// scans that expect no parity with the reference engines too.
+#[test]
+fn unlisted_findings_and_degradation_fail_the_offline_harness() {
+    let root = repo_root();
+    let text = fs::read_to_string(root.join("tests/differential/expectations.json"))
+        .expect("read expectations.json");
+    let mut expectations: Value = serde_json::from_str(&text).expect("parse expectations.json");
+    let scan = |expectations: &mut Value, id: &str, key: &str| -> Vec<Value> {
+        let scans = expectations["scans"].as_array_mut().expect("scans");
+        let scan = scans.iter_mut().find(|s| s["id"] == id).expect(id);
+        let removed = scan.as_object_mut().expect(id).remove(key);
+        removed
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_else(|| panic!("{id} lists no {key}"))
+    };
+    scan(
+        &mut expectations,
+        "exploit-me-track2",
+        "documented_octo_extra",
+    );
+    scan(
+        &mut expectations,
+        "juliet-track1-gets",
+        "expected_degradation",
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "octoscanner_unlisted_{}_expectations.json",
+        std::process::id()
+    ));
+    fs::write(&path, expectations.to_string()).expect("write expectations copy");
+    let out = Command::new("python3")
+        .current_dir(&root)
+        .args([
+            "scripts/run_three_way_differential.py",
+            "--octoscanner-only",
+            "--octoscanner-bin",
+            bin_path(),
+            "--expectations",
+        ])
+        .arg(&path)
+        .output()
+        .expect("run scripts/run_three_way_differential.py --octoscanner-only");
+    let _ = fs::remove_file(&path);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("[exploit-me-track2] unlisted extra findings"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[juliet-track1-gets] unlisted analysis degradation"),
+        "{stderr}"
+    );
+}
+
+/// Runs the offline harness on an edited copy of `expectations.json`.
+fn harness_with(label: &str, edit: impl FnOnce(&mut Value)) -> (Option<i32>, String) {
+    let root = repo_root();
+    let text = fs::read_to_string(root.join("tests/differential/expectations.json"))
+        .expect("read expectations.json");
+    let mut expectations: Value = serde_json::from_str(&text).expect("parse expectations.json");
+    edit(&mut expectations);
+    let path = std::env::temp_dir().join(format!(
+        "octoscanner_{label}_{}_expectations.json",
+        std::process::id()
+    ));
+    fs::write(&path, expectations.to_string()).expect("write expectations copy");
+    let out = Command::new("python3")
+        .current_dir(&root)
+        .args([
+            "scripts/run_three_way_differential.py",
+            "--octoscanner-only",
+            "--octoscanner-bin",
+            bin_path(),
+            "--expectations",
+        ])
+        .arg(&path)
+        .output()
+        .expect("run scripts/run_three_way_differential.py --octoscanner-only");
+    let _ = fs::remove_file(&path);
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn listed<'a>(expectations: &'a mut Value, id: &str, key: &str) -> &'a mut Vec<Value> {
+    let scans = expectations["scans"].as_array_mut().expect("scans");
+    let scan = scans.iter_mut().find(|s| s["id"] == id).expect(id);
+    scan[key]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("{id} lists no {key}"))
+}
+
+/// A listed entry that no longer occurs would hide its return, so it fails the harness.
+#[test]
+fn listed_entries_that_no_longer_occur_fail_the_offline_harness() {
+    let (code, stderr) = harness_with("stale", |expectations| {
+        for (id, key) in [
+            ("exploit-me-track2", "documented_octo_extra"),
+            ("castle-c250-track2", "known_false_positives"),
+        ] {
+            listed(expectations, id, key)[0]["rule"] = "no-such-rule".into();
+        }
+        listed(expectations, "juliet-track1-gets", "expected_degradation")[0]["code"] =
+            "NO_SUCH_CODE".into();
+    });
+    assert_eq!(code, Some(1), "{stderr}");
+    for stale in [
+        "[exploit-me-track2] listed documented_octo_extra no longer reported",
+        "[castle-c250-track2] listed known_false_positives no longer reported",
+        "[juliet-track1-gets] listed expected_degradation no longer reported",
+    ] {
+        assert!(stderr.contains(stale), "{stale}: {stderr}");
+    }
+}
+
+#[test]
+fn a_documented_extra_without_a_reason_fails_the_offline_harness() {
+    let (code, stderr) = harness_with("reason", |expectations| {
+        let entry = &mut listed(expectations, "exploit-me-track2", "documented_octo_extra")[0];
+        entry.as_object_mut().expect("entry").remove("reason");
+    });
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("every documented_octo_extra entry needs a reason"),
+        "{stderr}"
+    );
+}

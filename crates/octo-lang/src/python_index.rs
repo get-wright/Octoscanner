@@ -1560,7 +1560,12 @@ fn build_program_model_with_state_inner(
             mpkg.insert(mod_name.to_string(), is_pkg);
         }
     };
-    for s in summaries {
+    // In path order, the order a cold scan numbers files in: a resident engine numbers a new
+    // file last, and which of two files a module name means must not depend on that.
+    let mut ordered_summaries: Vec<&FileIndexSummary> = summaries.to_vec();
+    ordered_summaries.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    for s in &ordered_summaries {
         let mut assigned = false;
         for root in &roots {
             if let Some((mod_name, is_pkg)) = path_to_module_name(&s.rel_path, root) {
@@ -1589,9 +1594,7 @@ fn build_program_model_with_state_inner(
         }
     }
 
-    // 3. Assign global FuncIds and ClassIds deterministically (sorted by FileId, CallableId).
-    let mut ordered_summaries: Vec<&FileIndexSummary> = summaries.to_vec();
-    ordered_summaries.sort_unstable_by_key(|s| s.file_id);
+    // 3. Assign global FuncIds and ClassIds deterministically (sorted by path, CallableId).
 
     let mut classes: Vec<GlobalClassInfo> = Vec::new();
     let mut file_class_ids: FxHashMap<FileId, Vec<ClassId>> = FxHashMap::default();
@@ -1928,6 +1931,12 @@ struct CallResolveCtx<'a> {
     max_poly: usize,
 }
 
+/// Builtin exception constructors, by their naming convention.
+fn is_builtin_exception(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && (name.ends_with("Error") || name.ends_with("Exception") || name.ends_with("Warning"))
+}
+
 fn is_python_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -2106,6 +2115,10 @@ fn resolve_call_site(
                 .file_bindings
                 .get(&file)
                 .is_some_and(|m| m.contains_key(callee_name));
+        // A builtin's behaviour is known: it resolves to no project code, not to a lost call.
+        if !is_imported && (is_python_builtin(callee_name) || is_builtin_exception(callee_name)) {
+            return (CallResolution::Resolved(Vec::new()), false);
+        }
         if is_imported && !is_python_builtin(callee_name) {
             resolver.incomplete.insert(IncompleteSiteKey::new(
                 file,

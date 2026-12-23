@@ -2,7 +2,7 @@
 
 ## Status and conclusion
 
-The compatibility investigation is complete; the proposed scanner profile still needs the analysis-policy decisions and prototype evidence. No Rust engine exists yet, so this is not a claim that the scanner supports these rules.
+The compatibility investigation is complete; the proposed scanner profile still needs the analysis-policy decisions and prototype evidence. The Rust engine in `crates/` came later: [the pattern forms it supports](#pattern-forms-the-rust-engine-supports) are listed below. The other sections record the investigation and proposed profile, and are not by themselves a claim that the scanner supports these rules.
 
 Two independently run reference tools agree on all 24 manually specified findings in the current suite, but **Semgrep reports one additional finding that OpenGrep does not**. The difference concerns the returned value of an `exact: true` sanitizer. Full simultaneous behavior parity is therefore not a useful target even for this small suite.
 
@@ -144,6 +144,74 @@ Initially reject regex/conditional metavariable operators, typed/anonymous/ellip
 ### Semantic compatibility limits
 
 A syntax subset is not full prediction parity. Reference engines also provide import/name normalization, constant propagation, type-related matching, language-specific equivalences, and richer data-flow models. Those behaviors need separately declared capabilities; this investigation does not make them Rust-scanner requirements by implication. Existing YAML within the declared profile should not need rewriting, while deviations in matching/analysis must remain documented and observable.
+
+## Pattern forms the Rust engine supports
+
+This section describes the engine as built; the text above records the earlier investigation. A form listed as supported has hand-listed expectations, checked against Semgrep 1.178.0 and including lines that must not match, in [`matcher_differential.rs`](../../crates/octo-cli/tests/matcher_differential.rs). Rejections are tested in [`validate_rules.rs`](../../crates/octo-cli/tests/validate_rules.rs) and [`compile_rules.rs`](../../crates/octo-match/tests/compile_rules.rs). A form not listed here is not a declared capability.
+
+### Supported
+
+All languages:
+
+- `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, and one `focus-metavariable`.
+- Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
+- A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.
+
+Python:
+
+- Calls (keyword arguments in any order, nothing left over without a last `...`), attributes, `...` as callee or receiver, literals, f-strings, lists, tuples, sets, dicts, comprehensions (`[...]` and `{...}` also match them), classes, imports.
+- Assignments including annotated ones; `def` and `lambda` with parameters matched by name, annotation, default and `*`/`**`; decorators (`@x` is `@x()`); `return`, `raise`.
+- `if`/`elif`/`else`, `for`, `while`, `with`, `try`/`except`/`else`/`finally`, `match`/`case` (guards are ignored, as Semgrep does; OpenGrep honours them).
+
+Go:
+
+- Calls, composite literals and `K: V` elements, imports, function literals.
+- Functions and methods (a receiver is not a parameter), grouped parameters, result lists, and each line of a grouped `var` or `const` declaration.
+- `if` and `switch` with initializers, `for` in all its header forms, `case` and `select` clauses, `:=` as distinct from `=`, labelled jumps, `return`.
+
+C and C++:
+
+- Functions, parameters, declarations and prototypes, compared by declared type: pointers, references, arrays, and the qualifiers the rule writes. `$X = v` also matches an initializer, binding the declared name.
+- Calls, assignments, `if`, loops, range `for`, `return`, and `switch` patterns whose cases, without `...`, are among the code's cases in any order. A product or reference expression may be written without `;`.
+- C++: lambdas, `new`, `throw`, `catch (...)`, trailing return types, and template names such as `static_cast<$T>($X)` with one metavariable or concrete arguments per list.
+
+### Rejected when rules are compiled
+
+`E_UNSUPPORTED_OPERATOR`:
+
+- `pattern-not-inside`, regex and comparison operators, a list-valued focus, and regex strings (`"=~/.../"`).
+- One metavariable used both as string content and as code where the two bind together.
+- `...` alone, a braced block alone, and an empty statement.
+- A C++ template argument list with `...`, or with a metavariable among several arguments, or with a metavariable that the pattern also uses elsewhere.
+
+`E_PATTERN_PARSE`:
+
+- Text the language parser rejects, including these forms, some of which Semgrep accepts: `<... ...>`; Go type declarations, `switch $X { ... }`, `select { ... }` and function literals with an unparenthesized result; `...` inside a `case` of a C or C++ `switch`, `{...}` initializers, compound literals and `enum` bodies.
+- `...` as lambda parameters, a case pattern, the members of an aggregate type, or a Go function name.
+
+`E_FOCUS_UNBOUND` covers a focus on a metavariable that a positive term does not bind, C++ template arguments included. `E_RULE_SHAPE`, `E_DUPLICATE_RULE_ID` and `E_UNSUPPORTED_OPTION` are as described above.
+
+### Known limits
+
+- A plain `def` rule also matches `async def`.
+- Import names are not resolved: `xml.sax.saxutils.escape(...)` does not match `escape` after `from xml.sax.saxutils import escape`, and `import a` does not match `from a import b`. This can turn a sanitizer into a false positive.
+- Constants are not propagated.
+- A `with` rule with two items does not match two nested `with` statements.
+- Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
+- Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
+- A focus on `"$X"` reports the whole literal; Semgrep reports its content.
+- The engine matches where Semgrep reports nothing for named casts to a primitive type (`static_cast<int>($X)`; Semgrep does match a template call such as `foo<int>($X)`), reference-to-pointer rules (`$T *&$F`) and `switch ($X) { ... }`.
+- A decorator pattern misses a function that has a second decorator.
+- Python: a subscript inside an annotation is not searched, so `List[$T]` does not match `def f(a: List[int])`.
+- Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
+- Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.
+- Go: `var $V struct { ... }` matches nothing.
+- Go: a `select` rule with one case matches only a `select` with one case.
+- C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
+- C++: `throw $X;` does not match a bare `throw;`, which Semgrep reports; write `throw;` as well.
+- C and C++: a statement sequence does not reach a statement nested without braces (the body of an unbraced `if`, `else` or loop), in a bare block, or in a `switch` case written without braces, and a sequence inside such a case does not match.
+- C and C++: `int $V;` misses struct and class members.
+- C and C++: a focus on a function-pointer parameter spans the whole declarator; Semgrep reports the name.
 
 ## Licensing and reuse
 

@@ -229,3 +229,205 @@ fn deduplicates_relative_and_absolute_rules_paths() {
         "stderr: {stderr}"
     );
 }
+
+fn compile_pattern(language: &str, pattern: &str) -> Result<(), Box<octo_core::RuleConfigError>> {
+    let yaml = format!(
+        "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [{language}]\n    pattern: |-\n      {pattern}\n"
+    );
+    compile_rules(
+        &[RuleSource {
+            file: "rules.yaml",
+            content: &yaml,
+        }],
+        &LanguageRegistry::new(),
+    )
+    .map(|_| ())
+    .map_err(|mut errors| Box::new(errors.remove(0)))
+}
+
+#[test]
+fn rejects_regex_string_patterns_in_every_language() {
+    for language in ["python", "go", "c", "cpp"] {
+        for pattern in [r#"f("=~/^ab.*/")"#, r#"f("=~/AB/i")"#] {
+            let error = compile_pattern(language, pattern).expect_err(pattern);
+            assert_eq!(
+                error.code,
+                octo_core::RuleConfigErrorCode::UnsupportedOperator
+            );
+            assert_eq!(error.rule_id.as_deref(), Some("r"));
+            assert_eq!(
+                error.span_text.as_deref(),
+                Some(&pattern[2..pattern.len() - 1])
+            );
+            assert_eq!((error.location.line, error.location.column), (7, 9));
+        }
+        // Without the closing slash it is an ordinary string.
+        compile_pattern(language, r#"f("=~abc")"#).unwrap();
+    }
+}
+
+#[test]
+fn rejects_a_metavariable_used_both_inside_a_string_and_as_code() {
+    for pattern in [r#"f("$K", $K)"#, r#"g($K, "$K")"#] {
+        let error = compile_pattern("python", pattern).expect_err(pattern);
+        assert_eq!(
+            error.code,
+            octo_core::RuleConfigErrorCode::UnsupportedOperator
+        );
+        assert_eq!(error.span_text.as_deref(), Some("$K"));
+    }
+    compile_pattern("python", r#"f("$K", $V)"#).unwrap();
+}
+
+#[test]
+fn rejects_string_and_code_uses_that_can_bind_together() {
+    let either =
+        "      - pattern-either:\n          - pattern: foo(\"$X\")\n          - pattern: bar($X)\n";
+    for rest in [
+        "      - pattern: baz($X)\n",
+        "      - pattern-not: baz($X)\n",
+        "      - pattern-inside: |\n          def $X(...):\n            ...\n",
+    ] {
+        let yaml = format!(
+            "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [python]\n    patterns:\n{either}{rest}"
+        );
+        let errors = compile_rules(
+            &[RuleSource {
+                file: "rules.yaml",
+                content: &yaml,
+            }],
+            &LanguageRegistry::new(),
+        )
+        .map(|_| ())
+        .expect_err(rest);
+        assert_eq!(
+            errors[0].code,
+            octo_core::RuleConfigErrorCode::UnsupportedOperator
+        );
+        assert_eq!(errors[0].span_text.as_deref(), Some("$X"));
+    }
+}
+
+/// Checks that each pattern is rejected at compile time with the given code, naming the rule.
+fn assert_rejected(language: &str, code: octo_core::RuleConfigErrorCode, patterns: &[&str]) {
+    for pattern in patterns {
+        let indented = pattern.replace('\n', "\n      ");
+        let error = compile_pattern(language, &indented).expect_err(pattern);
+        assert_eq!(error.code, code, "{language}: {pattern}");
+        assert_eq!(error.rule_id.as_deref(), Some("r"), "{language}: {pattern}");
+        assert!(error.location.line >= 7, "{language}: {pattern}");
+        assert!(
+            !error.location.byte_span.is_empty(),
+            "{language}: {pattern}"
+        );
+    }
+}
+
+#[test]
+fn rejects_python_forms_that_have_no_meaning() {
+    // Semgrep cannot parse these either.
+    assert_rejected(
+        "python",
+        octo_core::RuleConfigErrorCode::PatternParse,
+        &["lambda ...: ...", "match $X:\n    case ...:\n        ..."],
+    );
+}
+
+#[test]
+fn rejects_forms_this_profile_cannot_match() {
+    let code = octo_core::RuleConfigErrorCode::UnsupportedOperator;
+    for language in ["python", "go", "c", "cpp"] {
+        assert_rejected(language, code, &["..."]);
+    }
+    assert_rejected("go", code, &["...;", "{ ... }", "{K: 1}"]);
+    assert_rejected("c", code, &["...;", "{ ... }", ";"]);
+    assert_rejected("cpp", code, &["{ ... }", ";"]);
+}
+
+#[test]
+fn rejects_template_argument_lists_that_cannot_be_matched() {
+    assert_rejected(
+        "cpp",
+        octo_core::RuleConfigErrorCode::UnsupportedOperator,
+        &[
+            "static_cast<...>($X)",
+            // Text that looks like a placeholder makes the pattern parser pick other ones.
+            "foo<...>(__octo_hole_x)",
+            "foo<$T, $N>(__octo_hole_x)",
+            "foo<$T, $N>($X)",
+            "foo<char, $N>($X)",
+            // A template argument binds nothing, so `$T` could not be unified.
+            "$T $X = foo<$T>();",
+        ],
+    );
+}
+
+#[test]
+fn rejects_an_ellipsis_where_a_member_or_a_name_is_expected() {
+    // Semgrep cannot parse these either.
+    let code = octo_core::RuleConfigErrorCode::PatternParse;
+    assert_rejected(
+        "c",
+        code,
+        &[
+            "struct $S { ... };",
+            "union $U { ... };",
+            "typedef struct { ... } $N;",
+        ],
+    );
+    assert_rejected(
+        "cpp",
+        code,
+        &[
+            "struct $S { ... };",
+            "class $C : public $B { ... };",
+            "template <...> class $C { ... };",
+        ],
+    );
+    assert_rejected("go", code, &["func ...(...) { ... }"]);
+}
+
+#[test]
+fn rejects_forms_the_pattern_parsers_do_not_accept() {
+    let code = octo_core::RuleConfigErrorCode::PatternParse;
+    assert_rejected("python", code, &["foo(<... $X ...>)"]);
+    assert_rejected(
+        "go",
+        code,
+        &[
+            "type $T struct { ... }",
+            "type $T interface { ... }",
+            "switch $X { ... }",
+            "select { ... }",
+            "func($X $T) $R { ... }",
+        ],
+    );
+    for language in ["c", "cpp"] {
+        assert_rejected(
+            language,
+            code,
+            &[
+                "switch ($X) {\ncase $Y:\n  ...\n}",
+                "int $X[] = {...};",
+                "enum $E { ... };",
+                "{.a = $V}",
+                "(struct s){...}",
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_template_argument_metavariable_cannot_be_focused() {
+    let yaml = "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [cpp]\n    patterns:\n      - pattern: static_cast<$T>($X)\n      - focus-metavariable: $T\n";
+    let errors = compile_rules(
+        &[RuleSource {
+            file: "rules.yaml",
+            content: yaml,
+        }],
+        &LanguageRegistry::new(),
+    )
+    .map(|_| ())
+    .expect_err(yaml);
+    assert_eq!(errors[0].code, octo_core::RuleConfigErrorCode::FocusUnbound);
+}

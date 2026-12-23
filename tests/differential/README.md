@@ -11,6 +11,7 @@ Offline, reproducible three-way functional test suite comparing `octoscanner`, S
   - **Bucket A:** within-function 3-way parity (plus safe-counterpart checks).
   - **Bucket B:** project-wide/macro `octoscanner` advantage, parameterized-DAO/safe-counterpart zero-FP checks, and default `vendor/` exclusion.
   - **Bucket C:** mandatory `Incomplete analysis` honesty probes (`vulnpy`, `pygoat`, `go-test-bench`, and Juliet unconfigured `#ifdef`s).
+  - **Unlisted results fail:** an Octoscanner finding outside those buckets must be judged against the target source and listed with a reason, as `documented_octo_extra` (true positive) or `known_false_positives`. An Analysis degradation must be listed under `expected_degradation` by code and file. Each of those three entries needs a `reason`, and one that no longer occurs fails too.
 - `rules/track1_community/` — unmodified Python, Go, and C security rules from `semgrep/semgrep-rules` @ `bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3` (`Semgrep Rules License v1.0`). **External test inputs only — never bundled into `octoscanner` release artifacts.**
 - `rules/track1_out_of_subset/` — real out-of-subset rules from the same commit exercising fail-closed exit `2` / `E_UNSUPPORTED_OPERATOR` rejection (`metavariable-comparison`, `pattern-not-inside`, `metavariable-regex`).
 - `rules/track2_shared/` — independently authored YAML packs covering Python, Go, C, and C++ strictly within the supported v1 subset.
