@@ -2478,3 +2478,91 @@ func c() {
     lost.extend(gap_sites("b.go", &["unsafe.Sizeof(src())"]));
     assert_eq!(out.gaps(&files), lost);
 }
+
+/// The functions a buffer is handed to in the array tests, and one that hands on clean text.
+const ARRAY_HELPERS: &str = "\
+void put(char *s, char *t) { strcpy(s, t); }
+void put_array(char s[], char *t) { strcpy(s, t); }
+void put_row(char s[][9], char *t) { strcpy(s[0], t); }
+void put_row_pointer(char (*s)[9], char *t) { strcpy(s[0], t); }
+void put_string(char **s, char *t) { s[0] = t; }
+void put_string_array(char *s[], char *t) { s[0] = t; }
+";
+
+/// An array decays to a pointer when it is passed on, however it was declared.
+#[test]
+fn an_array_reaches_a_pointer_parameter_however_it_is_declared() {
+    let calls = [
+        "char b[9]; put(b, src()); sink(b);",
+        "char b[9] = \"\"; put(b, src()); sink(b);",
+        "char b[] = \"text\"; put(b, src()); sink(b);",
+        "char b[9] = {0}; put(b, src()); sink(b);",
+        "char b[9] = {}; put(b, src()); sink(b);",
+        "static char b[9] = \"\"; put(b, src()); sink(b);",
+        "char a[9] = \"\", b[9] = \"\"; put(b, src()); sink(b);",
+        "for (char b[9] = \"\";;) { put(b, src()); sink(b); }",
+        "char b[9] = \"\"; put_array(b, src()); sink(b);",
+        "char *b = malloc(9); put_array(b, src()); sink(b);",
+        "char b[3][9]; put_row(b, src()); sink(b[0]);",
+        "char b[3][9] = {}; put_row(b, src()); sink(b[0]);",
+        "char b[3][9] = {}; put_row_pointer(b, src()); sink(b[0]);",
+        "char b[3][9] = {}; put(b[1], src()); sink(b[1]);",
+        "char *b[3]; put_string(b, src()); sink(b[0]);",
+        "char *b[3] = {}; put_string(b, src()); sink(b[0]);",
+        "char *b[3] = {}; put_string_array(b, src()); sink(b[0]);",
+    ];
+    let cpp_only = ["char b[9]{}; put(b, src()); sink(b);"];
+    let caller = |i: usize, call: &str| {
+        let clean = call.replace("src()", "\"x\"");
+        format!("void tainted{i}(void) {{ {call} }}\nvoid clean{i}(void) {{ {clean} }}\n")
+    };
+    for (language, ext, extra) in [("c", "c", &[][..]), ("cpp", "cpp", &cpp_only)] {
+        let calls = calls.iter().chain(extra);
+        let callers: String = calls
+            .clone()
+            .enumerate()
+            .map(|(i, c)| caller(i, c))
+            .collect();
+        // Every second line passes a source on, the line after it does the same with clean text.
+        let tainted = |first: u64| -> Vec<u64> {
+            (0..calls.clone().count() as u64)
+                .map(|i| first + 2 * i)
+                .collect()
+        };
+        let rules = taint_rule(language, &["src()"], &[], false);
+
+        let within = format!("{ARRAY_HELPERS}{callers}");
+        let found = scan(&rules, &[(&format!("a.{ext}"), &within)], &[]).findings();
+        assert_eq!(
+            found,
+            lines(&format!("a.{ext}"), &tainted(7)),
+            "{language}, one file"
+        );
+
+        let [main, helpers] = ["main", "helpers"].map(|name| format!("{name}.{ext}"));
+        let found = scan(&rules, &[(&main, &callers), (&helpers, ARRAY_HELPERS)], &[]).findings();
+        assert_eq!(found, lines(&main, &tainted(1)), "{language}, two files");
+    }
+}
+
+/// The type of an array still picks the overload, and an array of objects is still destroyed.
+#[test]
+fn an_initialized_cpp_array_keeps_its_element_type() {
+    let code = "\
+void out(char c) { sink(c); }
+void out(char *s) { puts(s); }
+void only_pointer(void) { char b[9] = \"\"; strcpy(b, src()); out(b); }
+struct Guard { char *p; ~Guard() { sink(p); } };
+struct Listed { char *p; ~Listed() { sink(p); } };
+struct Pointed { char *p; ~Pointed() { sink(p); } };
+void objects(void) { Guard g[2]; g->p = src(); }
+void listed_objects(void) { Listed g[2] = {}; g->p = src(); }
+void pointers(void) { Pointed *g[2] = {}; g[0] = src(); }
+";
+    let out = scan(
+        &taint_rule("cpp", &["src()"], &[], false),
+        &[("a.cpp", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cpp", &[4, 5]));
+}

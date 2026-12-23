@@ -928,8 +928,6 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     ns_stack: &'t [String],
     base_using_ns: &'t [String],
     var_types: FxHashMap<SymbolId, String>,
-    /// Locals declared as arrays, which decay to a pointer when passed to a call.
-    array_vars: FxHashSet<SymbolId>,
     global_var_types: &'t FxHashMap<String, String>,
     known_types: &'t CppProjectTypes,
     resolver: &'r mut CppSymbolResolver<'a>,
@@ -984,7 +982,6 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             ns_stack: init.ns_stack,
             base_using_ns: init.base_using_ns,
             var_types: init.var_types,
-            array_vars: FxHashSet::default(),
             global_var_types: init.global_var_types,
             known_types: init.known_types,
             resolver,
@@ -1877,8 +1874,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                             src: rhs_rv,
                         },
                     );
-                    let cls = strip_template_args(strip_ptr(&final_ty));
-                    if !final_ty.ends_with('*')
+                    let object_ty = strip_array_levels(&final_ty, self.ast, lhs);
+                    let cls = strip_template_args(strip_ptr(object_ty));
+                    if !object_ty.ends_with('*')
                         && self.known_types.is_known_class(cls)
                         && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
                         && let Some(scope) = self.raii_scopes.last_mut()
@@ -1891,12 +1889,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             {
                 let sym = self.resolver.define_local(self.cur_scope, ident, false);
                 self.var_types.insert(sym, decl_type.clone());
-                if self.ast.node(item).detail == AstNodeDetail::Container(ContainerKind::DeclArray)
-                {
-                    self.array_vars.insert(sym);
-                }
-                let cls = strip_template_args(strip_ptr(&decl_type));
-                if !decl_type.ends_with('*')
+                let object_ty = strip_array_levels(&decl_type, self.ast, item);
+                let cls = strip_template_args(strip_ptr(object_ty));
+                if !object_ty.ends_with('*')
                     && self.known_types.is_known_class(cls)
                     && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
                     && let Some(scope) = self.raii_scopes.last_mut()
@@ -2361,11 +2356,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     return self.this_sym.and_then(|s| self.var_types.get(&s).cloned());
                 }
                 if let Some(sym) = self.resolver.lookup(self.cur_scope, text) {
-                    let declared = self.var_types.get(&sym).cloned();
-                    if self.array_vars.contains(&sym) {
-                        return declared.map(|ty| format!("{ty}*"));
-                    }
-                    return declared;
+                    return self.var_types.get(&sym).cloned();
                 }
                 self.global_var_types.get(text).cloned()
             }
@@ -2851,34 +2842,49 @@ pub(crate) fn extract_param_type(ast: &NormalizedAst, param_id: AstNodeId) -> Op
     }
 }
 
+/// The type of the variable that `decl_id` declares. An array counts as a pointer to its
+/// elements, which is what a call receives.
 fn full_decl_type(base: &str, ast: &NormalizedAst, decl_id: AstNodeId) -> String {
     let mut ptr_depth = 0usize;
     let mut cur = decl_id;
     loop {
-        let n = ast.node(cur);
-        if n.kind == AstNodeKind::Container
-            && n.detail == AstNodeDetail::Container(ContainerKind::DeclPointer)
-        {
-            let text = ast.node_text(cur).trim_start();
-            if text.starts_with('*') {
-                ptr_depth += 1;
+        match ast.node(cur).detail {
+            AstNodeDetail::Container(ContainerKind::DeclArray) => ptr_depth += 1,
+            AstNodeDetail::Container(ContainerKind::DeclPointer) => {
+                ptr_depth += usize::from(ast.node_text(cur).trim_start().starts_with('*'));
             }
-            if let Some(&next) = ast
-                .child_ids(cur)
-                .iter()
-                .find(|&&c| ast.node(c).kind != AstNodeKind::Operator)
-            {
-                cur = next;
-                continue;
-            }
+            AstNodeDetail::Container(ContainerKind::DeclParen) => {}
+            _ => break,
         }
-        break;
+        match declarator_inside(ast, cur) {
+            Some(inner) => cur = inner,
+            None => break,
+        }
     }
     let mut out = base.to_string();
     for _ in 0..ptr_depth {
         out.push('*');
     }
     out
+}
+
+fn declarator_inside(ast: &NormalizedAst, id: AstNodeId) -> Option<AstNodeId> {
+    let mut kids = ast.child_ids(id).iter().copied();
+    kids.find(|&c| ast.node(c).kind != AstNodeKind::Operator)
+}
+
+/// The type `ty` of the variable `decl_id` declares, without the levels that only say that it is
+/// an array: what one element of `Guard g[2]` is.
+fn strip_array_levels<'t>(ty: &'t str, ast: &NormalizedAst, decl_id: AstNodeId) -> &'t str {
+    let mut ty = ty;
+    let mut cur = Some(decl_id);
+    while let Some(id) = cur
+        && ast.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclArray)
+    {
+        ty = ty.strip_suffix('*').unwrap_or(ty);
+        cur = declarator_inside(ast, id);
+    }
+    ty
 }
 
 pub(crate) fn is_fn_proto(ast: &NormalizedAst, id: AstNodeId) -> bool {
