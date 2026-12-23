@@ -12,7 +12,7 @@ fn orig(start: u32, end: u32) -> OriginSpan {
     OriginSpan::direct(FileId(0), ByteSpan::new(start, end))
 }
 
-/// One function whose loop takes seconds to settle: `v0 = src(); v1 = src(); ...; sink(v)`, then
+/// One function whose loop takes many passes to settle: `v0 = src(); v1 = src(); ...; sink(v)`, then
 /// `while (..) { v0 = v1; v1 = v2; ... }`, where every pass moves each source by one variable.
 pub struct SlowLoop {
     pub model: ProgramModel,

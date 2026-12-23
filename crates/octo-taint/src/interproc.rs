@@ -3833,7 +3833,8 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     /// Runs a block on `env`, the state on entry to it, and records what it finds. `env` becomes
-    /// the state to pass on. Breaks when the scan has to stop.
+    /// the state to pass on. Breaks when the scan has to stop; one block of a generated function
+    /// can take seconds, so the time is checked before every instruction.
     fn visit_block(
         &mut self,
         bb_id: BasicBlockId,
@@ -3842,11 +3843,14 @@ impl<'a> InterprocTransferCtx<'a> {
         limits: &TaintLimits<'_>,
     ) -> ControlFlow<()> {
         let block = self.cfg.block(bb_id);
+        for instr in &block.instrs {
+            if limits.should_stop() {
+                return ControlFlow::Break(());
+            }
+            self.transfer_instr(instr, env);
+        }
         if limits.should_stop() {
             return ControlFlow::Break(());
-        }
-        for instr in &block.instrs {
-            self.transfer_instr(instr, env);
         }
 
         match &block.terminator {
