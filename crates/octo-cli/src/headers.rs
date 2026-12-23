@@ -154,8 +154,8 @@ pub(crate) fn c_family_languages(
         };
         let dir = files[from].rel_path.rsplit_once('/').map_or("", |(d, _)| d);
         for include in &facts.includes {
-            let beside = octo_lang::normalize_rel_path(&format!("{dir}/{include}"));
-            let suffix = octo_lang::normalize_rel_path(include);
+            let beside = octo_lang::include_path_ending(&format!("{dir}/{include}"));
+            let ending = octo_lang::include_path_ending(include);
             let exact = headers.iter().any(|&h| files[h].rel_path == beside);
             for &h in &headers {
                 let path = files[h].rel_path;
@@ -164,7 +164,7 @@ pub(crate) fn c_family_languages(
                 let matches = if exact {
                     path == beside
                 } else {
-                    path == suffix || path.strip_suffix(&suffix).is_some_and(|p| p.ends_with('/'))
+                    octo_lang::path_ends_in(path, &ending)
                 };
                 if matches && reached[h].insert(language) {
                     queue.push((h, language));

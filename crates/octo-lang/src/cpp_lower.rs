@@ -65,6 +65,7 @@ pub(crate) fn preprocess_and_lower_cpp(
         limits,
     );
     lowered.included_headers = pp.included_headers;
+    lowered.unresolved_includes = pp.unresolved_includes;
     let mut combined = pp.incomplete;
     combined.extend(lowered.incomplete);
     lowered.incomplete = combined;
@@ -145,6 +146,7 @@ fn parse_and_lower_cpp_buffer(
                 ast,
                 incomplete,
                 included_headers: Vec::new(),
+                unresolved_includes: Vec::new(),
                 cancelled,
                 timed_out,
             }
@@ -1179,6 +1181,7 @@ fn lower_cpp_tree(
         },
         incomplete,
         included_headers: Vec::new(),
+        unresolved_includes: Vec::new(),
         cancelled,
         timed_out,
     }

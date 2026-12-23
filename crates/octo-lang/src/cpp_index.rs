@@ -7,15 +7,18 @@
 //!   (honoring `max_polymorphic_targets`)
 //! - Generic template summaries (ignoring template type args during call matching)
 //! - Constructor & destructor resolution with `receiver_binds_self: true`
-//! - Internal linkage isolation (`static` and anonymous `namespace { ... }`).
+//! - Internal linkage isolation (`static` and anonymous `namespace { ... }`). The text of a header
+//!   is part of the including file: when an `#include` was not found, a call that nothing else
+//!   resolves reaches the internal functions of the scanned files the include may mean.
 
 use crate::c_index::{is_known_c_stdlib_fn, unknown_callee_resolution};
 use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
-    extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
+    extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node, is_fn_proto,
     is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
     strip_template_args,
 };
+use crate::header_lookup::HeaderLookup;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
@@ -23,6 +26,7 @@ use octo_core::{
     PathExistenceProbe, ProgramModel,
 };
 use rustc_hash::FxHashSet;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Zero-offset semantic export summary for a C++ translation unit (ADR 0005 Early Cutoff #1).
@@ -35,6 +39,8 @@ pub struct CppFileExportSummary {
     pub internal_funcs: Vec<(String, Vec<String>)>,
     /// Sorted classes with base lists and virtual method names.
     pub classes: Vec<(String, Vec<String>, Vec<String>)>,
+    /// Sorted targets of the `#include`s that were not found, which decide what calls can reach.
+    pub unresolved_includes: Vec<String>,
 }
 
 /// Extracted class hierarchy metadata used by bounded project CHA.
@@ -59,6 +65,8 @@ pub struct CppCallHint {
     pub arg_types: Vec<Option<String>>,
     pub arg_count: usize,
     pub receiver_type: Option<String>,
+    /// The file declares a function of this name without `static`, so none is internal to it.
+    pub is_declared: bool,
     pub origin: OriginSpan,
 }
 
@@ -97,6 +105,8 @@ pub struct CppFileIndexSummary {
     pub rel_path: String,
     pub classes: Vec<CppClassSummary>,
     pub funcs: Vec<CppFuncSummary>,
+    /// Sorted targets of the `#include`s that were not found, as written.
+    pub unresolved_includes: Vec<String>,
     /// Call instruction sites already matched locally by a rule source/sink/sanitizer.
     pub matched_indirect_sites: FxHashSet<IlNodeId>,
     pub incomplete: Vec<IncompleteSiteKey>,
@@ -135,6 +145,7 @@ impl CppFileIndexSummary {
             external_funcs,
             internal_funcs,
             classes,
+            unresolved_includes: self.unresolved_includes.clone(),
         }
     }
 
@@ -176,6 +187,7 @@ fn extract_summary_from_lowered(
     let mut ns_stack = Vec::new();
     collect_class_summaries(ast, ast.root, &mut ns_stack, &mut classes);
 
+    let declared = declared_functions(ast);
     let mut funcs = Vec::with_capacity(lowered.file_cfgs.cfgs.len());
     for (cfg, meta) in lowered
         .file_cfgs
@@ -222,6 +234,10 @@ fn extract_summary_from_lowered(
                     .unwrap_or_else(|| vec![None; call.args.len()]);
                 let receiver_type = meta.call_receiver_types.get(&instr.id).cloned();
 
+                let is_declared = callee_name
+                    .as_deref()
+                    .is_some_and(|name| declared.contains(short_cpp_name(name)));
+
                 calls.push(CppCallHint {
                     instr: instr.id,
                     callee_name,
@@ -231,6 +247,7 @@ fn extract_summary_from_lowered(
                     arg_types,
                     arg_count: call.args.len(),
                     receiver_type,
+                    is_declared,
                     origin: instr.origin,
                 });
             }
@@ -266,9 +283,28 @@ fn extract_summary_from_lowered(
         rel_path: rel_path.to_string(),
         classes,
         funcs,
+        unresolved_includes: Vec::new(),
         matched_indirect_sites: FxHashSet::default(),
         incomplete: lowered.file_cfgs.incomplete.clone(),
     }
+}
+
+/// Names of the functions that a file declares without `static`.
+fn declared_functions(ast: &NormalizedAst) -> FxHashSet<&str> {
+    let mut names = FxHashSet::default();
+    for id in (0..ast.len() as u32).map(AstNodeId) {
+        let kids = ast.child_ids(id);
+        let is_static = |&c: &AstNodeId| {
+            ast.node(c).kind == AstNodeKind::Operator && ast.node_text(c).trim() == "static"
+        };
+        if ast.node(id).kind != AstNodeKind::Declaration || kids.iter().any(is_static) {
+            continue;
+        }
+        let functions = kids.iter().filter(|&&c| is_fn_proto(ast, c));
+        let idents = functions.filter_map(|&c| extract_declarator_ident(ast, c, false));
+        names.extend(idents.map(|ident| short_cpp_name(ast.node_text(ident).trim())));
+    }
+    names
 }
 
 fn collect_class_summaries(
@@ -682,19 +718,17 @@ pub fn build_cpp_program_model_from_summaries(
     };
 
     // Helper: declared-type + arity overload filter (NO implicit conversions, NO ADL).
-    let filter_overloads = |candidates: &[usize],
-                            tu_file: FileId,
-                            arg_count: usize,
-                            arg_types: &[Option<String>]|
+    let best_overloads = |candidates: &[usize],
+                          is_visible: &dyn Fn(&IndexedFunc<'_>) -> bool,
+                          tu_file: FileId,
+                          arg_count: usize,
+                          arg_types: &[Option<String>]|
      -> (Vec<FuncId>, bool) {
-        // Keep only visible candidates (internal functions strictly TU-local) with matching arity.
+        // Keep only visible candidates with matching arity.
         let arity_ok: Vec<&IndexedFunc<'_>> = candidates
             .iter()
             .map(|&idx| &indexed_funcs[idx])
-            .filter(|cand| {
-                (!cand.f.is_internal || cand.file == tu_file)
-                    && cand.f.explicit_param_count == arg_count
-            })
+            .filter(|cand| is_visible(cand) && cand.f.explicit_param_count == arg_count)
             .collect();
 
         if arity_ok.is_empty() {
@@ -784,7 +818,12 @@ pub fn build_cpp_program_model_from_summaries(
     let mut call_graph = CallGraph::new();
 
     // 3. Populate call graph edges across all translation units.
+    let lookup = HeaderLookup::new(sorted.iter().map(|s| {
+        let includes = s.unresolved_includes.as_slice();
+        (s.file_id, s.rel_path.as_str(), includes)
+    }));
     for summary in &sorted {
+        let headers = LazyCell::new(|| lookup.reachable_from(summary.file_id));
         for f in &summary.funcs {
             let Some(&caller_fid) = local_to_func.get(&(summary.file_id, f.callable)) else {
                 continue;
@@ -816,6 +855,33 @@ pub fn build_cpp_program_model_from_summaries(
                     continue;
                 };
                 let callee_clean = strip_template_args(raw_callee);
+                let filter_overloads =
+                    |candidates: &[usize], arg_count: usize, arg_types: &[Option<String>]| {
+                        let best = |is_visible: &dyn Fn(&IndexedFunc<'_>) -> bool| {
+                            best_overloads(
+                                candidates,
+                                is_visible,
+                                summary.file_id,
+                                arg_count,
+                                arg_types,
+                            )
+                        };
+                        // Internal functions are strictly TU-local.
+                        let own = best(&|c| !c.f.is_internal || c.file == summary.file_id);
+                        // Those of a header whose `#include` was not found are a guess from its
+                        // path. It gives way to what is known: a library function, or a
+                        // declaration that says the function is not internal.
+                        if !own.0.is_empty() || call.is_declared || is_known_library_call(call) {
+                            return own;
+                        }
+                        let guessed = best(&|c| c.f.is_internal && headers.contains(&c.file));
+                        // Cutting the list short could drop the right one; a call without a body
+                        // passes taint on.
+                        if guessed.0.len() > max_poly {
+                            return own;
+                        }
+                        guessed
+                    };
 
                 // A cast to a class with a constructor constructs it, like `W(x)`.
                 let cast_builds_class = callee_clean == "static_cast"
@@ -835,12 +901,8 @@ pub fn build_cpp_program_model_from_summaries(
                     let cls = resolve_class_name(cls_raw, &f.namespace);
                     let short = short_cpp_name(&cls).to_string();
                     if let Some(cands) = methods_by_class_name.get(&(cls, short)) {
-                        let (mut targets, tied) = filter_overloads(
-                            cands,
-                            summary.file_id,
-                            call.arg_count,
-                            &call.arg_types,
-                        );
+                        let (mut targets, tied) =
+                            filter_overloads(cands, call.arg_count, &call.arg_types);
                         if !targets.is_empty() {
                             if targets.len() > max_poly {
                                 targets.truncate(max_poly);
@@ -888,7 +950,7 @@ pub fn build_cpp_program_model_from_summaries(
                     let cls = resolve_class_name(cls_raw, &f.namespace);
                     let short = format!("~{}", short_cpp_name(&cls));
                     if let Some(cands) = methods_by_class_name.get(&(cls, short)) {
-                        let (mut targets, _) = filter_overloads(cands, summary.file_id, 0, &[]);
+                        let (mut targets, _) = filter_overloads(cands, 0, &[]);
                         if !targets.is_empty() {
                             if targets.len() > max_poly {
                                 targets.truncate(max_poly);
@@ -958,12 +1020,8 @@ pub fn build_cpp_program_model_from_summaries(
                             if let Some(cands) =
                                 methods_by_class_name.get(&(sub.clone(), method_short.clone()))
                             {
-                                let (ts, sub_tied) = filter_overloads(
-                                    cands,
-                                    summary.file_id,
-                                    call.arg_count,
-                                    &call.arg_types,
-                                );
+                                let (ts, sub_tied) =
+                                    filter_overloads(cands, call.arg_count, &call.arg_types);
                                 tied |= sub_tied;
                                 for tid in ts {
                                     let fm = &funcs[tid.0 as usize];
@@ -979,12 +1037,8 @@ pub fn build_cpp_program_model_from_summaries(
                                 if let Some(cands) =
                                     methods_by_class_name.get(&(base, method_short.clone()))
                                 {
-                                    let (ts, b_tied) = filter_overloads(
-                                        cands,
-                                        summary.file_id,
-                                        call.arg_count,
-                                        &call.arg_types,
-                                    );
+                                    let (ts, b_tied) =
+                                        filter_overloads(cands, call.arg_count, &call.arg_types);
                                     tied |= b_tied;
                                     for tid in ts {
                                         let fm = &funcs[tid.0 as usize];
@@ -1005,12 +1059,8 @@ pub fn build_cpp_program_model_from_summaries(
                             if let Some(cands) =
                                 methods_by_class_name.get(&(cur, method_short.clone()))
                             {
-                                let (ts, c_tied) = filter_overloads(
-                                    cands,
-                                    summary.file_id,
-                                    call.arg_count,
-                                    &call.arg_types,
-                                );
+                                let (ts, c_tied) =
+                                    filter_overloads(cands, call.arg_count, &call.arg_types);
                                 if !ts.is_empty() {
                                     target_fids = ts;
                                     tied = c_tied;
@@ -1164,12 +1214,8 @@ pub fn build_cpp_program_model_from_summaries(
                 if !candidate_idxs.is_empty() {
                     candidate_idxs.sort_unstable();
                     candidate_idxs.dedup();
-                    let (mut targets, tied) = filter_overloads(
-                        &candidate_idxs,
-                        summary.file_id,
-                        call.arg_count,
-                        &call.arg_types,
-                    );
+                    let (mut targets, tied) =
+                        filter_overloads(&candidate_idxs, call.arg_count, &call.arg_types);
                     if !targets.is_empty() {
                         if targets.len() > max_poly {
                             targets.truncate(max_poly);

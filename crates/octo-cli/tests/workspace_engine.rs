@@ -2441,3 +2441,124 @@ fn an_edited_type_property_matches_cold_scan() {
         }
     }
 }
+
+/// Everything that changes which scanned header an unresolved include may mean, or what is in it.
+#[test]
+fn a_header_found_by_its_path_follows_edits_like_a_cold_scan() {
+    const PASSES: &str = "static char *pick(char *s) { return s; }\n";
+    const DROPS: &str = "static char *pick(char *s) { return \"x\"; }\n";
+    // The include stays unresolved, so an unknown `pick`, which passes its argument on, gives one
+    // finding.
+    let main =
+        |include: &str| format!("#include \"{include}\"\nvoid f(void) {{ sink(pick(src())); }}\n");
+    type Edit = fn(&mut InMemoryWatchAdapter);
+    let steps: [(&str, Edit, usize); 13] = [
+        ("add a header", |a| a.write("a/lib/pick.h", DROPS), 0),
+        ("edit it", |a| a.write("a/lib/pick.h", PASSES), 1),
+        ("edit it back", |a| a.write("a/lib/pick.h", DROPS), 0),
+        ("add a second one", |a| a.write("b/lib/pick.h", PASSES), 1),
+        ("edit the second one", |a| a.write("b/lib/pick.h", DROPS), 0),
+        (
+            "rename the first one",
+            |a| a.rename("a/lib/pick.h", "a/lib2/pick.h"),
+            0,
+        ),
+        (
+            "rename the second one",
+            |a| a.rename("b/lib/pick.h", "b/lib2/pick.h"),
+            1,
+        ),
+        (
+            "rename one back",
+            |a| a.rename("a/lib2/pick.h", "a/lib/pick.h"),
+            0,
+        ),
+        (
+            "move the function on",
+            |a| a.write("a/lib/pick.h", "#include \"deep/pick.h\"\n"),
+            1,
+        ),
+        (
+            "add the header it is in",
+            |a| a.write("c/deep/pick.h", DROPS),
+            0,
+        ),
+        ("delete the one between", |a| a.delete("a/lib/pick.h"), 1),
+        (
+            "add one that the include finds",
+            |a| a.write("src/lib/pick.h", DROPS),
+            0,
+        ),
+        ("delete that one", |a| a.delete("src/lib/pick.h"), 1),
+    ];
+    for (language, file) in [("c", "src/main.c"), ("cpp", "src/main.cpp")] {
+        // Without a cache, what a revision does not parse again is lowered again to solve it.
+        for cache in [CacheConfig::default().max_bytes, 0] {
+            let rules_yaml = SRC_SINK_RULES.replace("python", language);
+            let mut adapter =
+                InMemoryWatchAdapter::from_files([(file, main("lib/pick.h").as_str())]);
+            let rules = [RuleSource {
+                file: "rules.yaml",
+                content: &rules_yaml,
+            }];
+            let config = EngineConfig {
+                cache: CacheConfig { max_bytes: cache },
+                ..reporting()
+            };
+            let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+            assert_eq!(engine.last_result().report.findings.len(), 1);
+
+            let mut check = |label: &str, adapter: &mut InMemoryWatchAdapter, findings: usize| {
+                let label = format!("{language}, cache {cache}: {label}");
+                let result = engine.poll_and_apply(adapter);
+                assert_eq!(result.report.findings.len(), findings, "{label}");
+                assert_matches_cold(
+                    &label,
+                    &result.report,
+                    result.exit_code,
+                    adapter,
+                    &rules_yaml,
+                    &["--report-lost-taint"],
+                );
+            };
+            for (label, edit, findings) in steps {
+                edit(&mut adapter);
+                check(label, &mut adapter, findings);
+            }
+            adapter.write(file, main("deep/pick.h"));
+            check("include another header", &mut adapter, 0);
+            adapter.write(file.replace("main", "other"), "int other;\n");
+            check("add a file that has nothing to do with it", &mut adapter, 0);
+            adapter.write(file, main("lib/pick.h"));
+            check("include the old one again", &mut adapter, 1);
+        }
+    }
+}
+
+/// The name an include asks for may come from a macro.
+#[test]
+fn a_file_included_through_a_macro_is_noticed_when_it_appears() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let main = "#define IMPL \"pick.inc\"\n#include IMPL\nvoid f(void) { sink(pick(src())); }\n";
+    let mut adapter = InMemoryWatchAdapter::from_files([("src/main.c", main)]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert!(!engine.is_dependency("src/other.inc"));
+    assert!(engine.is_dependency("src/pick.inc"));
+
+    let drops = "static char *pick(char *s) { return \"x\"; }\n";
+    adapter.write("src/pick.inc", drops);
+    let result = engine.poll_and_apply(&mut adapter);
+    assert!(result.report.findings.is_empty());
+    assert_matches_cold(
+        "included file added",
+        &result.report,
+        result.exit_code,
+        &adapter,
+        &rules_yaml,
+        &["--report-lost-taint"],
+    );
+}

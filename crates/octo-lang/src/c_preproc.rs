@@ -63,6 +63,7 @@ pub(crate) struct PreprocOutput {
     pub span_map: Arc<SpanMap>,
     pub expansions: Arc<ExpansionTable>,
     pub included_headers: Vec<IncludedHeader>,
+    pub unresolved_includes: Vec<String>,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -210,6 +211,7 @@ pub(crate) fn preprocess_c(
         include_stack: Vec::new(),
         next_header_file_id: root_file_id.0.saturating_add(100_000),
         included_headers: Vec::new(),
+        unresolved_includes: Vec::new(),
         expansions: ExpansionTable::new(),
         out_buf: String::with_capacity(root_text.len()),
         span_entries: Vec::new(),
@@ -264,12 +266,15 @@ pub(crate) fn preprocess_c(
 
     let base_dir = root_path.and_then(|p| p.parent());
     pp.process_source(root_file_id, base_dir, root_text, 0);
+    pp.unresolved_includes.sort_unstable();
+    pp.unresolved_includes.dedup();
 
     PreprocOutput {
         expanded: Arc::from(pp.out_buf),
         span_map: Arc::new(SpanMap::new(pp.span_entries)),
         expansions: Arc::new(pp.expansions),
         included_headers: pp.included_headers,
+        unresolved_includes: pp.unresolved_includes,
         incomplete: pp.incomplete,
     }
 }
@@ -284,6 +289,7 @@ struct Preprocessor<'c> {
     include_stack: Vec<PathBuf>,
     next_header_file_id: u32,
     included_headers: Vec<IncludedHeader>,
+    unresolved_includes: Vec<String>,
     expansions: ExpansionTable,
     out_buf: String,
     span_entries: Vec<SpanMapEntry>,
@@ -1056,6 +1062,7 @@ impl<'c> Preprocessor<'c> {
         let resolved = self.resolve_header(&header_name, is_quoted, current_dir);
         let Some(path) = resolved else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
+            self.unresolved_includes.push(header_name);
             return;
         };
 
@@ -1075,6 +1082,7 @@ impl<'c> Preprocessor<'c> {
 
         let Ok(content) = fs::read_to_string(&path) else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
+            self.unresolved_includes.push(header_name);
             return;
         };
 

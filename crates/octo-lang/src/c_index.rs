@@ -5,6 +5,7 @@
 //! Never invokes an external compiler or preprocessor.
 
 use crate::c_preproc::PreprocConfig;
+use crate::header_lookup::HeaderLookup;
 use crate::python_index::IndexedFileInput;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
@@ -14,6 +15,7 @@ use octo_core::{
 };
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -637,6 +639,8 @@ pub struct CFileExportSummary {
     pub static_funcs: Vec<(String, usize)>,
     /// Sorted external prototype declarations visible in this TU.
     pub extern_decls: Vec<String>,
+    /// Sorted targets of the `#include`s that were not found, which decide what calls can reach.
+    pub unresolved_includes: Vec<String>,
 }
 
 /// Lightweight per-call hint extracted from a C `FunctionCfg`.
@@ -675,6 +679,8 @@ pub struct CFileIndexSummary {
     pub rel_path: String,
     pub funcs: Vec<CFuncSummary>,
     pub extern_decls: Vec<String>,
+    /// Sorted targets of the `#include`s that were not found, as written.
+    pub unresolved_includes: Vec<String>,
     /// Call instruction sites matched locally by a rule source/sink/sanitizer (e.g. `o.exec = system`).
     pub matched_indirect_sites: FxHashSet<IlNodeId>,
     pub incomplete: Vec<IncompleteSiteKey>,
@@ -703,6 +709,7 @@ impl CFileIndexSummary {
             external_funcs,
             static_funcs,
             extern_decls,
+            unresolved_includes: self.unresolved_includes.clone(),
         }
     }
 
@@ -850,6 +857,7 @@ pub fn extract_c_file_index_summary(
         rel_path: rel_path.to_string(),
         funcs,
         extern_decls: extern_decls.into_iter().collect(),
+        unresolved_includes: Vec::new(),
         matched_indirect_sites: FxHashSet::default(),
         incomplete: file_cfgs.incomplete.clone(),
     }
@@ -984,7 +992,9 @@ pub fn build_c_program_model(
 }
 
 /// Builds an immutable cross-file C [`ProgramModel`] honoring C linkage rules:
-/// - `static` functions resolve strictly within their own translation unit (`FileId`).
+/// - `static` functions resolve strictly within their own translation unit (`FileId`). The text
+///   of a header is part of it: when an `#include` was not found, a call that nothing else
+///   resolves reaches the `static` functions of the scanned files the include may mean.
 /// - External definitions match declarations across `.c` files.
 /// - Duplicate external definitions across different translation units are flagged as
 ///   ambiguous (`PolymorphicMayTaint` + `IncompleteCode::AmbiguousExternalDefinition`)
@@ -1032,6 +1042,7 @@ pub fn build_c_program_model_from_summaries(
     let mut funcs: Vec<FuncMeta> = Vec::new();
     let mut local_to_func: BTreeMap<(FileId, CallableId), FuncId> = BTreeMap::new();
     let mut tu_static: BTreeMap<(FileId, String), Vec<FuncId>> = BTreeMap::new();
+    let mut static_by_name: BTreeMap<&str, Vec<(FileId, OriginSpan, FuncId)>> = BTreeMap::new();
     let mut global_external: BTreeMap<String, Vec<(FileId, OriginSpan, FuncId)>> = BTreeMap::new();
 
     for summary in &sorted {
@@ -1070,6 +1081,11 @@ pub fn build_c_program_model_from_summaries(
                         .entry((summary.file_id, name.clone()))
                         .or_default()
                         .push(fid);
+                    static_by_name.entry(name.as_str()).or_default().push((
+                        summary.file_id,
+                        f.origin,
+                        fid,
+                    ));
                 } else {
                     global_external.entry(name.clone()).or_default().push((
                         summary.file_id,
@@ -1121,12 +1137,14 @@ pub fn build_c_program_model_from_summaries(
     let max_poly = config.max_polymorphic_targets.max(1) as usize;
     let mut call_graph = CallGraph::new();
 
-    // Helper closure to resolve a C function name from `tu_file` honoring C linkage.
-    let resolve_c_name = |tu_file: FileId,
+    // Helper closure to resolve a C function name from the unit `tu` honoring C linkage.
+    let resolve_c_name = |tu: &CFileIndexSummary,
+                          may_include: &dyn Fn(FileId) -> bool,
                           name: &str,
                           call_origin: OriginSpan,
                           incomplete: &mut BTreeSet<IncompleteSiteKey>|
      -> Option<CallResolution> {
+        let tu_file = tu.file_id;
         // Step 1: Strictly TU-local `static` internal linkage (never visible across `.c` files!).
         if let Some(static_fids) = tu_static.get(&(tu_file, name.to_string())) {
             let mut targets = static_fids.clone();
@@ -1178,11 +1196,48 @@ pub fn build_c_program_model_from_summaries(
             });
         }
 
-        None
+        // Step 3: `static` functions of headers whose `#include` was not found.
+        let mut by_origin: BTreeMap<(FileId, ByteSpan), FuncId> = BTreeMap::new();
+        for &(def_tu, origin, fid) in static_by_name.get(name)? {
+            if may_include(def_tu) {
+                by_origin.entry((origin.file, origin.range)).or_insert(fid);
+            }
+        }
+        // Cutting the list short could drop the right one; a call without a body passes taint on.
+        if by_origin.is_empty() || by_origin.len() > max_poly {
+            return None;
+        }
+        // The header is a guess from its path. It gives way to what is known: a library function,
+        // or a declaration that says the function is not `static`.
+        if is_known_c_stdlib_fn(name) || tu.extern_decls.iter().any(|d| d == name) {
+            return None;
+        }
+        let headers: BTreeSet<FileId> = by_origin.keys().map(|&(file, _)| file).collect();
+        if headers.len() > 1 {
+            incomplete.insert(IncompleteSiteKey::new(
+                call_origin.file,
+                call_origin.range,
+                IncompleteCode::AmbiguousExternalDefinition,
+                None,
+            ));
+        }
+        let mut targets: Vec<FuncId> = by_origin.into_values().collect();
+        targets.sort_unstable();
+        Some(if targets.len() == 1 {
+            CallResolution::Resolved(targets)
+        } else {
+            CallResolution::PolymorphicMayTaint(targets)
+        })
     };
 
     // 3. Populate call graph edges across all translation units.
+    let lookup = HeaderLookup::new(sorted.iter().map(|s| {
+        let includes = s.unresolved_includes.as_slice();
+        (s.file_id, s.rel_path.as_str(), includes)
+    }));
     for summary in &sorted {
+        let headers = LazyCell::new(|| lookup.reachable_from(summary.file_id));
+        let may_include = |file: FileId| headers.contains(&file);
         for f in &summary.funcs {
             let Some(&caller_fid) = local_to_func.get(&(summary.file_id, f.callable)) else {
                 continue;
@@ -1196,7 +1251,8 @@ pub fn build_c_program_model_from_summaries(
                     let mut is_poly = bound_names.len() > 1;
                     for target_name in bound_names {
                         if let Some(res) = resolve_c_name(
-                            summary.file_id,
+                            summary,
+                            &may_include,
                             target_name,
                             call.origin,
                             &mut incomplete_set,
@@ -1285,8 +1341,13 @@ pub fn build_c_program_model_from_summaries(
 
                 // Case C: Direct named function call (`run_cmd(x)`).
                 if let Some(name) = &call.direct_name
-                    && let Some(mut resolution) =
-                        resolve_c_name(summary.file_id, name, call.origin, &mut incomplete_set)
+                    && let Some(mut resolution) = resolve_c_name(
+                        summary,
+                        &may_include,
+                        name,
+                        call.origin,
+                        &mut incomplete_set,
+                    )
                 {
                     if let CallResolution::PolymorphicMayTaint(ref mut ts) = resolution
                         && ts.len() > max_poly

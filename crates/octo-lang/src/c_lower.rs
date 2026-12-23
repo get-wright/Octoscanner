@@ -56,6 +56,7 @@ pub(crate) fn preprocess_and_lower_c(
         limits,
     );
     lowered.included_headers = pp.included_headers;
+    lowered.unresolved_includes = pp.unresolved_includes;
     // Combine preprocessor diagnostics (already in original UTF-8 coordinates) with parse diagnostics.
     let mut combined = pp.incomplete;
     combined.extend(lowered.incomplete);
@@ -137,6 +138,7 @@ fn parse_and_lower_c_buffer(
                 ast,
                 incomplete,
                 included_headers: Vec::new(),
+                unresolved_includes: Vec::new(),
                 cancelled,
                 timed_out,
             }
@@ -666,6 +668,7 @@ fn lower_c_tree(
         },
         incomplete,
         included_headers: Vec::new(),
+        unresolved_includes: Vec::new(),
         cancelled,
         timed_out,
     }

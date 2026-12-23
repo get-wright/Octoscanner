@@ -75,6 +75,7 @@ pub(crate) fn parse_and_lower_go(
                 ast: NormalizedAst::empty(file_id, LanguageId::Go, text),
                 incomplete,
                 included_headers: Vec::new(),
+                unresolved_includes: Vec::new(),
                 cancelled,
                 timed_out,
             }
@@ -1105,6 +1106,7 @@ fn lower_go_tree(
         },
         incomplete,
         included_headers: Vec::new(),
+        unresolved_includes: Vec::new(),
         cancelled,
         timed_out,
     }

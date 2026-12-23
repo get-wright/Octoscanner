@@ -70,6 +70,7 @@ pub(crate) fn parse_and_lower_python(
                 ast: NormalizedAst::empty(file_id, LanguageId::Python, text),
                 incomplete,
                 included_headers: Vec::new(),
+                unresolved_includes: Vec::new(),
                 cancelled,
                 timed_out,
             }
@@ -642,6 +643,7 @@ fn lower_python_tree(
         },
         incomplete: lowerer.incomplete,
         included_headers: Vec::new(),
+        unresolved_includes: Vec::new(),
         cancelled: lowerer.cancelled,
         timed_out: lowerer.timed_out,
     }

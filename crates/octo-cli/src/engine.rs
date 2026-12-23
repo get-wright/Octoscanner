@@ -782,19 +782,6 @@ fn is_c_header_rel(rel: &str) -> bool {
     )
 }
 
-/// The file name an `#include` directive starting at `span` asks for.
-fn include_file_name(text: &str, span: ByteSpan) -> Option<String> {
-    let line = text.get(span.start as usize..)?.lines().next()?;
-    let open = line.find(['"', '<'])?;
-    let close = if line[open..].starts_with('<') {
-        '>'
-    } else {
-        '"'
-    };
-    let name = line[open + 1..].split(close).next()?;
-    Some(Path::new(name).file_name()?.to_str()?.to_string())
-}
-
 fn is_go_metadata_rel(rel: &str) -> bool {
     matches!(
         Path::new(rel).file_name().and_then(|s| s.to_str()),
@@ -2576,22 +2563,11 @@ impl WorkspaceEngine {
                         )
                     };
                     let tu_parent = tu_abs.as_deref().and_then(Path::parent);
-                    for site in &lowered_exp.incomplete {
-                        if site.code != IncompleteCode::MissingHeader {
-                            continue;
-                        }
-                        let origin = if site.file == fid {
-                            Some(&text)
-                        } else {
-                            lowered_exp
-                                .included_headers
-                                .iter()
-                                .find(|h| h.file_id == site.file)
-                                .map(|h| &h.text)
-                        };
-                        missing_includes
-                            .extend(origin.and_then(|t| include_file_name(t, site.span)));
-                    }
+                    missing_includes = lowered_exp
+                        .unresolved_includes
+                        .iter()
+                        .filter_map(|name| Some(name.rsplit(['/', '\\']).next()?.to_string()))
+                        .collect();
                     for hdr in lowered_exp.included_headers {
                         let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
                         included_headers.insert(hrel.clone());
@@ -2648,6 +2624,7 @@ impl WorkspaceEngine {
                                 &lowered_exp.ast,
                                 &local_types,
                             );
+                            summary.unresolved_includes = lowered_exp.unresolved_includes;
                             let (bound_specs, rids) = bind_tu_taint_specs(
                                 &file_cfgs,
                                 &lowered_exp.ast,
@@ -2668,6 +2645,7 @@ impl WorkspaceEngine {
                                 &lowered_exp.ast,
                                 &file_cfgs,
                             );
+                            summary.unresolved_includes = lowered_exp.unresolved_includes;
                             let (bound_specs, rids) = bind_tu_taint_specs(
                                 &file_cfgs,
                                 &lowered_exp.ast,
@@ -4225,6 +4203,7 @@ impl WorkspaceEngine {
                             &lowered_exp.ast,
                             &local_types,
                         );
+                        new_summary.unresolved_includes = lowered_exp.unresolved_includes;
                         let (bmap, rids) = bind_tu_taint_specs(
                             &file_cfgs,
                             &lowered_exp.ast,
@@ -4243,6 +4222,7 @@ impl WorkspaceEngine {
                             &lowered_exp.ast,
                             &file_cfgs,
                         );
+                        new_summary.unresolved_includes = lowered_exp.unresolved_includes;
                         let (bmap, rids) = bind_tu_taint_specs(
                             &file_cfgs,
                             &lowered_exp.ast,

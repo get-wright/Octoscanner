@@ -1411,6 +1411,7 @@ pub fn run_scan_with_cfg_threshold(
                                         &lowered_exp.ast,
                                         &local_types,
                                     );
+                                summary.unresolved_includes = lowered_exp.unresolved_includes;
                                 let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
                                     &file_cfgs,
                                     &lowered_exp.ast,
@@ -1437,6 +1438,7 @@ pub fn run_scan_with_cfg_threshold(
                                     &lowered_exp.ast,
                                     &file_cfgs,
                                 );
+                                summary.unresolved_includes = lowered_exp.unresolved_includes;
                                 let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
                                     &file_cfgs,
                                     &lowered_exp.ast,

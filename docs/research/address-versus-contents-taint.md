@@ -1,6 +1,8 @@
 # Tainted address or tainted contents: design
 
-Status: proposal for review, 2026-12-23. Nothing here is implemented. Code: `develop` at 207fb36, and the same commit with the unmerged branch `fix/taint-precision` at b7dec38 where the text says "with the pending fixes".
+Status, 2026-12-23: step 1 is implemented for C and C++, in batch scans and in watch. [Section 6.1.1](#611-step-1-as-built) says how it differs from the design. The pending fixes are merged. Steps 2 and 3 are not implemented.
+
+The rest of the text is the proposal and describes the code before step 1: `develop` at 207fb36, and the same commit with the branch `fix/taint-precision` at b7dec38 where the text says "with the pending fixes".
 
 How claims are marked: **[M]** measured for this document, **[I]** inferred from code or reasoning, **[C]** cited from a primary source (section 7). The prototypes were thrown away.
 
@@ -267,6 +269,29 @@ Because it comes last, no call that resolves today changes its target.
 
 **Diagnostics.** No new code. `MISSING_HEADER` stays, because the file is still not fully expanded. The lost-taint report gets shorter: a resolved call is no longer a place where taint is lost.
 
+#### 6.1.1 Step 1 as built
+
+The rule of 6.1 is in `crates/octo-lang/src/header_lookup.rs` and is used by `c_index.rs` and `cpp_index.rs`. On Redis the full pack gives the 144 findings of the prototype.
+
+| Question | Decision | Why |
+|---|---|---|
+| Several headers with the path ending | All of them are targets. The nearest is not preferred | The right one is among them, so no flow through it is lost. The nearest is wrong in real code: in Bitcoin Core, `<validation.h>` written in `src/consensus` means `src/validation.h`, not the file beside it. The cost is a possible false finding from a sink in a header that is not meant. The call is reported as `AMBIGUOUS_EXTERNAL_DEFINITION` |
+| More candidates than the limit of 32 | The call stays unresolved | Cutting the list could drop the right one. A call without a body passes taint on, as before |
+| `../` | `..` is resolved where the path itself allows it, and dropped at the front | The directory it starts from is not known. The language of a header uses the same rule, or a C++ file could reach a header that was only analyzed as C |
+| `<...>` | Treated like `"..."` | HAProxy, nginx and Bitcoin Core include nearly all their own headers this way |
+| `<string.h>` when the project has a `string.h` | The project's header is a candidate, but a library function that Octoscanner knows keeps its known behaviour | The include most likely means the C library. The same rule settles a body that conflicts with a library model |
+| The file declares the function without `static` | The call stays unresolved | The file could not compile if the function came from that header as `static` |
+| A header reached only through another missing header | Followed, as designed | |
+| Functions with external linkage in headers: plain, `inline`, templates, class members | Nothing to do | They were already resolved project-wide. In C++, `static` members defined in the class were not, and now are |
+| An external function of the same name | It is kept, as designed | No call that resolved before changes its target. If the header's function is the right one, its effect is still missed |
+
+What can still be lost:
+
+- **The header that is meant is not in the scan, another one with the same path ending is, and its function drops the taint.** An example is a test stub for a system header, with a function that Octoscanner does not know. No such case was seen in the projects measured.
+- **The engine does not follow the body**, as with any other call. In Bitcoin Core this showed that `= delete` and `= default` were followed as empty bodies, which is fixed.
+
+`MISSING_HEADER` is still reported and its meaning has not changed: the header is not expanded, so its macros and types are unknown. A call through a macro of the header is therefore still missed. Passing `-I` remains the better answer where it is affordable.
+
 ### 6.2 Step 2: argument roles in the function table
 
 The pending fixes give `LibraryCallModel` a flag `replaces_buffer` (does the write replace the old value or keep it) and add a Go catalog. That describes the *destination*. The new field describes the *inputs*, and the two do not overlap:
@@ -374,16 +399,39 @@ Each stage can be merged alone, and the work can stop after any of them.
 | Document | Conflict |
 |---|---|
 | ADR 0002, spec section 4 (C tier: missing headers are reported) | None. The gap is still reported and no compiler is called. The spec should say that `static` functions of a header found by path can be called |
-| Comment on `build_c_program_model_from_summaries`: `static` functions "resolve strictly within their own translation unit" | Needs new wording. The intent holds: a header's text is part of the including file |
+| Comment on `build_c_program_model_from_summaries`: `static` functions "resolve strictly within their own translation unit" | Reworded with step 1. The intent holds: a header's text is part of the including file |
 | ADR 0004 | None for steps 1 and 2. Step 3 adds a variant to the public IR |
-| ADR 0005 | Step 1 must extend the file summary, or watch and batch differ |
+| ADR 0005 | Step 1 extends the file summary, or watch and batch would differ |
 | Spec story 10: an unknown call passes on taint "unless overridden by a rule Sanitizer or explicit Library model" | Steps 1 and 2 fit. Step 3 and option D need a change to the story |
 | [Rule compatibility](rule-compatibility-contract.md): `options` are rejected | Unchanged. Steps 1 and 2 need no rule option |
 
 ## 11. Open questions and side findings
 
-1. **Several files match an include**, as `config.h` often does. All matches are used, which can add false targets. Redis has 3 such calls out of 2,691. Other projects may have more.
+1. **Several files match an include**, as `config.h` often does. All matches are used, which can add false targets. Redis has 3 such calls out of 2,691. Other projects may have more. *Decided in [6.1.1](#611-step-1-as-built).*
 2. **`f(x).field` in C drops the field.** With a body for `mk`, `mk(t).a` followed by `->name` is missed, while the same with a variable in between is found [M]. This is a separate defect, and `emap.h:229` has the same form. It does not explain the drop to 0: the summary of `rtree_read` does not depend on the address at all.
 3. **Two lists of C library functions** exist: the model table and `is_known_c_stdlib_fn` in `c_index.rs`. Step 2 could merge them; I left that out.
 4. **The 144 remaining Redis findings** have not been judged.
-5. **Step 1 was not measured on a large C++ project**, nor on a C project other than Redis.
+5. **Step 1 was not measured on a large C++ project**, nor on a C project other than Redis. *Done with the implementation, see [section 12](#12-measurements-of-step-1-as-built).*
+
+## 12. Measurements of step 1 as built
+
+All [M], against `develop` at 9c8d5ae, which contains the pending fixes. Scans without `-I` or build metadata, 6 jobs. "Pack" is the pack of six C taint rules used above, for C++ with the language changed. "Wide" is one C++ rule with common string and size calls as sources and copies, allocations and log calls as sinks; it asks for far too much and only serves to exercise calls. Findings on Squid include the change that lets C++ arrays reach pointer parameters.
+
+| Project | Rules | Before | After | Places lost | Places gained |
+|---|---|---|---|---|---|
+| Redis 7.4.1, C | Pack | 360 | 144 | The two in `prof_log.c` | 0 |
+| HAProxy 3.0.0, C | Pack | 27 | 45 | 0 | 14 |
+| nginx 1.26.0, C | Pack | 0 | 0 | 0 | 0 |
+| Bitcoin Core 28.0, C++ | Pack | 0 | 0 | 0 | 0 |
+| Bitcoin Core 28.0, C++ | Wide | 592 | 736 | 0 | 21, of them 14 from step 1 |
+| Squid 6.10, C++ | Pack | 38 | 40 | 0 | 1, not from step 1 |
+| Squid 6.10, C++ | Wide | 869 | 887 | 0 | 7, not from step 1 |
+
+- **Redis with the right `-I`** for jemalloc gives the same 144 findings at the same 39 places, with the code before and after step 1. Without `-I` step 1 needs half the time (15 s instead of 30 s).
+- **The 14 places in HAProxy** are sinks inside header functions or behind them. Three are real flows: a file name read from a list reaches `open` twice, and a number reaches a copy length after a bounds check. Eleven are false. None comes from picking a wrong header; they come from known limits of the engine once it can follow the calls. In five, one field of a peer record taints the whole record. In four, a global scratch buffer carries a length into another function that resets it first. In two, a file descriptor taints the memory mapped from it.
+- **With `-I`**, HAProxy, Bitcoin Core and Squid pass a memory limit of 2.5 GB, so there is no full comparison. On eight source files of HAProxy with all its headers, `-I` finds no place that step 1 misses. It leaves out ten that step 1 reports, and it does not finish one of the files.
+- **Time and memory** do not change beyond noise: Redis 15 to 16 s and 1.0 GB before, 15 s and 0.95 to 0.98 GB after; the other projects 0.5 to 5 s.
+- **Generated programs:** 300 of each kind per language, with up to four headers of the same name, compared with the same program given the right `-I`. Compared with the code before step 1, no finding was lost.
+  - Plain programs: nothing was missed. The only differences are false findings, all where several headers match and one that is not meant passes taint on or has a sink.
+  - Programs that also call through a macro of the header: every one of the 309 missed findings per language goes through such a macro (561 were missed before).
+  - Programs with an external function that has the name of a header function: 122 findings per language were missed (301 in C and 343 in C++ before), because the external function is kept. In C this also gives 30 false findings where only one header matches.
