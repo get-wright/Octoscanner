@@ -38,7 +38,11 @@ Analysis that follows data flow across function and file boundaries within a sca
 A context-sensitive record of how a function transfers taint from parameters, receivers, or internal **Taint source**s to its return value, directly mutated parameters, or internal **Taint sink**s.
 
 **Library model**:
-A scanner-supplied **Function summary** or **Sanitizer** declaration for an external function whose source body is outside the scan boundary.
+A declared **Function summary**, supplied with the scanner or by a user, for a function whose source body is outside the scan boundary or is deliberately overridden. It states how data moves and holds for every **Rule**; what is dangerous or safe for one security context belongs to that rule's **Taint source**s, **Taint sink**s and **Sanitizer**s.
+_Avoid_: Plugin, resolver
+
+**Vocab**:
+A collection of **Library model**s grouped by language, either supplied with the scanner or by a user.
 
 **Incomplete analysis**:
 An explicit scan state and categorized diagnostic recording that unmodeled language behavior, missing project metadata, unresolved calls, syntax errors, or solver bounds prevented full coverage. Subdivided into **Analysis degradation** and **Precision-tier gap**.
