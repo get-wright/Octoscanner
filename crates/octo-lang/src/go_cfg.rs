@@ -325,11 +325,24 @@ struct ScopeFrame {
     locals: FxHashMap<String, SymbolId>,
 }
 
+/// How the file spells the function it calls: `f`, `x.f` or `pkg.f`. In the CFG, `pkg` is replaced
+/// by the path it is imported from.
+pub(crate) fn spelled_callee(ast: &NormalizedAst, callee: AstNodeId) -> String {
+    match (ast.node(callee).kind, ast.child_ids(callee)) {
+        (AstNodeKind::Attribute, &[obj, field, ..]) => {
+            format!("{}.{}", ast.node_text(obj), ast.node_text(field))
+        }
+        _ => ast.node_text(callee).to_string(),
+    }
+}
+
 struct SymbolResolver<'a> {
     ast: &'a NormalizedAst,
     symbols: FileSymbols,
     frames: Vec<ScopeFrame>,
     pkg_scope: ScopeId,
+    /// The path of each imported package, by the name the file uses for it.
+    imports: FxHashMap<String, String>,
 }
 
 impl<'a> SymbolResolver<'a> {
@@ -342,6 +355,7 @@ impl<'a> SymbolResolver<'a> {
             },
             frames: Vec::new(),
             pkg_scope: ScopeId(0),
+            imports: crate::go_index::named_imports(ast),
         }
     }
 
@@ -1712,24 +1726,28 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 if kids.len() >= 2 {
                     let obj = kids[0];
                     let field = kids[1];
-                    let full_name =
-                        format!("{}.{}", self.ast.node_text(obj), self.ast.node_text(field));
                     // Only attach a receiver when the base operand is a local/value expression
                     // (e.g., `req.URL.Query().Get("cmd")`), not a bare package identifier like `exec`
                     // (which would harmlessly evaluate to Literal anyway).
+                    let mut package = None;
                     let recv = match self.ast.node(obj).kind {
                         AstNodeKind::Identifier => {
                             if self.resolver.lookup(self.ast.node_text(obj)).is_some() {
                                 Some(self.lower_expr(obj, false))
                             } else {
+                                package = self.resolver.imports.get(self.ast.node_text(obj));
                                 None
                             }
                         }
                         _ => Some(self.lower_expr(obj, false)),
                     };
+                    let name = match package {
+                        Some(path) => format!("\"{path}\".{}", self.ast.node_text(field)),
+                        None => spelled_callee(self.ast, fn_node),
+                    };
                     (
                         CallTarget::Direct {
-                            name: full_name,
+                            name,
                             origin_ast: Some(fn_node),
                             origin,
                         },

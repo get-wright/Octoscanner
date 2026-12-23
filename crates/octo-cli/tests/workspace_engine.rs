@@ -2389,7 +2389,13 @@ fn an_edited_buffer_write_matches_cold_scan() {
 #[test]
 fn an_edited_type_property_matches_cold_scan() {
     let c = |value: &str| format!("int size(int x) {{\n    return {value};\n}}\n");
+    let go = |value: &str| {
+        format!(
+            "package m\n\nimport u \"unsafe\"\n\nfunc size(x int) int {{\n\treturn int({value})\n}}\n"
+        )
+    };
     let c_main = "int size(int x);\nvoid f(void) {\n    sink(size(src()));\n}\n";
+    let go_main = "package m\n\nfunc f() {\n\tsink(size(src()))\n}\n";
     for (language, path, main, before, after) in [
         ("c", "size.c", ("main.c", c_main), c("sizeof(x)"), c("x")),
         (
@@ -2399,9 +2405,20 @@ fn an_edited_type_property_matches_cold_scan() {
             c("noexcept(x)"),
             c("x"),
         ),
+        (
+            "go",
+            "size.go",
+            ("main.go", go_main),
+            go("u.Sizeof(x)"),
+            go("x"),
+        ),
     ] {
         let rules_yaml = SRC_SINK_RULES.replace("python", language);
-        let mut adapter = InMemoryWatchAdapter::from_files([(path, before.as_str()), main]);
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            ("go.mod", "module m\n\ngo 1.22\n"),
+            (path, before.as_str()),
+            main,
+        ]);
         let rules = [RuleSource {
             file: "rules.yaml",
             content: &rules_yaml,

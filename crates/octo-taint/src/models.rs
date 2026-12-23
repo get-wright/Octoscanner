@@ -177,6 +177,20 @@ impl LibraryModelCatalog {
         catalog
     }
 
+    /// Creates the default Go catalog. A function is named by the quoted path of its package, as in
+    /// `"net/http".Get`, whatever the file calls the package. No other call is spelled like that,
+    /// so a method with the same name is not mistaken for it.
+    pub fn default_go() -> Self {
+        let mut catalog = Self::empty();
+        for name in ["Sizeof", "Alignof", "Offsetof"] {
+            catalog.register(
+                format!("\"unsafe\".{name}"),
+                LibraryCallModel::TYPE_PROPERTY,
+            );
+        }
+        catalog
+    }
+
     /// Registers or overrides a library call model by full name or method suffix.
     pub fn register(&mut self, name: impl Into<String>, model: LibraryCallModel) {
         self.methods.insert(name.into(), model);

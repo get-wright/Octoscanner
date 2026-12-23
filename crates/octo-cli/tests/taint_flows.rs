@@ -2264,3 +2264,60 @@ fn rules_match_in_and_around_an_operand_that_is_not_evaluated() {
         }
     }
 }
+
+/// `unsafe.Sizeof` and its two siblings are known by the package they are imported from, not by
+/// how a call is spelled.
+#[test]
+fn go_type_properties_are_not_tainted() {
+    let code = "\
+package m
+
+import (
+	\"unsafe\"
+	u \"unsafe\"
+)
+
+type Box struct{ v int }
+
+func (b Box) Sizeof(x int) int { return b.v }
+
+func size(x int) uintptr {
+	return unsafe.Sizeof(x)
+}
+func same(x int) int {
+	return x + int(unsafe.Sizeof(x))
+}
+func a() {
+	x := src()
+	b := Box{v: src()}
+	sink(unsafe.Sizeof(x))
+	sink(unsafe.Alignof(x))
+	sink(unsafe.Offsetof(b.v))
+	sink(u.Sizeof(x))
+	sink(size(x))
+	sink(same(x))
+	sink(b.Sizeof(1))
+	sink(other.Sizeof(x))
+}
+func shadowed() {
+	unsafe := Box{v: src()}
+	sink(unsafe.Sizeof(1))
+}
+";
+    // A variable of the package, declared where this file does not see it.
+    let elsewhere = "\
+package m
+
+func c() {
+	sink(unsafe.Sizeof(src()))
+}
+";
+    let files = [("a.go", code), ("b.go", elsewhere)];
+    let out = scan(&taint_rule("go", &["src()"], &[], false), &files, &[REPORT]);
+    let mut expected = lines("a.go", &[26, 27, 28, 32]);
+    expected.extend(lines("b.go", &[4]));
+    assert_eq!(out.findings(), expected);
+    let mut lost = gap_sites("a.go", &["other.Sizeof(x)"]);
+    lost.extend(gap_sites("b.go", &["unsafe.Sizeof(src())"]));
+    assert_eq!(out.gaps(&files), lost);
+}
