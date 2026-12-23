@@ -226,8 +226,13 @@ void caller(Base *b, const char *tainted) {
         &ParseLimits::default(),
     );
     let types = extract_cpp_known_types(&lowered.ast);
-    let (_cfgs, summary) =
-        lower_cpp_file_and_extract_summary(FileId(1), "test.cpp", &lowered.ast, &types);
+    let (_cfgs, summary) = lower_cpp_file_and_extract_summary(
+        FileId(1),
+        "test.cpp",
+        &lowered.ast,
+        &types,
+        &lowered.include_facts,
+    );
 
     let index = ProgramIndex::cpp_only(CppIndexConfig {
         has_build_metadata_or_overrides: true,

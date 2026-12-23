@@ -2531,6 +2531,14 @@ fn a_header_found_by_its_path_follows_edits_like_a_cold_scan() {
             check("add a file that has nothing to do with it", &mut adapter, 0);
             adapter.write(file, main("lib/pick.h"));
             check("include the old one again", &mut adapter, 1);
+            adapter.write("a/lib/pick.h", DROPS);
+            check("add its header again", &mut adapter, 0);
+            // The name may now be a function that the project does not have.
+            let declared = format!("char *pick(char *s);\n{}", main("lib/pick.h"));
+            adapter.write(file, declared);
+            check("declare the function without `static`", &mut adapter, 1);
+            adapter.write(file, main("lib/pick.h"));
+            check("remove the declaration", &mut adapter, 0);
         }
     }
 }

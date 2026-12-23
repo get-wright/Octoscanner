@@ -398,8 +398,8 @@ void opaque_field(struct Ops *o, const char *x) {
     let ch = lower_file_to_cfgs(&lh.ast, FileId(0));
     let cm = lower_file_to_cfgs(&lm.ast, FileId(1));
 
-    let sh = extract_c_file_index_summary(FileId(0), "helper.c", &lh.ast, &ch);
-    let sm = extract_c_file_index_summary(FileId(1), "main.c", &lm.ast, &cm);
+    let sh = extract_c_file_index_summary(FileId(0), "helper.c", &lh.ast, &ch, &lh.include_facts);
+    let sm = extract_c_file_index_summary(FileId(1), "main.c", &lm.ast, &cm, &lm.include_facts);
 
     let cfg = CIndexConfig {
         has_build_metadata_or_overrides: true,
@@ -475,7 +475,8 @@ fn c_file_export_summary_is_zero_offset_for_adr_0005_early_cutoff() {
     let mk_export = |src: &str| {
         let l = preprocess_and_lower_c_file(FileId(0), None, Arc::from(src), &pp, &lim);
         let c = lower_file_to_cfgs(&l.ast, FileId(0));
-        extract_c_file_index_summary(FileId(0), "a.c", &l.ast, &c).export_summary()
+        extract_c_file_index_summary(FileId(0), "a.c", &l.ast, &c, &l.include_facts)
+            .export_summary()
     };
 
     assert_eq!(
@@ -539,7 +540,7 @@ void dispatch(char *u) {
     let lim = ParseLimits::default();
     let l = preprocess_and_lower_c_file(FileId(0), None, Arc::from(src), &pp, &lim);
     let c = lower_file_to_cfgs(&l.ast, FileId(0));
-    let s = extract_c_file_index_summary(FileId(0), "main.c", &l.ast, &c);
+    let s = extract_c_file_index_summary(FileId(0), "main.c", &l.ast, &c, &l.include_facts);
 
     let cfg = CIndexConfig {
         has_build_metadata_or_overrides: true,

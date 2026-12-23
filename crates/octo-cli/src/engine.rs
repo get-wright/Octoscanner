@@ -29,7 +29,7 @@ use octo_lang::{
     GoWorkspaceMetadata, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
     PythonIndexConfig, PythonIndexState, build_program_model_with_state_ext,
     eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
-    extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
+    extract_file_index_summary, extract_go_file_summary, file_name, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
     preprocess_and_lower_cpp_file,
@@ -2564,9 +2564,10 @@ impl WorkspaceEngine {
                     };
                     let tu_parent = tu_abs.as_deref().and_then(Path::parent);
                     missing_includes = lowered_exp
-                        .unresolved_includes
+                        .include_facts
+                        .unresolved
                         .iter()
-                        .filter_map(|name| Some(name.rsplit(['/', '\\']).next()?.to_string()))
+                        .map(|include| file_name(&include.path).to_string())
                         .collect();
                     for hdr in lowered_exp.included_headers {
                         let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
@@ -2623,8 +2624,8 @@ impl WorkspaceEngine {
                                 &rel_path,
                                 &lowered_exp.ast,
                                 &local_types,
+                                &lowered_exp.include_facts,
                             );
-                            summary.unresolved_includes = lowered_exp.unresolved_includes;
                             let (bound_specs, rids) = bind_tu_taint_specs(
                                 &file_cfgs,
                                 &lowered_exp.ast,
@@ -2644,8 +2645,8 @@ impl WorkspaceEngine {
                                 &rel_path,
                                 &lowered_exp.ast,
                                 &file_cfgs,
+                                &lowered_exp.include_facts,
                             );
-                            summary.unresolved_includes = lowered_exp.unresolved_includes;
                             let (bound_specs, rids) = bind_tu_taint_specs(
                                 &file_cfgs,
                                 &lowered_exp.ast,
@@ -4202,8 +4203,8 @@ impl WorkspaceEngine {
                             &rel_path,
                             &lowered_exp.ast,
                             &local_types,
+                            &lowered_exp.include_facts,
                         );
-                        new_summary.unresolved_includes = lowered_exp.unresolved_includes;
                         let (bmap, rids) = bind_tu_taint_specs(
                             &file_cfgs,
                             &lowered_exp.ast,
@@ -4221,8 +4222,8 @@ impl WorkspaceEngine {
                             &rel_path,
                             &lowered_exp.ast,
                             &file_cfgs,
+                            &lowered_exp.include_facts,
                         );
-                        new_summary.unresolved_includes = lowered_exp.unresolved_includes;
                         let (bmap, rids) = bind_tu_taint_specs(
                             &file_cfgs,
                             &lowered_exp.ast,

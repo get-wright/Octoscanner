@@ -42,9 +42,7 @@ pub struct LoweredFile {
     pub ast: NormalizedAst,
     pub incomplete: Vec<IncompleteSiteKey>,
     pub included_headers: Vec<IncludedHeader>,
-    /// Sorted targets of the `#include`s that were not found, as written, also those inside
-    /// headers that were.
-    pub unresolved_includes: Vec<String>,
+    pub include_facts: IncludeFacts,
     pub cancelled: bool,
     pub timed_out: bool,
 }
@@ -69,7 +67,7 @@ pub use go_index::{
     eval_plus_build_line, extract_go_file_summary, matches_go_filename_constraints, parse_go_mod,
     parse_go_work,
 };
-pub use header_lookup::{include_path_ending, path_ends_in};
+pub use header_lookup::{HeaderPaths, IncludeFacts, UnresolvedInclude, collapse_path, file_name};
 pub use index::{
     CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageFileSummary,
     LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
@@ -105,7 +103,7 @@ fn preprocess_and_lower_c_like(
             ast: NormalizedAst::empty(file_id, lang, text),
             incomplete: Vec::new(),
             included_headers: Vec::new(),
-            unresolved_includes: Vec::new(),
+            include_facts: IncludeFacts::default(),
             cancelled: true,
             timed_out: false,
         };
@@ -121,7 +119,7 @@ fn preprocess_and_lower_c_like(
                 None,
             )],
             included_headers: Vec::new(),
-            unresolved_includes: Vec::new(),
+            include_facts: IncludeFacts::default(),
             cancelled: false,
             timed_out: true,
         };
@@ -207,7 +205,7 @@ pub fn parse_and_lower_file_with_limits(
             ast: NormalizedAst::empty(file_id, language, text),
             incomplete: Vec::new(),
             included_headers: Vec::new(),
-            unresolved_includes: Vec::new(),
+            include_facts: IncludeFacts::default(),
             cancelled: true,
             timed_out: false,
         };
@@ -223,7 +221,7 @@ pub fn parse_and_lower_file_with_limits(
                 None,
             )],
             included_headers: Vec::new(),
-            unresolved_includes: Vec::new(),
+            include_facts: IncludeFacts::default(),
             cancelled: false,
             timed_out: true,
         };

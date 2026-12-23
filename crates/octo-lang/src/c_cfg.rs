@@ -156,7 +156,7 @@ fn lower_c_function<'a>(
     builder.finish()
 }
 
-fn find_fn_declarator(
+pub(crate) fn find_fn_declarator(
     ast: &NormalizedAst,
     id: AstNodeId,
 ) -> Option<(Option<String>, Option<AstNodeId>)> {

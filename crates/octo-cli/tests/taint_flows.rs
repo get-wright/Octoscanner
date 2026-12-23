@@ -53,6 +53,13 @@ impl Scan {
             })
             .collect()
     }
+
+    /// How many sites the report counts under an incomplete-analysis code.
+    fn gap_count(&self, code: &str) -> usize {
+        let summary = self.report["completeness"]["summary"].as_object().unwrap();
+        let of_class = summary.values().filter_map(|class| class[code].as_u64());
+        of_class.sum::<u64>() as usize
+    }
 }
 
 /// Far more than any scan here needs. A solver that no longer converges fails its test instead of
@@ -2479,7 +2486,8 @@ func c() {
     assert_eq!(out.gaps(&files), lost);
 }
 
-/// The functions a buffer is handed to in the array tests, and one that hands on clean text.
+/// Functions that write their second argument into the buffer that is their first, for each way to
+/// declare such a parameter.
 const ARRAY_HELPERS: &str = "\
 void put(char *s, char *t) { strcpy(s, t); }
 void put_array(char s[], char *t) { strcpy(s, t); }
@@ -2681,14 +2689,14 @@ fn places(out: &Scan) -> BTreeSet<(String, u64)> {
 fn functions_of_a_header_that_was_not_found_are_used() {
     for include in [
         r#""inc/map.h""#,
-        r#""../lib/inc/map.h""#,
+        r#""../inc/map.h""#,
         "<inc/map.h>",
         "<map.h>",
     ] {
         let main = format!("#include {include}\n{HEADER_USES}");
         let files = [
             ("deps/lib/inc/map.h", HEADER_FUNCTIONS),
-            ("src/main.c", &main),
+            ("deps/lib/src/app/main.c", &main),
         ];
         for (language, out) in scan_c_family(&files, &[]) {
             let expected = [("main".to_string(), 3), ("map".to_string(), 5)];
@@ -2706,7 +2714,7 @@ const PASSES: &str = "static inline char *pick(char *s) { return s; }\n";
 const DROPS: &str = "static inline char *pick(char *s) { return \"x\"; }\n";
 const PICK: &str = "void f(void) { sink(pick(src())); }\n";
 
-/// Lines of `src/main.c` with a finding, per language. `extra` files come from the scan root.
+/// Lines of `src/main.c` with a finding, per language. The file starts with `include`.
 fn main_lines(include: &str, headers: &[(&str, &str)]) -> [(&'static str, Vec<u64>); 2] {
     let main = format!("{include}\n{PICK}");
     let files = [headers, &[("src/main.c", &main)]].concat();
@@ -2721,7 +2729,6 @@ fn main_lines(include: &str, headers: &[(&str, &str)]) -> [(&'static str, Vec<u6
 /// finding is absent only where a body was used and every body drops the value.
 #[test]
 fn an_include_that_was_not_found_reaches_every_header_its_path_may_mean() {
-    type Files = &'static [(&'static str, &'static str)];
     let include = "#include \"lib/pick.h\"";
     let cases: &[(&str, Files, bool)] = &[
         // Only a path that ends in the written one, at a directory boundary, is meant.
@@ -2738,7 +2745,8 @@ fn an_include_that_was_not_found_reaches_every_header_its_path_may_mean() {
         ),
         (include, &[("a/mylib/pick.h", DROPS)], true),
         ("", &[("a/lib/pick.h", DROPS)], true),
-        // All of several candidates count, also when one is nearer or has no such function.
+        // All of several candidates count, also when one is nearer or has no such function: the
+        // right one may be without it.
         (
             include,
             &[("a/lib/pick.h", DROPS), ("b/lib/pick.h", DROPS)],
@@ -2757,7 +2765,7 @@ fn an_include_that_was_not_found_reaches_every_header_its_path_may_mean() {
         (
             include,
             &[("a/lib/pick.h", DROPS), ("b/lib/pick.h", "int other;\n")],
-            false,
+            true,
         ),
         // A header reached only through another that was not found either.
         (
@@ -2795,13 +2803,275 @@ fn an_include_that_was_not_found_reaches_every_header_its_path_may_mean() {
     }
 }
 
+/// A `pick` that has a sink and drops its argument. When a call surely means it, only the sink is
+/// reported. When the call may mean something else, its result keeps the taint as well.
+const TAKES: &str = "static char *pick(char *s) { sink(s); return \"x\"; }\n";
+
+/// Paths and contents.
+type Files<'a> = &'a [(&'a str, &'a str)];
+
+/// Asserts whether `cases` are sure. Each has a name, what `src/main.c` starts with, and headers.
+fn assert_sure(sure: bool, cases: &[(&str, &str, Files)]) {
+    for (name, start, headers) in cases {
+        let main = format!("{start}\n{PICK}");
+        let call = main.lines().count() as u64;
+        let files = [*headers, &[("src/main.c", main.as_str())]].concat();
+        for (language, out) in scan_c_family(&files, &[]) {
+            let found = places(&out);
+            assert!(
+                found.iter().any(|(file, _)| file == "pick"),
+                "{language}: {name}: the body was not followed: {found:?}"
+            );
+            let in_main: Vec<u64> = found
+                .into_iter()
+                .filter_map(|(file, line)| (file == "main").then_some(line))
+                .collect();
+            let expected: &[u64] = if sure { &[] } else { &[call] };
+            assert_eq!(in_main, expected, "{language}: {name}");
+        }
+    }
+}
+
+const INCLUDE_PICK: &str = "#include \"lib/pick.h\"";
+
+#[test]
+fn a_call_surely_means_a_header_function_that_every_match_defines() {
+    let header = ("a/lib/pick.h", TAKES);
+    let guarded = format!("#ifndef PICK_H\n#define PICK_H\n{TAKES}#endif\n");
+    let prototyped = format!("static char *pick(char *s);\n{TAKES}");
+    let both = "#include \"lib/pick.h\"\n#include \"lib/other.h\"";
+    assert_sure(
+        true,
+        &[
+            ("one header", INCLUDE_PICK, &[header]),
+            (
+                "an include guard",
+                INCLUDE_PICK,
+                &[("a/lib/pick.h", &guarded)],
+            ),
+            (
+                "two headers",
+                INCLUDE_PICK,
+                &[header, ("b/lib/pick.h", TAKES)],
+            ),
+            (
+                "a header above the including file",
+                "#include <pick.h>",
+                &[("src/pick.h", TAKES)],
+            ),
+            (
+                "one that says nothing about the function",
+                both,
+                &[
+                    header,
+                    ("a/lib/other.h", "#define PICKS 3\nint other(int);\n"),
+                ],
+            ),
+            (
+                "a prototype of the function in its own header",
+                INCLUDE_PICK,
+                &[("a/lib/pick.h", &prototyped)],
+            ),
+            (
+                "one that is reached through another",
+                "#include \"lib/all.h\"",
+                &[
+                    ("a/lib/all.h", "#include \"deep/pick.h\"\n"),
+                    ("b/deep/pick.h", TAKES),
+                ],
+            ),
+        ],
+    );
+}
+
+/// Whatever says that the name may be something else makes the body a possibility only.
+#[test]
+fn a_call_that_may_mean_something_else_keeps_its_taint_and_follows_the_body() {
+    let header = ("a/lib/pick.h", TAKES);
+    let conditional = |other: &str| format!("#ifdef HAVE_PICK\n{other}\n#else\n{TAKES}#endif\n");
+    let prototype = conditional("char *pick(char *s);");
+    let macro_ = conditional("#define pick(s) (s)");
+    let only_one = format!("#ifndef HAVE_PICK\n{TAKES}#endif\n");
+    let other_include = "#include \"lib/pick.h\"\n#include \"lib/other.h\"";
+    let win = ("win32/lib/pick.h", TAKES);
+    assert_sure(
+        false,
+        &[
+            (
+                "prototype or stub",
+                INCLUDE_PICK,
+                &[("a/lib/pick.h", &prototype)],
+            ),
+            ("macro or stub", INCLUDE_PICK, &[("a/lib/pick.h", &macro_)]),
+            (
+                "stub or nothing",
+                INCLUDE_PICK,
+                &[("a/lib/pick.h", &only_one)],
+            ),
+            (
+                "a conditional include",
+                "#ifdef HAVE_LIB\n#include \"lib/pick.h\"\n#endif",
+                &[header],
+            ),
+            (
+                "a prototype in another match",
+                INCLUDE_PICK,
+                &[win, ("linux/lib/pick.h", "char *pick(char *s);\n")],
+            ),
+            (
+                "a macro in another match",
+                INCLUDE_PICK,
+                &[win, ("linux/lib/pick.h", "#define pick(s) (s)\n")],
+            ),
+            (
+                "another match without the name",
+                INCLUDE_PICK,
+                &[win, ("linux/lib/pick.h", "int other;\n")],
+            ),
+            (
+                "a prototype in another header",
+                other_include,
+                &[header, ("a/lib/other.h", "char *pick(char *s);\n")],
+            ),
+            (
+                "a function pointer in another header",
+                other_include,
+                &[header, ("a/lib/other.h", "extern char *(*pick)(char *);\n")],
+            ),
+            (
+                "a macro in a branch that is not taken",
+                other_include,
+                &[
+                    header,
+                    ("a/lib/other.h", "#if 0\n#define pick real_pick\n#endif\n"),
+                ],
+            ),
+            (
+                "a prototype in the including file",
+                "#include \"lib/pick.h\"\nchar *pick(char *s);",
+                &[header],
+            ),
+            (
+                "a `static` prototype, so that the body is expected further on",
+                "#include \"lib/pick.h\"\nstatic char *pick(char *s);\n#include \"pick_impl.inc\"",
+                &[header],
+            ),
+            (
+                "a header in an unrelated directory",
+                INCLUDE_PICK,
+                &[("test/stubs/lib/pick.h", TAKES)],
+            ),
+            (
+                "an unrelated match next to the right one",
+                INCLUDE_PICK,
+                &[header, ("test/stubs/lib/pick.h", TAKES)],
+            ),
+            (
+                "an unrelated directory further on",
+                "#include \"lib/all.h\"",
+                &[
+                    ("a/lib/all.h", "#include \"deep/pick.h\"\n"),
+                    ("x/stubs/deep/pick.h", TAKES),
+                ],
+            ),
+        ],
+    );
+}
+
+/// In C the number of arguments decides whether a function can be meant at all.
+#[test]
+fn a_header_function_is_only_called_with_as_many_arguments_as_it_takes() {
+    let main = format!("{INCLUDE_PICK}\n{PICK}");
+    let rules = taint_rule("c", &["src()"], &[], false);
+    let [dropped, kept] = [("pick.h", 1), ("main.c", 2)].map(|(file, line)| lines(file, &[line]));
+    for (header, expected) in [
+        (
+            "static char *pick(char *s, int n) { sink(s); return s; }\n",
+            &kept,
+        ),
+        (
+            "static char *pick(char *s, ...) { sink(s); return 0; }\n",
+            &dropped,
+        ),
+        // Empty parentheses say nothing about the arguments.
+        ("static char *pick() { sink(src()); return 0; }\n", &dropped),
+        // The body of an old-style definition with parameters is not analyzed.
+        ("static char *pick(s) char *s; { return 0; }\n", &kept),
+    ] {
+        let files = [("a/lib/pick.h", header), ("src/main.c", &main)];
+        assert_eq!(scan(&rules, &files, &[]).findings(), *expected, "{header}");
+    }
+}
+
+/// C++ chooses an overload among the functions of one header. A header whose functions do not fit
+/// may still be the one that is meant, since conversions are not modeled.
+#[test]
+fn an_overload_in_one_cpp_header_does_not_hide_another_header() {
+    let main =
+        "#include \"lib/pick.h\"\nvoid f() { char *q = src(); auto p = pick(q); sink(p); }\n";
+    let string = (
+        "b/lib/pick.h",
+        "static std::string pick(std::string s) { return s; }\n",
+    );
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let files = [("a/lib/pick.h", TAKES), string, ("src/main.cpp", main)];
+    let mut expected = lines("main.cpp", &[2]);
+    expected.insert(("pick.h".to_string(), 1));
+    assert_eq!(scan(&rules, &files, &[]).findings(), expected);
+}
+
+/// An unqualified name inside a class is looked up in the class and its bases first.
+#[test]
+fn a_cpp_call_that_may_be_a_member_does_not_surely_mean_a_header_function() {
+    let classes = [
+        ("struct Z", "int n;", true),
+        ("struct Y { int n; };\nstruct Z : Y", "", true),
+        ("struct Z : Missing", "", false),
+        ("struct Z", "Callable pick;", false),
+        ("struct Y { Callable pick; };\nstruct Z : Y", "", false),
+    ];
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    for (class, member, sure) in classes {
+        let main = format!(
+            "#include \"lib/pick.h\"\n{class} {{ {member}\nvoid m() {{ sink(pick(src())); }}\n}};\n"
+        );
+        let call = main.lines().count() as u64 - 1;
+        let mut expected = lines("pick.h", &[1]);
+        if !sure {
+            expected.insert(("main.cpp".to_string(), call));
+        }
+        let files = [("a/lib/pick.h", TAKES), ("src/main.cpp", main.as_str())];
+        assert_eq!(scan(&rules, &files, &[]).findings(), expected, "{main}");
+    }
+    // A member that the class of the file only declares is not the one of a class in a header.
+    let main = "\
+#include \"lib/pick.h\"
+struct Z { static char *pick(char *s); void m() { sink(pick(src())); } };
+void f() { sink(Z::pick(src())); }
+";
+    let header = TAKES.replace("static", "struct Z { static") + "};\n";
+    let files = [("a/lib/pick.h", header.as_str()), ("src/main.cpp", main)];
+    let found = scan(&rules, &files, &[]).findings();
+    assert!(found.is_superset(&lines("main.cpp", &[2, 3])), "{found:?}");
+    // A method whose class is only known from a header.
+    for (class, sure) in [("struct Z { void m(); };\n", true), ("", false)] {
+        let main = "#include \"lib/pick.h\"\nvoid Z::m() { sink(pick(src())); }\n";
+        let header = format!("{TAKES}{class}");
+        let files = [("a/lib/pick.h", header.as_str()), ("src/main.cpp", main)];
+        let mut expected = lines("pick.h", &[1]);
+        if !sure {
+            expected.extend(lines("main.cpp", &[2]));
+        }
+        assert_eq!(scan(&rules, &files, &[]).findings(), expected, "{header}");
+    }
+}
+
 /// The function of a header found by its path is a guess. It gives way to whatever is known.
 #[test]
 fn a_header_found_by_its_path_does_not_override_what_is_known() {
     let include = "#include \"lib/pick.h\"";
     let header = ("a/lib/pick.h", DROPS);
     let external = "char *pick(char *s) { return s; }\n";
-    let declared = "char *pick(char *s);";
 
     // An external function of the project.
     for (language, lines) in main_lines(include, &[header, ("other.c", external)]) {
@@ -2813,21 +3083,28 @@ fn a_header_found_by_its_path_does_not_override_what_is_known() {
         let expected = BTreeSet::from([("main".to_string(), 3)]);
         assert_eq!(places(&out), expected, "{language}: own function");
     }
-    // A declaration without `static`: the function is one that nobody defines here.
-    for (language, lines) in main_lines(&format!("{include}\n{declared}"), &[header]) {
-        assert_eq!(lines, [3], "{language}: declared function");
-    }
-    // More candidates than a call may have: dropping some could drop the right one.
+}
+
+/// More matching headers than a call may have targets: some are not followed, which is reported,
+/// and the call keeps its taint, since one of those may be meant.
+#[test]
+fn a_call_that_may_mean_too_many_headers_says_so() {
     let paths: Vec<String> = (0..33).map(|i| format!("d{i}/lib/pick.h")).collect();
-    let many: Vec<(&str, &str)> = paths.iter().map(|path| (path.as_str(), DROPS)).collect();
-    for (language, lines) in main_lines(include, &many) {
-        assert_eq!(lines, [2], "{language}: too many candidates");
-    }
-    for (language, lines) in main_lines(include, &many[1..]) {
-        assert_eq!(
-            lines, [0u64; 0],
-            "{language}: as many candidates as allowed"
-        );
+    let many: Vec<(&str, &str)> = paths.iter().map(|path| (path.as_str(), TAKES)).collect();
+    let main = format!("{INCLUDE_PICK}\n{PICK}");
+    for (headers, exceeded) in [(&many[..], true), (&many[1..], false)] {
+        let files = [headers, &[("src/main.c", &main)]].concat();
+        for (language, out) in scan_c_family(&files, &[]) {
+            let findings = out.report["findings"].as_array().unwrap();
+            let in_main = findings
+                .iter()
+                .filter(|f| f["file"].as_str().unwrap().contains("main"))
+                .count();
+            assert_eq!(findings.len() - in_main, 32, "{language}");
+            assert_eq!(in_main, usize::from(exceeded), "{language}");
+            let gap = out.gap_count("POLYMORPHIC_TARGET_BUDGET_EXCEEDED");
+            assert_eq!(gap, usize::from(exceeded), "{language}");
+        }
     }
 }
 
@@ -2855,7 +3132,7 @@ void runs(void) { run(src()); }
 }
 
 /// Functions of a header that are not `static` are visible to the whole project and need no
-/// include: plain and `inline` functions, templates and members of a class.
+/// include, whether they are `inline` or not.
 #[test]
 fn header_functions_with_external_linkage_need_no_include() {
     let header = "\
@@ -2864,14 +3141,13 @@ inline char *dropped(char *s) { return \"x\"; }
 void run(char *s) { sink(s); }
 ";
     let main = "\
-#include \"lib/fns.h\"
 void a(void) { sink(kept(src())); }
 void b(void) { sink(dropped(src())); }
 void c(void) { run(src()); }
 ";
     let files = [("a/lib/fns.h", header), ("src/main.c", main)];
     for (language, out) in scan_c_family(&files, &[]) {
-        let expected = [("fns", 3), ("main", 2)].map(|(file, line)| (file.to_string(), line));
+        let expected = [("fns", 3), ("main", 1)].map(|(file, line)| (file.to_string(), line));
         assert_eq!(places(&out), BTreeSet::from(expected), "{language}");
     }
 }
@@ -2959,6 +3235,63 @@ fn a_header_found_by_its_path_is_still_reported_as_missing() {
         let expected = [missing.clone(), several, macro_call.clone()];
         assert_eq!(found, BTreeSet::from(expected), "{language}: two headers");
     }
+}
+
+/// The body of a guessed header can end a flow that an unknown call would keep. The lost-taint
+/// report names the call, and nothing else does.
+#[test]
+fn a_guessed_header_function_that_ends_a_flow_is_reported_as_lost_taint() {
+    let main = "\
+#include \"lib/pick.h\"
+void a(void) { sink(pick(src())); }
+void b(void) { sink(pass(src())); }
+void c(void) { char b[9]; fill(b, src()); sink(b); }
+void d(void) { sink(pick(\"x\")); }
+";
+    let header = "\
+static char *pick(char *s) { return \"x\"; }
+static char *pass(char *s) { return s; }
+static void fill(char *b, char *s) { strcpy(b, s); }
+";
+    for (language, name) in [("c", "main.c"), ("cpp", "main.cpp")] {
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let files = [("a/lib/pick.h", header), (name, main)];
+        let out = scan(&rules, &files, &[REPORT]);
+        assert_eq!(out.findings(), lines(name, &[3, 4]), "{language}");
+        assert_eq!(
+            out.gaps(&files),
+            gap_sites(name, &[INCLUDE_PICK, "pick(src())"]),
+            "{language}"
+        );
+        let quiet = scan(&rules, &files, &[]);
+        assert_eq!(quiet.findings(), out.findings(), "{language}");
+        assert_eq!(
+            quiet.gaps(&files),
+            gap_sites(name, &[INCLUDE_PICK]),
+            "{language}"
+        );
+    }
+}
+
+/// Which language a header is analyzed in follows from the same matches as its calls. A C file that
+/// includes it does not take it away from a C++ file whose include may also mean another header.
+#[test]
+fn a_header_is_analyzed_in_the_language_of_every_file_that_may_include_it() {
+    let sink = "static void run(char *s) { sink(s); }\n";
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let with = |include: &str| {
+        let main = format!("#include {include}\nvoid f() {{ run(src()); }}\n");
+        let files = [
+            ("src/pick.h", sink),
+            ("src/near/pick.h", "static int other(int x) { return x; }\n"),
+            ("src/near/main.cpp", main.as_str()),
+            ("src/plain/plain.c", "#include \"../pick.h\"\nint z;\n"),
+        ];
+        scan(&rules, &files, &[]).findings()
+    };
+    assert_eq!(with("<pick.h>"), lines("pick.h", &[1]));
+    // In quotes it is the header next to the file.
+    assert_eq!(with("\"pick.h\""), BTreeSet::new());
 }
 
 /// A header that C and C++ files include under different paths is analyzed in both languages.

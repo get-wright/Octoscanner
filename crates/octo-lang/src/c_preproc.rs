@@ -5,6 +5,7 @@
 //! `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, and simple object-like & function-like
 //! `#define` macros under explicit depth, token, and byte budgets without invoking any compiler.
 
+use crate::header_lookup::{IncludeFacts, UnresolvedInclude};
 use octo_core::{
     ByteSpan, ExpansionEntry, ExpansionId, ExpansionTable, FileId, IncompleteCode,
     IncompleteSiteKey, OriginSpan, SpanMap, SpanMapEntry,
@@ -63,7 +64,7 @@ pub(crate) struct PreprocOutput {
     pub span_map: Arc<SpanMap>,
     pub expansions: Arc<ExpansionTable>,
     pub included_headers: Vec<IncludedHeader>,
-    pub unresolved_includes: Vec<String>,
+    pub include_facts: IncludeFacts,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -155,6 +156,8 @@ struct CondFrame {
     seen_else: bool,
     split_brace: bool,
     saved_state: Option<MacroSnapshot>,
+    /// Where the output begins that depends on a condition nobody told us.
+    unknown_from: Option<usize>,
     branch_snapshots: Vec<MacroSnapshot>,
 }
 
@@ -211,7 +214,8 @@ pub(crate) fn preprocess_c(
         include_stack: Vec::new(),
         next_header_file_id: root_file_id.0.saturating_add(100_000),
         included_headers: Vec::new(),
-        unresolved_includes: Vec::new(),
+        include_facts: IncludeFacts::default(),
+        unknown_conditions: 0,
         expansions: ExpansionTable::new(),
         out_buf: String::with_capacity(root_text.len()),
         span_entries: Vec::new(),
@@ -266,15 +270,19 @@ pub(crate) fn preprocess_c(
 
     let base_dir = root_path.and_then(|p| p.parent());
     pp.process_source(root_file_id, base_dir, root_text, 0);
-    pp.unresolved_includes.sort_unstable();
-    pp.unresolved_includes.dedup();
+    let mut facts = pp.include_facts;
+    facts.unresolved.sort_unstable();
+    // An include that is also written without a condition comes first.
+    facts.unresolved.dedup_by(|b, a| a.path == b.path);
+    facts.macros.sort_unstable();
+    facts.macros.dedup();
 
     PreprocOutput {
         expanded: Arc::from(pp.out_buf),
         span_map: Arc::new(SpanMap::new(pp.span_entries)),
         expansions: Arc::new(pp.expansions),
         included_headers: pp.included_headers,
-        unresolved_includes: pp.unresolved_includes,
+        include_facts: facts,
         incomplete: pp.incomplete,
     }
 }
@@ -289,7 +297,9 @@ struct Preprocessor<'c> {
     include_stack: Vec<PathBuf>,
     next_header_file_id: u32,
     included_headers: Vec<IncludedHeader>,
-    unresolved_includes: Vec<String>,
+    include_facts: IncludeFacts,
+    /// How many of the open conditionals have a condition nobody told us.
+    unknown_conditions: u32,
     expansions: ExpansionTable,
     out_buf: String,
     span_entries: Vec<SpanMapEntry>,
@@ -444,6 +454,9 @@ impl<'c> Preprocessor<'c> {
                     ),
                 );
 
+                if dir_name == "define" {
+                    self.note_macro(args);
+                }
                 match dir_name {
                     "ifdef" | "ifndef" => {
                         let parent_active = active;
@@ -562,6 +575,9 @@ impl<'c> Preprocessor<'c> {
                                             dir_origin,
                                             IncompleteCode::AmbiguousPreprocessorBranch,
                                         );
+                                        if frame.unknown_from.is_none() {
+                                            frame.unknown_from = self.enter_unknown_condition();
+                                        }
                                         if frame.split_brace {
                                             frame.branch_active = false;
                                         } else {
@@ -625,6 +641,7 @@ impl<'c> Preprocessor<'c> {
                     }
                     "endif" => {
                         if let Some(mut frame) = cond_stack.pop() {
+                            let unknown_from = frame.unknown_from;
                             if frame.ambiguous {
                                 if frame.branch_active {
                                     self.capture_branch_macros(&mut frame);
@@ -634,6 +651,7 @@ impl<'c> Preprocessor<'c> {
                                 }
                                 self.finalize_ambiguous_macros(frame);
                             }
+                            self.leave_condition(unknown_from);
                         } else {
                             self.record(dir_origin, IncompleteCode::SyntaxParseError);
                         }
@@ -715,6 +733,47 @@ impl<'c> Preprocessor<'c> {
                     leading_space: false,
                 });
             }
+        }
+        for frame in cond_stack {
+            self.leave_condition(frame.unknown_from);
+        }
+    }
+
+    /// Notes a macro that may stand where a function is called. One that expands to a number or a
+    /// string cannot.
+    fn note_macro(&mut self, args: &[PpToken]) {
+        let is_value = args
+            .get(1)
+            .is_some_and(|t| matches!(t.kind, TokKind::Number | TokKind::StringLit));
+        if let Some(name) = args.first()
+            && !is_value
+        {
+            self.include_facts.macros.push(name.text.clone());
+        }
+    }
+
+    fn note_unresolved(&mut self, path: String) {
+        let conditional = self.unknown_conditions > 0;
+        self.include_facts
+            .unresolved
+            .push(UnresolvedInclude { path, conditional });
+    }
+
+    /// Returns where the part of the output begins that depends on the condition.
+    fn enter_unknown_condition(&mut self) -> Option<usize> {
+        self.unknown_conditions += 1;
+        Some(self.out_buf.len())
+    }
+
+    fn leave_condition(&mut self, unknown_from: Option<usize>) {
+        let Some(start) = unknown_from else {
+            return;
+        };
+        self.unknown_conditions -= 1;
+        // The outermost one covers those inside it.
+        if self.unknown_conditions == 0 {
+            let part = ByteSpan::new(start as u32, self.out_buf.len() as u32);
+            self.include_facts.conditional.push(part);
         }
     }
 
@@ -865,6 +924,7 @@ impl<'c> Preprocessor<'c> {
                 seen_else: false,
                 split_brace: false,
                 saved_state: None,
+                unknown_from: None,
                 branch_snapshots: Vec::new(),
             };
         }
@@ -879,6 +939,7 @@ impl<'c> Preprocessor<'c> {
                 seen_else: false,
                 split_brace,
                 saved_state: None,
+                unknown_from: None,
                 branch_snapshots: Vec::new(),
             },
             CondVal::False => CondFrame {
@@ -891,10 +952,12 @@ impl<'c> Preprocessor<'c> {
                 seen_else: false,
                 split_brace,
                 saved_state: None,
+                unknown_from: None,
                 branch_snapshots: Vec::new(),
             },
             CondVal::Unknown => {
                 self.record(dir_origin, IncompleteCode::AmbiguousPreprocessorBranch);
+                let unknown_from = self.enter_unknown_condition();
                 if split_brace {
                     // Split-brace conditional: fall back to single-branch (`#else`) so syntax stays valid.
                     return CondFrame {
@@ -907,6 +970,7 @@ impl<'c> Preprocessor<'c> {
                         seen_else: false,
                         split_brace: true,
                         saved_state: None,
+                        unknown_from,
                         branch_snapshots: Vec::new(),
                     };
                 }
@@ -925,6 +989,7 @@ impl<'c> Preprocessor<'c> {
                     seen_else: false,
                     split_brace: false,
                     saved_state,
+                    unknown_from,
                     branch_snapshots: Vec::new(),
                 }
             }
@@ -1062,7 +1127,7 @@ impl<'c> Preprocessor<'c> {
         let resolved = self.resolve_header(&header_name, is_quoted, current_dir);
         let Some(path) = resolved else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
-            self.unresolved_includes.push(header_name);
+            self.note_unresolved(header_name);
             return;
         };
 
@@ -1082,7 +1147,7 @@ impl<'c> Preprocessor<'c> {
 
         let Ok(content) = fs::read_to_string(&path) else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
-            self.unresolved_includes.push(header_name);
+            self.note_unresolved(header_name);
             return;
         };
 

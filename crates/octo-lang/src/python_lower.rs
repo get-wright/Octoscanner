@@ -1,5 +1,5 @@
 use crate::parser_pool::with_parser;
-use crate::{LoweredFile, ParseLimits};
+use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
     HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind, LoopKind,
@@ -70,7 +70,7 @@ pub(crate) fn parse_and_lower_python(
                 ast: NormalizedAst::empty(file_id, LanguageId::Python, text),
                 incomplete,
                 included_headers: Vec::new(),
-                unresolved_includes: Vec::new(),
+                include_facts: IncludeFacts::default(),
                 cancelled,
                 timed_out,
             }
@@ -643,7 +643,7 @@ fn lower_python_tree(
         },
         incomplete: lowerer.incomplete,
         included_headers: Vec::new(),
-        unresolved_includes: Vec::new(),
+        include_facts: IncludeFacts::default(),
         cancelled: lowerer.cancelled,
         timed_out: lowerer.timed_out,
     }

@@ -1897,6 +1897,7 @@ enum CallResolutionKeys {
     Resolved(Vec<(FileId, CallableId)>),
     PolymorphicMayTaint(Vec<(FileId, CallableId)>),
     FireAndForget(Vec<(FileId, CallableId)>),
+    Guessed(Vec<(FileId, CallableId)>, bool),
     Unresolved(IncompleteCode),
 }
 
@@ -2129,6 +2130,13 @@ fn translate_call_resolution(
             ts.iter()
                 .filter_map(|fid| cur_keys.get(fid).copied())
                 .collect(),
+        ),
+        CallResolution::Guessed { targets, certain } => CallResolutionKeys::Guessed(
+            targets
+                .iter()
+                .filter_map(|fid| cur_keys.get(fid).copied())
+                .collect(),
+            *certain,
         ),
         CallResolution::Unresolved(code) => CallResolutionKeys::Unresolved(*code),
     }
@@ -4123,13 +4131,17 @@ impl<'a> InterprocTransferCtx<'a> {
                     return;
                 }
 
+                // What the possible targets return, if the call may also be an external one.
+                let mut guessed_ret = None;
+
                 // Look up resolved call targets in `ProgramModel::call_graph`.
                 let site_key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr.id);
                 if let Some(site_meta) = self.model.call_graph.site(&site_key) {
                     let (mut targets, is_resolved) = match &site_meta.resolution {
                         CallResolution::Resolved(ts) => (ts.clone(), true),
                         CallResolution::PolymorphicMayTaint(ts)
-                        | CallResolution::FireAndForget(ts) => (ts.clone(), true),
+                        | CallResolution::FireAndForget(ts)
+                        | CallResolution::Guessed { targets: ts, .. } => (ts.clone(), true),
                         CallResolution::Unresolved(_) => (Vec::new(), false),
                     };
 
@@ -4528,16 +4540,20 @@ impl<'a> InterprocTransferCtx<'a> {
                             joined_ret.join(&target_ret, self.max_shape_depth, self.depth_exceeded);
                         }
 
-                        if let Some(d) = dst {
-                            let entry = env.entry(d.base).or_insert_with(SymShape::bot);
-                            entry.write(
-                                &d.offsets,
-                                joined_ret,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
+                        if site_meta.resolution.may_be_external() {
+                            guessed_ret = Some(joined_ret);
+                        } else {
+                            if let Some(d) = dst {
+                                let entry = env.entry(d.base).or_insert_with(SymShape::bot);
+                                entry.write(
+                                    &d.offsets,
+                                    joined_ret,
+                                    self.max_shape_depth,
+                                    self.depth_exceeded,
+                                );
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
 
@@ -4597,7 +4613,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     self.fill_buffer(&buffer, src_shape, env);
                 }
 
-                let ret_shape = if call_model.is_some_and(|m| !m.return_propagates) {
+                let mut ret_shape = if call_model.is_some_and(|m| !m.return_propagates) {
                     SymShape::bot()
                 } else {
                     let mut out = arg_shape;
@@ -4610,6 +4626,9 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                     out
                 };
+                if let Some(guessed) = guessed_ret {
+                    ret_shape.join(&guessed, self.max_shape_depth, self.depth_exceeded);
+                }
 
                 if let Some(d) = dst {
                     let entry = env.entry(d.base).or_insert_with(SymShape::bot);
