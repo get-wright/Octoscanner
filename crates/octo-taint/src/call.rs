@@ -2,7 +2,9 @@
 //! that they follow the same values.
 
 use crate::models::{LibraryCallModel, extract_buffer_lval};
-use octo_core::{CallInstr, CallResolution, CallSiteMeta, Lval, Rval, RvalKind, VarBase};
+use octo_core::{
+    CallInstr, CallResolution, CallSiteMeta, FunctionCfg, Lval, Rval, RvalKind, VarBase,
+};
 
 /// One value a call passes, by its place in the [`CallInstr`].
 #[derive(Copy, Clone, Debug)]
@@ -108,39 +110,32 @@ pub(crate) struct WrittenBuffer {
 }
 
 impl WrittenBuffer {
-    fn new(model: LibraryCallModel, arg: &Rval) -> Option<Self> {
+    fn new(cfg: &FunctionCfg, model: LibraryCallModel, arg: &Rval) -> Option<Self> {
         let lval =
             extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
         Some(Self {
             lval,
-            replaced: model.replaces_buffer && names_whole(arg),
+            replaced: model.replaces_buffer
+                && arg
+                    .origin_ast
+                    .is_some_and(|id| cfg.whole_args.contains(&id)),
         })
-    }
-}
-
-/// Whether a write to the start of what `arg` points to is a write to the start of its variable or
-/// field. `buf` and `&buf` are; `buf + n` is somewhere in it, and `*p` is one of the things `p`
-/// leads to. A dereference is lowered to the variable it goes through, so it shows only in where
-/// the value and the place come from.
-fn names_whole(arg: &Rval) -> bool {
-    match &arg.kind {
-        RvalKind::Var(lval) => lval.origin_ast == arg.origin_ast,
-        RvalKind::Unary(inner) => names_whole(inner),
-        _ => false,
     }
 }
 
 /// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`).
 pub(crate) fn filled_first_argument(
+    cfg: &FunctionCfg,
     model: LibraryCallModel,
     call: &CallInstr,
 ) -> Option<WrittenBuffer> {
     (model.mutates_arg0_from_rest && call.args.len() >= 2)
-        .then(|| WrittenBuffer::new(model, &call.args[0]))?
+        .then(|| WrittenBuffer::new(cfg, model, &call.args[0]))?
 }
 
 /// The buffers a modeled function fills when it is a taint source (`fgets(buf, n, f)`).
 pub(crate) fn filled_by_source(
+    cfg: &FunctionCfg,
     model: LibraryCallModel,
     call: &CallInstr,
 ) -> impl Iterator<Item = WrittenBuffer> {
@@ -148,5 +143,5 @@ pub(crate) fn filled_by_source(
         .source_out_args
         .select(&call.args)
         .iter()
-        .filter_map(move |arg| WrittenBuffer::new(model, arg))
+        .filter_map(move |arg| WrittenBuffer::new(cfg, model, arg))
 }

@@ -2078,14 +2078,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 if let Some(&inner) = kids.first() {
                     let op = self.ast.op_text(id).trim();
                     if op == "&" || op == "*" {
-                        let mut rv = self.lower_expr(inner);
-                        // `*p` reads through `p`, unlike `p`; the place is what tells them apart.
-                        if op == "*"
-                            && let RvalKind::Var(lv) = &mut rv.kind
-                        {
-                            lv.origin_ast = Some(id);
-                        }
-                        return rv;
+                        return self.lower_expr(inner);
                     }
                     let rv = self.lower_expr(inner);
                     return Rval::new(Some(id), origin, RvalKind::Unary(Box::new(rv)));
@@ -2445,6 +2438,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out,
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
+            whole_args: Default::default(),
             written_through: self.written_through,
             captured: Default::default(),
         };
@@ -2904,7 +2898,7 @@ fn full_decl_type(base: &str, ast: &NormalizedAst, decl_id: AstNodeId) -> String
     out
 }
 
-fn is_fn_proto(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn is_fn_proto(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let n = ast.node(id);
     if n.kind == AstNodeKind::Container
         && n.detail == AstNodeDetail::Container(ContainerKind::DeclFn)

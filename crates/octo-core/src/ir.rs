@@ -7,7 +7,7 @@ use crate::ids::{
 };
 use crate::rule::TaintClauseKind;
 use crate::span::{ByteSpan, OriginSpan};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolved lexical symbol metadata stored inside [`FileSymbols`].
@@ -90,8 +90,6 @@ pub enum LvalOffset {
 pub struct Lval {
     pub base: VarBase,
     pub offsets: Vec<LvalOffset>,
-    /// In C and C++ this differs from the origin of the [`Rval`] reading the place exactly when
-    /// the read is a dereference, which is lowered to the variable it goes through.
     pub origin_ast: Option<AstNodeId>,
     pub origin: OriginSpan,
 }
@@ -259,6 +257,10 @@ pub struct FunctionCfg {
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
+    /// Call arguments of C and C++ that name a whole value: an array, or a pointer that cannot
+    /// have moved from where it first pointed. A write that goes there and ends the value leaves
+    /// nothing of the old one.
+    pub whole_args: FxHashSet<AstNodeId>,
     /// Variables of this callable that another callable in the file reads without defining
     /// (closures, module globals), with the span of one such read.
     pub captured: BTreeMap<VarBase, ByteSpan>,
@@ -455,6 +457,11 @@ impl FileCfgs {
                 bytes.saturating_add(cfg.chain_bases.capacity().saturating_mul(
                     size_of::<(AstNodeId, (AstNodeId, ByteSpan))>().saturating_add(1),
                 ));
+            bytes = bytes.saturating_add(
+                cfg.whole_args
+                    .capacity()
+                    .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
+            );
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
             bytes = bytes.saturating_add(cfg.captured.len().saturating_mul(32));
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).

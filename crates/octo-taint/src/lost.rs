@@ -726,7 +726,10 @@ impl Function<'_> {
                 let result = if sanitized {
                     0
                 } else if source != 0 {
-                    for buffer in model.iter().flat_map(|&m| filled_by_source(m, call)) {
+                    for buffer in model
+                        .iter()
+                        .flat_map(|&m| filled_by_source(self.cfg, m, call))
+                    {
                         self.fill(instr, &buffer, SOURCE, env);
                     }
                     SOURCE
@@ -832,7 +835,9 @@ impl Function<'_> {
                         if let Some(lval) = model.and_then(|m| filled_receiver(m, call)) {
                             self.store(instr, lval.base, passed, env);
                         }
-                        if let Some(buffer) = model.and_then(|m| filled_first_argument(m, call)) {
+                        if let Some(buffer) =
+                            model.and_then(|m| filled_first_argument(self.cfg, m, call))
+                        {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
                             self.fill(instr, &buffer, rest, env);
                         }

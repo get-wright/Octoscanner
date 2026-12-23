@@ -2061,6 +2061,9 @@ fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
             "strcpy(*(char **)s, t);",
             "strcpy(*(char **)s, \"x\");",
             "strcpy(**(char ***)s, t);",
+            // Behind a cast there may be a larger object than the string that is written.
+            "strcpy((char *)s, t);",
+            "sprintf((char *)&s, \"x\");",
             // Only one of the two is written.
             "strcpy(n ? s : t, t);",
         ] {
@@ -2076,7 +2079,6 @@ fn a_write_of_the_whole_buffer_removes_its_taint() {
         for write in [
             "strcpy(s, t);",
             "strcpy(s, \"x\");",
-            "strcpy((char *)s, t);",
             "stpcpy(s, t);",
             "sprintf(s, \"%d\", 1);",
             "snprintf(s, n, \"%s\", t);",
@@ -2087,6 +2089,115 @@ fn a_write_of_the_whole_buffer_removes_its_taint() {
             let kept = still_tainted_after(language, write);
             assert_eq!(kept, [false, false], "{language}: {write}");
         }
+    }
+}
+
+/// Scans `code` twice, with `USE` as the sink and as an unresolved call, and returns the lines
+/// where the taint arrives. The lost-taint pass has to agree with the findings.
+fn lines_reached(language: &str, code: &str) -> BTreeSet<u64> {
+    let file = if language == "c" { "a.c" } else { "a.cpp" };
+    let rules = taint_rule(language, &["src()"], &[], false);
+    let found = scan(&rules, &[(file, &code.replace("USE", "sink"))], &[]).findings();
+    let found: BTreeSet<u64> = found.into_iter().map(|(_, line)| line).collect();
+
+    let code = format!("{code}void elsewhere(void) {{ sink(1); }}\n");
+    let out = scan(&rules, &[(file, &code)], &[REPORT]);
+    let gaps = out.report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    let starts = gaps
+        .iter()
+        .map(|d| d["start_byte"].as_u64().unwrap() as usize);
+    let lost: BTreeSet<u64> = starts
+        .filter(|&start| code[start..].starts_with("USE("))
+        .map(|start| code[..start].matches('\n').count() as u64 + 1)
+        .collect();
+    assert_eq!(lost, found, "lost taint in {language}: {code}");
+    found
+}
+
+#[test]
+fn a_write_through_a_moved_pointer_keeps_what_is_before_it() {
+    for language in ["c", "cpp"] {
+        for moves in [
+            "s += strlen(s);",
+            "s = s + n;",
+            "s = stpcpy(s, t);",
+            "s = strchr(s, 0);",
+            "while (*s) s++;",
+            "while (*s++) ; s--;",
+            "if (n) s += n;",
+            "char *end = s + n; s = end;",
+            "*s++ = '.';",
+            "advance(&s);",
+            "for (int i = 0; i < n; i++) { strcpy(s, \",\"); s++; }",
+        ] {
+            let code = format!(
+                "void put(char *s, char *t, int n) {{ strcpy(s, t); {moves} strcpy(s, \"x\"); }}
+void across(void) {{ char b[99]; put(b, src(), 3); USE(b); }}
+void within(char *t, int n) {{ char *s = src(); {moves} strcpy(s, \"x\"); USE(s - 3); }}
+"
+            );
+            let reached = lines_reached(language, &code);
+            assert_eq!(reached, BTreeSet::from([2, 3]), "{language}: {moves}");
+        }
+        // Places that other code can move.
+        let code = "\
+struct C { char *p; };
+char *g;
+void add(struct C *c, char *t, int n) { strcpy(c->p, t); c->p += n; strcpy(c->p, \"x\"); }
+void field(struct C c) { add(&c, src(), 3); USE(c.p - 3); }
+void global(int n) { g = src(); g += n; strcpy(g, \"x\"); USE(g - 3); }
+void moved_elsewhere(void) { g = src(); advance(); strcpy(g, \"x\"); USE(g - 3); }
+void next(char **a) { a = src(); strcpy(*a++, \"x\"); USE(*a); }
+void inside(void) { char *s = src(); char *e = s + 3; strcpy(e, \"x\"); USE(e - 3); }
+";
+        let reached = lines_reached(language, code);
+        assert_eq!(reached, BTreeSet::from([4, 5, 6, 7, 8]), "{language}");
+    }
+}
+
+/// A C++ function can move a pointer it is passed by reference.
+#[test]
+fn a_cpp_reference_can_move_a_pointer() {
+    let code = "\
+void append(char *&p, char *t) { strcpy(p, t); p += strlen(t); }
+void put(char *s, char *t) { append(s, t); strcpy(s, \"x\"); }
+void across(void) { char b[9]; put(b, src()); USE(b); }
+void elsewhere_defined(char *t) { char *s = src(); obj.append(s, t); strcpy(s, \"x\"); USE(s - 3); }
+void alias(void) { char *s = src(); char *&r = s; r += 3; strcpy(s, \"x\"); USE(s - 3); }
+void an_array_stays(char *t) { char b[9]; append(b, src()); strcpy(b, \"x\"); USE(b); }
+void constructed(char *t) { char *s = src(); Appender a(s, t); strcpy(s, \"x\"); USE(s - 3); }
+void braces(void) { char *s = src(); char *&r{s}; r += 3; strcpy(s, \"x\"); USE(s - 3); }
+void parens(void) { char *s = src(); char *&r(s); r += 3; strcpy(s, \"x\"); USE(s - 3); }
+void library(char *t) { char *s = src(); std::puts(s); strcpy(s, \"x\"); USE(s); }
+";
+    assert_eq!(
+        lines_reached("cpp", code),
+        BTreeSet::from([3, 4, 5, 7, 8, 9])
+    );
+}
+
+/// Buffers that stay where they are are still replaced.
+#[test]
+fn a_write_to_an_array_or_an_unchanged_pointer_replaces_the_value() {
+    let code = "\
+void array(void) { char b[9] = \"\"; strcpy(b, src()); strcpy(b, \"x\"); USE(b); }
+void listed(void) { char b[9] = {0}; strcpy(b, src()); strcpy(b, \"x\"); USE(b); }
+void allocated(void) { char *p = malloc(9); strcpy(p, src()); strcpy(p, \"x\"); USE(p); }
+void assigned(void) { char *p; p = (char *)malloc(9); strcpy(p, src()); strcpy(p, \"x\"); USE(p); }
+void other_moves(char *t) { char b[9]; strcpy(b, src()); t++; strcpy(b, \"x\"); USE(b); }
+";
+    // The lost-taint pass keeps what a function ever wrote to its caller's buffer.
+    let across = "\
+void put(char *s, char *t) { strcpy(s, t); strcpy(s, \"x\"); }
+void across(void) { char b[9]; put(b, src()); sink(b); }
+";
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        assert_eq!(lines_reached(language, code), BTreeSet::new(), "{language}");
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let found = scan(&rules, &[(file, across)], &[]).findings();
+        assert_eq!(found, BTreeSet::new(), "{language}");
     }
 }
 

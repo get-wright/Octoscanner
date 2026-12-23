@@ -4112,7 +4112,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         CallTarget::Dynamic(_) => None,
                     };
                     if let Some(m) = call_model {
-                        for buffer in filled_by_source(m, call) {
+                        for buffer in filled_by_source(self.cfg, m, call) {
                             self.fill_buffer(&buffer, out.clone(), env);
                         }
                     }
@@ -4587,7 +4587,9 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                if let Some(buffer) = call_model.and_then(|m| filled_first_argument(m, call)) {
+                if let Some(buffer) =
+                    call_model.and_then(|m| filled_first_argument(self.cfg, m, call))
+                {
                     let mut src_shape = SymShape::bot();
                     for ash in &arg_shapes[1..] {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
