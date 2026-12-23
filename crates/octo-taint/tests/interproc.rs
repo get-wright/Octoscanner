@@ -1577,3 +1577,139 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         ])
     );
 }
+
+fn call(id: u32, callee: &str, dst: Option<u32>, args: Vec<Rval>) -> IlInstr {
+    let (start, end) = (10 * id, 10 * id + 5);
+    instr(
+        id,
+        0,
+        start,
+        end,
+        IlInstrKind::Call(Box::new(CallInstr {
+            dst: dst.map(|sym| Lval::local(SymbolId(sym), None, orig(0, start, end))),
+            callee: CallTarget::Direct {
+                name: callee.into(),
+                origin_ast: None,
+                origin: orig(0, start, end),
+            },
+            receiver: None,
+            args,
+            kwargs: vec![],
+        })),
+    )
+}
+
+/// `helper` passes `count` fields of its parameter to one sink. Its summary, which every caller
+/// copies, may list only so many paths; past that it says "anything below the parameter".
+#[test]
+fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
+    // f0: forward(p0) { sink(p0) }
+    // f1: helper(p0) { forward(p0.f0); forward(p0.f1); ... }
+    // f2: main() { p.f7 = src(); helper(p) }
+    let solve = |count: u32| {
+        let field = |i: u32| vec![LvalOffset::Field(format!("f{i}"))];
+        let forward = mk_cfg(
+            0,
+            0,
+            "forward",
+            vec![0],
+            vec![call(0, "sink", None, vec![var_rv(0, 0, 1, 2, vec![])])],
+            None,
+            (0, 5),
+        );
+        let forwards = (0..count)
+            .map(|i| call(i, "forward", None, vec![var_rv(0, 0, 1, 2, field(i))]))
+            .collect();
+        let helper = mk_cfg(0, 1, "helper", vec![0], forwards, None, (6, 9));
+        let store = IlInstrKind::Assign {
+            dst: Lval {
+                base: VarBase::Local(SymbolId(1)),
+                offsets: field(7),
+                origin_ast: None,
+                origin: orig(0, 10, 15),
+            },
+            src: var_rv(0, 0, 10, 15, vec![]),
+        };
+        let main = mk_cfg(
+            0,
+            2,
+            "main",
+            vec![],
+            vec![
+                call(0, "src", Some(0), vec![]),
+                instr(1, 0, 10, 15, store),
+                call(2, "helper", None, vec![var_rv(1, 0, 20, 25, vec![])]),
+            ],
+            None,
+            (0, 90),
+        );
+        let mut call_graph = CallGraph::new();
+        let sites = (0..count).map(|i| (1, i, 0)).chain([(2, 2, 1)]);
+        for (caller, at, callee) in sites {
+            call_graph.insert_site(
+                CallSiteKey::new(FileId(0), CallableId(caller), IlNodeId(at)),
+                CallSiteMeta {
+                    caller: FuncId(caller),
+                    resolution: CallResolution::Resolved(vec![FuncId(callee)]),
+                    receiver_binds_self: false,
+                    origin: orig(0, 10 * at, 10 * at + 5),
+                },
+            );
+        }
+        let model = ProgramModel {
+            funcs: vec![
+                func_meta(0, 0, 0, "forward", 1),
+                func_meta(1, 0, 1, "helper", 1),
+                func_meta(2, 0, 2, "main", 0),
+            ],
+            local_to_func: (0..3)
+                .map(|i| ((FileId(0), CallableId(i)), FuncId(i)))
+                .collect(),
+            call_graph,
+            ..ProgramModel::default()
+        };
+        // Specs are matched by span, so give each function's own call of the name its spec.
+        let specs = [
+            spec(0, TaintClauseKind::Source, true, 0, 5),
+            spec(0, TaintClauseKind::Sink, true, 0, 5),
+        ];
+        let sink = octo_taint::bind_taint_specs(&forward, &specs[1..], RuleId(0));
+        let source = octo_taint::bind_taint_specs(&main, &specs[..1], RuleId(0));
+        let out = octo_taint::solve_taint_rule_with_bound_specs(
+            &model,
+            &BTreeMap::from([
+                (FuncId(0), &forward),
+                (FuncId(1), &helper),
+                (FuncId(2), &main),
+            ]),
+            &BTreeMap::from([(FuncId(0), &sink), (FuncId(2), &source)]),
+            &BTreeMap::new(),
+            &BTreeMap::from([(FileId(0), "")]),
+            RuleId(0),
+            &LibraryModelCatalog::empty(),
+            &TaintLimits::default(),
+        );
+        assert_eq!(out.findings.len(), 1, "{count}");
+        let paths: Vec<Vec<LvalOffset>> = out.summaries[&FuncId(1)]
+            .param_to_sink
+            .iter()
+            .map(|(path, ..)| path.offsets.clone())
+            .collect();
+        let incomplete: Vec<_> = out.incomplete.iter().map(|i| (i.code, i.span)).collect();
+        (paths, incomplete)
+    };
+
+    let (paths, incomplete) = solve(128);
+    assert_eq!(paths.len(), 128);
+    assert_eq!(incomplete, []);
+
+    let (paths, incomplete) = solve(129);
+    assert_eq!(paths, [vec![LvalOffset::Field("*".into())]]);
+    assert_eq!(
+        incomplete,
+        [(
+            IncompleteCode::ShapeDepthBudgetExceeded,
+            ByteSpan::new(6, 9)
+        )]
+    );
+}

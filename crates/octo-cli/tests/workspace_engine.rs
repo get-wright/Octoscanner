@@ -2270,6 +2270,50 @@ fn an_edited_recursion_matches_cold_scan() {
     }
 }
 
+/// A function that passes very many fields of its parameter to one sink gets a shortened summary.
+/// The finding stays, and watch says so as a cold scan does, also when only a caller was edited.
+#[test]
+fn a_shortened_summary_is_reported_like_a_cold_scan() {
+    let mut code = String::from("def forward(s):\n    sink(s)\ndef helper(p):\n");
+    for i in 0..129 {
+        code += &format!("    forward(p.f{i})\n");
+    }
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("helper.py", code.as_str()),
+        ("main.py", "from helper import helper\n"),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+    for (label, body) in [
+        ("first caller", "p.f7 = src()"),
+        ("edited caller", "p.f8 = src()"),
+    ] {
+        adapter.write(
+            "main.py",
+            format!("from helper import helper\ndef main(p):\n    {body}\n    helper(p)\n"),
+        );
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            SRC_SINK_RULES,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), 1, "[{label}]");
+        assert_eq!(
+            report_to_json(&result.report)["completeness"]["summary"]["degradation"],
+            serde_json::json!({ "SHAPE_DEPTH_BUDGET_EXCEEDED": 1 }),
+            "[{label}]"
+        );
+    }
+}
+
 /// A header analyzed only through the file that includes it is not re-parsed on its own, but
 /// its text is still reread for the report.
 #[test]

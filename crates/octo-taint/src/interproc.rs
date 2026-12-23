@@ -183,6 +183,10 @@ enum SymOrigin {
 
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
+/// Paths of one parameter a [`FunctionSummary`] lists for one sink. Every caller copies them, so
+/// without a limit they multiply with the sinks up the call graph. The limit is far above what
+/// ordinary code reaches: nothing is lost past it, but the paths are no longer told apart.
+const MAX_SINK_PATHS_PER_PARAM: usize = 128;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SymTaintSet {
@@ -1635,13 +1639,17 @@ fn solve(
                     insert_shortest_interproc_finding(&mut findings, finding);
                 }
 
-                scc_changed |= merge_summary(
+                let merged = merge_summary(
                     summaries.entry(fid).or_default(),
                     trace_data.entry(fid).or_default(),
                     fn_res.summary,
                     fn_res.trace_data,
                     is_cyclic.then_some(limits.max_shape_depth as usize),
                 );
+                scc_changed |= merged.grew;
+                if merged.sink_paths_exceeded {
+                    incomplete_set.insert(shape_budget_site(cfg, rule_id));
+                }
             }
             if !scc_changed {
                 converged = true;
@@ -2686,15 +2694,19 @@ pub fn solve_taint_flows_incremental(
                 let inc_entry = scc_incomplete_map.entry(fid).or_default();
                 let mut inc_set: BTreeSet<IncompleteSiteKey> = inc_entry.drain(..).collect();
                 inc_set.extend(fn_res.incomplete);
-                *inc_entry = inc_set.into_iter().collect();
 
-                scc_changed |= merge_summary(
+                let merged = merge_summary(
                     summaries.entry(fid).or_default(),
                     trace_data.entry(fid).or_default(),
                     fn_res.summary,
                     fn_res.trace_data,
                     is_cyclic.then_some(limits.max_shape_depth as usize),
                 );
+                scc_changed |= merged.grew;
+                if merged.sink_paths_exceeded {
+                    inc_set.insert(shape_budget_site(cfg, rule_id));
+                }
+                *inc_entry = inc_set.into_iter().collect();
             }
             if !scc_changed {
                 converged = true;
@@ -2912,16 +2924,24 @@ fn upsert_shortest_trace<K: Ord>(
     }
 }
 
+/// What [`merge_summary`] did to a function's summary.
+struct Merged {
+    /// Whether it holds a fact it did not hold before.
+    grew: bool,
+    /// Whether it reached [`MAX_SINK_PATHS_PER_PARAM`].
+    sink_paths_exceeded: bool,
+}
+
 /// Adds what one visit of a function found to what is `known` about it and to its `traces`.
-/// Returns whether the summary grew. `recursive_depth` is the path depth limit for a function on
-/// a call cycle, whose new paths are widened so that the rounds converge.
+/// `recursive_depth` is the path depth limit for a function on a call cycle, whose new paths are
+/// widened so that the rounds converge.
 fn merge_summary(
     known: &mut FunctionSummary,
     traces: &mut SummaryTraceData,
     mut new: FunctionSummary,
     new_traces: SummaryTraceData,
     recursive_depth: Option<usize>,
-) -> bool {
+) -> Merged {
     // The new source ids are numbered from zero: bring them into the ID space of `traces` BEFORE
     // joining, so summary and trace-data IDs never drift.
     let src_remap = merge_trace_data(traces, new_traces);
@@ -2929,7 +2949,45 @@ fn merge_summary(
     if let Some(max_depth) = recursive_depth {
         widen_recursive_paths(&mut new, traces, known, max_depth);
     }
-    known.join_from(&new)
+    let grew = known.join_from(&new);
+    Merged {
+        grew,
+        sink_paths_exceeded: limit_sink_paths(known, traces),
+    }
+}
+
+/// Replaces the paths of a parameter to a sink by "anything below the parameter" once there are
+/// more than [`MAX_SINK_PATHS_PER_PARAM`]. Returns whether it did.
+fn limit_sink_paths(summary: &mut FunctionSummary, traces: &mut SummaryTraceData) -> bool {
+    let mut counts: FxHashMap<(u32, FuncId, u32), usize> = FxHashMap::default();
+    for (path, func, sink) in &summary.param_to_sink {
+        *counts.entry((path.param_idx, *func, *sink)).or_default() += 1;
+    }
+    counts.retain(|_, count| *count > MAX_SINK_PATHS_PER_PARAM);
+    if counts.is_empty() {
+        return false;
+    }
+    type Facts = BTreeSet<(AccessPath, FuncId, u32)>;
+    let (over, within): (Facts, Facts) = std::mem::take(&mut summary.param_to_sink)
+        .into_iter()
+        .partition(|(path, func, sink)| counts.contains_key(&(path.param_idx, *func, *sink)));
+    summary.param_to_sink = within;
+    for key in over {
+        let any = AccessPath::new(key.0.param_idx, vec![any_depth()]);
+        let to = (any, key.1, key.2);
+        rekey_trace(&mut traces.param_sink_traces, &key, Some(to.clone()));
+        summary.param_to_sink.insert(to);
+    }
+    true
+}
+
+/// Moves a trace along with its fact, or drops it when the fact has none to move to.
+fn rekey_trace<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to: Option<K>) {
+    if let Some(steps) = map.remove(from)
+        && let Some(to) = to
+    {
+        upsert_shortest_trace(map, to, steps);
+    }
 }
 
 fn remap_source_ids(summary: &mut FunctionSummary, src_remap: &[u32]) {
@@ -3013,13 +3071,6 @@ fn widen_recursive_paths(
         join_walks(&mut walks);
         rewritten
     }
-    fn rekey<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to: Option<K>) {
-        if let Some(steps) = map.remove(from)
-            && let Some(to) = to
-        {
-            upsert_shortest_trace(map, to, steps);
-        }
-    }
 
     for (dst, sources) in &mut new.param_to_return {
         let Some(old) = seen.param_to_return.get(dst) else {
@@ -3034,7 +3085,7 @@ fn widen_recursive_paths(
             .collect();
         for ((), path, to) in joined(rewritten) {
             if to.as_ref() != Some(&path) {
-                rekey(
+                rekey_trace(
                     &mut trace_data.param_ret_traces,
                     &(dst.clone(), path),
                     to.clone().map(|p| (dst.clone(), p)),
@@ -3059,7 +3110,7 @@ fn widen_recursive_paths(
         .collect();
     for ((sink_func, sink_id), path, to) in joined(rewritten) {
         if to.as_ref() != Some(&path) {
-            rekey(
+            rekey_trace(
                 &mut trace_data.param_sink_traces,
                 &(path, sink_func, sink_id),
                 to.clone().map(|p| (p, sink_func, sink_id)),
@@ -3371,12 +3422,7 @@ fn analyze_function_summary(
         ));
     }
     if depth_exceeded {
-        incomplete.push(IncompleteSiteKey::new(
-            cfg.origin.file,
-            cfg.origin.range,
-            IncompleteCode::ShapeDepthBudgetExceeded,
-            Some(rule_id),
-        ));
+        incomplete.push(shape_budget_site(cfg, rule_id));
     }
     if trace_truncated {
         incomplete.push(IncompleteSiteKey::new(
@@ -3401,6 +3447,16 @@ fn analyze_function_summary(
         findings: findings.into_values().collect(),
         incomplete,
     }
+}
+
+/// The diagnostic for paths or values of a function that were folded into less exact ones.
+fn shape_budget_site(cfg: &FunctionCfg, rule_id: RuleId) -> IncompleteSiteKey {
+    IncompleteSiteKey::new(
+        cfg.origin.file,
+        cfg.origin.range,
+        IncompleteCode::ShapeDepthBudgetExceeded,
+        Some(rule_id),
+    )
 }
 
 /// The blocks reachable from a function's entry, in the order the fixpoint visits them.
