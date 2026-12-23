@@ -2,14 +2,16 @@
 //! language of each including translation unit). Shared by `scan` and `watch`.
 
 use octo_core::LanguageId;
+use octo_lang::{HeaderPaths, collapse_path};
+use rustc_hash::FxHashSet;
 use std::collections::BTreeSet;
 use std::path::Path;
 
 /// What header classification needs to know about one file's text.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CFileFacts {
-    /// Targets of the file's `#include` directives, as written.
-    includes: Vec<String>,
+    /// Targets of the file's `#include` directives, as written, and whether in quotes.
+    includes: Vec<(String, bool)>,
     /// Uses C++ syntax outside `#ifdef __cplusplus`, so it cannot be a C header.
     cpp_syntax: bool,
 }
@@ -111,7 +113,7 @@ fn is_cpp_only_line(words: &[&str]) -> bool {
     }
 }
 
-fn include_target(line: &str) -> Option<String> {
+fn include_target(line: &str) -> Option<(String, bool)> {
     let rest = line.split_once("include")?.1.trim_start();
     let close = match rest.chars().next()? {
         '"' => '"',
@@ -119,7 +121,7 @@ fn include_target(line: &str) -> Option<String> {
         _ => return None,
     };
     let name = rest[1..].split_once(close)?.0;
-    Some(name.to_string())
+    Some((name.to_string(), close == '"'))
 }
 
 /// One C-family file of the workspace.
@@ -135,9 +137,7 @@ pub(crate) fn c_family_languages(
     files: &[CFile<'_>],
     active: &[LanguageId],
 ) -> Vec<Vec<LanguageId>> {
-    let headers: Vec<usize> = (0..files.len())
-        .filter(|&i| is_shared_header(files[i].rel_path))
-        .collect();
+    let paths = HeaderPaths::new(files.iter().map(|f| f.rel_path));
     // Languages of the translation units that reach each header through `#include`.
     let mut reached: Vec<BTreeSet<LanguageId>> = vec![BTreeSet::new(); files.len()];
     let mut unit_languages: BTreeSet<LanguageId> = BTreeSet::new();
@@ -148,25 +148,27 @@ pub(crate) fn c_family_languages(
             queue.push((i, file.language));
         }
     }
+    // The includes whose matches are all reached, apart from the file beside the including one.
+    let mut followed: FxHashSet<(&str, LanguageId)> = FxHashSet::default();
     while let Some((from, language)) = queue.pop() {
         let Some(facts) = files[from].facts else {
             continue;
         };
         let dir = files[from].rel_path.rsplit_once('/').map_or("", |(d, _)| d);
-        for include in &facts.includes {
-            let beside = octo_lang::normalize_rel_path(&format!("{dir}/{include}"));
-            let suffix = octo_lang::normalize_rel_path(include);
-            let exact = headers.iter().any(|&h| files[h].rel_path == beside);
-            for &h in &headers {
-                let path = files[h].rel_path;
-                // Without the unit's include directories, any header whose path ends in the
-                // written name may be the one meant.
-                let matches = if exact {
-                    path == beside
-                } else {
-                    path == suffix || path.strip_suffix(&suffix).is_some_and(|p| p.ends_with('/'))
-                };
-                if matches && reached[h].insert(language) {
+        for (include, in_quotes) in &facts.includes {
+            // Quotes mean the file beside the including one, if there is one. Otherwise any file
+            // that calls are resolved to for this include may be the one that is meant.
+            let beside = in_quotes
+                .then(|| collapse_path(&format!("{dir}/{include}")))
+                .flatten()
+                .and_then(|path| paths.at(&path));
+            let meant = match beside {
+                Some(header) => vec![header],
+                None if !followed.insert((include, language)) => continue,
+                None => paths.ending_in(include),
+            };
+            for h in meant {
+                if is_shared_header(files[h].rel_path) && reached[h].insert(language) {
                     queue.push((h, language));
                 }
             }

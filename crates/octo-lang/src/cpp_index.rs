@@ -7,22 +7,27 @@
 //!   (honoring `max_polymorphic_targets`)
 //! - Generic template summaries (ignoring template type args during call matching)
 //! - Constructor & destructor resolution with `receiver_binds_self: true`
-//! - Internal linkage isolation (`static` and anonymous `namespace { ... }`).
+//! - Internal linkage isolation (`static` and anonymous `namespace { ... }`). The text of a header
+//!   is part of the including file: when an `#include` was not found, a call that nothing else
+//!   resolves reaches the internal functions of the scanned files the include may mean.
 
-use crate::c_index::{is_known_c_stdlib_fn, unknown_callee_resolution};
+use crate::c_index::{is_known_c_stdlib_fn, names_given_to_others, unknown_callee_resolution};
 use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
     extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
     is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
     strip_template_args,
 };
+use crate::header_lookup::{Fitting, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan,
     PathExistenceProbe, ProgramModel,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Zero-offset semantic export summary for a C++ translation unit (ADR 0005 Early Cutoff #1).
@@ -45,6 +50,9 @@ pub struct CppClassSummary {
     pub namespace: String,
     pub bases: Vec<String>,
     pub virtual_methods: BTreeSet<String>,
+    /// Names of the fields and methods the class itself declares, and whether the class has their
+    /// body, sorted. `None` if this is only a declaration of the class.
+    pub members: Option<Vec<(String, bool)>>,
     pub has_destructor: bool,
 }
 
@@ -84,6 +92,8 @@ pub struct CppFuncSummary {
     pub is_override: bool,
     pub is_template: bool,
     pub is_internal: bool,
+    /// The function is only there under a condition nobody told us.
+    pub is_conditional: bool,
     pub using_namespaces: Vec<String>,
     pub using_decls: Vec<String>,
     pub origin: OriginSpan,
@@ -97,6 +107,11 @@ pub struct CppFileIndexSummary {
     pub rel_path: String,
     pub classes: Vec<CppClassSummary>,
     pub funcs: Vec<CppFuncSummary>,
+    /// The `#include`s that were not found.
+    pub unresolved_includes: Vec<UnresolvedInclude>,
+    /// Sorted names that the file gives to something other than an internal function with a body
+    /// in it.
+    pub other_names: Vec<String>,
     /// Call instruction sites already matched locally by a rule source/sink/sanitizer.
     pub matched_indirect_sites: FxHashSet<IlNodeId>,
     pub incomplete: Vec<IncompleteSiteKey>,
@@ -160,9 +175,10 @@ pub fn lower_cpp_file_and_extract_summary(
     rel_path: &str,
     ast: &NormalizedAst,
     project_types: &CppProjectTypes,
+    includes: &IncludeFacts,
 ) -> (FileCfgs, CppFileIndexSummary) {
     let lowered = lower_cpp_file_with_types(ast, file_id, project_types);
-    let summary = extract_summary_from_lowered(file_id, rel_path, ast, &lowered);
+    let summary = extract_summary_from_lowered(file_id, rel_path, ast, &lowered, includes);
     (lowered.file_cfgs, summary)
 }
 
@@ -171,6 +187,7 @@ fn extract_summary_from_lowered(
     rel_path: &str,
     ast: &NormalizedAst,
     lowered: &CppFileCfgs,
+    includes: &IncludeFacts,
 ) -> CppFileIndexSummary {
     let mut classes = Vec::new();
     let mut ns_stack = Vec::new();
@@ -254,6 +271,9 @@ fn extract_summary_from_lowered(
             is_override: meta.is_override,
             is_template: meta.is_template,
             is_internal,
+            is_conditional: cfg
+                .origin_ast
+                .is_some_and(|fn_ast| includes.is_conditional(ast.node(fn_ast).span)),
             using_namespaces: meta.using_namespaces.clone(),
             using_decls: meta.using_decls.clone(),
             origin: cfg.origin,
@@ -266,9 +286,46 @@ fn extract_summary_from_lowered(
         rel_path: rel_path.to_string(),
         classes,
         funcs,
+        unresolved_includes: includes.unresolved.clone(),
+        other_names: names_given_to_others(ast, includes),
         matched_indirect_sites: FxHashSet::default(),
         incomplete: lowered.file_cfgs.incomplete.clone(),
     }
+}
+
+/// What the class with this `body` declares itself, see [`CppClassSummary::members`].
+fn class_members(ast: &NormalizedAst, body: AstNodeId) -> Vec<(String, bool)> {
+    let mut members = Vec::new();
+    let mut pending = ast.child_ids(body).to_vec();
+    while let Some(member) = pending.pop() {
+        let kids = ast.child_ids(member);
+        if ast.node(member).kind == AstNodeKind::FunctionDef {
+            if let Some((Some(name), _, _)) = find_func_def_header(ast, member) {
+                members.push((name, true));
+            }
+        } else if is_template_decl(ast, member) {
+            pending.extend(kids);
+        } else {
+            let declarators = kids
+                .iter()
+                .filter(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)
+                .skip(1);
+            for &declarator in declarators {
+                let target = match ast.node(declarator).kind {
+                    AstNodeKind::Assign => ast.child_ids(declarator)[0],
+                    _ => declarator,
+                };
+                if let Some(name) = extract_declarator_ident(ast, target, false) {
+                    members.push((ast.node_text(name).trim().to_string(), false));
+                }
+            }
+        }
+    }
+    // A member with a body comes first, and stays.
+    members.sort_unstable_by(|a, b| (&a.0, b.1).cmp(&(&b.0, a.1)));
+    members.dedup_by(|a, b| a.0 == b.0);
+    members.shrink_to_fit();
+    members
 }
 
 fn collect_class_summaries(
@@ -400,6 +457,7 @@ fn collect_class_summaries(
                 namespace,
                 bases,
                 virtual_methods,
+                members: find_class_body(ast, node_id).map(|body| class_members(ast, body)),
                 has_destructor,
             });
         }
@@ -479,8 +537,15 @@ pub fn build_cpp_program_model_from_summaries(
     let mut class_virtuals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut short_to_quals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
+    // The definitions of each class.
+    let mut classes_named: FxHashMap<&str, Vec<&CppClassSummary>> = FxHashMap::default();
+
     for summary in &sorted {
         for cls in &summary.classes {
+            if cls.members.is_some() {
+                let definitions = classes_named.entry(&cls.qualified_name).or_default();
+                definitions.push(cls);
+            }
             short_to_quals
                 .entry(cls.short_name.clone())
                 .or_default()
@@ -665,6 +730,39 @@ pub fn build_cpp_program_model_from_summaries(
         order
     };
 
+    // Helper: whether `name` may be a member of `class` or of one of its bases, as it may if one of
+    // them is not in the scan.
+    let may_have_member = |class: &str, name: &str| -> bool {
+        let mut seen = FxHashSet::default();
+        let mut pending = vec![strip_template_args(class).to_string()];
+        while let Some(cur) = pending.pop() {
+            let known = classes_named.get(cur.as_str()).or_else(|| {
+                let quals = short_to_quals.get(short_cpp_name(&cur))?;
+                quals
+                    .iter()
+                    .find_map(|qual| classes_named.get(qual.as_str()))
+            });
+            let Some(classes) = known else {
+                return true;
+            };
+            for class in classes {
+                if class
+                    .members
+                    .as_ref()
+                    .is_some_and(|members| members.iter().any(|(member, _)| member == name))
+                {
+                    return true;
+                }
+                let bases = class
+                    .bases
+                    .iter()
+                    .filter(|&base| seen.insert(base.as_str()));
+                pending.extend(bases.map(|base| strip_template_args(base).to_string()));
+            }
+        }
+        false
+    };
+
     let is_method_virtual_in_hierarchy = |root_cls: &str, method: &str| -> bool {
         // Check root + bases.
         for cls in transitive_bases(root_cls) {
@@ -682,19 +780,15 @@ pub fn build_cpp_program_model_from_summaries(
     };
 
     // Helper: declared-type + arity overload filter (NO implicit conversions, NO ADL).
-    let filter_overloads = |candidates: &[usize],
-                            tu_file: FileId,
-                            arg_count: usize,
-                            arg_types: &[Option<String>]|
+    let best_overloads = |visible: &[usize],
+                          tu_file: FileId,
+                          arg_count: usize,
+                          arg_types: &[Option<String>]|
      -> (Vec<FuncId>, bool) {
-        // Keep only visible candidates (internal functions strictly TU-local) with matching arity.
-        let arity_ok: Vec<&IndexedFunc<'_>> = candidates
+        let arity_ok: Vec<&IndexedFunc<'_>> = visible
             .iter()
             .map(|&idx| &indexed_funcs[idx])
-            .filter(|cand| {
-                (!cand.f.is_internal || cand.file == tu_file)
-                    && cand.f.explicit_param_count == arg_count
-            })
+            .filter(|cand| cand.f.explicit_param_count == arg_count)
             .collect();
 
         if arity_ok.is_empty() {
@@ -784,7 +878,34 @@ pub fn build_cpp_program_model_from_summaries(
     let mut call_graph = CallGraph::new();
 
     // 3. Populate call graph edges across all translation units.
+    let internal = indexed_funcs.iter().filter(|cand| cand.f.is_internal);
+    let functions: FxHashSet<&str> = internal
+        .filter_map(|cand| cand.f.short_name.as_deref())
+        .collect();
+    let lookup_files = sorted.iter().map(|s| {
+        let names = s.other_names.iter().map(String::as_str);
+        let mut other_names: Vec<Cow<'_, str>> = names
+            .filter(|&name| functions.contains(name))
+            .map(Cow::from)
+            .collect();
+        // A member that the class only declares goes by `C::f`.
+        for class in &s.classes {
+            for (name, has_body) in class.members.iter().flatten() {
+                if !has_body && functions.contains(name.as_str()) {
+                    other_names.push(format!("{}::{name}", class.short_name).into());
+                }
+            }
+        }
+        LookupFile {
+            file: s.file_id,
+            path: &s.rel_path,
+            unresolved: &s.unresolved_includes,
+            other_names,
+        }
+    });
+    let lookup = HeaderLookup::new(lookup_files.collect());
     for summary in &sorted {
+        let text = LazyCell::new(|| lookup.text_of(summary.file_id));
         for f in &summary.funcs {
             let Some(&caller_fid) = local_to_func.get(&(summary.file_id, f.callable)) else {
                 continue;
@@ -816,6 +937,64 @@ pub fn build_cpp_program_model_from_summaries(
                     continue;
                 };
                 let callee_clean = strip_template_args(raw_callee);
+                // The functions among `candidates` that the call may mean. `names` are what they go
+                // by, and `may_differ` says that the name may mean something else here.
+                let find_targets = |candidates: &[usize],
+                                    names: &[&str],
+                                    may_differ: bool,
+                                    arg_types: &[Option<String>],
+                                    incomplete: &mut BTreeSet<IncompleteSiteKey>|
+                 -> Found {
+                    let best = |visible: &[usize]| {
+                        best_overloads(visible, summary.file_id, arg_types.len(), arg_types)
+                    };
+                    let visible_if = |keep: &dyn Fn(&IndexedFunc<'_>) -> bool| -> Vec<usize> {
+                        let all = candidates.iter().copied();
+                        all.filter(|&idx| keep(&indexed_funcs[idx])).collect()
+                    };
+                    // Internal functions are strictly TU-local.
+                    let own =
+                        visible_if(&|cand| !cand.f.is_internal || cand.file == summary.file_id);
+                    let (targets, tied) = best(&own);
+                    let own = Found {
+                        targets,
+                        tied,
+                        certain: None,
+                    };
+                    // Those of a header whose `#include` was not found come last, and what is
+                    // known about a library function goes before them.
+                    if !own.targets.is_empty() || is_known_library_call(call) {
+                        return own;
+                    }
+                    let in_text = visible_if(&|cand| {
+                        cand.f.is_internal && lookup.may_include(&text, cand.file)
+                    });
+                    // An overload is chosen for each header on its own, since only one of several
+                    // may be meant.
+                    let by_file =
+                        in_text.chunk_by(|&a, &b| indexed_funcs[a].file == indexed_funcs[b].file);
+                    let candidates = by_file.map(|of_file| {
+                        let fitting = best(of_file).0.into_iter().map(|func| func.0 as usize);
+                        Fitting {
+                            file: indexed_funcs[of_file[0]].file,
+                            always: fitting
+                                .clone()
+                                .all(|idx| !indexed_funcs[idx].f.is_conditional),
+                            funcs: fitting
+                                .map(|idx| (indexed_funcs[idx].fid, indexed_funcs[idx].f.origin))
+                                .collect(),
+                        }
+                    });
+                    let Some(mut guess) = lookup.guess(&text, names, max_poly, candidates) else {
+                        return own;
+                    };
+                    guess.certain &= !may_differ;
+                    Found {
+                        tied: guess.targets.len() > 1,
+                        certain: Some(guess.certain),
+                        targets: guess.record(call.origin, incomplete).targets().to_vec(),
+                    }
+                };
 
                 // A cast to a class with a constructor constructs it, like `W(x)`.
                 let cast_builds_class = callee_clean == "static_cast"
@@ -834,12 +1013,18 @@ pub fn build_cpp_program_model_from_summaries(
                     });
                     let cls = resolve_class_name(cls_raw, &f.namespace);
                     let short = short_cpp_name(&cls).to_string();
+                    let member = format!("{short}::{short}");
                     if let Some(cands) = methods_by_class_name.get(&(cls, short)) {
-                        let (mut targets, tied) = filter_overloads(
+                        let Found {
+                            mut targets,
+                            tied,
+                            certain,
+                        } = find_targets(
                             cands,
-                            summary.file_id,
-                            call.arg_count,
+                            &[&member],
+                            false,
                             &call.arg_types,
+                            &mut incomplete_set,
                         );
                         if !targets.is_empty() {
                             if targets.len() > max_poly {
@@ -859,11 +1044,7 @@ pub fn build_cpp_program_model_from_summaries(
                                     None,
                                 ));
                             }
-                            let resolution = if targets.len() == 1 {
-                                CallResolution::Resolved(targets)
-                            } else {
-                                CallResolution::PolymorphicMayTaint(targets)
-                            };
+                            let resolution = resolution_of(targets, false, certain);
                             call_graph.insert_site(
                                 site_key,
                                 CallSiteMeta {
@@ -887,8 +1068,13 @@ pub fn build_cpp_program_model_from_summaries(
                     });
                     let cls = resolve_class_name(cls_raw, &f.namespace);
                     let short = format!("~{}", short_cpp_name(&cls));
+                    let member = format!("{}::{short}", short_cpp_name(&cls));
                     if let Some(cands) = methods_by_class_name.get(&(cls, short)) {
-                        let (mut targets, _) = filter_overloads(cands, summary.file_id, 0, &[]);
+                        let Found {
+                            mut targets,
+                            certain,
+                            ..
+                        } = find_targets(cands, &[&member], false, &[], &mut incomplete_set);
                         if !targets.is_empty() {
                             if targets.len() > max_poly {
                                 targets.truncate(max_poly);
@@ -899,11 +1085,7 @@ pub fn build_cpp_program_model_from_summaries(
                                     None,
                                 ));
                             }
-                            let resolution = if targets.len() == 1 {
-                                CallResolution::Resolved(targets)
-                            } else {
-                                CallResolution::PolymorphicMayTaint(targets)
-                            };
+                            let resolution = resolution_of(targets, false, certain);
                             call_graph.insert_site(
                                 site_key,
                                 CallSiteMeta {
@@ -949,6 +1131,17 @@ pub fn build_cpp_program_model_from_summaries(
 
                     let mut target_fids: Vec<FuncId> = Vec::new();
                     let mut tied = false;
+                    let mut certain = None;
+                    let mut find_member = |cls: &str, cands: &[usize]| {
+                        let member = format!("{}::{method_short}", short_cpp_name(cls));
+                        find_targets(
+                            cands,
+                            &[&method_short, &member],
+                            false,
+                            &call.arg_types,
+                            &mut incomplete_set,
+                        )
+                    };
 
                     if is_virt {
                         // Bounded project CHA: collect matching overrides from `cls` and all transitive subclasses.
@@ -958,14 +1151,10 @@ pub fn build_cpp_program_model_from_summaries(
                             if let Some(cands) =
                                 methods_by_class_name.get(&(sub.clone(), method_short.clone()))
                             {
-                                let (ts, sub_tied) = filter_overloads(
-                                    cands,
-                                    summary.file_id,
-                                    call.arg_count,
-                                    &call.arg_types,
-                                );
-                                tied |= sub_tied;
-                                for tid in ts {
+                                let found = find_member(sub, cands);
+                                tied |= found.tied;
+                                certain = both_certain(certain, found.certain);
+                                for tid in found.targets {
                                     let fm = &funcs[tid.0 as usize];
                                     by_origin
                                         .entry((fm.origin.file, fm.origin.range))
@@ -977,16 +1166,12 @@ pub fn build_cpp_program_model_from_summaries(
                         if by_origin.is_empty() {
                             for base in transitive_bases(&cls) {
                                 if let Some(cands) =
-                                    methods_by_class_name.get(&(base, method_short.clone()))
+                                    methods_by_class_name.get(&(base.clone(), method_short.clone()))
                                 {
-                                    let (ts, b_tied) = filter_overloads(
-                                        cands,
-                                        summary.file_id,
-                                        call.arg_count,
-                                        &call.arg_types,
-                                    );
-                                    tied |= b_tied;
-                                    for tid in ts {
+                                    let found = find_member(&base, cands);
+                                    tied |= found.tied;
+                                    certain = both_certain(certain, found.certain);
+                                    for tid in found.targets {
                                         let fm = &funcs[tid.0 as usize];
                                         by_origin
                                             .entry((fm.origin.file, fm.origin.range))
@@ -1003,17 +1188,13 @@ pub fn build_cpp_program_model_from_summaries(
                         // Non-virtual method: closest matching class in `cls` -> bases chain.
                         for cur in transitive_bases(&cls) {
                             if let Some(cands) =
-                                methods_by_class_name.get(&(cur, method_short.clone()))
+                                methods_by_class_name.get(&(cur.clone(), method_short.clone()))
                             {
-                                let (ts, c_tied) = filter_overloads(
-                                    cands,
-                                    summary.file_id,
-                                    call.arg_count,
-                                    &call.arg_types,
-                                );
-                                if !ts.is_empty() {
-                                    target_fids = ts;
-                                    tied = c_tied;
+                                let found = find_member(&cur, cands);
+                                if !found.targets.is_empty() {
+                                    target_fids = found.targets;
+                                    tied = found.tied;
+                                    certain = found.certain;
                                     break;
                                 }
                             }
@@ -1040,11 +1221,7 @@ pub fn build_cpp_program_model_from_summaries(
                                 None,
                             ));
                         }
-                        let resolution = if is_virt || target_fids.len() > 1 {
-                            CallResolution::PolymorphicMayTaint(target_fids)
-                        } else {
-                            CallResolution::Resolved(target_fids)
-                        };
+                        let resolution = resolution_of(target_fids, is_virt, certain);
                         call_graph.insert_site(
                             site_key,
                             CallSiteMeta {
@@ -1164,11 +1341,27 @@ pub fn build_cpp_program_model_from_summaries(
                 if !candidate_idxs.is_empty() {
                     candidate_idxs.sort_unstable();
                     candidate_idxs.dedup();
-                    let (mut targets, tied) = filter_overloads(
+                    let short = short_cpp_name(callee_clean);
+                    let class = indexed_funcs[candidate_idxs[0]].f.class_name.as_deref();
+                    let member = class.map(|cls| format!("{}::{short}", short_cpp_name(cls)));
+                    let names = [Some(short), member.as_deref()];
+                    let names: Vec<&str> = names.into_iter().flatten().collect();
+                    // Inside a class an unqualified name means a member first.
+                    let may_be_member = class.is_none()
+                        && !callee_clean.contains("::")
+                        && f.class_name
+                            .as_deref()
+                            .is_some_and(|cls| may_have_member(cls, short));
+                    let Found {
+                        mut targets,
+                        tied,
+                        certain,
+                    } = find_targets(
                         &candidate_idxs,
-                        summary.file_id,
-                        call.arg_count,
+                        &names,
+                        may_be_member,
                         &call.arg_types,
+                        &mut incomplete_set,
                     );
                     if !targets.is_empty() {
                         if targets.len() > max_poly {
@@ -1188,11 +1381,7 @@ pub fn build_cpp_program_model_from_summaries(
                                 None,
                             ));
                         }
-                        let resolution = if targets.len() == 1 {
-                            CallResolution::Resolved(targets)
-                        } else {
-                            CallResolution::PolymorphicMayTaint(targets)
-                        };
+                        let resolution = resolution_of(targets, false, certain);
                         call_graph.insert_site(
                             site_key,
                             CallSiteMeta {
@@ -1239,6 +1428,30 @@ pub fn build_cpp_program_model_from_summaries(
         probed_missing_paths,
         resolved_roots: Vec::new(),
         incomplete: incomplete_set.into_iter().collect(),
+    }
+}
+
+/// The functions a call may mean.
+struct Found {
+    targets: Vec<FuncId>,
+    tied: bool,
+    /// Set when they come from headers that were guessed: whether the call surely means one.
+    certain: Option<bool>,
+}
+
+/// Joins [`Found::certain`] of two sets of targets.
+fn both_certain(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a && b),
+        (a, b) => a.or(b),
+    }
+}
+
+fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certain: Option<bool>) -> CallResolution {
+    match certain {
+        Some(certain) => CallResolution::Guessed { targets, certain },
+        None if is_virtual || targets.len() > 1 => CallResolution::PolymorphicMayTaint(targets),
+        None => CallResolution::Resolved(targets),
     }
 }
 

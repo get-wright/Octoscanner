@@ -1410,6 +1410,7 @@ pub fn run_scan_with_cfg_threshold(
                                         &target.rel_path,
                                         &lowered_exp.ast,
                                         &local_types,
+                                        &lowered_exp.include_facts,
                                     );
                                 let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
                                     &file_cfgs,
@@ -1436,6 +1437,7 @@ pub fn run_scan_with_cfg_threshold(
                                     &target.rel_path,
                                     &lowered_exp.ast,
                                     &file_cfgs,
+                                    &lowered_exp.include_facts,
                                 );
                                 let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
                                     &file_cfgs,

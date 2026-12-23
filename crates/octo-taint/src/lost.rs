@@ -97,7 +97,9 @@ fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
             CallResolution::Unresolved(code) => code.hash(&mut hash),
             CallResolution::Resolved(targets)
             | CallResolution::PolymorphicMayTaint(targets)
-            | CallResolution::FireAndForget(targets) => {
+            | CallResolution::FireAndForget(targets)
+            | CallResolution::Guessed { targets, .. } => {
+                site.resolution.may_be_external().hash(&mut hash);
                 for &target in targets {
                     let meta = model.func(target);
                     key_of(model, target).hash(&mut hash);
@@ -736,14 +738,14 @@ impl Function<'_> {
                 } else {
                     let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr.id);
                     let site = self.model.call_graph.site(&key);
-                    let targets = match site.map(|s| &s.resolution) {
-                        Some(
-                            CallResolution::Resolved(targets)
-                            | CallResolution::PolymorphicMayTaint(targets)
-                            | CallResolution::FireAndForget(targets),
-                        ) => targets.as_slice(),
-                        _ => &[],
+                    let targets = site.map_or(&[][..], |s| s.resolution.targets());
+                    let args_in = args.iter().chain(&kwargs).fold(0, |acc, &o| acc | o);
+                    let inputs = args_in | receiver.unwrap_or(0);
+                    let is_covered = || {
+                        self.specs
+                            .covers_call(instr.id, instr.origin.file, instr.origin.range)
                     };
+                    let mut result = 0;
                     if let Some(site) = site
                         && !targets.is_empty()
                     {
@@ -756,7 +758,7 @@ impl Function<'_> {
                             Input::Arg(i) => args.get(i).copied().unwrap_or(0),
                             Input::Kwarg(i) => kwargs.get(i).copied().unwrap_or(0),
                         };
-                        let mut result = 0;
+                        let mut written_out = 0;
                         for &target in targets {
                             let meta = self.model.func(target);
                             let binding = Binding::new(call, site, &meta.param_names);
@@ -799,21 +801,36 @@ impl Function<'_> {
                                 } else if let Some(lval) =
                                     binding.written_to(call, idx, extract_buffer_lval)
                                 {
+                                    written_out |= origins;
                                     self.store(instr, lval.base, origins, env);
                                 }
                             }
                         }
+                        // The body comes from a guess: say so where it ends a flow.
+                        if matches!(
+                            site.resolution,
+                            CallResolution::Guessed { certain: true, .. }
+                        ) && !is_covered()
+                        {
+                            self.gap(
+                                instr.origin.file,
+                                instr.origin.range,
+                                IncompleteCode::UnsupportedLanguageConstruct,
+                                inputs & !(result | written_out),
+                            );
+                        }
+                    }
+                    let may_be_external = site.is_some_and(|s| s.resolution.may_be_external());
+                    if !targets.is_empty() && !may_be_external {
                         result
                     } else {
                         // A call the index could not resolve may hide a sink. `Resolved`
                         // without targets is a builtin or a class with no constructor.
                         let unresolved = match site.map(|s| &s.resolution) {
                             Some(CallResolution::Unresolved(code)) => Some(*code),
-                            Some(_) => None,
-                            None => Some(IncompleteCode::UnsupportedLanguageConstruct),
+                            Some(_) if !may_be_external => None,
+                            _ => Some(IncompleteCode::UnsupportedLanguageConstruct),
                         };
-                        let passed = args.iter().chain(&kwargs).fold(0, |acc, &o| acc | o);
-                        let inputs = passed | receiver.unwrap_or(0);
                         // A method of a string literal (`", ".join(x)`) is a builtin.
                         let on_literal = matches!(&call.callee,
                             CallTarget::Direct { name, .. } if !name.contains('.'))
@@ -824,16 +841,12 @@ impl Function<'_> {
                         if let Some(code) = unresolved
                             && !on_literal
                             && model.is_none()
-                            && !self.specs.covers_call(
-                                instr.id,
-                                instr.origin.file,
-                                instr.origin.range,
-                            )
+                            && !is_covered()
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);
                         }
                         if let Some(lval) = model.and_then(|m| filled_receiver(m, call)) {
-                            self.store(instr, lval.base, passed, env);
+                            self.store(instr, lval.base, args_in, env);
                         }
                         if let Some(buffer) =
                             model.and_then(|m| filled_first_argument(self.cfg, m, call))
@@ -842,11 +855,11 @@ impl Function<'_> {
                             self.fill(instr, &buffer, rest, env);
                         }
                         if model.is_some_and(|m| !m.return_propagates) {
-                            0
+                            result
                         } else if let CallTarget::Dynamic(callee) = &call.callee {
-                            inputs | self.eval(callee, env)
+                            result | inputs | self.eval(callee, env)
                         } else {
-                            inputs
+                            result | inputs
                         }
                     }
                 };

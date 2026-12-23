@@ -10,6 +10,7 @@
 //! `import`) as explicit `IncompleteCode::UnsupportedLanguageConstruct` Precision-tier gaps
 //! (never crashing or misclassifying them as syntax errors).
 
+use crate::IncludeFacts;
 use crate::LoweredFile;
 use crate::ParseLimits;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
@@ -65,6 +66,7 @@ pub(crate) fn preprocess_and_lower_cpp(
         limits,
     );
     lowered.included_headers = pp.included_headers;
+    lowered.include_facts = pp.include_facts;
     let mut combined = pp.incomplete;
     combined.extend(lowered.incomplete);
     lowered.incomplete = combined;
@@ -145,6 +147,7 @@ fn parse_and_lower_cpp_buffer(
                 ast,
                 incomplete,
                 included_headers: Vec::new(),
+                include_facts: IncludeFacts::default(),
                 cancelled,
                 timed_out,
             }
@@ -1179,6 +1182,7 @@ fn lower_cpp_tree(
         },
         incomplete,
         included_headers: Vec::new(),
+        include_facts: IncludeFacts::default(),
         cancelled,
         timed_out,
     }

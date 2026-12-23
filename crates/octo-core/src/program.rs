@@ -42,17 +42,27 @@ pub enum CallResolution {
     /// Fire-and-forget asynchronous call (e.g., Go `go f(x)`): propagates argument/receiver taint
     /// into callee sinks and direct side effects while ignoring return values.
     FireAndForget(Vec<FuncId>),
+    /// Targets found through an `#include` that was not found, by a guess of which scanned file it
+    /// means. Unless the guess is `certain`, the call may also go to code outside the project, and
+    /// then behaves like an unresolved one as well.
+    Guessed { targets: Vec<FuncId>, certain: bool },
     /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
     Unresolved(IncompleteCode),
 }
 
 impl CallResolution {
+    /// Whether the call may go to code outside the project although it has targets.
+    pub fn may_be_external(&self) -> bool {
+        matches!(self, Self::Guessed { certain: false, .. })
+    }
+
     /// Returns all resolved target [`FuncId`]s (empty for `Unresolved`).
     pub fn targets(&self) -> &[FuncId] {
         match self {
-            Self::Resolved(ts) | Self::PolymorphicMayTaint(ts) | Self::FireAndForget(ts) => {
-                ts.as_slice()
-            }
+            Self::Resolved(ts)
+            | Self::PolymorphicMayTaint(ts)
+            | Self::FireAndForget(ts)
+            | Self::Guessed { targets: ts, .. } => ts.as_slice(),
             Self::Unresolved(_) => &[],
         }
     }

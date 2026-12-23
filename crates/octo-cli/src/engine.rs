@@ -29,7 +29,7 @@ use octo_lang::{
     GoWorkspaceMetadata, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
     PythonIndexConfig, PythonIndexState, build_program_model_with_state_ext,
     eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
-    extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
+    extract_file_index_summary, extract_go_file_summary, file_name, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
     preprocess_and_lower_cpp_file,
@@ -780,19 +780,6 @@ fn is_c_header_rel(rel: &str) -> bool {
         Path::new(rel).extension().and_then(|s| s.to_str()),
         Some("h" | "hh" | "hpp" | "hxx" | "ipp" | "inl" | "tpp")
     )
-}
-
-/// The file name an `#include` directive starting at `span` asks for.
-fn include_file_name(text: &str, span: ByteSpan) -> Option<String> {
-    let line = text.get(span.start as usize..)?.lines().next()?;
-    let open = line.find(['"', '<'])?;
-    let close = if line[open..].starts_with('<') {
-        '>'
-    } else {
-        '"'
-    };
-    let name = line[open + 1..].split(close).next()?;
-    Some(Path::new(name).file_name()?.to_str()?.to_string())
 }
 
 fn is_go_metadata_rel(rel: &str) -> bool {
@@ -2576,22 +2563,12 @@ impl WorkspaceEngine {
                         )
                     };
                     let tu_parent = tu_abs.as_deref().and_then(Path::parent);
-                    for site in &lowered_exp.incomplete {
-                        if site.code != IncompleteCode::MissingHeader {
-                            continue;
-                        }
-                        let origin = if site.file == fid {
-                            Some(&text)
-                        } else {
-                            lowered_exp
-                                .included_headers
-                                .iter()
-                                .find(|h| h.file_id == site.file)
-                                .map(|h| &h.text)
-                        };
-                        missing_includes
-                            .extend(origin.and_then(|t| include_file_name(t, site.span)));
-                    }
+                    missing_includes = lowered_exp
+                        .include_facts
+                        .unresolved
+                        .iter()
+                        .map(|include| file_name(&include.path).to_string())
+                        .collect();
                     for hdr in lowered_exp.included_headers {
                         let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
                         included_headers.insert(hrel.clone());
@@ -2647,6 +2624,7 @@ impl WorkspaceEngine {
                                 &rel_path,
                                 &lowered_exp.ast,
                                 &local_types,
+                                &lowered_exp.include_facts,
                             );
                             let (bound_specs, rids) = bind_tu_taint_specs(
                                 &file_cfgs,
@@ -2667,6 +2645,7 @@ impl WorkspaceEngine {
                                 &rel_path,
                                 &lowered_exp.ast,
                                 &file_cfgs,
+                                &lowered_exp.include_facts,
                             );
                             let (bound_specs, rids) = bind_tu_taint_specs(
                                 &file_cfgs,
@@ -4224,6 +4203,7 @@ impl WorkspaceEngine {
                             &rel_path,
                             &lowered_exp.ast,
                             &local_types,
+                            &lowered_exp.include_facts,
                         );
                         let (bmap, rids) = bind_tu_taint_specs(
                             &file_cfgs,
@@ -4242,6 +4222,7 @@ impl WorkspaceEngine {
                             &rel_path,
                             &lowered_exp.ast,
                             &file_cfgs,
+                            &lowered_exp.include_facts,
                         );
                         let (bmap, rids) = bind_tu_taint_specs(
                             &file_cfgs,

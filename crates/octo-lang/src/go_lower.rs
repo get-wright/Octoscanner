@@ -4,7 +4,7 @@
 //! All `tree-sitter` types and grammar node kinds stay strictly private here (ADR 0004).
 
 use crate::parser_pool::with_parser;
-use crate::{LoweredFile, ParseLimits};
+use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
     HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind, LoopKind,
@@ -75,6 +75,7 @@ pub(crate) fn parse_and_lower_go(
                 ast: NormalizedAst::empty(file_id, LanguageId::Go, text),
                 incomplete,
                 included_headers: Vec::new(),
+                include_facts: IncludeFacts::default(),
                 cancelled,
                 timed_out,
             }
@@ -1105,6 +1106,7 @@ fn lower_go_tree(
         },
         incomplete,
         included_headers: Vec::new(),
+        include_facts: IncludeFacts::default(),
         cancelled,
         timed_out,
     }

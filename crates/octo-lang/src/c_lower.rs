@@ -4,6 +4,7 @@
 //! bounded preprocessed view with `SpanMap` + `ExpansionTable` provenance (for `mode: taint`
 //! specs and `FunctionCfg` lowering).
 
+use crate::IncludeFacts;
 use crate::LoweredFile;
 use crate::ParseLimits;
 use crate::c_preproc::{PreprocConfig, preprocess_c};
@@ -56,6 +57,7 @@ pub(crate) fn preprocess_and_lower_c(
         limits,
     );
     lowered.included_headers = pp.included_headers;
+    lowered.include_facts = pp.include_facts;
     // Combine preprocessor diagnostics (already in original UTF-8 coordinates) with parse diagnostics.
     let mut combined = pp.incomplete;
     combined.extend(lowered.incomplete);
@@ -137,6 +139,7 @@ fn parse_and_lower_c_buffer(
                 ast,
                 incomplete,
                 included_headers: Vec::new(),
+                include_facts: IncludeFacts::default(),
                 cancelled,
                 timed_out,
             }
@@ -666,6 +669,7 @@ fn lower_c_tree(
         },
         incomplete,
         included_headers: Vec::new(),
+        include_facts: IncludeFacts::default(),
         cancelled,
         timed_out,
     }

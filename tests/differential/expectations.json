@@ -1042,6 +1042,36 @@
           "anchor": "strcpy(b->data,arg);",
           "focus": "arg",
           "reason": "True positive: argv[2] is copied into a 16-byte chunk field unchecked."
+        },
+        {
+          "rule": "octo-t2-cpp-cmdi",
+          "file": "src/exploit.cpp",
+          "anchor": "virtual void run(const char *cmd)\n        {\n            system(cmd);",
+          "focus_after": "system(",
+          "focus": "cmd",
+          "reason": "True positive: argv[2] is copied into a local buffer and run through the virtual call."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "memcpy(cmdbuffer,input,256);",
+          "focus": "input",
+          "reason": "True positive: a line read from stdin fills a freed block, which holds a function pointer."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "memcpy(runcmd,cmdbuffer,512);",
+          "focus": "cmdbuffer",
+          "reason": "True positive: the line read from stdin is copied on into a global buffer."
+        },
+        {
+          "rule": "octo-t2-cpp-memory-copy",
+          "file": "src/exploit.cpp",
+          "anchor": "memcpy(buffer,arg,strlen(arg)*2);",
+          "focus_before": ",strlen",
+          "focus": "arg",
+          "reason": "True positive: up to 60 bytes of input are copied into a 60-byte buffer with twice that length."
         }
       ]
     }
