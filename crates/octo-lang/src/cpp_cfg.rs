@@ -509,7 +509,7 @@ fn lower_scope_items<'a>(
                 ctx.class_name = prev_class;
                 ctx.is_template = prev_tpl;
             }
-            AstNodeKind::FunctionDef if !is_deleted_or_defaulted(ast, kid) => {
+            AstNodeKind::FunctionDef if !has_no_body(ast, kid) => {
                 lower_cpp_function(ast, file_id, kid, parent_scope, known_types, resolver, ctx);
             }
             AstNodeKind::Container
@@ -563,9 +563,9 @@ fn lower_scope_items<'a>(
     ctx.using_decls.truncate(saved_decl_len);
 }
 
-/// Whether a function definition ends in `= delete`, `= default` or `= 0`, so that there is no
-/// body to follow.
-fn is_deleted_or_defaulted(ast: &NormalizedAst, fn_id: AstNodeId) -> bool {
+/// Whether what is parsed as a function definition ends in `= delete`, `= default` or `= 0`, so
+/// that there is no body to follow.
+fn has_no_body(ast: &NormalizedAst, fn_id: AstNodeId) -> bool {
     ast.child_ids(fn_id).iter().any(|&kid| {
         ast.node(kid).kind == AstNodeKind::Container && ast.node_text(kid).starts_with('=')
     })
@@ -1847,7 +1847,6 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let object_ty = strip_array_levels(ty, self.ast, declarator);
         let cls = strip_template_args(object_ty);
         if !object_ty.ends_with('*')
-            && self.known_types.is_known_class(cls)
             && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
             && let Some(scope) = self.raii_scopes.last_mut()
         {
