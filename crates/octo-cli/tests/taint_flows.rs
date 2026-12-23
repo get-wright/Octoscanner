@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -54,6 +55,10 @@ impl Scan {
     }
 }
 
+/// Far more than any scan here needs. A solver that no longer converges fails its test instead of
+/// running on.
+const SCAN_LIMIT: Duration = Duration::from_secs(60);
+
 fn run(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> std::process::Output {
     let dir = TempDir::new();
     let rules_path = dir.0.join("rules.yaml");
@@ -64,13 +69,33 @@ fn run(rules: &str, files: &[(&str, &str)], extra: &[&str]) -> std::process::Out
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+    let [stdout, stderr] = ["stdout", "stderr"].map(|name| dir.0.join(name));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
         .args(["scan", "--rules"])
         .arg(&rules_path)
         .args(extra)
         .arg(&src)
-        .output()
-        .unwrap()
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > SCAN_LIMIT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the scan did not finish within {SCAN_LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    std::process::Output {
+        status,
+        stdout: fs::read(&stdout).unwrap(),
+        stderr: fs::read(&stderr).unwrap(),
+    }
 }
 
 /// What `scan` prints.
