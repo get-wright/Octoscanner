@@ -2090,6 +2090,53 @@ fn a_write_of_the_whole_buffer_removes_its_taint() {
     }
 }
 
+/// `x += y` holds both values, and `x++` still holds that of `x`.
+#[test]
+fn a_compound_assignment_keeps_the_taint_of_its_target() {
+    let operators = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let mut code = String::from("struct S { int f; int a[4]; };\n");
+        for op in operators {
+            code += &format!("void a(int y) {{ int x = src(); x {op} y; sink(x); }}\n");
+            code += &format!("void b(int x) {{ x {op} src(); sink(x); }}\n");
+            code += &format!("void c(int y) {{ int x = src(); sink(x {op} y); }}\n");
+            code += &format!(
+                "void d(struct S *s, int y) {{ s->f = src(); s->f {op} y; sink(s->f); }}\n"
+            );
+            code +=
+                &format!("void e(int *a, int y) {{ a[1] = src(); a[2] {op} y; sink(a[1]); }}\n");
+        }
+        for step in ["x++", "++x", "x--", "--x"] {
+            code += &format!("void a(void) {{ int x = src(); {step}; sink(x); }}\n");
+            code += &format!("void b(void) {{ int x = src(); sink({step}); }}\n");
+            code += &format!("void c(void) {{ int x = src(); int y = {step}; sink(y); }}\n");
+        }
+        code += "void d(struct S *s) { s->f = src(); sink(s->f++); }\n";
+        code += "void e(void) { char *p = src(); int c = *p++; sink(c); }\n";
+        code += "void f(void) { char *p = src(); int c = (*p)++; sink(c); }\n";
+        let expected = code
+            .lines()
+            .zip(1..)
+            .filter(|(line, _)| line.contains("sink("));
+        let expected = expected
+            .map(|(_, number)| (file.to_string(), number))
+            .collect();
+        assert_eq!(
+            scan(&rules, &[(file, &code)], &[]).findings(),
+            expected,
+            "{language}"
+        );
+    }
+    let code = "void a(void) {\n    std::string s = src();\n    s += \"x\";\n    sink(s);\n}\n";
+    let out = scan(
+        &taint_rule("cpp", &["src()"], &[], false),
+        &[("a.cpp", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cpp", &[4]));
+}
+
 /// A function that fills a buffer with a rule's source works like one that copies into it.
 #[test]
 fn a_source_read_into_part_of_a_buffer_keeps_the_taint_of_the_rest() {

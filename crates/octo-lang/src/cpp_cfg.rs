@@ -1910,10 +1910,22 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let kids = self.ast.child_ids(id).to_vec();
         let origin = self.ast.origin_span(id);
         if kids.len() < 2 {
-            return Rval::new(Some(id), origin, RvalKind::Literal);
+            // `x++` leaves the taint of `x` as it is.
+            return match kids.first() {
+                Some(&operand) => self.lower_expr(operand),
+                None => Rval::new(Some(id), origin, RvalKind::Literal),
+            };
         }
-        let rhs_rv = self.lower_expr(kids[1]);
+        let mut rhs_rv = self.lower_expr(kids[1]);
         if let Some(dst_lv) = self.lower_lval(kids[0]) {
+            if self.ast.node(id).kind == AstNodeKind::AugAssign {
+                let old = Rval::new(Some(kids[0]), dst_lv.origin, RvalKind::Var(dst_lv.clone()));
+                rhs_rv = Rval::new(
+                    Some(id),
+                    origin,
+                    RvalKind::Binary(Box::new(old), Box::new(rhs_rv)),
+                );
+            }
             self.written_through
                 .extend(crate::chain::written_through(self.ast, kids[0], &dst_lv));
             self.push_instr(
