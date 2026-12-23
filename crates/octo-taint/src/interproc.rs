@@ -6,7 +6,7 @@
 //! `FunctionSummary` stores pure semantic transfer facts with ZERO raw byte offsets
 //! so whitespace/body-span shifts never invalidate downstream callers (ADR 0005).
 
-use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
+use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs, span_contains};
 use crate::call::{
     Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument, filled_receiver,
     passed_lval,
@@ -3779,6 +3779,10 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
                 None
+            }
+            // Nothing inside a literal is tainted, such as the operand of a `sizeof`.
+            RvalKind::Literal if span_contains(rv.origin.range, focus.span) => {
+                Some(SymTaintSet::empty())
             }
             _ => None,
         }

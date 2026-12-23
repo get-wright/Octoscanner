@@ -45,6 +45,17 @@ pub struct LibraryCallModel {
     pub source_out_args: SourceOutArgs,
 }
 
+impl LibraryCallModel {
+    /// A call whose result depends only on the types of its arguments.
+    const TYPE_PROPERTY: Self = Self {
+        mutates_receiver: false,
+        mutates_arg0_from_rest: false,
+        replaces_buffer: false,
+        return_propagates: false,
+        source_out_args: SourceOutArgs::None,
+    };
+}
+
 /// Catalog of language-agnostic library behaviors consulted during local taint analysis.
 #[derive(Clone, Debug)]
 pub struct LibraryModelCatalog {
@@ -158,6 +169,11 @@ impl LibraryModelCatalog {
                 },
             );
         }
+        // An operator on types that the grammar reads as a call.
+        catalog.register(
+            "__builtin_types_compatible_p",
+            LibraryCallModel::TYPE_PROPERTY,
+        );
         catalog
     }
 

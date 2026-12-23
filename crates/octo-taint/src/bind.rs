@@ -219,7 +219,7 @@ struct RvalSite {
 }
 
 #[inline]
-fn span_contains(outer: ByteSpan, inner: ByteSpan) -> bool {
+pub(crate) fn span_contains(outer: ByteSpan, inner: ByteSpan) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 

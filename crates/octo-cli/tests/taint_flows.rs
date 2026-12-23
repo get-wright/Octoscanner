@@ -1818,7 +1818,8 @@ void indirect(void (*fn)(int)) {
 ";
     for (language, file, code, sinks, indirect) in [
         ("go", "a.go", go, 7..18, "(*fn)(src())"),
-        ("cpp", "a.cpp", cpp, 4..13, "(*fn)(src())"),
+        // The last line, `noexcept(x)`, depends on the type of `x` and not on its value.
+        ("cpp", "a.cpp", cpp, 4..12, "(*fn)(src())"),
     ] {
         let files = [(file, code)];
         let out = scan(
@@ -2121,6 +2122,145 @@ void across(void) {{ char *s = change(src()); sink(s); }}
                 assert_eq!(count, sources, "{language}: {read}");
             }
             assert_eq!(out.findings(), lines(file, &[2, 3]), "{language}: {read}");
+        }
+    }
+}
+
+/// Whether `sink(value)` is a finding, with a tainted `x` and `p`, and when `value` is computed by
+/// a helper from the same parameters.
+fn tainted_value(language: &str, value: &str) -> [bool; 2] {
+    let file = if language == "c" { "a.c" } else { "a.cpp" };
+    let code = format!(
+        "struct S {{ int a; char b[4]; }};
+int pick(int x, int *p, int z) {{ return {value}; }}
+void within(int z) {{ int x = src(); int *p = src(); sink({value}); }}
+void across(int z) {{ sink(pick(src(), src(), z)); }}
+"
+    );
+    let rules = taint_rule(language, &["src()"], &[], false);
+    let found = scan(&rules, &[(file, &code)], &[]).findings();
+    [3, 4].map(|line| found.contains(&(file.to_string(), line)))
+}
+
+#[test]
+fn a_value_that_depends_only_on_a_type_is_not_tainted() {
+    let shared = [
+        "sizeof(x)",
+        "sizeof x",
+        "sizeof(*p)",
+        "sizeof(src())",
+        "z * sizeof(p[0])",
+        "sizeof(int[sizeof(x)])",
+        "alignof(x)",
+        "__alignof__(x)",
+        "offsetof(struct S, b)",
+    ];
+    let c = [
+        "_Alignof(x)",
+        "_Alignof(int[x])",
+        "_Generic(x, int: z, default: 0)",
+        "__builtin_types_compatible_p(typeof(x), int)",
+    ];
+    let cpp = [
+        "noexcept(x)",
+        "noexcept(src())",
+        "typeid(int)",
+        "typeid(x)",
+        "typeid(p)",
+        "typeid(*p).name()",
+    ];
+    for (language, only) in [("c", &c[..]), ("cpp", &cpp[..])] {
+        for value in shared.iter().chain(only) {
+            let found = tainted_value(language, value);
+            assert_eq!(found, [false, false], "{language}: {value}");
+        }
+    }
+}
+
+#[test]
+fn a_value_that_depends_on_more_than_a_type_stays_tainted() {
+    let shared = [
+        "x",
+        "sizeof(x) + x",
+        "x * sizeof(int)",
+        "p[sizeof(z)]",
+        // The size of a variable-length array is computed from its bounds.
+        "sizeof(int[x])",
+        "sizeof(int[4][x])",
+    ];
+    let c = ["_Generic(z, int: x, default: 0)"];
+    // The type an object has at run time, which its declaration does not tell.
+    let cpp = ["typeid(*(Base *)p)"];
+    for (language, only) in [("c", &c[..]), ("cpp", &cpp[..])] {
+        for value in shared.iter().chain(only) {
+            let found = tainted_value(language, value);
+            assert_eq!(found, [true, true], "{language}: {value}");
+        }
+    }
+}
+
+/// An operand that is not evaluated runs no sink and calls nothing, and its parts stay separate
+/// from the tainted values next to it.
+#[test]
+fn rules_match_in_and_around_an_operand_that_is_not_evaluated() {
+    let focused = |sink: &str| {
+        format!(
+            "patterns:
+          - pattern: {sink}
+          - focus-metavariable: $X"
+        )
+    };
+    let plain = |pattern: &str| format!("pattern: {pattern}");
+    for (source, sink, line, found) in [
+        ("src()", plain("sink(...)"), "z = sizeof(sink(x));", false),
+        (
+            "src()",
+            plain("sink(...)"),
+            "sink(sizeof(mystery(x)));",
+            false,
+        ),
+        ("y", plain("sink(...)"), "sink(sizeof(y));", false),
+        ("sizeof($A)", plain("sink(...)"), "sink(sizeof(z));", true),
+        (
+            "src()",
+            focused("copy($A, $B, $X)"),
+            "copy(z, z, sizeof(x));",
+            false,
+        ),
+        (
+            "src()",
+            focused("copy($A, $B, $X)"),
+            "copy(z, z, x * sizeof(z));",
+            true,
+        ),
+        ("src()", focused("sizeof($X)"), "z = sizeof(x);", false),
+        ("src()", focused("sizeof($X)"), "z = x + sizeof(z);", false),
+    ] {
+        for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
+            let rules = format!(
+                "rules:
+  - id: flow
+    languages: [{language}]
+    mode: taint
+    message: flow
+    severity: ERROR
+    pattern-sources:
+      - pattern: {source}
+    pattern-sinks:
+      - {sink}
+"
+            );
+            let code =
+                format!("int f(int z) {{\n    int x = src();\n    {line}\n    sink(0); }}\n");
+            let files = [(file, code.as_str())];
+            let out = scan(&rules, &files, &[REPORT]);
+            let expected = if found {
+                lines(file, &[3])
+            } else {
+                lines(file, &[])
+            };
+            assert_eq!(out.findings(), expected, "{language}: {source}, {line}");
+            assert_eq!(out.gaps(&files), gap_sites(file, &[]), "{language}: {line}");
         }
     }
 }

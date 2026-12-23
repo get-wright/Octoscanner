@@ -12,6 +12,7 @@
 //! - Templates (one generic callable summary per template definition)
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
+use crate::c_lower::type_property_inputs;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
@@ -2054,6 +2055,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             AstNodeKind::Call => self.lower_call(id),
             AstNodeKind::Assign | AstNodeKind::AugAssign => self.lower_assign_expr(id),
             AstNodeKind::UnaryOp => {
+                if let Some(inputs) = type_property_inputs(self.ast, id) {
+                    if inputs.is_empty() {
+                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                    }
+                    let inputs = inputs.iter().map(|&k| self.lower_expr(k)).collect();
+                    return Rval::new(Some(id), origin, RvalKind::Container(inputs));
+                }
                 let kids = self.ast.child_ids(id).to_vec();
                 if let Some(&inner) = kids.first() {
                     let op = self.ast.op_text(id).trim();
@@ -2153,6 +2161,20 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             return Rval::new(Some(call_id), origin, RvalKind::Literal);
         };
         let arg_nodes = &kids[1..];
+
+        // Operators spelled like calls, whose value is a property of the operand's type.
+        let is_type_property = match self.ast.node_text(callee_node).trim() {
+            "noexcept" => true,
+            // An object of a polymorphic class is asked for its type at run time.
+            "typeid" => arg_nodes.iter().all(|&a| {
+                self.infer_expr_type(a)
+                    .is_some_and(|ty| is_scalar_type(&ty))
+            }),
+            _ => false,
+        };
+        if is_type_property {
+            return Rval::new(Some(call_id), origin, RvalKind::Literal);
+        }
 
         let mut arg_rvals = Vec::with_capacity(arg_nodes.len());
         let mut arg_types = Vec::with_capacity(arg_nodes.len());
@@ -2530,6 +2552,29 @@ pub(crate) fn normalize_cpp_type(raw: &str) -> String {
 
 pub(crate) fn strip_ptr(ty: &str) -> &str {
     ty.trim_end_matches('*').trim()
+}
+
+/// Whether `ty`, as [`normalize_cpp_type`] writes it, is a pointer or a built-in type.
+fn is_scalar_type(ty: &str) -> bool {
+    ty.ends_with('*')
+        || ty.split_whitespace().all(|word| {
+            matches!(
+                word,
+                "bool"
+                    | "char"
+                    | "wchar_t"
+                    | "char8_t"
+                    | "char16_t"
+                    | "char32_t"
+                    | "short"
+                    | "int"
+                    | "long"
+                    | "signed"
+                    | "unsigned"
+                    | "float"
+                    | "double"
+            )
+        })
 }
 
 pub(crate) fn strip_template_args(name: &str) -> &str {
