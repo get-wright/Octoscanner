@@ -1627,7 +1627,7 @@ fn solve(
                     library_models,
                     limits,
                 };
-                let mut fn_res = analyze_function_summary(fid, cfg, specs, &env);
+                let fn_res = analyze_function_summary(fid, cfg, specs, &env);
                 for inc in fn_res.incomplete {
                     incomplete_set.insert(inc);
                 }
@@ -1635,21 +1635,13 @@ fn solve(
                     insert_shortest_interproc_finding(&mut findings, finding);
                 }
 
-                // Remap `src_id`/`sink_id` into the merged `trace_data[fid]` ID space BEFORE
-                // joining into `summaries[fid]` so summary and trace-data IDs never drift.
-                let td = trace_data.entry(fid).or_default();
-                let (src_remap, sink_remap) = merge_trace_data(fid, td, &mut fn_res.trace_data);
-                let remapped_summary =
-                    remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
-
-                let existing = summaries.entry(fid).or_default();
-                let mut remapped_summary = remapped_summary;
-                if is_cyclic {
-                    let max_depth = limits.max_shape_depth as usize;
-                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
-                }
-                let changed = existing.join_from(&remapped_summary);
-                scc_changed |= changed;
+                scc_changed |= merge_summary(
+                    summaries.entry(fid).or_default(),
+                    trace_data.entry(fid).or_default(),
+                    fn_res.summary,
+                    fn_res.trace_data,
+                    is_cyclic.then_some(limits.max_shape_depth as usize),
+                );
             }
             if !scc_changed {
                 converged = true;
@@ -2662,7 +2654,7 @@ pub fn solve_taint_flows_incremental(
                     library_models,
                     limits,
                 };
-                let mut fn_res = analyze_function_summary(fid, cfg, specs, &env);
+                let fn_res = analyze_function_summary(fid, cfg, specs, &env);
                 stats.functions_solved += 1;
 
                 // Replace per-callable findings and incomplete diagnostics with latest round results
@@ -2696,19 +2688,13 @@ pub fn solve_taint_flows_incremental(
                 inc_set.extend(fn_res.incomplete);
                 *inc_entry = inc_set.into_iter().collect();
 
-                let td = trace_data.entry(fid).or_default();
-                let (src_remap, sink_remap) = merge_trace_data(fid, td, &mut fn_res.trace_data);
-                let remapped_summary =
-                    remap_summary_ids(fid, &fn_res.summary, &src_remap, &sink_remap);
-
-                let existing = summaries.entry(fid).or_default();
-                let mut remapped_summary = remapped_summary;
-                if is_cyclic {
-                    let max_depth = limits.max_shape_depth as usize;
-                    widen_recursive_paths(&mut remapped_summary, td, existing, max_depth);
-                }
-                let changed = existing.join_from(&remapped_summary);
-                scc_changed |= changed;
+                scc_changed |= merge_summary(
+                    summaries.entry(fid).or_default(),
+                    trace_data.entry(fid).or_default(),
+                    fn_res.summary,
+                    fn_res.trace_data,
+                    is_cyclic.then_some(limits.max_shape_depth as usize),
+                );
             }
             if !scc_changed {
                 converged = true;
@@ -2926,79 +2912,64 @@ fn upsert_shortest_trace<K: Ord>(
     }
 }
 
-fn remap_summary_ids(
-    owner_fid: FuncId,
-    summary: &FunctionSummary,
-    src_remap: &BTreeMap<u32, u32>,
-    sink_remap: &BTreeMap<u32, u32>,
-) -> FunctionSummary {
-    let internal_source_to_return = summary
-        .internal_source_to_return
-        .iter()
-        .map(|(off, old_sid)| (off.clone(), *src_remap.get(old_sid).unwrap_or(old_sid)))
-        .collect();
-    let param_to_sink = summary
-        .param_to_sink
-        .iter()
-        .map(|(ap, sf, old_kid)| {
-            let new_kid = if *sf == owner_fid {
-                *sink_remap.get(old_kid).unwrap_or(old_kid)
-            } else {
-                *old_kid
-            };
-            (ap.clone(), *sf, new_kid)
-        })
-        .collect();
-    let internal_source_to_param_mutation = summary
-        .internal_source_to_param_mutation
-        .iter()
-        .map(|(ap, old_sid)| (ap.clone(), *src_remap.get(old_sid).unwrap_or(old_sid)))
-        .collect();
-    FunctionSummary {
-        param_to_return: summary.param_to_return.clone(),
-        internal_source_to_return,
-        param_to_sink,
-        param_to_param_mutation: summary.param_to_param_mutation.clone(),
-        internal_source_to_param_mutation,
+/// Adds what one visit of a function found to what is `known` about it and to its `traces`.
+/// Returns whether the summary grew. `recursive_depth` is the path depth limit for a function on
+/// a call cycle, whose new paths are widened so that the rounds converge.
+fn merge_summary(
+    known: &mut FunctionSummary,
+    traces: &mut SummaryTraceData,
+    mut new: FunctionSummary,
+    new_traces: SummaryTraceData,
+    recursive_depth: Option<usize>,
+) -> bool {
+    // The new source ids are numbered from zero: bring them into the ID space of `traces` BEFORE
+    // joining, so summary and trace-data IDs never drift.
+    let src_remap = merge_trace_data(traces, new_traces);
+    remap_source_ids(&mut new, &src_remap);
+    if let Some(max_depth) = recursive_depth {
+        widen_recursive_paths(&mut new, traces, known, max_depth);
     }
+    known.join_from(&new)
 }
 
-fn merge_trace_data(
-    owner_fid: FuncId,
-    dst: &mut SummaryTraceData,
-    src: &mut SummaryTraceData,
-) -> (BTreeMap<u32, u32>, BTreeMap<u32, u32>) {
-    let mut src_remap: BTreeMap<u32, u32> = BTreeMap::new();
-    for (old_id, (file, span, snip)) in src.source_meta.drain(..).enumerate() {
-        let new_id = dst.intern_source(file, span, snip);
-        src_remap.insert(old_id as u32, new_id);
-    }
-    let mut sink_remap: BTreeMap<u32, u32> = BTreeMap::new();
-    for (old_id, (file, span, snip)) in src.sink_meta.drain(..).enumerate() {
-        let new_id = dst.intern_sink(file, span, snip);
-        sink_remap.insert(old_id as u32, new_id);
-    }
+fn remap_source_ids(summary: &mut FunctionSummary, src_remap: &[u32]) {
+    summary.internal_source_to_return = std::mem::take(&mut summary.internal_source_to_return)
+        .into_iter()
+        .map(|(off, sid)| (off, src_remap[sid as usize]))
+        .collect();
+    summary.internal_source_to_param_mutation =
+        std::mem::take(&mut summary.internal_source_to_param_mutation)
+            .into_iter()
+            .map(|(ap, sid)| (ap, src_remap[sid as usize]))
+            .collect();
+}
 
-    for ((off, old_sid), steps) in std::mem::take(&mut src.internal_src_ret_traces) {
-        let new_sid = *src_remap.get(&old_sid).unwrap_or(&old_sid);
-        upsert_shortest_trace(&mut dst.internal_src_ret_traces, (off, new_sid), steps);
+/// Merges the traces of one visit into those of earlier ones, and returns the merged id of every
+/// source of `src`. Sinks need none: a visit continues the sink ids of the earlier ones.
+fn merge_trace_data(dst: &mut SummaryTraceData, src: SummaryTraceData) -> Vec<u32> {
+    let src_remap: Vec<u32> = src
+        .source_meta
+        .into_iter()
+        .map(|(file, span, snip)| dst.intern_source(file, span, snip))
+        .collect();
+    dst.sink_meta = src.sink_meta;
+    dst.sink_id_by_loc = src.sink_id_by_loc;
+
+    for ((off, sid), steps) in src.internal_src_ret_traces {
+        let key = (off, src_remap[sid as usize]);
+        upsert_shortest_trace(&mut dst.internal_src_ret_traces, key, steps);
     }
-    for (k, steps) in std::mem::take(&mut src.param_ret_traces) {
+    for (k, steps) in src.param_ret_traces {
         upsert_shortest_trace(&mut dst.param_ret_traces, k, steps);
     }
-    for ((p, sf, old_kid), steps) in std::mem::take(&mut src.param_sink_traces) {
-        let new_kid = if sf == owner_fid {
-            *sink_remap.get(&old_kid).unwrap_or(&old_kid)
-        } else {
-            old_kid
-        };
-        upsert_shortest_trace(&mut dst.param_sink_traces, (p, sf, new_kid), steps);
+    for (k, steps) in src.param_sink_traces {
+        upsert_shortest_trace(&mut dst.param_sink_traces, k, steps);
     }
-    for ((mp, old_sid), steps) in std::mem::take(&mut src.internal_src_mut_traces) {
-        let new_sid = *src_remap.get(&old_sid).unwrap_or(&old_sid);
-        upsert_shortest_trace(&mut dst.internal_src_mut_traces, (mp, new_sid), steps);
+    for ((mp, sid), steps) in src.internal_src_mut_traces {
+        let key = (mp, src_remap[sid as usize]);
+        upsert_shortest_trace(&mut dst.internal_src_mut_traces, key, steps);
     }
-    (src_remap, sink_remap)
+    src_remap
 }
 
 /// Rewrites the parameter paths one more round of a recursion added to `seen`, the summary of
@@ -3208,7 +3179,13 @@ fn analyze_function_summary(
     let mut poly_exceeded: Vec<(FileId, ByteSpan)> = Vec::new();
 
     let mut summary = FunctionSummary::default();
+    // Continue the sink ids of the rounds before: a fact that comes back through a recursive call
+    // already carries one, and must not be taken for another sink of this round.
     let mut local_td = SummaryTraceData::default();
+    if let Some(known) = trace_data_map.get(&func_id) {
+        local_td.sink_meta.clone_from(&known.sink_meta);
+        local_td.sink_id_by_loc.clone_from(&known.sink_id_by_loc);
+    }
     let mut findings: BTreeMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), InterprocFinding> =
         BTreeMap::new();
     let mut ret_shape = SymShape::bot();

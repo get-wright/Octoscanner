@@ -1445,6 +1445,29 @@ fn a_walk_over_many_fields_keeps_the_field_read_after_it() {
     }
 }
 
+/// A function that reaches its own sinks again through recursion keeps telling them apart: only
+/// `y` is ever tainted here, and only the first sink reads it.
+#[test]
+fn recursion_does_not_mix_up_the_sinks_of_a_function() {
+    let code = "\
+def show(n):
+    sink(name(n))
+    sink(n.x)
+def name(n):
+    show(n.b.c)
+    return n.y
+def main(t):
+    t.b.c.y = src()
+    name(t)
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[2]));
+}
+
 const NOT_CHECKED: &str = "Note: lost taint was not checked. Pass --report-lost-taint to report \
                            where tainted data leaves the analyzed code.";
 
