@@ -25,6 +25,7 @@ use octo_core::{
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Semantic field/container path relative to a formal parameter or return value.
@@ -184,6 +185,28 @@ enum SymOrigin {
     },
 }
 
+/// What joining one value into another changed, the most important change last.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+enum Change {
+    #[default]
+    None,
+    /// Only the trace of taint that was there before.
+    Trace,
+    Taint,
+}
+
+impl Change {
+    fn taint_if(changed: bool) -> Self {
+        if changed { Self::Taint } else { Self::None }
+    }
+}
+
+impl std::ops::BitOrAssign for Change {
+    fn bitor_assign(&mut self, other: Self) {
+        *self = (*self).max(other);
+    }
+}
+
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
 /// Paths of one parameter a [`FunctionSummary`] lists for one sink. Every caller copies them, so
@@ -293,21 +316,20 @@ impl SymTaintSet {
         widened
     }
 
-    /// Unions `other` into `self`. Returns `true` strictly when the abstract set grows or an
-    /// origin gets a better trace. The latter has to reach the blocks after this one, or the
-    /// trace shown would depend on the order they are visited in. It happens finitely often,
-    /// because a trace is only replaced by a shorter or, in a fixed order, an earlier one.
-    fn union_from(&mut self, other: &Self, depth_exceeded: &mut bool) -> bool {
+    /// Unions `other` into `self`. A better trace for an origin has to reach the blocks after this
+    /// one too, or the trace shown would depend on the order they are visited in. That happens
+    /// finitely often: a trace is only replaced by a shorter or, in a fixed order, an earlier one.
+    fn union_from(&mut self, other: &Self, depth_exceeded: &mut bool) -> Change {
         if Arc::ptr_eq(&self.origins, &other.origins) && self.widened_params == other.widened_params
         {
-            return false;
+            return Change::None;
         }
-        let mut changed = false;
+        let mut changed = Change::None;
         let new_widened = other.widened_params & !self.widened_params;
         if new_widened != 0 {
             for pidx in 0..64u32 {
                 if (new_widened & (1u64 << pidx)) != 0 {
-                    changed |= self.collapse_param(pidx);
+                    changed |= Change::taint_if(self.collapse_param(pidx));
                 }
             }
         }
@@ -323,19 +345,17 @@ impl SymTaintSet {
             };
             match self.origins.get(&norm_origin) {
                 None => {
-                    changed |= self.insert_uncovered(norm_origin, trace);
+                    changed |= Change::taint_if(self.insert_uncovered(norm_origin, trace));
                 }
                 Some(existing) => {
                     if trace.is_better_than(existing) {
                         Arc::make_mut(&mut self.origins).insert(norm_origin, trace.clone());
-                        changed = true;
+                        changed |= Change::Trace;
                     }
                 }
             }
         }
-        if self.enforce_param_width(depth_exceeded) {
-            changed = true;
-        }
+        changed |= Change::taint_if(self.enforce_param_width(depth_exceeded));
         changed
     }
 
@@ -1014,9 +1034,9 @@ impl SymShape {
         }
     }
 
-    fn join(&mut self, other: &Self, max_depth: usize, depth_exceeded: &mut bool) -> bool {
+    fn join(&mut self, other: &Self, max_depth: usize, depth_exceeded: &mut bool) -> Change {
         if matches!(other, Self::Bot) {
-            return false;
+            return Change::None;
         }
         if max_depth == 0 {
             if !other.is_empty() {
@@ -1024,7 +1044,7 @@ impl SymShape {
             }
             let flat = other.flatten_all(depth_exceeded);
             if flat.is_empty() {
-                return false;
+                return Change::None;
             }
             let Self::Obj { own, .. } = self.ensure_obj() else {
                 unreachable!()
@@ -1039,7 +1059,7 @@ impl SymShape {
             collapsed: o_collapsed,
         } = other
         else {
-            return false;
+            return Change::None;
         };
 
         if matches!(self, Self::Bot) {
@@ -1047,10 +1067,10 @@ impl SymShape {
             next.collapse_if_oversized(depth_exceeded);
             next.prune_empty();
             if matches!(next, Self::Bot) {
-                return false;
+                return Change::None;
             }
             *self = next;
-            return true;
+            return Change::Taint;
         }
         if let Self::Obj {
             own,
@@ -1065,7 +1085,7 @@ impl SymShape {
             let mut flat = self.flatten_all(depth_exceeded);
             flat.union_from(&other.flatten_all(depth_exceeded), depth_exceeded);
             *self = Self::collapsed_from_set(flat);
-            return true;
+            return Change::Taint;
         }
         let Self::Obj {
             own,
@@ -1082,12 +1102,12 @@ impl SymShape {
         let before_clean = clean_fields.len();
         clean_fields.retain(|k| o_clean.contains(k) && !o_fields.contains_key(k));
         if clean_fields.len() != before_clean {
-            changed = true;
+            changed = Change::Taint;
         }
 
         for (k, v) in o_fields {
             if !v.is_empty() && clean_fields.remove(k) {
-                changed = true;
+                changed = Change::Taint;
             }
             let entry = fields.entry(k.clone()).or_insert_with(Self::bot);
             changed |= entry.join(v, max_depth - 1, depth_exceeded);
@@ -1097,7 +1117,7 @@ impl SymShape {
             changed |= slot.join(od, max_depth - 1, depth_exceeded);
         }
         if self.collapse_if_oversized(depth_exceeded) {
-            changed = true;
+            changed = Change::Taint;
         }
         changed
     }
@@ -3200,9 +3220,6 @@ fn analyze_function_summary(
         entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
     }
 
-    let mut in_envs: Vec<Option<SymEnv>> = vec![None; n];
-    in_envs[cfg.entry.0 as usize] = Some(entry_env);
-
     let mut succs: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
     for &(from, to, _) in &cfg.edges {
         let list = &mut succs[from.0 as usize];
@@ -3211,16 +3228,9 @@ fn analyze_function_summary(
         }
     }
 
-    // Always visit the earliest waiting block in reverse post-order, so that a block sees what
-    // all its predecessors have found, and a loop settles before the code after it is visited.
-    let BlockOrder {
-        order,
-        position,
-        loop_header,
-    } = block_order(cfg.entry, &succs);
-    let mut worklist: BTreeSet<u32> = BTreeSet::from([position[cfg.entry.0 as usize]]);
-
-    let mut visits: Vec<u32> = vec![0; n];
+    let order = block_order(cfg.entry, &succs);
+    let max_visits = limits.max_cfg_iters;
+    let mut in_envs: Vec<Option<SymEnv>> = Vec::new();
     let mut cfg_budget_exceeded = false;
     let mut depth_exceeded = false;
     let mut trace_truncated = false;
@@ -3265,105 +3275,85 @@ fn analyze_function_summary(
         findings: &mut findings,
     };
 
-    while let Some(next) = worklist.pop_first() {
-        // One function can take most of a scan, so the time is checked here as well.
-        if limits.should_stop() {
-            return FnSummaryResult {
-                summary: None,
-                findings: findings.into_values().collect(),
-                incomplete: Vec::new(),
+    // Settling every loop before the code after it takes the fewest visits as a rule, but settles
+    // an inner loop again on each pass of the one around it. When a block runs out of visits that
+    // way, start over and take the blocks in turn, so that all loops share the passes. What the
+    // first attempt found is true and stays.
+    'attempts: for in_turn in [false, true] {
+        cfg_budget_exceeded = false;
+        in_envs = vec![None; n];
+        in_envs[cfg.entry.0 as usize] = Some(entry_env.clone());
+        let mut visits: Vec<u32> = vec![0; n];
+        let mut waiting = WaitingBlocks::new(&order, in_turn);
+        waiting.add(cfg.entry);
+        // Blocks that only got better traces wait until all taint has settled, and have visits of
+        // their own: a trace must never keep taint from being found.
+        let mut trace_visits: Vec<u32> = vec![0; n];
+        let mut waiting_for_trace = WaitingBlocks::new(&order, false);
+
+        loop {
+            let bb_id = if let Some(block) = waiting.pop() {
+                visits[block.0 as usize] += 1;
+                waiting_for_trace.remove(block);
+                block
+            } else if let Some(block) = waiting_for_trace.pop() {
+                if trace_visits[block.0 as usize] >= max_visits {
+                    continue;
+                }
+                trace_visits[block.0 as usize] += 1;
+                block
+            } else {
+                break;
             };
-        }
-        let bb_id = order[next as usize];
-        let bi = bb_id.0 as usize;
-        if visits[bi] >= limits.max_cfg_iters {
-            cfg_budget_exceeded = true;
-            continue;
-        }
-        visits[bi] += 1;
-
-        let Some(mut env) = in_envs[bi].clone() else {
-            continue;
-        };
-
-        let block = cfg.block(bb_id);
-        for instr in &block.instrs {
-            ctx.transfer_instr(instr, &mut env);
-        }
-
-        match &block.terminator {
-            Terminator::Branch { cond, .. } => {
-                ctx.check_term_sinks(bb_id, cond, &env);
+            let bi = bb_id.0 as usize;
+            let Some(mut env) = in_envs[bi].clone() else {
+                continue;
+            };
+            if ctx
+                .visit_block(bb_id, &mut env, &mut ret_shape, limits)
+                .is_break()
+            {
+                return FnSummaryResult {
+                    summary: None,
+                    findings: findings.into_values().collect(),
+                    incomplete: Vec::new(),
+                };
             }
-            Terminator::Throw(Some(rv)) => {
-                ctx.check_term_sinks(bb_id, rv, &env);
-            }
-            Terminator::Return(Some(rv)) => {
-                ctx.check_term_sinks(bb_id, rv, &env);
-                let mut rv_shape = ctx.eval_rval(rv, &env);
-                if !rv_shape.is_empty() {
-                    let ret_step = TaintTraceStep {
-                        kind: TraceStepKind::Return,
-                        file: rv.origin.file,
-                        span: rv.origin.range,
-                        message: format!("return {}", ctx.snippet(rv.origin.file, rv.origin.range)),
-                    };
-                    rv_shape =
-                        rv_shape.with_step(&ret_step, ctx.max_trace_hops, ctx.trace_truncated);
-                    ret_shape.join(&rv_shape, ctx.max_shape_depth, ctx.depth_exceeded);
-                }
-            }
-            _ => {}
-        }
 
-        // Capture receiver / out-parameter mutations at exit-reaching blocks.
-        if matches!(
-            block.terminator,
-            Terminator::Return(_) | Terminator::Throw(_)
-        ) {
-            ctx.record_param_mutations(&env);
-        }
-
-        // Prune dead temporary variables.
-        if let Some(live_bits) = cfg.live_out_for_block(bi) {
-            env.retain(|base, _| match *base {
-                VarBase::Temp(t) => {
-                    let idx = t.0 as usize;
-                    let word = idx / 64;
-                    word < live_bits.len() && (live_bits[word] & (1u64 << (idx % 64))) != 0
-                }
-                VarBase::Local(_) | VarBase::Global(_) => true,
-            });
-        }
-
-        for &succ_id in &succs[bi] {
-            let si = succ_id.0 as usize;
-            let changed = match &mut in_envs[si] {
-                None => {
-                    in_envs[si] = Some(env.clone());
-                    true
-                }
-                Some(existing) if loop_header[si] => {
-                    let mut incoming = env.clone();
-                    for (var, shape) in &mut incoming {
-                        if let Some(seen) = existing.get(var) {
-                            shape.widen_from(seen, ctx.max_shape_depth);
+            for &succ_id in &succs[bi] {
+                let si = succ_id.0 as usize;
+                let changed = match &mut in_envs[si] {
+                    None => {
+                        in_envs[si] = Some(env.clone());
+                        Change::Taint
+                    }
+                    Some(existing) if order.loop_header[si] => {
+                        let mut incoming = env.clone();
+                        for (var, shape) in &mut incoming {
+                            if let Some(seen) = existing.get(var) {
+                                shape.widen_from(seen, ctx.max_shape_depth);
+                            }
+                        }
+                        join_sym_env(existing, &incoming, ctx.max_shape_depth, ctx.depth_exceeded)
+                    }
+                    Some(existing) => {
+                        join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
+                    }
+                };
+                match changed {
+                    Change::None => {}
+                    Change::Trace => waiting_for_trace.add(succ_id),
+                    Change::Taint if visits[si] < max_visits => waiting.add(succ_id),
+                    Change::Taint => {
+                        cfg_budget_exceeded = true;
+                        if !in_turn {
+                            continue 'attempts;
                         }
                     }
-                    join_sym_env(existing, &incoming, ctx.max_shape_depth, ctx.depth_exceeded)
-                }
-                Some(existing) => {
-                    join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
-                }
-            };
-            if changed {
-                if visits[si] >= limits.max_cfg_iters {
-                    cfg_budget_exceeded = true;
-                } else {
-                    worklist.insert(position[si]);
                 }
             }
         }
+        break;
     }
 
     // Also inspect `exit` block in case it was reached via exception edge without Return terminator.
@@ -3460,14 +3450,63 @@ fn shape_budget_site(cfg: &FunctionCfg, rule_id: RuleId) -> IncompleteSiteKey {
     )
 }
 
-/// The blocks reachable from a function's entry, in the order the fixpoint visits them.
+/// The blocks reachable from a function's entry in reverse post-order: each after the blocks that
+/// lead to it, except where a loop jumps back.
 struct BlockOrder {
-    /// The blocks in reverse post-order.
-    order: Vec<BasicBlockId>,
-    /// The place of every block in `order`; meaningless for an unreachable one.
-    position: Vec<u32>,
+    /// The place of every block in the order; meaningless for an unreachable one.
+    position: Vec<usize>,
     /// Whether some edge jumps back to the block.
     loop_header: Vec<bool>,
+}
+
+/// The blocks of a function that have something new to pass on.
+struct WaitingBlocks<'a> {
+    order: &'a BlockOrder,
+    /// Whether to take them in the order they were added, instead of the earliest in `order`.
+    in_turn: bool,
+    added: usize,
+    /// The rank of every waiting block, which is its place in `ranked`.
+    rank: Vec<Option<usize>>,
+    ranked: BTreeSet<(usize, BasicBlockId)>,
+}
+
+impl<'a> WaitingBlocks<'a> {
+    fn new(order: &'a BlockOrder, in_turn: bool) -> Self {
+        Self {
+            order,
+            in_turn,
+            added: 0,
+            rank: vec![None; order.position.len()],
+            ranked: BTreeSet::new(),
+        }
+    }
+
+    fn add(&mut self, block: BasicBlockId) {
+        let i = block.0 as usize;
+        if self.rank[i].is_some() {
+            return;
+        }
+        self.added += 1;
+        let rank = if self.in_turn {
+            self.added
+        } else {
+            self.order.position[i]
+        };
+        self.rank[i] = Some(rank);
+        self.ranked.insert((rank, block));
+    }
+
+    fn remove(&mut self, block: BasicBlockId) {
+        if let Some(rank) = self.rank[block.0 as usize].take() {
+            self.ranked.remove(&(rank, block));
+        }
+    }
+
+    fn pop(&mut self) -> Option<BasicBlockId> {
+        let (_, block) = self.ranked.pop_first()?;
+        self.rank[block.0 as usize] = None;
+        Some(block)
+    }
 }
 
 /// Orders the blocks by a depth-first walk from `entry`. Every edge that goes back in this order
@@ -3499,11 +3538,10 @@ fn block_order(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> BlockOrder {
     }
     order.reverse();
     let mut position = vec![0; succs.len()];
-    for (at, block) in (0..).zip(&order) {
+    for (at, block) in order.iter().enumerate() {
         position[block.0 as usize] = at;
     }
     BlockOrder {
-        order,
         position,
         loop_header,
     }
@@ -3514,8 +3552,8 @@ fn join_sym_env(
     src: &SymEnv,
     max_depth: usize,
     depth_exceeded: &mut bool,
-) -> bool {
-    let mut changed = false;
+) -> Change {
+    let mut changed = Change::None;
     for (&var, shape) in src {
         if shape.is_empty() {
             continue;
@@ -3523,7 +3561,7 @@ fn join_sym_env(
         match dst.get_mut(&var) {
             None => {
                 dst.insert(var, shape.clone());
-                changed = true;
+                changed = Change::Taint;
             }
             Some(existing) => {
                 changed |= existing.join(shape, max_depth, depth_exceeded);
@@ -3792,6 +3830,73 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
+    }
+
+    /// Runs a block on `env`, the state on entry to it, and records what it finds. `env` becomes
+    /// the state to pass on. Breaks when the scan has to stop.
+    fn visit_block(
+        &mut self,
+        bb_id: BasicBlockId,
+        env: &mut SymEnv,
+        ret_shape: &mut SymShape,
+        limits: &TaintLimits<'_>,
+    ) -> ControlFlow<()> {
+        let block = self.cfg.block(bb_id);
+        if limits.should_stop() {
+            return ControlFlow::Break(());
+        }
+        for instr in &block.instrs {
+            self.transfer_instr(instr, env);
+        }
+
+        match &block.terminator {
+            Terminator::Branch { cond, .. } => {
+                self.check_term_sinks(bb_id, cond, env);
+            }
+            Terminator::Throw(Some(rv)) => {
+                self.check_term_sinks(bb_id, rv, env);
+            }
+            Terminator::Return(Some(rv)) => {
+                self.check_term_sinks(bb_id, rv, env);
+                let mut rv_shape = self.eval_rval(rv, env);
+                if !rv_shape.is_empty() {
+                    let ret_step = TaintTraceStep {
+                        kind: TraceStepKind::Return,
+                        file: rv.origin.file,
+                        span: rv.origin.range,
+                        message: format!(
+                            "return {}",
+                            self.snippet(rv.origin.file, rv.origin.range)
+                        ),
+                    };
+                    rv_shape =
+                        rv_shape.with_step(&ret_step, self.max_trace_hops, self.trace_truncated);
+                    ret_shape.join(&rv_shape, self.max_shape_depth, self.depth_exceeded);
+                }
+            }
+            _ => {}
+        }
+
+        // Capture receiver / out-parameter mutations at exit-reaching blocks.
+        if matches!(
+            block.terminator,
+            Terminator::Return(_) | Terminator::Throw(_)
+        ) {
+            self.record_param_mutations(env);
+        }
+
+        // Prune dead temporary variables.
+        if let Some(live_bits) = self.cfg.live_out_for_block(bb_id.0 as usize) {
+            env.retain(|base, _| match *base {
+                VarBase::Temp(t) => {
+                    let idx = t.0 as usize;
+                    let word = idx / 64;
+                    word < live_bits.len() && (live_bits[word] & (1u64 << (idx % 64))) != 0
+                }
+                VarBase::Local(_) | VarBase::Global(_) => true,
+            });
+        }
+        ControlFlow::Continue(())
     }
 
     fn check_term_sinks(&mut self, bb_id: BasicBlockId, rv: &Rval, env: &SymEnv) {

@@ -1468,6 +1468,59 @@ def main(t):
     assert_eq!(out.findings(), lines("a.py", &[2]));
 }
 
+/// Two nested loops. Each pass of the outer one moves `sources` sources along the chain `r` into
+/// `s`, from which the inner loop hands them down `steps` variables, and moves the last source
+/// along the chain `d` until it reaches `q`, which the inner loop passes to the sink. Every source
+/// starts out in all variables of the inner loop when `known` is set, so that later passes bring
+/// it only shorter traces.
+fn nested_loops(sources: usize, steps: usize, known: bool) -> (String, u64) {
+    let mut code = String::from("def f(c, p):\n");
+    for i in 0..sources {
+        code += &format!("    r{i} = src()\n    d{i} = 0\n");
+    }
+    let all: Vec<String> = (0..sources).map(|i| format!("r{i}")).collect();
+    code += &format!("    q = p\n    s = 0\n    w = [{}]\n", all.join(", "));
+    for _ in 0..12 {
+        code += "    x = w\n    w = x\n";
+    }
+    for i in 0..=steps {
+        code += &format!("    v{i} = {}\n", if known { "w" } else { "0" });
+    }
+    code += "    while c():\n        while c():\n            sink(q)\n";
+    let sink = code.lines().count() as u64;
+    code += &format!("            if c() == 0:\n                v{steps} = s\n");
+    for i in 0..steps {
+        code += &format!(
+            "            elif c() == {i}:\n                v{i} = v{}\n",
+            i + 1
+        );
+    }
+    code += "        q = d0\n        s = r0\n";
+    for i in 1..sources {
+        code += &format!("        r{} = r{i}\n        d{} = d{i}\n", i - 1, i - 1);
+    }
+    code += &format!("        d{} = src()\n", sources - 1);
+    (code, sink)
+}
+
+/// Settling the inner loop again on every pass of the outer one, or handing a better trace
+/// through it, takes more visits than the iteration budget has. Neither may cut off taint that
+/// is still on its way.
+#[test]
+fn nested_loops_do_not_cut_off_taint_that_arrives_late() {
+    let rules = taint_rule("python", &["src()"], &[], false);
+    for (sources, steps, known) in [(12, 9, false), (16, 20, true)] {
+        let (code, sink) = nested_loops(sources, steps, known);
+        let out = scan(&rules, &[("a.py", &code)], &[]);
+        assert_eq!(out.findings(), lines("a.py", &[sink]), "known: {known}");
+        let degradation = &out.report["completeness"]["summary"]["degradation"];
+        assert!(
+            degradation.get("LOCAL_FIXPOINT_BUDGET_EXCEEDED").is_none(),
+            "known: {known}: {degradation}"
+        );
+    }
+}
+
 /// The shortest trace is shown also when the solver finds it last: here only once it has been
 /// through the loop, after a longer one has already gone on to the sink.
 #[test]
