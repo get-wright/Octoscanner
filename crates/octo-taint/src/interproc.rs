@@ -1604,15 +1604,14 @@ fn solve(
                 .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
         let round_cap = if is_cyclic { max_scc_rounds } else { 1 };
         let mut converged = false;
+        let mut stopped = false;
 
-        for _round in 0..round_cap {
+        'rounds: for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
                 if limits.should_stop() {
-                    incomplete_set.extend(stopped_site(model, scc, limits));
-                    // Cut short, not failed to converge.
-                    scc_changed = false;
-                    break;
+                    stopped = true;
+                    break 'rounds;
                 }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
@@ -1638,12 +1637,16 @@ fn solve(
                 for finding in fn_res.findings {
                     insert_shortest_interproc_finding(&mut findings, finding);
                 }
+                let Some((new_summary, new_traces)) = fn_res.summary else {
+                    stopped = true;
+                    break 'rounds;
+                };
 
                 let merged = merge_summary(
                     summaries.entry(fid).or_default(),
                     trace_data.entry(fid).or_default(),
-                    fn_res.summary,
-                    fn_res.trace_data,
+                    new_summary,
+                    new_traces,
                     is_cyclic.then_some(limits.max_shape_depth as usize),
                 );
                 scc_changed |= merged.grew;
@@ -1657,6 +1660,14 @@ fn solve(
             }
         }
 
+        if stopped {
+            // The rounds so far do not add up to a summary of the component.
+            for fid in scc {
+                summaries.remove(fid);
+            }
+            incomplete_set.extend(stopped_site(model, scc, limits));
+            break;
+        }
         if is_cyclic && !converged {
             for &fid in scc {
                 let meta = model.func(fid);
@@ -2577,8 +2588,12 @@ pub fn solve_taint_flows_incremental(
     let mut new_scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>> =
         BTreeMap::new();
     let empty_bound = BoundTaintSpecs::default();
+    // The first component left unsolved because the deadline passed or the solve was cancelled,
+    // and what the visits of it had found by then.
+    let mut stopped_at: Option<usize> = None;
+    let mut stopped_findings: BTreeMap<FuncId, Vec<InterprocFinding>> = BTreeMap::new();
 
-    for scc in &scc_order {
+    for (at, scc) in scc_order.iter().enumerate() {
         let scc_keys: Vec<(FileId, CallableId)> = scc.iter().map(|fid| cur_keys[fid]).collect();
         let is_cyclic = scc.len() > 1
             || scc
@@ -2604,10 +2619,7 @@ pub fn solve_taint_flows_incremental(
         }
 
         if limits.should_stop() {
-            new_scc_incomplete.insert(
-                scc_keys,
-                stopped_site(model, scc, limits).into_iter().collect(),
-            );
+            stopped_at = Some(at);
             break;
         }
         stats.scc_solves += 1;
@@ -2643,11 +2655,12 @@ pub fn solve_taint_flows_incremental(
         let mut scc_findings: BTreeMap<FuncId, Vec<InterprocFinding>> = BTreeMap::new();
         let mut scc_incomplete_map: BTreeMap<FuncId, Vec<IncompleteSiteKey>> = BTreeMap::new();
 
-        for _round in 0..round_cap {
+        'rounds: for _round in 0..round_cap {
             let mut scc_changed = false;
             for &fid in scc {
                 if limits.should_stop() {
-                    break;
+                    stopped_at = Some(at);
+                    break 'rounds;
                 }
                 let Some(&cfg) = cfgs.get(&fid) else {
                     continue;
@@ -2690,6 +2703,10 @@ pub fn solve_taint_flows_incremental(
                     insert_shortest_interproc_finding(&mut merged_findings, finding);
                 }
                 *f_entry = merged_findings.into_values().collect();
+                let Some((new_summary, new_traces)) = fn_res.summary else {
+                    stopped_at = Some(at);
+                    break 'rounds;
+                };
 
                 let inc_entry = scc_incomplete_map.entry(fid).or_default();
                 let mut inc_set: BTreeSet<IncompleteSiteKey> = inc_entry.drain(..).collect();
@@ -2698,8 +2715,8 @@ pub fn solve_taint_flows_incremental(
                 let merged = merge_summary(
                     summaries.entry(fid).or_default(),
                     trace_data.entry(fid).or_default(),
-                    fn_res.summary,
-                    fn_res.trace_data,
+                    new_summary,
+                    new_traces,
                     is_cyclic.then_some(limits.max_shape_depth as usize),
                 );
                 scc_changed |= merged.grew;
@@ -2714,6 +2731,10 @@ pub fn solve_taint_flows_incremental(
             }
         }
 
+        if stopped_at.is_some() {
+            stopped_findings = scc_findings;
+            break;
+        }
         if is_cyclic {
             let mut inc = Vec::new();
             if !converged {
@@ -2797,6 +2818,27 @@ pub fn solve_taint_flows_incremental(
                 .fn_incomplete
                 .insert(key, scc_incomplete_map.remove(&fid).unwrap_or_default());
         }
+    }
+
+    // Forget what is cached about the components a stop left unsolved. Without a summary the next
+    // solve takes them up again, whatever was edited in between.
+    if let Some(at) = stopped_at {
+        for &fid in scc_order[at..].iter().flatten() {
+            let key = cur_keys[&fid];
+            summaries.remove(&fid);
+            cache.summaries.remove(&key);
+            cache.trace_data.remove(&key);
+            cache.fn_findings.remove(&key);
+            cache.fn_incomplete.remove(&key);
+        }
+        for (fid, found) in stopped_findings {
+            cache.fn_findings.insert(cur_keys[&fid], found);
+        }
+        let scc = &scc_order[at];
+        new_scc_incomplete.insert(
+            scc.iter().map(|fid| cur_keys[fid]).collect(),
+            stopped_site(model, scc, limits).into_iter().collect(),
+        );
     }
 
     // Materialize updated UTF-8 byte spans for un-solved cached callers via FileSpanMap remaps.
@@ -3148,8 +3190,10 @@ struct FnSolveEnv<'a> {
 }
 
 struct FnSummaryResult {
-    summary: FunctionSummary,
-    trace_data: SummaryTraceData,
+    /// `None` when the deadline or cancellation cut the visit short: what is known then is no
+    /// summary of the function, and must not be used or cached as one.
+    summary: Option<(FunctionSummary, SummaryTraceData)>,
+    /// Every flow found, also when the visit was cut short.
     findings: Vec<InterprocFinding>,
     incomplete: Vec<IncompleteSiteKey>,
 }
@@ -3269,6 +3313,14 @@ fn analyze_function_summary(
     };
 
     while let Some(next) = worklist.pop_first() {
+        // One function can take most of a scan, so the time is checked here as well.
+        if limits.should_stop() {
+            return FnSummaryResult {
+                summary: None,
+                findings: findings.into_values().collect(),
+                incomplete: Vec::new(),
+            };
+        }
         let bb_id = order[next as usize];
         let bi = bb_id.0 as usize;
         if visits[bi] >= limits.max_cfg_iters {
@@ -3442,8 +3494,7 @@ fn analyze_function_summary(
     }
 
     FnSummaryResult {
-        summary,
-        trace_data: local_td,
+        summary: Some((summary, local_td)),
         findings: findings.into_values().collect(),
         incomplete,
     }
