@@ -2,7 +2,7 @@
 
 Code: 6371d85 (`octo-new`). Line numbers are in `crates/octo-taint/src/interproc.rs` unless another file is named.
 The tools, generated inputs and trial patches named here were temporary and are not in the repository. Machine: i5-13420H, 8 cores / 12 threads, 16 GB cgroup, about 10 GB of it taken by an in-memory temporary directory.
-**[M]** = measured. **[I]** = inferred from code. No production fix was made; the worktree is clean at 6371d85 and its release binary is byte-identical to `octo-new`.
+**[M]** = measured. **[I]** = inferred from code. No production fix was made for this report (section 9 says what has been since); the worktree is clean at 6371d85 and its release binary is byte-identical to `octo-new`.
 
 ## 1. Result
 
@@ -227,3 +227,22 @@ Not determined:
 Notes: timings are single runs at load 1.5-6; the big ones were repeated and agreed within about 10%. Instrumented builds (used for shares and curves) are up to 45% slower than release. One of my own instrumented runs was killed by the kernel when the in-memory temporary directory filled the cgroup; I deleted my large files, lowered my limit to 3 GB, and discarded that run.
 
 Trial patches, all against 6371d85: visit order (`rel-rpo`), that plus the fact cap (`rel-rpo-cap`), those plus shared state, the sink-id fix and the deadline check (`rel-best`), and those plus kept recursion traces (`rel-all`). Single changes, the precision items, liveness and the instrumentation were separate patches.
+
+## 9. What was implemented (2026-12-23)
+
+Fixes 1 to 5 of section 6. Line numbers above are those of 6371d85, before these changes. Same machine, 12 jobs, release build.
+
+| Full pack [M] | 6371d85 | Fixes 1-5 | Findings |
+|---|---|---|---|
+| Go / Prometheus | 104 s, 2037 MB | **2.7 s, 600 MB** | the same 7 |
+| C / Redis | never finishes | **26 s, 1700 MB** | 475, the same as `rel-best` |
+| Python / Django | 0.74 s, 346 MB | 0.75 s, 352 MB | report byte-identical |
+
+- **Visit order (fix 1).** Reverse post-order, and the 16-path problem is solved in the widening: walks a loop or recursion finds together, which differ only in what one part repeats, are joined into one walk over all those fields. That is what the solver already did with the walks of earlier rounds, only sooner. The joined walk describes everything its parts do, so no flow is lost, and the test named in section 6 passes unchanged. The same step ends a second blow-up this report had missed: a recursion over five or more fields did not finish, because every round added more subsets of them.
+- **Fact limit (fix 2).** 128 paths per parameter and sink, reported as `SHAPE_DEPTH_BUDGET_EXCEEDED`. The other summary maps were measured on both packs and stay small: at most 605 entries in one function.
+- **Deadline (fix 3).** On Redis `--timeout` 6, 10 and 18 ends after 6.1, 10.2 and 18.4 s, with `SCAN_TIMEOUT_EXCEEDED`. A function cut short gives no summary, and watch solves it again.
+- **Sink ids (fix 4).** On 1,000 generated programs in each of four languages: never-tainted reports 0, all false positives 252 -> 189, missed flows 0.
+- **Sharing (fix 5).** Reports byte-identical with and without it. A better trace found later is now passed on as well, at no measurable cost, and a build that visits sibling blocks in the opposite order gives the same findings and traces on both packs.
+- Three of the seven Prometheus traces take another route of the same length since fix 1. They are the false positives in `regexp.go`, `functions.go` and `client.go`; both routes are cut off at the hop limit.
+
+Still open: traces that stop early in recursion (fix 7; 310 on Redis, 3 on Prometheus), compact summaries (6), precision (8), parallel components (9), and `Source` origins, which have no limit. A limit there would lose findings, since each source is its own finding; with sharing, 1,600 sources in one value take 25 MB instead of 102 MB. `watch --timeout` does not interrupt a solve that is already running.
