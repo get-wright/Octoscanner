@@ -138,7 +138,7 @@ impl IncompleteCode {
                 "intraprocedural taint CFG iteration budget exceeded"
             }
             Self::SccFixpointBudgetExceeded => "interprocedural SCC round budget exceeded",
-            Self::ShapeDepthBudgetExceeded => "taint shape depth limit exceeded (folded)",
+            Self::ShapeDepthBudgetExceeded => "taint path depth or count limit exceeded (folded)",
             Self::PolymorphicTargetBudgetExceeded => "polymorphic call target limit exceeded",
             Self::TraceHopBudgetExceeded => "taint trace hop limit exceeded",
             Self::PreprocBudgetExceeded => {
