@@ -2943,7 +2943,7 @@ fn upsert_shortest_trace<K: Ord>(
 struct Merged {
     /// Whether it holds a fact it did not hold before.
     grew: bool,
-    /// Whether it reached [`MAX_SINK_PATHS_PER_PARAM`].
+    /// Whether it exceeded [`MAX_SINK_PATHS_PER_PARAM`].
     sink_paths_exceeded: bool,
 }
 
@@ -3056,97 +3056,86 @@ fn widen_recursive_paths(
     if seen.is_empty() {
         return;
     }
-    // `None` drops a path `seen` already describes, `Some` replaces or keeps it.
-    fn rewrite<'a>(
-        path: &AccessPath,
-        seen: impl Iterator<Item = &'a AccessPath> + Clone,
+    /// Rewrites the `found` paths of each key by those `seen` under it, and calls `moved` with
+    /// every path that changed and what it became. A path that `seen` already describes is dropped.
+    fn widened<'a, K: Copy + Ord, S: Iterator<Item = &'a AccessPath> + Clone>(
+        found: impl Iterator<Item = (K, AccessPath)>,
+        seen: impl Fn(K) -> S,
         max_depth: usize,
-    ) -> Option<AccessPath> {
-        let paths = seen
-            .filter(|p| p.param_idx == path.param_idx)
-            .map(|p| p.offsets.as_slice());
-        if paths.clone().any(|p| covers(p, &path.offsets)) {
-            return None;
-        }
-        let offsets = widen(&path.offsets, paths, max_depth).unwrap_or(path.offsets.clone());
-        Some(AccessPath::new(path.param_idx, offsets))
-    }
-    /// The paths of one set of `new`, each with what [`rewrite`] made of it, once the walks
-    /// among them are joined.
-    fn joined<K: Ord>(
-        mut rewritten: Vec<(K, AccessPath, Option<AccessPath>)>,
-    ) -> Vec<(K, AccessPath, Option<AccessPath>)> {
-        let mut walks: Vec<_> = rewritten
+        mut moved: impl FnMut(K, AccessPath, Option<AccessPath>),
+    ) -> Vec<(K, AccessPath)> {
+        let mut paths: Vec<(K, AccessPath, Option<AccessPath>)> = found
+            .map(|(key, from)| {
+                let seen = seen(key)
+                    .filter(|p| p.param_idx == from.param_idx)
+                    .map(|p| p.offsets.as_slice());
+                let to = (!seen.clone().any(|p| covers(p, &from.offsets))).then(|| {
+                    let offsets = widen(&from.offsets, seen, max_depth);
+                    AccessPath::new(from.param_idx, offsets.unwrap_or(from.offsets.clone()))
+                });
+                (key, from, to)
+            })
+            .collect();
+        let mut walks: Vec<_> = paths
             .iter_mut()
             .filter_map(|(key, from, to)| {
                 let to = to.as_mut().filter(|to| *to != from)?;
-                Some(((&*key, to.param_idx), &mut to.offsets))
+                Some(((*key, to.param_idx), &mut to.offsets))
             })
             .collect();
         join_walks(&mut walks);
-        rewritten
+        let mut kept = Vec::new();
+        for (key, from, to) in paths {
+            kept.extend(to.clone().map(|to| (key, to)));
+            if to.as_ref() != Some(&from) {
+                moved(key, from, to);
+            }
+        }
+        kept
     }
 
     for (dst, sources) in &mut new.param_to_return {
         let Some(old) = seen.param_to_return.get(dst) else {
             continue;
         };
-        let rewritten = std::mem::take(sources)
-            .into_iter()
-            .map(|path| {
-                let to = rewrite(&path, old.iter(), max_depth);
-                ((), path, to)
-            })
-            .collect();
-        for ((), path, to) in joined(rewritten) {
-            if to.as_ref() != Some(&path) {
-                rekey_trace(
-                    &mut trace_data.param_ret_traces,
-                    &(dst.clone(), path),
-                    to.clone().map(|p| (dst.clone(), p)),
-                );
-            }
-            sources.extend(to);
-        }
+        let found = std::mem::take(sources).into_iter().map(|path| ((), path));
+        let kept = widened(
+            found,
+            |()| old.iter(),
+            max_depth,
+            |(), from, to| {
+                let to = to.map(|to| (dst.clone(), to));
+                rekey_trace(&mut trace_data.param_ret_traces, &(dst.clone(), from), to);
+            },
+        );
+        sources.extend(kept.into_iter().map(|((), path)| path));
     }
     new.param_to_return.retain(|_, sources| !sources.is_empty());
 
-    let rewritten = std::mem::take(&mut new.param_to_sink)
+    let found = std::mem::take(&mut new.param_to_sink)
         .into_iter()
-        .map(|(path, sink_func, sink_id)| {
-            let old = seen
-                .param_to_sink
-                .iter()
-                .filter(|(_, f, k)| (*f, *k) == (sink_func, sink_id))
-                .map(|(p, ..)| p);
-            let to = rewrite(&path, old, max_depth);
-            ((sink_func, sink_id), path, to)
-        })
-        .collect();
-    for ((sink_func, sink_id), path, to) in joined(rewritten) {
-        if to.as_ref() != Some(&path) {
-            rekey_trace(
-                &mut trace_data.param_sink_traces,
-                &(path, sink_func, sink_id),
-                to.clone().map(|p| (p, sink_func, sink_id)),
-            );
-        }
-        new.param_to_sink
-            .extend(to.map(|p| (p, sink_func, sink_id)));
-    }
+        .map(|(path, func, id)| ((func, id), path));
+    let old = |sink| {
+        let same_sink = seen
+            .param_to_sink
+            .iter()
+            .filter(move |(_, f, k)| (*f, *k) == sink);
+        same_sink.map(|(path, ..)| path)
+    };
+    let kept = widened(found, old, max_depth, |(func, id), from, to| {
+        let to = to.map(|to| (to, func, id));
+        rekey_trace(&mut trace_data.param_sink_traces, &(from, func, id), to);
+    });
+    new.param_to_sink
+        .extend(kept.into_iter().map(|((func, id), path)| (path, func, id)));
 
     for (dst, sources) in &mut new.param_to_param_mutation {
         let Some(old) = seen.param_to_param_mutation.get(dst) else {
             continue;
         };
-        let rewritten = std::mem::take(sources)
-            .into_iter()
-            .map(|path| {
-                let to = rewrite(&path, old.iter(), max_depth);
-                ((), path, to)
-            })
-            .collect();
-        sources.extend(joined(rewritten).into_iter().filter_map(|(.., to)| to));
+        let found = std::mem::take(sources).into_iter().map(|path| ((), path));
+        let kept = widened(found, |()| old.iter(), max_depth, |_, _, _| {});
+        sources.extend(kept.into_iter().map(|((), path)| path));
     }
     new.param_to_param_mutation
         .retain(|_, sources| !sources.is_empty());

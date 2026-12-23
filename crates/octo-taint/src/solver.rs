@@ -7,7 +7,9 @@ use std::time::Instant;
 /// Resource limits controlling taint solving.
 #[derive(Copy, Clone, Debug)]
 pub struct TaintLimits<'a> {
-    /// Maximum times any basic block may be processed during CFG fixpoint (default `100`).
+    /// Maximum times any basic block may be processed during CFG fixpoint (default `100`). The
+    /// fixpoint has this many for each of the two orders it may try, and as many again for better
+    /// traces of the taint it has found.
     pub max_cfg_iters: u32,
     /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs (default `16`).
     pub max_scc_rounds: u32,

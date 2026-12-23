@@ -1668,7 +1668,8 @@ fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
             call_graph,
             ..ProgramModel::default()
         };
-        // Specs are matched by span, so give each function's own call of the name its spec.
+        // Both calls have the same span, and specs are matched by span: bind the sink to the call
+        // in `forward` only, and the source to the one in `main`.
         let specs = [
             spec(0, TaintClauseKind::Source, true, 0, 5),
             spec(0, TaintClauseKind::Sink, true, 0, 5),
