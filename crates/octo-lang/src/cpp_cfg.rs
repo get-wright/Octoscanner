@@ -1743,6 +1743,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let raw_type = self.ast.node_text(type_node).trim();
         let norm_owned = normalize_cpp_type(raw_type);
         let norm_type = strip_template_args(&norm_owned);
+        let declarator = match self.ast.node(decl_node).kind {
+            AstNodeKind::Assign => self.ast.child_ids(decl_node)[0],
+            _ => decl_node,
+        };
+        let var_type = full_decl_type(norm_type, self.ast, declarator);
 
         let mut active_using_ns: Vec<String> = self.base_using_ns.to_vec();
         active_using_ns.extend(self.local_using_ns.iter().cloned());
@@ -1759,7 +1764,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let sym = self
                         .resolver
                         .define_local(self.cur_scope, ident_node, false);
-                    self.var_types.insert(sym, norm_type.to_string());
+                    self.var_types.insert(sym, var_type.clone());
                     let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
                     let mut arg_types = Vec::with_capacity(arg_exprs.len());
                     for a in arg_exprs {
@@ -1801,7 +1806,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let sym = self
             .resolver
             .define_local(self.cur_scope, ident_node, false);
-        self.var_types.insert(sym, norm_type.to_string());
+        self.var_types.insert(sym, var_type.clone());
 
         let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
         let mut arg_types = Vec::with_capacity(arg_exprs.len());
@@ -1833,10 +1838,20 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             .insert(instr_id, norm_type.to_string());
         self.call_kind.insert(instr_id, CppCallKind::Ctor);
 
-        if self.known_types.has_dtor_in_ns(norm_type, self.ns_stack)
+        self.destroy_at_scope_end(sym, &var_type, declarator);
+    }
+
+    /// Runs the destructor of the variable `sym`, declared as `ty` by `declarator`, when its
+    /// scope ends, if it is an object of the project or an array of them.
+    fn destroy_at_scope_end(&mut self, sym: SymbolId, ty: &str, declarator: AstNodeId) {
+        let object_ty = strip_array_levels(ty, self.ast, declarator);
+        let cls = strip_template_args(object_ty);
+        if !object_ty.ends_with('*')
+            && self.known_types.is_known_class(cls)
+            && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
             && let Some(scope) = self.raii_scopes.last_mut()
         {
-            scope.push((sym, norm_type.to_string()));
+            scope.push((sym, cls.to_string()));
         }
     }
 
@@ -1882,30 +1897,14 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                             src: rhs_rv,
                         },
                     );
-                    let object_ty = strip_array_levels(&final_ty, self.ast, lhs);
-                    let cls = strip_template_args(strip_ptr(object_ty));
-                    if !object_ty.ends_with('*')
-                        && self.known_types.is_known_class(cls)
-                        && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
-                        && let Some(scope) = self.raii_scopes.last_mut()
-                    {
-                        scope.push((sym, cls.to_string()));
-                    }
+                    self.destroy_at_scope_end(sym, &final_ty, lhs);
                 }
             } else if !is_fn_proto(self.ast, item)
                 && let Some(ident) = extract_declarator_ident(self.ast, item, false)
             {
                 let sym = self.resolver.define_local(self.cur_scope, ident, false);
                 self.var_types.insert(sym, decl_type.clone());
-                let object_ty = strip_array_levels(&decl_type, self.ast, item);
-                let cls = strip_template_args(strip_ptr(object_ty));
-                if !object_ty.ends_with('*')
-                    && self.known_types.is_known_class(cls)
-                    && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
-                    && let Some(scope) = self.raii_scopes.last_mut()
-                {
-                    scope.push((sym, cls.to_string()));
-                }
+                self.destroy_at_scope_end(sym, &decl_type, item);
             }
         }
     }

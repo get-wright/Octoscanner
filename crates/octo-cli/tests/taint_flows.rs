@@ -2567,6 +2567,53 @@ void pointers(void) { Pointed *g[2] = {}; g[0] = src(); }
     assert_eq!(out.findings(), lines("a.cpp", &[4, 5]));
 }
 
+/// Arrays of a class, and of the library types whose construction is followed, keep the taint of
+/// their initializer when they are passed on, however the parameter is written.
+#[test]
+fn an_initialized_cpp_array_of_objects_reaches_every_kind_of_array_parameter() {
+    let kinds = [
+        (
+            "struct Item { char *name; int n; };\n",
+            "Item",
+            "{ { src(), 1 }, { 0, 2 } }",
+            "[0].name",
+        ),
+        (
+            "struct Made { char *name; Made(char *s) : name(s) {} };\n",
+            "Made",
+            "{ src(), 0 }",
+            "[0].name",
+        ),
+        ("", "std::string", "{ src(), \"b\" }", "[0]"),
+    ];
+    let parameters = [
+        "T *a",
+        "T a[]",
+        "T a[2]",
+        "const T a[]",
+        "const T *a",
+        "T (&a)[2]",
+    ];
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    for (class, ty, tainted, element) in kinds {
+        for parameter in parameters {
+            let parameter = parameter.replace('T', ty);
+            let clean = tainted.replace("src()", "0");
+            for init in [format!("= {tainted}"), tainted.to_string()] {
+                let code = format!(
+                    "{class}void show({parameter}, int n) {{ sink(a{element}); }}\n\
+                     void quiet({parameter}, int n) {{ sink(a{element}); }}\n\
+                     void f() {{ {ty} items[2] {init}; show(items, 2); }}\n\
+                     void g() {{ {ty} items[2] = {clean}; quiet(items, 2); }}\n"
+                );
+                let line = if class.is_empty() { 1 } else { 2 };
+                let found = scan(&rules, &[("a.cpp", &code)], &[]).findings();
+                assert_eq!(found, lines("a.cpp", &[line]), "{code}");
+            }
+        }
+    }
+}
+
 /// `= delete` and `= default` are not empty bodies: the call goes to another function, or to one
 /// that the compiler writes.
 #[test]
