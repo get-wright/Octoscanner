@@ -1468,6 +1468,37 @@ def main(t):
     assert_eq!(out.findings(), lines("a.py", &[2]));
 }
 
+/// The shortest trace is shown also when the solver finds it last: here only once it has been
+/// through the loop, after a longer one has already gone on to the sink.
+#[test]
+fn a_shorter_trace_found_later_reaches_the_code_after_a_loop() {
+    let code = "\
+def f(c):
+    y = src()
+    a = y
+    b = a
+    x = b
+    while c():
+        x = y
+    z = x
+    sink(z)
+";
+    let out = scan(
+        &taint_rule("python", &["src()"], &[], false),
+        &[("a.py", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.py", &[9]));
+    let mut steps: Vec<u64> = out.report["findings"][0]["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["start_line"].as_u64().unwrap())
+        .collect();
+    steps.dedup();
+    assert_eq!(steps, [2, 7, 8, 9]);
+}
+
 const NOT_CHECKED: &str = "Note: lost taint was not checked. Pass --report-lost-taint to report \
                            where tainted data leaves the analyzed code.";
 

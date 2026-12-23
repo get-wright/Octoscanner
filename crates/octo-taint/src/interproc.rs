@@ -293,7 +293,10 @@ impl SymTaintSet {
         widened
     }
 
-    /// Unions `other` into `self`. Returns `true` strictly when the abstract set grows.
+    /// Unions `other` into `self`. Returns `true` strictly when the abstract set grows or an
+    /// origin gets a better trace. The latter has to reach the blocks after this one, or the
+    /// trace shown would depend on the order they are visited in. It happens finitely often,
+    /// because a trace is only replaced by a shorter or, in a fixed order, an earlier one.
     fn union_from(&mut self, other: &Self, depth_exceeded: &mut bool) -> bool {
         if Arc::ptr_eq(&self.origins, &other.origins) && self.widened_params == other.widened_params
         {
@@ -325,6 +328,7 @@ impl SymTaintSet {
                 Some(existing) => {
                     if trace.is_better_than(existing) {
                         Arc::make_mut(&mut self.origins).insert(norm_origin, trace.clone());
+                        changed = true;
                     }
                 }
             }
@@ -3646,10 +3650,11 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.summary
                                 .internal_source_to_param_mutation
                                 .insert((mut_path.clone(), sid));
-                            self.local_td
-                                .internal_src_mut_traces
-                                .entry((mut_path.clone(), sid))
-                                .or_insert_with(|| trace.to_vec());
+                            upsert_shortest_trace(
+                                &mut self.local_td.internal_src_mut_traces,
+                                (mut_path.clone(), sid),
+                                trace.to_vec(),
+                            );
                         }
                     }
                 }
