@@ -1856,6 +1856,96 @@ fn a_named_root_comes_before_the_folder_of_the_file() {
     }
 }
 
+/// Python looks for the first part of a name alone. A package with an `__init__.py` comes before
+/// folders without one, whatever the order of the named roots, and holds all the rest.
+#[test]
+fn a_package_with_an_init_file_comes_before_a_plain_folder() {
+    let roots = ["--python-root", "r1", "--python-root", "r2"];
+    let (right, wrong) = ("def g(): return src()\n", "def g(): return 1\n");
+    for (files, module, roots, expected) in [
+        (
+            vec![
+                ("r1/p/m.py", wrong),
+                ("r2/p/m.py", right),
+                ("r2/p/__init__.py", ""),
+            ],
+            "p.m",
+            &roots[..],
+            true,
+        ),
+        (
+            vec![
+                ("r1/p/m.py", right),
+                ("r2/p/m.py", wrong),
+                ("r2/p/__init__.py", ""),
+            ],
+            "p.m",
+            &roots,
+            false,
+        ),
+        // It does not matter which folder below has an `__init__.py`.
+        (
+            vec![
+                ("r1/p/q/__init__.py", ""),
+                ("r1/p/q/m.py", wrong),
+                ("r2/p/__init__.py", ""),
+                ("r2/p/q/m.py", right),
+            ],
+            "p.q.m",
+            &roots,
+            true,
+        ),
+        // Folders without one share a name, and then the next part is looked for in the same way.
+        (
+            vec![
+                ("r1/p/q/m.py", wrong),
+                ("r2/p/q/__init__.py", ""),
+                ("r2/p/q/m.py", right),
+            ],
+            "p.q.m",
+            &roots,
+            true,
+        ),
+        // The package may add the other folder to itself.
+        (
+            vec![("r1/p/m.py", right), ("r2/p/__init__.py", "")],
+            "p.m",
+            &roots,
+            true,
+        ),
+        // Roots that are not named are perhaps not used together.
+        (
+            vec![
+                ("app/p/m.py", right),
+                ("b/p/__init__.py", ""),
+                ("b/p/m.py", wrong),
+                ("b/pyproject.toml", ""),
+                ("app/pyproject.toml", ""),
+            ],
+            "p.m",
+            &[],
+            true,
+        ),
+    ] {
+        let main = format!("from {module} import g\nsink(g())\n");
+        let expected: &[&str] = if expected { &["app/main.py:2"] } else { &[] };
+        let mut files = files;
+        files.push(("app/main.py", &main));
+        let report = scan(
+            &files,
+            &rule("python", taint("src()", "sink(...)", None)),
+            roots,
+        );
+        assert_eq!(places(&report), expected, "{files:#?}");
+        // A rule follows the name to the same module.
+        let from = |text: &str| text.replace("def g(): return src()", "from api import g");
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, from(t))).collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, &**t)).collect();
+        let report = scan(&files, &rule("python", pattern("api.g(...)")), roots);
+        assert_eq!(places(&report), expected, "{files:#?}");
+    }
+}
+
 #[test]
 fn a_package_without_an_init_file_passes_names_on() {
     let run = "from subprocess import run\n";
@@ -2210,6 +2300,104 @@ fn a_name_with_too_many_meanings_is_reported() {
     let mut files: Vec<(&str, &str)> = chain.iter().map(|(p, t)| (&**p, &**t)).collect();
     files.push(("main.py", "from c0 import f\nf(1)\n"));
     assert!(codes(&files).contains(&limit("main.py")));
+}
+
+/// In C++ one file can make every name mean very much.
+#[test]
+fn a_cpp_file_with_too_many_names_is_reported() {
+    let lines = |count: usize, line: &dyn Fn(usize) -> String| -> String {
+        (0..count).map(|at| line(at) + "\n").collect()
+    };
+    let using = lines(3000, &|at| format!("using namespace a{at};"));
+    let calls = lines(3000, &|at| format!("f{at}(1);"));
+    // A class with many members, each with its body outside, is just long.
+    let members = lines(2000, &|at| format!("void f{at}();"));
+    let bodies = lines(2000, &|at| format!("void K::f{at}() {{ g(1); }}"));
+    let source = format!("using lib::g;\nstruct K {{\n{members}}};\n{bodies}");
+    let report = scan(
+        &[("m.cc", &source)],
+        &rule("cpp", pattern("lib::g(...)")),
+        &[],
+    );
+    assert_eq!(places(&report).len(), 2000);
+    let bases = lines(4000, &|at| {
+        format!("struct B{} : B{at} {{ void x{at}(); }};", at + 1)
+    });
+    for source in [
+        format!("{using}void g() {{\n{calls}}}\n"),
+        format!("namespace {} {{ void f(); }}\n", vec!["a"; 5000].join("::")),
+        bases,
+    ] {
+        let files = [("m.cc", &*source)];
+        let report = scan(&files, &rule("cpp", pattern("lib::f(...)")), &[]);
+        let diagnostics = &report["completeness"]["diagnostics"];
+        let mut codes = diagnostics.as_array().unwrap().iter().map(|d| &d["code"]);
+        assert!(codes.any(|code| code == "IMPORTED_NAME_BUDGET_EXCEEDED"));
+    }
+}
+
+/// `del` takes a name from the module again, so an `import *` does not bring it.
+#[test]
+fn a_deleted_name_is_not_passed_on() {
+    let main = "from lib import f\nfrom helper import *\nf(1)\n";
+    for (helper, found) in [
+        ("def f(x): pass\ndel f\n", true),
+        ("for f in y: pass\ndel f\n", true),
+        ("import os\nf = g = os\ndel (f, g)\n", true),
+        // Whatever brought it.
+        ("from other import *\ndel f\n", true),
+        ("from other import *\ndel g\n", false),
+        ("from other import *\ndel f\nfrom other import *\n", false),
+        ("from other import *\nif x:\n    del f\n", false),
+        ("def f(x): pass\n", false),
+        ("def f(x): pass\ndel f\nf = 1\n", false),
+        ("f = {}\ndel f[1], f.a\n", false),
+        ("f = 1\nif x:\n    del f\n", false),
+        ("f = 1\ndef g():\n    del f\n", false),
+        (
+            "def f(x): pass\ndel f\ndef g():\n    global f\n    f = 1\n",
+            false,
+        ),
+    ] {
+        let other = ("other.py", "def f(x): pass\n");
+        let files = [("helper.py", helper), other, ("main.py", main)];
+        let expected: &[&str] = if found { &["main.py:3"] } else { &[] };
+        assert_places("python", pattern("lib.f(...)"), &files, expected);
+    }
+}
+
+/// However many modules take everything from each other, a scan ends and says what it left out.
+#[test]
+fn many_modules_that_import_everything_are_followed() {
+    let codes_and_places = |modules: Vec<(String, String)>| {
+        let mut files: Vec<(&str, &str)> = modules.iter().map(|(p, t)| (&**p, &**t)).collect();
+        files.push(("main.py", "from m0 import *\nf(1)\n"));
+        let report = scan(&files, &rule("python", pattern("lib.f(...)")), &[]);
+        let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+        let codes = diagnostics.iter().map(|d| d["code"].as_str().unwrap());
+        let exceeded = codes.filter(|code| *code == "IMPORTED_NAME_BUDGET_EXCEEDED");
+        (places(&report), exceeded.count() > 0)
+    };
+    let last = |at: usize| (format!("m{at}.py"), "from lib import f\n".to_string());
+    // One after the other.
+    for (length, found) in [(20, true), (6000, false)] {
+        let next = |at: usize| (format!("m{at}.py"), format!("from m{} import *\n", at + 1));
+        let modules = (0..length).map(next).chain([last(length)]).collect();
+        let (places, exceeded) = codes_and_places(modules);
+        assert_eq!(places, if found { &["main.py:2"][..] } else { &[] });
+        assert_eq!(exceeded, !found);
+    }
+    // One that takes everything from many, which share a base.
+    let all: String = (1..=50)
+        .map(|at| format!("from m{at} import *\n"))
+        .collect();
+    let part = |at: usize| (format!("m{at}.py"), "from m51 import *\n".to_string());
+    let modules = [("m0.py".to_string(), all)].into_iter();
+    let modules = modules.chain((1..=50).map(part)).chain([last(51)]);
+    assert_eq!(
+        codes_and_places(modules.collect()),
+        (vec!["main.py:2".to_string()], false)
+    );
 }
 
 /// Taint rules read a C++ file with its headers filled in.

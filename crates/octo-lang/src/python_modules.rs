@@ -6,6 +6,7 @@
 use crate::python_index::path_to_module_name;
 use octo_core::FileId;
 use rustc_hash::FxHashMap;
+use std::cmp::Reverse;
 
 /// A folder that Python code is imported from.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -150,7 +151,8 @@ impl PythonModules {
         self.places.get(&file)
     }
 
-    /// The module that `import name` in `file` means: one under a root the user named, else the
+    /// The module that `import name` in `file` means: one under a root the user named, where the
+    /// first part that is more than a plain folder decides between several, else the
     /// one next to `file` or under the nearest root around it, else one that a project elsewhere
     /// provides. `None` if there is none, or if several projects have one and nothing says which
     /// is meant.
@@ -167,6 +169,11 @@ impl PythonModules {
     fn found(&self, file: FileId, name: &str, likely: bool) -> Option<PythonModule> {
         let entries = self.by_name.get(name)?;
         let place = self.places.get(&file)?;
+        let mut packages = name.match_indices('.').map(|(dot, _)| &name[..dot]);
+        let in_package = |package| self.under(self.named_root(place, package)?, name);
+        if let Some(found) = packages.find_map(in_package) {
+            return Some(found);
+        }
         // A module or package anywhere comes before a plain folder.
         [true, false].into_iter().find_map(|has_file| {
             let entries = || entries.iter().filter(|e| e.file.is_some() == has_file);
@@ -193,6 +200,17 @@ impl PythonModules {
                 .or_else(|| only(RootKind::Project..=RootKind::Folder).filter(|_| likely))?;
             Some(self.module(name, entry))
         })
+    }
+
+    /// The root named by the user from which `package` comes, if it is more than a plain folder.
+    fn named_root(&self, place: &ModulePlace, package: &str) -> Option<usize> {
+        let entries = self.by_name.get(package)?.iter();
+        let named = entries.filter(|entry| {
+            entry.file.is_some() && self.roots[entry.root].kind == RootKind::Explicit
+        });
+        let roots = named.map(|entry| entry.root);
+        // The nearest one around the file, else the first.
+        roots.max_by_key(|&root| (self.nearness(place, root), Reverse(root)))
     }
 
     /// How close a root around a file is; `None` for a root elsewhere.
