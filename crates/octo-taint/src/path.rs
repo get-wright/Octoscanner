@@ -18,6 +18,18 @@ pub(crate) fn is_any_depth(off: &LvalOffset) -> bool {
     matches!(off, LvalOffset::Field(name) if name == ANY_DEPTH_FIELD)
 }
 
+/// The step from a function to what calling it returns. No supported language allows this as a
+/// field name either.
+pub(crate) const RESULT_FIELD: &str = "()";
+
+pub(crate) fn result() -> LvalOffset {
+    LvalOffset::Field(RESULT_FIELD.to_string())
+}
+
+pub(crate) fn is_result(field: &str) -> bool {
+    field == RESULT_FIELD
+}
+
 pub(crate) fn has_repeat(path: &[LvalOffset]) -> bool {
     path.iter().any(|o| matches!(o, LvalOffset::Repeat(_)))
 }

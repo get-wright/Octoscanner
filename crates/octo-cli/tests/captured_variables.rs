@@ -647,3 +647,41 @@ fn a_captured_parameter_that_is_replaced_does_not_change_the_argument() {
         check(language, code);
     }
 }
+
+#[test]
+fn a_function_is_not_tainted_by_what_it_returns() {
+    for body in [
+        "s := &S{a: \"k\", get: func() string { return src() }}\nsink(s.a)",
+        "s.get = func() string { return src() }\nsink(s.a)",
+        "sink(\"q\", func() string { return src() })",
+        "m := map[string]any{\"a\": func() string { return src() }}\nsink(m[\"a\"])",
+        // Whoever calls it gets the result, however the function got there.
+        "g := func() string { return src() }\nh := g\nsink(g) \nsink(h()) // reached",
+        "s := &S{a: \"k\", get: func() string { return src() }}\nsink(s.get()) // reached",
+        "s.get = func() string { return src() }\nsink(s.get()) // reached",
+        "s.get = func() string { return src() }\ng := s.get\nsink(g()) // reached",
+        "m := map[string]func() string{}\nm[\"a\"] = func() string { return src() }\nsink(m[\"a\"]()) // reached",
+        "make := func() func() string { return func() string { return src() } }\ng := make()\nsink(g) \nsink(g()) // reached\nsink(make()()) // reached",
+        "l := []t{{\"a\", func() string { return src() }}}\nfor _, e := range l {\nsink(e.name)\nsink(e.get()) // reached\n}",
+        // An unknown function may call it and return the result.
+        "sink(expand(\"k\", func(s string) string { return src() })) // reached",
+        "p := &pool{new: func() any { return src() }}\nsink(p.next()) // reached",
+        "sink(expand(\"k\", func(s string) string { return clean(src()) }))",
+    ] {
+        check_go(body);
+    }
+    // A function of the project calls it, stores it, or passes it on.
+    check(
+        "go",
+        "package m\nfunc run(g func() string) string { return g() }\n\
+         func keep(s *S, g func() string) { s.get = g }\n\
+         func use(g func() string) { sink(g) }\n\
+         func call(g func() string) { sink(g()) } // reached\n\
+         func f(s *S) {\n\tg := func() string { return src() }\n\tsink(run(g)) // reached\n\
+         \tkeep(s, g)\n\tsink(s.a)\n\tsink(s.get()) // reached\n\
+         \tuse(g)\n\tcall(g)\n}\n",
+    );
+    check_python("o = {'a': 'k', 'get': lambda: src()}\nsink(o['a'])\nsink('q', lambda: src())");
+    check_python("g = lambda: src()\nsink(g)\nsink(g())  # reached\nsink(apply(g))  # reached");
+    check_cpp("auto g = []{ return src(); };\nsink(g);\nsink(g()); // reached");
+}

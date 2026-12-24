@@ -1231,8 +1231,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         if kids.is_empty() {
             return;
         }
-        let fn_node = kids[0];
-        let (callee, receiver) = self.lower_callee(fn_node);
+        let (callee, receiver) = self.lower_callee(&kids);
 
         // Eagerly evaluate receiver (if any) and every argument RIGHT HERE at the `defer` site,
         // keeping the original expression's `origin_ast` / `origin` on the temp `Rval` so
@@ -1240,9 +1239,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let captured_recv = receiver.map(|rv| self.capture_defer_arg(rv));
         let mut captured_args = Vec::with_capacity(kids.len() - 1);
         for &arg_node in &kids[1..] {
-            if self.ast.node(arg_node).kind == AstNodeKind::Container
-                && self.ast.node(arg_node).detail == AstNodeDetail::Container(ContainerKind::Other)
-            {
+            if self.is_type_args(arg_node) {
                 // Skip generic type argument list `[T]`.
                 continue;
             }
@@ -1762,12 +1759,28 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
-    fn lower_callee(&mut self, fn_node: AstNodeId) -> (CallTarget, Option<Rval>) {
+    /// Whether `node` is the `[T]` of a generic function, or the `[i]` of an element.
+    fn is_type_args(&self, node: AstNodeId) -> bool {
+        self.ast.node(node).detail == AstNodeDetail::Container(ContainerKind::Other)
+    }
+
+    /// Lowers what is called by a call with children `kids`.
+    fn lower_callee(&mut self, kids: &[AstNodeId]) -> (CallTarget, Option<Rval>) {
+        let fn_node = kids[0];
         let node = self.ast.node(fn_node);
         let origin = self.ast.origin_span(fn_node);
         match node.kind {
             AstNodeKind::Identifier => {
-                self.resolver.resolve_read(fn_node);
+                let var = self.resolver.resolve_read(fn_node);
+                if let Some((symbol, false)) = var
+                    && kids.get(1).is_some_and(|&node| self.is_type_args(node))
+                {
+                    // `m[i]()` parses as a call of a generic function, which no variable is.
+                    let mut element = Lval::local(symbol, Some(fn_node), origin);
+                    element.offsets.push(LvalOffset::DynamicIndex);
+                    let element = Rval::new(Some(fn_node), origin, RvalKind::Var(element));
+                    return (CallTarget::Dynamic(Box::new(element)), None);
+                }
                 let callee = CallTarget::Direct {
                     name: self.ast.node_text(fn_node).to_string(),
                     origin_ast: Some(fn_node),
@@ -1962,14 +1975,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 if kids.is_empty() {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
-                let (callee, receiver) = self.lower_callee(kids[0]);
+                let (callee, receiver) = self.lower_callee(&kids);
                 let mut args = Vec::with_capacity(kids.len() - 1);
                 for &arg_node in &kids[1..] {
                     // Skip generic type argument list `[T]`.
-                    if self.ast.node(arg_node).kind == AstNodeKind::Container
-                        && self.ast.node(arg_node).detail
-                            == AstNodeDetail::Container(ContainerKind::Other)
-                    {
+                    if self.is_type_args(arg_node) {
                         continue;
                     }
                     args.push(self.lower_expr(arg_node, false));

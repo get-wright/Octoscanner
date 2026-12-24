@@ -15,8 +15,8 @@ use crate::inner::{InnerRuns, State, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
-    any_depth, covers, fold_repeats, has_repeat, is_any_depth, join_walks, push_step, walks_cycle,
-    widen,
+    RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth, is_result, join_walks,
+    push_step, result, walks_cycle, widen,
 };
 use crate::solver::{TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
@@ -588,7 +588,7 @@ impl SymShape {
             return false;
         }
         *depth_exceeded = true;
-        let flat = self.flatten_all(depth_exceeded);
+        let flat = self.flatten_with_results(depth_exceeded);
         *self = Self::collapsed_from_set(flat);
         true
     }
@@ -609,13 +609,22 @@ impl SymShape {
         }
     }
 
+    /// The taint of the value and everything in it, but not of what a function in it returns when
+    /// it is called: whoever uses the function without calling it does not get that.
     fn flatten_all(&self, depth_exceeded: &mut bool) -> SymTaintSet {
         let mut out = SymTaintSet::empty();
-        self.collect_all(&mut out, depth_exceeded);
+        self.collect(&mut out, false, depth_exceeded);
         out
     }
 
-    fn collect_all(&self, out: &mut SymTaintSet, depth_exceeded: &mut bool) {
+    /// As [`Self::flatten_all`], with the results: for where the paths are no longer told apart.
+    fn flatten_with_results(&self, depth_exceeded: &mut bool) -> SymTaintSet {
+        let mut out = SymTaintSet::empty();
+        self.collect(&mut out, true, depth_exceeded);
+        out
+    }
+
+    fn collect(&self, out: &mut SymTaintSet, with_results: bool, depth_exceeded: &mut bool) {
         if let Self::Obj {
             own,
             fields,
@@ -624,13 +633,54 @@ impl SymShape {
         } = self
         {
             out.union_from(own, depth_exceeded);
-            for f in fields.values() {
-                f.collect_all(out, depth_exceeded);
+            for (name, field) in fields {
+                if with_results || !is_result(name) {
+                    field.collect(out, with_results, depth_exceeded);
+                }
             }
             if let Some(d) = dynamic_index {
-                d.collect_all(out, depth_exceeded);
+                d.collect(out, with_results, depth_exceeded);
             }
         }
+    }
+
+    /// The function that returns `value`.
+    fn function(value: Self) -> Self {
+        if value.is_empty() {
+            return Self::Bot;
+        }
+        let mut shape = Self::Bot;
+        if let Self::Obj { fields, .. } = shape.ensure_obj() {
+            fields.insert(RESULT_FIELD.to_string(), value);
+        }
+        shape
+    }
+
+    /// Adds what the functions in this value may return to unknown code that has it.
+    fn collect_results(&self, out: &mut SymTaintSet, depth_exceeded: &mut bool) {
+        if let Self::Obj {
+            fields,
+            dynamic_index,
+            ..
+        } = self
+        {
+            for (name, field) in fields {
+                if is_result(name) {
+                    field.collect(out, true, depth_exceeded);
+                } else {
+                    field.collect_results(out, depth_exceeded);
+                }
+            }
+            if let Some(d) = dynamic_index {
+                d.collect_results(out, depth_exceeded);
+            }
+        }
+    }
+
+    fn results(&self, depth_exceeded: &mut bool) -> Self {
+        let mut out = SymTaintSet::empty();
+        self.collect_results(&mut out, depth_exceeded);
+        Self::from_set(out)
     }
 
     fn read_shape(
@@ -644,7 +694,7 @@ impl SymShape {
             (_, None) => self.clone(),
             // Any depth below this value: all of its taint, and any path of a parameter in it.
             (_, Some((head, _))) if is_any_depth(head) => {
-                let all = self.flatten_all(depth_exceeded);
+                let all = self.flatten_with_results(depth_exceeded);
                 Self::from_set(all.project_offset(head, max_depth, depth_exceeded))
             }
             (
@@ -660,65 +710,63 @@ impl SymShape {
             }
             (
                 Self::Obj {
-                    own,
                     fields,
                     dynamic_index,
                     clean_fields,
                     collapsed: false,
+                    ..
                 },
                 Some((head, tail)),
             ) => match head {
                 LvalOffset::Field(name) => {
-                    if let Some(fshape) = fields.get(name) {
+                    if let Some(fshape) = fields.get(name)
+                        && !is_result(name)
+                    {
                         fshape.read_shape(tail, max_depth, depth_exceeded)
                     } else if clean_fields.contains(name) {
                         Self::Bot
-                    } else if own
-                        .origins
-                        .keys()
-                        .any(|o| matches!(o, SymOrigin::Param { .. }))
-                    {
+                    } else {
                         // Reading a field off a symbolic parameter creates a field-specific symbolic path
                         // while preserving concrete `Source` taint on `own`.
-                        let projected = own.project_offset(head, max_depth, depth_exceeded);
-                        Self::from_set(projected).read_shape(tail, max_depth, depth_exceeded)
-                    } else {
-                        Self::from_set(own.clone())
+                        let inherited = self.element(head, max_depth, depth_exceeded);
+                        inherited.read_shape(tail, max_depth, depth_exceeded)
                     }
                 }
-                LvalOffset::DynamicIndex => match dynamic_index {
-                    Some(ds) => {
-                        let mut s = ds.read_shape(tail, max_depth, depth_exceeded);
-                        if !own.is_empty() {
-                            let proj = if own
-                                .origins
-                                .keys()
-                                .any(|o| matches!(o, SymOrigin::Param { .. }))
-                            {
-                                own.project_offset(head, max_depth, depth_exceeded)
-                            } else {
-                                own.clone()
-                            };
-                            s.join(&Self::from_set(proj), max_depth, depth_exceeded);
-                        }
-                        s
+                LvalOffset::DynamicIndex => {
+                    let inherited = self.element(head, max_depth, depth_exceeded);
+                    let mut read = inherited.read_shape(tail, max_depth, depth_exceeded);
+                    if let Some(ds) = dynamic_index {
+                        let element = ds.read_shape(tail, max_depth, depth_exceeded);
+                        read.join(&element, max_depth, depth_exceeded);
                     }
-                    None => {
-                        let proj = if own
-                            .origins
-                            .keys()
-                            .any(|o| matches!(o, SymOrigin::Param { .. }))
-                        {
-                            own.project_offset(head, max_depth, depth_exceeded)
-                        } else {
-                            own.clone()
-                        };
-                        Self::from_set(proj).read_shape(tail, max_depth, depth_exceeded)
-                    }
-                },
+                    read
+                }
                 LvalOffset::Repeat(_) => unreachable!("read by `read_repeated`"),
             },
         }
+    }
+
+    /// What reading `step` gives if nothing was stored there: what holds for the value as a whole.
+    /// That a composite value has a function in it holds for each part.
+    fn element(&self, step: &LvalOffset, max_depth: usize, depth_exceeded: &mut bool) -> Self {
+        let Self::Obj { own, fields, .. } = self else {
+            return Self::Bot;
+        };
+        let is_param = |origin: &SymOrigin| matches!(origin, SymOrigin::Param { .. });
+        let mut element = Self::from_set(if own.origins.keys().any(is_param) {
+            own.project_offset(step, max_depth, depth_exceeded)
+        } else {
+            own.clone()
+        });
+        if let Some(returned) = fields.get(RESULT_FIELD) {
+            if matches!(step, LvalOffset::Field(name) if is_result(name)) {
+                element.join(returned, max_depth, depth_exceeded);
+            } else {
+                let function = Self::function(returned.clone());
+                element.join(&function, max_depth, depth_exceeded);
+            }
+        }
+        element
     }
 
     /// Reads `tail` one or more `repeat` steps down.
@@ -838,14 +886,14 @@ impl SymShape {
                     for v in fields.values() {
                         if !v.is_empty() {
                             had_nested = true;
-                            v.collect_all(&mut folded, depth_exceeded);
+                            v.collect(&mut folded, true, depth_exceeded);
                         }
                     }
                     if let Some(d) = dynamic_index
                         && !d.is_empty()
                     {
                         had_nested = true;
-                        d.collect_all(&mut folded, depth_exceeded);
+                        d.collect(&mut folded, true, depth_exceeded);
                     }
                     if had_nested {
                         *depth_exceeded = true;
@@ -902,7 +950,7 @@ impl SymShape {
                 ..
             }
         ) {
-            let flat = val.flatten_all(depth_exceeded);
+            let flat = val.flatten_with_results(depth_exceeded);
             if !flat.is_empty()
                 && let Self::Obj { own, .. } = self
             {
@@ -912,7 +960,7 @@ impl SymShape {
         }
         if max_depth == 0 {
             *depth_exceeded = true;
-            let flat = val.flatten_all(depth_exceeded);
+            let flat = val.flatten_with_results(depth_exceeded);
             if !flat.is_empty()
                 && let Self::Obj { own, .. } = self.ensure_obj()
             {
@@ -956,8 +1004,12 @@ impl SymShape {
         self.collapse_if_oversized(depth_exceeded);
     }
 
-    fn taint_container(&mut self, val: &SymTaintSet, max_depth: usize, depth_exceeded: &mut bool) {
-        if val.is_empty() {
+    /// Adds what is in `val` to the elements.
+    fn taint_container(&mut self, val: &Self, max_depth: usize, depth_exceeded: &mut bool) {
+        let mut element = Self::from_set(val.flatten_all(depth_exceeded));
+        let results = val.results(depth_exceeded);
+        element.join(&Self::function(results), max_depth, depth_exceeded);
+        if element.is_empty() {
             return;
         }
         if let Self::Obj {
@@ -966,7 +1018,10 @@ impl SymShape {
             ..
         } = self
         {
-            own.union_from(val, depth_exceeded);
+            own.union_from(
+                &element.flatten_with_results(depth_exceeded),
+                depth_exceeded,
+            );
             return;
         }
         let Self::Obj { dynamic_index, .. } = self.ensure_obj() else {
@@ -975,9 +1030,9 @@ impl SymShape {
         let slot = dynamic_index.get_or_insert_with(|| Box::new(Self::bot()));
         if max_depth == 0 {
             *depth_exceeded = true;
-            slot.join(&Self::from_set(val.clone()), 0, depth_exceeded);
+            slot.join(&element, 0, depth_exceeded);
         } else {
-            slot.join(&Self::from_set(val.clone()), max_depth - 1, depth_exceeded);
+            slot.join(&element, max_depth - 1, depth_exceeded);
         }
         self.collapse_if_oversized(depth_exceeded);
     }
@@ -1049,7 +1104,7 @@ impl SymShape {
             if !other.is_empty() {
                 *depth_exceeded = true;
             }
-            let flat = other.flatten_all(depth_exceeded);
+            let flat = other.flatten_with_results(depth_exceeded);
             if flat.is_empty() {
                 return Change::None;
             }
@@ -1085,12 +1140,12 @@ impl SymShape {
             ..
         } = self
         {
-            let flat = other.flatten_all(depth_exceeded);
+            let flat = other.flatten_with_results(depth_exceeded);
             return own.union_from(&flat, depth_exceeded);
         }
         if *o_collapsed {
-            let mut flat = self.flatten_all(depth_exceeded);
-            flat.union_from(&other.flatten_all(depth_exceeded), depth_exceeded);
+            let mut flat = self.flatten_with_results(depth_exceeded);
+            flat.union_from(&other.flatten_with_results(depth_exceeded), depth_exceeded);
             *self = Self::collapsed_from_set(flat);
             return Change::Taint;
         }
@@ -1171,10 +1226,10 @@ impl SymShape {
         if max_depth == 0 {
             let mut folded = SymTaintSet::empty();
             for v in fields.values() {
-                v.collect_all(&mut folded, depth_exceeded);
+                v.collect(&mut folded, true, depth_exceeded);
             }
             if let Some(d) = dynamic_index {
-                d.collect_all(&mut folded, depth_exceeded);
+                d.collect(&mut folded, true, depth_exceeded);
             }
             if !folded.is_empty() {
                 *depth_exceeded = true;
@@ -4658,6 +4713,9 @@ impl<'a> InterprocTransferCtx<'a> {
                             joined_ret.join(&target_ret, self.max_shape_depth, self.depth_exceeded);
                         }
 
+                        if matches!(callee, CallTarget::Inner { .. }) {
+                            joined_ret = SymShape::function(joined_ret);
+                        }
                         if site_meta.resolution.may_be_external() {
                             guessed_ret = Some(joined_ret);
                         } else {
@@ -4691,12 +4749,11 @@ impl<'a> InterprocTransferCtx<'a> {
                 };
 
                 if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call)) {
-                    let flat_args = arg_shape.flatten_all(self.depth_exceeded);
-                    if !flat_args.is_empty() {
+                    if !arg_shape.is_empty() {
                         let entry = env.entry(recv_lval.base).or_insert_with(SymShape::bot);
                         if recv_lval.offsets.is_empty() {
                             entry.taint_container(
-                                &flat_args,
+                                &arg_shape,
                                 self.max_shape_depth,
                                 self.depth_exceeded,
                             );
@@ -4707,7 +4764,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 self.depth_exceeded,
                             );
                             sub.taint_container(
-                                &flat_args,
+                                &arg_shape,
                                 self.max_shape_depth,
                                 self.depth_exceeded,
                             );
@@ -4738,15 +4795,21 @@ impl<'a> InterprocTransferCtx<'a> {
                     if let Some(rs) = recv_shape {
                         out.join(&rs, self.max_shape_depth, self.depth_exceeded);
                     }
-                    if let CallTarget::Dynamic(rv) = callee {
-                        let ds = self.eval_rval(rv, env);
-                        out.join(&ds, self.max_shape_depth, self.depth_exceeded);
-                    }
-                    if let Some(&var) = self.cfg.nesting.called.get(&instr.id)
-                        && let Some(function) = env.get(&VarBase::Local(var))
-                    {
-                        out.join(function, self.max_shape_depth, self.depth_exceeded);
-                    }
+                    // It may call every function it gets, and return what that returns.
+                    let results = out.results(self.depth_exceeded);
+                    out.join(&results, self.max_shape_depth, self.depth_exceeded);
+                    let function = match (callee, self.cfg.nesting.called.get(&instr.id)) {
+                        (CallTarget::Dynamic(rv), _) => {
+                            let function = self.eval_rval(rv, env);
+                            out.join(&function, self.max_shape_depth, self.depth_exceeded);
+                            function
+                        }
+                        (_, Some(&var)) => env.value(VarBase::Local(var)),
+                        _ => SymShape::bot(),
+                    };
+                    let returned =
+                        function.read_shape(&[result()], self.max_shape_depth, self.depth_exceeded);
+                    out.join(&returned, self.max_shape_depth, self.depth_exceeded);
                     out
                 };
                 if let Some(guessed) = guessed_ret {
