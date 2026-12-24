@@ -65,7 +65,7 @@ Some names cannot be understood from one file:
 3. the nearest project around the file: a folder with a `pyproject.toml` or `setup.py`, its `src`, or the scanned folder;
 4. a project elsewhere, if only one has such a module.
 
-Of several folders given with `--python-root`, the first part of `pkg.utils` decides: a package with an `__init__.py` comes before folders without one. Folders that are only found are perhaps not used together, so there the nearest one with `pkg.utils` counts.
+Of several folders given with `--python-root`, the first part of `pkg.utils` decides: a package with an `__init__.py` comes before folders without one. Folders that the scanner finds on its own, without `--python-root`, are perhaps not used together, so there the nearest one with `pkg.utils` counts.
 
 If none of these settles it, the module is unknown and the name keeps the meaning that the import statement writes. So a `tools/json.py` does not change what `import json` means in another folder. The call graph of the taint analysis uses the same lookup, and the table tells it when a variable hides an import: after `from m import g`, a call of the parameter `g` does not run `m.g`. For C++ it takes the full names from the table: a function that a `using` or a namespace alias brings goes by all of them, and the arguments of the call choose among the functions with these names, as for any overload. As a last step it also follows a call into a folder that no project declares, if that folder alone has the module. In Go, the `go.mod` around the importing file comes first, with its own `replace` lines. C and C++ headers that were not found were already treated this way: every file that may be meant counts.
 

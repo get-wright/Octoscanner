@@ -1452,8 +1452,9 @@ impl<'a> Resolver<'a> {
                 }
                 _ => None,
             });
+            let is_only = lists == 1 && !gone.contains_key("__all__");
             exports.all = match listed {
-                Some(names) if lists == 1 && !ast.text.contains("__all__.") => {
+                Some(names) if is_only && !ast.text.contains("__all__.") => {
                     DunderAll::Listed(names)
                 }
                 _ => DunderAll::Unknown,
