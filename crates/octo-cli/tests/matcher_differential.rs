@@ -2824,6 +2824,24 @@ fn names_match_through_imports_in_both_matchers() {
             ("func $F($C http.Client, ...) { ... }", &[4]),
         ],
     );
+    let cpp = "using namespace std;\nusing one::two::f;\nnamespace fs = std::filesystem;\n\
+               int g(string s) {\n  f(1);\n  fs::remove(s);\n  getenv(s);\n  vector<int> v;\n  \
+               make_unique<fs::path>(s);\n  new fs::path(s);\n}\n";
+    assert_each(
+        LanguageId::Cpp,
+        cpp,
+        &[
+            ("one::two::f(...)", &[5]),
+            ("$X::two::f(...)", &[5]),
+            ("std::filesystem::remove(...)", &[6]),
+            ("std::filesystem::$F(...)", &[6]),
+            ("std::getenv(...)", &[7]),
+            ("std::vector<$T> $V;", &[8]),
+            ("std::make_unique<$T>(...)", &[9]),
+            ("new std::filesystem::path(...)", &[10]),
+            ("int $F(std::string $S) { ... }", &[4]),
+        ],
+    );
 }
 
 /// Where the engine knowingly differs from Semgrep. Each list is what this engine reports; the

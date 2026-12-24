@@ -1,6 +1,7 @@
 //! What the names in a file mean according to its imports, first from the file alone and then
 //! with what the project's other files say about the modules it imports.
 
+use crate::cpp_names;
 use crate::go_index::{GoWorkspaceMetadata, ImportResolveResult, resolve_import_to_dir};
 use crate::go_names::{self, GoImports};
 use crate::python_index::{PythonIndexConfig, map_modules, relative_module, resolve_python_roots};
@@ -47,7 +48,8 @@ pub fn resolve_names(ast: &mut NormalizedAst, known: &KnownNames) -> Option<Impo
             let (names, imports) = go_names::resolve(ast, known);
             (names, Some(ImportFacts::Go(imports)))
         }
-        LanguageId::C | LanguageId::Cpp => (ImportedNames::default(), None),
+        LanguageId::Cpp => (cpp_names::resolve(ast), None),
+        LanguageId::C => (ImportedNames::default(), None),
     };
     ast.names = names;
     facts

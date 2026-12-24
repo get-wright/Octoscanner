@@ -1006,3 +1006,127 @@ fn watch_follows_go_package_names() {
         &["a.go:6"],
     );
 }
+
+/// Asserts the lines of a C++ file on which a pattern matches.
+fn assert_cpp(text: &str, source: &str, expected: &[u64]) {
+    assert_lines("cpp", pattern(text), source, expected);
+}
+
+#[test]
+fn a_cpp_name_is_found_through_using_and_aliases() {
+    for (text, header, uses) in [
+        ("std::getenv(...)", "using namespace std;", "getenv(\"x\");"),
+        ("std::getenv(...)", "using std::getenv;", "getenv(\"x\");"),
+        (
+            "std::getenv(...)",
+            "using std::string, std::getenv;",
+            "getenv(\"x\");",
+        ),
+        (
+            "std::filesystem::remove(...)",
+            "namespace fs = std::filesystem;",
+            "fs::remove(p);",
+        ),
+        (
+            "std::filesystem::remove(...)",
+            "using namespace std;",
+            "filesystem::remove(p);",
+        ),
+        ("a::b::f(...)", "namespace x = a; using x::b::f;", "f(1);"),
+        // Through a namespace that only passes the name on.
+        (
+            "std::getenv(...)",
+            "namespace n { using std::getenv; }",
+            "n::getenv(1);",
+        ),
+        (
+            "app::run(...)",
+            "namespace app { void run(int); }",
+            "using namespace app; run(1);",
+        ),
+        // Types.
+        ("std::string $X;", "using namespace std;", "string s;"),
+        ("std::string $X;", "using std::string;", "const string s;"),
+        (
+            "std::vector<$T> $X;",
+            "using namespace std;",
+            "vector<int> v;",
+        ),
+        (
+            "std::make_unique<$T>(...)",
+            "using namespace std;",
+            "make_unique<int>(1);",
+        ),
+        (
+            "new std::string(...)",
+            "using namespace std;",
+            "new string(\"x\");",
+        ),
+        (
+            "throw std::runtime_error(...);",
+            "using namespace std;",
+            "throw runtime_error(\"x\");",
+        ),
+        ("std::cin >> $X", "using namespace std;", "cin >> x;"),
+        ("$X::getenv(...)", "using std::getenv;", "getenv(1);"),
+        ("std::$F(...)", "using std::getenv;", "getenv(1);"),
+    ] {
+        assert_cpp(
+            text,
+            &format!("{header}\nvoid f() {{\n  {uses}\n}}\n"),
+            &[3],
+        );
+    }
+    let clean = taint("src()", "sink(...)", Some("app::clean(...)"));
+    let source = "using app::clean;\nvoid f() {\n  sink(clean(src()));\n  sink(src());\n}\n";
+    assert_lines("cpp", clean, source, &[4]);
+}
+
+#[test]
+fn a_cpp_name_declared_nearer_is_not_the_library_s() {
+    for (body, lines) in [
+        ("char *getenv(int);\nvoid f() { getenv(1); }", &[][..]),
+        ("void f(int getenv) { getenv(1); }", &[]),
+        ("void f() {\n  auto getenv = g();\n  getenv(1);\n}", &[]),
+        (
+            "void f() {\n  { int getenv; getenv(1); }\n  getenv(1);\n}",
+            &[4],
+        ),
+        (
+            "void f() {\n  for (auto getenv : g) getenv(1);\n  getenv(1);\n}",
+            &[4],
+        ),
+        (
+            "void f() {\n  if (auto getenv = g()) { getenv(1); }\n  getenv(1);\n}",
+            &[4],
+        ),
+        (
+            "void f() {\n  auto l = [](int getenv) { getenv(1); };\n  getenv(1);\n}",
+            &[4],
+        ),
+        ("void f() {\n  this->getenv(1);\n  x.getenv(1);\n}", &[]),
+        // A member, used before it is declared and outside the class.
+        (
+            "struct S {\n  void k() { getenv(1); }\n  int getenv(int);\n};",
+            &[],
+        ),
+        (
+            "struct S { int getenv(int); void k(); };\nvoid S::k() { getenv(1); }\nvoid k() { getenv(1); }",
+            &[4],
+        ),
+        (
+            "namespace n { int getenv(int); void f() { getenv(1); } }\nvoid f() { getenv(1); }",
+            &[3],
+        ),
+    ] {
+        assert_cpp(
+            "std::getenv(...)",
+            &format!("using namespace std;\n{body}\n"),
+            lines,
+        );
+    }
+    // `using` ends with its block, and a guess is not enough for a metavariable.
+    let source = "void f() {\n  using namespace std;\n  getenv(1);\n}\nvoid g() { getenv(1); }\n";
+    assert_cpp("std::getenv(...)", source, &[3]);
+    assert_cpp("std::$F(...)", source, &[]);
+}

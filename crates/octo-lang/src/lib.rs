@@ -12,6 +12,7 @@ mod chain;
 mod cpp_cfg;
 mod cpp_index;
 mod cpp_lower;
+mod cpp_names;
 mod cpp_pattern;
 mod go_cfg;
 mod go_index;
@@ -134,7 +135,10 @@ fn preprocess_and_lower_c_like(
     }
     match lang {
         LanguageId::Cpp => {
-            cpp_lower::preprocess_and_lower_cpp(file_id, file_path, &text, preproc, limits)
+            let mut lowered =
+                cpp_lower::preprocess_and_lower_cpp(file_id, file_path, &text, preproc, limits);
+            resolve_names(&mut lowered.ast, &KnownNames::default());
+            lowered
         }
         _ => c_lower::preprocess_and_lower_c(file_id, file_path, &text, preproc, limits),
     }

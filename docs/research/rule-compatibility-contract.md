@@ -155,7 +155,7 @@ All languages:
 
 - `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, and one `focus-metavariable`.
 - Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
-- Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator and for every import form of Python and Go. A metavariable for the module, as in `$X.run(...)`, binds the module's name. See [Matching library names through imports](import-name-matching.md).
+- Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator and for every import form of Python, Go and C++. A metavariable for the module, as in `$X.run(...)`, binds the module's name. See [Matching library names through imports](import-name-matching.md).
 - A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.
 
 Python:
@@ -195,7 +195,7 @@ C and C++:
 ### Known limits
 
 - A plain `def` rule also matches `async def`.
-- Names are not followed through variables (`h = subprocess.run; h(x)`), and C++ `using` is not resolved. A name from an `import *` of an unknown module matches only a rule that writes it out.
+- Names are not followed through variables (`h = subprocess.run; h(x)`), C++ `typedef` and `using T = ...`, or C++ template arguments. A name from an `import *` of an unknown module matches only a rule that writes it out.
 - `from a import c` does not match `from a.b import c`, and `a.x = $V` does not match `x = v` after `from a import x`; Semgrep reports both.
 - Constants are not propagated.
 - A `with` rule with two items does not match two nested `with` statements.
