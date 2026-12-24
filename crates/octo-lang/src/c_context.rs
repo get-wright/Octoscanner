@@ -137,6 +137,9 @@ impl Writer<'_> {
     /// Where a macro in the next statement or value names one of several variables, writes that part
     /// once for each of them, so that a call can write to them and `s.NAME` is found.
     fn copy_for_variables(&mut self) {
+        if self.has_names {
+            self.move_start_out_of_loop();
+        }
         let Some((len, is_statement)) = self.next_part() else {
             return;
         };
@@ -168,6 +171,34 @@ impl Writer<'_> {
         } else {
             as_value(copies, origin)
         });
+    }
+
+    /// Writes `for (NAME = x; ...)` as `NAME = x; for (; ...)`, whose first part is a statement like any
+    /// other. Not after `if (...)`, where only one statement can stand.
+    fn move_start_out_of_loop(&mut self) {
+        let is_block_start =
+            self.statement.tokens.is_empty() && self.statement.scope == Some(BraceKind::Code);
+        let is_loop = self.rest.iter().take(2).map(|t| &t.text).eq(["for", "("]);
+        if !is_block_start || !is_loop {
+            return;
+        }
+        let tokens = self.rest.make_contiguous();
+        let mut depth = 0i32;
+        let end = tokens[2..].iter().position(|t| {
+            depth += t.nesting();
+            depth == 0 && t.text == ";"
+        });
+        let Some(end) = end.map(|len| len + 2) else {
+            return;
+        };
+        let start = &tokens[2..end];
+        if start.iter().any(|t| t.kind == TokKind::AltOpen) && is_whole_statement(start) {
+            let head = [&tokens[2..=end], &tokens[..2]].concat();
+            let semicolon = tokens[end].clone();
+            self.rest.drain(..=end);
+            self.rest.push_front(semicolon);
+            self.put(head);
+        }
     }
 
     /// How long the next statement with its `;` is, or the value after `=`, in `if (...)` or in a list,

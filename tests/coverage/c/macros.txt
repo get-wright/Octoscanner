@@ -447,6 +447,34 @@ int main(int argc, char **v) {
     sink(d);
 }
 
+=== macro-name-written-in-loop-head
+#ifndef FOO
+#define NAME first
+#else
+#define NAME second
+#endif
+int main(int argc, char **v) {
+    char *first = "x", *second = "x", *third = "x";
+    int i;
+    for (NAME = src(), i = 0; i < 2; i++) sink(third);
+    sink(first); //~ report
+    first = "x";
+    switch (argc) {
+    default: for (NAME = src(); i; i = 0) sink(NAME); //~ report
+    }
+    sink(first); //~ report
+    for (char *k = NAME; k; k = 0) sink(k); //~ report
+    if (argc) for (i = 0; i < 2; i++) sink(NAME); else sink(third); //~ report
+#undef NAME
+#ifdef FOO
+#define NAME first
+#else
+#define NAME third
+#endif
+    for (NAME = src(); i; i = 0) {}
+    sink(third); //~ report
+}
+
 === macro-names-other-function
 static void f(char *x) { sink("f"); }
 static void g(char *x) { sink(x); } //~ report
