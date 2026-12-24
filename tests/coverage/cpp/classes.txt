@@ -67,7 +67,7 @@ int main() {
 struct S {
     std::string a, b;
     void set(std::string x) { b = x; }
-    void run() { sink(b); } //~ report, gap #33
+    void run() { sink(b); } //~ report
 };
 int main() {
     S s;
@@ -833,7 +833,7 @@ b_("z")
 b_(x)
 #endif
 { }
-void S::run() { sink(b_); } //~ report, gap no-issue: `#ifdef` inside a constructor initializer list
+void S::run() { sink(b_); } //~ report
 int main() {
     std::string t = src();
     S s(t);
@@ -967,4 +967,67 @@ struct Part {
 int main() {
     std::vector<Part> parts(1);
     for (auto &part : parts) part.run(src());
+}
+
+=== fields-and-methods-in-one-declaration
+static char *made() { return strdup("k"); }
+class A {
+    char *a, *get_a();
+    char *get_b(), *b;
+    char *other, *c;
+    char *d = made(), *e;
+    long mask = ~0, last;
+    void (*call)(char *), (*spare)(char *);
+
+  public:
+    void set(char *p) {
+        a = b = c = d = e = p;
+        mask = last = nsrc();
+        other = strdup("k");
+    }
+    void read() {
+        sink(a); //~ report
+        sink(b); //~ report
+        sink(c); //~ report
+        sink(d); //~ report
+        sink(e); //~ report
+        sink(mask); //~ report
+        sink(last); //~ report
+        sink(other);
+        sink(get_a()); //~ report
+        sink(get_b()); //~ report
+    }
+};
+char *A::get_a() { return a; }
+char *A::get_b() { return b; }
+int main() {
+    A x;
+    x.set(src());
+    x.read();
+}
+
+=== function-pointer-field
+static void show(const char *s) { sink(s); } //~ report, gap no-issue: a function called through a field
+static void hidden(const char *s) { sink(s); }
+static const char *hidden_too(const char *s) {
+    sink(s);
+    return s;
+}
+static void quiet(const char *) {}
+static const char *same(const char *s) { return s; }
+struct A {
+    void (*call)(const char *) = show;
+    void (*hidden)(const char *) = quiet;
+    const char *(*hidden_too)(const char *) = same;
+    void run(const char *s) {
+        call(s);
+        hidden(s);
+        hidden_too(s);
+    }
+};
+int main() {
+    hidden("x");
+    hidden_too("x");
+    A a;
+    a.run(src());
 }

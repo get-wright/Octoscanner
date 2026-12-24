@@ -317,16 +317,17 @@ fn collect_known_types_walk(
                         && ast.node(member).detail
                             == AstNodeDetail::Container(ContainerKind::StructField)
                     {
-                        // Field or method prototype.
-                        if is_member_dtor_decl(ast, member) {
-                            has_dtor = true;
-                        } else if is_member_method_proto(ast, member) {
-                            if let Some((Some(nm), _, _)) = find_func_def_header(ast, member) {
-                                methods
-                                    .insert(strip_template_args(short_cpp_name(&nm)).to_string());
+                        for (name, kind) in declared_members(ast, member) {
+                            if name.starts_with('~') {
+                                has_dtor = true;
+                                continue;
                             }
-                        } else if let Some(fname) = extract_field_decl_name(ast, member) {
-                            fields.insert(fname);
+                            if kind != MemberKind::Method {
+                                fields.insert(name.clone());
+                            }
+                            if kind != MemberKind::Field {
+                                methods.insert(name);
+                            }
                         }
                     } else if mk == AstNodeKind::FunctionDef {
                         if is_func_def_dtor(ast, member) {
@@ -338,10 +339,7 @@ fn collect_known_types_walk(
                                 methods.insert(sn.to_string());
                             }
                         }
-                    } else if mk == AstNodeKind::Declaration
-                        && is_member_dtor_decl(ast, member)
-                        && is_member_method_proto(ast, member)
-                    {
+                    } else if mk == AstNodeKind::Declaration && is_func_def_dtor(ast, member) {
                         // tree-sitter-cpp parses out-of-line `~ClassName();` declarations
                         // as `declaration` rather than `field_declaration`.
                         has_dtor = true;
@@ -3505,40 +3503,49 @@ fn collect_global_decl<'a>(
     }
 }
 
-fn is_member_dtor_decl(ast: &NormalizedAst, field_id: AstNodeId) -> bool {
-    ast.node_text(field_id).contains('~')
+#[derive(PartialEq)]
+enum MemberKind {
+    Field,
+    /// The field `T (*f)()`, which is called like a method.
+    FunctionPointer,
+    /// Also a constructor or destructor.
+    Method,
 }
 
-fn is_member_method_proto(ast: &NormalizedAst, field_id: AstNodeId) -> bool {
-    ast.child_ids(field_id).iter().any(|&c| {
-        let is_function =
-            |id: AstNodeId| ast.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclFn);
-        // In `T *f()`, the function is in the `*`. `T *(*f)()` is a variable.
-        let is_named = |&id: &AstNodeId| {
-            let name = ast.child_ids(id).first();
-            is_function(id) && name.is_some_and(|&name| is_cpp_name_node(ast, name))
+/// The names that `member` of a class declares. `char *value, *get();` has a field and a method.
+fn declared_members(ast: &NormalizedAst, member: AstNodeId) -> Vec<(String, MemberKind)> {
+    let parts = ast.child_ids(member).iter().copied();
+    let parts = parts.filter(|&part| ast.node(part).kind != AstNodeKind::Operator);
+    let members = parts.enumerate().filter_map(|(at, part)| {
+        let declarator = match ast.node(part).kind {
+            AstNodeKind::Assign => *ast.child_ids(part).first()?,
+            _ => part,
         };
-        is_function(c) || subtree(ast, c).iter().any(is_named)
-    })
+        if let Some((name, ..)) = find_fn_declarator_cpp(ast, declarator) {
+            let name = strip_template_args(short_cpp_name(&name?)).to_string();
+            let kind = match is_function_pointer(ast, declarator) {
+                true => MemberKind::FunctionPointer,
+                false => MemberKind::Method,
+            };
+            return Some((name, kind));
+        }
+        // Only the type is before the first declarator.
+        let name = extract_declarator_ident(ast, declarator, false).filter(|_| at > 0)?;
+        Some((ast.node_text(name).trim().to_string(), MemberKind::Field))
+    });
+    members.collect()
 }
 
-fn extract_field_decl_name(ast: &NormalizedAst, field_id: AstNodeId) -> Option<String> {
-    let non_op: Vec<AstNodeId> = ast
-        .child_ids(field_id)
-        .iter()
-        .copied()
-        .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
-        .collect();
-    if non_op.len() < 2 {
-        return None;
-    }
-    let decl = non_op[1];
-    let target = if ast.node(decl).kind == AstNodeKind::Assign {
-        ast.child_ids(decl).first().copied()?
-    } else {
-        decl
-    };
-    extract_declarator_ident(ast, target, false).map(|n| ast.node_text(n).trim().to_string())
+/// Whether the function `declarator` is like `(*f)()`.
+fn is_function_pointer(ast: &NormalizedAst, declarator: AstNodeId) -> bool {
+    let has = |id: AstNodeId, detail| ast.node(id).detail == AstNodeDetail::Container(detail);
+    let mut parts = subtree(ast, declarator).into_iter();
+    let function = parts.find(|&id| has(id, ContainerKind::DeclFn));
+    let named = function.and_then(|function| ast.child_ids(function).first());
+    named.is_some_and(|&named| {
+        let mut parts = subtree(ast, named).into_iter();
+        parts.any(|id| has(id, ContainerKind::DeclPointer))
+    })
 }
 
 fn is_func_def_dtor(ast: &NormalizedAst, fn_id: AstNodeId) -> bool {
