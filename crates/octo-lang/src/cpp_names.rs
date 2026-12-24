@@ -141,6 +141,12 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The full name of `path::name`. The namespace may only pass the name on.
+    fn qualified(&self, path: &str, name: &str) -> String {
+        let known = self.member(path, name);
+        known.unwrap_or_else(|| format!("{path}.{name}"))
+    }
+
     /// The full name of `a::b::c`, written in a `using` or a namespace alias.
     fn full_name(&self, text: &str) -> String {
         let text = text.trim();
@@ -158,8 +164,7 @@ impl<'a> Resolver<'a> {
             _ => first.to_string(),
         };
         for part in rest {
-            name.push('.');
-            name.push_str(part);
+            name = self.qualified(&name, part);
         }
         name
     }
@@ -660,13 +665,9 @@ impl<'a> Resolver<'a> {
             Found::Guess(names) => (names, false),
         };
         for base in bases {
-            // The namespace may only pass the name on.
-            let mut text = self
-                .member(&base, parts[1])
-                .unwrap_or_else(|| format!("{base}.{}", parts[1]));
-            for part in &parts[2..] {
-                text.push('.');
-                text.push_str(part);
+            let mut text = base;
+            for part in &parts[1..] {
+                text = self.qualified(&text, part);
             }
             if text != parts.join(".") {
                 let name = FullName {

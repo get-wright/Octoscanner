@@ -1135,6 +1135,21 @@ fn a_cpp_name_is_found_through_using_and_aliases() {
             "n::getenv(1);",
         ),
         (
+            "std::getenv(...)",
+            "namespace n { namespace m { using std::getenv; } }",
+            "n::m::getenv(1);",
+        ),
+        (
+            "std::filesystem::remove(...)",
+            "namespace n { namespace m { namespace fs = std::filesystem; } }",
+            "n::m::fs::remove(p);",
+        ),
+        (
+            "std::getenv(...)",
+            "namespace n { namespace m { using std::getenv; } } using n::m::getenv;",
+            "getenv(1);",
+        ),
+        (
             "app::run(...)",
             "namespace app { void run(int); }",
             "using namespace app; run(1);",
@@ -1975,6 +1990,10 @@ fn a_cpp_call_and_a_rule_agree_on_what_a_name_means() {
         (
             "using a::b::g;\nvoid f() { reg([g = k] { sink(g()); }); }\n",
             &[],
+        ),
+        (
+            "namespace n { namespace m { using a::b::g; } }\nvoid f() { sink(n::m::g()); }\n",
+            &[3],
         ),
     ] {
         let user = format!("namespace a {{ namespace b {{ S g() {{ return src(); }} }} }}\n{user}");
