@@ -1277,6 +1277,44 @@ func cleaned(isOn bool) {
 	sink(x)
 }
 
+=== pointer-of-literal-with-outer-name
+package m
+
+func f() {
+	x, y, z := "ok", "ok", "ok"
+	p := &x
+	func() {
+		p := &y
+		p = &z
+		_ = p
+	}()
+	func(p *string) {
+		p = &z
+		_ = p
+	}(&y)
+	for _, p := range []*string{&y} {
+		func() { _ = p }()
+	}
+	*p = src()
+	sink(x) //~ report
+	sink(y)
+	sink(z)
+}
+
+func outer() {
+	x, y := "ok", "ok"
+	p := &x
+	func() {
+		if p := &y; p != nil {
+			_ = p
+		}
+		p = &y
+	}()
+	*p = src()
+	sink(y) //~ report
+}
+
+
 === pointer-assigned-through-two-levels
 package m
 

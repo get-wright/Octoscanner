@@ -362,6 +362,8 @@ struct SymbolResolver<'a> {
     pkg_scope: ScopeId,
     /// The path of each imported package, by the name the file uses for it.
     imports: FxHashMap<String, String>,
+    /// Names that stand for variables of a function literal whose scopes do not exist yet.
+    hidden: FxHashSet<AstNodeId>,
 }
 
 impl<'a> SymbolResolver<'a> {
@@ -373,6 +375,7 @@ impl<'a> SymbolResolver<'a> {
             current: ScopeId(0),
             pkg_scope: ScopeId(0),
             imports: crate::go_index::named_imports(ast),
+            hidden: FxHashSet::default(),
         }
     }
 
@@ -455,6 +458,9 @@ impl<'a> SymbolResolver<'a> {
 
     /// The variable that the identifier `node` names in the current scope.
     fn lookup(&self, node: AstNodeId) -> Option<(SymbolId, bool)> {
+        if self.hidden.contains(&node) {
+            return None;
+        }
         let name = self.ast.node_text(node);
         let at = self.ast.node(node).span.start;
         let mut scope = Some(self.current);
@@ -1710,6 +1716,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn capture(&mut self, id: AstNodeId) {
         let origin = self.ast.origin_span(id);
         let nodes = subtree(self.ast, id);
+        self.resolver.hidden = own_names(self.ast, id);
         let mut captured = self.local_vars(&nodes);
         self.pointers.add_pointees(&mut captured);
         // In the literal, a pointer from outside and what it points to are two names.
@@ -1725,6 +1732,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         for node in nodes {
             self.note_pointers_assigned_in_literal(node);
         }
+        self.resolver.hidden.clear();
         self.nested_lambdas.push(NestedLiteral {
             node: id,
             scope: self.resolver.current_scope(),
@@ -2696,6 +2704,62 @@ fn add_pointers_to(first: VarBase, same: &mut BTreeSet<VarBase>, pointers_to: &S
         }
     }
     same.remove(&first);
+}
+
+/// The names in the function literal `id` that stand for variables that it declares itself.
+fn own_names(ast: &NormalizedAst, id: AstNodeId) -> FxHashSet<AstNodeId> {
+    let mut own = FxHashSet::default();
+    add_own_names(ast, id, &mut Vec::new(), &mut own);
+    own
+}
+
+/// Adds the names in `id` that stand for a variable in `declared`, to which it adds what `id`
+/// declares for the code after it.
+fn add_own_names<'a>(
+    ast: &'a NormalizedAst,
+    id: AstNodeId,
+    declared: &mut Vec<&'a str>,
+    own: &mut FxHashSet<AstNodeId>,
+) {
+    let node = ast.node(id);
+    let kids = ast.child_ids(id);
+    let is_name = |&id: &AstNodeId| ast.node(id).kind == AstNodeKind::Identifier;
+    let (names, others) = match node.kind {
+        AstNodeKind::Identifier => {
+            if declared.contains(&ast.node_text(id)) {
+                own.insert(id);
+            }
+            return;
+        }
+        // The last one is the type.
+        AstNodeKind::Parameter | AstNodeKind::Declaration if kids.first().is_some_and(is_name) => {
+            kids.split_at(kids.len() - 1)
+        }
+        _ if node.detail == AstNodeDetail::VarDecl || ast.op_text(id) == ":=" => {
+            kids.split_at(kids.len().min(1))
+        }
+        _ => (&[][..], kids),
+    };
+    let around = declared.len();
+    for &kid in others {
+        add_own_names(ast, kid, declared, own);
+    }
+    let is_scope = !matches!(
+        node.kind,
+        AstNodeKind::Parameters
+            | AstNodeKind::Parameter
+            | AstNodeKind::Declaration
+            | AstNodeKind::Container
+    );
+    if names.is_empty() && is_scope {
+        declared.truncate(around);
+    }
+    for name in names.iter().flat_map(|&name| subtree(ast, name)) {
+        if is_name(&name) {
+            declared.push(ast.node_text(name));
+            own.insert(name);
+        }
+    }
 }
 
 /// The local variable that `place` is, unless it is only a part of one.
