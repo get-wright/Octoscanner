@@ -78,9 +78,9 @@ This runs the programs and sees where the value of `src()` arrives. Every sink h
   needs a caller in the program.
 - Go files that a build constraint leaves out on this system are listed, not run.
 
-Programs with a rule of their own are not run: their answers follow from what the rule says. The Python programs there have
-to parse, and the Go ones to compile once the missing names are declared. The C and C++ ones need not
-compile, because they leave out headers and types.
+Programs with a rule of their own are not run: their answers follow from what the rule says. The
+Python ones have to parse, and the Go ones to compile once the missing names are declared. The C and
+C++ ones need not compile, because they leave out headers and types.
 
 Some C++ programs call `src(0)`, because the scanner reads `A a(src());` as a declaration of a function.
 That gap has its own program, `string-constructed-from-call`.
