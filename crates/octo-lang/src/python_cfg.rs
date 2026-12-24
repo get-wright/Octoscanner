@@ -3,11 +3,11 @@
 
 use crate::chain::{names_in, unfollowed_index};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
-    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
-    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
-    LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
-    SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
+    CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
+    LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId,
+    ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::FxHashMap;
 
@@ -636,6 +636,7 @@ struct CfgBuilder<'a, 'r> {
     seen_by: Option<BasicBlockId>,
     /// The number of `finally` clauses around the current code.
     finally_depth: u32,
+    unreached: Vec<ByteSpan>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -679,6 +680,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             try_stack: Vec::new(),
             seen_by: None,
             finally_depth: 0,
+            unreached: Vec::new(),
         }
     }
 
@@ -869,13 +871,15 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             written_through: Default::default(),
             unfollowed: Default::default(),
             nesting,
+            unreached: self.unreached,
         }
     }
 
     fn lower_block_stmts(&mut self, stmts: &[AstNodeId]) {
         for &stmt in stmts {
             if self.terminated {
-                break;
+                self.unreached.push(self.ast.node(stmt).span);
+                continue;
             }
             self.lower_stmt(stmt);
         }

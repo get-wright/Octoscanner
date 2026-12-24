@@ -302,6 +302,9 @@ pub struct FunctionCfg {
     /// Variables of this callable that no flow is followed through, with the place that shows it:
     /// another callable in the file reads a module variable, or a pointer to the variable.
     pub unfollowed: BTreeMap<VarBase, ByteSpan>,
+    /// Statements left out because control never reaches them, such as those after a `return`.
+    /// The spans are those of the AST nodes.
+    pub unreached: Vec<ByteSpan>,
     pub nesting: Nesting,
 }
 
@@ -620,6 +623,11 @@ impl FileCfgs {
             let copied = cfg.nesting.copied.len().saturating_mul(size_of::<Lval>());
             bytes = bytes.saturating_add(copied);
             bytes = bytes.saturating_add(cfg.nesting.parted.len().saturating_mul(16));
+            bytes = bytes.saturating_add(
+                cfg.unreached
+                    .capacity()
+                    .saturating_mul(size_of::<ByteSpan>()),
+            );
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes

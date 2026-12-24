@@ -1,0 +1,484 @@
+Statements and expressions of the Python reference that no other program uses.
+
+=== slices-and-slice-objects
+def main():
+    words = ["ok", src(), "ok"]
+    sink(words[1:][0]) #~ report
+    sink(words[::2][0]) #~ clean, gap not-planned: elements of a list or tuple are not told apart
+    middle = slice(1, 2)
+    sink(words[middle][0]) #~ report
+    text = src()
+    sink(text[:-1] + text[-1:]) #~ report
+
+=== slice-assigned
+def main():
+    words = ["ok", "ok", "ok"]
+    words[1:2] = [src(), "ok"]
+    sink(words[1]) #~ report
+    words[:] = ["ok"]
+    sink(words[0]) #~ clean, gap no-issue: a slice that replaces the whole list
+
+=== starred-in-displays
+def main():
+    first = [src()]
+    second = ("ok", *first)
+    sink(second[1]) #~ report
+    third = {*second, "ok"}
+    sink(sorted(third)[0]) #~ report
+    fourth = [*("ok", "ok"), *"ok"]
+    sink(fourth[0])
+
+=== subscript-with-several-keys
+def main():
+    board = {}
+    row, column = 1, 2
+    board[row, column] = src()
+    sink(board[1, 2]) #~ report
+
+=== list-element-taken-out
+def main():
+    stack = ["ok"]
+    stack.append(src())
+    top = stack.pop()
+    sink(top) #~ report
+    stack.insert(0, src())
+    sink(stack.pop(0)) #~ report
+    stack.extend(["ok"])
+    stack.clear()
+    stack.append("ok")
+    sink(stack[0]) #~ clean, gap no-issue: a container that is emptied with `clear`
+
+=== del-of-key-attribute-and-slice
+class Request:
+    pass
+
+
+def main():
+    options = {"path": src(), "size": "3"}
+    del options["path"]
+    sink(str(options)) #~ clean, gap not-planned: keys of a dictionary are not told apart
+    request = Request()
+    request.path = src()
+    kept = request.path
+    del request.path
+    sink(hasattr(request, "path")) #~ clean, gap #18
+    sink(kept) #~ report
+    lines = [src(), "ok"]
+    del lines[1:]
+    sink(lines[0]) #~ report
+
+=== boolean-operators-give-an-operand
+def main():
+    given = src()
+    missing = ""
+    sink(missing or given) #~ report
+    sink(not given) #~ clean, gap no-issue: the result of a comparison
+    sink(given == "x") #~ clean, gap no-issue: the result of a comparison
+    sink(given is None) #~ clean, gap no-issue: the result of a comparison
+    sink("x" in given) #~ clean, gap no-issue: the result of a comparison
+
+=== assert-with-message
+def check(name):
+    try:
+        assert name == "root", "wrong name " + name
+    except AssertionError as error:
+        sink(str(error)) #~ report, gap no-issue: values carried by an exception
+
+
+def main():
+    check("root")
+    check(src())
+
+=== while-with-else
+def find(names, wanted):
+    position = 0
+    while position < len(names):
+        if names[position] == wanted:
+            found = names[position]
+            break
+        position += 1
+    else:
+        found = "nothing"
+    return found
+
+
+def main():
+    sink(find(["ok", src()], src())) #~ report
+    sink(find(["ok"], src()))
+
+=== for-with-else-and-continue
+def first_long(words):
+    for word in words:
+        if len(word) < 3:
+            continue
+        result = word
+        break
+    else:
+        result = "ok"
+    return result
+
+
+def main():
+    sink(first_long(["a", src()])) #~ report
+    sink(first_long([]))
+
+=== for-target-is-element-or-field
+class Holder:
+    word = ""
+
+
+def main():
+    slots = [None]
+    holder = Holder()
+    for slots[0] in [src()]:
+        sink(slots[0]) #~ report
+    for holder.word in [src()]:
+        pass
+    sink(holder.word) #~ report
+
+=== finally-replaces-the-result
+def read():
+    try:
+        return src()
+    finally:
+        return "ok"
+
+
+def read_and_close(log):
+    try:
+        return src()
+    finally:
+        log.append("closed")
+
+
+def main():
+    log = []
+    sink(read())
+    sink(read_and_close(log)) #~ report
+    sink(log[0])
+
+=== exception-from-exception
+class LoadError(Exception):
+    pass
+
+
+def load(path):
+    try:
+        raise KeyError(path)
+    except KeyError as error:
+        raise LoadError("cannot load") from error
+
+
+def main():
+    try:
+        load(src())
+    except LoadError as error:
+        sink(str(error))
+        sink(str(error.__cause__)) #~ report, gap no-issue: values carried by an exception
+
+=== exception-groups
+def main():
+    try:
+        raise ExceptionGroup("several", [ValueError(src()), TypeError("ok")])
+    except* ValueError as group:
+        sink(str(group.exceptions[0])) #~ report, gap no-issue: values carried by an exception
+    except* TypeError as group:
+        sink(str(group.exceptions[0]))
+
+=== exception-name-is-bound-again
+def main():
+    error = src()
+    message = ""
+    try:
+        raise ValueError("ok")
+    except ValueError as error:
+        message = str(error)
+    sink(message)
+
+=== exception-raised-again
+def store(value):
+    try:
+        raise OSError("disk full")
+    except OSError:
+        value = value + "!"
+        raise
+
+
+def main():
+    text = "ok"
+    try:
+        text = src()
+        store(text)
+        text = "ok"
+    except (OSError, ValueError):
+        sink(text) #~ report
+
+=== with-several-items
+import io
+
+
+def main():
+    with io.StringIO(src()) as first, io.StringIO("ok") as second:
+        sink(first.read()) #~ report
+        sink(second.read())
+    with (
+        io.StringIO("ok") as first,
+        io.StringIO(src()) as second,
+    ):
+        sink(first.read())
+        sink(second.read()) #~ report
+
+=== with-target-is-a-pair
+class Pipe:
+    def __init__(self, text):
+        self.text = text
+
+    def __enter__(self):
+        return self.text, "ok"
+
+    def __exit__(self, kind, value, trace):
+        return False
+
+
+def main():
+    with Pipe(src()) as (text, status):
+        sink(text) #~ report
+    with Pipe("ok") as (text, status):
+        sink(text)
+
+=== with-that-ends-an-exception
+import contextlib
+
+
+def main():
+    text = "ok"
+    with contextlib.suppress(ValueError):
+        text = src()
+        int(text)  # raises, and the program goes on after the block
+        text = "ok"
+    sink(text) #~ report, gap no-issue: an exception that a `with` block ends
+
+=== match-patterns-with-names
+def describe(command):
+    match command:
+        case ["copy", source, *rest]:
+            sink(source) #~ report, gap no-issue: values captured by `match`
+            sink(rest) #~ report, gap no-issue: values captured by `match`
+        case {"run": program, **options}:
+            sink(program) #~ report, gap no-issue: values captured by `match`
+            sink(options)
+        case str() as text if text:
+            sink(text) #~ report, gap no-issue: values captured by `match`
+        case _:
+            sink("ok")
+
+
+def main():
+    describe(["copy", src(), src()])
+    describe({"run": src(), "in": "ok"})
+    describe(src())
+    describe(3)
+
+=== match-class-pattern
+from dataclasses import dataclass
+
+
+@dataclass
+class Move:
+    file: str
+    count: int
+
+
+@dataclass
+class Quit:
+    reason: str
+
+
+def handle(event):
+    match event:
+        case Move(file=name, count=1 | 2):
+            sink(name) #~ report, gap no-issue: values captured by `match`
+        case Move(name, count):
+            sink(count)
+        case Quit(reason):
+            sink(reason)
+
+
+def main():
+    handle(Move(src(), 1))
+    handle(Move(src(), 9))
+    handle(Quit("ok"))
+
+=== functions-with-type-parameters
+type Names = list[str]
+
+
+def first[T](values: list[T]) -> T:
+    return values[0]
+
+
+class Box[T]:
+    def __init__(self, value: T) -> None:
+        self.value = value
+
+    def get(self) -> T:
+        return self.value
+
+
+def main():
+    names: Names = [src()]
+    sink(first(names)) #~ report
+    sink(first(["ok"]))
+    sink(Box(src()).get()) #~ report
+    sink(Box("ok").get())
+
+=== template-strings-and-nested-formats
+def main():
+    width = 10
+    name = src()
+    sink(f"{name:>{width}}") #~ report
+    sink(f"{'ok':>{width}}")
+    sink(f"{name=}") #~ report
+    sink(f"{{name}}")
+    sink(f"{f'<{name}>'}") #~ report
+
+=== percent-and-format-with-several-values
+def main():
+    name = src()
+    sink("%-10s|%5d" % (name, 3)) #~ report
+    sink("%-10s|%5d" % ("ok", len(name))) #~ clean, gap #18
+    sink("{0} {1}".format("ok", name)) #~ report
+    sink("{0.real}".format(3))
+
+=== comparison-and-choice-of-values
+def main():
+    name = src()
+    sink(max("A", name)) #~ report
+    sink(min([name])) #~ report
+    sink({True: "yes", False: "no"}[name == "x"])
+    sink(("no", "yes")[bool(name)])
+
+=== lambda-with-default-and-star
+def main():
+    text = src()
+    shout = lambda value, end="!": value + end
+    sink(shout(text)) #~ report
+    sink(shout("ok"))
+    collect = lambda *parts, sep=" ": sep.join(parts)
+    sink(collect("ok", text)) #~ report
+    sink(collect("ok", "ok"))
+
+=== nested-comprehensions-with-own-names
+def main():
+    row = "ok"
+    table = [[src(), "ok"], ["ok", "ok"]]
+    flat = [cell for row in table for cell in row]
+    sink(flat[0]) #~ report
+    sink(row)
+    pairs = {number: [cell.upper() and cell for cell in line] for number, line in enumerate(table)}
+    sink(pairs[0][0]) #~ report
+
+=== async-comprehension
+async def words():
+    yield src()
+    yield "ok"
+
+
+async def main():
+    found = [word async for word in words()]
+    sink(found[0]) #~ report, gap #31
+    sink([len(word) async for word in words() if word == "ok"])
+
+=== decorator-is-an-expression
+class Registry:
+    def __init__(self):
+        self.last = None
+
+    def keep(self, function):
+        self.last = function.__name__
+        return function
+
+
+registry = Registry()
+wrappers = [registry.keep]
+
+
+@registry.keep
+def show(text):
+    sink(text) #~ report
+
+
+@wrappers[0]
+def hide(text):
+    sink("ok")
+
+
+def main():
+    show(src())
+    hide(src())
+    sink(registry.last)
+
+=== class-keyword-arguments
+class Command:
+    commands = {}
+
+    def __init_subclass__(cls, name="", **options):
+        super().__init_subclass__(**options)
+        cls.command_name = name
+        cls.commands[name] = cls
+
+    def run(self, text):
+        return self.command_name + text
+
+
+class Show(Command, name="show"):
+    pass
+
+
+def main():
+    sink(Show().run(src())) #~ report
+    sink(Show.command_name)
+
+=== enumeration-members
+import enum
+
+
+class Color(enum.Enum):
+    RED = "red"
+    BLUE = "blue"
+
+    def label(self, prefix):
+        return prefix + self.value
+
+
+def choose(text):
+    try:
+        return Color(text)
+    except ValueError:
+        return Color.BLUE
+
+
+def main():
+    sink(Color.RED.label(src())) #~ report
+    sink(choose(src()).value) #~ clean, gap no-issue: a value looked up by its name or number
+
+=== assignment-to-several-targets-in-order
+def main():
+    values = ["ok", "ok"]
+    position = 0
+    position, values[position] = 1, src()
+    sink(values[1]) #~ report
+    left = right = [src()]
+    right.append("ok")
+    sink(left[0]) #~ report
+
+=== global-names-of-the-program
+import sys
+
+
+def main():
+    module = sys.modules[__name__]
+    module.title = src()
+    sink(title) #~ report, gap not-planned: reflection
+    globals()["footer"] = src()
+    sink(footer) #~ report, gap not-planned: reflection
