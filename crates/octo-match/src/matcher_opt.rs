@@ -9,8 +9,8 @@ use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
     has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
     is_loop_else, is_placeholder, is_template_name, keywords_allow, literal_nodes_match,
-    match_span, metavariable_target, statement_alternatives, string_content_matches, template_base,
-    wildcard_container_matches, written_around_children,
+    match_span, matched_declarator, metavariable_target, statement_alternatives,
+    string_content_matches, template_base, wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
@@ -1840,7 +1840,15 @@ pub(crate) fn match_file_opt_with_mode(
                             rule_id: meta.id,
                             role: clause.kind,
                             exact: clause.exact,
-                            ast_node: hit.node,
+                            ast_node: if clause.exact {
+                                matched_declarator(
+                                    ast,
+                                    hit.node,
+                                    hit.slots.iter().flatten().copied(),
+                                )
+                            } else {
+                                hit.node
+                            },
                             match_span: hit.span,
                             focus: hit.focus,
                             report_span,

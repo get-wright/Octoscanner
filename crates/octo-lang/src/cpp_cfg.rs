@@ -2420,16 +2420,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         self.cur_bb = exit_bb;
     }
 
-    /// Lowers the variable `item` of the declaration `decl_id` as the call of a constructor of
-    /// `type_node`. `false` if it is not known to be one.
-    fn lower_constructed(
-        &mut self,
-        decl_id: AstNodeId,
-        type_node: AstNodeId,
-        item: AstNodeId,
-    ) -> bool {
+    /// Lowers the declared variable `item` as the call of a constructor of `type_node`. `false` if
+    /// it is not known to be one.
+    fn lower_constructed(&mut self, type_node: AstNodeId, item: AstNodeId) -> bool {
         let ast = self.ast;
-        let origin = ast.origin_span(decl_id);
+        let origin = ast.origin_span(item);
         let norm_owned = normalize_cpp_type(ast.node_text(type_node));
         let norm_type = strip_template_args(&norm_owned);
         let (Some(ident_node), arg_exprs) = extract_ctor_var_and_args(ast, item) else {
@@ -2476,7 +2471,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             norm_type.to_string()
         };
         let instr_id = self.push_instr(
-            Some(decl_id),
+            Some(item),
             origin,
             IlInstrKind::Call(Box::new(CallInstr {
                 dst: Some(Lval::local(sym, Some(ident_node), origin)),
@@ -2571,7 +2566,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         for &item in &non_op[1..] {
             if may_construct
                 && is_constructor_form(self.ast, item)
-                && self.lower_constructed(decl_id, non_op[0], item)
+                && self.lower_constructed(non_op[0], item)
             {
                 continue;
             }

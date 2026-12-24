@@ -2206,6 +2206,26 @@ fn align_c_parameter<'a>(
     }
 }
 
+/// The declarator that a match on the declaration `node` is about: the one with a captured name.
+/// Without one, the first if any is constructed, or else `node` itself.
+pub(crate) fn matched_declarator(
+    ast: &NormalizedAst,
+    node: AstNodeId,
+    captured: impl Iterator<Item = AstNodeId>,
+) -> AstNodeId {
+    let is_constructed = match ast.node(node).kind {
+        AstNodeKind::AmbiguousDeclOrCtor => true,
+        AstNodeKind::Declaration => false,
+        _ => return node,
+    };
+    let (_, declarators) = split_declaration(ast, ast.child_ids(node));
+    let mut around =
+        captured.flat_map(|id| std::iter::successors(Some(id), |&id| ast.node(id).parent));
+    let named = around.find(|id| declarators.contains(id));
+    let first = declarators.first().copied().filter(|_| is_constructed);
+    named.or(first).unwrap_or(node)
+}
+
 /// Whether the rule declaration declares a function: a prototype.
 pub(crate) fn is_prototype(ast: &NormalizedAst, id: AstNodeId) -> bool {
     matches!(

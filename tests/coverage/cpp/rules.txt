@@ -460,3 +460,46 @@ int main() {
     S e = 1, f{0};
     other(e);
 }
+
+=== rule-taint-exact-variable-among-several
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: Row $X = Row(0);
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+struct Row { char *v; Row(int n) { } };
+int main() {
+    Row a = Row(0), b{1};
+    sink(a); //~ report
+    sink(b);
+    Row c{1}, d = Row(0);
+    sink(c);
+    sink(d); //~ report
+    Row e = Row(0), f = Row(1);
+    sink(e); //~ report
+    sink(f);
+}
+
+=== rule-taint-exact-named-variable-among-several
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: Row a{0};
+    exact: true
+  - pattern: Row c = Row(0);
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+struct Row { char *v; Row(int n) { } };
+int main() {
+    Row a{0}, longer{1};
+    sink(a); //~ report
+    sink(longer);
+    Row c = Row(0), d{1};
+    sink(c); //~ report
+    sink(d);
+}

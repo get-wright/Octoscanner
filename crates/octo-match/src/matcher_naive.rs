@@ -4,7 +4,7 @@ use crate::semantics::{
     Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
     has_statement_gap, hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard,
     is_gap, is_loop_else, is_placeholder, keywords_allow, literal_nodes_match, match_span,
-    metavariable_target, statement_alternatives, string_content_matches,
+    matched_declarator, metavariable_target, statement_alternatives, string_content_matches,
     wildcard_container_matches, written_around_children,
 };
 use octo_core::{
@@ -1004,7 +1004,15 @@ pub(crate) fn match_file_naive_with_control(
                             rule_id: meta.id,
                             role: clause.kind,
                             exact: clause.exact,
-                            ast_node: hit.node,
+                            ast_node: if clause.exact {
+                                matched_declarator(
+                                    ast,
+                                    hit.node,
+                                    hit.env.bindings.iter().map(|&(_, id)| id),
+                                )
+                            } else {
+                                hit.node
+                            },
                             match_span: hit.span,
                             focus: hit.focus,
                             report_span,
