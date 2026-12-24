@@ -362,17 +362,23 @@ fn collect_sites(
                     if let CallTarget::Dynamic(rv) = &call.callee {
                         collect_rval_sites(ast, owner, rv, &mut rval_sites);
                     }
-                    if let Some(recv) = &call.receiver {
+                    let callee = match &call.callee {
+                        CallTarget::Direct {
+                            origin_ast, origin, ..
+                        } => Some(ast_span_of(ast, *origin_ast, origin.range)),
+                        _ => None,
+                    };
+                    // `run()` for `this->run()` leaves the receiver out, which then has the place
+                    // of the name. A pattern only names what is written.
+                    let is_written = |receiver: &&Rval| {
+                        let place = ast_span_of(ast, receiver.origin_ast, receiver.origin.range);
+                        callee != Some(place)
+                    };
+                    if let Some(recv) = call.receiver.as_ref().filter(is_written) {
                         let receiver = rval_sites.len();
                         collect_rval_sites(ast, owner, recv, &mut rval_sites);
-                        if let CallTarget::Direct {
-                            origin_ast, origin, ..
-                        } = &call.callee
-                        {
-                            let callee = ast_span_of(ast, *origin_ast, origin.range);
-                            for part in &mut rval_sites[receiver..] {
-                                part.callee = Some(callee);
-                            }
+                        for part in &mut rval_sites[receiver..] {
+                            part.callee = callee;
                         }
                     }
                     for a in &call.args {

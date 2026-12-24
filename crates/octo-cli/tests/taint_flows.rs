@@ -4171,6 +4171,46 @@ fn a_focus_in_a_macro_is_told_apart_from_what_is_next_to_it() {
     }
 }
 
+/// `inner(1)` in a method stands for `this->inner(1)`. Nobody wrote that `this`, so no pattern can
+/// name it, whatever the object holds.
+#[test]
+fn a_focus_on_the_name_of_a_method_does_not_check_the_object() {
+    for call in ["inner(1)", "up(1)", "part(1)", "INNER(1)"] {
+        let code = format!(
+            "#define INNER(x) inner(x)
+struct B {{ int up(int x) {{ return 0; }} }};
+struct A : B {{
+  char *v;
+  int inner(int x) {{ return 0; }}
+  static int part(int x) {{ return 0; }}
+  void f() {{
+    this->v = src();
+    outer({call});
+    outer(this->v);
+  }}
+}};
+"
+        );
+        for sink in ["outer($X($A))", "outer($X)"] {
+            let out = scan(&focused_rule("cpp", sink), &[("a.cpp", &code)], &[]);
+            let expected = if sink == "outer($X)" { &[10][..] } else { &[] };
+            assert_eq!(out.findings(), lines("a.cpp", expected), "{sink}: {code}");
+        }
+    }
+    let written = "struct A {
+  char *v;
+  int inner(int x) { return 0; }
+  void f(A &o) {
+    o.v = src();
+    outer(o.inner(1));
+  }
+};
+";
+    let rule = focused_rule("cpp", "outer($X.inner($A))");
+    let out = scan(&rule, &[("a.cpp", written)], &[]);
+    assert_eq!(out.findings(), lines("a.cpp", &[6]));
+}
+
 /// A `finally` block is analyzed once for each way into it.
 #[test]
 fn a_focus_is_checked_in_every_copy_of_a_finally_block() {
