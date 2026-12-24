@@ -87,19 +87,31 @@ A call of a function literal used to be unknown, and a tainted argument tainted 
 quote := func(s string) string { var b strings.Builder; b.WriteString(s); return b.String() }
 ```
 
-So if a body gives the argument to an unknown call that may keep it, the result of the literal stays tainted, as before. A call may keep an argument if it gets the address of something as well, or if nothing uses what it returns. If its result is used, that shows where the value went, and the body decides. The same holds if the body sends the argument through a channel or looks something up with it (`return table[s]`). Named functions had no such guess before, and have none now. The exception is a Python function with `nonlocal`, which was not followed before either.
+So if a body gives the argument to an unknown call, the result of the literal stays tainted, as before. It does not matter whether the result of that call is used: in `if err := enc.Encode(s); err != nil { return "" }` it is, and `s` is in the buffer all the same. The body decides only if every use of the argument is known. A value that went through a sanitizer first stays clean.
+
+These count as unknown calls too:
+
+- using the argument as a key, for reading (`return table[s]`) or writing (`m[s] = 1`),
+- sending it through a channel, and any statement that is not lowered, such as a Go `select`,
+- passing it to a project function or a nested literal that gives it to an unknown call,
+- arguments beyond the last parameter (`a ...any`, `*a`, `**k`, C++ parameter packs).
+
+Named functions had no such guess before, and have none now. The exception is a Python function with `nonlocal`, which was not followed before either.
+
+A Python lambda that a module assigns to a name is found from other files as well (`from m import g`, `m.g()`). If the module assigns the name more than once, Lost taint also reports such a call from another file.
 
 ### C++ pointers
 
-`[p]` copies a pointer, and the copy points to the same object. `p->v = src()` in the lambda is seen outside, and what is written to the object outside is seen in the lambda. The type of `p` is often unknown (`auto`, `shared_ptr`, an iterator), so the use decides instead of a list of types. A name counts as a pointer if
+`[p]` copies a pointer, and the copy points to the same object. `p->v = src()` in the lambda is seen outside, and what is written to the object outside is seen in the lambda. The lambda and the function around it then share the variable, as with `[&p]`. The same holds for `this`, and for a capture of a part of something, as in `[&r = t.v]`. A plain value such as a `std::string` is copied, and so is the object in `[c = *t]` and `[self = *this]`.
 
-- it is declared with `*` or as an array parameter, or
-- the function uses it with `->` or `*p`, or
-- a lambda that is not `mutable` writes to a part of it, which C++ only allows through a pointer or handle.
+The declared type decides whether a name is a pointer:
 
-The lambda and the function around it then share the variable, as with `[&p]`. The same holds for `this`, and for a capture of a part of something, as in `[&r = t.v]`. A plain value such as a `std::string` is copied.
+- With `*`, or as an array parameter, it is one.
+- With `auto` the type is not known. The name counts as a pointer if the function uses it with `->` or `*p`.
+- Any other type that the scan does not know (`shared_ptr<T>`, `optional<T>`, `using P = char*`) may be either. There is no list of types. It is captured as a copy, because sharing an `optional` gives false findings. Writes to the object after the capture are reported by Lost taint.
+- If a lambda that is not `mutable` writes to a part of its copy, or passes it to something that does, the write also reaches the original. C++ only allows that through a pointer or handle. This follows `[p] { fill(p); }`.
 
-This is only wrong when one side lets its pointer point to another object, with `p = other`. If a `mutable` lambda does so, or the function around it does after the lambda and never writes through the pointer, the lambda gets a copy. What is then not followed is reported by Lost taint. A step within the object (`p++`, `p = p->next`) is not such a change.
+Sharing is only wrong when one side lets its pointer point to another object, with `p = other`. If a `mutable` lambda does so, or the function around it does after the lambda and never writes through the pointer, the lambda gets a copy. What is then not followed is reported by Lost taint. A step within the object (`p++`, `p = p->next`) is not such a change.
 
 ### Which variable a name means
 
@@ -136,11 +148,33 @@ Issue #18 lets a rule author say that a function calls the function passed to it
 - A function that came in as a parameter and is passed on to an unknown function: that the result may be what the function returns is not known to the callers. The same holds for `t.get()` when `t` is a parameter or a captured variable. Lost taint reports both. Following them doubled the time of the largest project, and lost findings there to limits.
 - A value that goes from a function literal through a goroutine and a channel, or through `once.Do`, into its result. The guess for unknown calls was right about these. Both are reported by Lost taint.
 - A value that an inner function puts into a captured variable and replaces before it ends. Another inner function may see it, if it runs at that moment. Lost taint reports the assignment that replaces the value, if there is such another function.
+- A function that runs a second time, while an inner function that its first run left behind is still pending:
+
+  ```python
+  def f():
+      nonlocal c
+      if x: c = src()
+      if y:
+          c = "k"
+          def g(): sink(c)
+          register(g)
+  f()
+  f()
+  ```
+
+  In one run `g` never sees the taint, as it is only created after `c = "k"`. The second run can taint `c` while the first `g` is pending. The scanner applies `g` again only if `c` gains taint, but after the first call `c` already counts as tainted, from the other path. This is missed, and **not reported**. Before, the inner functions were reported as unfollowed.
 - A Python default value when the caller passes a clean argument. The parameter may still have the default, so this can be a false finding.
 - What a Python class in a function defines, when it is read as an attribute (`A.x`), and the bodies of classes outside functions. Lost taint does not report this. It was the same before.
 - In `s := &S{a: "k", get: func() string { return src() }}` it is not known which field has the function, so a call of any part of `s` returns the taint. Passing `s.get` itself on to an unknown function is not followed.
 - A Go pointer to a local variable that is used in a function literal (`p := &x`, then `*p = v` in the literal). Lost taint reports it.
 - A C++ function in a member with a default value (`std::function<S()> get = [] { ... };`). It is analysed, but calls through the member do not find it, and are not reported. It was the same before.
+- A C++ object of a type that the scan does not know, captured by value and written outside after that: `[p] { sink(p->v); }`, then `p->v = src()` with `std::shared_ptr<T> p`. Lost taint reports the write. An `auto` variable that is in fact an `optional` is shared, which can be a false finding.
+- A pointer in a member of a struct that is captured by value (`[h] { sink(h.p->v); }`, then `h.p->v = src()`), and a second name for the same data (`string_view w = s`, `T* k = t`, Go `u := t`). Neither is reported.
+- C++ calls where the types do not match as text: a variable declared `auto` from an unknown call, or made by `make_shared<T>()`, passed to a parameter `shared_ptr<T>`. It is the same without a lambda.
+- An argument of a literal that only decides a condition (`"a" if s in t else "b"`, `len(s) > 2`). The body decides, so the result is clean. The old guess tainted it.
+- `return table[s]` in a named function that a literal calls.
+- A pointer that is the variable of a C++ range-for and is passed to a function that writes to the object. Lost taint reports it.
+- A function literal in a Go package variable that is called from another file. This is not reported, as before.
 
 ## 7. Results
 
@@ -159,7 +193,19 @@ A script writes one random program in three languages: up to three levels of inn
 - The one in Python, the three in C++ and one of those in Go need a callback that runs between two neighbouring statements (section 6). The other ten in Go pass an argument to a function that came out of a call.
 - Those of the false ones that were read need an order that cannot happen: a variable is tainted in one branch and the function is created in the other, or a loop runs zero times where it always runs twice. C++ has more of them because the test ends a callback with its block; the same lines are true in Python, where a callback can live longer. Some in Go use a copy that keeps its value between calls, which the Python version does not.
 
+The final version, merged with develop, was checked with two new seeds. These are 320 programs with 1,786 sinks:
+
+| | Lines reached | Missed / false |
+|---|---|---|
+| Python | 673 | 2 / 8 |
+| C++ | 659 | 2 / 22 |
+| Go | 673 | 9 / 8 |
+
+The misses are the same two lines in Python and C++, and two of the nine in Go. One needs a callback that runs in the middle of a statement. The other is the second run of a function whose first run left a callback behind (section 6). In the two Go programs with other misses that were read, a function that came out of a call gets the argument.
+
 ### Projects
+
+These numbers are from the first version, against 9707e81. The merged version is compared with develop below.
 
 | | Time | Memory | Places |
 |---|---|---|---|
@@ -174,6 +220,20 @@ A script writes one random program in three languages: up to three levels of inn
 | Drogon 1.9.7, broad rules | 0.4 s → 0.4 s | 136 → 150 MiB | 0 → 0 |
 
 "Taint" are the rules that Octoscanner is measured with. The broad rules were written for this test, with many common calls as sources and sinks. The search rules give the same output as before on Prometheus, Django and Redis.
+
+Merged with develop, against develop 5e1acc2. This is the fastest of three runs, with other work on the machine, and the highest memory:
+
+| | Time | Memory | Places |
+|---|---|---|---|
+| Prometheus, taint | 2.6 s → 3.8 s | 588 → 735 MiB | 7 → 11 |
+| Django, taint | 0.8 s → 0.8 s | 342 → 344 MiB | 0 → 0 |
+| Redis, taint | 17 s → 14 s | 1,090 → 1,124 MiB | 39 → 39 |
+| Caddy, broad rules | 6.4 s → 8.1 s | 543 → 883 MiB | 1,073 → 1,317, one lost |
+| restic, one broad rule | 4.8 s → 11.8 s | 791 → 1,596 MiB | 165 → 190, none lost |
+| Celery, broad rules | 0.3 s → 0.3 s | 119 → 127 MiB | 21 → 21 |
+| Drogon, broad rules | 0.4 s → 0.4 s | 143 → 153 MiB | 0 → 0 |
+
+The numbers of new and lost places are those of the first version, and the places are the same as in the version before the merge. The search rules again give the same places.
 
 The four new places in Prometheus:
 
@@ -192,4 +252,4 @@ Prometheus takes 8.3 s on one core before, and 14.5 s now. Of the 6.2 s, 2.7 s c
 
 Two ways to save were measured and dropped. Leaving out the creation of functions that neither capture nor return anything removes 3% of the functions to solve, and no time. Leaving out every connection that cannot carry taint in the direction that is asked for would remove 9%. The inner functions of real code do use the variables around them.
 
-The worst case found is test code with nested `Describe` and `It` blocks that share variables: every block may run at any time, and may see what any other wrote. With 200 blocks and 20 variables this takes 0.5 s. With 600 blocks and 40 variables it takes 0.6 s if all are in one context, 6 s with 5 contexts, and 25 s and 467 MiB with 20 contexts, each of which writes all variables before its tests. A review of the first version measured 33 s for this. A function with 800 inner functions over 10 shared variables takes 0.08 s.
+The worst case found is test code with nested `Describe` and `It` blocks that share variables: every block may run at any time, and may see what any other wrote. With 200 blocks and 20 variables this takes 0.5 s. With 600 blocks and 40 variables it takes 0.6 s if all are in one context, 6 s with 5 contexts, and 25 s and 467 MiB with 20 contexts, each of which writes all variables before its tests. A review of the first version measured 33 s for this. A function with 800 inner functions over 10 shared variables takes 0.08 s. A random Go program can be as bad with much less code: a function of 305 lines, with 24 function literals, many of them nested, that share up to 13 variables and functions, takes 20 s.
