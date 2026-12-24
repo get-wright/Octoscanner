@@ -1428,14 +1428,29 @@ fn a_cpp_call_reaches_an_overload_that_is_passed_on() {
             "{global}namespace x {{ using ::send; }}\nnamespace app {{ using x::send; }}\n{call}"
         ),
         format!("{global}namespace app {{ using ::send; }}\nnamespace n {{ {own}\n{call} }}\n"),
+        // `app` of the global scope, not the nearer one.
+        format!(
+            "{lib}namespace app {{ using lib::send; }}\nnamespace api = app;\nnamespace n {{\nnamespace app {{ void send(char *p) {{}} }}\nvoid f() {{ api::send(src()); }}\n}}\n"
+        ),
+        // A `using` also brings a class to the global scope.
+        "namespace x { struct W { static void send(char *p) { sink(p); } }; }\nusing x::W;\nvoid f() { ::W::send(src()); }\n".to_string(),
+        "namespace x { struct W { static void send(char *p) { sink(p); } }; }\nusing namespace x;\nvoid f() { ::W::send(src()); }\n".to_string(),
     ] {
         assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[1]);
     }
+    let safe = "namespace lib { void send(char *p) {} }\nnamespace app { using lib::send; }\nnamespace api = app;\n";
+    let nearer = "void send(char *p) { sink(p); }";
+    let call = "void f() { api::send(src()); }";
     // The other one is meant.
-    let source = format!(
-        "{lib}namespace app {{ using lib::send; {own} }}\nvoid f() {{ app::send(src(), 1); }}\n"
-    );
-    assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[]);
+    for source in [
+        format!(
+            "{lib}namespace app {{ using lib::send; {own} }}\nvoid f() {{ app::send(src(), 1); }}\n"
+        ),
+        format!("{safe}namespace n {{\nnamespace app {{ {nearer} }}\n{call}\n}}\n"),
+        format!("{safe}namespace n {{\nstruct app {{ static {nearer} }};\n{call}\n}}\n"),
+    ] {
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[]);
+    }
     // Which one it is, is not sure, unless both are the same.
     let clean = taint("src()", "sink(...)", Some("m::esc(...)"));
     let spaces = "namespace m { char *esc(int n); }\nnamespace n { char *esc(char *p) { return p; } }\nnamespace k { using m::esc; }\n";

@@ -140,18 +140,18 @@ pub fn lower_cpp_file_and_extract_summary(
 fn callee_names(ast: &NormalizedAst, callee: Option<AstNodeId>, written: &str) -> Vec<String> {
     let recorded = callee.into_iter().flat_map(|callee| ast.names.of(callee));
     let found: Vec<NameUse> = recorded.filter(|name| name.certain).collect();
-    let full = found.iter().map(|found| {
-        let name = ast.names.text(found.name).replace('.', "::");
-        match name.contains("::") {
-            true => name,
-            false => format!("::{name}"),
-        }
-    });
-    let mut names: Vec<String> = full.collect();
+    let full = found.iter().map(|found| ast.names.text(found.name));
+    let mut names: Vec<String> = full
+        .map(|name| format!("::{}", name.replace('.', "::")))
+        .collect();
     // No name is recorded for a function of the file's own global scope, nor for one that a
     // `using namespace` brings from another file.
     if !written.contains("::") || found.iter().all(|name| name.or_own) {
-        names.push(written.to_string());
+        // A `using` may bring what `::a::f` names, so only a found name is a full one.
+        let path = written
+            .strip_prefix("::")
+            .filter(|path| path.contains("::"));
+        names.push(path.unwrap_or(written).to_string());
     }
     names
 }
@@ -827,34 +827,23 @@ pub fn build_cpp_program_model_from_summaries(
     let functions_named = |callee_clean: &str, f: &CppFuncSummary| -> Vec<usize> {
         let mut candidate_idxs: Vec<usize> = Vec::new();
         if let Some((scope, short)) = callee_clean.rsplit_once("::") {
+            // `::a::f` is looked up nowhere else, `a::f` also from the caller's namespace.
+            let is_full = callee_clean.starts_with("::");
             let scope = scope.trim_start_matches("::");
-            if scope.is_empty() {
-                // Global scope `::f`.
-                if let Some(list) = free_by_ns_name.get(&(String::new(), short.to_string())) {
-                    candidate_idxs.extend_from_slice(list);
-                }
-            } else if let Some(list) = free_by_ns_name.get(&(scope.to_string(), short.to_string()))
-            {
+            let key = (scope.to_string(), short.to_string());
+            let nested = (format!("{}::{scope}", f.namespace), short.to_string());
+            if let Some(list) = free_by_ns_name.get(&key) {
                 candidate_idxs.extend_from_slice(list);
-            } else {
-                // Nested namespace relative to caller (`a::b::f` from inside `a`).
-                if !f.namespace.is_empty() {
-                    let nested = format!("{}::{scope}", f.namespace);
-                    if let Some(list) = free_by_ns_name.get(&(nested, short.to_string())) {
-                        candidate_idxs.extend_from_slice(list);
-                    }
-                }
+            } else if !is_full && let Some(list) = free_by_ns_name.get(&nested) {
+                candidate_idxs.extend_from_slice(list);
+            } else if let Some(list) = methods_by_class_name.get(&key) {
                 // Static class method call (`Widget::helper(...)`).
-                if candidate_idxs.is_empty()
-                    && let Some(list) =
-                        methods_by_class_name.get(&(scope.to_string(), short.to_string()))
-                {
-                    for &idx in list {
-                        if !indexed_funcs[idx].f.is_method {
-                            candidate_idxs.push(idx);
-                        }
-                    }
-                }
+                let is_meant = |idx: &usize| {
+                    let IndexedFunc { f, .. } = indexed_funcs[*idx];
+                    let class = f.class_name.as_deref().map(strip_template_args);
+                    !f.is_method && (!is_full || class == Some(scope))
+                };
+                candidate_idxs.extend(list.iter().copied().filter(is_meant));
             }
         } else {
             // Unqualified call precedence (ADR 0002):
