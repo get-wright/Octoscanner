@@ -3651,6 +3651,43 @@ fn a_match_in_a_header_is_reported_when_no_file_takes_it_up() {
     }
 }
 
+/// Everything that a macro writes is at the place of its call. That one part of it is checked says
+/// nothing about another.
+#[test]
+fn a_match_in_a_macro_is_reported_next_to_one_that_is_checked() {
+    let header = "#define RUN(a) run(a[index()], g(src()))
+static void h(char **v) {
+  RUN(v);
+}
+";
+    let include = "#include \"run.h\"\n";
+    for language in ["c", "cpp"] {
+        let rules = format!(
+            "\
+rules:
+  - id: flow
+    languages: [{language}]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources: [{{pattern: src()}}]
+    pattern-sinks:
+      - patterns: [{{pattern: 'run($A[$X], $B)'}}, {{focus-metavariable: $X}}]
+      - patterns: [{{pattern: 'run($A, g($X))'}}, {{focus-metavariable: $X}}]
+"
+        );
+        let (one, two) = (format!("one.{language}"), format!("two.{language}"));
+        let files = [("run.h", header), (&*one, include), (&*two, include)];
+        let out = scan(&rules, &files, &[]);
+        assert_eq!(out.findings(), lines("run.h", &[3]), "{language}");
+        assert_eq!(unanalyzed(&out, &files), lines("run.h", &[3]), "{language}");
+        // Once, not once for each file that includes the header.
+        let diagnostics = out.report["completeness"]["diagnostics"].as_array();
+        let notes = diagnostics.unwrap().iter().filter(|d| d["rule"] == "flow");
+        assert_eq!(notes.count(), 1, "{language}");
+    }
+}
+
 /// Only taint rules need the code around a match.
 #[test]
 fn a_search_match_in_code_that_is_not_analyzed_is_found_as_before() {

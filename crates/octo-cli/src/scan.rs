@@ -618,20 +618,26 @@ pub(crate) fn bind_tu_taint_specs(
 }
 
 /// The matches that no translation unit takes up. A header is analyzed once for each file that
-/// includes it, and can hold code that makes sense in only some of them.
+/// includes it, and can hold code that makes sense in only some of them. All matches in the body of
+/// a macro are at the place of its call, so a unit settles a place only if it loses none there.
 pub(crate) fn unanalyzed_in_all<'a>(
     units: impl Iterator<Item = &'a TuSpecs> + Clone,
 ) -> impl Iterator<Item = IncompleteSiteKey> {
-    let mut lost: FxHashSet<(TaintClauseKind, IncompleteSiteKey)> = units
-        .clone()
-        .flat_map(|unit| unit.unanalyzed.iter().copied())
-        .collect();
+    let lost_in = |unit: &TuSpecs| -> FxHashSet<(TaintClauseKind, IncompleteSiteKey)> {
+        unit.unanalyzed.iter().copied().collect()
+    };
+    let mut lost: FxHashSet<_> = units.clone().flat_map(lost_in).collect();
     if !lost.is_empty() {
-        for (&(_, rule), bound) in units.flat_map(|unit| &unit.bound) {
-            for (role, file, span) in bound.places() {
-                let code = IncompleteCode::UnsupportedLanguageConstruct;
-                let site = IncompleteSiteKey::new(file, span, code, Some(rule));
-                lost.remove(&(role, site));
+        for unit in units {
+            let lost_here = lost_in(unit);
+            for (&(_, rule), bound) in &unit.bound {
+                for (role, file, span) in bound.places() {
+                    let code = IncompleteCode::UnsupportedLanguageConstruct;
+                    let place = (role, IncompleteSiteKey::new(file, span, code, Some(rule)));
+                    if !lost_here.contains(&place) {
+                        lost.remove(&place);
+                    }
+                }
             }
         }
     }
