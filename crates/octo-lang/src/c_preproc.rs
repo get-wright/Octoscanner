@@ -1895,7 +1895,8 @@ impl<'c> Preprocessor<'c> {
         out
     }
 
-    /// What the macro at `i` may expand to, its plain meaning first, and where the code goes on.
+    /// What the macro at `i` may expand to, and where the code goes on. What the first build has comes
+    /// first, or the plain name if there are no several builds.
     fn expand_alternatives(
         &mut self,
         may_be: &[Meaning],
@@ -1904,9 +1905,11 @@ impl<'c> Preprocessor<'c> {
         depth: u32,
         hideset: &mut FxHashSet<String>,
     ) -> (Vec<Vec<PpToken>>, usize) {
+        let has_first_build = self.config.first_build.is_some();
         let mut defs: Vec<Option<&MacroDef>> = Vec::new();
         for meaning in may_be {
             match meaning {
+                Meaning::Undefined if has_first_build => defs.push(None),
                 Meaning::Undefined => defs.insert(0, None),
                 Meaning::Defined(def) => defs.push(Some(def)),
                 Meaning::DefinedElsewhere => {}
@@ -1914,8 +1917,7 @@ impl<'c> Preprocessor<'c> {
         }
         if self.copies * defs.len() > MAX_COPIES {
             self.record(tokens[i].origin, IncompleteCode::PreprocBudgetExceeded);
-            let is_plain = self.config.first_build.is_some()
-                && matches!(may_be.first(), Some(Meaning::Undefined));
+            let is_plain = has_first_build && matches!(may_be.first(), Some(Meaning::Undefined));
             defs.retain(|def| def.is_none() == is_plain);
             defs.truncate(1);
         }
@@ -1954,8 +1956,12 @@ impl<'c> Preprocessor<'c> {
             }
         }
         // Among others, the plain name must not become a macro again when this is an argument.
-        if let [plain, _, ..] = &mut alternatives[..]
+        let is_plain = |alternative: &&mut Vec<PpToken>| {
+            (alternative.first()).is_some_and(|first| first.text == tokens[i].text)
+        };
+        if alternatives.len() > 1
             && may_be.iter().any(|m| matches!(m, Meaning::Undefined))
+            && let Some(plain) = alternatives.iter_mut().find(is_plain)
         {
             plain[0].kind = TokKind::PlainIdent;
         }

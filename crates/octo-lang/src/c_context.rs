@@ -249,8 +249,11 @@ impl Writer<'_> {
         let are_variables = alternatives.iter().all(|a| a.len() == 1)
             && renames
             && are_known(&alternatives.concat(), self.known_names);
-        if renames && !are_variables && is_plain(&alternatives[0]) && alternatives[0].len() == 1 {
-            return alternatives.swap_remove(0);
+        let plain = alternatives
+            .iter()
+            .position(|a| a.len() == 1 && is_plain(a));
+        if let Some(plain) = plain.filter(|_| renames && !are_variables) {
+            return alternatives.swap_remove(plain);
         }
 
         let place = place(self.statement);
