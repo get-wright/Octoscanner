@@ -1501,3 +1501,49 @@ fn a_missing_header_may_define_what_the_condition_says_is_undefined() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// `#include CONFIG` where the macro has another value, or none, in each unknown branch.
+#[test]
+fn a_header_named_by_a_macro_of_an_unknown_branch_is_read() {
+    let dir = make_temp_dir("include_macro_per_branch");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("one.h"),
+        "#define NAME one\nstatic void one(char *p) { system(p); }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("two.h"),
+        "#define NAME two\nstatic void two(char *p) { system(p); }\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let main = "int main(void) { NAME(getenv(\"A\")); return 0; }\n";
+    let guarded = "#ifdef A\n#define CONFIG \"one.h\"\n#endif\n#ifdef A\n#include CONFIG\n#endif\n";
+    let either = "#ifdef A\n#define CONFIG \"one.h\"\n#else\n#define CONFIG \"two.h\"\n#endif\n#include CONFIG\n";
+    let missing = "#ifdef A\n#define CONFIG \"no.h\"\n#endif\n#include CONFIG\n";
+    for (include, headers) in [
+        (guarded, &["one.h"][..]),
+        (either, &["one.h", "two.h"]),
+        (missing, &[]),
+    ] {
+        fs::write(proj.join("app.c"), format!("{include}{main}")).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        let mut found: Vec<&str> = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["file"].as_str().unwrap().rsplit('/').next().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found, headers, "{include} {stderr}");
+        let is_reported = json["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "MISSING_HEADER");
+        assert_eq!(is_reported, headers.is_empty(), "{include}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

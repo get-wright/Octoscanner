@@ -1141,18 +1141,32 @@ impl<'c> Preprocessor<'c> {
             return;
         }
 
-        let Some((header_name, is_quoted)) = parse_include_target(args, self) else {
+        let mut paths = Vec::new();
+        self.collect_header_paths(args, &mut paths);
+        if paths.is_empty() {
             self.record(dir_origin, IncompleteCode::MissingHeader);
             return;
         };
 
-        self.include_file(
-            &header_name,
-            is_quoted,
-            current_dir,
-            dir_origin,
-            include_depth,
-        );
+    /// The headers that `#include` may name, by their path and whether it is quoted.
+    fn collect_header_paths(&mut self, args: &[PpToken], paths: &mut Vec<(String, bool)>) {
+        if let Some(path) = header_path(args) {
+            paths.push(path);
+            return;
+        }
+        let expanded = self.expand_tokens(args, 0, &mut FxHashSet::default());
+        let mut open = vec![VecDeque::from(expanded)];
+        while let Some(mut tokens) = open.pop() {
+            if tokens.front().is_some_and(|t| t.kind == TokKind::AltOpen) {
+                tokens.pop_front();
+                let alternatives = take_alternatives(&mut tokens);
+                open.extend(alternatives.into_iter().rev().map(VecDeque::from));
+            } else if let Some(path) = header_path(tokens.make_contiguous())
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
     }
 
     fn include_file(
@@ -1170,8 +1184,26 @@ impl<'c> Preprocessor<'c> {
             return;
         };
 
+        }
+        if let [(name, is_quoted)] = &paths[..] {
+            self.include_file(name, *is_quoted, current_dir, dir_origin, include_depth);
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        }
+        // A macro with another path in each branch, so each header is a branch too.
+        let mut branches = CondFrame {
+            branch_active: true,
+            seen_else: true,
+            ..CondFrame::default()
         // The source itself, a header analyzed on its own. It comes right after.
+        let unknown_from = self.enter_unknown_condition();
+        for (name, is_quoted) in paths {
+            self.enter_branch(&mut branches, None);
+            self.include_file(&name, is_quoted, current_dir, dir_origin, include_depth);
+            self.leave_branch(&mut branches);
+        }
+        self.finalize_ambiguous_macros(branches);
+        self.leave_condition(unknown_from);
+    }
         if self.in_forced_include && self.include_stack.first() == Some(&canon) {
             return;
         }
@@ -1708,38 +1740,16 @@ fn has_active_include_guard(content: &str, macros: &MacroTable) -> bool {
     }
 }
 
-fn parse_include_target(args: &[PpToken], pp: &mut Preprocessor<'_>) -> Option<(String, bool)> {
-    let first = args.first()?;
+/// The path in `"path"` or `<path>`, and whether it is quoted.
+fn header_path(tokens: &[PpToken]) -> Option<(String, bool)> {
+    let (first, rest) = tokens.split_first()?;
     if first.kind == TokKind::StringLit && first.text.len() >= 2 {
         return Some((first.text[1..first.text.len() - 1].to_string(), true));
     }
-    if first.text == "<" {
-        let mut name = String::new();
-        for tok in &args[1..] {
-            if tok.text == ">" {
-                return Some((name, false));
-            }
-            name.push_str(&tok.text);
-        }
-        return None;
-    }
-    // Macro-computed `#include HEADER_NAME`: expand once.
-    let mut hideset = FxHashSet::default();
-    let expanded = pp.expand_tokens(args, 0, &mut hideset);
-    let ef = expanded.first()?;
-    if ef.kind == TokKind::StringLit && ef.text.len() >= 2 {
-        return Some((ef.text[1..ef.text.len() - 1].to_string(), true));
-    }
-    if ef.text == "<" {
-        let mut name = String::new();
-        for tok in &expanded[1..] {
-            if tok.text == ">" {
-                return Some((name, false));
-            }
-            name.push_str(&tok.text);
-        }
-    }
-    None
+    let end = rest.iter().position(|t| t.text == ">")?;
+    let has_alternatives = rest[..end].iter().any(|t| t.kind == TokKind::AltOpen);
+    let path = rest[..end].iter().map(|t| t.text.as_str()).collect();
+    (first.text == "<" && !has_alternatives).then_some((path, false))
 }
 
 fn parse_macro_call_args(
