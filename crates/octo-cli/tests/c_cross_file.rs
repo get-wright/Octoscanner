@@ -1164,6 +1164,24 @@ fn many_headers_and_entries_do_not_slow_the_scan_down() {
     assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
 }
 
+/// The headers borrow the options of all targets, each of which has its own precompiled header.
+#[test]
+fn many_precompiled_headers_do_not_slow_the_scan_down() {
+    let mut files = vec![("a.c".to_string(), "int a;\n".to_string())];
+    files.extend((0..100).map(|i| (format!("inc/h{i}.h"), format!("int x{i};\n"))));
+    files.extend((0..100).map(|i| (format!("t{i}/pch.h"), format!("#define T{i}\n"))));
+    let options: Vec<[String; 2]> = (0..100)
+        .map(|i| ["-include".to_string(), format!("t{i}/pch.h")])
+        .collect();
+    let options: Vec<[&str; 2]> = options.iter().map(|[a, b]| [&a[..], &b[..]]).collect();
+    let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (&n[..], &t[..])).collect();
+    let start = std::time::Instant::now();
+    report_with_entries(&files, &entries);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
+}
+
 /// `-include` and `-imacros` name files that count as included before the first line.
 #[test]
 fn files_included_by_build_options_are_used() {
@@ -1668,11 +1686,12 @@ fn every_entry_of_a_file_is_used() {
         assert!(gaps.contains(&ambiguous), "{first:?} {second:?}: {gaps:?}");
     }
 
-    // Four values are followed, and the rest is reported.
+    // Four values are followed, with that of the first build, and the rest is reported.
     let values = ["-DRUN=a", "-DRUN=b", "-DRUN=c", "-DRUN=d", "-DRUN=system"];
     let options: Vec<[&str; 1]> = values.iter().map(|value| [*value]).collect();
     let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
-    let (found, gaps) = scan_with_entries(&[("a.c", call)], &entries);
+    let json = report_with_entries(&[("a.c", call)], &entries);
+    let (found, gaps) = places_and_gaps(&json);
     assert_eq!(found.len(), 0);
     assert!(gaps.contains(&ambiguous), "{gaps:?}");
 
@@ -1964,6 +1983,8 @@ fn a_group_that_cuts_through_code_follows_the_first_entry() {
              puts(p);\n#ifdef A\n}}\n#endif\nreturn 0;\n}}\n"
         )
     };
+    let condition = "int f(int x) {\nchar *p = \"x\";\nif (x\n#ifdef A\n&& (p = getenv(\"X\"))\n#endif\n)\n\
+                     return system(p);\nreturn 0;\n}\n";
     let a = &["-DA", "-Ione"][..];
     let other = &["-Itwo"][..];
     let undefined = &["-UA", "-Itwo"][..];
@@ -1976,6 +1997,8 @@ fn a_group_that_cuts_through_code_follows_the_first_entry() {
         (block(unknown), a, other, 1),
         // The second build alone has the call.
         (block(""), undefined, a, 0),
+        // What only one of the builds adds to a condition can stand after the rest.
+        (condition.to_string(), undefined, a, 1),
         // Whether the compiler defines `A` is not known.
         (calls("", call), other, a, 0),
         (block(""), other, a, 0),
@@ -1989,5 +2012,402 @@ fn a_group_that_cuts_through_code_follows_the_first_entry() {
         let (found, gaps) = places_and_gaps(&report_with_entries(&files, &entries));
         assert_eq!(found.len(), count, "{first:?} {second:?}\n{source}");
         assert!(gaps.contains(&"AMBIGUOUS_PREPROCESSOR_BRANCH".to_string()));
+    }
+}
+
+/// Headers that different builds find in the middle of a function are alternatives, and not one
+/// after the other.
+#[test]
+fn headers_with_code_are_alternatives() {
+    let statement = "int f(void) {\n#include \"body.inc\"\n}\n";
+    let argument = "int f(void) {\nreturn system(\n#include \"body.inc\"\n);\n}\n";
+    let value = "int f(void) {\nchar *p =\n#include \"body.inc\"\n;\nreturn system(p);\n}\n";
+    let half =
+        "int f(int x) {\n#include \"body.inc\"\nreturn system(getenv(\"X\"));\n}\nreturn 0;\n}\n";
+    for (source, first, second, count) in [
+        (
+            statement,
+            "return 0;\n",
+            "return system(getenv(\"X\"));\n",
+            1,
+        ),
+        (
+            statement,
+            "return system(getenv(\"X\"));\n",
+            "return 0;\n",
+            1,
+        ),
+        // These cannot stand next to each other: the first build decides.
+        (argument, "getenv(\"X\")\n", "\"x\"\n", 1),
+        (argument, "\"x\"\n", "getenv(\"X\")\n", 0),
+        (value, "getenv(\"X\")\n", "\"x\"\n", 1),
+        (half, "if (x) {\n", "return 0;\n{\n", 1),
+        (half, "if (x) {\n", "return 0;\n{{}\n", 1),
+    ] {
+        let files = [
+            ("a.c", source),
+            ("one/body.inc", first),
+            ("two/body.inc", second),
+        ];
+        let entries = [("a.c", &["-Ione"][..]), ("a.c", &["-Itwo"])];
+        let (found, gaps) = places_and_gaps(&report_with_entries(&files, &entries));
+        assert_eq!(found.len(), count, "{source}{first}{second}{found:?}");
+        assert!(gaps.contains(&"AMBIGUOUS_PREPROCESSOR_BRANCH".to_string()));
+    }
+}
+
+/// What is left out because of a limit is unknown, and what the first build has is never left out.
+#[test]
+fn what_a_limit_leaves_out_is_unknown() {
+    let call = "int f(void) { return system(getenv(\"X\")); }\n";
+    let flags =
+        |value: &str| -> Vec<String> { (1..7).map(|i| format!("-DF{i}={value}")).collect() };
+    let with = |mut options: Vec<String>, more: &str| {
+        options.push(more.to_string());
+        options
+    };
+    let defined: Vec<String> = (1..7).map(|i| format!("defined(F{i})")).collect();
+    let many = format!(
+        "#if !defined(LAST) && {}\n{call}#endif\n",
+        defined.join(" && ")
+    );
+    let function = format!(
+        "#if (0 && LAST(3) && {}) || 1\n{call}#endif\n",
+        defined.join(" && ")
+    );
+    let truth = format!("#if MODE\n{call}#endif\n");
+    let header = format!("#include <conf.h>\n#if ON\n{call}#endif\n");
+    let run = "int f(void) { return RUN(getenv(\"X\")); }\n";
+    let run_header = format!("#include <conf.h>\n{run}");
+    let each = |options: &[&str]| -> Vec<Vec<String>> {
+        options
+            .iter()
+            .map(|option| vec![option.to_string()])
+            .collect()
+    };
+    let folders = each(&["-Ie", "-Ia", "-Ib", "-Ic", "-Id"]);
+    let forced = |name: &str| ["e", "a", "b", "c", "d"].map(|dir| format!("{dir}/{name}"));
+    let forced = |name| -> Vec<Vec<String>> {
+        (forced(name).into_iter())
+            .map(|file| vec!["-include".to_string(), file])
+            .collect()
+    };
+    let cases: Vec<(&str, Vec<Vec<String>>)> = vec![
+        (&many, vec![flags("1"), with(flags("2"), "-DLAST")]),
+        (&function, vec![flags("1"), with(flags("2"), "-DLAST")]),
+        // The same value, written in different ways.
+        (
+            &truth,
+            each(&[
+                "-DMODE=0",
+                "-DMODE= 0",
+                "-DMODE=  0",
+                "-DMODE=0 ",
+                "-DMODE= 0 ",
+                "-DMODE=1",
+            ]),
+        ),
+        (
+            &truth,
+            each(&[
+                "-DMODE=0",
+                "-DMODE=00",
+                "-DMODE=000",
+                "-DMODE=0U",
+                "-DMODE=ON",
+                "-DMODE=1",
+            ]),
+        ),
+        (&header, folders.clone()),
+        (&header, folders.iter().rev().cloned().collect()),
+        (&truth, forced("mode.h")),
+        (
+            run,
+            each(&["-DRUN=system", "-DRUN=a", "-DRUN=b", "-DRUN=c", "-DRUN=d"]),
+        ),
+        (&run_header, folders),
+        (run, forced("conf.h")),
+    ];
+    for (source, options) in cases {
+        let mut files = vec![("a.c".to_string(), source.to_string())];
+        for dir in ["a", "b", "c", "d", "e"] {
+            let (on, name) = if dir == "e" {
+                (1, "system")
+            } else {
+                (0, "puts")
+            };
+            files.push((
+                format!("{dir}/conf.h"),
+                format!("#define ON {on}\n#define RUN {name}\nint {dir};\n"),
+            ));
+            files.push((format!("{dir}/mode.h"), format!("#define MODE {on}\n")));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (&n[..], &t[..])).collect();
+        let options: Vec<Vec<&str>> = (options.iter())
+            .map(|list| list.iter().map(String::as_str).collect())
+            .collect();
+        let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+        let (found, gaps) = places_and_gaps(&report_with_entries(&files, &entries));
+        assert_eq!(found.len(), 1, "{source}{options:?}");
+        let is_known = source.contains("|| 1");
+        assert_eq!(
+            gaps.contains(&"AMBIGUOUS_PREPROCESSOR_BRANCH".to_string()),
+            !is_known
+        );
+    }
+}
+
+/// A file that the options include is looked for in the folders of that build.
+#[test]
+fn a_forced_header_is_found_by_its_own_build() {
+    let source = "#ifdef ON\nint f(void) { return system(getenv(\"X\")); }\n#endif\n";
+    let files = [
+        ("a.c", source),
+        ("one/pch.h", "#define ON 1\n"),
+        ("two/x.h", "\n"),
+    ];
+    let entries = [
+        ("a.c", &["-Ione", "-include", "pch.h"][..]),
+        ("a.c", &["-Itwo"]),
+    ];
+    let (found, gaps) = scan_with_entries(&files, &entries);
+    assert_eq!(found, ["a.c:2"]);
+    assert!(!gaps.contains(&"MISSING_HEADER".to_string()), "{gaps:?}");
+}
+
+/// Both folders have a link to the same header, which includes what is next to the link.
+#[cfg(unix)]
+#[test]
+fn a_linked_header_is_followed_from_each_folder() {
+    let main = "#if ON\nint f(void) { return system(getenv(\"X\")); }\n#endif\n";
+    let dir = make_temp_dir("linked_header");
+    let proj = dir.join("proj");
+    for name in ["real", "one", "two"] {
+        fs::create_dir_all(proj.join(name)).unwrap();
+    }
+    fs::write(proj.join("real/api.h"), "#include \"settings.h\"\n").unwrap();
+    fs::write(proj.join("one/settings.h"), "#define ON 0\n").unwrap();
+    fs::write(proj.join("two/settings.h"), "#define ON 1\n").unwrap();
+    for name in ["one", "two"] {
+        std::os::unix::fs::symlink("../real/api.h", proj.join(name).join("api.h")).unwrap();
+    }
+    let rules = write_cmdi_rule(&dir);
+    let by_name = ["-DAPI=\"one/api.h\"", "-DAPI=\"two/api.h\""].map(|option| vec![option]);
+    let forced = ["one/api.h", "two/api.h"].map(|file| vec!["-include", file]);
+    let folders = ["-Ione", "-Itwo"].map(|option| vec![option]);
+    for (include, options) in [
+        ("#include API\n", by_name),
+        ("#include <api.h>\n", folders),
+        ("", forced),
+    ] {
+        fs::write(proj.join("a.c"), format!("{include}{main}")).unwrap();
+        let entry = |options: &Vec<&str>| {
+            let arguments = [&["cc", "-c", "a.c"], &options[..]].concat();
+            serde_json::json!({"directory": proj.to_string_lossy(), "file": "a.c", "arguments": arguments})
+        };
+        let db: Vec<Value> = options.iter().map(entry).collect();
+        let text = serde_json::to_string(&db).unwrap();
+        fs::write(proj.join("compile_commands.json"), text).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        assert_eq!(
+            json["findings"].as_array().unwrap().len(),
+            1,
+            "{include} {stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Of what cannot be followed for each build, the one of the first build is kept, however it is
+/// written and wherever it comes in the list.
+#[test]
+fn the_first_build_is_kept_at_each_limit() {
+    let name = "char *GET(void) { return getenv(\"X\"); }\n\
+                int f(void) { return system(get_a()); }\nint g(void) { return system(get_b()); }\n";
+    let names = "#ifdef A\n#define GET get_a\n#else\n#define GET get_b\n#endif\n";
+    let chosen = format!("{names}{name}");
+    let value = "#ifdef A\n#define TO p\n#else\n#define TO q\n#endif\nint f(char *p, char *q) {\nTO =\n\
+                 #pragma once\ngetenv(\"X\");\nsystem(p);\nreturn system(q);\n}\n";
+    let call = "int f(void) { return RUN(getenv(\"X\")); }\n";
+    // Each of the outer macros has four values, and so has the one inside.
+    let nested = "int f(void) { return W1(W2(W3(W4(RUN(getenv(\"X\")))))); }\n";
+    let values = |value: &str, run: &str| -> Vec<String> {
+        let outer = (1..5).map(|i| format!("-DW{i}={value}"));
+        outer.chain([format!("-DRUN={run}")]).collect()
+    };
+    let one = |option: &str| vec![option.to_string()];
+    let nested_builds = |run: &str| {
+        let mut builds = vec![values("u", run)];
+        builds.extend(["a", "b", "c"].map(|v| values(v, v)));
+        builds
+    };
+    // The first build finds the header in its own folder, and the others in theirs.
+    let forced = |dir: &str| {
+        ["-include", "mode.h", &format!("-I{dir}")]
+            .map(String::from)
+            .to_vec()
+    };
+    let mode = "#if MODE\nint f(void) { return system(getenv(\"X\")); }\n#endif\n";
+    let cases: Vec<(&str, Vec<Vec<String>>, &str)> = vec![
+        (name, vec![one("-DGET=get_a"), one("-DGET=get_b")], "a.c:2"),
+        (name, vec![one("-DGET=get_b"), one("-DGET=get_a")], "a.c:3"),
+        (&chosen, vec![one("-DA"), one("-UA")], "a.c:7"),
+        (&chosen, vec![one("-UA"), one("-DA")], "a.c:8"),
+        (value, vec![one("-DA"), one("-UA")], "a.c:10"),
+        (value, vec![one("-UA"), one("-DA")], "a.c:11"),
+        (nested, nested_builds("system"), "a.c:1"),
+        (
+            call,
+            [
+                "-DRUN= system",
+                "-DRUN=a",
+                "-DRUN=b",
+                "-DRUN=c",
+                "-DRUN=d",
+                "-DRUN=system",
+            ]
+            .map(one)
+            .to_vec(),
+            "a.c:1",
+        ),
+        (
+            mode,
+            ["e", "a", "b", "c", "d"].map(forced).to_vec(),
+            "a.c:2",
+        ),
+    ];
+    for (source, options, place) in cases {
+        let mut files = vec![("a.c".to_string(), source.to_string())];
+        for dir in ["a", "b", "c", "d", "e"] {
+            let on = u8::from(dir == "e");
+            files.push((format!("{dir}/mode.h"), format!("#define MODE {on}\n")));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (&n[..], &t[..])).collect();
+        let options: Vec<Vec<&str>> = (options.iter())
+            .map(|list| list.iter().map(String::as_str).collect())
+            .collect();
+        let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+        let (found, gaps) = places_and_gaps(&report_with_entries(&files, &entries));
+        assert!(
+            found.contains(&place.to_string()),
+            "{source}{options:?} {found:?}"
+        );
+        assert!(!gaps.is_empty(), "{source}{options:?}");
+    }
+}
+
+/// An `#include` that is too deep or cannot be read may define what the condition around it says is
+/// undefined.
+#[test]
+fn a_header_that_is_not_read_leaves_macros_open() {
+    let mut files: Vec<(String, String)> = (0..19)
+        .map(|i| (format!("h{i}.h"), format!("#include \"h{}.h\"\n", i + 1)))
+        .collect();
+    files.push(("h19.h".to_string(), "#define ON 1\n".to_string()));
+    for header in ["\"h0.h\"", "NOWHERE(x)"] {
+        let source = format!(
+            "#ifndef ON\n#include {header}\n#ifdef ON\n\
+             int f(void) {{ return system(getenv(\"X\")); }}\n#endif\n#endif\n"
+        );
+        let mut files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (&n[..], &t[..])).collect();
+        files.push(("a.c", &source));
+        let (found, gaps) = scan_with_entries(&files, &[("a.c", &["-O2"])]);
+        assert_eq!(found, ["a.c:4"], "{gaps:?}");
+    }
+}
+
+/// What the first build has is followed first, also if only one can be, whatever its path or name.
+#[test]
+fn the_first_build_comes_first() {
+    let run = "int f(void) { return RUN(getenv(\"X\")); }\n";
+    let many: String = (0..9000)
+        .map(|i| format!("int api{i}(int a, const char *b);\n"))
+        .collect();
+    let [puts, system] = ["puts", "system"].map(|name| format!("{many}#define RUN {name}\n"));
+    let big = format!("#include \"big.h\"\n{run}");
+    let copies = "int f(void) { return W1(W2(W3(W4(system(getenv(\"X\")))))); }\n";
+    let half =
+        "int f(int x) {\n#include \"body.inc\"\nreturn system(getenv(\"X\"));\n}\nreturn 0;\n}\n";
+    // Included twice, with another answer each time.
+    let visits = "int f(int x) {\n#define KIND 1\n#include \"t.inc\"\n#undef KIND\n#define KIND 2\n\
+                  #include \"t.inc\"\nreturn 0;\n}\n";
+    let visited = "#if KIND == MODE\nif (x) {\nsystem(getenv(\"X\"));\n#endif\nx = 1;\n\
+                   #if KIND == MODE\n}\n#endif\n";
+    let values = |value: &str, more: &str| {
+        let outer: Vec<String> = (1..5).map(|i| format!("-DW{i}={value}")).collect();
+        format!("{} {more}", outer.join(" "))
+    };
+    let of_copies = [
+        values("u", ""),
+        values("a", "-Dsystem=pa"),
+        values("b", "-Dsystem=pb"),
+        values("c", "-Dsystem=pc"),
+    ];
+    let list =
+        |options: &[&str]| -> Vec<String> { options.iter().map(|o| o.to_string()).collect() };
+    let forced: Vec<String> = ["e/c.h", "e/../e/c.h", "a/c.h", "b/c.h", "c/c.h", "d/c.h"]
+        .map(|file| format!("-include {file}"))
+        .to_vec();
+    let mut files: Vec<(String, &str)> = vec![
+        ("a/big.h".into(), &puts),
+        ("b/big.h".into(), &system),
+        ("one/body.inc".into(), "if (x) {\n"),
+        ("two/body.inc".into(), "return 0;\n{\n"),
+        ("t.inc".into(), visited),
+        ("other.c".into(), "int other;\n"),
+    ];
+    for dir in ["a", "b", "c", "d"] {
+        files.push((format!("{dir}/c.h"), "#define RUN puts\n"));
+    }
+    files.push(("e/c.h".into(), "#define RUN system\n"));
+    for (source, builds) in [
+        (&big[..], list(&["-Ib", "-Ia"])),
+        (run, list(&["-include b/big.h", "-include a/big.h"])),
+        (copies, of_copies.to_vec()),
+        // Another path to the same folder.
+        (half, list(&["-Itwo/../one", "-Ione", "-Itwo"])),
+        (run, forced),
+        (visits, list(&["-DMODE=1", "-DMODE=2"])),
+    ] {
+        let mut files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (&n[..], *t)).collect();
+        files.push(("a.c", source));
+        let options: Vec<Vec<&str>> = (builds.iter())
+            .map(|build| build.split_whitespace().collect())
+            .collect();
+        let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+        let (found, gaps) = places_and_gaps(&report_with_entries(&files, &entries));
+        assert_eq!(found.len(), 1, "{source}{builds:?}");
+        assert!(!gaps.is_empty(), "{source}{builds:?}");
+    }
+}
+
+/// A group that adds to a condition is optional: what it assigns counts, and so does what it hides.
+#[test]
+fn a_group_in_a_condition_is_optional() {
+    let [appended, prepended] = [
+        "x\n#ifdef A\n&& (p = NEW)\n#elif defined(B)\n&& x\n#endif\n",
+        "\n#ifdef A\n(p = NEW) &&\n#else\n#endif\nx",
+    ]
+    .map(|condition| {
+        format!(
+            "int f(int x) {{\nchar *p = OLD;\nif ({condition}) return system(p);\nreturn 0;\n}}\n"
+        )
+    });
+    let get = "getenv(\"X\")";
+    for source in [&appended, &prepended] {
+        for (old, new) in [(get, "\"x\""), ("\"x\"", get)] {
+            let source = source.replace("OLD", old).replace("NEW", new);
+            for options in [
+                ["-UA", "-O2"],
+                ["-UA", "-DA"],
+                ["-DA", "-O2"],
+                ["-DB", "-DA"],
+            ] {
+                let [first, second] = options.each_ref().map(std::slice::from_ref);
+                let entries = [("a.c", first), ("a.c", second)];
+                let (found, _) = scan_with_entries(&[("a.c", &source)], &entries);
+                assert_eq!(found.len(), 1, "{options:?}\n{source}");
+            }
+        }
     }
 }

@@ -391,6 +391,14 @@ fn place(statement: Statement<'_>) -> Place {
     }
 }
 
+/// Whether an operand has to follow in a statement of a function.
+pub(crate) fn needs_value(statement: Statement<'_>) -> bool {
+    let is_open = |last: Piece<'_>| !last.ends_value();
+    statement.scope == Some(BraceKind::Code)
+        && matches!(place(statement), Place::Value)
+        && statement.nth_last(0).is_some_and(is_open)
+}
+
 /// Whether the `)` at the end is that of `if (x)`, after which a statement stands.
 fn ends_head(statement: Statement<'_>) -> bool {
     let mut depth = 0i32;

@@ -5,7 +5,9 @@
 //! Never invokes an external compiler or preprocessor.
 
 use crate::c_cfg::find_fn_declarator;
-use crate::c_preproc::{ForcedInclude, MAX_VARIANTS, PreprocConfig};
+use crate::c_preproc::{
+    ForcedInclude, ForcedIncludes, PreprocConfig, define_tokens, limit_variants,
+};
 use crate::cpp_cfg::{
     extract_declarator_ident, find_func_def_header, is_fn_proto, record_using_declaration,
     short_cpp_name, without_value,
@@ -113,12 +115,30 @@ impl CBuildMetadata {
         // The scanned folder comes last.
         let root = Some(&self.fallback_root).filter(|root| !root.as_os_str().is_empty());
         let by_hand = &self.cli_include_dirs;
-        let orders: BTreeSet<Vec<PathBuf>> = (builds.iter())
+        let order_of_build: Vec<Vec<PathBuf>> = (builds.iter())
             .map(|build| unique_paths(by_hand.iter().chain(&build.include_dirs).chain(root)))
             .collect();
-        let include_dirs = unique_paths(orders.iter().flatten());
+        let orders: BTreeSet<&Vec<PathBuf>> = order_of_build.iter().collect();
+        let mut orders: Vec<&Vec<PathBuf>> = orders.into_iter().collect();
+        orders.sort_by_key(|order| **order != order_of_build[0]);
+        let mut forced: BTreeMap<&Vec<ForcedInclude>, BTreeSet<usize>> = BTreeMap::new();
+        let place_of: BTreeMap<&Vec<PathBuf>, usize> = orders.iter().copied().zip(0..).collect();
+        for (build, order) in builds.iter().zip(&order_of_build) {
+            let of_files = forced.entry(&build.forced_includes).or_default();
+            if orders.len() > 1 {
+                of_files.insert(place_of[order]);
+            }
+        }
+        let mut forced_includes: Vec<ForcedIncludes> = (forced.into_iter())
+            .map(|(files, orders)| ForcedIncludes {
+                files: files.clone(),
+                orders: orders.into_iter().collect(),
+            })
+            .collect();
+        forced_includes.sort_by_key(|list| list.files != builds[0].forced_includes);
+        let include_dirs = unique_paths(orders.iter().copied().flatten());
         let include_orders = if orders.len() > 1 {
-            orders.into_iter().collect()
+            orders.into_iter().cloned().collect()
         } else {
             Arc::default()
         };
@@ -137,6 +157,7 @@ impl CBuildMetadata {
         let by_hand: BTreeMap<String, Option<String>> = self.cli_defines.iter().cloned().collect();
         said.retain(|name, _| !by_hand.contains_key(*name));
         let mut defines = Vec::new();
+        let mut partly_known = Vec::new();
         let mut undefines = Vec::new();
         for (name, answers) in said {
             let defined = answers.iter().flatten().count();
@@ -145,20 +166,30 @@ impl CBuildMetadata {
             if defined < builds.len() && (defined > 0 || answers.len() == builds.len()) {
                 undefines.push(name.clone());
             }
-            let values: BTreeSet<&Option<String>> = answers.into_iter().flatten().collect();
-            let values = values.into_iter().take(MAX_VARIANTS + 1);
-            defines.extend(values.map(|value| (name.clone(), value.clone())));
+            let mut values = BTreeMap::new();
+            for value in answers.into_iter().flatten() {
+                values.entry(define_tokens(value)).or_insert(value);
+            }
+            let mut values: Vec<_> = values.into_values().collect();
+            // Where only one can be followed, it is that of the first build.
+            let first = builds[0].defines.iter().find(|define| define.0 == *name);
+            let first = first.map(|(_, value)| define_tokens(value));
+            values.sort_by_key(|value| first.as_ref() != Some(&define_tokens(value)));
+            if limit_variants(&mut values) {
+                partly_known.push(name.clone());
+            }
+            defines.extend((values.into_iter()).map(|value| (name.clone(), value.clone())));
         }
         defines.extend(by_hand);
 
-        let forced_includes: BTreeSet<_> = builds.iter().map(|b| &b.forced_includes).collect();
         PreprocConfig {
             include_dirs,
             include_orders,
             defines,
+            partly_known,
             undefines,
             first_build: (builds.len() > 1).then(|| Arc::new(self.merge_builds(&builds[..1]))),
-            forced_includes: forced_includes.into_iter().cloned().collect(),
+            forced_includes,
             ..PreprocConfig::default()
         }
     }

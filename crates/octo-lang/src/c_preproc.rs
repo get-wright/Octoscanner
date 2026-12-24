@@ -5,16 +5,19 @@
 //! `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, and simple object-like & function-like
 //! `#define` macros under explicit depth, copy, token, and byte budgets without invoking any compiler.
 
-use crate::c_context::{BraceKind, Statement, Writer, is_statement_head, variables_at, what_opens};
+use crate::c_context::{
+    BraceKind, Statement, Writer, is_statement_head, needs_value, variables_at, what_opens,
+};
 use crate::header_lookup::{IncludeFacts, UnresolvedInclude};
 use octo_core::{
     ByteSpan, ExpansionId, FileId, IncompleteCode, IncompleteSiteKey, OriginSpan, SpanMap,
     SpanMapEntry,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::cell::LazyCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,7 +32,7 @@ pub struct PreprocConfig {
     /// `include_orders` says more.
     pub include_dirs: Vec<PathBuf>,
     /// The order of each build, if the file is built in several ways that do not search the same
-    /// directories in the same order.
+    /// directories in the same order. That of the first build comes first.
     pub include_orders: Arc<[Vec<PathBuf>]>,
     /// The options of the first build alone, if there are several.
     pub first_build: Option<Arc<PreprocConfig>>,
@@ -37,15 +40,16 @@ pub struct PreprocConfig {
     /// uses it.
     pub is_borrowed: bool,
     /// Predefined macros (`-D NAME` as `None`, `-D NAME=VALUE` as `Some(value)`). A name that is
-    /// there more than once can have each of the values, and others if they are more than
-    /// [`MAX_VARIANTS`].
+    /// there more than once can have each of the values, that of the first build before the others.
     pub defines: Vec<(String, Option<String>)>,
+    /// Names in `defines` of which some values were left out.
+    pub partly_known: Vec<String>,
     /// Explicitly undefined macros (`-U NAME`), distinguished from unknown build flags. A name that
     /// is also in `defines` can be either.
     pub undefines: Vec<String>,
     /// Files that count as included before the first line (`-include`, `-imacros`), for each way in
-    /// which the file is built.
-    pub forced_includes: Vec<Vec<ForcedInclude>>,
+    /// which the file is built, that of the first build first.
+    pub forced_includes: Vec<ForcedIncludes>,
     /// Maximum nested macro expansion depth (default `32`).
     pub max_macro_depth: u32,
     /// Maximum nested `#include` depth (default `16`).
@@ -64,6 +68,7 @@ impl Default for PreprocConfig {
             first_build: None,
             is_borrowed: false,
             defines: Vec::new(),
+            partly_known: Vec::new(),
             undefines: Vec::new(),
             forced_includes: Vec::new(),
             max_macro_depth: 32,
@@ -76,7 +81,30 @@ impl Default for PreprocConfig {
 
 /// How many values of a macro, or files for one `#include`, are taken from the build options. The
 /// others are left out, and reported with [`IncompleteCode::AmbiguousPreprocessorBranch`].
-pub(crate) const MAX_VARIANTS: usize = 4;
+const MAX_VARIANTS: usize = 4;
+
+/// Leaves out what is too much. What the first build has comes first and stays. Returns whether
+/// something was left out.
+pub(crate) fn limit_variants<T>(variants: &mut Vec<T>) -> bool {
+    let is_limited = variants.len() > MAX_VARIANTS;
+    variants.truncate(MAX_VARIANTS);
+    is_limited
+}
+
+/// The value of a `-D` as the code sees it: `0` and ` 0` are the same.
+pub(crate) fn define_tokens(value: &Option<String>) -> String {
+    let tokens = tokenize(FileId(0), value.as_deref().unwrap_or("1"));
+    let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
+    texts.join(" ")
+}
+
+/// What some of the builds include before the first line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForcedIncludes {
+    pub files: Vec<ForcedInclude>,
+    /// The search orders of these builds, by their place in [`PreprocConfig::include_orders`].
+    pub orders: Vec<usize>,
+}
 
 /// A file that the build options include before the first line of the source.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -90,6 +118,28 @@ pub struct ForcedInclude {
 
 /// The search order of each build that the current code belongs to.
 type SearchOrders<'c> = Rc<[&'c [PathBuf]]>;
+
+/// What can go on at one place, as the builds do not agree or a macro has several values.
+struct Ways<T> {
+    followed: Vec<T>,
+    /// Whether there are more.
+    is_limited: bool,
+}
+
+/// A macro that may be several things, and what it is taken for in turn.
+struct OpenMacro {
+    name: String,
+    may_be: Rc<MayBe>,
+    choices: Vec<Rc<MayBe>>,
+}
+
+struct HeaderWay<'c> {
+    name: String,
+    /// `None` if it is not found.
+    path: Option<PathBuf>,
+    /// The builds for which it is so.
+    orders: SearchOrders<'c>,
+}
 
 /// Header file read and expanded during bounded C preprocessing.
 #[derive(Clone, Debug)]
@@ -107,12 +157,20 @@ pub(crate) struct PreprocOutput {
     pub included_headers: Vec<IncludedHeader>,
     pub include_facts: IncludeFacts,
     pub incomplete: Vec<IncompleteSiteKey>,
-    answers: Answers,
+    choices: Choices,
 }
 
-/// What each `#if` and `#elif` came to, by its file and place. It is unknown if it was not always the
-/// same.
-type Answers = FxHashMap<(PathBuf, u32), CondVal>;
+/// What the `#if` and `#elif` at each place came to: known if it was always the same. A place is the
+/// [`Preprocessor::visit`] of its file and the offset in it.
+type Answers = FxHashMap<(u64, u32), CondVal>;
+
+/// What one build makes of the file.
+#[derive(Clone, Debug)]
+struct Choices {
+    answers: Answers,
+    /// The macros at its end.
+    macros: MacroTable,
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TokKind {
@@ -203,6 +261,7 @@ enum Meaning {
     DefinedElsewhere,
 }
 
+#[derive(Debug)]
 struct MayBe {
     meanings: Vec<Meaning>,
     /// The condition that decides between them, one for each of its branches. `None` if there is more
@@ -214,6 +273,24 @@ impl MayBe {
     fn only(meaning: Meaning) -> Rc<Self> {
         Rc::new(Self {
             meanings: vec![meaning],
+            condition: None,
+        })
+    }
+
+    /// The same, if only whether there is a definition counts, and not what is in it.
+    fn without_values(&self) -> Rc<Self> {
+        let mut meanings = Vec::new();
+        for meaning in &self.meanings {
+            push_unique(
+                &mut meanings,
+                match meaning {
+                    Meaning::Undefined => meaning,
+                    _ => &Meaning::DefinedElsewhere,
+                },
+            );
+        }
+        Rc::new(Self {
+            meanings,
             condition: None,
         })
     }
@@ -300,6 +377,8 @@ struct CondFrame {
     shared_else_below: usize,
     /// How many branches so far have such an `else`.
     shared_elses: u32,
+    /// Whether its branches cannot stand next to each other.
+    is_cut: bool,
     /// The conditions of its branches, as [`Preprocessor::condition_text`] gives them.
     condition: String,
     saved_state: Option<MacroTable>,
@@ -317,8 +396,23 @@ enum GroupShape {
     /// A branch goes on with a statement from before the group, as in `} else {` and `case 1:`, or
     /// leaves one for the code after it, as in `if (x)`. The branches follow each other as they are.
     Joined,
+    /// Each branch only adds to a condition, as in `if (a` with `&& b`. As the build may have none of
+    /// them, they become `&& (1 || (1 && b))`.
+    Appended,
+    /// The same with `b &&`.
+    Prepended,
     /// A branch leaves other braces or parentheses open than it found. Only `#else` is kept.
     Split,
+}
+
+/// Where the code between the branches of a group stands.
+#[derive(Copy, Clone)]
+enum Border {
+    Start,
+    /// Before a branch that has a condition, or has none.
+    Elif,
+    Else,
+    End,
 }
 
 /// Scans a C++ raw string literal starting at `start` (`R"delim(...)delim"`, `u8R"..."`,
@@ -368,7 +462,7 @@ pub(crate) fn preprocess_c(
 ) -> PreprocOutput {
     let ask_first_build = || {
         let config = config.first_build.as_ref()?;
-        Some(preprocess_c(root_file_id, root_path, root_text, config).answers)
+        Some(preprocess_c(root_file_id, root_path, root_text, config).choices)
     };
     let orders: SearchOrders = match &config.include_orders[..] {
         [] => Rc::new([&config.include_dirs[..]]),
@@ -376,8 +470,9 @@ pub(crate) fn preprocess_c(
     };
     let mut pp = Preprocessor {
         config,
+        visit: 0,
         answers: Answers::default(),
-        answers_of_first_build: LazyCell::new(&ask_first_build),
+        first_build: LazyCell::new(&ask_first_build),
         orders,
         macros: FxHashMap::default(),
         include_stack: Vec::new(),
@@ -405,6 +500,7 @@ pub(crate) fn preprocess_c(
         emitted_tokens: 0,
         budget_exceeded: false,
         assumed_undefined: FxHashSet::default(),
+        unseen_files: 0,
         changes: FxHashMap::default(),
         incomplete: Vec::new(),
         reported_sites: FxHashSet::default(),
@@ -434,15 +530,16 @@ pub(crate) fn preprocess_c(
             has_token_paste: body.iter().any(|t| t.text == "##"),
             body,
         }));
-        let known = may_be.entry(name).or_default();
-        let is_defined = |m: &&Meaning| matches!(m, Meaning::Defined(_));
-        if known.iter().filter(is_defined).count() < MAX_VARIANTS {
-            push_unique(known, &value);
-        } else {
-            push_unique(known, &Meaning::DefinedElsewhere);
-        }
+        push_unique(may_be.entry(name).or_default(), &value);
     }
-    for (name, meanings) in may_be {
+    for name in &config.partly_known {
+        push_unique(may_be.entry(name).or_default(), &Meaning::DefinedElsewhere);
+    }
+    for (name, mut meanings) in may_be {
+        let first = config.first_build.as_ref();
+        if first.is_some_and(|first| first.defines.iter().any(|define| define.0 == *name)) {
+            meanings.sort_by_key(|meaning| matches!(meaning, Meaning::Undefined));
+        }
         let may_be = MayBe {
             meanings,
             condition: None,
@@ -476,14 +573,19 @@ pub(crate) fn preprocess_c(
         included_headers: pp.included_headers,
         include_facts: facts,
         incomplete: pp.incomplete,
-        answers: pp.answers,
+        choices: Choices {
+            answers: pp.answers,
+            macros: pp.macros,
+        },
     }
 }
 
 struct Preprocessor<'c> {
     config: &'c PreprocConfig,
+    /// Stands for the files that are being read and where each one is included.
+    visit: u64,
     answers: Answers,
-    answers_of_first_build: LazyCell<Option<Answers>, &'c dyn Fn() -> Option<Answers>>,
+    first_build: LazyCell<Option<Choices>, &'c dyn Fn() -> Option<Choices>>,
     orders: SearchOrders<'c>,
     macros: MacroTable,
     include_stack: Vec<PathBuf>,
@@ -524,6 +626,7 @@ struct Preprocessor<'c> {
     budget_exceeded: bool,
     /// Names that a condition says are no macros. A file that is not found may define them.
     assumed_undefined: FxHashSet<String>,
+    unseen_files: u32,
     /// How many `#define` and `#undef` were read for a name.
     changes: FxHashMap<String, u32>,
     incomplete: Vec<IncompleteSiteKey>,
@@ -550,6 +653,32 @@ impl<'c> Preprocessor<'c> {
             return false;
         }
         true
+    }
+
+    /// Writes what separates the branches of a group, if they need it.
+    fn emit_border(&mut self, shape: GroupShape, border: Border, origin: OriginSpan) {
+        use GroupShape::{Appended, Prepended, Whole};
+        let text = match (shape, border) {
+            (Whole, Border::Start) => "\nif (1) {\n",
+            (Whole, Border::Elif) => "\n} else if (1) {\n",
+            (Whole, Border::Else) => "\n} else {\n",
+            (Whole, Border::End) => "\n}\n",
+            (Appended, Border::Start) => "&& (1 || (1",
+            (Appended, Border::Elif | Border::Else) => ")) && (1 || (1",
+            (Appended, Border::End) => "))",
+            (Prepended, Border::Start) => "(1 || (",
+            (Prepended, Border::Elif | Border::Else) => "1)) && (1 || (",
+            (Prepended, Border::End) => "1)) &&",
+            (GroupShape::Joined | GroupShape::Split, _) => return,
+        };
+        if shape == Whole {
+            return self.emit_synthetic_raw(text, origin);
+        }
+        for mut tok in tokenize(FileId(0), text) {
+            tok.origin = origin;
+            tok.leading_space = true;
+            self.emit_token(&tok);
+        }
     }
 
     fn emit_token(&mut self, tok: &PpToken) {
@@ -777,7 +906,7 @@ impl<'c> Preprocessor<'c> {
                                 self.leave_branch(&mut frame);
                                 let tested = tested_macro(dir_name, args);
                                 let cond = self.eval_condition(tested, args, dir_origin);
-                                let cond = self.settle(cond, frame.shape, dir_origin);
+                                let cond = self.settle(cond, frame.is_cut, dir_origin);
                                 frame.condition += &self.condition_text(line, tested);
                                 match cond {
                                     CondVal::False => {
@@ -785,12 +914,7 @@ impl<'c> Preprocessor<'c> {
                                     }
                                     CondVal::True => {
                                         if frame.ambiguous {
-                                            if frame.shape == GroupShape::Whole {
-                                                self.emit_synthetic_raw(
-                                                    "\n} else if (1) {\n",
-                                                    dir_origin,
-                                                );
-                                            }
+                                            self.emit_border(frame.shape, Border::Elif, dir_origin);
                                             frame.emitted_branches += 1;
                                         }
                                         frame.branch_active = true;
@@ -809,19 +933,17 @@ impl<'c> Preprocessor<'c> {
                                         } else {
                                             if !frame.ambiguous {
                                                 frame.ambiguous = true;
-                                                if frame.shape == GroupShape::Whole {
-                                                    self.emit_synthetic_raw(
-                                                        "\nif (1) {\n",
-                                                        dir_origin,
-                                                    );
-                                                }
+                                                self.emit_border(
+                                                    frame.shape,
+                                                    Border::Start,
+                                                    dir_origin,
+                                                );
                                             } else {
-                                                if frame.shape == GroupShape::Whole {
-                                                    self.emit_synthetic_raw(
-                                                        "\n} else if (1) {\n",
-                                                        dir_origin,
-                                                    );
-                                                }
+                                                self.emit_border(
+                                                    frame.shape,
+                                                    Border::Elif,
+                                                    dir_origin,
+                                                );
                                             }
                                             self.enter_branch(&mut frame, tested);
                                             frame.emitted_branches += 1;
@@ -846,9 +968,7 @@ impl<'c> Preprocessor<'c> {
                                 frame.branch_active = false;
                             } else if frame.ambiguous {
                                 self.leave_branch(&mut frame);
-                                if frame.shape == GroupShape::Whole {
-                                    self.emit_synthetic_raw("\n} else {\n", dir_origin);
-                                }
+                                self.emit_border(frame.shape, Border::Else, dir_origin);
                                 frame.emitted_branches += 1;
                                 frame.branch_active = true;
                             } else {
@@ -865,9 +985,7 @@ impl<'c> Preprocessor<'c> {
                             let unknown_from = frame.unknown_from;
                             if frame.ambiguous {
                                 self.leave_branch(&mut frame);
-                                if frame.shape == GroupShape::Whole {
-                                    self.emit_synthetic_raw("\n}\n", dir_origin);
-                                }
+                                self.emit_border(frame.shape, Border::End, dir_origin);
                                 self.finalize_ambiguous_macros(frame);
                             }
                             self.leave_condition(unknown_from);
@@ -1026,12 +1144,18 @@ impl<'c> Preprocessor<'c> {
             && may_be.is_some_and(|m| m.meanings.len() > 1 && m.meanings.iter().any(is_name))
     }
 
-    fn note_unresolved(&mut self, path: String) {
+    /// A file that is not read may define what a condition took for undefined.
+    fn expect_unseen_code(&mut self) {
+        self.unseen_files += 1;
         for name in &self.assumed_undefined {
             if is_defined(&self.macros, name) == CondVal::False {
                 self.macros.remove(name);
             }
         }
+    }
+
+    fn note_unresolved(&mut self, path: String) {
+        self.expect_unseen_code();
         let conditional = self.unknown_conditions > 0;
         self.include_facts
             .unresolved
@@ -1189,11 +1313,17 @@ impl<'c> Preprocessor<'c> {
             return frame;
         }
         frame.shape = group_shape(lines, line_idx, &self.macros);
-        let cond = self.settle(cond, frame.shape, dir_origin);
+        if frame.shape != GroupShape::Split && !self.is_statement_start() {
+            frame.shape = GroupShape::Joined;
+            if self.config.first_build.is_some() && self.is_in_function() && self.needs_value() {
+                frame.shape = shape_in_condition(lines, line_idx);
+                frame.is_cut = frame.shape == GroupShape::Joined;
+            }
+        }
+        frame.is_cut |= frame.shape == GroupShape::Split;
+        let cond = self.settle(cond, frame.is_cut, dir_origin);
         if frame.shape == GroupShape::Split {
             self.record(dir_origin, IncompleteCode::UnsupportedLanguageConstruct);
-        } else if !self.is_statement_start() {
-            frame.shape = GroupShape::Joined;
         }
         match cond {
             CondVal::True => {
@@ -1208,9 +1338,7 @@ impl<'c> Preprocessor<'c> {
                 // With split braces, only the `#else` branch is kept, so that syntax stays valid.
                 if frame.shape != GroupShape::Split {
                     self.enter_branch(&mut frame, tested);
-                    if frame.shape == GroupShape::Whole {
-                        self.emit_synthetic_raw("\nif (1) {\n", dir_origin);
-                    }
+                    self.emit_border(frame.shape, Border::Start, dir_origin);
                     frame.branch_active = true;
                     frame.ambiguous = true;
                     frame.emitted_branches = 1;
@@ -1234,7 +1362,7 @@ impl<'c> Preprocessor<'c> {
                 text += &format!(" {name} {count}");
             }
         }
-        text + &format!(" after {} headers\n", self.include_facts.unresolved.len())
+        text + &format!(" after {} unseen files\n", self.unseen_files)
     }
 
     /// The words in `tokens`, and in what the macros among them may stand for.
@@ -1257,42 +1385,53 @@ impl<'c> Preprocessor<'c> {
     }
 
     /// What `read` finds in `tokens` for each combination of what the macros in them may be. Of those
-    /// that would make too many, it does not know the value.
-    fn read_each<T>(&mut self, tokens: &[PpToken], read: impl Fn(&mut Self) -> T) -> Vec<T> {
+    /// that would make too many, nothing is known, and the second result is `true`.
+    fn read_each<T>(
+        &mut self,
+        tokens: &[PpToken],
+        read: impl Fn(&mut Self) -> T,
+    ) -> (Vec<T>, bool) {
         let mut combinations = 1;
-        let mut open: Vec<(String, Rc<MayBe>, Vec<Meaning>)> = Vec::new();
+        let mut is_limited = false;
+        let mut open = Vec::new();
         for name in self.names_behind(tokens) {
             let Some(may_be) = self.macros.get(name).filter(|m| m.meanings.len() > 1) else {
                 continue;
             };
-            let mut meanings = may_be.meanings.clone();
-            if combinations * meanings.len() > MAX_COPIES {
-                meanings = vec![Meaning::DefinedElsewhere];
-            }
-            combinations *= meanings.len();
-            open.push((name.to_string(), Rc::clone(may_be), meanings));
+            let choices = if combinations * may_be.meanings.len() > MAX_COPIES {
+                is_limited = true;
+                vec![may_be.without_values()]
+            } else {
+                may_be.meanings.iter().cloned().map(MayBe::only).collect()
+            };
+            combinations *= choices.len();
+            open.push(OpenMacro {
+                name: name.to_string(),
+                may_be: Rc::clone(may_be),
+                choices,
+            });
         }
         let mut found = Vec::new();
         self.read_with(&open, &read, &mut found);
-        found
+        (found, is_limited)
     }
 
     fn read_with<T>(
         &mut self,
-        open: &[(String, Rc<MayBe>, Vec<Meaning>)],
+        open: &[OpenMacro],
         read: &impl Fn(&mut Self) -> T,
         found: &mut Vec<T>,
     ) {
-        let Some(((name, may_be, meanings), open)) = open.split_first() else {
+        let Some((first, open)) = open.split_first() else {
             found.push(read(self));
             return;
         };
-        for meaning in meanings {
-            let only = MayBe::only(meaning.clone());
-            self.macros.insert(name.clone(), only);
+        for choice in &first.choices {
+            self.macros.insert(first.name.clone(), Rc::clone(choice));
             self.read_with(open, read, found);
         }
-        self.macros.insert(name.clone(), Rc::clone(may_be));
+        self.macros
+            .insert(first.name.clone(), Rc::clone(&first.may_be));
     }
 
     /// Starts a branch that is taken if its condition, about which `tested` may tell something, holds.
@@ -1339,6 +1478,13 @@ impl<'c> Preprocessor<'c> {
             for meaning in branches.iter().flat_map(|branch| meanings(branch, name)) {
                 push_unique(&mut may_be, meaning);
             }
+            // Where only one can stand, the first is taken.
+            if may_be.len() > 1
+                && let Some(first) = self.first_build.as_ref()
+            {
+                let known = meanings(&first.macros, name);
+                may_be.sort_by_key(|meaning| !known.iter().any(|k| same_meaning(k, meaning)));
+            }
             use Meaning::{DefinedElsewhere, Undefined};
             if let [Undefined, DefinedElsewhere] | [DefinedElsewhere, Undefined] = may_be[..] {
                 self.macros.remove(name);
@@ -1363,27 +1509,70 @@ impl<'c> Preprocessor<'c> {
     ) {
         if include_depth >= self.config.max_include_depth {
             self.record(dir_origin, IncompleteCode::PreprocBudgetExceeded);
+            self.expect_unseen_code();
             return;
         }
 
-        let paths = self.header_paths(args);
-        if paths.is_empty() {
+        let (names, mut is_limited) = self.header_names(args);
+        if names.is_empty() {
             self.record(dir_origin, IncompleteCode::MissingHeader);
+            self.expect_unseen_code();
         }
-        self.include_each(&paths, dir_origin, |pp, (name, is_quoted)| {
-            pp.include_file(name, *is_quoted, current_dir, dir_origin, include_depth);
+        let mut followed = Vec::new();
+        for (name, is_quoted) in names {
+            let found = self.resolve_header(&name, is_quoted, current_dir);
+            is_limited |= found.is_limited;
+            followed.extend(found.followed);
+        }
+        let mut ways = Ways {
+            followed,
+            is_limited,
+        };
+        let shape = self.shape_of_headers(&ways.followed);
+        if shape == GroupShape::Split && self.config.first_build.is_some() {
+            ways.followed.truncate(1);
+            ways.is_limited = true;
+        }
+        self.include_each(&ways, shape, dir_origin, |pp, way| {
+            pp.include_header(way, dir_origin, include_depth);
         });
+    }
+
+    /// How the code in several headers for one `#include` fits next to each other, as if they were the
+    /// branches of a group.
+    fn shape_of_headers(&self, ways: &[HeaderWay<'_>]) -> GroupShape {
+        if ways.len() < 2 {
+            return GroupShape::Joined;
+        }
+        if self.needs_value() {
+            return GroupShape::Split;
+        }
+        if !self.is_statement_start() {
+            return GroupShape::Joined;
+        }
+        let codes: Vec<String> = (ways.iter())
+            .map(|way| {
+                way.path
+                    .as_ref()
+                    .and_then(|path| fs::read_to_string(path).ok())
+            })
+            .map(Option::unwrap_or_default)
+            .collect();
+        let group = format!("#if 0\n{}\n#endif\n", codes.join("\n#elif 0\n"));
+        group_shape(&split_lines(tokenize(FileId(0), &group)), 0, &self.macros)
     }
 
     /// Goes on with each of `ways` from here, as with the branches of an unknown condition.
     fn include_each<T>(
         &mut self,
-        ways: &[T],
+        ways: &Ways<T>,
+        shape: GroupShape,
         origin: OriginSpan,
         mut include: impl FnMut(&mut Self, &T),
     ) {
-        if let [] | [_] = ways {
-            return ways.iter().for_each(|way| include(self, way));
+        let mut is_limited = ways.is_limited;
+        if ways.followed.len() < 2 && !is_limited {
+            return ways.followed.iter().for_each(|way| include(self, way));
         }
         self.record(origin, IncompleteCode::AmbiguousPreprocessorBranch);
         let unknown_from = self.enter_unknown_condition();
@@ -1395,82 +1584,121 @@ impl<'c> Preprocessor<'c> {
             ..CondFrame::default()
         };
         let start = self.emitted_tokens;
-        for (done, way) in ways.iter().enumerate() {
+        for (done, way) in ways.followed.iter().enumerate() {
             // The code after it needs room too, if each way brings the same big header.
             let next = (self.emitted_tokens - start) / done.max(1);
             if done > 0 && self.emitted_tokens + next > self.config.max_expanded_tokens / 3 {
                 self.record(origin, IncompleteCode::PreprocBudgetExceeded);
+                is_limited = true;
                 break;
             }
+            let border = if done == 0 {
+                Border::Start
+            } else {
+                Border::Elif
+            };
+            self.emit_border(shape, border, origin);
             self.enter_branch(&mut branches, None);
             include(self, way);
+            self.leave_branch(&mut branches);
+        }
+        self.emit_border(shape, Border::End, origin);
+        if is_limited {
+            self.enter_branch(&mut branches, None);
+            self.forget_changes(&branches.branch_snapshots);
+            self.expect_unseen_code();
             self.leave_branch(&mut branches);
         }
         self.finalize_ambiguous_macros(branches);
         self.leave_condition(unknown_from);
     }
 
+    /// What some of the `branches` did to a macro, another one can do in its own way.
+    fn forget_changes(&mut self, branches: &[MacroTable]) {
+        for (name, may_be) in branches.iter().flatten() {
+            let before = self.macros.get(name);
+            if before.is_some_and(|before| !Rc::ptr_eq(before, may_be)) {
+                self.macros.remove(name);
+            }
+        }
+    }
+
     /// Reads the files that the options of each build include before the first line.
     fn include_forced_files(&mut self, only_macros: bool, origin: OriginSpan) {
-        // Two builds can name the same file from different folders. This is not known earlier, as the
-        // file can appear while `watch` runs.
-        let real_path = |file: &&ForcedInclude| {
-            let path = file.dir.join(&file.name);
-            fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(&file.name))
-        };
         let builds = &self.config.forced_includes;
         // A header that borrows options needs no code that only some of the others include: it is
         // analyzed with those.
         let has_code = |file: &ForcedInclude| {
-            let is_shared = || builds.iter().all(|list| list.contains(file));
+            let is_shared = || builds.iter().all(|build| build.files.contains(file));
             !file.only_macros && (!self.config.is_borrowed || is_shared())
         };
-        let mut seen: FxHashSet<Vec<PathBuf>> = FxHashSet::default();
-        let mut lists: Vec<Vec<&ForcedInclude>> = (builds.iter())
-            .map(|list| list.iter().filter(|file| has_code(file) != only_macros))
-            .map(Iterator::collect)
-            .collect();
-        lists.retain(|list| seen.insert(list.iter().map(real_path).collect()));
-        lists.truncate(MAX_VARIANTS);
-        self.include_each(&lists, origin, |pp, list| {
-            for file in list {
-                pp.include_file(&file.name, true, Some(&file.dir), origin, 0);
+        let files_of = |build: &'c ForcedIncludes| -> Vec<&'c ForcedInclude> {
+            let files = build.files.iter();
+            files.filter(|file| has_code(file) != only_macros).collect()
+        };
+        // Two builds can name the same file from different folders. This is not known earlier, as the
+        // file can appear while `watch` runs.
+        let places = |files: &[&ForcedInclude]| -> Vec<PathBuf> {
+            let place = |file: &&ForcedInclude| real_place(&file.dir.join(&file.name));
+            let places = files.iter().map(|file| (place(file), &file.name));
+            places
+                .map(|(place, name)| place.unwrap_or_else(|| name.into()))
+                .collect()
+        };
+        let mut followed: Vec<(Vec<&ForcedInclude>, Vec<&'c [PathBuf]>)> = Vec::new();
+        let mut way_of: FxHashMap<Vec<PathBuf>, usize> = FxHashMap::default();
+        for build in builds {
+            let files = files_of(build);
+            let way = *way_of.entry(places(&files)).or_insert(followed.len());
+            if way == followed.len() {
+                followed.push((files, Vec::new()));
             }
+            let orders = build.orders.iter();
+            (followed[way].1).extend(orders.map(|at| &self.config.include_orders[*at][..]));
+        }
+        let is_limited = limit_variants(&mut followed);
+        let ways = Ways {
+            followed,
+            is_limited,
+        };
+        self.include_each(&ways, GroupShape::Joined, origin, |pp, (files, orders)| {
+            let all = Rc::clone(&pp.orders);
+            if !orders.is_empty() {
+                pp.orders = orders.as_slice().into();
+            }
+            for file in files {
+                let ways = pp.resolve_header(&file.name, true, Some(&file.dir));
+                pp.include_each(&ways, GroupShape::Joined, origin, |pp, way| {
+                    pp.include_header(way, origin, 0);
+                });
+            }
+            pp.orders = all;
         });
     }
 
-    /// The headers that `#include` may name, by their path and whether it is quoted.
-    fn header_paths(&mut self, args: &[PpToken]) -> Vec<(String, bool)> {
+    /// The headers that `#include` may name, by their path and whether it is quoted, and whether there
+    /// may be more.
+    fn header_names(&mut self, args: &[PpToken]) -> (Vec<(String, bool)>, bool) {
         if let Some(path) = header_path(args) {
-            return vec![path];
+            return (vec![path], false);
         }
-        let mut paths = self.read_each(args, |pp| {
+        let (mut names, is_limited) = self.read_each(args, |pp| {
             header_path(&pp.expand_tokens(args, 0, &mut FxHashSet::default()))
         });
         let mut seen = FxHashSet::default();
-        paths.retain(|path| seen.insert(path.clone()));
-        paths.into_iter().flatten().collect()
+        names.retain(|name| seen.insert(name.clone()));
+        (names.into_iter().flatten().collect(), is_limited)
     }
 
-    fn include_file(
-        &mut self,
-        header_name: &str,
-        is_quoted: bool,
-        current_dir: Option<&Path>,
-        dir_origin: OriginSpan,
-        include_depth: u32,
-    ) {
-        let ways = self.resolve_header(header_name, is_quoted, current_dir);
-        self.include_each(&ways, dir_origin, |pp, (path, orders)| {
-            let outer = std::mem::replace(&mut pp.orders, Rc::clone(orders));
-            if let Some(path) = path {
-                pp.include_path(path, header_name, dir_origin, include_depth);
-            } else {
-                pp.record(dir_origin, IncompleteCode::MissingHeader);
-                pp.note_unresolved(header_name.to_string());
-            }
-            pp.orders = outer;
-        });
+    fn include_header(&mut self, way: &HeaderWay<'c>, origin: OriginSpan, include_depth: u32) {
+        let outer = std::mem::replace(&mut self.orders, Rc::clone(&way.orders));
+        if let Some(path) = &way.path {
+            self.include_path(path, &way.name, origin, include_depth);
+        } else {
+            self.record(origin, IncompleteCode::MissingHeader);
+            self.note_unresolved(way.name.clone());
+        }
+        self.orders = outer;
     }
 
     fn include_path(
@@ -1512,10 +1740,17 @@ impl<'c> Preprocessor<'c> {
             path: path.to_path_buf(),
         });
 
+        let outer = self.visit;
+        self.visit = {
+            let mut hasher = FxHasher::default();
+            (outer, dir_origin.range.start, &canon).hash(&mut hasher);
+            hasher.finish()
+        };
         self.include_stack.push(canon);
         let header_dir = path.parent();
         self.process_source(header_id, header_dir, &content_arc, include_depth + 1);
         self.include_stack.pop();
+        self.visit = outer;
     }
 
     /// Forgets the text so far, but not the macros.
@@ -1534,49 +1769,58 @@ impl<'c> Preprocessor<'c> {
         self.at_line_start = true;
     }
 
-    /// The file that an `#include` means, or `None` if it is not found, with the builds for which it
-    /// is so. There are several if the builds do not find the same.
+    /// The files that `#include` finds for the builds here.
     fn resolve_header(
         &self,
-        header_name: &str,
+        name: &str,
         is_quoted: bool,
         current_dir: Option<&Path>,
-    ) -> Vec<(Option<PathBuf>, SearchOrders<'c>)> {
-        let path_in = |dir: &Path| Some(dir.join(header_name)).filter(|path| path.is_file());
+    ) -> Ways<HeaderWay<'c>> {
+        let path_in = |dir: &Path| Some(dir.join(name)).filter(|path| path.is_file());
+        let way = |path: Option<PathBuf>, orders| HeaderWay {
+            name: name.to_string(),
+            path,
+            orders,
+        };
         let beside = current_dir.filter(|_| is_quoted).and_then(path_in);
         if beside.is_some() || self.orders.len() == 1 {
             let path = beside.or_else(|| self.orders[0].iter().find_map(|dir| path_in(dir)));
-            return vec![(path, Rc::clone(&self.orders))];
+            return Ways {
+                followed: vec![way(path, Rc::clone(&self.orders))],
+                is_limited: false,
+            };
         }
         // Builds share most directories, so ask for each one once.
         let has_file: FxHashSet<&PathBuf> = (self.config.include_dirs.iter())
             .filter(|dir| path_in(dir).is_some())
             .collect();
-        let mut builds_of: BTreeMap<Option<&PathBuf>, Vec<&'c [PathBuf]>> = BTreeMap::new();
+        let mut found: Vec<(Option<PathBuf>, Vec<&'c [PathBuf]>)> = Vec::new();
+        let mut way_of_dir: FxHashMap<Option<&PathBuf>, usize> = FxHashMap::default();
+        // Two directories can be the same one.
+        let mut way_of_place: FxHashMap<Option<PathBuf>, usize> = FxHashMap::default();
         for order in self.orders.iter() {
             let dir = order.iter().find(|dir| has_file.contains(dir));
-            builds_of.entry(dir).or_default().push(order);
+            let way = *way_of_dir.entry(dir).or_insert_with(|| {
+                let path = dir.map(|dir| dir.join(name));
+                let place = path.as_deref().and_then(real_place);
+                *way_of_place.entry(place).or_insert_with(|| {
+                    found.push((path, Vec::new()));
+                    found.len() - 1
+                })
+            });
+            found[way].1.push(order);
         }
-        if self.config.is_borrowed && builds_of.len() > 1 {
-            builds_of.remove(&None);
+        if self.config.is_borrowed && found.len() > 1 {
+            found.retain(|(path, _)| path.is_some());
         }
-        // Two directories can be the same one. Of hundreds, only the first few are followed.
-        let mut ways: Vec<(Option<PathBuf>, Vec<&'c [PathBuf]>)> = Vec::new();
-        let real_path = |path: &Option<PathBuf>| fs::canonicalize(path.as_ref()?).ok();
-        for (dir, builds) in builds_of {
-            let path = dir.map(|dir| dir.join(header_name));
-            let real = real_path(&path);
-            if let Some(way) = ways.iter_mut().find(|way| real_path(&way.0) == real) {
-                way.1.extend(builds);
-            } else if ways.len() < MAX_VARIANTS {
-                ways.push((path, builds));
-            } else {
-                break;
-            }
+        let is_limited = limit_variants(&mut found);
+        let followed = found
+            .into_iter()
+            .map(|(path, builds)| way(path, builds.into()));
+        Ways {
+            followed: followed.collect(),
+            is_limited,
         }
-        (ways.into_iter())
-            .map(|(path, builds)| (path, builds.into()))
-            .collect()
     }
 
     fn expand_tokens(
@@ -1670,7 +1914,9 @@ impl<'c> Preprocessor<'c> {
         }
         if self.copies * defs.len() > MAX_COPIES {
             self.record(tokens[i].origin, IncompleteCode::PreprocBudgetExceeded);
-            defs.retain(Option::is_some);
+            let is_plain = self.config.first_build.is_some()
+                && matches!(may_be.first(), Some(Meaning::Undefined));
+            defs.retain(|def| def.is_none() == is_plain);
             defs.truncate(1);
         }
         let several = defs.len() > 1;
@@ -1816,24 +2062,26 @@ impl<'c> Preprocessor<'c> {
 
     /// The answer of the first build to an unknown condition, if the group cuts through a call or a
     /// block: its branches cannot stand next to each other.
-    fn settle(&mut self, cond: CondVal, shape: GroupShape, origin: OriginSpan) -> CondVal {
-        let file = self.include_stack.last().cloned().unwrap_or_default();
-        let place = (file, origin.range.start);
-        let is_cut = shape == GroupShape::Split || self.open_parens > 0;
-        let first = if is_cut && cond == CondVal::Unknown {
-            let answers = self.answers_of_first_build.as_ref();
-            answers.and_then(|answers| answers.get(&place).copied())
-        } else {
-            None
-        };
+    fn settle(&mut self, cond: CondVal, is_cut: bool, origin: OriginSpan) -> CondVal {
+        let place = (self.visit, origin.range.start);
         let known = self.answers.entry(place).or_insert(cond);
         if *known != cond {
             *known = CondVal::Unknown;
         }
-        if first.is_some() {
+        if is_cut
+            && cond == CondVal::Unknown
+            && let Some(first) = self.first_build.as_ref()
+            && let Some(&first) = first.answers.get(&place)
+        {
             self.record(origin, IncompleteCode::AmbiguousPreprocessorBranch);
+            return first;
         }
-        first.unwrap_or(cond)
+        cond
+    }
+
+    /// Whether the code stands in the middle of an expression, where one more operand has to follow.
+    fn needs_value(&self) -> bool {
+        self.open_parens > 0 || needs_value(self.statement())
     }
 
     fn eval_condition(
@@ -1844,7 +2092,7 @@ impl<'c> Preprocessor<'c> {
     ) -> CondVal {
         let Some(test) = tested else {
             // It is known if it is the same whatever the macros are.
-            let answers = self.read_each(args, |pp| pp.eval_if_expr(args, origin));
+            let (answers, _) = self.read_each(args, |pp| pp.eval_if_expr(args, origin));
             return match &answers[..] {
                 [first, rest @ ..] if rest.iter().all(|other| other == first) => *first,
                 _ => CondVal::Unknown,
@@ -2126,6 +2374,12 @@ fn macro_defs_eq(a: &MacroDef, b: &MacroDef) -> bool {
             .all(|(x, y)| x.kind == y.kind && x.text == y.text)
 }
 
+/// The path with a real folder. A link stays one, as `#include "x.h"` looks next to it.
+fn real_place(path: &Path) -> Option<PathBuf> {
+    let folder = fs::canonicalize(path.parent()?).ok()?;
+    Some(folder.join(path.file_name()?)).filter(|path| path.is_file())
+}
+
 fn push_unique(meanings: &mut Vec<Meaning>, new: &Meaning) {
     if !meanings.iter().any(|known| same_meaning(known, new)) {
         meanings.push(new.clone());
@@ -2256,6 +2510,39 @@ fn group_shape(lines: &[Vec<PpToken>], start_idx: usize, macros: &MacroTable) ->
         (true, _) => GroupShape::Split,
         (false, true) => GroupShape::Joined,
         (false, false) => GroupShape::Whole,
+    }
+}
+
+/// Whether each branch of a group in the middle of an expression only adds to a condition.
+fn shape_in_condition(lines: &[Vec<PpToken>], start_idx: usize) -> GroupShape {
+    let joins = |tok: Option<&&PpToken>| tok.is_none_or(|t| matches!(&t.text[..], "&&" | "||"));
+    let (mut are_appended, mut are_prepended) = (true, true);
+    let mut depth = 0;
+    let mut branch: Vec<&PpToken> = Vec::new();
+    for line in &lines[start_idx..] {
+        if !is_directive_line(line) {
+            branch.extend(line);
+            continue;
+        }
+        let name = line.get(1).map_or("", |t| t.text.as_str());
+        if depth == 1 && matches!(name, "elif" | "else" | "endif") {
+            are_appended &= joins(branch.first());
+            are_prepended &= joins(branch.last());
+            branch.clear();
+        }
+        match name {
+            "if" | "ifdef" | "ifndef" => depth += 1,
+            "endif" if depth == 1 => break,
+            "endif" => depth -= 1,
+            _ => {}
+        }
+    }
+    if are_appended {
+        GroupShape::Appended
+    } else if are_prepended {
+        GroupShape::Prepended
+    } else {
+        GroupShape::Joined
     }
 }
 
@@ -2691,6 +2978,9 @@ impl<'a> IfExprParser<'a> {
                 if is_defined(self.macros, &text) == CondVal::False {
                     IfVal::Known(0)
                 } else {
+                    if self.peek() == Some("(") {
+                        self.parse_primary();
+                    }
                     IfVal::Unknown
                 }
             }
