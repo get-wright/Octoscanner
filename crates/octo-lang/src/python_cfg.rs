@@ -211,7 +211,7 @@ fn lower_function_def<'a>(
 }
 
 /// The parameter list of a function definition or lambda.
-fn function_params(ast: &NormalizedAst, function: AstNodeId) -> Option<AstNodeId> {
+pub(crate) fn function_params(ast: &NormalizedAst, function: AstNodeId) -> Option<AstNodeId> {
     let kids = ast.child_ids(function);
     match ast.node(function).kind {
         AstNodeKind::Lambda => (kids.len() > 1).then(|| kids[0]),
@@ -223,7 +223,7 @@ fn function_params(ast: &NormalizedAst, function: AstNodeId) -> Option<AstNodeId
 }
 
 /// The parameters of a list that have a default value: `(name, value)`.
-fn param_defaults(
+pub(crate) fn param_defaults(
     ast: &NormalizedAst,
     params: AstNodeId,
 ) -> impl Iterator<Item = (AstNodeId, AstNodeId)> {

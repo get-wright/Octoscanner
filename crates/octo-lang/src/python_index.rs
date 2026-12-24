@@ -6,7 +6,7 @@
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
-use crate::python_cfg::assignment_parts;
+use crate::python_cfg::{assignment_parts, function_params, param_defaults};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstrKind, IlNodeId,
@@ -281,6 +281,8 @@ pub enum NameStart {
     Module,
     /// A variable of a function, which hides a name of the module.
     Local,
+    /// A parameter, whose default value the name has instead. The call may pass another value.
+    Default,
     /// A value without a name, whose method the module knows nothing about.
     Value,
 }
@@ -358,13 +360,14 @@ pub fn extract_file_index_summary(
         incomplete: cfgs.incomplete.clone(),
     };
 
+    let names = CalleeNames::new(ast, cfgs);
     let mut seen_funcs: FxHashSet<CallableId> = FxHashSet::default();
     let root_children = ast.child_ids(ast.root).to_vec();
 
     // Module-level CFG (CallableId(0) or matching root span).
     if let Some(mod_cfg) = cfgs.cfgs.iter().find(|c| c.name.is_none()) {
         seen_funcs.insert(mod_cfg.callable);
-        let (local_bindings, calls) = extract_cfg_facts(mod_cfg, ast, &cfgs.symbols, None, &[]);
+        let (local_bindings, calls) = extract_cfg_facts(mod_cfg, &names, None, &[]);
         summary.funcs.push(PyFuncSummary {
             callable: mod_cfg.callable,
             name: None,
@@ -389,6 +392,7 @@ pub fn extract_file_index_summary(
         file_id,
         ast,
         symbols_ref: &cfgs.symbols,
+        names: &names,
         cfg_by_span: &cfg_by_span,
         cfg_by_id: &cfg_by_id,
         seen_funcs: &mut seen_funcs,
@@ -401,7 +405,7 @@ pub fn extract_file_index_summary(
     for cfg in &cfgs.cfgs {
         if !seen_funcs.contains(&cfg.callable) {
             seen_funcs.insert(cfg.callable);
-            let (local_bindings, calls) = extract_cfg_facts(cfg, ast, &cfgs.symbols, None, &[]);
+            let (local_bindings, calls) = extract_cfg_facts(cfg, &names, None, &[]);
             summary.funcs.push(PyFuncSummary {
                 callable: cfg.callable,
                 name: cfg.name.clone(),
@@ -439,6 +443,7 @@ struct SummaryExtractor<'a> {
     file_id: FileId,
     ast: &'a NormalizedAst,
     symbols_ref: &'a octo_core::FileSymbols,
+    names: &'a CalleeNames<'a>,
     cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
     cfg_by_id: &'a FxHashMap<CallableId, &'a octo_core::FunctionCfg>,
     seen_funcs: &'a mut FxHashSet<CallableId>,
@@ -674,8 +679,7 @@ impl<'a> SummaryExtractor<'a> {
         let (local_bindings, calls) = match cfg {
             Some(c) => extract_cfg_facts(
                 c,
-                self.ast,
-                self.symbols_ref,
+                self.names,
                 is_method.then_some(c.params.first().copied()).flatten(),
                 &param_type_hints,
             ),
@@ -837,28 +841,72 @@ fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
     }
 }
 
-/// What the name of a callee, the node `callee`, starts with.
-fn name_start(ast: &NormalizedAst, symbols: &FileSymbols, callee: Option<AstNodeId>) -> NameStart {
-    let object = |&id: &AstNodeId| match ast.node(id).kind {
-        AstNodeKind::Attribute => ast.child_ids(id).first().copied(),
-        _ => None,
-    };
-    match std::iter::successors(callee, object).last() {
-        Some(first) if ast.node(first).kind == AstNodeKind::Identifier => {
-            let symbol = symbols.symbol_for_node(first);
-            match symbol.is_none_or(|symbol| symbols.symbol(symbol).is_global) {
-                true => NameStart::Module,
-                false => NameStart::Local,
+/// Finds out what the names of callees in a file start with.
+struct CalleeNames<'a> {
+    ast: &'a NormalizedAst,
+    symbols: &'a FileSymbols,
+    /// The names that are default values of parameters (`def f(x, now=time.time)`).
+    defaults: FxHashMap<SymbolId, String>,
+}
+
+impl<'a> CalleeNames<'a> {
+    fn new(ast: &'a NormalizedAst, cfgs: &'a FileCfgs) -> Self {
+        let mut names = Self {
+            ast,
+            symbols: &cfgs.symbols,
+            defaults: FxHashMap::default(),
+        };
+        let functions = cfgs.cfgs.iter().filter_map(|cfg| cfg.origin_ast);
+        let params = functions.filter_map(|function| function_params(ast, function));
+        for (param, value) in params.flat_map(|params| param_defaults(ast, params)) {
+            if let Some(symbol) = names.symbols.symbol_for_node(param)
+                && let Some(value_name) = dotted_expr_name(ast, value)
+                && names
+                    .first_symbol(value)
+                    .is_some_and(|first| !names.is_local(first))
+            {
+                names.defaults.insert(symbol, value_name);
             }
         }
-        _ => NameStart::Value,
+        names
+    }
+
+    /// The variable that a dotted name starts with, unless it is no name (`f().m`). Not every
+    /// name of the module has a symbol.
+    fn first_symbol(&self, name: AstNodeId) -> Option<Option<SymbolId>> {
+        let mut first = name;
+        while self.ast.node(first).kind == AstNodeKind::Attribute {
+            first = *self.ast.child_ids(first).first()?;
+        }
+        let is_name = self.ast.node(first).kind == AstNodeKind::Identifier;
+        is_name.then(|| self.symbols.symbol_for_node(first))
+    }
+
+    fn is_local(&self, symbol: Option<SymbolId>) -> bool {
+        symbol.is_some_and(|symbol| !self.symbols.symbol(symbol).is_global)
+    }
+
+    fn name(&self, text: &str, callee: Option<AstNodeId>) -> CalleeName {
+        let first = callee.and_then(|callee| self.first_symbol(callee));
+        let default = first
+            .flatten()
+            .and_then(|symbol| self.defaults.get(&symbol));
+        let (text, start) = match (first, default) {
+            (_, Some(default)) => {
+                let rest = text.find('.').map_or("", |dot| &text[dot..]);
+                (format!("{default}{rest}"), NameStart::Default)
+            }
+            (None, _) => (text.to_string(), NameStart::Value),
+            (Some(symbol), _) if self.is_local(symbol) => (text.to_string(), NameStart::Local),
+            _ => (text.to_string(), NameStart::Module),
+        };
+        CalleeName { text, start }
     }
 }
 
 fn extract_cfg_facts(
     cfg: &octo_core::FunctionCfg,
-    ast: &NormalizedAst,
-    symbols: &FileSymbols,
+    names: &CalleeNames<'_>,
     self_param: Option<SymbolId>,
     param_hints: &[(usize, String)],
 ) -> (Vec<LocalBindingFact>, Vec<PyCallHint>) {
@@ -910,12 +958,8 @@ fn extract_cfg_facts(
                                 } else {
                                     (None, false, None, None, None)
                                 };
-                            let callee_name = CalleeName {
-                                text: name.clone(),
-                                start: name_start(ast, symbols, *origin_ast),
-                            };
                             (
-                                Some(callee_name),
+                                Some(names.name(name, *origin_ast)),
                                 false,
                                 rv_dotted,
                                 mname,
@@ -1421,7 +1465,18 @@ fn resolve_file_calls_with_resolver(
         ));
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
-            let (resolution, receiver_binds_self) = resolve_call_site(&call_ctx, call, resolver);
+            let (mut resolution, receiver_binds_self) =
+                resolve_call_site(&call_ctx, call, resolver);
+            let mut names = call.callee_name.iter().chain(&call.receiver_dotted);
+            if let CallResolution::Resolved(targets) = &mut resolution
+                && !targets.is_empty()
+                && names.any(|name| name.start == NameStart::Default)
+            {
+                resolution = CallResolution::Guessed {
+                    targets: std::mem::take(targets),
+                    certain: false,
+                };
+            }
             out_sites.push((
                 site_key,
                 CallSiteMeta {
@@ -2593,7 +2648,7 @@ impl<'a> PyResolver<'a> {
         local_imports: &BTreeMap<String, ModuleBinding>,
     ) -> Option<ResolvedEntity> {
         let is_hidden = match start {
-            NameStart::Module => false,
+            NameStart::Module | NameStart::Default => false,
             // Such as `try: from m import f` with `except ImportError: f = None`.
             NameStart::Local => {
                 let first = callee.split('.').next();

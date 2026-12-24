@@ -651,6 +651,30 @@ def clean():
     sink(A(src()).get())
 clean()
 
+=== parameter-with-a-function-as-default
+def show(x):
+    sink(x) #~ report
+class A:
+    def __init__(self, x): self.x = x
+    def run(self, y):
+        sink(y) #~ report
+def quiet(x): pass
+def same(x, show=show):
+    show(x)
+def other(x, f=quiet, *, make=A):
+    f(x)
+    a = make(x)
+    sink(a.x) #~ report
+    make("ok").run(x)
+def inner(x, show=show):
+    def g(): show(x)
+    g()
+def main():
+    same(src())
+    other(src())
+    inner(src())
+    other("ok", str)
+
 === local-class-hides-module-function
 def handler(q):
     sink(q)
