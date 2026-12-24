@@ -737,12 +737,13 @@ fn names_that_may_be_the_same_hide_no_finding() {
         assert_lines("python", body, source, lines);
     }
     // It is about the names themselves, whatever holds them.
-    let source = "from lib import f as a, f as b\nif x:\n    a = own\ng(k(a), k(b))\ng(k(a.h), k(b.h))\ng(k(a), k(b), 1)\n";
+    let source = "from lib import f as a, f as b\nif x:\n    a = own\ng(k(a), k(b))\ng(k(a.h), k(b.h))\ng(k(a), k(b), 1)\nh(a, b, b, a)\n";
     for (matches, except, lines) in [
         ("g(k($X), k($X))", "g($Y, $Y)", &[][..]),
         ("g(k($X.h), k($X.h))", "g($Y, $Y)", &[]),
         ("g($Y, $Y)", "g(k($X), k($X))", &[]),
         ("g(k($X), k($Y))", "g($Y, $Y)", &[4, 5]),
+        ("h($X, $X, ...)", "h($X, $X, $Y, $Y)", &[]),
         ("g(k($X), k($X), $Z)", "g($Y, $Y, 2)", &[6]),
     ] {
         let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
@@ -1357,6 +1358,66 @@ fn a_cpp_overload_next_to_a_using_is_still_called() {
             .replace("  app", "  sink(app")
             .replace("src());", "src()));");
         assert_lines("cpp", clean, &source, &[2, 4]);
+    }
+}
+
+/// Every way to write a name leads to one place, which decides whether two of them are the same.
+#[test]
+fn two_ways_to_one_name_are_the_same() {
+    let twice = taint("src()", "sink(...)", Some("clean($X, $X, ...)"));
+    let header = "namespace lib { void f(); void h(); }\nnamespace a { using lib::f; }\nnamespace x = a;\nnamespace y = x;\nnamespace b { using lib::f; void f(int); }\n";
+    for (one, other, same) in [
+        ("a::f", "x::f", true),
+        ("x::f", "y::f", true),
+        ("a::f", "lib::f", true),
+        ("lib::f", "y::f", true),
+        ("a::f", "lib::h", false),
+        ("a::f", "b::f", false),
+        ("b::f", "lib::f", false),
+    ] {
+        let source = format!("{header}void g() {{ sink(clean({one}, {other}, src())); }}\n");
+        let lines: &[u64] = if same { &[] } else { &[6] };
+        assert_lines("cpp", twice.clone(), &source, lines);
+    }
+    // A rule sees the project behind an import if it names something there.
+    let mut body = twice;
+    let sanitizers = body["pattern-sanitizers"].as_array_mut().unwrap();
+    sanitizers.push(pattern("lib.other"));
+    sanitizers.push(pattern("lib.f"));
+    let modules = [
+        ("m.py", "from lib import f, h\n"),
+        ("k.py", "from lib import f\n"),
+        (
+            "maybe.py",
+            "if x:\n    from lib import f\nelse:\n    f = own\n",
+        ),
+    ];
+    for (imports, code, same) in [
+        (
+            "from m import f as a\nfrom lib import f as b\n",
+            "a, b",
+            true,
+        ),
+        ("from m import f as a\nfrom k import f as b\n", "a, b", true),
+        ("import m, k\n", "m.f, k.f", true),
+        ("import m, lib\n", "m.f, lib.f", true),
+        (
+            "from m import h as a\nfrom k import f as b\n",
+            "a, b",
+            false,
+        ),
+        (
+            "from maybe import f as a\nfrom k import f as b\n",
+            "a, b",
+            false,
+        ),
+    ] {
+        let user = format!("{imports}sink(clean({code}, src()))\n");
+        let files = [modules[0], modules[1], modules[2], ("u.py", &*user)];
+        let line = format!("u.py:{}", user.lines().count());
+        let expected = [&*line];
+        let expected = if same { &[][..] } else { &expected };
+        assert_places("python", body.clone(), &files, expected);
     }
 }
 

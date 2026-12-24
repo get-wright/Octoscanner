@@ -86,7 +86,10 @@ impl Scope<'_> {
         if !is_declared && passed_on.is_none() {
             return None;
         }
-        let own = (!self.path.is_empty()).then(|| FullName::sure(format!("{}.{name}", self.path)));
+        let own = (!self.path.is_empty()).then(|| FullName {
+            passed_on: !is_declared,
+            ..FullName::sure(format!("{}.{name}", self.path))
+        });
         let passed_on = passed_on.into_iter().flatten().map(|from| FullName {
             // It may be the overload declared here.
             or_own: from.or_own || is_declared,
@@ -157,9 +160,9 @@ impl<'a> Resolver<'a> {
             for member in known.unwrap_or_else(written) {
                 if names.iter().all(|known| known.text != member.text) {
                     names.push(FullName {
-                        text: member.text,
                         certain: member.certain && space.certain,
                         or_own: member.or_own || space.or_own,
+                        ..member
                     });
                 }
             }

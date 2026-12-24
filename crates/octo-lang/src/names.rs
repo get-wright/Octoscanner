@@ -423,6 +423,7 @@ impl PythonProject<'_> {
             attributes: attributes.into(),
             certain: true,
             or_own: false,
+            name: None,
         }];
         while let Some(step) = pending.pop() {
             if seen.contains(&step) {
@@ -432,7 +433,12 @@ impl PythonProject<'_> {
                 *exceeded = true;
                 break;
             }
-            for (import, certain, or_own) in self.choose(&step) {
+            let chosen = self.choose(&step);
+            if let Some(at) = step.name.filter(|_| !chosen.is_empty()) {
+                let name: &mut FullName = &mut names[at];
+                name.passed_on = true;
+            }
+            for (import, certain, or_own) in chosen {
                 self.follow(
                     step.file,
                     &import,
@@ -508,17 +514,17 @@ impl PythonProject<'_> {
             return names.extend(name.map(|name| FullName { or_own, ..name }));
         };
         let text = join(&name, &import.path);
-        match names.iter_mut().find(|name| name.text == text) {
-            Some(known) => {
-                known.certain |= certain;
-                known.or_own |= or_own;
-            }
-            None if certain || !import.path.starts_with('_') => names.push(FullName {
-                text,
+        let mut at = names.iter().position(|name| name.text == text);
+        if let Some(at) = at {
+            names[at].certain |= certain;
+            names[at].or_own |= or_own;
+        } else if certain || !import.path.starts_with('_') {
+            at = Some(names.len());
+            names.push(FullName {
                 certain,
                 or_own,
-            }),
-            None => {}
+                ..FullName::sure(text)
+            });
         }
         let mut rest = &*import.path;
         while let Some(found) = module
@@ -552,6 +558,7 @@ impl PythonProject<'_> {
                 attributes: after.into(),
                 certain,
                 or_own,
+                name: at,
             });
             return;
         }
@@ -610,6 +617,8 @@ struct Step {
     attributes: Box<str>,
     certain: bool,
     or_own: bool,
+    /// The place of its name in this file among those found.
+    name: Option<usize>,
 }
 
 #[derive(Copy, Clone, Eq, Ord, PartialEq, PartialOrd)]

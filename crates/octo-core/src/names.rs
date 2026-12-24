@@ -15,6 +15,8 @@ pub struct NameUse {
     pub certain: bool,
     /// See [`FullName::or_own`].
     pub or_own: bool,
+    /// See [`FullName::passed_on`].
+    pub passed_on: bool,
 }
 
 /// A dotted name that something imported may be.
@@ -27,6 +29,8 @@ pub struct FullName {
     /// The identifier may be the project's own instead, as when only one branch imports it and
     /// the other defines it.
     pub or_own: bool,
+    /// What has this name took it from elsewhere, and there it has another of the names.
+    pub passed_on: bool,
 }
 
 impl FullName {
@@ -36,6 +40,7 @@ impl FullName {
             text: text.into(),
             certain: true,
             or_own: false,
+            passed_on: false,
         }
     }
 
@@ -84,6 +89,7 @@ impl ImportedNamesBuilder {
             name: id.expect("splitting gives at least one part"),
             certain: name.certain,
             or_own: name.or_own,
+            passed_on: name.passed_on,
         }
     }
 

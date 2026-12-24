@@ -1,6 +1,8 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
-use crate::names::{Binding, Doubt, Same, bindings_equal, imported_matches, same_import};
+use crate::names::{
+    Binding, Doubt, Same, bindings_equal, imported_matches, is_doubted, same_import,
+};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
     is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
@@ -253,7 +255,8 @@ impl<'a> RuleMatcher<'a> {
                             }
                             // What only may be excluded stays, unless the match itself takes the
                             // same for granted.
-                            let is_known = |doubt: &Doubt| m.env.doubts.contains(doubt);
+                            let is_known =
+                                |&doubt: &Doubt| is_doubted(self.ast, &m.env.doubts, doubt);
                             if neg.span == m.span
                                 && let Some(both) = m.env.merge(self.ast, &neg.env)
                                 && (surely || both.doubts.iter().all(is_known))
