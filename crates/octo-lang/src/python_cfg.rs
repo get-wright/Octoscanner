@@ -1,11 +1,12 @@
 //! Python `FileSymbols` side-table overlay and `NormalizedAst -> FunctionCfg` lowering
 //! (Public IR Seam #2 per ADR 0004).
 
+use crate::chain::{names_in, unfollowed_index};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
-    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
+    LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
     SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::FxHashMap;
@@ -84,6 +85,7 @@ fn lower_nested_function_defs<'a>(
             AstNodeKind::FunctionDef => {
                 let callable = CallableId(ctx.next_callable);
                 ctx.next_callable += 1;
+                let defaults = function_params(ast, id);
                 let (cfg, fn_scope, body_stmts) = lower_function_def(
                     ctx.ast,
                     ctx.file_id,
@@ -94,43 +96,32 @@ fn lower_nested_function_defs<'a>(
                     &mut ctx.incomplete,
                 );
                 ctx.cfgs.push(cfg);
+                lower_nested_function_defs(ctx, defaults.as_slice(), enclosing_scope, resolver);
                 lower_nested_function_defs(ctx, body_stmts, fn_scope, resolver);
             }
-            AstNodeKind::Decorated => {
-                // Analyze underlying decorated function/class bodies conservatively (decorator
-                // indirection diagnostics are scoped to cross-file precision tier in Ticket 06).
-                for &child in ast.child_ids(id) {
-                    if matches!(
-                        ast.node(child).kind,
-                        AstNodeKind::FunctionDef | AstNodeKind::ClassDef
-                    ) {
-                        lower_nested_function_defs(ctx, &[child], enclosing_scope, resolver);
-                    }
-                }
+            AstNodeKind::Lambda => {
+                let callable = CallableId(ctx.next_callable);
+                ctx.next_callable += 1;
+                // A comprehension around it has a scope of its own.
+                let around = resolver.lambda_scopes.get(&id).copied();
+                let around = around.unwrap_or(enclosing_scope);
+                let defaults = function_params(ast, id).map_or(&[][..], |list| ast.child_ids(list));
+                let (cfg, fn_scope, body) = lower_function_def(
+                    ctx.ast,
+                    ctx.file_id,
+                    callable,
+                    id,
+                    around,
+                    resolver,
+                    &mut ctx.incomplete,
+                );
+                ctx.cfgs.push(cfg);
+                lower_nested_function_defs(ctx, defaults, around, resolver);
+                lower_nested_function_defs(ctx, body, fn_scope, resolver);
             }
-            AstNodeKind::ClassDef => {
-                if let Some(body) = find_last_block(ast, id) {
-                    let body_stmts = ast.child_ids(body);
-                    lower_nested_function_defs(ctx, body_stmts, enclosing_scope, resolver);
-                }
-            }
+            // The names a class defines are not visible to the functions in it.
             _ => {
-                let kids = ast.child_ids(id);
-                if !kids.is_empty()
-                    && matches!(
-                        node.kind,
-                        AstNodeKind::If
-                            | AstNodeKind::Else
-                            | AstNodeKind::Loop
-                            | AstNodeKind::Try
-                            | AstNodeKind::Except
-                            | AstNodeKind::Finally
-                            | AstNodeKind::With
-                            | AstNodeKind::Block
-                    )
-                {
-                    lower_nested_function_defs(ctx, kids, enclosing_scope, resolver);
-                }
+                lower_nested_function_defs(ctx, ast.child_ids(id), enclosing_scope, resolver);
             }
         }
     }
@@ -169,6 +160,11 @@ fn lower_function_def<'a>(
             _ => {}
         }
     }
+    let is_lambda = ast.node(fn_id).kind == AstNodeKind::Lambda;
+    if is_lambda {
+        name = None;
+        params_node = function_params(ast, fn_id);
+    }
 
     let mut param_syms = Vec::new();
     if let Some(pnode) = params_node {
@@ -179,7 +175,12 @@ fn lower_function_def<'a>(
         .callable_params
         .insert(callable, param_syms.clone());
 
-    let body_stmts = body_node.map(|b| ast.child_ids(b)).unwrap_or(&[]);
+    let body_stmts = match body_node {
+        // The body of a lambda is one expression, its last child.
+        _ if is_lambda => &kids[kids.len().saturating_sub(1)..],
+        Some(body) => ast.child_ids(body),
+        None => &[],
+    };
     resolver.collect_scope_decls(fn_scope, body_stmts);
 
     let mut builder = CfgBuilder::new(
@@ -196,8 +197,57 @@ fn lower_function_def<'a>(
         resolver,
         incomplete,
     );
-    builder.lower_block_stmts(body_stmts);
+    if let Some(params) = params_node {
+        builder.assign_defaults(params);
+    }
+    match body_stmts {
+        &[body] if is_lambda => {
+            let value = builder.lower_expr(body, false);
+            builder.terminate(Terminator::Return(Some(Box::new(value))));
+        }
+        _ => builder.lower_block_stmts(body_stmts),
+    }
     (builder.finish(), fn_scope, body_stmts)
+}
+
+/// The parameter list of a function definition or lambda.
+fn function_params(ast: &NormalizedAst, function: AstNodeId) -> Option<AstNodeId> {
+    let kids = ast.child_ids(function);
+    match ast.node(function).kind {
+        AstNodeKind::Lambda => (kids.len() > 1).then(|| kids[0]),
+        _ => {
+            let mut kids = kids.iter().copied();
+            kids.find(|&kid| ast.node(kid).kind == AstNodeKind::Parameters)
+        }
+    }
+}
+
+/// The parameters of a list that have a default value: `(name, value)`.
+fn param_defaults(
+    ast: &NormalizedAst,
+    params: AstNodeId,
+) -> impl Iterator<Item = (AstNodeId, AstNodeId)> {
+    ast.child_ids(params).iter().filter_map(|&param| {
+        let &[name, .., last] = ast.child_ids(param) else {
+            return None;
+        };
+        let is_type = ast.node(last).detail == AstNodeDetail::Container(ContainerKind::Other);
+        let has_default = ast.node(param).kind == AstNodeKind::Parameter && !is_type;
+        has_default.then_some((name, last))
+    })
+}
+
+/// Whether calling `function` only creates a generator or coroutine, which runs later.
+fn runs_when_consumed(ast: &NormalizedAst, function: AstNodeId) -> bool {
+    fn yields(ast: &NormalizedAst, id: AstNodeId) -> bool {
+        match ast.node(id).kind {
+            AstNodeKind::Yield => true,
+            AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Lambda => false,
+            _ => ast.child_ids(id).iter().any(|&kid| yields(ast, kid)),
+        }
+    }
+    ast.node_text(function).starts_with("async")
+        || (ast.child_ids(function).iter()).any(|&kid| yields(ast, kid))
 }
 
 fn collect_param_symbols(
@@ -240,6 +290,11 @@ struct SymbolResolver<'a> {
     symbols: FileSymbols,
     frames: Vec<ScopeFrame>,
     module_scope: ScopeId,
+    /// The scope around each lambda.
+    lambda_scopes: FxHashMap<AstNodeId, ScopeId>,
+    /// For a parameter: the variable that keeps its default value, which the code around the
+    /// function sets when it defines the function.
+    defaults: FxHashMap<AstNodeId, SymbolId>,
 }
 
 impl<'a> SymbolResolver<'a> {
@@ -249,6 +304,8 @@ impl<'a> SymbolResolver<'a> {
             symbols: FileSymbols::default(),
             frames: Vec::new(),
             module_scope: ScopeId(0),
+            lambda_scopes: FxHashMap::default(),
+            defaults: FxHashMap::default(),
         }
     }
 
@@ -293,6 +350,22 @@ impl<'a> SymbolResolver<'a> {
         });
         frame.locals.insert(name, id);
         self.symbols.node_symbols.insert(ident_node, id);
+        id
+    }
+
+    /// The variable of `scope` that keeps the default value of `param`.
+    fn default_of(&mut self, scope: ScopeId, param: AstNodeId) -> SymbolId {
+        if let Some(&known) = self.defaults.get(&param) {
+            return known;
+        }
+        let id = SymbolId(self.symbols.symbols.len() as u32);
+        self.symbols.symbols.push(SymbolInfo {
+            name: self.ast.node_text(param).to_string(),
+            scope,
+            is_global: false,
+            def_span: self.ast.node(param).span,
+        });
+        self.defaults.insert(param, id);
         id
     }
 
@@ -383,11 +456,19 @@ impl<'a> SymbolResolver<'a> {
         let node = self.ast.node(id);
         match node.kind {
             // Do not descend into nested scopes.
-            AstNodeKind::FunctionDef
-            | AstNodeKind::ClassDef
-            | AstNodeKind::Decorated
-            | AstNodeKind::Lambda
-            | AstNodeKind::Comprehension => {}
+            AstNodeKind::FunctionDef => {
+                if let Some(name) = self.inner_function_name(scope, id) {
+                    self.collect_target_idents(scope, name);
+                }
+            }
+            AstNodeKind::Decorated => {
+                for &c in self.ast.child_ids(id) {
+                    if self.ast.node(c).kind == AstNodeKind::FunctionDef {
+                        self.collect_decls_recursive(scope, c);
+                    }
+                }
+            }
+            AstNodeKind::ClassDef | AstNodeKind::Lambda | AstNodeKind::Comprehension => {}
             AstNodeKind::ControlJump => {
                 if node.detail == AstNodeDetail::Jump(JumpKind::Global) {
                     for &c in self.ast.child_ids(id) {
@@ -469,6 +550,13 @@ impl<'a> SymbolResolver<'a> {
         }
     }
 
+    /// The name of `function`, unless it is a function of the module.
+    fn inner_function_name(&self, scope: ScopeId, function: AstNodeId) -> Option<AstNodeId> {
+        let mut kids = self.ast.child_ids(function).iter().copied();
+        let name = kids.find(|&kid| self.ast.node(kid).kind == AstNodeKind::Identifier)?;
+        (!self.symbols.scopes[scope.0 as usize].is_module).then_some(name)
+    }
+
     fn collect_target_idents(&mut self, scope: ScopeId, target: AstNodeId) {
         let node = self.ast.node(target);
         match node.kind {
@@ -521,6 +609,8 @@ struct CfgBuilder<'a, 'r> {
     origin_ast: Option<AstNodeId>,
     params: Vec<SymbolId>,
     scope: ScopeId,
+    /// In the body of a class: its scope, and the one that the functions in it see instead.
+    class: Option<(ScopeId, ScopeId)>,
     resolver: &'r mut SymbolResolver<'a>,
     incomplete: &'r mut Vec<IncompleteSiteKey>,
     blocks: Vec<BasicBlock>,
@@ -561,6 +651,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             origin_ast: header.origin_ast,
             params: header.params,
             scope: header.scope,
+            class: None,
             resolver,
             incomplete,
             blocks: vec![entry, exit],
@@ -656,7 +747,20 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         id
     }
 
+    /// See [`Nesting::returns_unfollowed`](octo_core::Nesting::returns_unfollowed).
+    fn returns_unfollowed(&self) -> bool {
+        let is_lambda = |id| self.ast.node(id).kind == AstNodeKind::Lambda;
+        self.origin_ast.is_some_and(is_lambda)
+            || !self.resolver.frames[self.scope.0 as usize]
+                .nonlocals
+                .is_empty()
+    }
+
     fn finish(mut self) -> FunctionCfg {
+        let nesting = Nesting {
+            returns_unfollowed: self.returns_unfollowed(),
+            ..Default::default()
+        };
         if !self.terminated {
             self.terminate(Terminator::Return(None));
         }
@@ -680,7 +784,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             chain_bases: Default::default(),
             whole_args: Default::default(),
             written_through: Default::default(),
-            captured: Default::default(),
+            unfollowed: Default::default(),
+            nesting,
         }
     }
 
@@ -693,6 +798,134 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
+    /// Lowers the definition of a function or class in a function.
+    fn define_inner(&mut self, id: AstNodeId) {
+        match self.ast.node(id).kind {
+            AstNodeKind::FunctionDef => {
+                let value = self.create_inner_function(id, runs_when_consumed(self.ast, id));
+                self.assign_inner_function(id, value);
+            }
+            AstNodeKind::Decorated => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let Some((&definition, decorators)) = kids.split_last() else {
+                    return;
+                };
+                let mut value = Vec::new();
+                for &decorator in decorators {
+                    let kids = self.ast.child_ids(decorator).to_vec();
+                    value.extend(kids.into_iter().map(|kid| self.lower_expr(kid, false)));
+                }
+                if self.ast.node(definition).kind == AstNodeKind::FunctionDef {
+                    // What a decorator makes of the function is not known.
+                    value.push(self.create_inner_function(definition, true));
+                    let origin = self.ast.origin_span(id);
+                    let value = Rval::new(None, origin, RvalKind::Container(value));
+                    self.assign_inner_function(definition, value);
+                } else {
+                    self.define_inner(definition);
+                }
+            }
+            AstNodeKind::ClassDef => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let body = kids
+                    .iter()
+                    .find(|&&kid| self.ast.node(kid).kind == AstNodeKind::Block);
+                for &kid in &kids[1..] {
+                    if Some(&kid) != body {
+                        self.lower_expr(kid, false);
+                    }
+                }
+                let Some(&body) = body else {
+                    return;
+                };
+                // The names a class defines are only visible in its own statements.
+                let outer = (self.scope, self.class);
+                let around = self.scope_for_functions();
+                let stmts = self.ast.child_ids(body).to_vec();
+                let class = self
+                    .resolver
+                    .push_scope(Some(around), false, Some(self.callable));
+                self.resolver.collect_scope_decls(class, &stmts);
+                (self.scope, self.class) = (class, Some((class, around)));
+                self.lower_block_stmts(&stmts);
+                (self.scope, self.class) = outer;
+            }
+            _ => {}
+        }
+    }
+
+    /// The scope around a function that is defined here.
+    fn scope_for_functions(&self) -> ScopeId {
+        match self.class {
+            Some((class, around)) if class == self.scope => around,
+            _ => self.scope,
+        }
+    }
+
+    /// Lowers the creation of the function that `function` defines, and returns its value.
+    fn create_inner_function(&mut self, function: AstNodeId, escapes: bool) -> Rval {
+        // A method is called through its class.
+        let escapes = escapes || self.class.is_some();
+        let params = function_params(self.ast, function);
+        let defaults = params.map(|params| param_defaults(self.ast, params).collect::<Vec<_>>());
+        for (param, value) in defaults.into_iter().flatten() {
+            let value = self.lower_expr(value, false);
+            if matches!(value.kind, RvalKind::Literal) {
+                continue;
+            }
+            let origin = self.ast.origin_span(param);
+            let copy = self.resolver.default_of(self.scope, param);
+            let dst = Lval::local(copy, None, origin);
+            let kind = IlInstrKind::Assign { dst, src: value };
+            self.push_instr(None, origin, false, true, kind);
+        }
+        let origin = self.ast.origin_span(function);
+        let dst = Lval::temp(self.fresh_temp(), Some(function), origin);
+        let kind = IlInstrKind::inner_function(dst.clone(), function, escapes);
+        self.push_instr(Some(function), origin, false, true, kind);
+        Rval::new(Some(function), origin, RvalKind::Var(dst))
+    }
+
+    fn assign_inner_function(&mut self, function: AstNodeId, value: Rval) {
+        if let Some(name) = self.resolver.inner_function_name(self.scope, function) {
+            let origin = self.ast.origin_span(name);
+            let (sym, base) = self.resolver.bind_target(self.scope, name);
+            let mut dst = Lval::local(sym, Some(name), origin);
+            dst.base = base;
+            let kind = IlInstrKind::Assign { dst, src: value };
+            self.push_instr(None, origin, false, true, kind);
+        }
+    }
+
+    /// Gives parameters that may be left out of a call the default values that were kept when the
+    /// function was defined.
+    fn assign_defaults(&mut self, params: AstNodeId) {
+        let kept: Vec<(AstNodeId, SymbolId)> = param_defaults(self.ast, params)
+            .filter_map(|(param, _)| Some((param, *self.resolver.defaults.get(&param)?)))
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        let assign = self.new_block();
+        let body = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: Box::new(Rval::new(None, self.origin, RvalKind::Literal)),
+            then_bb: assign,
+            else_bb: body,
+        });
+        self.switch_to(assign);
+        for (param, copy) in kept {
+            let origin = self.ast.origin_span(param);
+            let value = Rval::new(None, origin, RvalKind::Var(Lval::local(copy, None, origin)));
+            let (sym, _) = self.resolver.bind_target(self.scope, param);
+            let dst = Lval::local(sym, None, origin);
+            let kind = IlInstrKind::Assign { dst, src: value };
+            self.push_instr(None, origin, false, true, kind);
+        }
+        self.terminate(Terminator::Goto(body));
+        self.switch_to(body);
+    }
+
     fn lower_stmt(&mut self, id: AstNodeId) {
         let node = self.ast.node(id);
         let origin = self.ast.origin_span(id);
@@ -702,7 +935,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let kids = self.ast.child_ids(id).to_vec();
                 self.lower_block_stmts(&kids);
             }
-            // Nested definitions are lowered as separate FunctionCfgs.
+            // Nested definitions are lowered as separate FunctionCfgs, and those of a module are
+            // not inner functions.
+            AstNodeKind::FunctionDef | AstNodeKind::Decorated | AstNodeKind::ClassDef
+                if self.scope != self.resolver.module_scope =>
+            {
+                self.define_inner(id);
+            }
             AstNodeKind::FunctionDef
             | AstNodeKind::ClassDef
             | AstNodeKind::Decorated
@@ -837,10 +1076,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::With => self.lower_with(id),
             AstNodeKind::Opaque(code) => {
                 let kids = self.ast.child_ids(id).to_vec();
-                let inputs: Vec<Rval> = kids
+                let mut inputs: Vec<Rval> = kids
                     .into_iter()
                     .map(|k| self.lower_expr(k, false))
                     .collect();
+                inputs.extend(names_in(self.ast, id, |name| self.lower_expr(name, false)));
                 self.push_instr(
                     Some(id),
                     origin,
@@ -1255,10 +1495,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if !kids.is_empty() {
-                    // Evaluate index expressions for side effects / sources.
-                    for &idx in &kids[1..] {
-                        let _ = self.lower_expr(idx, false);
-                    }
+                    self.lower_indexes(&kids[1..]);
                     if let Some(mut base_lval) = self.lower_lval_read(kids[0]) {
                         base_lval.offsets.push(LvalOffset::DynamicIndex);
                         base_lval.origin_ast = Some(id);
@@ -1269,6 +1506,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 None
             }
             _ => None,
+        }
+    }
+
+    /// Evaluates what an element is read or written with.
+    fn lower_indexes(&mut self, indexes: &[AstNodeId]) {
+        for &index in indexes {
+            let index = self.lower_expr(index, false);
+            let at = index.origin;
+            if let Some(kind) = unfollowed_index(self.returns_unfollowed(), index) {
+                self.push_instr(None, at, false, true, kind);
+            }
         }
     }
 
@@ -1378,10 +1626,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
                 let base_rv = self.lower_expr(kids[0], false);
-                let mut idx_rvs = Vec::new();
-                for &idx in &kids[1..] {
-                    idx_rvs.push(self.lower_expr(idx, false));
-                }
+                self.lower_indexes(&kids[1..]);
                 match base_rv.kind {
                     RvalKind::Var(mut lval) => {
                         lval.offsets.push(LvalOffset::DynamicIndex);
@@ -1533,12 +1778,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 Rval::new(Some(id), origin, RvalKind::Container(parts))
             }
             AstNodeKind::Comprehension => self.lower_comprehension(id, origin),
-            AstNodeKind::Lambda => self.emit_opaque_expr(
-                id,
-                origin,
-                IncompleteCode::DynamicDispatchOrReflection,
-                Vec::new(),
-            ),
+            AstNodeKind::Lambda => {
+                let around = self.scope_for_functions();
+                self.resolver.lambda_scopes.insert(id, around);
+                self.create_inner_function(id, runs_when_consumed(self.ast, id))
+            }
             AstNodeKind::Opaque(code) => {
                 let kids = self.ast.child_ids(id).to_vec();
                 let inputs: Vec<Rval> = kids

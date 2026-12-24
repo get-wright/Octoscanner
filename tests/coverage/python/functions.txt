@@ -361,7 +361,7 @@ def main():
 def main():
     f = lambda x: x + "a"
     sink(f(src())) #~ report
-    g = lambda x: sink(x) #~ report, gap #19
+    g = lambda x: sink(x) #~ report
     g(src())
 
 === inner-function-with-nonlocal
@@ -370,14 +370,14 @@ def main():
     def f(x):
         nonlocal n
         n += 1
-        sink(x) #~ report, gap #19
+        sink(x) #~ report
     f(src())
 
 === inner-function-default-argument
 def main():
     s = src()
     def g(x=s):
-        sink(x) #~ report, gap #19
+        sink(x) #~ report
     g()
 
 === inner-function-returned
@@ -516,3 +516,45 @@ class A:
 def main():
     A().go(src())
     save("ok")
+
+=== lambda-with-any-number-of-arguments
+g = lambda *a: "".join(a)
+h = lambda **k: k["b"]
+sink(g("a", "b", src())) #~ report
+sink(h(b=src())) #~ report
+sink(g("a", "b"))
+sink(h(b="ok"))
+
+=== lambda-of-another-module
+--- m.py
+g = lambda: src()
+h = lambda x: x
+--- a.py
+import m
+from m import g
+sink(g()) #~ report
+sink(m.g()) #~ report
+sink(m.h("ok"))
+sink(m.h(src())) #~ report
+
+=== nonlocal-function-uses-argument-as-key
+class Same(dict):
+    def __missing__(self, key):
+        return key
+def f(t):
+    n = 0
+    def look(s):
+        nonlocal n
+        n += 1
+        return t[s]
+    def keep(s):
+        nonlocal n
+        n += 1
+        m = {}
+        m[s] = 1
+        return m
+    sink(look(src())) #~ report
+    sink(look("ok"))
+    sink(keep(src())) #~ report
+    sink(keep("ok"))
+f(Same())

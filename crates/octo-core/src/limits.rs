@@ -3,6 +3,9 @@
 
 /// Source file size in bytes above which a file is skipped.
 pub const MAX_FILE_BYTES: u64 = 2_097_152;
+/// Size in bytes above which a build file such as `compile_commands.json` is not read. This is
+/// room for 100,000 entries of 5 kB each.
+pub const MAX_BUILD_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// AST nesting depth allowed during lowering.
 pub const MAX_SYNTAX_DEPTH: u32 = 256;
 /// Lowered AST nodes allowed per file.

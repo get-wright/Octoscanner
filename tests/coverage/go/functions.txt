@@ -199,7 +199,7 @@ package m
 
 func f() {
 	d := src()
-	go func(s string) { sink(s) }(d) //~ report, gap #19
+	go func(s string) { sink(s) }(d) //~ report
 }
 
 === literal-body-in-go-statement
@@ -213,14 +213,14 @@ func f() {
 package m
 
 func h() {
-	func(x string) { sink(x) }(src()) //~ report, gap #19
+	func(x string) { sink(x) }(src()) //~ report
 }
 
 === literal-in-variable
 package m
 
 func h() {
-	g := func(x string) { sink(x) } //~ report, gap #19
+	g := func(x string) { sink(x) } //~ report
 	g(src())
 }
 
@@ -229,7 +229,7 @@ package m
 
 func h() {
 	g := func() string { return src() }
-	sink(g()) //~ report, gap #19
+	sink(g()) //~ report
 }
 
 === literal-returns-argument
@@ -245,7 +245,7 @@ package m
 
 type S struct{}
 
-func (s *S) do(x string) { sink(x) } //~ report, gap #19
+func (s *S) do(x string) { sink(x) } //~ report
 
 func (s *S) h() {
 	reg(func(r int) { x := src(); s.do(x) })
@@ -266,13 +266,13 @@ package m
 func f() {
 	m := map[string]func() string{}
 	m["a"] = func() string { return src() }
-	sink(m["a"]()) //~ report, gap #19
+	sink(m["a"]()) //~ report
 }
 
 === literal-in-package-variable
 package m
 
-var h = func(x string) { d := src(); sink(d) } //~ report, gap #19
+var h = func(x string) { d := src(); sink(d) } //~ report
 
 === literal-in-package-variable-clean
 package m
@@ -286,12 +286,12 @@ var h = func(x string) {
 === literal-passed-in-package-variable
 package m
 
-var h = wrap(func(x string) { d := src(); sink(d) }) //~ report, gap #19
+var h = wrap(func(x string) { d := src(); sink(d) }) //~ report
 
 === literal-in-package-struct
 package m
 
-func run(s string) error { return sink(s) } //~ report, gap #19
+func run(s string) error { return sink(s) } //~ report
 
 type Command struct {
 	Use  string
@@ -306,7 +306,7 @@ var rootCmd = &Command{
 === literal-in-package-map
 package m
 
-var m = map[string]func(){"a": func() { sink(src()) }} //~ report, gap #19
+var m = map[string]func(){"a": func() { sink(src()) }} //~ report
 
 === function-in-variable
 package m
@@ -327,7 +327,7 @@ func g(a A) { h := a.Run; h(src()) }
 === literal-in-package-variable-called
 package m
 
-var g = func(x string) { sink(x) } //~ report, gap no-issue: functions and methods called through a variable
+var g = func(x string) { sink(x) } //~ report
 
 func h() { g(src()) }
 
@@ -401,4 +401,75 @@ var c = &C{Run: g, Log: l}
 func f() {
 	c.Log(src())
 	c.Run("ok")
+}
+
+=== literal-with-any-number-of-arguments
+package m
+
+import "fmt"
+
+func f() {
+	g := func(m string, a ...any) string { return fmt.Sprintf(m, a...) }
+	sink(g("%s %s", "x", src())) //~ report
+	sink(g("%s %s", "x", "y"))
+}
+
+=== literal-that-looks-at-an-error
+package m
+
+import (
+	"bytes"
+	"encoding/json"
+)
+
+func f() {
+	g := func(s string) string {
+		b := new(bytes.Buffer)
+		if err := json.NewEncoder(b).Encode(s); err != nil {
+			return ""
+		}
+		return b.String()
+	}
+	sink(g(src())) //~ report
+	sink(g("ok"))
+}
+
+=== literal-argument-is-key
+package m
+
+func f() {
+	g := func(s string) string {
+		m := map[string]bool{}
+		m[s] = true
+		for k := range m {
+			return k
+		}
+		return ""
+	}
+	sink(g(src())) //~ report
+	sink(g("ok"))
+}
+
+=== literal-argument-given-on
+package m
+
+import "strings"
+
+func join(s string) string {
+	var b strings.Builder
+	b.WriteString(s)
+	return b.String()
+}
+
+func f() {
+	g := func(s string) string { return join(s) }
+	h := func(s string) string {
+		var b strings.Builder
+		func() { b.WriteString(s) }()
+		return b.String()
+	}
+	sink(g(src())) //~ report
+	sink(h(src())) //~ report
+	sink(g("ok"))
+	sink(h("ok"))
 }

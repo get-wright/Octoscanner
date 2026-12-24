@@ -805,7 +805,54 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
 
-        // `for_range_loop`: `[declarator, right, body]` (plus optional initializer).
+        // `lambda_capture_specifier`: `&x` and `*this` become a declarator that starts at the mark,
+        // as in a parameter list.
+        if kind_str == "lambda_capture_specifier" {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            let id = self.push_node(
+                AstNodeKind::Container,
+                span,
+                Some(parent),
+                AstNodeDetail::Container(ContainerKind::Other),
+            );
+            let mut kids = Vec::new();
+            let mut mark = None;
+            for i in 0..node.child_count() {
+                let Some(child) = node.child(i) else {
+                    continue;
+                };
+                let child_span = node_span(child);
+                if !child.is_named() {
+                    mark = matches!(child.kind(), "&" | "*").then_some(child_span.start);
+                    continue;
+                }
+                let mut child_cursor = child.walk();
+                let Some(start) = mark.take().filter(|_| child.kind() != "comment") else {
+                    self.lower_current(&mut child_cursor, id, depth + 1, &mut kids);
+                    continue;
+                };
+                if !self.has_node_budget(span) {
+                    return;
+                }
+                let declarator = self.push_node(
+                    AstNodeKind::Container,
+                    ByteSpan::new(start, child_span.end),
+                    Some(id),
+                    AstNodeDetail::Container(ContainerKind::DeclPointer),
+                );
+                let mut inner = Vec::new();
+                self.lower_current(&mut child_cursor, declarator, depth + 2, &mut inner);
+                self.set_children(declarator, &inner);
+                kids.push(declarator);
+            }
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        // `for_range_loop`: `[type, declarator, right, body]`, after an optional initializer.
         if kind_str == "for_range_loop" {
             if !self.has_node_budget(span) {
                 return;
@@ -817,7 +864,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
                 AstNodeDetail::Loop(LoopKind::For),
             );
             let mut kids = Vec::new();
-            for field in ["type", "declarator", "right", "body"] {
+            for field in ["initializer", "type", "declarator", "right", "body"] {
                 if let Some(child_node) = node.child_by_field_name(field) {
                     let mut child_cursor = child_node.walk();
                     self.lower_current(&mut child_cursor, id, depth + 1, &mut kids);

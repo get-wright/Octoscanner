@@ -261,7 +261,7 @@ class A:
         sink(self.x) #~ report, gap #25
 def main():
     a = A.make(src())
-    sink(a.x) #~ report, gap #25
+    sink(a.x) #~ report
     a.run()
 
 === classmethod-through-instance

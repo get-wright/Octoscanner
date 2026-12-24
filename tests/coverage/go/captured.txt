@@ -6,7 +6,7 @@ package m
 func f() {
 	x := src()
 	g := func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	}
 	g()
 }
@@ -17,7 +17,7 @@ package m
 func f() {
 	x := src()
 	func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	}()
 }
 
@@ -27,7 +27,7 @@ package m
 func f() {
 	x := src()
 	go func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	}()
 }
 
@@ -37,7 +37,7 @@ package m
 func f() {
 	x := src()
 	defer func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	}()
 }
 
@@ -50,7 +50,7 @@ func f() {
 	x := src()
 	var once sync.Once
 	once.Do(func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	})
 }
 
@@ -62,7 +62,7 @@ func run(g func()) { g() }
 func f() {
 	x := src()
 	run(func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	})
 }
 
@@ -71,7 +71,7 @@ package m
 
 func handler(x string) func() {
 	return func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	}
 }
 
@@ -87,7 +87,7 @@ func (t *T) set() { t.v = src() }
 func f(t *T) {
 	t.set()
 	func() {
-		sink(t.v) //~ report, gap #19
+		sink(t.v) //~ report
 	}()
 }
 
@@ -98,7 +98,7 @@ func f() {
 	x := src()
 	func() {
 		func() {
-			sink(x) //~ report, gap #19
+			sink(x) //~ report
 		}()
 	}()
 }
@@ -111,7 +111,7 @@ func f() {
 	func() {
 		x = src()
 	}()
-	sink(x) //~ report, gap #19
+	sink(x) //~ report
 }
 
 === captured-variable-set-in-deferred-literal
@@ -120,7 +120,7 @@ package m
 func f() {
 	x := "ok"
 	defer func() {
-		sink(x) //~ report, gap #19
+		sink(x) //~ report
 	}()
 	x = src()
 }
