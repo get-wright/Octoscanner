@@ -1049,6 +1049,44 @@ func f(isOn bool) {
 	sink(x)
 }
 
+=== source-is-one-of-two-assignments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: p := &x
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func inBranch(isOn bool) {
+	x := "ok"
+	p := &x
+	if isOn {
+		p = &x
+	}
+	sink(p) //~ report
+}
+
+func always() {
+	x := "ok"
+	p := &x
+	p = &x
+	sink(p)
+}
+
+func afterCall(isOn bool) {
+	x := "ok"
+	p := &x
+	look(p)
+	if isOn {
+		p = &x
+	}
+	sink(p) //~ report
+}
+
+
 === source-is-address-in-one-branch
 --- rule
 mode: taint

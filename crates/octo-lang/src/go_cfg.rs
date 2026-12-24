@@ -1648,27 +1648,35 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         if !self.is_changed_since(pointee.copied, pointee.var) {
             return;
         }
+        // A source that matches the address still holds, but a sanitizer does not.
         let nowhere = (None, self.outside_of_rules());
-        let src = if self.is_changed_since(pointee.evaluated, pointee.var) {
-            // A source that matches the address still holds, but a sanitizer does not.
-            let var = self.address_of(pointee.var, nowhere, nowhere);
-            let both = RvalKind::Binary(Box::new(var), Box::new(self.rules_on(pointee)));
-            Rval::new(None, nowhere.1, both)
-        } else {
-            self.lower_address(pointee)
-        };
+        let var = self.address_of(pointee.var, nowhere, nowhere);
+        let both = RvalKind::Binary(Box::new(var), Box::new(self.rules_on(pointee)));
+        let src = Rval::new(None, nowhere.1, both);
         self.assign_silently(Lval::local(pointer, None, nowhere.1), src);
         let copied = IlNodeId(self.next_instr);
         self.pointers
             .set_known(pointer, Pointee { copied, ..pointee });
     }
 
-    /// A clean value at the place of an address: it has only the taint of sources that match there.
-    fn rules_on(&self, pointee: Pointee) -> Rval {
+    /// A clean value that has only the taint of sources that match the address or its assignment.
+    fn rules_on(&mut self, pointee: Pointee) -> Rval {
         let (name, name_origin) = self.position(pointee.name);
         let name = Rval::new(name, name_origin, RvalKind::Literal);
         let (address, origin) = self.position(pointee.address);
-        Rval::new(address, origin, RvalKind::Unary(Box::new(name)))
+        let address = Rval::new(address, origin, RvalKind::Unary(Box::new(name)));
+        let Some(assignment) = pointee.assignment else {
+            return address;
+        };
+        // Reads nothing, at a node that leads back to the assignment.
+        let target = self.ast.child_ids(assignment)[0];
+        let span = self.ast.node(assignment).span;
+        self.addresses.insert(target, (assignment, span));
+        let (target, target_origin) = self.position(target);
+        let nothing = Lval::temp(self.fresh_temp(), target, target_origin);
+        let nothing = Rval::new(target, target_origin, RvalKind::Var(nothing));
+        let both = RvalKind::Binary(Box::new(address), Box::new(nothing));
+        Rval::new(None, self.outside_of_rules(), both)
     }
 
     fn update_pointers(&mut self) {

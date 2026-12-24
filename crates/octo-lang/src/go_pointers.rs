@@ -104,13 +104,15 @@ impl Pointers {
         self
     }
 
-    /// What holds where a way with `self` and a way with `other` meet. A pointer that both know to
-    /// point to the same counts from the earlier of its two places, so that no write is missed.
+    /// What holds where a way with `self` and a way with `other` meet. A pointer is still known if
+    /// both have it from the same place. It then counts from the earlier copy, so that no write is
+    /// missed.
     pub(crate) fn joined(self, other: Self) -> Self {
         let mut agreed = Vec::new();
         for (&pointer, one) in &self.known {
-            if let Some(mut same) = other.get(pointer).filter(|two| two.var == one.var) {
-                same.evaluated = same.evaluated.min(one.evaluated);
+            if let Some(mut same) = other.get(pointer)
+                && same.evaluated == one.evaluated
+            {
                 same.copied = same.copied.min(one.copied);
                 agreed.push((pointer, same));
             }
