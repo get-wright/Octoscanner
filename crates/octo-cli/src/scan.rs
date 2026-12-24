@@ -2229,7 +2229,18 @@ fn walk_roots(
 
     let single_mode = resolved_roots.len() == 1;
 
+    let check_may_go_on = || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DiscoveryError::Cancelled);
+        }
+        if scan_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(DiscoveryError::ScanTimedOut);
+        }
+        Ok(())
+    };
+
     for (root, canon_root, is_dir) in &resolved_roots {
+        check_may_go_on()?;
         let single_root = if single_mode {
             Some(root.as_path())
         } else {
@@ -2273,12 +2284,7 @@ fn walk_roots(
         });
 
         for entry_res in builder.build() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(DiscoveryError::Cancelled);
-            }
-            if scan_deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(DiscoveryError::ScanTimedOut);
-            }
+            check_may_go_on()?;
             let entry = entry_res.map_err(|err| {
                 format!(
                     "failed to traverse target directory `{}`: {err}",
