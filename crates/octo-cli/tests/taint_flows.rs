@@ -1386,6 +1386,76 @@ def hit(n, m):
     );
 }
 
+/// The way through a function that calls itself, or through two that call each other, is shown like
+/// the way through any other function: a call back into the recursion adds nothing to a flow that
+/// is there without it.
+#[test]
+fn a_trace_through_a_recursion_shows_every_step() {
+    // Each `BACK` stands for the call that closes a cycle.
+    let python = "\
+def run(a):
+    sink(a)
+def hit(a):
+    sink(a)
+def walk(p):
+    BACK1(p)
+    run(p)
+def even(p):
+    odd(p)
+def odd(p):
+    BACK2(p)
+    hit(p)
+def last(p):
+    BACK3(p)
+    return p
+def main():
+    walk(src())
+    even(src())
+    sink(last(src()))
+";
+    let go = "\
+package p
+func run(a string) { sink(a) }
+func hit(a string) { sink(a) }
+func walk(p string) { BACK1(p); run(p) }
+func even(p string) { odd(p) }
+func odd(p string) { BACK2(p); hit(p) }
+func last(p string) string { BACK3(p); return p }
+func main() { walk(src()); even(src()); sink(last(src())) }
+";
+    let c = "\
+void run(char *a) { sink(a); }
+void hit(char *a) { sink(a); }
+void walk(char *p) { BACK1(p); run(p); }
+void odd(char *p);
+void even(char *p) { odd(p); }
+void odd(char *p) { BACK2(p); hit(p); }
+char *last(char *p) { BACK3(p); return p; }
+int main(void) { walk(src()); even(src()); sink(last(src())); }
+";
+    for (language, file, code) in [
+        ("python", "a.py", python),
+        ("go", "a.go", go),
+        ("c", "a.c", c),
+        ("cpp", "a.cc", c),
+    ] {
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let findings = |back: [&str; 3]| {
+            let mut code = code.to_string();
+            for (i, name) in back.into_iter().enumerate() {
+                code = code.replace(&format!("BACK{}", i + 1), name);
+            }
+            scan(&rules, &[(file, &code)], &[]).report["findings"].clone()
+        };
+        let straight = findings(["skip"; 3]);
+        let steps = |finding: &Value| finding["trace"].as_array().unwrap().len();
+        let lengths: Vec<usize> = straight.as_array().unwrap().iter().map(steps).collect();
+        assert_eq!(lengths.len(), 3, "{language}: {straight}");
+        assert!(lengths.iter().all(|&n| n > 4), "{language}: {straight}");
+        assert_eq!(findings(["walk", "even", "last"]), straight, "{language}");
+    }
+}
+
 /// The shape of a generated parser: one loop over many cases, each moving a value between shared
 /// variables. The solver has to settle the loop within its iteration budget.
 #[test]
@@ -2022,38 +2092,50 @@ void elsewhere(void) {{ sink(1); }}
     found
 }
 
+/// `code` in every way in which `language` can name a C library function, which is marked by `@`.
+fn spellings(language: &str, code: &str) -> Vec<String> {
+    let prefixes: &[&str] = match language {
+        "cpp" if code.contains('@') => &["", "std::", "::", "::std::"],
+        _ => &[""],
+    };
+    let spelled = prefixes.iter().map(|prefix| code.replace('@', prefix));
+    spelled.collect()
+}
+
 #[test]
 fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
     for language in ["c", "cpp"] {
         for write in [
             // Past the start, whatever the function.
-            "strcpy(s + 3, t);",
-            "stpcpy(s + strlen(s), t);",
-            "sprintf(s + 3, \"%s\", t);",
-            "snprintf(s + 3, n, \"%s\", t);",
-            "strcpy((char *)(s + n), \"x\");",
-            "strcpy(&s[3], t);",
-            "memcpy(s + 3, t, 4);",
-            "memmove(s + 3, t, n);",
+            "@strcpy(s + 3, t);",
+            "@stpcpy(s + strlen(s), t);",
+            "@sprintf(s + 3, \"%s\", t);",
+            "@snprintf(s + 3, n, \"%s\", t);",
+            "@strcpy((char *)(s + n), \"x\");",
+            "@strcpy(&s[3], t);",
+            "@memcpy(s + 3, t, 4);",
+            "@memmove(s + 3, t, n);",
             // From the start, without replacing what comes after.
-            "memcpy(s, t, 4);",
-            "memmove(s, t, n);",
-            "strncpy(s, t, n);",
-            "stpncpy(s, t, n);",
-            "strcat(s, t);",
-            "strncat(s, t, n);",
+            "@memcpy(s, t, 4);",
+            "@memmove(s, t, n);",
+            "@strncpy(s, t, n);",
+            "@stpncpy(s, t, n);",
+            "@strcat(s, t);",
+            "@strncat(s, t, n);",
             // One of the strings a pointer to pointers leads to.
-            "strcpy(*(char **)s, t);",
-            "strcpy(*(char **)s, \"x\");",
-            "strcpy(**(char ***)s, t);",
+            "@strcpy(*(char **)s, t);",
+            "@strcpy(*(char **)s, \"x\");",
+            "@strcpy(**(char ***)s, t);",
             // Behind a cast there may be a larger object than the string that is written.
-            "strcpy((char *)s, t);",
-            "sprintf((char *)&s, \"x\");",
+            "@strcpy((char *)s, t);",
+            "@sprintf((char *)&s, \"x\");",
             // Only one of the two is written.
-            "strcpy(n ? s : t, t);",
+            "@strcpy(n ? s : t, t);",
         ] {
-            let kept = still_tainted_after(language, write);
-            assert_eq!(kept, [true, true], "{language}: {write}");
+            for write in spellings(language, write) {
+                let kept = still_tainted_after(language, &write);
+                assert_eq!(kept, [true, true], "{language}: {write}");
+            }
         }
     }
 }
@@ -2062,17 +2144,19 @@ fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
 fn a_write_of_the_whole_buffer_removes_its_taint() {
     for language in ["c", "cpp"] {
         for write in [
-            "strcpy(s, t);",
-            "strcpy(s, \"x\");",
-            "stpcpy(s, t);",
-            "sprintf(s, \"%d\", 1);",
-            "snprintf(s, n, \"%s\", t);",
-            "strcpy(s, t); strcpy(s + 1, t);",
+            "@strcpy(s, t);",
+            "@strcpy(s, \"x\");",
+            "@stpcpy(s, t);",
+            "@sprintf(s, \"%d\", 1);",
+            "@snprintf(s, n, \"%s\", t);",
+            "@strcpy(s, t); @strcpy(s + 1, t);",
             "s = t;",
             "s = clean(s);",
         ] {
-            let kept = still_tainted_after(language, write);
-            assert_eq!(kept, [false, false], "{language}: {write}");
+            for write in spellings(language, write) {
+                let kept = still_tainted_after(language, &write);
+                assert_eq!(kept, [false, false], "{language}: {write}");
+            }
         }
     }
 }
@@ -2163,6 +2247,53 @@ void library(char *t) { char *s = src(); std::puts(s); strcpy(s, \"x\"); USE(s);
     );
 }
 
+/// The name of a library function stands for what that function does, which takes the value of a
+/// pointer, in every spelling. A function of the project that does the same changes nothing.
+#[test]
+fn a_call_named_like_a_library_function_leaves_the_pointer() {
+    let main = "\
+void plain(void) { char *s = src(); ::puts(s); ::sprintf(s, \"x\"); USE(s); }
+void copy(void) { char *s = src(); ::puts(s); ::strcpy(s, \"x\"); USE(s); }
+void twice(char *b) { ::sprintf(b, \"%s\", src()); ::sprintf(b, \"x\"); USE(b); }
+void index(char *q) { char *s = src(); *(q + ::strlen(s)) = 0; ::sprintf(s, \"x\"); USE(s); }
+void size(void) { char *s = src(); char d[::strlen(s) + 1]; ::sprintf(s, \"x\"); USE(s); }
+void inner(void) { char *s = src(); auto n = [=] { return ::strlen(s); }(); ::sprintf(s, \"x\"); USE(s); }
+void g(void) { sink(1); }
+";
+    let own = "int puts(char *text) { return 0; }\n";
+    let stub = "int puts(const char *text) { return 0; }\n";
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    for spelling in ["", "::", "std::", "::std::"] {
+        let main = main.replace("::", spelling);
+        for (main, stub) in [
+            (main.clone(), ""),
+            (main.clone(), stub),
+            (format!("{own}{main}"), ""),
+            (format!("namespace n {{\n{own}{main}}}\n"), ""),
+        ] {
+            let found = main.replace("USE", "sink");
+            let files = [("a.cpp", found.as_str()), ("stub.cpp", stub)];
+            let found = scan(&rules, &files, &[]).findings();
+            assert_eq!(found, BTreeSet::new(), "{main}{stub}");
+            let files = [("a.cpp", main.as_str()), ("stub.cpp", stub)];
+            let mut lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+            lost.retain(|(_, code)| code.starts_with("USE"));
+            assert_eq!(lost, gap_sites("a.cpp", &[]), "{main}{stub}");
+        }
+    }
+}
+
+/// An overload for a type of the project does not keep what a buffer held.
+#[test]
+fn an_overload_for_something_else_leaves_the_library_function() {
+    let code = "\
+struct Text { char *name; };
+void strcpy(Text &to, const char *s) {}
+void f(void) { char b[9]; b[0] = src(); strcpy(b, \"x\"); USE(b); }
+";
+    assert_eq!(lines_reached("cpp", code), BTreeSet::new());
+}
+
 /// Buffers that stay where they are are still replaced.
 #[test]
 fn a_write_to_an_array_or_an_unchanged_pointer_replaces_the_value() {
@@ -2237,37 +2368,133 @@ fn a_compound_assignment_keeps_the_taint_of_its_target() {
 #[test]
 fn a_source_read_into_part_of_a_buffer_keeps_the_taint_of_the_rest() {
     for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
-        let rules = taint_rule(
-            language,
-            &["src()", "fgets(...)", "recv(...)", "scanf(...)"],
-            &[],
-            false,
-        );
+        let readers = spellings(language, "@fgets(...) @recv(...) @scanf(...)");
+        let mut patterns: Vec<&str> = readers.iter().flat_map(|r| r.split(' ')).collect();
+        patterns.push("src()");
+        let rules = taint_rule(language, &patterns, &[], false);
         for (read, sources) in [
-            ("fgets(s + 3, 9, stdin);", 2),
-            ("recv(0, s + 3, 9, 0);", 2),
-            ("recv(0, s, 9, 0);", 2),
-            ("scanf(\"%s\", s + 3);", 2),
-            ("fgets(s, 9, stdin);", 1),
+            ("@fgets(s + 3, 9, stdin);", 2),
+            ("@recv(0, s + 3, 9, 0);", 2),
+            ("@recv(0, s, 9, 0);", 2),
+            ("@scanf(\"%s\", s + 3);", 2),
+            ("@fgets(s, 9, stdin);", 1),
             // `%c` writes one character, and the format is not looked at.
-            ("scanf(\"%c\", s);", 2),
+            ("@scanf(\"%c\", s);", 2),
         ] {
-            let code = format!(
-                "char *change(char *s) {{ {read} return s; }}
+            for read in spellings(language, read) {
+                let code = format!(
+                    "char *change(char *s) {{ {read} return s; }}
 void within(void) {{ char *s = src(); {read} sink(s); }}
 void across(void) {{ char *s = change(src()); sink(s); }}
 "
-            );
-            let out = scan(&rules, &[(file, &code)], &[]);
-            // One finding per sink, whose trace names every source that reaches it.
-            for finding in out.report["findings"].as_array().unwrap() {
-                let trace = finding["trace"].as_array().unwrap();
-                let count = trace.iter().filter(|step| step["kind"] == "source").count();
-                assert_eq!(count, sources, "{language}: {read}");
+                );
+                let out = scan(&rules, &[(file, &code)], &[]);
+                // One finding per sink, whose trace names every source that reaches it.
+                for finding in out.report["findings"].as_array().unwrap() {
+                    let trace = finding["trace"].as_array().unwrap();
+                    let count = trace.iter().filter(|step| step["kind"] == "source").count();
+                    assert_eq!(count, sources, "{language}: {read}");
+                }
+                assert_eq!(out.findings(), lines(file, &[2, 3]), "{language}: {read}");
             }
-            assert_eq!(out.findings(), lines(file, &[2, 3]), "{language}: {read}");
         }
     }
+}
+
+/// A rule that names a library function as a source is believed, wherever the call goes: a function
+/// of the project with that name often wraps or replaces it, and one in a test may not even be
+/// part of the same program.
+#[test]
+fn a_source_with_the_name_of_a_library_function_always_fills_its_buffer() {
+    let main = "void f(int fd) {
+  char b[9];
+  CALL(fd, b, 9);
+  USE(b);
+}
+void g(void) { sink(1); }
+";
+    let own = |body: &str| format!("int recv(int fd, char *b, int n) {{ {body} }}\n");
+    for own in [
+        String::new(),
+        own("return 0;"),
+        own("return real(fd, b, n);"),
+        own("while (n--) b[n] = next(fd); return 1;"),
+        format!("#ifndef HAVE_RECV\n{}#endif\n", own("return 0;")),
+    ] {
+        for (language, main_file, own_file, calls) in [
+            ("c", "a.c", "stub.c", &["recv"][..]),
+            ("cpp", "a.cpp", "stub.cpp", &["recv", "::recv"]),
+        ] {
+            for call in calls {
+                let rules = taint_rule(language, &[&format!("{call}(...)")], &[], false);
+                let main = main.replace("CALL", call);
+                let found = main.replace("USE", "sink");
+                let files = [(main_file, found.as_str()), (own_file, own.as_str())];
+                let found = scan(&rules, &files, &[]).findings();
+                assert_eq!(found, lines(main_file, &[4]), "{language}: {call}: {own}");
+
+                let files = [(main_file, main.as_str()), (own_file, own.as_str())];
+                let lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+                let expected = (main_file.to_string(), "USE(b)".to_string());
+                assert!(lost.contains(&expected), "{language}: {call}: {own}");
+            }
+        }
+    }
+}
+
+/// So does one whose parameters are not understood.
+#[test]
+fn a_source_fills_its_buffer_whatever_the_parameters_look_like() {
+    let main = "void f(int fd) { char b[9]; recv(fd, b, 9); sink(b); }\n";
+    for (language, main_file, own_file) in [("c", "a.c", "b.c"), ("cpp", "a.cpp", "b.cpp")] {
+        let rules = taint_rule(language, &["recv(...)"], &[], false);
+        for head in [
+            "int recv(int, char *b, int n)",
+            "int recv(UNUSED(int fd), char *b, int n)",
+            "int recv(int fd, char *b __attribute__((nonnull)), int n)",
+            "int recv(int fd, char *b UNUSED, int n)",
+            "int recv(fd, b, n) int fd; char *b; int n;",
+            "int recv(int fd, char *b, int n)\n#ifdef A\n{ b[0] = 1; return 0; }\n#else\n",
+            "int recv(int fd, char *b, int n)\n#ifdef A\n{ return 0; }\n#endif\n",
+        ] {
+            let own = format!("{head} {{ b[0] = 1; return 0; }}\n");
+            let files = [(main_file, main), (own_file, own.as_str())];
+            let found = scan(&rules, &files, &[]).findings();
+            assert_eq!(found, lines(main_file, &[1]), "{language}: {own}");
+        }
+    }
+}
+
+/// An overload that wraps the library function takes something else in front of the buffer, and a
+/// method can be named with or without its object.
+#[test]
+fn a_wrapper_with_the_name_of_a_library_function_fills_its_buffer() {
+    let code = "\
+struct Sock { int fd; };
+int recv(Sock &s, char *b, int n) { return ::recv(s.fd, b, n, 0); }
+void f(Sock &s) { char b[9]; recv(s, b, 9); USE(b); }
+struct Reader {
+  int recv(int *seen, char *b, int n) { b[0] = 0; return 0; }
+  int peek(int *seen, char *b, int n);
+  void run() { char b[9]; int seen = 0; recv(&seen, b, 9); USE(b); }
+};
+struct Guarded {
+  int recv(int *seen, char *b, int n) try { b[0] = 0; return 0; } catch (...) { return 1; }
+  void run() { char b[9]; int seen = 0; recv(&seen, b, 9); USE(b); }
+};
+struct Fixed {
+  static int recv(int *seen, char *b, int n) { b[0] = 0; return 0; }
+  void run() { char b[9]; int seen = 0; recv(&seen, b, 9); USE(b); }
+};
+struct Spelled {
+  int recv(int *seen, char *b, int n) { b[0] = 0; return 0; }
+  void run() { char b[9]; int seen = 0; this->recv(&seen, b, 9); USE(b); }
+};
+void g() { sink(1); }
+";
+    let rules = taint_rule("cpp", &["recv(...)", "this->recv(...)"], &[], false);
+    let found = scan(&rules, &[("a.cpp", &code.replace("USE", "sink"))], &[]).findings();
+    assert_eq!(found, lines("a.cpp", &[3, 7, 11, 15, 19]));
 }
 
 /// Whether `sink(value)` is a finding, with a tainted `x` and `p`, and when `value` is computed by
@@ -2956,6 +3183,164 @@ fn a_call_that_may_mean_something_else_keeps_its_taint_and_follows_the_body() {
     );
 }
 
+/// The functions that have a library model are known: a call to one is no unresolved call.
+#[test]
+fn calls_to_modeled_c_functions_are_not_unresolved_gaps() {
+    for call in [
+        "@strcpy(b, x)",
+        "@stpcpy(b, x)",
+        "@sprintf(b, x)",
+        "@snprintf(b, 9, x)",
+        "@vsprintf(b, x, l)",
+        "@vsnprintf(b, 9, x, l)",
+        "@strncpy(b, x, 9)",
+        "@stpncpy(b, x, 9)",
+        "@memcpy(b, x, 9)",
+        "@memmove(b, x, 9)",
+        "@strcat(b, x)",
+        "@strncat(b, x, 9)",
+        "@fgets(b, 9, x)",
+        "@recv(x, b, 9, 0)",
+        "@scanf(x, b)",
+        "@fscanf(x, \"%s\", b)",
+    ] {
+        for language in ["c", "cpp"] {
+            for call in spellings(language, call) {
+                let file = if language == "c" { "a.c" } else { "a.cpp" };
+                let code = format!(
+                    "void f(char *b) {{ char *x = src(); {call}; }}\nvoid g() {{ sink(1); }}\n"
+                );
+                let files = [(file, code.as_str())];
+                let rules = taint_rule(language, &["src()"], &[], false);
+                let gaps = scan(&rules, &files, &[REPORT]).gaps(&files);
+                assert_eq!(gaps, BTreeSet::new(), "{language}: {call}");
+            }
+        }
+    }
+}
+
+/// Behind a function pointer the name does not say what a library function does.
+#[test]
+fn a_library_function_called_through_a_pointer_is_reported() {
+    let code = "\
+void f(void) { char b[9]; char *(*copy)(char *, const char *) = strcpy; copy(b, src()); }
+void g(void) { sink(1); }
+";
+    let files = [("a.c", code)];
+    let out = scan(&taint_rule("c", &["src()"], &[], false), &files, &[REPORT]);
+    assert_eq!(out.gaps(&files), gap_sites("a.c", &["copy(b, src())"]));
+}
+
+/// A project may have functions with the names of library functions. A call that may mean one of
+/// them and cannot be followed is reported, like a call to a function with any other name.
+#[test]
+fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    // The argument needs a conversion, which is not modeled.
+    let own = |name: &str| format!("void {name}(const std::string &to, const std::string &s) {{}}");
+    let class = "struct string { string(const Text &a, const Text &b) {} };".to_string();
+    for (name, declared) in [
+        ("fetch", own("fetch")),
+        ("read", own("read")),
+        ("strcpy", own("strcpy")),
+        ("strcpy", format!("static {}", own("strcpy"))),
+        ("app::read", format!("namespace app {{ {} }}", own("read"))),
+        ("string", class),
+    ] {
+        let call = format!("{name}(b, src())");
+        let code =
+            format!("{declared}\nvoid f() {{ char b[9]; {call}; }}\nvoid g() {{ sink(1); }}\n");
+        let files = [("a.cpp", code.as_str())];
+        let out = scan(&rules, &files, &[REPORT]);
+        assert_eq!(out.gaps(&files), gap_sites("a.cpp", &[&call]), "{declared}");
+    }
+    // Here the library function is meant: the others are out of reach.
+    let main =
+        "void f() { char b[9]; read(0, src(), 9); strcpy(b, src()); }\nvoid g() { sink(1); }\n";
+    let elsewhere = format!(
+        "static {}\nstruct A {{ {} }};\nnamespace app {{ {} }}\n",
+        own("strcpy"),
+        own("strcpy"),
+        own("read"),
+    );
+    let files = [("a.cpp", main), ("b.cpp", elsewhere.as_str())];
+    assert_eq!(
+        scan(&rules, &files, &[REPORT]).gaps(&files),
+        BTreeSet::new()
+    );
+}
+
+/// A library function may be meant as well as the one in a header that was not found, so both are
+/// followed.
+#[test]
+fn a_header_function_with_the_name_of_a_library_function_is_followed() {
+    let header = "static inline char *strcpy(char *to, char *s) { sink(s); return to; }\n";
+    let main = "#include \"lib/pick.h\"
+void f(void) { char b[9]; strcpy(b, src()); sink(b); }
+";
+    for (path, expected) in [
+        ("a/lib/pick.h", &[("main", 2), ("pick", 1)][..]),
+        ("a/lib/other.h", &[("main", 2)]),
+    ] {
+        let expected = expected
+            .iter()
+            .map(|&(stem, line)| (stem.to_string(), line));
+        let expected: BTreeSet<(String, u64)> = expected.collect();
+        for (language, out) in scan_c_family(&[(path, header), ("src/main.c", main)], &[REPORT]) {
+            assert_eq!(places(&out), expected, "{language}: {path}");
+            let gaps = out.gap_count("UNSUPPORTED_LANGUAGE_CONSTRUCT");
+            assert_eq!(gaps, 0, "{language}: {path}");
+        }
+    }
+}
+
+/// The two are alternatives: the library function does not undo what the one in the header did.
+#[test]
+fn a_library_function_does_not_replace_what_a_header_function_of_that_name_wrote() {
+    let define =
+        |body: &str| format!("static inline void strcpy(char *to, const char *s) {{ {body} }}\n");
+    let writes = define("to[0] = src(); to[1] = 0;");
+    let copies = define("to[0] = s[0]; to[1] = 0;");
+    let main = "#include \"lib/pick.h\"
+void clean(void) { char b[9] = \"\"; strcpy(b, \"x\"); USE(b); }
+void tainted(void) { char c[9]; c[0] = src(); strcpy(c, \"x\"); USE(c); }
+void g(void) { sink(1); }
+";
+    for (path, header, expected) in [
+        ("a/lib/pick.h", &writes, &[2, 3][..]),
+        ("lib/pick.h", &writes, &[2, 3]),
+        // Only the library function is known to end the value with what it writes.
+        ("a/lib/pick.h", &copies, &[3]),
+        ("lib/pick.h", &copies, &[3]),
+        ("a/lib/other.h", &writes, &[]),
+    ] {
+        let sinks = main.replace("USE", "sink");
+        let scans = scan_c_family(&[(path, header), ("main.c", &sinks)], &[]);
+        let found: BTreeSet<(String, u64)> = expected
+            .iter()
+            .map(|&line| ("main".to_string(), line))
+            .collect();
+        for (language, out) in scans {
+            assert_eq!(places(&out), found, "{language}: {path}: {header}");
+        }
+        for (file, language) in [("main.c", "c"), ("main.cpp", "cpp")] {
+            let files = [(path, header.as_str()), (file, main)];
+            let rules = taint_rule(language, &["src()"], &[], false);
+            let mut lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+            lost.retain(|(_, code)| code.starts_with("USE"));
+            let names = expected
+                .iter()
+                .map(|&line| ["USE(b)", "USE(c)"][line as usize - 2]);
+            let names: Vec<&str> = names.collect();
+            assert_eq!(
+                lost,
+                gap_sites(file, &names),
+                "{language}: {path}: {header}"
+            );
+        }
+    }
+}
+
 /// In C the number of arguments decides whether a function can be meant at all.
 #[test]
 fn a_header_function_is_only_called_with_as_many_arguments_as_it_takes() {
@@ -2998,26 +3383,37 @@ fn an_overload_in_one_cpp_header_does_not_hide_another_header() {
     assert_eq!(scan(&rules, &files, &[]).findings(), expected);
 }
 
-/// An unqualified name inside a class is looked up in the class and its bases first.
+/// An unqualified name inside a class is looked up in the class and its bases first, so a field
+/// that can be called hides a function, unless the field is in a base that is not known.
 #[test]
 fn a_cpp_call_that_may_be_a_member_does_not_surely_mean_a_header_function() {
+    let header_only: &[&str] = &["pick.h"];
+    let field_only: &[&str] = &["main.cpp"];
+    let both: &[&str] = &["main.cpp", "pick.h"];
+    let field = "struct Y { Callable pick; };\n";
+    let known = format!("{field}struct Z : Y");
+    let parameter = format!("{field}template <class T> struct Z : T");
+    let dependent = format!("template <class T> {field}template <class T> struct Z : Y<T>");
     let classes = [
-        ("struct Z", "int n;", true),
-        ("struct Y { int n; };\nstruct Z : Y", "", true),
-        ("struct Z : Missing", "", false),
-        ("struct Z", "Callable pick;", false),
-        ("struct Y { Callable pick; };\nstruct Z : Y", "", false),
+        ("struct Z", "int n;", header_only),
+        ("struct Y { int n; };\nstruct Z : Y", "", header_only),
+        ("struct Z : Missing", "", both),
+        ("struct Z", "Callable pick;", field_only),
+        (&known, "", field_only),
+        (&parameter, "", both),
+        (&dependent, "", both),
     ];
     let rules = taint_rule("cpp", &["src()"], &[], false);
-    for (class, member, sure) in classes {
+    for (class, member, found_in) in classes {
         let main = format!(
             "#include \"lib/pick.h\"\n{class} {{ {member}\nvoid m() {{ sink(pick(src())); }}\n}};\n"
         );
         let call = main.lines().count() as u64 - 1;
-        let mut expected = lines("pick.h", &[1]);
-        if !sure {
-            expected.insert(("main.cpp".to_string(), call));
-        }
+        let line_in = |file| if file == "main.cpp" { call } else { 1 };
+        let expected = found_in
+            .iter()
+            .map(|&file| (file.to_string(), line_in(file)));
+        let expected: BTreeSet<_> = expected.collect();
         let files = [("a/lib/pick.h", TAKES), ("src/main.cpp", main.as_str())];
         assert_eq!(scan(&rules, &files, &[]).findings(), expected, "{main}");
     }
@@ -3455,6 +3851,24 @@ void h() noexcept(noexcept(src())) {}
 decltype(auto) i() try { return src(); } catch (...) {} // LOST
 ";
     assert_unanalyzed("cpp", "a.cpp", code);
+    let code = "\
+#define CHECKED(x) if constexpr (requires { x; }) { x; }
+void f() {
+    CHECKED(sink(src()))
+    bool b = requires { sink(src()); };
+    b = requires(int i) { sink(src()); };
+}
+";
+    assert_unanalyzed("cpp", "a.cpp", code);
+    let code = "\
+#define PICK(x) _Generic((x), int: g, default: h)(x)
+void f(int y) {
+    PICK(sink(src()));
+    y = _Generic(sink(src()), int: 1, default: 2);
+    y = _Generic(y, int: sink(src()), default: 2);
+}
+";
+    assert_unanalyzed("c", "a.c", code);
 }
 
 /// Code after a `return` or an endless loop does not run, so nothing is lost there.
@@ -3542,6 +3956,8 @@ def f(secret, a: secret = 1) -> secret:
     with o as secret: pass
     del req.body
     g(secret=1)
+    g(lambda secret: 1)
+    g(lambda secret, b=2: 1)
     sink(req.body.z[0])
 ";
     assert_unanalyzed("python", "a.py", python);
@@ -3648,6 +4064,43 @@ fn a_match_in_a_header_is_reported_when_no_file_takes_it_up() {
         );
         let findings = [("part".to_string(), 1), ("whole".to_string(), 2)];
         assert_eq!(places(&out), BTreeSet::from(findings), "{language}");
+    }
+}
+
+/// Everything that a macro writes is at the place of its call. That one part of it is checked says
+/// nothing about another.
+#[test]
+fn a_match_in_a_macro_is_reported_next_to_one_that_is_checked() {
+    let header = "#define RUN(a) run(a[index()], g(src()))
+static void h(char **v) {
+  RUN(v);
+}
+";
+    let include = "#include \"run.h\"\n";
+    for language in ["c", "cpp"] {
+        let rules = format!(
+            "\
+rules:
+  - id: flow
+    languages: [{language}]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources: [{{pattern: src()}}]
+    pattern-sinks:
+      - patterns: [{{pattern: 'run($A[$X], $B)'}}, {{focus-metavariable: $X}}]
+      - patterns: [{{pattern: 'run($A, g($X))'}}, {{focus-metavariable: $X}}]
+"
+        );
+        let (one, two) = (format!("one.{language}"), format!("two.{language}"));
+        let files = [("run.h", header), (&*one, include), (&*two, include)];
+        let out = scan(&rules, &files, &[]);
+        assert_eq!(out.findings(), lines("run.h", &[3]), "{language}");
+        assert_eq!(unanalyzed(&out, &files), lines("run.h", &[3]), "{language}");
+        // Once, not once for each file that includes the header.
+        let diagnostics = out.report["completeness"]["diagnostics"].as_array();
+        let notes = diagnostics.unwrap().iter().filter(|d| d["rule"] == "flow");
+        assert_eq!(notes.count(), 1, "{language}");
     }
 }
 
@@ -3842,5 +4295,431 @@ fn an_unknown_call_is_reported_whatever_other_functions_call() {
             &[],
         );
         assert_eq!(out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION"), 1, "{file}");
+    }
+}
+
+/// A taint rule from `src()` to the `$X` in `sink`.
+fn focused_rule(language: &str, sink: &str) -> String {
+    format!(
+        "\
+rules:
+  - id: flow
+    languages: [{language}]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources: [{{pattern: src()}}]
+    pattern-sinks:
+      - patterns: [{{pattern: '{sink}'}}, {{focus-metavariable: $X}}]
+"
+    )
+}
+
+/// `statements` in a function of each language that is in `languages`, on the lines from 2 on.
+fn in_functions(languages: &[&str], statements: &str) -> Vec<(String, &'static str, String)> {
+    let wrap = |language: &&str| {
+        let (file, head, end, tail) = match *language {
+            "python" => ("a.py", "def f(a, b):", "", ""),
+            "go" => ("a.go", "package m; func f(a, b T) {", "", "}\n"),
+            "c" => ("a.c", "void f(struct T a, struct T b) {", ";", "}\n"),
+            _ => ("a.cpp", "void f(T a, T b) {", ";", "}\n"),
+        };
+        let body = statements.lines().map(|line| format!("    {line}{end}\n"));
+        let code = format!("{head}\n{}{tail}", body.collect::<String>());
+        (language.to_string(), file, code)
+    };
+    languages.iter().map(wrap).collect()
+}
+
+const LANGUAGES: [&str; 4] = ["python", "go", "c", "cpp"];
+
+/// The sink is the part of the match that the focus names, wherever that is computed. What is
+/// tainted next to it does not matter.
+#[test]
+fn a_focus_picks_out_a_part_of_a_nested_call() {
+    let python = &["python"][..];
+    let c_family = &["c", "cpp"][..];
+    let not_go = &["python", "c", "cpp"][..];
+    let not_c = &["python", "go", "cpp"][..];
+    // The sink, a line where `$X` is tainted, and one where only something else is.
+    for (languages, sink, tainted, other) in [
+        (
+            &LANGUAGES[..],
+            "run(g($X), $Y)",
+            "run(g(src()), a)",
+            "run(g(a), src())",
+        ),
+        (
+            &LANGUAGES,
+            "run(g(h($X, $Y)))",
+            "run(g(h(src(), a)))",
+            "run(g(h(a, src())))",
+        ),
+        (
+            &LANGUAGES,
+            "$O.run(g($X))",
+            "a.run(g(src()))",
+            "src().run(g(a))",
+        ),
+        (&LANGUAGES, "return g($X, $Y)", "return g(src(), a)", ""),
+        (
+            &LANGUAGES,
+            "return h(g($X), $Y)",
+            "",
+            "return h(g(a), src())",
+        ),
+        (
+            &LANGUAGES,
+            "$V = h(g($X), $Y)",
+            "a = h(g(src()), b)",
+            "a = h(g(b), src())",
+        ),
+        (
+            &LANGUAGES,
+            "$O.v = g($X, $Y)",
+            "a.v = g(src(), b)",
+            "a.v = g(b, src())",
+        ),
+        (
+            &LANGUAGES,
+            "$D.execute($Q.format($X))",
+            "a.execute(b.format(src()))",
+            "a.execute(src().format(b))",
+        ),
+        // The base of what is read.
+        (
+            &LANGUAGES,
+            "run($X.v, $Y)",
+            "run(src().v, a)",
+            "run(a.v, src())",
+        ),
+        (
+            &LANGUAGES,
+            "run($X[0], $Y)",
+            "run(src()[0], a)",
+            "run(a[0], src())",
+        ),
+        (not_c, "$X.w.run($Y)", "src().w.run(a)", "a.w.run(src())"),
+        (
+            python,
+            "run(k=g($X), j=$Y)",
+            "run(k=g(src()), j=a)",
+            "run(k=g(a), j=src())",
+        ),
+        (
+            python,
+            "run($Y if g($X) else 1)",
+            "run(a if g(src()) else 1)",
+            "run(src() if g(a) else 1)",
+        ),
+        (
+            python,
+            "run([g($X), $Y])",
+            "run([g(src()), a])",
+            "run([g(a), src()])",
+        ),
+        (python, "raise E(g($X), $Y)", "raise E(g(src()), a)", ""),
+        (python, "raise E(g($X), $Y)", "", "raise E(g(a), src())"),
+        (&LANGUAGES, "return g($X, $Y)", "", "return g(a, src())"),
+        // Only a part of the focus is kept (`src()` of the cast), or it is read more than once.
+        (python, "run($X, $Y)", "run(*src(), a)", "run(*a, src())"),
+        (
+            python,
+            "run($X, $Y)",
+            "run([i for i in src()], a)",
+            "run([i for i in a], src())",
+        ),
+        (
+            c_family,
+            "run($X, $Y)",
+            "run((char *)src(), a)",
+            "run((char *)a, src())",
+        ),
+        (not_go, "return $X", "return src()", ""),
+    ] {
+        for (language, file, code) in in_functions(languages, &format!("{tainted}\n{other}")) {
+            let out = scan(&focused_rule(&language, sink), &[(file, &code)], &[]);
+            let expected = if tainted.is_empty() { &[][..] } else { &[2] };
+            assert_eq!(
+                out.findings(),
+                lines(file, expected),
+                "{language}: {sink}\n{code}"
+            );
+        }
+    }
+}
+
+/// A focus that names no value which the analysis sees is reported. Nothing is reported where the
+/// program has no value there: a function name, what is assigned to, and an operand of `sizeof`.
+#[test]
+fn a_focus_on_something_that_is_not_analyzed_is_reported() {
+    let c_family = &["c", "cpp"][..];
+    for (languages, sink, code, lost) in [
+        (&LANGUAGES[..], "run($Y[$X])", "run(a[src()])", true),
+        (
+            &LANGUAGES,
+            "run($Y[g($X)])",
+            "run(a[1])\nrun(b[src()])",
+            false,
+        ),
+        (&LANGUAGES, "$X($Y)", "src().v(a)", true),
+        (&LANGUAGES, "$X($Y)", "run(src())", false),
+        (&["python"], "run(lambda: $X)", "run(lambda: a)", true),
+        // Nothing takes the value.
+        (&["python"], "assert $X", "assert g(src(), a)", true),
+        (&["python"], "assert $X", "assert a", true),
+        (
+            c_family,
+            "run($X ? $Y : 1)",
+            "run(g(src(), a) ? a : 1)",
+            true,
+        ),
+        (&LANGUAGES, "$X = g($Y)", "a = g(src())", false),
+        (&LANGUAGES, "$X.v = g($Y)", "a.v = g(src())", false),
+        (c_family, "run(sizeof($X))", "run(sizeof(a))", false),
+    ] {
+        for (language, file, code) in in_functions(languages, code) {
+            let files = [(file, code.as_str())];
+            let out = scan(&focused_rule(&language, sink), &files, &[]);
+            let expected = if lost { &[2][..] } else { &[] };
+            assert_eq!(out.findings(), lines(file, &[]), "{language}: {code}");
+            assert_eq!(
+                unanalyzed(&out, &files),
+                lines(file, expected),
+                "{language}: {sink}\n{code}"
+            );
+        }
+    }
+}
+
+/// The rule describes the call that the sink matches. The unknown calls inside are reported with
+/// and without a focus.
+#[test]
+fn a_focus_does_not_change_which_calls_lose_taint() {
+    for (language, file, code) in in_functions(&LANGUAGES, "run(g(h(src())))") {
+        let focused = focused_rule(&language, "run(g(h($X)))");
+        let whole = focused.replace(", {focus-metavariable: $X}", "");
+        assert_ne!(focused, whole);
+        let files = [(file, code.as_str())];
+        for rules in [focused, whole] {
+            let out = scan(&rules, &files, &[REPORT]);
+            assert_eq!(out.findings(), lines(file, &[2]), "{rules}");
+            let gaps = gap_sites(file, &["g(h(src()))", "h(src())"]);
+            assert_eq!(out.gaps(&files), gaps, "{rules}");
+        }
+    }
+}
+
+/// A field of the focused value counts as a part of it. Semgrep and OpenGrep do not report it.
+#[test]
+fn a_focus_on_an_object_includes_the_field_that_is_passed() {
+    for (language, file, code) in in_functions(&LANGUAGES, "a.v = src()\nrun(a.v)\nrun(a.w)") {
+        let out = scan(
+            &focused_rule(&language, "run($X.$F)"),
+            &[(file, &code)],
+            &[],
+        );
+        assert_eq!(out.findings(), lines(file, &[3]), "{language}");
+    }
+}
+
+/// The sink is evaluated before the sanitizer that it is an argument of has a result (ADR 0001).
+#[test]
+fn a_focus_in_a_sanitizer_is_clean_only_if_the_sanitizer_is_not_exact() {
+    for (exact, found) in [(true, &[2][..]), (false, &[])] {
+        for (language, file, code) in in_functions(&LANGUAGES, "run(clean(src()))\nrun(clean(a))") {
+            let sanitizer = format!(
+                "    pattern-sanitizers: [{{pattern: clean(...), exact: {exact}}}]\n    pattern-sinks:"
+            );
+            let rules =
+                focused_rule(&language, "run(clean($X))").replace("    pattern-sinks:", &sanitizer);
+            let out = scan(&rules, &[(file, &code)], &[]);
+            assert_eq!(
+                out.findings(),
+                lines(file, found),
+                "{language}, exact: {exact}"
+            );
+        }
+    }
+}
+
+/// With `exact: false`, everything inside the focused part is a sink, and nothing next to it.
+#[test]
+fn a_focused_sink_that_is_not_exact_checks_the_parts_of_its_focus() {
+    let code = "run(1 if src() else 2, a)\nrun(1 if a else 2, src())";
+    for (exact, found) in [(true, &[][..]), (false, &[2])] {
+        for (language, file, code) in in_functions(&["python"], code) {
+            let rules = focused_rule(&language, "run($X, $Y)").replace(
+                "- patterns:",
+                &format!("- exact: {exact}\n        patterns:"),
+            );
+            let out = scan(&rules, &[(file, &code)], &[]);
+            assert_eq!(out.findings(), lines(file, found), "exact: {exact}");
+        }
+    }
+}
+
+/// A call in the focus counts for what it returns, not for what it takes.
+#[test]
+fn a_focus_on_a_call_checks_its_result() {
+    let c_family = &["c", "cpp"][..];
+    for (languages, sink, code) in [
+        (&LANGUAGES[..], "run($X.v)", "run(CALL.v)"),
+        (&LANGUAGES, "run($X[0])", "run(CALL[0])"),
+        (&LANGUAGES, "run(g($X))", "run(g(CALL))"),
+        (&LANGUAGES, "return $X", "return CALL"),
+        (c_family, "run($X)", "run((char *)CALL)"),
+        (&["python"], "run($X)", "run(*CALL)"),
+    ] {
+        for (call, found) in [
+            ("h(src(), a.long_name)", &[2][..]),
+            ("h(a.long_name, src())", &[2]),
+            ("clean(src(), a.long_name)", &[]),
+        ] {
+            let code = code.replace("CALL", call);
+            for (language, file, code) in in_functions(languages, &code) {
+                let sanitizer = "    pattern-sanitizers: [{pattern: clean(...), exact: true}]\n";
+                let rules = focused_rule(&language, sink) + sanitizer;
+                let out = scan(&rules, &[(file, &code)], &[]);
+                assert_eq!(out.findings(), lines(file, found), "{language}: {code}");
+            }
+        }
+    }
+}
+
+/// What a macro adds has the place of the whole macro call, like the argument next to it.
+#[test]
+fn a_focus_in_a_macro_is_told_apart_from_what_is_next_to_it() {
+    for (sink, body, tainted, other) in [
+        (
+            "$V = query($D, $X);",
+            "query(esc(v), esc(w))",
+            "a = Q(b, src())",
+            "a = Q(src(), b)",
+        ),
+        (
+            "$V = query($D, $X);",
+            "query(\"db\", g(v, w))",
+            "a = Q(b, src())",
+            "a = Q(b, 1)",
+        ),
+        (
+            "run(g($D, $X))",
+            "run(g(esc(v), esc(w)))",
+            "Q(b, src())",
+            "Q(src(), b)",
+        ),
+        (
+            "run(g($D, $X))",
+            "run(g(\"db\", w))",
+            "Q(b, src())",
+            "Q(src(), b)",
+        ),
+    ] {
+        for (language, file, code) in in_functions(&["c", "cpp"], &format!("{tainted}\n{other}")) {
+            let code = format!("#define Q(v, w) {body}\n{code}");
+            let out = scan(&focused_rule(&language, sink), &[(file, &code)], &[]);
+            assert_eq!(out.findings(), lines(file, &[3]), "{language}: {code}");
+        }
+    }
+}
+
+/// `inner(1)` in a method stands for `this->inner(1)`. Nobody wrote that `this`, so no pattern can
+/// name it, whatever the object holds.
+#[test]
+fn a_focus_on_the_name_of_a_method_does_not_check_the_object() {
+    for call in ["inner(1)", "up(1)", "part(1)", "INNER(1)"] {
+        let code = format!(
+            "#define INNER(x) inner(x)
+struct B {{ int up(int x) {{ return 0; }} }};
+struct A : B {{
+  char *v;
+  int inner(int x) {{ return 0; }}
+  static int part(int x) {{ return 0; }}
+  void f() {{
+    this->v = src();
+    outer({call});
+    outer(this->v);
+  }}
+}};
+"
+        );
+        for sink in ["outer($X($A))", "outer($X)"] {
+            let out = scan(&focused_rule("cpp", sink), &[("a.cpp", &code)], &[]);
+            let expected = if sink == "outer($X)" { &[10][..] } else { &[] };
+            assert_eq!(out.findings(), lines("a.cpp", expected), "{sink}: {code}");
+        }
+    }
+    let written = "struct A {
+  char *v;
+  int inner(int x) { return 0; }
+  void f(A &o) {
+    o.v = src();
+    outer(o.inner(1));
+  }
+};
+";
+    let rule = focused_rule("cpp", "outer($X.inner($A))");
+    let out = scan(&rule, &[("a.cpp", written)], &[]);
+    assert_eq!(out.findings(), lines("a.cpp", &[6]));
+}
+
+/// A `finally` block is analyzed once for each way into it.
+#[test]
+fn a_focus_is_checked_in_every_copy_of_a_finally_block() {
+    for (sink, call) in [
+        ("run($X)", "run(*x)"),
+        ("run($X[0])", "run(x[0])"),
+        ("run(g($X))", "run(g(x))"),
+    ] {
+        for (early, late, found) in [
+            ("src()", "1", &[8][..]),
+            ("1", "src()", &[8]),
+            ("1", "1", &[]),
+        ] {
+            let code = format!(
+                "def f(a):\n    try:\n        x = {early}\n        if a: return 1\n        x = {late}\n    \
+                 finally:\n        y = 1\n        {call}\n"
+            );
+            let out = scan(&focused_rule("python", sink), &[("a.py", &code)], &[]);
+            assert_eq!(out.findings(), lines("a.py", found), "{code}");
+        }
+    }
+}
+
+/// A statement that is not followed is only known as a whole, with and without a focus.
+#[test]
+fn a_focus_in_a_statement_that_is_not_followed_checks_all_of_it() {
+    for (sink, statement) in [
+        ("co_yield $X;", "co_yield g(x);"),
+        ("co_return $X;", "co_return x;"),
+    ] {
+        for (value, found) in [("src()", &[3][..]), ("1", &[])] {
+            let code = format!("T f(T x) {{\n    x = {value};\n    {statement}\n}}\n");
+            let out = scan(&focused_rule("cpp", sink), &[("a.cpp", &code)], &[]);
+            assert_eq!(out.findings(), lines("a.cpp", found), "{code}");
+        }
+    }
+}
+
+/// A source can be a part of a nested call as well.
+#[test]
+fn a_source_can_be_a_part_of_a_nested_call() {
+    for (source, tainted, other) in [
+        ("h(g($S), $T)", "run(h(g(a), b))", "run(g(a), h(b, a))"),
+        ("h($S.v, $T)", "run(h(a.v, b))", "run(a.v, h(b, a.v))"),
+    ] {
+        for (language, file, code) in in_functions(&LANGUAGES, &format!("{tainted}\n{other}")) {
+            let rules = focused_rule(&language, "run(...)")
+                .replace(", {focus-metavariable: $X}", "")
+                .replace(
+                    "[{pattern: src()}]",
+                    &format!(
+                        "[{{patterns: [{{pattern: '{source}'}}, {{focus-metavariable: $S}}]}}]"
+                    ),
+                );
+            let out = scan(&rules, &[(file, &code)], &[]);
+            assert_eq!(out.findings(), lines(file, &[2]), "{language}: {code}");
+        }
     }
 }

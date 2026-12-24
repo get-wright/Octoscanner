@@ -469,6 +469,21 @@ void f(int s) {
     system(b); //~ report, gap #44
 }
 
+=== rule-taint-source-with-the-name-of-a-library-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: fgets(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+int fgets(char *to) { return 0; }
+void f(char *line) {
+    int count = fgets(line);
+    sink(line); //~ clean, gap #142
+    sink(count); //~ report
+}
+
 === rule-taint-source-without-side-effect-is-clean-after
 --- rule
 mode: taint
@@ -483,4 +498,56 @@ void f(void) {
     char b[64];
     fgets(b, 64, stdin);
     system(b);
+}
+
+=== rule-taint-focus-in-nested-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run(quote($V), $W)
+      - focus-metavariable: $V
+--- a.c
+void f(char *a) {
+    char *x = read();
+    run(quote(x), a); //~ report
+    run(quote(a), x);
+    run(quote(read()), a); //~ report
+    run(quote(a), read());
+}
+
+=== rule-taint-focus-on-base-of-field
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run($V->text, $W)
+      - focus-metavariable: $V
+--- a.c
+void f(struct page *a) {
+    struct page *x = read();
+    run(x->text, a); //~ report
+    run(a->text, x);
+    a->title = x;
+    run(a->text, 1);
+}
+
+=== rule-taint-focus-on-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: run($T[$V])
+      - focus-metavariable: $V
+--- a.c
+void f(int *a, int *b) {
+    int x = read();
+    run(a[x]); //~ report, gap #27
+    run(b[1]);
 }

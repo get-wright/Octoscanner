@@ -2281,6 +2281,431 @@ fn an_edited_recursion_matches_cold_scan() {
     }
 }
 
+/// A label, the files edited at once, and the lines of the findings after that.
+type Batch<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [u32]);
+
+/// Applies each batch of edits to a fresh copy of a Python project, and compares the report with a
+/// cold scan and with the lines of the findings that are expected.
+fn assert_batches_match_cold(project: &str, files: &[(&str, &str)], batches: &[Batch<'_>]) {
+    for &(label, edits, expected) in batches {
+        let label = &format!("{project}: {label}");
+        let mut adapter = InMemoryWatchAdapter::from_files(files.iter().copied());
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: SRC_SINK_RULES,
+        }];
+        let mut engine =
+            WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+        for &(path, content) in edits {
+            adapter.write(path, content);
+        }
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            SRC_SINK_RULES,
+            &[],
+        );
+        let lines: Vec<u32> = result
+            .report
+            .findings
+            .iter()
+            .map(|f| f.start_line)
+            .collect();
+        assert_eq!(lines, expected, "[{label}]");
+    }
+}
+
+/// The callers of a recursive function follow what it reaches in another file.
+#[test]
+fn callers_of_a_recursion_follow_a_sink_that_moves() {
+    let run = "def run(a):\n    show(a)\ndef show(a):\n";
+    let first = &format!("{run}    sink(a)\n    other(a)\n");
+    let longer = &format!("{run}    x = 1\n    y = 2\n    sink(a)\n    other(a)\n");
+    let start = "import main\ndef begin():\n    main.start(src())\n";
+    let batches: &[Batch<'_>] = &[
+        (
+            "statements above the sink",
+            &[("helper.py", longer)],
+            &[6, 6],
+        ),
+        (
+            "another caller is edited too",
+            &[
+                ("helper.py", longer),
+                ("begin.py", &format!("x = 1\n{start}")),
+            ],
+            &[6, 6],
+        ),
+        (
+            "the sink changes places with another call",
+            &[("helper.py", &format!("{run}    other(a)\n    sink(a)\n"))],
+            &[5, 5],
+        ),
+        (
+            "the sink moves up into the function called",
+            &[("helper.py", "def run(a):\n    x = 1\n    sink(a)\n")],
+            &[3, 3],
+        ),
+        (
+            "only a comment",
+            &[("helper.py", &format!("# moved\n{first}"))],
+            &[5, 5],
+        ),
+        (
+            "the sink is gone",
+            &[("helper.py", &format!("{run}    other(a)\n"))],
+            &[],
+        ),
+    ];
+    for (project, functions) in [
+        (
+            "calls itself",
+            "def start(p):\n    start(p)\n    helper.run(p)\n",
+        ),
+        (
+            "call each other",
+            "def start(p):\n    odd(p)\ndef odd(p):\n    start(p)\n    helper.run(p)\n",
+        ),
+        ("no recursion", "def start(p):\n    helper.run(p)\n"),
+    ] {
+        let main = format!("import helper\n{functions}def main():\n    start(src())\n");
+        assert_batches_match_cold(
+            project,
+            &[
+                ("main.py", &main),
+                ("begin.py", start),
+                ("helper.py", first),
+            ],
+            batches,
+        );
+    }
+}
+
+/// A function that is solved again may call one that is not, which goes on into the edited file.
+/// The steps it takes over from there have to be where the edit moved them.
+#[test]
+fn steps_behind_an_untouched_function_follow_an_edit() {
+    let show = "def show(a):\n    sink(a)\n";
+    let get = "def get():\n    return src()\n";
+    let walk = "import a\ndef walk(p):\n    a.show(p)\ndef fetch():\n    return a.get()\n";
+    // The value reaches `show` in a function that is passed to another file.
+    let inner = "import a\nimport run\ndef walk(p):\n    def back():\n        a.show(p)\n    \
+                 run.later(back)\ndef fetch():\n    return a.get()\n";
+    let start = "import b\ndef start():\n    b.walk(src())\n    other(b.fetch())\n";
+    let one_file = &format!("{start}{show}{get}");
+    let sink_file = &format!("{show}{get}");
+    let run = ("run.py", "def later(f):\n    f()\n");
+    for (project, between) in [("a call", walk), ("an inner function", inner)] {
+        assert_batches_match_cold(
+            project,
+            &[("a.py", one_file), ("b.py", between), run],
+            &[
+                (
+                    "comment",
+                    &[("a.py", &format!("# moved\n{one_file}"))],
+                    &[7],
+                ),
+                (
+                    "the file in between moves too",
+                    &[
+                        ("a.py", &format!("# moved\n{one_file}")),
+                        ("b.py", &format!("# moved\n{between}")),
+                    ],
+                    &[7],
+                ),
+                (
+                    "the source comes back that way",
+                    &[(
+                        "a.py",
+                        &format!("# moved\n{}", one_file.replace("other(", "sink(")),
+                    )],
+                    &[5, 7],
+                ),
+            ],
+        );
+        assert_batches_match_cold(
+            project,
+            &[("a.py", sink_file), ("b.py", between), ("c.py", start), run],
+            &[
+                (
+                    "the caller stays",
+                    &[("a.py", &format!("# moved\n{sink_file}"))],
+                    &[3],
+                ),
+                (
+                    "the caller moves",
+                    &[
+                        ("a.py", &format!("# moved\n{sink_file}")),
+                        ("c.py", &format!("# moved\n{start}")),
+                    ],
+                    &[3],
+                ),
+                (
+                    "only the caller moves",
+                    &[("c.py", &format!("# moved\n{start}"))],
+                    &[2],
+                ),
+            ],
+        );
+    }
+}
+
+/// A trace names the variable that an inner function captures, also to callers in other files.
+#[test]
+fn a_renamed_captured_variable_is_shown_to_callers_in_other_files() {
+    let code = "def run(a):\n    data = a\n    def inner():\n        sink(data)\n    inner()\n";
+    let renamed = |name: &str| code.replace("data", name);
+    assert_batches_match_cold(
+        "renamed",
+        &[
+            (
+                "main.py",
+                "import helper\ndef main():\n    helper.run(src())\n",
+            ),
+            ("helper.py", code),
+        ],
+        &[
+            ("same length", &[("helper.py", &renamed("text"))], &[4]),
+            ("longer", &[("helper.py", &renamed("content"))], &[4]),
+            (
+                "with a new statement",
+                &[(
+                    "helper.py",
+                    &renamed("text").replace("    inner()", "    x = 1\n    inner()"),
+                )],
+                &[4],
+            ),
+            (
+                "only the parameter",
+                &[(
+                    "helper.py",
+                    &code.replace("run(a)", "run(b)").replace("= a", "= b"),
+                )],
+                &[4],
+            ),
+        ],
+    );
+}
+
+/// Keyword arguments find their parameter by its name, which the summary of the function does not
+/// hold: swapping two names changes what reaches the sink, and nothing else.
+#[test]
+fn a_renamed_parameter_is_noticed_by_callers_in_other_files() {
+    for (project, functions) in [
+        ("a call", "def main():\n    helper.run(a=src(), b=1)\n"),
+        (
+            "a recursion",
+            "def walk(p):\n    walk(p)\n    helper.run(a=p, b=1)\ndef main():\n    walk(src())\n",
+        ),
+    ] {
+        let main = &format!("import helper\n{functions}");
+        assert_batches_match_cold(
+            project,
+            &[
+                ("main.py", main),
+                ("helper.py", "def run(a, b):\n    sink(a)\n"),
+            ],
+            &[
+                (
+                    "swapped",
+                    &[("helper.py", "def run(b, a):\n    sink(b)\n")],
+                    &[],
+                ),
+                (
+                    "another name",
+                    &[("helper.py", "def run(x, b):\n    sink(x)\n")],
+                    &[],
+                ),
+                (
+                    "the other name",
+                    &[("helper.py", "def run(a, x):\n    sink(a)\n")],
+                    &[2],
+                ),
+            ],
+        );
+        assert_batches_match_cold(
+            project,
+            &[
+                ("main.py", main),
+                ("helper.py", "def run(x, b):\n    sink(x)\n"),
+            ],
+            &[(
+                "now it fits",
+                &[("helper.py", "def run(a, b):\n    sink(a)\n")],
+                &[2],
+            )],
+        );
+    }
+}
+
+/// Two functions that call each other, and a sink in another file that moves. These languages are
+/// solved again as a whole after an edit.
+#[test]
+fn a_recursion_in_go_c_and_cpp_matches_cold_scan_across_edits() {
+    let c_helper = "void show(char *a) {\n\tsink(a);\n}\nvoid run(char *a) {\n\tshow(a);\n}\n";
+    let c_main = "void run(char *a);\nvoid odd(char *p);\nvoid even(char *p) {\n\todd(p);\n}\n\
+                  void odd(char *p) {\n\teven(p);\n\trun(p);\n}\n\
+                  void start(void) {\n\teven(src());\n}\n";
+    let go_helper =
+        "package p\nfunc show(a string) {\n\tsink(a)\n}\nfunc run(a string) {\n\tshow(a)\n}\n";
+    let go_main = "package p\nfunc even(p string) {\n\todd(p)\n}\n\
+                   func odd(p string) {\n\teven(p)\n\trun(p)\n}\n\
+                   func start() {\n\teven(src())\n}\n";
+    for (language, helper, main, code, user) in [
+        ("go", "helper.go", "main.go", go_helper, go_main),
+        ("c", "helper.c", "main.c", c_helper, c_main),
+        ("cpp", "helper.cc", "main.cc", c_helper, c_main),
+    ] {
+        assert_edits_match_cold(
+            language,
+            helper,
+            (main, user),
+            &[
+                ("first", code, 1),
+                (
+                    "moved",
+                    &format!("{code}\n").replace("\tsink", "\n\tsink"),
+                    1,
+                ),
+                (
+                    "a statement",
+                    &code.replace("\tsink", "\tsink(1);\n\tsink"),
+                    1,
+                ),
+                ("no sink", &code.replace("sink(a)", "other(a)"), 0),
+            ],
+        );
+    }
+}
+
+#[derive(Clone)]
+struct RandomFunction {
+    param: &'static str,
+    /// Statements, in which `$` stands for the parameter.
+    body: Vec<String>,
+}
+
+/// A Python project of functions `f0`, `f1` and so on that call each other across files, most of
+/// them in one direction.
+struct RandomProject {
+    /// State of a linear congruential generator: the same start gives the same project and edits.
+    random: u64,
+    functions: Vec<RandomFunction>,
+}
+
+impl RandomProject {
+    const FILES: usize = 3;
+    const FUNCTIONS: usize = 9;
+
+    fn new(seed: u64) -> Self {
+        let empty = RandomFunction {
+            param: "p",
+            body: Vec::new(),
+        };
+        let mut project = Self {
+            random: seed,
+            functions: vec![empty; Self::FUNCTIONS],
+        };
+        for f in 0..Self::FUNCTIONS {
+            for _ in 0..2 {
+                let from = if project.below(6) == 0 { 0 } else { f + 1 };
+                let to = from + project.below(Self::FUNCTIONS);
+                let call = format!("m{}.f{to}($)", to % Self::FILES);
+                let statement = if to >= Self::FUNCTIONS {
+                    "def inner():\n        sink($)\n    inner()".to_string()
+                } else if project.below(3) == 0 {
+                    format!("$ = {call}")
+                } else {
+                    call
+                };
+                project.functions[f].body.push(statement);
+            }
+        }
+        project
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        self.random = self
+            .random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (self.random >> 33) as usize % limit
+    }
+
+    /// Changes one function without changing what it does.
+    fn edit(&mut self) {
+        let f = self.below(Self::FUNCTIONS);
+        let at = self.below(3);
+        let change = self.below(3);
+        let function = &mut self.functions[f];
+        match change {
+            0 => function.param = if function.param == "p" { "value" } else { "p" },
+            1 => function.body.insert(at, "# note".to_string()),
+            _ => function.body.insert(at, "x = 1".to_string()),
+        }
+    }
+
+    fn file(&self, file: usize) -> String {
+        let mut code: String = (0..Self::FILES).map(|m| format!("import m{m}\n")).collect();
+        for (f, RandomFunction { param, body }) in self.functions.iter().enumerate() {
+            if f % Self::FILES == file {
+                code += &format!("def f{f}({param}):\n");
+                for statement in body {
+                    code += &format!("    {}\n", statement.replace('$', param));
+                }
+                code += &format!("    return {param}\n");
+            }
+        }
+        code + &format!("def start():\n    m{file}.f{file}(src())\n")
+    }
+}
+
+#[test]
+fn random_edits_that_change_no_flow_match_cold_scan() {
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut findings = 0;
+    for seed in 0..8 {
+        let mut project = RandomProject::new(seed);
+        let names: Vec<String> = (0..RandomProject::FILES)
+            .map(|m| format!("m{m}.py"))
+            .collect();
+        let mut adapter = InMemoryWatchAdapter::from_files(
+            names
+                .iter()
+                .enumerate()
+                .map(|(m, name)| (name.as_str(), project.file(m))),
+        );
+        let mut engine =
+            WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+        for step in 0..6 {
+            project.edit();
+            for (m, name) in names.iter().enumerate() {
+                let code = project.file(m);
+                if *adapter.files()[name] != *code {
+                    adapter.write(name.as_str(), code);
+                }
+            }
+            let result = engine.poll_and_apply(&mut adapter);
+            assert_matches_cold(
+                &format!("seed {seed}, edit {step}"),
+                &result.report,
+                result.exit_code,
+                &adapter,
+                SRC_SINK_RULES,
+                &[],
+            );
+            findings += result.report.findings.len();
+        }
+    }
+    assert!(findings > 100, "only {findings} findings");
+}
+
 /// A function that passes very many fields of its parameter to one sink gets a shortened summary.
 /// The finding stays, and watch says so as a cold scan does, also when only a caller was edited.
 #[test]
@@ -2289,6 +2714,8 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
     for i in 0..129 {
         code += &format!("    forward(p.f{i})\n");
     }
+    // Only one of the fields leads to this sink, and only that one is reported.
+    code += "    sink(p.f3)\n";
     let mut adapter = InMemoryWatchAdapter::from_files([
         ("helper.py", code.as_str()),
         ("main.py", "from helper import helper\n"),
@@ -2299,9 +2726,10 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
     }];
     let mut engine =
         WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
-    for (label, body) in [
-        ("first caller", "p.f7 = src()"),
-        ("edited caller", "p.f8 = src()"),
+    for (label, body, findings) in [
+        ("first caller", "p.f7 = src()", 1),
+        ("edited caller", "p.f8 = src()", 1),
+        ("both sinks", "p.f3 = src()", 2),
     ] {
         adapter.write(
             "main.py",
@@ -2316,7 +2744,7 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
             SRC_SINK_RULES,
             &[],
         );
-        assert_eq!(result.report.findings.len(), 1, "[{label}]");
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
         assert_eq!(
             report_to_json(&result.report)["completeness"]["summary"]["degradation"],
             serde_json::json!({ "SHAPE_DEPTH_BUDGET_EXCEEDED": 1 }),
@@ -2396,6 +2824,49 @@ fn an_edited_buffer_write_matches_cold_scan() {
     }
 }
 
+/// Edits that decide whether `strcpy` is the library function or one of the project.
+#[test]
+fn an_edited_function_with_a_library_name_matches_cold_scan() {
+    let main = "void f() {\n    char b[9];\n    strcpy(b, src());\n    sink(b);\n}\n";
+    let own = "char *strcpy(char *a, char *b) { return a; }";
+    let hidden = "static char *strcpy(char *a, char *b) { return a; }";
+    let unfit = "void strcpy(const std::string &a, const std::string &b) {}";
+    let edits = [(own, 0, 0), (hidden, 1, 0), (unfit, 1, 1), ("", 1, 0)];
+    for (language, ext, edits) in [("c", "c", &edits[..2]), ("cpp", "cpp", &edits[..])] {
+        let rules_yaml = SRC_SINK_RULES.replace("python", language);
+        let (own_file, main_file) = (format!("own.{ext}"), format!("main.{ext}"));
+        let main = main.replace("strcpy", if ext == "c" { "strcpy" } else { "::strcpy" });
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            (own_file.as_str(), ""),
+            (main_file.as_str(), main.as_str()),
+        ]);
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: &rules_yaml,
+        }];
+        let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+        assert_eq!(engine.last_result().report.findings.len(), 1);
+
+        for &(own, findings, gaps) in edits {
+            adapter.write(&own_file, own);
+            let result = engine.poll_and_apply(&mut adapter);
+            assert_eq!(result.report.findings.len(), findings, "{language}: {own}");
+            let json = report_to_json(&result.report);
+            let summary = &json["completeness"]["summary"]["precision_gap"];
+            let found = summary["UNSUPPORTED_LANGUAGE_CONSTRUCT"].as_u64();
+            assert_eq!(found.unwrap_or(0), gaps, "{language}: {own}");
+            assert_matches_cold(
+                own,
+                &result.report,
+                result.exit_code,
+                &adapter,
+                &rules_yaml,
+                &["--report-lost-taint"],
+            );
+        }
+    }
+}
+
 /// Edits of an `#ifdef` that decide whether the code after it can be reached.
 #[test]
 fn an_edited_ifdef_around_an_else_matches_cold_scan() {
@@ -2433,6 +2904,54 @@ fn an_edited_ifdef_around_an_else_matches_cold_scan() {
         assert_eq!(result.report.findings.len(), findings, "{group}");
         assert_matches_cold(
             group,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
+/// Edits of a header whose macros differ per branch, in the places of a type and of a call.
+#[test]
+fn edited_macros_per_branch_match_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let header = |body: &str| format!("#ifndef M_H\n#define M_H\n{body}\n#endif\n");
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("m.h", header("").as_str()),
+        (
+            "use.c",
+            "#include \"m.h\"\nvoid use(char *p, size n) {\n    out(p);\n}\n",
+        ),
+        (
+            "main.c",
+            "#include \"m.h\"\nvoid use(char *p, size n);\nvoid f(void) {\n    use(src(), 1);\n}\n",
+        ),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert!(engine.last_result().report.findings.is_empty());
+
+    let size = "#ifdef A\n#define size long\n#else\n#define size int\n#endif\n";
+    let out = |a: &str, b: &str| {
+        format!("{size}#ifdef A\n#define out(x) {a}\n#else\n#define out(x) {b}\n#endif")
+    };
+    for (body, findings) in [
+        (out("sink(x)", "(void)(x)"), 1),
+        (out("(void)(x)", "do { } while (0)"), 0),
+        (out("(void)(x)", "do { sink(x); } while (0)"), 1),
+        (format!("{size}#ifdef A\n#define out sink\n#endif"), 1),
+        (size.to_string(), 0),
+    ] {
+        adapter.write("m.h", header(&body));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{body}");
+        assert_matches_cold(
+            &body,
             &result.report,
             result.exit_code,
             &adapter,
@@ -2737,6 +3256,138 @@ fn unanalyzed_matches_match_cold_scan_across_edits() {
     }
 }
 
+/// A sink whose focus is in a nested call, in a function that another file calls.
+#[test]
+fn a_focus_in_a_nested_call_matches_cold_scan_across_edits() {
+    let cases = [
+        (
+            "python",
+            ["use.py", "lib.py"],
+            "from lib import h\ndef f():\n    h(src())\n",
+            "def h(x):\n    BODY\n",
+            "",
+        ),
+        (
+            "go",
+            ["use.go", "lib.go"],
+            "package m\n\nfunc f() {\n\th(src())\n}\n",
+            "package m\n\nfunc h(x []int) {\n\tBODY\n}\n",
+            "module m\n\ngo 1.22\n",
+        ),
+        (
+            "c",
+            ["use.c", "lib.h"],
+            "#include \"lib.h\"\nvoid f(void) { h(src()); }\n",
+            "static void h(char *x) { BODY; }\n",
+            "",
+        ),
+        (
+            "cpp",
+            ["use.cpp", "lib.h"],
+            "#include \"lib.h\"\nvoid f() { h(src()); }\n",
+            "static void h(char *x) { BODY; }\n",
+            "",
+        ),
+    ];
+    for (language, [user, library], calls, defines, module) in cases {
+        let rules_yaml = SRC_SINK_RULES.replace("python", language).replace(
+            "- pattern: sink(...)",
+            "- patterns: [{pattern: 'sink(g($X), $Y)'}, {focus-metavariable: $X}]",
+        );
+        for cache in [CacheConfig::default().max_bytes, 0] {
+            let body = |statement| defines.replace("BODY", statement);
+            let mut adapter = InMemoryWatchAdapter::from_files([
+                (user, calls),
+                (library, body("sink(g(x), 1)").as_str()),
+                ("go.mod", module),
+            ]);
+            let rules = [RuleSource {
+                file: "rules.yaml",
+                content: &rules_yaml,
+            }];
+            let config = EngineConfig {
+                cache: CacheConfig { max_bytes: cache },
+                ..reporting()
+            };
+            let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+            assert_eq!(engine.last_result().report.findings.len(), 1, "{language}");
+            for (statement, findings) in [
+                ("sink(g(1), x)", 0),
+                ("sink(g(x.name), 1)", 1),
+                ("sink(x[g(1)], g(x))", 0),
+                ("sink(g(x), 1)", 1),
+            ] {
+                let label = format!("{language}, cache {cache}: {statement}");
+                adapter.write(library, body(statement));
+                let result = engine.poll_and_apply(&mut adapter);
+                assert_eq!(result.report.findings.len(), findings, "{label}");
+                assert_matches_cold(
+                    &label,
+                    &result.report,
+                    result.exit_code,
+                    &adapter,
+                    &rules_yaml,
+                    &["--report-lost-taint"],
+                );
+            }
+        }
+    }
+}
+
+/// Two matches at the place of one macro call in a header that two files include.
+#[test]
+fn a_match_in_a_macro_that_is_not_analyzed_matches_cold_scan_across_edits() {
+    for language in ["c", "cpp"] {
+        let rules_yaml = SRC_SINK_RULES.replace("python", language).replace(
+            "- pattern: sink(...)",
+            "- patterns: [{pattern: 'sink($A[$X], $B)'}, {focus-metavariable: $X}]
+      - patterns: [{pattern: 'sink($A, g($X))'}, {focus-metavariable: $X}]",
+        );
+        let header =
+            |body| format!("#define RUN(a) {body}\nstatic void h(char **v) {{\n  RUN(v);\n}}\n");
+        let (one, two) = (format!("one.{language}"), format!("two.{language}"));
+        let (checked, both) = ("sink(a, g(src()))", "sink(a[f()], g(src()))");
+        for cache in [CacheConfig::default().max_bytes, 0] {
+            let mut adapter = InMemoryWatchAdapter::from_files([
+                ("run.h", header(checked).as_str()),
+                (&one, "#include \"run.h\"\n"),
+                (&two, "#include \"run.h\"\n"),
+            ]);
+            let rules = [RuleSource {
+                file: "rules.yaml",
+                content: &rules_yaml,
+            }];
+            let config = EngineConfig {
+                cache: CacheConfig { max_bytes: cache },
+                ..reporting()
+            };
+            let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+            for (path, content, lost) in [
+                ("run.h", header(both), 1),
+                (&one, "int x;\n".to_string(), 1),
+                (&one, "#include \"run.h\"\n".to_string(), 1),
+                ("run.h", header(checked), 0),
+            ] {
+                adapter.write(path, &content);
+                let result = engine.poll_and_apply(&mut adapter);
+                let label = format!("{language}, cache {cache}: {path}: {content}");
+                assert_eq!(result.report.findings.len(), 1, "{label}");
+                let gaps = result.report.completeness.diagnostics.iter();
+                let gaps = gaps.filter(|gap| gap.rule.as_deref() == Some("src-to-sink"));
+                assert_eq!(gaps.count(), lost, "{label}");
+                assert_matches_cold(
+                    &label,
+                    &result.report,
+                    result.exit_code,
+                    &adapter,
+                    &rules_yaml,
+                    &["--report-lost-taint"],
+                );
+            }
+        }
+    }
+}
+
 /// Edits of one file, each with the code and the number of findings it has together with the file
 /// that uses it.
 type Edits<'a> = &'a [(&'a str, &'a str, usize)];
@@ -2765,6 +3416,42 @@ fn assert_edits_match_cold(language: &str, file: &str, user: (&str, &str), edits
         );
         assert_eq!(result.report.findings.len(), findings, "[{label}]");
     }
+}
+
+/// The callers of a function hold the sinks it leads to, grouped by path. Each has to come and go on
+/// its own, whether other sinks share its path or not.
+#[test]
+fn sinks_that_share_a_path_match_cold_scan_across_edits() {
+    let edits: Edits = &[
+        ("one", "def f(p):\n    sink(p.a)\n", 1),
+        (
+            "two of one path",
+            "def f(p):\n    sink(p.a)\n    sink(p.a)\n",
+            2,
+        ),
+        (
+            "and one of another path",
+            "def f(p):\n    sink(p.a)\n    sink(p.b)\n    sink(p.a)\n",
+            3,
+        ),
+        (
+            "moved",
+            "# note\ndef f(p):\n    sink(p.a)\n    sink(p.b)\n    sink(p.a)\n",
+            3,
+        ),
+        (
+            "only the first gone",
+            "# note\ndef f(p):\n    x = 1\n    sink(p.b)\n    sink(p.a)\n",
+            2,
+        ),
+        ("a path gone", "def f(p):\n    sink(p.b)\n", 1),
+        ("none", "def f(p):\n    p.a\n", 0),
+    ];
+    let user = (
+        "user.py",
+        "from helper import f\ndef g(q):\n    f(q)\ndef start():\n    g(src())\n",
+    );
+    assert_edits_match_cold("python", "helper.py", user, edits);
 }
 
 /// Captured variables tie an inner function to the one around it, so an edit to one of them

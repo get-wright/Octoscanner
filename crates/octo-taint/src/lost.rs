@@ -8,10 +8,7 @@
 //! All results are precision-tier gaps: they never change a finding or the default exit code.
 
 use crate::bind::BoundTaintSpecs;
-use crate::call::{
-    Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
-    filled_receiver, library_model,
-};
+use crate::call::{Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
@@ -320,9 +317,14 @@ impl<'a> LostTaintPass<'a> {
                         return;
                     }
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
+                    let library = LibraryCalls {
+                        models: self.library_models,
+                        call_graph: &model.call_graph,
+                        cfg,
+                    };
                     let mut function = Function {
                         model,
-                        library_models: self.library_models,
+                        library: &library,
                         limits: &self.limits,
                         func: fid,
                         cfg,
@@ -548,7 +550,7 @@ pub fn callee_first_file_batches(
 
 struct Function<'a> {
     model: &'a ProgramModel,
-    library_models: &'a LibraryModelCatalog,
+    library: &'a LibraryCalls<'a>,
     limits: &'a TaintLimits<'a>,
     func: FuncId,
     cfg: &'a FunctionCfg,
@@ -810,14 +812,11 @@ impl Function<'_> {
                     .iter()
                     .map(|(_, value)| self.eval(value, env))
                     .collect();
-                let model = library_model(self.library_models, self.cfg, instr.id, call);
+                let model = self.library.model(instr.id, call);
                 let result = if sanitized {
                     0
                 } else if source != 0 {
-                    for buffer in model
-                        .iter()
-                        .flat_map(|&m| filled_by_source(self.cfg, m, call))
-                    {
+                    for buffer in self.library.filled_by_source(instr.id, call) {
                         self.fill(instr, &buffer, SOURCE, env);
                     }
                     SOURCE
@@ -956,6 +955,9 @@ impl Function<'_> {
                             Some(_) if !may_be_external => None,
                             _ => Some(IncompleteCode::UnsupportedLanguageConstruct),
                         };
+                        // It may mean a function of the project that is not followed, whatever a
+                        // model says about the library function of that name.
+                        let is_unfit = may_be_external && targets.is_empty();
                         // A method of a string literal (`", ".join(x)`) is a builtin.
                         let on_literal = matches!(&call.callee,
                             CallTarget::Direct { name, .. } if !name.contains('.'))
@@ -965,7 +967,7 @@ impl Function<'_> {
                             );
                         if let Some(code) = unresolved
                             && !on_literal
-                            && model.is_none()
+                            && (model.is_none() || is_unfit)
                             && !is_covered()
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);
@@ -974,7 +976,7 @@ impl Function<'_> {
                             self.store(instr, lval.base, args_in, env);
                         }
                         let filled =
-                            model.map(|m| filled_first_argument(self.cfg, instr.id, m, call));
+                            model.map(|m| self.library.filled_first_argument(instr.id, m, call));
                         for buffer in filled.into_iter().flatten() {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
                             self.fill(instr, &buffer, rest, env);

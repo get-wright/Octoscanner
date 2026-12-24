@@ -28,6 +28,7 @@ pub use ir::{
     FileSymbols, FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint,
     IndirectSinkHint, Lval, LvalOffset, Nesting, ParamRef, RawSpecMatch, Rval, RvalKind, ScopeInfo,
     SecondNames, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, is_result_number,
+    without_std_prefix,
 };
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,

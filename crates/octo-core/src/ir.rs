@@ -212,6 +212,12 @@ pub enum CallTarget {
     },
 }
 
+/// `name` without the `::` and `std::` that C++ may write before it.
+pub fn without_std_prefix(name: &str) -> &str {
+    let name = name.trim_start_matches("::");
+    name.strip_prefix("std::").unwrap_or(name)
+}
+
 impl IlInstrKind {
     /// Creates the inner function defined at `func` and stores it in `dst`. See
     /// [`CallTarget::Inner`].
