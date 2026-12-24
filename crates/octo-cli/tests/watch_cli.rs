@@ -1224,6 +1224,33 @@ fn watch_gives_octoscannerignore_precedence_over_a_nested_gitignore() {
     watch.expect("edit", &cold);
 }
 
+#[cfg(unix)]
+#[test]
+fn watch_uses_the_ignore_files_that_scan_uses() {
+    let dir = TempDir::new("ignore_like_scan");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "eval(x)\n");
+    dir.write("src/nested/a.py", "eval(x)\n");
+    dir.write("src/nested/.git/info/exclude", "a.py\n");
+    let src = dir.path().join("src");
+    let pipe = src.join(".octoscannerignore");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (watch, initial) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&initial), 1);
+
+    fs::write(src.join("nested/a.py"), "eval(x)\neval(y)\n").unwrap();
+    fs::write(src.join("a.py"), "eval(x)\neval(y)\n").unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(finding_count(&cold), 2);
+    watch.expect("edits", &cold);
+}
+
 #[test]
 fn watch_reports_malformed_go_metadata_like_scan() {
     let dir = TempDir::new("go_metadata_error");

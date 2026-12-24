@@ -830,6 +830,33 @@ fn watch_follows_names_through_rule_edits() {
     files.change_rules(rule("python", pattern("y()")), &[]);
 }
 
+/// A class body is not analyzed for taint. What a rule finds there is reported as lost, also if
+/// only the names of the project show that the rule finds it.
+#[test]
+fn a_match_that_only_the_project_shows_can_be_lost() {
+    let rules = rule("python", taint("lib.src()", "lib.sink(...)", None));
+    let lost = |report: &Value| {
+        report["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|gap| gap["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT")
+            .map(|gap| gap["file"].clone())
+            .collect::<Vec<_>>()
+    };
+    let main = "from m import sink\n\nclass A:\n    x = sink(1)\n";
+    let (ours, other) = ("from lib import sink\n", "from other import sink\n");
+
+    let expected = [(ours, &["main.py"][..]), (other, &[]), (ours, &["main.py"])];
+    let mut watched = Watched::new(rules.clone(), &[("main.py", main), ("m.py", other)]);
+    for (text, expected) in expected {
+        let files = [("main.py", main), ("m.py", text)];
+        assert_eq!(lost(&scan(&files, &rules, &[])), expected);
+        // Compares the watched report with that of a cold scan.
+        watched.write("m.py", text, &[]);
+    }
+}
+
 /// Asserts the lines of a Go file on which a pattern matches. `source` follows `package m`.
 fn assert_go(text: &str, source: &str, expected: &[u64]) {
     let source = format!("package m\n{source}");

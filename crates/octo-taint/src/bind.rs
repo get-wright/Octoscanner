@@ -5,10 +5,12 @@
 //! plus largest-contained-non-synthetic-node selection when `exact == true`.
 
 use octo_core::{
-    AstNodeId, BasicBlockId, ByteSpan, CallTarget, DirectCallPatternSpec, FileId, FocusTarget,
-    FunctionCfg, IlInstrKind, IlNodeId, IndirectArgConstraint, IndirectSinkHint, NormalizedAst,
-    RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlockId, ByteSpan, CallTarget, ContainerKind,
+    DirectCallPatternSpec, FileCfgs, FileId, FocusTarget, FunctionCfg, IlInstrKind, IlNodeId,
+    IncompleteCode, IncompleteSiteKey, IndirectArgConstraint, IndirectSinkHint, LanguageId,
+    NormalizedAst, RawSpecMatch, RuleId, Rval, RvalKind, TaintClauseKind, Terminator,
 };
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bound sink requirement attached to one [`IlNodeId`] or [`BasicBlockId`] terminator.
@@ -139,6 +141,18 @@ impl BoundTaintSpecs {
             origin_ast: rv.origin_ast,
             span: ast_span,
         })
+    }
+
+    /// Where the bound sources and sinks are reported.
+    pub fn places(&self) -> impl Iterator<Item = (FileId, ByteSpan)> {
+        let sources = (self.sources.values())
+            .chain(self.param_sources.values())
+            .chain(self.rval_sources.values());
+        let sinks = self.sinks.values().chain(self.term_sinks.values());
+        sources
+            .flatten()
+            .map(|s| (s.file, s.span))
+            .chain(sinks.flatten().map(|s| (s.report_file, s.report_span)))
     }
 
     /// Remaps embedded header [`FileId`]s inside bound sources and sinks to canonical project [`FileId`]s.
@@ -309,25 +323,11 @@ pub fn bind_taint_specs_resolved(
     bind_taint_specs_inner(cfg, Some(ast), specs, rule_id, indirect_sink_hints)
 }
 
-fn bind_taint_specs_inner(
+/// The instructions and expressions of `cfg` that a match can belong to.
+fn collect_sites(
     cfg: &FunctionCfg,
     ast: Option<&NormalizedAst>,
-    specs: &[RawSpecMatch],
-    rule_id: RuleId,
-    indirect_sink_hints: &[IndirectSinkHint],
-) -> BoundTaintSpecs {
-    let resolve_origins = ast.is_some();
-    let mut bound = BoundTaintSpecs::default();
-    let cfg_span = ast_span_of(ast, cfg.origin_ast, cfg.origin.range);
-    let resolve_span = |sp: ByteSpan| -> (FileId, ByteSpan) {
-        if let Some(a) = ast {
-            let orig = a.resolve_origin(sp);
-            (orig.file, orig.range)
-        } else {
-            (cfg.origin.file, sp)
-        }
-    };
-
+) -> (Vec<InstrSite>, Vec<RvalSite>) {
     let mut sites: Vec<InstrSite> = Vec::new();
     let mut rval_sites: Vec<RvalSite> = Vec::new();
 
@@ -377,6 +377,29 @@ fn bind_taint_specs_inner(
             _ => {}
         }
     }
+    (sites, rval_sites)
+}
+
+fn bind_taint_specs_inner(
+    cfg: &FunctionCfg,
+    ast: Option<&NormalizedAst>,
+    specs: &[RawSpecMatch],
+    rule_id: RuleId,
+    indirect_sink_hints: &[IndirectSinkHint],
+) -> BoundTaintSpecs {
+    let resolve_origins = ast.is_some();
+    let mut bound = BoundTaintSpecs::default();
+    let cfg_span = ast_span_of(ast, cfg.origin_ast, cfg.origin.range);
+    let resolve_span = |sp: ByteSpan| -> (FileId, ByteSpan) {
+        if let Some(a) = ast {
+            let orig = a.resolve_origin(sp);
+            (orig.file, orig.range)
+        } else {
+            (cfg.origin.file, sp)
+        }
+    };
+
+    let (sites, rval_sites) = collect_sites(cfg, ast);
 
     for spec in specs {
         if spec.rule_id != rule_id {
@@ -658,6 +681,144 @@ fn bind_taint_specs_inner(
     }
 
     bound
+}
+
+/// The part of a match that is bound: its focus if it has one, except for a sink, whose focus only
+/// picks out the value to check.
+fn bound_part(spec: &RawSpecMatch) -> (AstNodeId, ByteSpan) {
+    match spec.focus {
+        Some(focus) if spec.role != TaintClauseKind::Sink => (focus.node, focus.span),
+        _ => (spec.ast_node, spec.match_span),
+    }
+}
+
+/// Reports the source and sink matches that no function of the file takes up, because the code
+/// they are in was not lowered. Code that is never reached is left out on purpose, so a match there
+/// is no loss. Nor is a sanitizer, which cannot hide a finding.
+pub fn unanalyzed_matches(
+    file_cfgs: &FileCfgs,
+    ast: &NormalizedAst,
+    specs: &[RawSpecMatch],
+) -> Vec<IncompleteSiteKey> {
+    let mut lost: Vec<&RawSpecMatch> = specs
+        .iter()
+        .filter(|s| s.role != TaintClauseKind::Sanitizer && has_value(ast, bound_part(s).0))
+        .collect();
+    for cfg in &file_cfgs.cfgs {
+        let cfg_span = ast_span_of(Some(ast), cfg.origin_ast, cfg.origin.range);
+        let is_inside = |spec: &RawSpecMatch| span_contains(cfg_span, spec.match_span);
+        lost.retain(|spec| {
+            let (_, span) = bound_part(spec);
+            !cfg.unreached.iter().any(|&dead| span_contains(dead, span))
+        });
+        if !lost.iter().any(|spec| is_inside(spec)) {
+            continue;
+        }
+        let (instrs, rvals) = collect_sites(cfg, Some(ast));
+        let mut sites: Vec<(Option<AstNodeId>, ByteSpan)> = Vec::new();
+        sites.extend(instrs.iter().map(|s| (s.origin_ast, s.span)));
+        sites.extend(rvals.iter().map(|s| (s.origin_ast, s.span)));
+        // A source also binds to what is read through it.
+        let bases: FxHashSet<AstNodeId> = rvals
+            .iter()
+            .filter(|s| s.is_var)
+            .flat_map(|s| {
+                std::iter::successors(s.origin_ast, |id| Some(cfg.chain_bases.get(id)?.0))
+            })
+            .collect();
+        lost.retain(|spec| {
+            let (node, span) = bound_part(spec);
+            let is_bound = (spec.role == TaintClauseKind::Source && bases.contains(&node))
+                || sites
+                    .iter()
+                    .any(|&(id, part)| id == Some(node) || span_contains(span, part));
+            !(is_inside(spec) && is_bound)
+        });
+    }
+    let report = |spec: &&RawSpecMatch| {
+        // Where a finding would be, or where its trace would start.
+        let place = match spec.role {
+            TaintClauseKind::Sink => spec.report_span,
+            _ => bound_part(spec).1,
+        };
+        let origin = ast.resolve_origin(place);
+        let code = IncompleteCode::UnsupportedLanguageConstruct;
+        IncompleteSiteKey::new(origin.file, origin.range, code, Some(spec.rule_id))
+    };
+    lost.iter().map(report).collect()
+}
+
+/// Whether the program uses a value at `id`. A name, a field, an element or a literal can also
+/// stand where there is none: in a declaration, a type or an import, or as what is assigned to.
+/// Every other expression has a value, except in an operand that is not evaluated.
+fn has_value(ast: &NormalizedAst, mut id: AstNodeId) -> bool {
+    use AstNodeKind as Kind;
+    use ContainerKind::{Dict, DictSplat, List, ListSplat, Pair, Set, Tuple};
+    let parent_of = |id: &AstNodeId| ast.node(*id).parent;
+    let is_subscript = |id: AstNodeId| ast.node(id).kind == Kind::Subscript;
+    if std::iter::successors(Some(id), parent_of).any(|id| is_not_evaluated(ast, id)) {
+        return false;
+    }
+    match ast.node(id).kind {
+        Kind::Identifier | Kind::Attribute | Kind::Subscript | Kind::UnaryOp | Kind::Literal => {}
+        Kind::FunctionDef | Kind::ClassDef | Kind::Decorated | Kind::Import => {
+            return false;
+        }
+        _ => return true,
+    }
+    while let Some(parent) = ast.node(id).parent {
+        let siblings = ast.child_ids(parent);
+        let is_first = siblings.first() == Some(&id);
+        let is_last = siblings.last() == Some(&id);
+        match (ast.node(parent).kind, ast.node(parent).detail) {
+            // Only part of what is used or assigned to: `x.a`, `x[i]`, `(x, y)`, `*x`, `x + y`.
+            (Kind::Attribute, _) if !is_first => return false,
+            (Kind::Subscript, _) if !is_first => return true,
+            (Kind::Attribute | Kind::Subscript, _) => {}
+            // The index in C++.
+            (Kind::Container, _) if parent_of(&parent).is_some_and(is_subscript) => {}
+            (
+                Kind::Container,
+                AstNodeDetail::Container(List | Tuple | Dict | Set | ListSplat | DictSplat),
+            ) => {}
+            (Kind::Container, AstNodeDetail::Container(Pair)) | (Kind::Cast, _) if is_last => {}
+            (Kind::Assign | Kind::NamedExpr | Kind::KeywordArg, _) => return is_last && !is_first,
+            (Kind::AugAssign | Kind::Loop, _) => return !is_first,
+            (Kind::Call | Kind::AmbiguousCallOrCast, _) => {
+                return !is_first || ast.node(id).kind != Kind::Identifier;
+            }
+            (Kind::UnaryOp | Kind::BinaryOp | Kind::BoolOp | Kind::Compare, _) => {}
+            (Kind::FormatInterpolation | Kind::FormatString, _) => {}
+            // `x ? y : z` is analyzed, but the value of `x` goes nowhere. Python has it second.
+            (Kind::Conditional, _) => {
+                return !is_first || siblings.len() < 3 || ast.language == LanguageId::Python;
+            }
+            // `out << x` in C++. Other values that nothing takes are dropped.
+            (Kind::ExprStmt, _) => return ast.node(id).kind == Kind::BinaryOp,
+            (kind, _) => {
+                return matches!(
+                    kind,
+                    Kind::Slice | Kind::Return | Kind::Raise | Kind::Yield | Kind::Await
+                );
+            }
+        }
+        id = parent;
+    }
+    false
+}
+
+/// Whether `id` is `sizeof` and the like, or `decltype` or `noexcept` in C++. They run nothing.
+fn is_not_evaluated(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let starts_with = |keyword| {
+        ast.language == LanguageId::Cpp && ast.node_text(id).split('(').next() == Some(keyword)
+    };
+    match ast.node(id).kind {
+        // The only unary operators without an operator token.
+        AstNodeKind::UnaryOp => ast.op_text(id).is_empty(),
+        AstNodeKind::Call | AstNodeKind::Container => starts_with("noexcept"),
+        AstNodeKind::Opaque(_) => starts_with("decltype"),
+        _ => false,
+    }
 }
 
 /// Binds sources and sanitizers that match a base expression of a chain read (`event` or

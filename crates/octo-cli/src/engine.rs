@@ -12,10 +12,11 @@ use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
 use crate::scan::{
-    TWO_PASS_CFG_THRESHOLD, bind_tu_taint_specs, build_glob_set, classify_excluded_dir,
+    TWO_PASS_CFG_THRESHOLD, TuSpecs, bind_tu_taint_specs, build_glob_set, classify_excluded_dir,
     compute_header_rel_path, discover_go_metadata, filter_spec_covered_incomplete,
     hydrate_trace_snippets, is_active_target_language, is_default_excluded_file, language_for_path,
-    normalize_slashes, raw_taint_finding, record_incomplete, remap_tu_headers, visit_lost_batch,
+    normalize_slashes, raw_taint_finding, record_incomplete, remap_tu_headers, unanalyzed_in_all,
+    visit_lost_batch,
 };
 use octo_core::{
     ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
@@ -44,6 +45,7 @@ use octo_taint::{
     IncrementalSolveStats, InterprocOutput, LibraryModelCatalog, LostTaintPass, TaintLimits,
     bind_taint_specs, callee_first_file_batches, compute_relevant_funcs,
     solve_taint_flows_incremental, solve_taint_rule, solve_taint_rule_with_bound_specs,
+    unanalyzed_matches,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -278,7 +280,6 @@ enum ArtifactKey {
     BoundSpecs(FileId),
 }
 
-type BoundSpecsMap = BTreeMap<(CallableId, RuleId), BoundTaintSpecs>;
 impl ParsedFileUpdate {
     /// Adds what analyzing the same header in its second language found. CFGs and bound specs
     /// are keyed by file, so neither view's are kept: the solver rebuilds them per language.
@@ -335,12 +336,12 @@ enum CachedArtifact {
     Text(Arc<str>),
     Cfgs(Arc<FileCfgs>),
     RawSpecs(Arc<BTreeMap<String, Vec<RawSpecMatch>>>),
-    BoundSpecs(Arc<BoundSpecsMap>),
+    BoundSpecs(Arc<TuSpecs>),
 }
 
-fn estimate_bound_specs_bytes(specs: &BTreeMap<(CallableId, RuleId), BoundTaintSpecs>) -> usize {
-    let mut bytes = 64;
-    for b in specs.values() {
+fn estimate_bound_specs_bytes(specs: &TuSpecs) -> usize {
+    let mut bytes = 64 + specs.unanalyzed.len() * std::mem::size_of::<IncompleteSiteKey>();
+    for b in specs.bound.values() {
         bytes += 64 + (b.sources.len() + b.sinks.len() + b.sanitizers.len()) * 32;
     }
     bytes
@@ -721,7 +722,7 @@ struct ParsedFileUpdate {
     local_header_rels: FxHashMap<FileId, String>,
     structural_matches: BTreeMap<String, Vec<StructuralMatch>>,
     raw_specs: Option<Arc<BTreeMap<String, Vec<RawSpecMatch>>>>,
-    bound_specs: Option<Arc<BTreeMap<(CallableId, RuleId), BoundTaintSpecs>>>,
+    bound_specs: Option<Arc<TuSpecs>>,
     c_rule_ids: BTreeSet<RuleId>,
     imports: Option<ImportFacts>,
     py_summary: Option<FileIndexSummary>,
@@ -1542,15 +1543,16 @@ impl WorkspaceEngine {
                 Some(estimate_raw_specs_bytes(map))
             }
             CachedArtifact::BoundSpecs(bound_arc) => {
-                let map = Arc::make_mut(bound_arc);
+                let specs = Arc::make_mut(bound_arc);
                 let mut rebuilt = BTreeMap::new();
-                for ((cid, old_rid), val) in std::mem::take(map) {
+                for ((cid, old_rid), val) in std::mem::take(&mut specs.bound) {
                     if let Some(&new_rid) = old_to_new_id.get(&old_rid) {
                         rebuilt.insert((cid, new_rid), val);
                     }
                 }
-                *map = rebuilt;
-                Some(estimate_bound_specs_bytes(map))
+                specs.bound = rebuilt;
+                remap_incomplete_sites(&mut specs.unanalyzed, old_to_new_id);
+                Some(estimate_bound_specs_bytes(specs))
             }
             _ => None,
         });
@@ -2073,8 +2075,10 @@ impl WorkspaceEngine {
                         raw_specs_map.entry(name.clone()).or_default().push(s);
                     }
                 }
+                let mut match_incomplete = match_out.incomplete;
                 let (go_summary, cfgs_arc) = if has_taint_rules && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, &flat_specs));
                     let summary =
                         extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, go_target_ref);
                     cfgs.drop_symbols();
@@ -2090,7 +2094,7 @@ impl WorkspaceEngine {
                     go_active: true,
                     text,
                     parse_incomplete,
-                    match_incomplete: match_out.incomplete,
+                    match_incomplete,
                     header_incomplete: Vec::new(),
                     header_abs_paths: Vec::new(),
                     included_headers: BTreeSet::new(),
@@ -2344,7 +2348,7 @@ impl WorkspaceEngine {
                 }
             }
             let mut raw_specs_map: BTreeMap<String, Vec<RawSpecMatch>> = BTreeMap::new();
-            for s in match_out.raw_taint_specs {
+            for &s in &match_out.raw_taint_specs {
                 if let Some(name) = rule_name_by_id.get(&s.rule_id) {
                     raw_specs_map.entry(name.clone()).or_default().push(s);
                 }
@@ -2360,8 +2364,11 @@ impl WorkspaceEngine {
             };
 
             let mut py_rule_endpoints = None;
+            let mut match_incomplete = match_out.incomplete;
             if has_taint_rules && !lowered.timed_out {
                 let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                let specs = &match_out.raw_taint_specs;
+                match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
                 let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
                 cfgs.drop_symbols();
                 if rule_subset.is_none()
@@ -2389,7 +2396,7 @@ impl WorkspaceEngine {
                 go_active: true,
                 text,
                 parse_incomplete: lowered.incomplete,
-                match_incomplete: match_out.incomplete,
+                match_incomplete,
                 header_incomplete: Vec::new(),
                 header_abs_paths: Vec::new(),
                 included_headers: BTreeSet::new(),
@@ -2445,7 +2452,7 @@ impl WorkspaceEngine {
                 .collect()
         };
 
-        let mut fresh_bound_specs: FxHashMap<FileId, Arc<BoundSpecsMap>> = FxHashMap::default();
+        let mut fresh_bound_specs: FxHashMap<FileId, Arc<TuSpecs>> = FxHashMap::default();
         for parsed in parsed_results {
             let fid = parsed.fid;
             stats.files_reparsed += 1;
@@ -2638,6 +2645,12 @@ impl WorkspaceEngine {
                 stats.files_rematched += 1;
                 stats.rules_rematched += affected_ids.len();
 
+                let mut match_incomplete = match_out.incomplete;
+                if !match_out.raw_taint_specs.is_empty() && !lowered.timed_out {
+                    let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
+                    let specs = &match_out.raw_taint_specs;
+                    match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
+                }
                 let new_specs = group_specs(match_out.raw_taint_specs, &rule_name_by_id);
 
                 let mut extracted_py = None;
@@ -2690,7 +2703,7 @@ impl WorkspaceEngine {
                         affected_names,
                         match_out.findings,
                         &new_specs,
-                        match_out.incomplete,
+                        match_incomplete,
                         &rule_name_by_id,
                     );
                     for name in affected_names {
@@ -3543,14 +3556,14 @@ impl WorkspaceEngine {
                     .and_then(|d| std::time::Instant::now().checked_add(d)),
                 cancel: self.config.cancel.as_deref(),
             };
-            let (ast, mut found) =
+            let (cfgs, mut found) =
                 match_again(fid, language, text, &run, &compiled, &limits, match_limits);
             let specs = group_specs(std::mem::take(&mut found.raw_taint_specs), rule_name_by_id);
             // The first solve finds its way by these alone.
             let has_endpoints = self.files[&fid].py_rule_endpoints.is_some();
-            let endpoints = ast
-                .filter(|_| has_endpoints && !specs.is_empty())
-                .map(|ast| collect_py_rule_endpoints(&lower_file_to_cfgs(&ast, fid), &specs));
+            let endpoints = cfgs
+                .filter(|_| has_endpoints)
+                .map(|cfgs| collect_py_rule_endpoints(&cfgs, &specs));
             (fid, names, found, specs, endpoints.unwrap_or_default())
         };
         let results: Vec<_> = match self.pool.as_ref() {
@@ -3822,7 +3835,7 @@ impl WorkspaceEngine {
         &mut self,
         lang: LanguageId,
         fresh_cfgs: &FxHashMap<FileId, Arc<FileCfgs>>,
-        fresh_bound_specs: &FxHashMap<FileId, Arc<BoundSpecsMap>>,
+        fresh_bound_specs: &FxHashMap<FileId, Arc<TuSpecs>>,
         solve_extra_ids: &FxHashMap<String, FileId>,
         disk_root: &Path,
         taint_limits: &TaintLimits<'_>,
@@ -3866,7 +3879,7 @@ impl WorkspaceEngine {
         }
 
         let mut transient_cfgs: FxHashMap<FileId, FileCfgs> = FxHashMap::default();
-        let mut transient_bound: FxHashMap<FileId, BoundSpecsMap> = FxHashMap::default();
+        let mut transient_bound: FxHashMap<FileId, TuSpecs> = FxHashMap::default();
         let mut transient_summaries: Vec<IndexedFileSummary> = Vec::new();
         let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
         let mut out_incomplete: Vec<HeaderIncompleteRecord> = Vec::new();
@@ -4098,7 +4111,8 @@ impl WorkspaceEngine {
             file_paths_all.insert(fid, rel.clone());
         }
 
-        for site in &model.incomplete {
+        let lost = unanalyzed_in_all(transient_bound.values());
+        for site in model.incomplete.iter().copied().chain(lost) {
             let rel_path = file_paths_all.get(&site.file).cloned().unwrap_or_default();
             out_incomplete.push(HeaderIncompleteRecord {
                 rel_path,
@@ -4117,7 +4131,7 @@ impl WorkspaceEngine {
                 for cfg in &cfgs.cfgs {
                     if let Some(func_id) = model.func_id(fid, cfg.callable) {
                         cfg_map.insert(func_id, cfg);
-                        for (&(cid, rid), bs) in bmap {
+                        for (&(cid, rid), bs) in &bmap.bound {
                             if cid == cfg.callable {
                                 bound_by_rule.entry(rid).or_default().insert(func_id, bs);
                             }

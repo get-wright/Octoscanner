@@ -1,0 +1,379 @@
+Small packages of several files, with the layers and helpers that real projects have.
+
+=== project-layers-with-relative-imports
+--- a.py
+from shop.api import handlers
+
+
+def main():
+    handlers.create({"name": src(), "price": "3"})
+    handlers.show("ok")
+--- shop/__init__.py
+--- shop/errors.py
+class ShopError(Exception):
+    pass
+
+
+class InvalidPrice(ShopError):
+    pass
+--- shop/model.py
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Product:
+    name: str
+    price: int = 0
+    tags: list = field(default_factory=list)
+--- shop/storage.py
+from .model import Product
+
+
+class Storage:
+    def __init__(self):
+        self.products = {}
+
+    def save(self, product: Product):
+        self.products[product.name] = product
+        sink("INSERT " + product.name) #~ report, gap #36
+
+    def find(self, name):
+        sink("SELECT " + name)
+        return self.products.get(name)
+--- shop/api/__init__.py
+--- shop/api/handlers.py
+from ..errors import InvalidPrice
+from ..model import Product
+from ..storage import Storage
+
+storage = Storage()
+
+
+def parse_price(text):
+    try:
+        return int(text)
+    except ValueError:
+        raise InvalidPrice(text) from None
+
+
+def create(form):
+    product = Product(form["name"])
+    product.price = parse_price(form["price"])
+    storage.save(product)
+
+
+def show(name):
+    return storage.find(name)
+
+=== project-plugins-in-registry
+--- a.py
+import exporters
+from exporters import registry
+
+
+def main():
+    registry.export("text", src())
+    registry.export("count", src())
+--- exporters/__init__.py
+from . import counts, texts
+--- exporters/registry.py
+exporters = {}
+
+
+def exporter(name):
+    def add(function):
+        exporters[name] = function
+        return function
+    return add
+
+
+def export(name, value):
+    return exporters[name](value)
+--- exporters/texts.py
+from .registry import exporter
+
+
+@exporter("text")
+def export_text(value):
+    sink(value) #~ report, gap not-planned: functions kept in tables, fields or parameters
+--- exporters/counts.py
+from .registry import exporter
+
+
+@exporter("count")
+def export_count(value):
+    sink(str(len(value)))
+
+=== project-settings-module
+--- a.py
+from app import client, settings
+
+
+def main():
+    settings.load({"host": src(), "port": "80"})
+    client.connect()
+--- app/__init__.py
+--- app/settings.py
+HOST = "localhost"
+PORT = "0"
+
+
+def load(values):
+    global HOST, PORT
+    HOST = values["host"]
+    PORT = "443" if values["port"] == "https" else "80"
+--- app/client.py
+from . import settings
+
+
+def connect():
+    sink(settings.HOST) #~ report, gap #24 #48
+    sink(settings.PORT)
+
+=== project-abstract-backend
+--- a.py
+from backends import create
+
+
+def main():
+    disk = create("disk", "/data")
+    disk.store("ok", src())
+    memory = create("memory", "/data")
+    memory.store("ok", src())
+--- backends/__init__.py
+from .base import Backend
+from .disk import DiskBackend
+from .memory import MemoryBackend
+
+
+def create(kind, folder) -> Backend:
+    if kind == "disk":
+        return DiskBackend(folder)
+    return MemoryBackend(folder)
+--- backends/base.py
+import abc
+
+
+class Backend(abc.ABC):
+    def __init__(self, folder):
+        self.folder = folder
+
+    def store(self, name, content):
+        if not name:
+            raise ValueError("no name")
+        self.write(name, content)
+
+    @abc.abstractmethod
+    def write(self, name, content):
+        ...
+--- backends/disk.py
+from .base import Backend
+
+
+class DiskBackend(Backend):
+    def write(self, name, content):
+        sink(self.folder + "/" + name)
+        sink(content) #~ report, gap #36 #37
+--- backends/memory.py
+from .base import Backend
+
+
+class MemoryBackend(Backend):
+    def __init__(self, folder):
+        super().__init__(folder)
+        self.names = []
+
+    def write(self, name, content):
+        self.names.append(name)
+        sink(self.names[-1])
+
+=== project-package-gives-names-on
+--- a.py
+import textkit
+
+
+def main():
+    sink(textkit.join_words(["ok", src()])) #~ report
+    sink(textkit.VERSION)
+    sink(textkit.shorten(src(), 3)) #~ report
+--- textkit/__init__.py
+"""Everything that users need, in one place."""
+from ._join import join_words
+from ._shorten import shorten_text as shorten
+
+__all__ = ["join_words", "shorten", "VERSION"]
+VERSION = "1.0"
+--- textkit/_join.py
+def join_words(words, separator=" "):
+    return separator.join(word.strip() for word in words)
+--- textkit/_shorten.py
+def shorten_text(text, count):
+    return text if len(text) > count else text + " " * count
+
+=== project-names-loaded-on-demand
+--- a.py
+import toolbox
+
+
+def main():
+    sink(toolbox.shout(src())) #~ report
+    sink(toolbox.whisper(src())) #~ clean, gap not-planned: reflection
+--- toolbox/__init__.py
+import importlib
+
+_MODULES = {"shout": "loud", "whisper": "quiet"}
+
+
+def __getattr__(name):
+    if name in _MODULES:
+        module = importlib.import_module("." + _MODULES[name], __name__)
+        return getattr(module, name)
+    raise AttributeError(name)
+--- toolbox/loud.py
+def shout(text):
+    return text + "!"
+--- toolbox/quiet.py
+def whisper(text):
+    return "..."
+
+=== project-validation-errors
+--- a.py
+from forms.registration import RegistrationForm
+
+
+def main():
+    form = RegistrationForm({"mail": src(), "age": "7"})
+    if not form.is_valid():
+        for field, message in form.errors.items():
+            sink(message) #~ report, gap no-issue: values carried by an exception
+    sink(form.fields[0])
+--- forms/__init__.py
+--- forms/base.py
+class Form:
+    fields = ()
+
+    def __init__(self, data):
+        self.data = data
+        self.cleaned = {}
+        self.errors = {}
+
+    def is_valid(self):
+        for name in self.fields:
+            check = getattr(self, "check_" + name)
+            try:
+                self.cleaned[name] = check(self.data.get(name, ""))
+            except ValueError as error:
+                self.errors[name] = str(error)
+        return not self.errors
+--- forms/registration.py
+from .base import Form
+
+
+class RegistrationForm(Form):
+    fields = ("mail", "age")
+
+    def check_mail(self, value):
+        if "@" not in value:
+            raise ValueError("not a mail address: " + value)
+        return value
+
+    def check_age(self, value):
+        return int(value)
+
+=== project-typed-repository
+--- a.py
+from people.repository import MemoryRepository
+from people.service import PeopleService
+
+
+def main():
+    service = PeopleService(MemoryRepository())
+    service.register(src(), "ok")
+--- people/__init__.py
+--- people/repository.py
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .model import Person
+
+
+class Repository(Protocol):
+    def add(self, person: Person) -> None: ...
+
+
+class MemoryRepository:
+    def __init__(self) -> None:
+        self.people: list[Person] = []
+
+    def add(self, person: Person) -> None:
+        self.people.append(person)
+        sink(person.name) #~ report, gap #36
+        sink(person.city)
+--- people/model.py
+from typing import NamedTuple
+
+
+class Person(NamedTuple):
+    name: str
+    city: str
+--- people/service.py
+from .model import Person
+from .repository import Repository
+
+
+class PeopleService:
+    def __init__(self, repository: Repository) -> None:
+        self._repository = repository
+
+    def register(self, name: str, city: str) -> None:
+        person = Person(name.title() and name, city)
+        self._repository.add(person)
+
+=== project-tool-with-main-module
+--- a.py
+import runpy
+
+
+def main():
+    runpy.run_module("greeter", run_name="__main__")
+--- greeter/__init__.py
+--- greeter/__main__.py
+from greeter.text import greeting
+
+
+def run():
+    sink(greeting(src())) #~ report
+    sink(greeting("ok"))
+
+
+if __name__ == "__main__":
+    run()
+--- greeter/text.py
+def greeting(name):
+    return f"Hello {name}"
+
+=== project-same-class-name-in-two-modules
+--- a.py
+from pages import html, plain
+
+
+def main():
+    html.Page(src()).show()
+    plain.Page(src()).show()
+--- pages/__init__.py
+--- pages/html.py
+class Page:
+    def __init__(self, title):
+        self.title = title
+
+    def show(self):
+        sink(f"<h1>{self.title}</h1>") #~ report, gap no-issue: a class called through its module
+--- pages/plain.py
+class Page:
+    def __init__(self, title):
+        self.length = len(title)
+
+    def show(self):
+        sink("=" * self.length)

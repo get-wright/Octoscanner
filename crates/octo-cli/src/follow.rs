@@ -6,12 +6,13 @@
 //! the project is known when all files are; only the rules that can tell the difference are then
 //! run again. The others find the same either way, so no rule depends on which others there are.
 
-use octo_core::{FileId, LanguageId, NormalizedAst, PathExistenceProbe, RuleId};
+use octo_core::{FileCfgs, FileId, LanguageId, PathExistenceProbe, RuleId};
 use octo_lang::{
     FollowedFile, FollowedImports, GoWorkspaceMetadata, ImportFacts, ParseLimits,
-    PythonIndexConfig, follow_imports, parse_and_lower_file_in_project,
+    PythonIndexConfig, follow_imports, lower_file_to_cfgs, parse_and_lower_file_in_project,
 };
 use octo_match::{CompiledRuleSet, FileMatchOutput, MatchLimits, match_file_with_control};
+use octo_taint::unanalyzed_matches;
 use rustc_hash::FxHashSet;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -47,7 +48,8 @@ pub(crate) fn rules_to_run_again<'a>(
 
 /// Matches a file again with the names its imports have in the project. The output holds only
 /// what `followed.rules` found, out of `compiled`, and what kept the file from being read whole.
-/// The file is not parsed if its words already show that none finds anything.
+/// The file is not parsed if its words already show that none finds anything. The functions of the
+/// file are only there if a taint rule found something.
 pub(crate) fn match_again(
     file: FileId,
     language: LanguageId,
@@ -56,7 +58,7 @@ pub(crate) fn match_again(
     compiled: &CompiledRuleSet,
     limits: &ParseLimits<'_>,
     match_limits: &MatchLimits,
-) -> (Option<NormalizedAst>, FileMatchOutput) {
+) -> (Option<FileCfgs>, FileMatchOutput) {
     let names = followed.targets.names().flat_map(|name| name.split('.'));
     let in_text = text.split(|c: char| !c.is_alphanumeric() && c != '_');
     let words: FxHashSet<&str> = in_text.chain(names).collect();
@@ -71,7 +73,7 @@ pub(crate) fn match_again(
             timed_out: lowered.timed_out,
             ..FileMatchOutput::default()
         };
-        return (Some(lowered.ast), stopped);
+        return (None, stopped);
     }
     let mut found = match_file_with_control(
         compiled,
@@ -89,5 +91,11 @@ pub(crate) fn match_again(
     found
         .incomplete
         .retain(|site| timed_out || site.rule.is_none_or(runs));
-    (Some(lowered.ast), found)
+    if found.raw_taint_specs.is_empty() {
+        return (None, found);
+    }
+    let cfgs = lower_file_to_cfgs(&lowered.ast, file);
+    let lost = unanalyzed_matches(&cfgs, &lowered.ast, &found.raw_taint_specs);
+    found.incomplete.extend(lost);
+    (Some(cfgs), found)
 }
