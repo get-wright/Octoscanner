@@ -4,6 +4,7 @@
 //! Lowering collapses `a.b["c"]` into one [`Lval`](octo_core::Lval) over `a`, so without this
 //! table a source or sanitizer matching `a` or `a.b` would have no IL node to bind to.
 
+use crate::c_family::is_unary;
 use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::is_fn_proto;
 use crate::nesting::{add_left_behind, link_inner_functions};
@@ -21,8 +22,7 @@ pub(crate) fn written_through(
     target: AstNodeId,
     dst: &Lval,
 ) -> Option<SymbolId> {
-    let is_deref =
-        ast.node(target).kind == AstNodeKind::UnaryOp && ast.op_text(target).trim() == "*";
+    let is_deref = is_unary(ast, target, "*");
     match dst.base {
         VarBase::Local(sym) if is_deref && dst.offsets.is_empty() => Some(sym),
         _ => None,
@@ -201,11 +201,16 @@ pub(crate) fn names_in(
 /// followed](octo_core::Nesting::returns_unfollowed) needs it.
 pub(crate) fn unfollowed_index(returns_unfollowed: bool, index: Rval) -> Option<IlInstrKind> {
     let is_known = matches!(index.kind, RvalKind::Literal);
-    (returns_unfollowed && !is_known).then(|| IlInstrKind::Opaque {
+    (returns_unfollowed && !is_known).then(|| not_followed(index))
+}
+
+/// An instruction that says that `value` goes somewhere where it is not followed.
+pub(crate) fn not_followed(value: Rval) -> IlInstrKind {
+    IlInstrKind::Opaque {
         code: IncompleteCode::UnsupportedLanguageConstruct,
-        inputs: vec![index],
+        inputs: vec![value],
         dst: None,
-    })
+    }
 }
 
 /// The variable that `p` or the declarator `*p` names. An array is not returned, as it is never
