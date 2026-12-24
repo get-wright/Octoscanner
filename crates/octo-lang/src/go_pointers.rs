@@ -1,27 +1,47 @@
-//! What the pointers of a Go function point to, while one block of it is lowered.
+//! What the pointers of a Go function point to, at the place that is being lowered.
+//!
+//! - A pointer is known to point to a variable after `p := &x`. It stands for the variable.
+//! - It possibly points to a variable if that was so on one way to this place, or if other code
+//!   got its address. It then has a value of its own, and what is written to it or to the variable
+//!   is added to the other.
 
-use octo_core::{AstNodeId, SymbolId, VarBase};
-use std::collections::BTreeMap;
+use octo_core::{AstNodeId, IlNodeId, SymbolId, VarBase};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// What a pointer points to after `p := &x`.
+/// What a pointer points to after `p := &x`, or after `p := q` where `q` points to `x`.
 #[derive(Clone, Copy)]
 pub(crate) struct Pointee {
     pub(crate) var: VarBase,
-    /// The statement `p := &x`. What a rule says about it, or about `&x`, holds for the pointer.
-    pub(crate) assignment: AstNodeId,
-    /// The expression `&x`.
+    /// The expression `&x` or `q`. What a rule says about it holds for the pointer.
     pub(crate) address: AstNodeId,
-    /// Whether something may have been written to `var` since. A sanitizer that matches the address
-    /// then no longer holds. [`Pointers::is_changed`] also looks at what `var` itself points to.
-    pub(crate) is_written: bool,
+    /// The `x` of `&x`. For a copy, the same as `address`.
+    pub(crate) name: AstNodeId,
+    /// The statement that assigns the address, if what a rule says about it holds as well.
+    pub(crate) assignment: Option<AstNodeId>,
+    /// The first instruction after the address was evaluated.
+    pub(crate) evaluated: IlNodeId,
+    /// The first instruction after the pointer last got a copy of what is in the variable.
+    pub(crate) copied: IlNodeId,
 }
 
+/// What a value points to.
 #[derive(Default)]
+pub(crate) struct PointsTo {
+    pub(crate) known: Option<Pointee>,
+    pub(crate) possible: BTreeSet<VarBase>,
+}
+
+impl PointsTo {
+    pub(crate) fn vars(&self) -> BTreeSet<VarBase> {
+        let known = self.known.map(|pointee| pointee.var);
+        self.possible.iter().copied().chain(known).collect()
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct Pointers {
-    /// All that is done through one of these is done to the variable.
     known: BTreeMap<SymbolId, Pointee>,
-    /// Pointers whose address other code has. They may still point to the variable, or not.
-    possible: BTreeMap<SymbolId, VarBase>,
+    possible: BTreeMap<SymbolId, BTreeSet<VarBase>>,
 }
 
 impl Pointers {
@@ -29,73 +49,100 @@ impl Pointers {
         self.known.get(&pointer).copied()
     }
 
-    pub(crate) fn known(&self) -> impl Iterator<Item = (SymbolId, Pointee)> {
-        self.known
-            .iter()
-            .map(|(&pointer, &pointee)| (pointer, pointee))
+    pub(crate) fn known(&self) -> impl Iterator<Item = SymbolId> {
+        self.known.keys().copied()
     }
 
-    /// Follows that `pointer` was assigned, with `pointee` if it is known what it points to.
-    pub(crate) fn assign(&mut self, pointer: SymbolId, pointee: Option<Pointee>) {
+    /// Each pointer that possibly points to a variable, with the variable.
+    pub(crate) fn possible(&self) -> impl Iterator<Item = (SymbolId, VarBase)> {
+        let pairs = self.possible.iter();
+        pairs.flat_map(|(&pointer, vars)| vars.iter().map(move |&var| (pointer, var)))
+    }
+
+    /// What `var` points to, for sure or possibly.
+    pub(crate) fn targets(&self, var: VarBase) -> BTreeSet<VarBase> {
+        let VarBase::Local(pointer) = var else {
+            return BTreeSet::new();
+        };
+        let known = self.get(pointer).map(|pointee| pointee.var);
+        let possible = self.possible.get(&pointer).into_iter().flatten().copied();
+        possible.chain(known).collect()
+    }
+
+    /// Follows that `pointer` was assigned something that is not followed.
+    pub(crate) fn forget(&mut self, pointer: SymbolId) {
         self.known.remove(&pointer);
         self.possible.remove(&pointer);
-        self.known.extend(pointee.map(|pointee| (pointer, pointee)));
     }
 
-    /// Follows that other code can assign `pointer`. Gives what it points to so far.
-    pub(crate) fn hand_out(&mut self, pointer: SymbolId) -> Option<Pointee> {
-        let pointee = self.known.remove(&pointer)?;
-        self.possible.insert(pointer, pointee.var);
-        Some(pointee)
+    pub(crate) fn set_known(&mut self, pointer: SymbolId, pointee: Pointee) {
+        self.possible.remove(&pointer);
+        self.known.insert(pointer, pointee);
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.known.clear();
-        self.possible.clear();
+    /// Follows that `pointer` may point to `vars`, or to something else.
+    pub(crate) fn set_possible(&mut self, pointer: SymbolId, vars: BTreeSet<VarBase>) {
+        self.known.remove(&pointer);
+        self.possible.entry(pointer).or_default().extend(vars);
     }
 
-    /// Each pointer that may still point to a variable, with the variable.
-    pub(crate) fn possible(&self) -> impl Iterator<Item = (SymbolId, VarBase)> {
-        self.possible.iter().map(|(&pointer, &var)| (pointer, var))
-    }
-
-    /// What else to write when something is written to `var`: the pointers that may still point to
-    /// it, and the variable that it may still point to.
-    pub(crate) fn other_names(&self, var: VarBase) -> Vec<VarBase> {
-        let others = self.possible().filter_map(|(pointer, pointee)| {
-            let pointer = VarBase::Local(pointer);
-            match var {
-                _ if var == pointer => Some(pointee),
-                _ if var == pointee => Some(pointer),
-                _ => None,
-            }
-        });
-        others.collect()
-    }
-
-    /// `var`, what it points to, what that points to, and so on.
-    pub(crate) fn chain(&self, var: VarBase) -> impl Iterator<Item = VarBase> {
-        let next = |var: &VarBase| match var {
-            VarBase::Local(pointer) => self.get(*pointer).map(|pointee| pointee.var),
+    /// What `var` is known to point to, what that points to, and so on.
+    pub(crate) fn pointees(&self, var: VarBase) -> impl Iterator<Item = Pointee> {
+        let next = |var| match var {
+            VarBase::Local(pointer) => self.get(pointer),
             _ => None,
         };
         // Pointers may point to each other in a circle.
-        std::iter::successors(Some(var), next).take(self.known.len() + 1)
+        std::iter::successors(next(var), move |pointee| next(pointee.var)).take(self.known.len())
     }
 
-    /// Whether `pointer` may lead to something else than when it was assigned.
-    pub(crate) fn is_changed(&self, pointer: SymbolId) -> bool {
-        self.chain(VarBase::Local(pointer)).any(|var| match var {
-            VarBase::Local(pointer) => self.get(pointer).is_some_and(|p| p.is_written),
-            _ => false,
-        })
+    /// The same, but nothing is known for sure.
+    pub(crate) fn doubted(mut self) -> Self {
+        for (pointer, pointee) in std::mem::take(&mut self.known) {
+            self.set_possible(pointer, [pointee.var].into());
+        }
+        self
     }
 
-    /// Follows that something may have been written to what `pointers` point to.
-    pub(crate) fn mark_written<'a>(&mut self, pointers: impl Iterator<Item = &'a SymbolId>) {
-        for pointer in pointers {
-            if let Some(pointee) = self.known.get_mut(pointer) {
-                pointee.is_written = true;
+    /// What holds where a way with `self` and a way with `other` meet.
+    pub(crate) fn joined(self, other: Self) -> Self {
+        let mut agreed = Vec::new();
+        for (&pointer, one) in &self.known {
+            if let Some(mut same) = other.get(pointer).filter(|two| two.var == one.var) {
+                same.evaluated = same.evaluated.min(one.evaluated);
+                same.copied = same.copied.min(one.copied);
+                agreed.push((pointer, same));
+            }
+        }
+        let mut both = self.doubted();
+        for (pointer, vars) in other.doubted().possible {
+            both.set_possible(pointer, vars);
+        }
+        for (pointer, pointee) in agreed {
+            both.set_known(pointer, pointee);
+        }
+        both
+    }
+
+    /// What a function literal that uses `captured` starts with. It may run at any time.
+    pub(crate) fn for_literal(&self, captured: &BTreeSet<SymbolId>) -> Self {
+        let mut pointers = self.clone().doubted();
+        pointers
+            .possible
+            .retain(|pointer, _| captured.contains(pointer));
+        pointers
+    }
+
+    /// Adds to `vars` what they may point to, what that may point to, and so on.
+    pub(crate) fn add_pointees(&self, vars: &mut BTreeSet<SymbolId>) {
+        let mut unseen: Vec<SymbolId> = vars.iter().copied().collect();
+        while let Some(pointer) = unseen.pop() {
+            for var in self.targets(VarBase::Local(pointer)) {
+                if let VarBase::Local(var) = var
+                    && vars.insert(var)
+                {
+                    unseen.push(var);
+                }
             }
         }
     }

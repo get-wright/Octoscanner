@@ -372,7 +372,7 @@ func same() {
 	x := "ok"
 	p := &x
 	p, *p = p, src()
-	sink(*p) //~ report, gap no-issue: a pointer and what it points to in one assignment
+	sink(*p) //~ report
 }
 
 func afterBranch() {
@@ -382,8 +382,8 @@ func afterBranch() {
 		sink("ok")
 	}
 	p, *p = &x, src()
-	sink(x) //~ report, gap no-issue: a pointer and what it points to in one assignment
-	sink(*p) //~ report, gap no-issue: a pointer and what it points to in one assignment
+	sink(x) //~ report
+	sink(*p) //~ report
 }
 
 === switch
