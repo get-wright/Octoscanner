@@ -832,6 +832,11 @@ fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
     check_cpp("auto q = [&](auto s) { return table[s]; };\nsink(q(src())); // reached");
     check_python("q = lambda s: table[s]\nsink(q(src())) # reached");
     check_python("q = lambda s: table[1]\nsink(q(src()))");
+    // A call of a named function was never a guess, unless it assigns a variable outside.
+    check_python("def q(s):\n    log(s)\n    return \"a\"\nsink(q(src()))");
+    check_python(
+        "n = 0\ndef q(s):\n    nonlocal n\n    n += 1\n    b = B()\n    b.add(s)\n    return b.get()\nsink(q(src())) # reached",
+    );
 }
 
 #[test]

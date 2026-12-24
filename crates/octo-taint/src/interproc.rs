@@ -68,7 +68,8 @@ pub struct FunctionSummary {
     /// The captured variables, by their place in [`Nesting::captures`](octo_core::Nesting), that
     /// hold a pointer the function writes through. Other writes to a whole captured variable replace the value it holds.
     pub captures_written_through: BTreeSet<u32>,
-    /// The declared parameters given to unknown code that may keep them where the function does not see it.
+    /// The declared parameters given to unknown code that may keep them where the function does
+    /// not see it, if a call of the function [was a guess](was_guessed) before.
     pub handed_over: BTreeSet<ParamRef>,
 }
 
@@ -3341,6 +3342,7 @@ fn analyze_function_summary(
     });
     let endless = blocks_without_exit(cfg);
     let read_temps = read_temps(cfg);
+    let was_guessed = was_guessed(cfg);
 
     let mut succs: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
     for &(from, to, _) in &cfg.edges {
@@ -3383,6 +3385,7 @@ fn analyze_function_summary(
         inner_runs: &inner_runs,
         endless: &endless,
         read_temps: &read_temps,
+        was_guessed,
         model,
         specs,
         summaries,
@@ -3566,6 +3569,22 @@ fn analyze_function_summary(
         findings: findings.into_values().collect(),
         incomplete,
     }
+}
+
+/// Whether a call of `cfg` would be unknown if its body were not followed: it is a literal, or a
+/// function that assigns a variable of the one around it. What goes into such a call is expected
+/// to come out of it, and stays so where the body loses sight of it.
+fn was_guessed(cfg: &FunctionCfg) -> bool {
+    let is_captured = |base: VarBase| {
+        let mut captures = cfg.nesting.captures.iter();
+        captures.any(|var| VarBase::Local(var.symbol) == base)
+    };
+    let mut assigned = cfg.blocks.iter().flat_map(|block| &block.instrs);
+    let assigns = |instr: &IlInstr| {
+        let dst = instr.dst();
+        dst.is_some_and(|dst| dst.offsets.is_empty() && is_captured(dst.base))
+    };
+    cfg.name.is_none() || assigned.any(assigns)
 }
 
 /// The temporaries whose value `cfg` uses.
@@ -3763,8 +3782,11 @@ struct InterprocTransferCtx<'a> {
     cfg: &'a FunctionCfg,
     cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
     inner_runs: &'a InnerRuns<'a>,
-    /// The blocks from which the function never returns, if it captures variables.
+    /// The temporaries whose value the function uses.
     read_temps: &'a FxHashSet<TempId>,
+    /// See [`was_guessed`].
+    was_guessed: bool,
+    /// The blocks from which the function never returns, if it captures variables.
     endless: &'a BTreeSet<BasicBlockId>,
     model: &'a ProgramModel,
     specs: &'a BoundTaintSpecs,
@@ -3902,6 +3924,9 @@ impl<'a> InterprocTransferCtx<'a> {
 
     /// Notes that unknown code gets `given` and may keep it.
     fn note_handed_over(&mut self, given: &SymTaintSet) {
+        if !self.was_guessed {
+            return;
+        }
         let params = given.origins.keys().filter_map(|origin| match origin {
             SymOrigin::Param {
                 param: param @ ParamRef::Declared(_),
