@@ -7,7 +7,7 @@
 //! name.
 
 use crate::ParseLimits;
-use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
+use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames, Star};
 use crate::python_index::{PyImport, import_statement};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
@@ -31,8 +31,8 @@ pub struct PythonImports {
 pub(crate) struct PythonExports {
     /// Names bound by an import, with everything they may be.
     pub(crate) imported: BTreeMap<Box<str>, Meaning>,
-    /// The modules of `from m import *`, in order.
-    pub(crate) stars: Vec<Arc<str>>,
+    /// What each `from m import *` may bring, in order.
+    pub(crate) stars: Vec<Import>,
     /// The names bound in another way.
     pub(crate) defined: BTreeSet<Box<str>>,
     pub(crate) all: DunderAll,
@@ -48,20 +48,77 @@ pub(crate) enum DunderAll {
     Unknown,
 }
 
-/// What a name may be: [`OTHER`], and a bit for each of its imports. No bits: not bound.
-type Values = u64;
+/// What a name may be at one place. No bits: not bound.
+#[derive(Copy, Clone, Default, Eq, PartialEq)]
+struct Values {
+    /// [`OTHER`], [`LAST`], and bit `n + 1` for import number `n` of the name.
+    named: u64,
+    /// Bit `n` for `import *` number `n`, which may bring the name.
+    stars: u64,
+    /// Those of `stars` that count as [`Star::Either`] and as [`Star::Maybe`].
+    either: u64,
+    maybe: u64,
+}
+
 /// Bound to something other than an import.
-const OTHER: Values = 1;
+const OTHER: u64 = 1;
 /// On some way here, what binds the name comes after every `*`, which would replace it.
-const LAST: Values = 1 << 63;
-/// Import number `n` of a name is bit `n + 1`.
+const LAST: u64 = 1 << 63;
 const MAX_IMPORTS: usize = 62;
+/// Stands for every name that only an `import *` may bring.
+const ANY_NAME: &str = "*";
+const MAX_STARS: usize = 64;
+
+impl Values {
+    fn named(bits: u64) -> Self {
+        Self {
+            named: bits | LAST,
+            ..Self::default()
+        }
+    }
+
+    fn is_bound(self) -> bool {
+        self != Self::default()
+    }
+
+    /// What it may be here or there.
+    fn or(self, other: Self) -> Self {
+        Self {
+            named: self.named | other.named,
+            stars: self.stars | other.stars,
+            either: self.either | other.either,
+            maybe: self.maybe | other.maybe,
+        }
+    }
+
+    /// What it may be where two ways meet.
+    fn join(self, other: Self) -> Self {
+        let mut both = self.or(other);
+        let (here, there) = (self.stars & !other.stars, other.stars & !self.stars);
+        if here != 0 && there != 0 {
+            both.either |= here | there;
+        } else if self.stars != 0 && other.stars != 0 {
+            both.maybe |= here | there;
+        }
+        both
+    }
+
+    /// What it may be after an `import *`. The module may not have the name, which then stays
+    /// what it was.
+    fn after_star(self, star: u64) -> Self {
+        Self {
+            named: self.named & !LAST,
+            stars: self.stars | star,
+            either: self.either & !star,
+            maybe: self.maybe & !star,
+        }
+    }
+}
 
 struct Tracked {
     name: Box<str>,
-    /// In the order of the file. An `import *` has its statement, because the last one that has
-    /// the name counts, also if an earlier one is for the same module.
-    imports: Vec<(Option<AstNodeId>, Import)>,
+    /// Those that name it, in the order of the file.
+    imports: Vec<Import>,
 }
 
 #[derive(Clone)]
@@ -97,7 +154,7 @@ struct State(BTreeMap<usize, Values>);
 
 impl State {
     fn get(&self, at: usize) -> Values {
-        self.0.get(&at).copied().unwrap_or(0)
+        self.0.get(&at).copied().unwrap_or_default()
     }
 
     fn set(&mut self, at: usize, value: Values) {
@@ -105,20 +162,28 @@ impl State {
     }
 
     fn add(&mut self, at: usize, value: Values) {
-        *self.0.entry(at).or_default() |= value;
+        self.set(at, self.get(at).or(value));
     }
 
     /// Leaves out what the names cannot be in `other`.
     fn keep(&mut self, other: &State) {
         for (&at, value) in &mut self.0 {
-            *value &= other.get(at);
+            let other = other.get(at);
+            let depends = (value.either | value.maybe) & (other.either | other.maybe);
+            let maybe = value.maybe & other.maybe;
+            *value = Values {
+                named: value.named & other.named,
+                stars: value.stars & other.stars,
+                either: depends & !maybe,
+                maybe,
+            };
         }
     }
 
     /// Adds what the names may be on another way to the same place.
     fn join(&mut self, other: &State) {
         for (&at, &value) in &other.0 {
-            self.add(at, value);
+            self.set(at, self.get(at).join(value));
         }
     }
 }
@@ -136,6 +201,16 @@ struct Scope {
     globals: FxHashSet<usize>,
 }
 
+/// The place of `item` in a list of what is known, where it is added if it is new and `max` allows.
+fn place<T: Clone + PartialEq>(known: &mut Vec<T>, item: &T, max: usize) -> Option<usize> {
+    let at = known.iter().position(|known| known == item);
+    at.or_else(|| {
+        let at = known.len();
+        (at < max).then(|| known.push(item.clone()))?;
+        Some(at)
+    })
+}
+
 /// A function body, its parameters and the scopes between it and the module.
 struct Later<'a> {
     body: Vec<AstNodeId>,
@@ -149,6 +224,9 @@ struct Resolver<'a> {
     limits: &'a ParseLimits<'a>,
     index: FxHashMap<Box<str>, usize>,
     tracked: Vec<Tracked>,
+    /// Each `import *` and its module, in the order of the file. The last one that has a name
+    /// counts, also if an earlier one is for the same module.
+    stars: Vec<(AstNodeId, Arc<str>)>,
     /// What each import statement binds.
     statements: FxHashMap<AstNodeId, Rc<[Binding<'a>]>>,
     scopes: Vec<Scope>,
@@ -176,6 +254,7 @@ pub(crate) fn resolve(
         limits,
         index: FxHashMap::default(),
         tracked: Vec::new(),
+        stars: Vec::new(),
         statements: FxHashMap::default(),
         scopes: Vec::new(),
         later: Vec::new(),
@@ -222,7 +301,7 @@ pub(crate) fn name_alone(import: &Import) -> Option<FullName> {
         (module, path) if module.ends_with('.') => format!("{module}{path}"),
         (module, path) => format!("{module}.{path}"),
     };
-    if !import.star {
+    if !import.is_star() {
         return Some(FullName::sure(text));
     }
     (!import.path.starts_with('_')).then(|| FullName::guess(text))
@@ -288,6 +367,7 @@ impl<'a> Resolver<'a> {
             }
         }
         if star {
+            self.track_name(ANY_NAME);
             for node in &ast.nodes {
                 if node.kind == AstNodeKind::Identifier {
                     self.track_name(ast.slice(node.span));
@@ -315,51 +395,41 @@ impl<'a> Resolver<'a> {
         !self.interrupted
     }
 
-    /// Which names a binding sets, and to what.
-    fn apply(&mut self, binding: &Binding<'a>, mut set: impl FnMut(usize, Values)) {
+    /// Which names a binding sets, and what each is after it, given what it was.
+    fn apply(
+        &mut self,
+        binding: &Binding<'a>,
+        mut set: impl FnMut(usize, &dyn Fn(Values) -> Values),
+    ) {
         match binding {
             Binding::Other(name) | Binding::Default(name, _) => {
                 if let Some(&at) = self.index.get(*name) {
-                    set(at, OTHER | LAST);
+                    set(at, &|_| Values::named(OTHER));
                 }
             }
             Binding::Import(name, import) => {
                 if let Some(&at) = self.index.get(&**name)
-                    && let Some(bit) = self.bit(at, (None, import.clone()))
+                    && let Some(number) = place(&mut self.tracked[at].imports, import, MAX_IMPORTS)
                 {
-                    set(at, bit | LAST);
+                    set(at, &|_| Values::named(2 << number));
+                } else {
+                    self.exceeded = true;
                 }
             }
             Binding::Star(module, statement) => {
+                let star = (*statement, Arc::clone(module));
+                let Some(number) = place(&mut self.stars, &star, MAX_STARS) else {
+                    self.exceeded = true;
+                    return;
+                };
                 for at in 0..self.tracked.len() {
                     if !self.tick() {
                         return;
                     }
-                    let name = self.tracked[at].name.clone();
-                    let import = Import::star(Arc::clone(module), name);
-                    if let Some(bit) = self.bit(at, (Some(*statement), import)) {
-                        set(at, bit);
-                    }
+                    set(at, &|before| before.after_star(1 << number));
                 }
             }
         }
-    }
-
-    /// The bit that stands for an import of a name.
-    fn bit(&mut self, at: usize, import: (Option<AstNodeId>, Import)) -> Option<Values> {
-        let imports = &mut self.tracked[at].imports;
-        let number = match imports.iter().position(|known| *known == import) {
-            Some(number) => number,
-            None if imports.len() < MAX_IMPORTS => {
-                imports.push(import);
-                imports.len() - 1
-            }
-            None => {
-                self.exceeded = true;
-                return None;
-            }
-        };
-        Some(2 << number)
     }
 
     /// Every binding in a statement or expression that belongs to the scope it is written in.
@@ -530,9 +600,9 @@ impl<'a> Resolver<'a> {
             };
             let outside = match parameter {
                 Binding::Default(_, values) => *values,
-                _ => 0,
+                _ => Values::default(),
             };
-            scope.now.set(at, OTHER | LAST | outside);
+            scope.now.set(at, Values::named(OTHER).or(outside));
         }
         scope.ever = scope.now.clone();
         let mut own = Vec::new();
@@ -565,8 +635,8 @@ impl<'a> Resolver<'a> {
                 outer
                     .retain(|binding| !binding.name().is_some_and(|name| elsewhere.contains(name)));
                 for binding in outer {
-                    self.apply(&binding, |at, value| {
-                        scope.ever.add(at, value);
+                    self.apply(&binding, |at, bind| {
+                        scope.ever.add(at, bind(Values::default()));
                         scope.shared.insert(at);
                     });
                 }
@@ -576,7 +646,9 @@ impl<'a> Resolver<'a> {
             if binding.name().is_some_and(|name| elsewhere.contains(name)) {
                 continue;
             }
-            self.apply(&binding, |at, value| scope.ever.add(at, value));
+            self.apply(&binding, |at, bind| {
+                scope.ever.add(at, bind(Values::default()))
+            });
         }
         self.scopes.push(scope);
     }
@@ -593,36 +665,50 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             is_global |= scope.globals.contains(&at);
-            let bound = scope.ever.get(at) != 0;
-            let in_order = current || (scope.kind == ScopeKind::Module && scope.now.get(at) != 0);
+            let (now, ever) = (scope.now.get(at), scope.ever.get(at));
+            let in_order = current || (scope.kind == ScopeKind::Module && now.is_bound());
             let values = if in_order && !scope.shared.contains(&at) {
-                scope.now.get(at)
+                now
             } else {
-                scope.ever.get(at)
+                Values {
+                    either: now.either,
+                    maybe: now.maybe | (ever.stars & !now.stars),
+                    ..ever
+                }
             };
             if scope.kind == ScopeKind::Module
-                || (bound && (scope.kind != ScopeKind::Class || values != 0))
+                || (ever.is_bound() && (scope.kind != ScopeKind::Class || values.is_bound()))
             {
                 return values;
             }
             current &= scope.kind != ScopeKind::Function;
         }
-        0
+        Values::default()
     }
 
-    /// Binds names in order. `replace` is false if it may not come to that.
-    fn bind_all(&mut self, bindings: &[Binding<'a>], replace: bool) {
+    /// Binds names in order.
+    fn bind_all(&mut self, bindings: &[Binding<'a>]) {
+        let mut now = std::mem::take(&mut self.scope().now);
         for binding in bindings {
-            let star = matches!(binding, Binding::Star(..));
-            let mut now = std::mem::take(&mut self.scope().now);
-            self.apply(binding, |at, value| match (replace, star) {
-                (true, false) => now.set(at, value),
-                // The module may not have the name, which then stays what it was.
-                (true, true) => now.set(at, now.get(at) & !LAST | value),
-                (false, _) => now.add(at, value),
-            });
-            self.scope().now = now;
+            self.apply(binding, |at, bind| now.set(at, bind(now.get(at))));
         }
+        self.scope().now = now;
+    }
+
+    /// Binds names in `state`, though it may not come to that.
+    fn may_bind(&mut self, state: &mut State, bindings: &[Binding<'a>]) {
+        for binding in bindings {
+            self.apply(binding, |at, bind| {
+                let before = state.get(at);
+                state.set(at, before.join(bind(before)));
+            });
+        }
+    }
+
+    fn may_bind_now(&mut self, bindings: &[Binding<'a>]) {
+        let mut now = std::mem::take(&mut self.scope().now);
+        self.may_bind(&mut now, bindings);
+        self.scope().now = now;
     }
 
     /// The scope statements bind names in.
@@ -657,7 +743,7 @@ impl<'a> Resolver<'a> {
             }
             AstNodeKind::Import => {
                 if let Some(bindings) = self.statements.get(&id).cloned() {
-                    self.bind_all(&bindings, true);
+                    self.bind_all(&bindings);
                 }
             }
             AstNodeKind::ControlJump | AstNodeKind::Return | AstNodeKind::Raise => {
@@ -703,7 +789,7 @@ impl<'a> Resolver<'a> {
                 }
                 let mut now = std::mem::take(&mut self.scope().now);
                 for name in names {
-                    self.apply(&name, |at, _| now.set(at, 0));
+                    self.apply(&name, |at, _| now.set(at, Values::default()));
                 }
                 self.scope().now = now;
             }
@@ -740,7 +826,7 @@ impl<'a> Resolver<'a> {
                 let before = self.scope().now.clone();
                 let mut captured = Vec::new();
                 self.captures(children[0], &mut captured);
-                self.bind_all(&captured, true);
+                self.bind_all(&captured);
                 self.walk_all(&children[1..]);
                 self.join(&before);
             }
@@ -762,7 +848,7 @@ impl<'a> Resolver<'a> {
                 _ => pending.extend(self.ast.child_ids(id)),
             }
         }
-        self.bind_all(&names, true);
+        self.bind_all(&names);
     }
 
     /// The names of a parameter list; their defaults and types are read outside the function.
@@ -781,8 +867,8 @@ impl<'a> Resolver<'a> {
                     .last()
                     .is_some_and(|&value| ast.node_text(value) == text)
                 {
-                    let values = self.index.get(text).map_or(0, |&at| self.lookup(at));
-                    names.push(Binding::Default(text, values));
+                    let values = self.index.get(text).map(|&at| self.lookup(at));
+                    names.push(Binding::Default(text, values.unwrap_or_default()));
                 }
             }
         }
@@ -867,7 +953,7 @@ impl<'a> Resolver<'a> {
             for &target in targets {
                 self.targets(Some(target), &mut names);
             }
-            self.bind_all(&names, true);
+            self.bind_all(&names);
             let scope = self.scope();
             scope.ever.clone_from(&scope.now);
         }
@@ -878,7 +964,7 @@ impl<'a> Resolver<'a> {
         // `:=` inside binds outside.
         let mut names = Vec::new();
         self.bindings(id, &mut names);
-        self.bind_all(&names, false);
+        self.may_bind_now(&names);
     }
 
     fn walk_if(&mut self, children: &[AstNodeId]) {
@@ -925,7 +1011,7 @@ impl<'a> Resolver<'a> {
             _ => (None, children),
         };
         let before = self.scope().now.clone();
-        self.bind_all(&names, false);
+        self.may_bind_now(&names);
         if let Some(target) = target {
             self.assign(target);
         }
@@ -940,7 +1026,7 @@ impl<'a> Resolver<'a> {
         // `break` leaves with whatever the body has bound so far.
         let mut names = Vec::new();
         self.bindings(id, &mut names);
-        self.bind_all(&names, false);
+        self.may_bind_now(&names);
     }
 
     /// A handler may start after any part of the body.
@@ -953,10 +1039,18 @@ impl<'a> Resolver<'a> {
         self.walk(body);
         let mut done = self.scope().now.clone();
         let mut names = Vec::new();
-        self.bindings(body, &mut names);
-        std::mem::swap(&mut self.scope().now, &mut failed);
-        self.bind_all(&names, false);
-        std::mem::swap(&mut self.scope().now, &mut failed);
+        for (at, &statement) in ast.child_ids(body).iter().enumerate() {
+            // Nothing fails after the last statement, and an import that fails binds nothing.
+            let is_last = at + 1 == ast.child_ids(body).len();
+            let is_import = self
+                .statements
+                .get(&statement)
+                .is_some_and(|b| b.len() == 1);
+            if !(is_last && is_import) {
+                self.bindings(statement, &mut names);
+            }
+        }
+        self.may_bind(&mut failed, &names);
         let mut handled = State::default();
         let mut last = None;
         for &clause in clauses {
@@ -983,9 +1077,7 @@ impl<'a> Resolver<'a> {
             self.walk_all(ast.child_ids(last));
             let mut names = Vec::new();
             self.bindings(last, &mut names);
-            for name in &names {
-                self.apply(name, |at, value| after.add(at, value));
-            }
+            self.may_bind(&mut after, &names);
             self.scope().now.keep(&after);
         }
     }
@@ -996,10 +1088,10 @@ impl<'a> Resolver<'a> {
             return;
         };
         let values = self.lookup(at);
-        if values & !(OTHER | LAST) == 0 {
+        let meaning = &self.meaning(at, values);
+        if meaning.imports.is_empty() {
             return;
         }
-        let meaning = &self.meaning(at, values);
         for name in meaning.names(self.targets, name_alone) {
             let name = self.names.intern(&name);
             self.names.insert(id, name);
@@ -1033,26 +1125,44 @@ impl<'a> Resolver<'a> {
     }
 
     fn meaning(&self, at: usize, values: Values) -> Meaning {
-        let mut imports: Vec<Import> = Vec::new();
-        for (number, (_, import)) in self.tracked[at].imports.iter().enumerate() {
-            if values & (2 << number) != 0 {
-                imports.retain(|known| known != import);
-                imports.push(import.clone());
+        let tracked = &self.tracked[at];
+        let named = tracked.imports.iter().enumerate();
+        let named = named.filter(|(number, _)| values.named & (2 << number) != 0);
+        let mut imports: Vec<Import> = named.map(|(_, import)| import.clone()).collect();
+        for (number, (_, module)) in self.stars.iter().enumerate() {
+            let has = |stars: u64| stars & (1 << number) != 0;
+            if has(values.stars) {
+                let star = if has(values.maybe) {
+                    Star::Maybe
+                } else if has(values.either) {
+                    Star::Either
+                } else {
+                    Star::Always
+                };
+                let import = Import {
+                    star,
+                    ..Import::name(Arc::clone(module), tracked.name.clone())
+                };
+                imports.retain(|known| *known != import);
+                imports.push(import);
             }
         }
         Meaning {
             imports,
-            own: values & OTHER != 0,
-            replaced: values & LAST == 0,
+            own: values.named & OTHER != 0,
+            replaced: values.named & LAST == 0,
         }
     }
 
     /// The imports the module's top level ends with.
     fn export(&self, exports: &mut PythonExports) {
+        if let Some(&any) = self.index.get(ANY_NAME) {
+            exports.stars = self.meaning(any, self.lookup(any)).imports;
+        }
         for (at, tracked) in self.tracked.iter().enumerate() {
             let meaning = self.meaning(at, self.lookup(at));
             // What only a `*` may bring is asked for when it is needed.
-            if meaning.imports.iter().any(|import| !import.star)
+            if meaning.imports.iter().any(|import| !import.is_star())
                 || (meaning.own && !meaning.imports.is_empty())
             {
                 exports.imported.insert(tracked.name.clone(), meaning);
@@ -1077,11 +1187,7 @@ impl<'a> Resolver<'a> {
                 Binding::Other(name) | Binding::Default(name, _) => {
                     exports.defined.insert(name.into());
                 }
-                Binding::Star(module, _) => {
-                    exports.stars.retain(|known| *known != module);
-                    exports.stars.push(module);
-                }
-                Binding::Import(..) => {}
+                Binding::Import(..) | Binding::Star(..) => {}
             }
         }
         if lists > 0 {

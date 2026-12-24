@@ -2340,6 +2340,73 @@ fn the_last_of_several_star_imports_counts() {
             &[&line],
         );
     }
+    // A rule finds each that may count, and none that another replaces on every way.
+    let modules = [modules[0], modules[1], ("c.py", "def other(): pass\n")];
+    let b_or_a = format!("{b}if x:\n    {a}");
+    for (stars, from_a, from_b) in [
+        (format!("{a}{b}if x:\n    {a}"), true, true),
+        (b_or_a.clone(), true, true),
+        (format!("{b}for x in y:\n    {a}"), true, true),
+        (
+            format!("{b}try:\n    {a}except ImportError:\n    pass\n"),
+            true,
+            true,
+        ),
+        (format!("{b}if x:\n    from c import *\n"), false, true),
+        (format!("{b}if x:\n    {a}else:\n    {a}"), true, false),
+        (
+            format!("{b}try:\n    {a}except ImportError:\n    {a}"),
+            true,
+            false,
+        ),
+        (
+            format!("{b}if x:\n    {a}else:\n    from c import *\n"),
+            true,
+            true,
+        ),
+        (format!("if x:\n    {b}else:\n    {a}"), true, true),
+        (format!("{b_or_a}{b}"), false, true),
+        (format!("{a}{b}if x:\n    g = own\n"), false, true),
+        (
+            format!("{a}try:\n    pass\nfinally:\n    if x:\n        {b}"),
+            true,
+            true,
+        ),
+        (format!("from b import g\nif x:\n    {a}"), true, true),
+        (
+            format!("from b import g\nif x:\n    {a}else:\n    from c import *\n"),
+            true,
+            true,
+        ),
+        (
+            format!("from b import g\nif x:\n    {a}else:\n    {a}"),
+            true,
+            false,
+        ),
+    ] {
+        let user = format!("{stars}g(1)\n");
+        let line = format!("u.py:{}", user.lines().count());
+        for (name, found) in [("a.g(...)", from_a), ("b.g(...)", from_b)] {
+            let files = [modules[0], modules[1], modules[2], ("u.py", &*user)];
+            let expected = [&*line];
+            let expected = if found { &expected[..] } else { &[] };
+            assert_places("python", pattern(name), &files, expected);
+            // Passed on by another module.
+            let through = [
+                modules[0],
+                modules[1],
+                modules[2],
+                ("n.py", &*stars),
+                ("u.py", "from n import *\ng(1)\n"),
+            ];
+            let expected: &[&str] = if found { &["u.py:2"] } else { &[] };
+            assert_places("python", pattern(name), &through, expected);
+        }
+    }
+    // In the branch itself, it does.
+    let user = format!("{b_or_a}    g(1)\n");
+    let files = [modules[0], modules[1], ("u.py", &*user)];
+    assert_places("python", pattern("b.g(...)"), &files, &[]);
     // Between them, the name is what the ones before bring.
     let body = pattern("b.g(...)");
     let user = format!("{a}{b}g(1)\n{a}g(2)\n");
