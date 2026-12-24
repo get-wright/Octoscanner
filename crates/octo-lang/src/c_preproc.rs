@@ -152,14 +152,31 @@ struct CondFrame {
     branch_active: bool,
     definitely_taken: bool,
     ambiguous: bool,
-    wrapped_in_if: bool,
     emitted_branches: u32,
     seen_else: bool,
-    split_brace: bool,
+    shape: GroupShape,
+    /// In a [`GroupShape::Joined`] group: an `else` of the current branch with fewer open braces than
+    /// this belongs to an `if` from before the group.
+    shared_else_below: usize,
+    /// How many branches so far have such an `else`.
+    shared_elses: u32,
     saved_state: Option<MacroTable>,
     /// Where the output begins that depends on a condition nobody told us.
     unknown_from: Option<usize>,
     branch_snapshots: Vec<MacroTable>,
+}
+
+/// How the branches of a conditional group fit into the code around it.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+enum GroupShape {
+    /// Every branch can stand in a block of its own, so each one gets an `if (1) { ... }`.
+    #[default]
+    Whole,
+    /// A branch goes on with a statement from before the group, as in `} else {` and `case 1:`, or
+    /// leaves one for the code after it, as in `if (x)`. The branches follow each other as they are.
+    Joined,
+    /// A branch leaves other braces or parentheses open than it found. Only `#else` is kept.
+    Split,
 }
 
 /// Scans a C++ raw string literal starting at `start` (`R"delim(...)delim"`, `u8R"..."`,
@@ -452,11 +469,6 @@ impl<'c> Preprocessor<'c> {
                 match dir_name {
                     "ifdef" | "ifndef" => {
                         let parent_active = active;
-                        let split_brace = if parent_active {
-                            check_split_braces_in_group(&lines, line_idx, dir_origin, self)
-                        } else {
-                            false
-                        };
                         let cond = if !parent_active {
                             CondVal::False
                         } else if let Some(name_tok) =
@@ -487,23 +499,12 @@ impl<'c> Preprocessor<'c> {
                         } else {
                             CondVal::False
                         };
-                        let frame = self.open_cond_frame(
-                            parent_active,
-                            cond,
-                            split_brace,
-                            &lines,
-                            line_idx,
-                            dir_origin,
-                        );
+                        let frame =
+                            self.open_cond_frame(parent_active, cond, &lines, line_idx, dir_origin);
                         cond_stack.push(frame);
                     }
                     "if" => {
                         let parent_active = active;
-                        let split_brace = if parent_active {
-                            check_split_braces_in_group(&lines, line_idx, dir_origin, self)
-                        } else {
-                            false
-                        };
                         let cond = if !parent_active {
                             CondVal::False
                         } else if self.brace_stack.is_empty()
@@ -513,14 +514,8 @@ impl<'c> Preprocessor<'c> {
                         } else {
                             self.eval_if_expr(args, dir_origin)
                         };
-                        let frame = self.open_cond_frame(
-                            parent_active,
-                            cond,
-                            split_brace,
-                            &lines,
-                            line_idx,
-                            dir_origin,
-                        );
+                        let frame =
+                            self.open_cond_frame(parent_active, cond, &lines, line_idx, dir_origin);
                         cond_stack.push(frame);
                     }
                     "elif" => {
@@ -543,7 +538,7 @@ impl<'c> Preprocessor<'c> {
                                     CondVal::True => {
                                         if frame.ambiguous {
                                             self.restore_saved_macros(&frame);
-                                            if frame.wrapped_in_if {
+                                            if frame.shape == GroupShape::Whole {
                                                 self.emit_synthetic_raw(
                                                     "\n} else if (1) {\n",
                                                     dir_origin,
@@ -562,15 +557,13 @@ impl<'c> Preprocessor<'c> {
                                         if frame.unknown_from.is_none() {
                                             frame.unknown_from = self.enter_unknown_condition();
                                         }
-                                        if frame.split_brace {
+                                        if frame.shape == GroupShape::Split {
                                             frame.branch_active = false;
                                         } else {
                                             if !frame.ambiguous {
                                                 frame.ambiguous = true;
                                                 frame.saved_state = Some(self.macros.clone());
-                                                frame.wrapped_in_if =
-                                                    self.can_wrap_cond_in_if(&lines, line_idx);
-                                                if frame.wrapped_in_if {
+                                                if frame.shape == GroupShape::Whole {
                                                     self.emit_synthetic_raw(
                                                         "\nif (1) {\n",
                                                         dir_origin,
@@ -578,7 +571,7 @@ impl<'c> Preprocessor<'c> {
                                                 }
                                             } else {
                                                 self.restore_saved_macros(&frame);
-                                                if frame.wrapped_in_if {
+                                                if frame.shape == GroupShape::Whole {
                                                     self.emit_synthetic_raw(
                                                         "\n} else if (1) {\n",
                                                         dir_origin,
@@ -609,7 +602,7 @@ impl<'c> Preprocessor<'c> {
                                     self.capture_branch_macros(&mut frame);
                                 }
                                 self.restore_saved_macros(&frame);
-                                if frame.wrapped_in_if {
+                                if frame.shape == GroupShape::Whole {
                                     self.emit_synthetic_raw("\n} else {\n", dir_origin);
                                 }
                                 frame.emitted_branches += 1;
@@ -630,7 +623,7 @@ impl<'c> Preprocessor<'c> {
                                 if frame.branch_active {
                                     self.capture_branch_macros(&mut frame);
                                 }
-                                if frame.wrapped_in_if {
+                                if frame.shape == GroupShape::Whole {
                                     self.emit_synthetic_raw("\n}\n", dir_origin);
                                 }
                                 self.finalize_ambiguous_macros(frame);
@@ -659,6 +652,15 @@ impl<'c> Preprocessor<'c> {
                     _ => {
                         // Ignore `#pragma`, `#line`, `#warning`, or directives inside inactive branches.
                     }
+                }
+                if matches!(dir_name, "if" | "ifdef" | "ifndef" | "elif" | "else")
+                    && let Some(frame) = cond_stack.last_mut()
+                    && frame.shape == GroupShape::Joined
+                {
+                    let next = lines.get(line_idx + 1);
+                    let starts_with_else = next.is_some_and(|line| line[0].text == "else");
+                    frame.shared_else_below =
+                        self.brace_stack.len() + usize::from(starts_with_else);
                 }
                 line_idx += 1;
                 continue;
@@ -696,11 +698,15 @@ impl<'c> Preprocessor<'c> {
 
             let mut hideset = FxHashSet::default();
             let expanded = self.expand_tokens(&stream, 0, &mut hideset);
-            for tok in &expanded {
+            for (i, tok) in expanded.iter().enumerate() {
                 if self.budget_exceeded {
                     break;
                 }
+                let shared_else = self.is_shared_else(&mut cond_stack, tok, expanded.get(i + 1));
                 self.emit_token(tok);
+                if shared_else {
+                    self.emit_synthetic_raw(" if (1) ", tok.origin);
+                }
             }
             if !self.budget_exceeded && !self.at_line_start {
                 let end_span = stream
@@ -834,44 +840,48 @@ impl<'c> Preprocessor<'c> {
         self.last_tok_text.clear();
     }
 
-    fn can_wrap_cond_in_if(&self, lines: &[Vec<PpToken>], start_idx: usize) -> bool {
-        if self.brace_stack.last() != Some(&BraceKind::StmtBlock) {
+    /// Whether a block can stand here: inside a function, where a statement begins.
+    fn is_statement_start(&self, last_line: Option<&Vec<PpToken>>) -> bool {
+        self.brace_stack.last() == Some(&BraceKind::StmtBlock)
+            && match self.last_sig_text.as_str() {
+                "{" | "}" | ";" | "" => true,
+                ":" => last_line.is_some_and(|line| is_case_label(&line[0])),
+                _ => false,
+            }
+    }
+
+    /// Whether `tok`, which comes next, is an `else` that must leave its `if` open, because another
+    /// branch goes on with that `if` or has no `else` for it. It is then written as `else if (1)`.
+    fn is_shared_else(
+        &self,
+        frames: &mut [CondFrame],
+        tok: &PpToken,
+        next: Option<&PpToken>,
+    ) -> bool {
+        let is_else = tok.text == "else" && next.is_none_or(|t| t.text != "if");
+        if !is_else && (tok.text == "else" || self.last_sig_text != "}") {
             return false;
         }
-        if !matches!(self.last_sig_text.as_str(), "{" | "}" | ";" | "") {
-            return false;
-        }
-        // Do not wrap if any branch contains top-level `case`/`default` switch labels.
-        let mut depth = 1usize;
-        for line in &lines[start_idx + 1..] {
-            if is_directive_line(line) {
-                let name = line.get(1).map(|t| t.text.as_str()).unwrap_or("");
-                match name {
-                    "if" | "ifdef" | "ifndef" => depth += 1,
-                    "endif" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            } else if depth == 1
-                && let Some(first) = line.first()
-                && first.kind == TokKind::Ident
-                && matches!(first.text.as_str(), "case" | "default")
-            {
-                return false;
+        let open = self.brace_stack.len();
+        let mut shared = false;
+        for frame in frames.iter_mut().filter(|f| open < f.shared_else_below) {
+            if !is_else {
+                // That `if` has ended. A later `else` belongs to an `if` of this branch.
+                frame.shared_else_below = open;
+            } else if !(frame.seen_else || frame.definitely_taken) {
+                frame.shared_elses += 1;
+                shared = true;
+            } else if frame.shared_elses + 1 < frame.emitted_branches {
+                shared = true;
             }
         }
-        true
+        shared
     }
 
     fn open_cond_frame(
         &mut self,
         parent_active: bool,
         cond: CondVal,
-        split_brace: bool,
         lines: &[Vec<PpToken>],
         line_idx: usize,
         dir_origin: OriginSpan,
@@ -884,7 +894,12 @@ impl<'c> Preprocessor<'c> {
         if !parent_active {
             return frame;
         }
-        frame.split_brace = split_brace;
+        frame.shape = group_shape(lines, line_idx, &self.macros);
+        if frame.shape == GroupShape::Split {
+            self.record(dir_origin, IncompleteCode::UnsupportedLanguageConstruct);
+        } else if !self.is_statement_start(lines[..line_idx].last()) {
+            frame.shape = GroupShape::Joined;
+        }
         match cond {
             CondVal::True => {
                 frame.branch_active = true;
@@ -896,10 +911,9 @@ impl<'c> Preprocessor<'c> {
                 self.record(dir_origin, IncompleteCode::AmbiguousPreprocessorBranch);
                 frame.unknown_from = self.enter_unknown_condition();
                 // With split braces, only the `#else` branch is kept, so that syntax stays valid.
-                if !split_brace {
+                if frame.shape != GroupShape::Split {
                     frame.saved_state = Some(self.macros.clone());
-                    frame.wrapped_in_if = self.can_wrap_cond_in_if(lines, line_idx);
-                    if frame.wrapped_in_if {
+                    if frame.shape == GroupShape::Whole {
                         self.emit_synthetic_raw("\nif (1) {\n", dir_origin);
                     }
                     frame.branch_active = true;
@@ -1622,58 +1636,91 @@ fn has_open_macro_call(tokens: &[PpToken], macros: &MacroTable) -> bool {
     false
 }
 
-/// Checks whether any branch of the `#if`/`#ifdef`/`#ifndef` group starting at `start_idx`
-/// has an unbalanced `{` / `}` brace delta (split-brace conditional).
-fn check_split_braces_in_group(
-    lines: &[Vec<PpToken>],
-    start_idx: usize,
-    dir_origin: OriginSpan,
-    pp: &mut Preprocessor<'_>,
-) -> bool {
-    let mut depth = 1usize;
-    let mut branch_delta = 0i32;
-    let mut split = false;
+fn is_case_label(tok: &PpToken) -> bool {
+    matches!(tok.text.as_str(), "case" | "default")
+}
 
-    for line in &lines[start_idx + 1..] {
-        if is_directive_line(line) {
-            let name = line.get(1).map(|t| t.text.as_str()).unwrap_or("");
-            match name {
-                "if" | "ifdef" | "ifndef" => depth += 1,
-                "elif" | "else" if depth == 1 => {
-                    if branch_delta != 0 {
-                        split = true;
-                        break;
-                    }
-                    branch_delta = 0;
-                }
-                "endif" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        if branch_delta != 0 {
-                            split = true;
-                        }
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        } else if depth == 1 {
+fn ends_statement(text: &str) -> bool {
+    matches!(text, ";" | "{" | "}")
+}
+
+/// Compares the open braces and parentheses in each branch of the group that starts at `start_idx`
+/// with those that are open before it.
+fn group_shape(lines: &[Vec<PpToken>], start_idx: usize, macros: &MacroTable) -> GroupShape {
+    // Braces and parentheses that are open, and what they were before each open group.
+    let (mut braces, mut parens) = (0i32, 0i32);
+    let mut open: Vec<(i32, i32, bool)> = Vec::new();
+    let (mut joined, mut split) = (false, false);
+    // The last token of the current branch, if there is one, and the first one of its statement.
+    let mut last: Option<&str> = None;
+    let mut first = "";
+
+    for line in &lines[start_idx..] {
+        if !is_directive_line(line) {
             for tok in line {
-                if tok.kind == TokKind::Punct {
-                    if tok.text == "{" {
-                        branch_delta += 1;
-                    } else if tok.text == "}" {
-                        branch_delta -= 1;
+                // A macro that uses others can leave braces open in one and close them in the next.
+                let parts = match macros.get(&tok.text).map(|defs| &defs[..]) {
+                    Some([Some(def)]) if !def.body.iter().any(|t| macros.contains_key(&t.text)) => {
+                        &def.body[..]
+                    }
+                    _ => std::slice::from_ref(tok),
+                };
+                for part in parts {
+                    if last.is_none_or(ends_statement) && parens == 0 {
+                        first = &part.text;
+                    }
+                    match part.text.as_str() {
+                        "{" => braces += 1,
+                        "}" => braces -= 1,
+                        "(" => parens += 1,
+                        ")" => parens -= 1,
+                        "else" => joined |= last.is_none(),
+                        _ => joined |= braces == 0 && is_case_label(part),
+                    }
+                    joined |= braces < 0 || parens < 0;
+                    last = Some(&part.text);
+                }
+            }
+            continue;
+        }
+        let name = line.get(1).map_or("", |t| t.text.as_str());
+        match name {
+            "if" | "ifdef" | "ifndef" => open.push((braces, parens, false)),
+            "elif" | "else" | "endif" => {
+                let is_outermost = open.len() == 1;
+                let Some((old_braces, old_parens, seen_else)) = open.last_mut() else {
+                    break;
+                };
+                if is_outermost {
+                    split |= (braces, parens) != (*old_braces, *old_parens);
+                    // `FOO(x)` can be a macro that is a statement, but `if (x)` needs another.
+                    joined |= match last {
+                        Some(")") => matches!(first, "if" | "else" | "for" | "while" | "switch"),
+                        _ => !last.is_none_or(ends_statement),
+                    };
+                    last = None;
+                }
+                // What follows an inner group goes on from its `#else` branch: if the branches
+                // differ, that is the one to be kept.
+                if name != "endif" || !*seen_else {
+                    (braces, parens) = (*old_braces, *old_parens);
+                }
+                *seen_else |= name == "else";
+                if name == "endif" {
+                    open.pop();
+                    if is_outermost {
+                        break;
                     }
                 }
             }
+            _ => {}
         }
     }
-
-    if split {
-        pp.record(dir_origin, IncompleteCode::UnsupportedLanguageConstruct);
+    match (split, joined) {
+        (true, _) => GroupShape::Split,
+        (false, true) => GroupShape::Joined,
+        (false, false) => GroupShape::Whole,
     }
-    split
 }
 
 /// Detects the standard C header include-guard idiom:
