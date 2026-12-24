@@ -76,7 +76,7 @@ In `subprocess.$F(...)`, `$F` stands for `run`, also when the code calls it `r`.
 ## Decisions
 
 - **Two packages with one name.** In Go, `http.Get(...)` means a package *named* `http`, whichever path it has. A rule has no way to say which one it means, and both reference tools read it this way.
-- **Names of packages outside the project.** Their `package` clause cannot be read, so the last part of the path is taken without a version and without the usual `go-` or `-go`: `yaml` for `gopkg.in/yaml.v3`, `bar` for `example.com/bar/v2`. This matters only when the import is renamed; otherwise the code writes the real name.
+- **Names of packages outside the project.** Their `package` clause cannot be read, so the last part of the path is taken without a version and without the usual `go-` or `-go`: `yaml` for `gopkg.in/yaml.v3`, `bar` for `example.com/bar/v2`. Go puts a version in a path from `/v2` on, so a last part `v1` is a name: `corev1 "k8s.io/api/core/v1"` is the package `v1`, as its own clause says. This matters only when the import is renamed; otherwise the code writes the real name.
 - **`import *`, `import .` and `using namespace`.** Whether `f` comes from there is known only if the module is part of the project. If not, it is a guess, and only a rule that writes the name out (`a.f(...)`) matches. `a.$F(...)` would match every unknown name in the file. The references make the same distinction.
 - **Import statements as patterns.** Importing `a.b` in any form also imports `a`. So `import a` in a rule matches `import a.b`, `from a import b` and `from a.b import c`, and `from a import b` matches `import a.b`. A rule with an alias, a `*` or several names matches only that form.
 - **A name assigned to is not the import.** After `from a import x`, `x = 1` gives the local name a new value and leaves `a.x` alone, so a rule `a.x = $V` does not match it. The references report it.
@@ -94,6 +94,7 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 | `from .m import f` for a rule `pkg.m.f(...)` | do not | reports it |
 | A name passed on by a module of the project | do not | reports it |
 | Go: `import . "os"`, or a renamed `gopkg.in/yaml.v3` | do not | reports it |
+| Go: a renamed `k8s.io/api/core/v1` | call it `core` | calls it `v1` |
 | Go: a project package whose `package` clause differs from its directory | use the directory's name | uses the clause |
 | C++: `using namespace std;` and a function that the file defines itself | report it as `std::` | does not |
 | `from a import c` as a pattern on `from a.b import c` | report it | does not: that is `a.b.c` |

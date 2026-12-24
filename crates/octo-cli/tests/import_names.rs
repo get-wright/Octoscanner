@@ -837,6 +837,8 @@ fn a_go_package_goes_by_its_own_name() {
         ("http.Get(...)", r#"h "example.com/http""#, "h.Get(1)"),
         ("bar.F(...)", r#""example.com/bar/v2""#, "bar.F(1)"),
         ("bar.F(...)", r#"b "example.com/bar/v2""#, "b.F(1)"),
+        // Versions in paths start at `v2`, so this package is called `v1`. The references say `core`.
+        ("v1.F(...)", r#"corev1 "k8s.io/api/core/v1""#, "corev1.F(1)"),
         ("yaml.F(...)", r#"y "gopkg.in/yaml.v3""#, "y.F(1)"),
         ("sqlite3.F(...)", r#"s "example.com/go-sqlite3""#, "s.F(1)"),
         ("http.$F(...)", r#"h "net/http""#, "h.Get(1)"),
