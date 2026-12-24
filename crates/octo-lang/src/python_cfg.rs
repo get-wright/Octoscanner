@@ -599,7 +599,7 @@ struct Guarded {
 
 /// How deep `finally` clauses can be inside each other and still be lowered once for each way to
 /// leave their `try`. The number of copies doubles with every level.
-const MAX_FINALLY_DEPTH: u32 = 3;
+const MAX_FINALLY_DEPTH: u32 = 2;
 
 struct FnHeader {
     callable: CallableId,
@@ -724,11 +724,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     }
 
     fn terminate(&mut self, term: Terminator) {
-        if let Terminator::Branch { cond: value, .. }
-        | Terminator::Return(Some(value))
-        | Terminator::Throw(Some(value)) = &term
-            && can_raise(value)
-        {
+        let raises = match &term {
+            // Any object can decide whether it is true.
+            Terminator::Branch { cond, .. } => !matches!(cond.kind, RvalKind::Literal),
+            Terminator::Return(Some(value)) | Terminator::Throw(Some(value)) => can_raise(value),
+            _ => false,
+        };
+        if raises {
             self.may_raise();
         }
         if self.terminated {
@@ -881,6 +883,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
     /// Lowers the definition of a function or class in a function.
     fn define_inner(&mut self, id: AstNodeId) {
+        if self.ast.node(id).kind != AstNodeKind::FunctionDef {
+            // From a decorator or a base class.
+            self.may_raise();
+        }
         match self.ast.node(id).kind {
             AstNodeKind::FunctionDef => {
                 let value = self.create_inner_function(id, runs_when_consumed(self.ast, id));
@@ -1039,6 +1045,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 };
                 if !is_single && !is_kept {
                     rhs = self.keep(rhs, value);
+                }
+                // What changes the value through one name is not seen through the other.
+                if targets.len() > 1 && !matches!(rhs.kind, RvalKind::Literal) {
+                    self.report_unfollowed(id);
                 }
                 for (stmt, target) in targets {
                     self.assign_target(target, rhs.clone(), stmt, self.ast.origin_span(stmt));
@@ -1419,14 +1429,18 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn is_too_deep(&mut self, clause: AstNodeId) -> bool {
         let is_too_deep = self.finally_depth >= MAX_FINALLY_DEPTH;
         if is_too_deep {
-            self.incomplete.push(IncompleteSiteKey::new(
-                self.file_id,
-                self.ast.origin_span(clause).range,
-                IncompleteCode::UnsupportedLanguageConstruct,
-                None,
-            ));
+            self.report_unfollowed(clause);
         }
         is_too_deep
+    }
+
+    fn report_unfollowed(&mut self, id: AstNodeId) {
+        self.incomplete.push(IncompleteSiteKey::new(
+            self.file_id,
+            self.ast.origin_span(id).range,
+            IncompleteCode::UnsupportedLanguageConstruct,
+            None,
+        ));
     }
 
     fn lower_finally(&mut self, clause: AstNodeId) {
@@ -1782,6 +1796,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     }
                     Rval::new(Some(id), origin, RvalKind::Unary(Box::new(inner)))
                 } else {
+                    // What the caller throws into a generator is raised at its `yield`.
+                    self.may_raise();
                     Rval::new(Some(id), origin, RvalKind::Literal)
                 }
             }
@@ -1871,6 +1887,20 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     .into_iter()
                     .map(|k| self.lower_expr(k, false))
                     .collect();
+                // A key may have no hash, and `*a` nothing to iterate over.
+                let is_checked = matches!(
+                    node.detail,
+                    AstNodeDetail::Container(
+                        ContainerKind::Set
+                            | ContainerKind::Pair
+                            | ContainerKind::ListSplat
+                            | ContainerKind::DictSplat
+                    )
+                );
+                if is_checked && !matches!(parts.first().map(|p| &p.kind), Some(RvalKind::Literal))
+                {
+                    self.may_raise();
+                }
                 Rval::new(Some(id), origin, RvalKind::Container(parts))
             }
             AstNodeKind::Comprehension => self.lower_comprehension(id, origin),
@@ -2197,11 +2227,12 @@ pub(crate) fn assignment_parts(
     }
 }
 
-/// Whether an exception is expected from working out `value`.
+/// Whether an exception is expected from working out `value`. A name that is not a variable of a
+/// function may not exist.
 fn can_raise(value: &Rval) -> bool {
     match &value.kind {
         RvalKind::Literal => false,
-        RvalKind::Var(lval) => !lval.offsets.is_empty(),
+        RvalKind::Var(lval) => !lval.offsets.is_empty() || matches!(lval.base, VarBase::Global(_)),
         RvalKind::Container(parts) => parts.iter().any(can_raise),
         RvalKind::Unary(_) | RvalKind::Binary(..) | RvalKind::Format(_) => true,
     }

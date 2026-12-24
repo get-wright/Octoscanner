@@ -10,8 +10,8 @@ use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstrKind, IlNodeId,
-    IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, NormalizedAst, OriginSpan,
-    PathExistenceProbe, ProgramModel, Rval, RvalKind, SymbolId, VarBase,
+    IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, Lval, NormalizedAst, OriginSpan,
+    PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SymbolId, VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -886,6 +886,17 @@ impl<'a> CalleeNames<'a> {
                 names.defaults.insert(symbol, value_name);
             }
         }
+        // A function that assigns the parameter calls something else.
+        let instrs = cfgs.cfgs.iter().flat_map(|cfg| &cfg.blocks);
+        for instr in instrs.flat_map(|block| &block.instrs) {
+            if let Some(Lval { base, offsets, .. }) = instr.dst()
+                && let VarBase::Local(symbol) = base
+                && offsets.is_empty()
+                && !instr.is_synthetic
+            {
+                names.defaults.remove(symbol);
+            }
+        }
         names
     }
 
@@ -901,8 +912,16 @@ impl<'a> CalleeNames<'a> {
             return (NameStart::Value, None);
         }
         let symbol = self.symbols.symbol_for_node(first);
-        let is_global = |symbol| self.symbols.symbol(symbol).is_global;
-        if symbol.is_none_or(is_global) {
+        let hides = |symbol| {
+            let info = self.symbols.symbol(symbol);
+            let scope = |id: ScopeId| &self.symbols.scopes[id.0 as usize];
+            let callable = scope(info.scope).callable;
+            // The body of a class sees the name of the module until it assigns its own.
+            let around = scope(info.scope).parent.and_then(|id| scope(id).callable);
+            let is_in_class = callable.is_some() && callable == around;
+            !info.is_global && !is_in_class
+        };
+        if !symbol.is_some_and(hides) {
             (NameStart::Module, symbol)
         } else {
             (NameStart::Local, symbol)

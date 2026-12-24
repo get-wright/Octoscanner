@@ -712,6 +712,24 @@ def other():
 main()
 other()
 
+=== class-body-sees-module-function
+def show(x):
+    sink(x) #~ report
+    return x
+def main():
+    class A:
+        show = show(src())
+
+=== default-value-that-is-replaced
+def show(q):
+    sink(q)
+def f(x, g=show):
+    g = str
+    return g(x)
+def main():
+    sink(f(src())) #~ report
+    show("ok")
+
 === annotation-does-not-hide-class
 class A:
     def run(self, x):

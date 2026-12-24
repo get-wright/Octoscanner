@@ -538,6 +538,73 @@ def main():
     for kind in range(9):
         f(kind)
 
+=== try-names-displays-and-conditions-raise
+class Odd:
+    __hash__ = None
+    def __bool__(self): raise TypeError
+def f(kind, odd):
+    x = "ok"
+    try:
+        x = src()
+        if kind == 0:
+            y = no_such_name
+        elif kind == 1:
+            no_such_name
+        elif kind == 2:
+            y = [*odd, 1]
+        elif kind == 3:
+            y = {odd}
+        elif kind == 4:
+            y = {odd: 1}
+        elif kind == 5:
+            if odd: pass
+        elif kind == 6:
+            y = 1 if odd else 2
+        elif kind == 7:
+            @odd
+            def y(): pass
+        elif kind == 8:
+            class y(odd): pass
+        x = "ok"
+    except Exception:
+        sink(x) #~ report
+def main():
+    for kind in range(9):
+        f(kind, Odd())
+
+=== try-name-that-may-not-exist
+def main():
+    try:
+        x = src()
+        text = no_such_name
+        x = "ok"
+    except NameError:
+        sink(x) #~ report
+    x = "ok"
+    try:
+        x = src()
+        x = "ok"
+        text = no_such_name
+    except NameError:
+        sink(x)
+
+=== try-around-yield
+def g():
+    x = "ok"
+    try:
+        x = src()
+        yield
+        x = "ok"
+    except ValueError:
+        sink(x) #~ report
+def main():
+    it = g()
+    next(it)
+    try:
+        it.throw(ValueError())
+    except StopIteration:
+        pass
+
 === try-value-changed-by-the-call-that-raises
 def fill(d):
     d["a"] = src()

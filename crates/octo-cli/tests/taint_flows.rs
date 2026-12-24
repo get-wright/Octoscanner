@@ -885,10 +885,11 @@ void a() {
     );
 }
 
-/// It is not lowered once for each way to get there.
+/// Unlike the flows below, these are reported whether or not tainted data is lost there.
 #[test]
-fn a_finally_deep_inside_others_is_reported() {
-    let code = "\
+fn python_statements_that_are_not_followed_are_reported() {
+    // A `finally` this deep is not lowered once for each way to get there.
+    let deep = "\
 def f():
     x = \"\"
     try:
@@ -911,11 +912,16 @@ def f():
                 except E:
                     sink(x)
 ";
-    let files = [("a.py", code)];
-    let out = scan(&taint_rule("python", &["src()"], &[], false), &files, &[]);
-    let gaps = out.gaps(&files);
-    let site = gaps.iter().find(|(_, site)| site.starts_with("finally:"));
-    assert!(site.is_some(), "{gaps:?}");
+    // What is written through one name is not seen through the other.
+    let second_name = "a = b = {}\na['k'] = src()\nsink(b['k'])\n";
+    for (code, start) in [(deep, "finally:"), (second_name, "a = b = {}")] {
+        let files = [("a.py", code)];
+        let out = scan(&taint_rule("python", &["src()"], &[], false), &files, &[]);
+        assert_eq!(out.findings(), BTreeSet::new(), "{code}");
+        let gaps = out.gaps(&files);
+        let is_reported = gaps.iter().any(|(_, site)| site.starts_with(start));
+        assert!(is_reported, "{gaps:?}\n{code}");
+    }
 }
 
 #[test]
