@@ -1,6 +1,7 @@
 use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
+use crate::ignore_files::IgnoreRules;
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -93,6 +94,8 @@ pub(crate) struct TargetFile {
 pub(crate) struct DiscoveryOutput {
     pub(crate) targets: Vec<TargetFile>,
     pub(crate) skipped_paths: Vec<String>,
+    /// With the reason. What such a file would leave out is scanned.
+    pub(crate) unused_ignore_files: BTreeSet<String>,
     pub(crate) probe_root: PathBuf,
     header_base_dir: Option<PathBuf>,
 }
@@ -973,6 +976,7 @@ pub fn run_scan_with_cfg_threshold(
                 DiscoveryOutput {
                     targets: Vec::new(),
                     skipped_paths: Vec::new(),
+                    unused_ignore_files: BTreeSet::new(),
                     probe_root: PathBuf::from("."),
                     header_base_dir: None,
                 },
@@ -988,6 +992,7 @@ pub fn run_scan_with_cfg_threshold(
         eprintln!("cancelled: scan interrupted by signal");
         return ExitCode::from(130);
     }
+    warn_of_unused_ignore_files(&discovery.unused_ignore_files);
     if discovery.targets.is_empty() && !discovery_timed_out {
         eprintln!(
             "warning: no file was scanned: none fits the paths, the filters and the languages of the rules"
@@ -2142,6 +2147,12 @@ pub(crate) fn discover_targets(
     walk_roots(resolve_roots(roots, opts.cancel)?, active_langs, opts)
 }
 
+pub(crate) fn warn_of_unused_ignore_files(files: &BTreeSet<String>) {
+    for file in files {
+        eprintln!("warning: ignore file not used, so more files may be scanned: {file}");
+    }
+}
+
 fn resolve_roots(roots: &[PathBuf], cancel: &AtomicBool) -> Result<ResolvedRoots, DiscoveryError> {
     // Validate & canonicalize all roots up front to compute a collision-free common ancestor for multi-root scans.
     let mut resolved_roots: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(roots.len());
@@ -2228,6 +2239,7 @@ fn walk_roots(
     };
 
     let single_mode = resolved_roots.len() == 1;
+    let mut unused_ignore_files = BTreeSet::new();
 
     let check_may_go_on = || {
         if cancel.load(Ordering::Relaxed) {
@@ -2253,33 +2265,40 @@ fn walk_roots(
         }
 
         let mut builder = WalkBuilder::new(root);
-        builder
-            .standard_filters(false)
-            .hidden(false)
-            .ignore(false)
-            .parents(true)
-            .add_custom_ignore_filename(".octoscannerignore")
-            .git_ignore(!no_gitignore)
-            .git_global(!no_gitignore)
-            .git_exclude(!no_gitignore)
-            .require_git(false);
+        builder.standard_filters(false);
 
+        let ignore_rules = Arc::new(Mutex::new(IgnoreRules::new(canon_root, no_gitignore)));
+        let ignore_rules_cb = Arc::clone(&ignore_rules);
+        let canon_root = canon_root.clone();
         let root_clone = root.clone();
         let skipped_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let skipped_dirs_cb = Arc::clone(&skipped_dirs);
         builder.filter_entry(move |entry| {
             let path = entry.path();
-            if path == root_clone {
+            let Ok(below_root) = path.strip_prefix(&root_clone) else {
+                return true;
+            };
+            if below_root.as_os_str().is_empty() {
                 return true;
             }
-            if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && let Some(is_git) = classify_excluded_dir(path, include_tests)
-            {
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            let canon = canon_root.join(below_root);
+            let Ok(mut ignore_rules) = ignore_rules_cb.lock() else {
+                return true;
+            };
+            if ignore_rules.is_ignored(&canon, is_dir) {
+                return false;
+            }
+            if !is_dir {
+                return true;
+            }
+            if let Some(is_git) = classify_excluded_dir(path, include_tests) {
                 if !is_git && let Ok(mut guard) = skipped_dirs_cb.lock() {
                     guard.push(path.to_path_buf());
                 }
                 return false;
             }
+            ignore_rules.add_folder(&canon);
             true
         });
 
@@ -2312,6 +2331,9 @@ fn walk_roots(
             for dir in guard.iter() {
                 registry.record_skipped(dir, single_root);
             }
+        }
+        if let Ok(mut rules) = ignore_rules.lock() {
+            unused_ignore_files.extend(rules.take_unused());
         }
     }
 
@@ -2346,6 +2368,7 @@ fn walk_roots(
     Ok(DiscoveryOutput {
         targets,
         skipped_paths: registry.skipped.into_iter().collect(),
+        unused_ignore_files,
         probe_root,
         header_base_dir,
     })
