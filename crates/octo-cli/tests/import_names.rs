@@ -295,6 +295,12 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             &[],
         ),
         ("def g(f=f):\n    f(1)\nfrom a import f\n", &[]),
+        // Something may stand between the parameter and its default.
+        (
+            "from a import f\ndef g(f  # note\n      = f):\n    f(1)\n",
+            &[4],
+        ),
+        ("from a import f\ndef g(f \\\n      = f):\n    f(1)\n", &[4]),
         // A type says nothing about the value.
         ("from a import f\ndef g(f: f):\n    f(1)\n", &[]),
         ("from a import f\ndef g(*, f: f):\n    f(1)\n", &[]),

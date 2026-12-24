@@ -1047,3 +1047,16 @@ def run(x, call=show):
 def main():
     run(src())
     sink(src()) #~ report
+
+=== default-value-after-a-comment-or-a-backslash
+def show(x):
+    sink(x) #~ report
+def after_comment(x, call  # note
+                  = show):
+    call(x)
+def after_backslash(x, call \
+                    = show):
+    call(x)
+def main():
+    after_comment(src())
+    after_backslash(src())
