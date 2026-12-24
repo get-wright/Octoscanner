@@ -1946,6 +1946,86 @@ func counted() {
 }
 
 
+=== pointer-moved-through-another
+package m
+
+func byCase(isOn bool) {
+	x, y, z := "ok", "ok", "ok"
+	ch := make(chan *string, 1)
+	p, q := &x, &y
+	pp := &p
+	if isOn {
+		pp = &q
+	}
+	p, q = &x, &y
+	select {
+	case *pp = <-ch:
+	default:
+	}
+	*p = src()
+	sink(x) //~ report
+	sink(z)
+}
+
+func byCaseWithValue(isOn bool) {
+	x, y := "ok", "ok"
+	ch := make(chan *string, 1)
+	p, q := &x, &y
+	pp := &p
+	if isOn {
+		pp = &q
+	}
+	p, q = &x, &y
+	x = src()
+	select {
+	case *pp = <-ch:
+	default:
+	}
+	sink(*p) //~ report
+	sink(*q)
+}
+
+func inLoop() {
+	x, y, z := "ok", "ok", "ok"
+	p, q := &x, &y
+	pp := &p
+	p = &x
+	for range 2 {
+		*p = src()
+		*pp = q
+	}
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(z)
+}
+
+func atLabel() {
+	x, y, count := "ok", "ok", 0
+	p := &x
+	pp := &p
+	p = &x
+again:
+	*p = src()
+	if count++; count < 2 {
+		*pp = &y
+		goto again
+	}
+	sink(x) //~ report
+	sink(y) //~ report
+}
+
+func inLiteral() {
+	x, y, z := src(), "ok", "ok"
+	p := &x
+	pp := &p
+	p = &x
+	func() { *pp = &y }()
+	*p = "ok"
+	sink(x) //~ report
+	sink(z)
+}
+
+
 === pointer-with-goto
 package m
 

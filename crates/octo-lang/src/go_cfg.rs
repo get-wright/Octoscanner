@@ -842,9 +842,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.switch_to(bb);
         let nodes: Vec<_> = parts.iter().flat_map(|&id| subtree(self.ast, id)).collect();
         self.resolver.hidden = self.resolver.own_names(parts);
-        let mut moved = self.assigned_in(&nodes);
         let certain = self.pointers.certain();
-        moved.extend(certain.filter(|&pointer| self.may_move_unseen(pointer)));
+        let moved = certain.filter(|&pointer| self.may_move_unseen(pointer));
+        let moved = moved.collect();
         self.pointers = std::mem::take(&mut self.pointers).doubted_of(&moved);
         self.add_assigned_by(&nodes);
         self.resolver.hidden.clear();
@@ -854,9 +854,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn doubt_assigned_in(&mut self, id: AstNodeId) {
         let nodes = subtree(self.ast, id);
         self.resolver.hidden = self.resolver.own_names(&[id]);
-        for pointer in self.assigned_in(&nodes) {
-            self.doubt(pointer);
-        }
+        self.update_pointers();
         self.add_assigned_by(&nodes);
         self.resolver.hidden.clear();
     }
@@ -866,13 +864,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn may_move_unseen(&self, pointer: SymbolId) -> bool {
         let name = &self.resolver.symbols.symbol(pointer).name;
         self.addressed.contains(name.as_str()) || self.is_shared(VarBase::Local(pointer))
-    }
-
-    /// The variables that `nodes` assign by name.
-    fn assigned_in(&self, nodes: &[AstNodeId]) -> BTreeSet<SymbolId> {
-        let assignments = nodes.iter().filter_map(|&id| assignment(self.ast, id));
-        let targets = assignments.flat_map(|assignment| self.list_items(assignment.targets));
-        self.local_vars(&targets.collect::<Vec<_>>())
     }
 
     /// Follows that `nodes`, which come later, may have run already: the pointers that they assign
@@ -1890,9 +1881,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
     /// Follows that `pointer` may point to something else than it was known to.
     fn doubt(&mut self, pointer: SymbolId) {
-        if let Some(pointee) = self.pointers.get(pointer) {
+        if self.pointers.get(pointer).is_some() {
             self.update_pointer(pointer);
-            self.pointers.set_possible(pointer, [pointee.var].into());
+            self.pointers.set_possible(pointer, BTreeSet::new());
         }
         self.pointers.set_uncertain(pointer);
     }

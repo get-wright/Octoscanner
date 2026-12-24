@@ -107,11 +107,13 @@ impl Pointers {
         self.known.insert(pointer, pointee);
     }
 
-    /// Follows that `pointer` may point to `vars`, or to something else.
+    /// Follows that `pointer` may point to `vars`, to what it pointed to before, or to something
+    /// else.
     pub(crate) fn set_possible(&mut self, pointer: SymbolId, vars: BTreeSet<VarBase>) {
-        self.known.remove(&pointer);
+        let known = self.known.remove(&pointer).map(|pointee| pointee.var);
         self.set_uncertain(pointer);
-        self.possible.entry(pointer).or_default().extend(vars);
+        let possible = self.possible.entry(pointer).or_default();
+        possible.extend(vars.into_iter().chain(known));
     }
 
     /// What `var` is known to point to, what that points to, and so on.
@@ -133,8 +135,8 @@ impl Pointers {
     /// The same, but what `pointers` point to is not known for sure.
     pub(crate) fn doubted_of(mut self, pointers: &BTreeSet<SymbolId>) -> Self {
         for &pointer in pointers {
-            if let Some(pointee) = self.get(pointer) {
-                self.set_possible(pointer, [pointee.var].into());
+            if self.known.contains_key(&pointer) {
+                self.set_possible(pointer, BTreeSet::new());
             }
             self.set_uncertain(pointer);
         }
