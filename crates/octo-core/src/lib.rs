@@ -6,6 +6,7 @@ pub mod ast;
 pub mod completeness;
 pub mod ids;
 pub mod ir;
+pub mod limits;
 pub mod pattern;
 pub mod program;
 pub mod report;

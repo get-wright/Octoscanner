@@ -1,0 +1,21 @@
+//! Default resource limits, shared by the command line, the watch engine and the crates that
+//! enforce them.
+
+/// Source file size in bytes above which a file is skipped.
+pub const MAX_FILE_BYTES: u64 = 2_097_152;
+/// AST nesting depth allowed during lowering.
+pub const MAX_SYNTAX_DEPTH: u32 = 256;
+/// Lowered AST nodes allowed per file.
+pub const MAX_SYNTAX_NODES: u32 = 250_000;
+/// Matcher backtracking states allowed per `(file, rule)`.
+pub const MAX_MATCH_STATES: u64 = 200_000;
+/// Times any basic block may be processed during the CFG fixpoint.
+pub const MAX_CFG_ITERS: u32 = 100;
+/// Fixed-point rounds for cyclic or mutually recursive SCCs.
+pub const MAX_SCC_ROUNDS: u32 = 16;
+/// Recursive field and container taint shape depth.
+pub const MAX_SHAPE_DEPTH: u32 = 8;
+/// Targets joined at a polymorphic call site.
+pub const MAX_POLYMORPHIC_TARGETS: u32 = 32;
+/// Trace steps retained per taint origin.
+pub const MAX_TRACE_HOPS: u32 = 32;

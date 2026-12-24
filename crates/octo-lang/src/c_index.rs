@@ -1065,7 +1065,7 @@ fn extract_decl_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
 /// Configuration options controlling C project indexing and build-metadata diagnostics.
 #[derive(Clone, Debug)]
 pub struct CIndexConfig {
-    /// Maximum targets retained on a `PolymorphicMayTaint` call site (default `32`).
+    /// Maximum targets retained on a `PolymorphicMayTaint` call site.
     pub max_polymorphic_targets: u32,
     /// True when `compile_commands.json` / `compile_flags.txt` or CLI `-I`/`-D` were supplied.
     pub has_build_metadata_or_overrides: bool,
@@ -1079,7 +1079,7 @@ pub struct CIndexConfig {
 impl Default for CIndexConfig {
     fn default() -> Self {
         Self {
-            max_polymorphic_targets: 32,
+            max_polymorphic_targets: octo_core::limits::MAX_POLYMORPHIC_TARGETS,
             has_build_metadata_or_overrides: false,
             probe_build_metadata: true,
             probed_missing_paths: BTreeSet::new(),

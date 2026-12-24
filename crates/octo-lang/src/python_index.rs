@@ -21,7 +21,7 @@ use std::path::PathBuf;
 pub struct PythonIndexConfig {
     /// Explicit Python import roots (normalized forward-slash paths relative to scan root).
     pub explicit_roots: Vec<String>,
-    /// Maximum targets retained on a `PolymorphicMayTaint` call site (default `32`).
+    /// Maximum targets retained on a `PolymorphicMayTaint` call site.
     pub max_polymorphic_targets: u32,
 }
 
@@ -29,7 +29,7 @@ impl Default for PythonIndexConfig {
     fn default() -> Self {
         Self {
             explicit_roots: Vec::new(),
-            max_polymorphic_targets: 32,
+            max_polymorphic_targets: octo_core::limits::MAX_POLYMORPHIC_TARGETS,
         }
     }
 }
