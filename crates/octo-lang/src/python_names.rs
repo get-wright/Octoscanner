@@ -793,12 +793,19 @@ impl<'a> Resolver<'a> {
         None
     }
 
-    /// Whether the name that `binding` binds may be that import already.
-    fn may_be_already(&mut self, binding: &Binding<'a>) -> bool {
-        let Some(Change::Name(at, import)) = self.change(binding) else {
+    /// Whether the name that `binding` binds may be that import already, perhaps in another
+    /// spelling: `from a import b` and `import a.b as b`.
+    fn may_be_already(&self, binding: &Binding<'a>) -> bool {
+        let Binding::Import(name, import) = binding else {
             return false;
         };
-        self.scope().now.get(at).named & import.named & !LAST != 0
+        let Some(&at) = self.index.get(&**name) else {
+            return false;
+        };
+        let now = self.scopes[self.scopes.len() - 1].now.get(at);
+        let text = |import| name_alone(import).map(|name| name.text);
+        let known = self.meaning(at, now).imports;
+        known.iter().any(|known| text(known) == text(import))
     }
 
     /// Binds names in order.
@@ -982,26 +989,17 @@ impl<'a> Resolver<'a> {
 
     /// What the names in `target` are now, for those that `values` may give back: after
     /// `f = wrap(f)` or `f = f or g`, `f` may still be what it was.
-    fn kept(&mut self, target: AstNodeId, values: &[AstNodeId]) -> Vec<(usize, Values)> {
+    fn kept(&self, target: AstNodeId, values: &[AstNodeId]) -> Vec<(usize, Values)> {
         let mut names = Vec::new();
         self.targets(Some(target), &mut names);
-        names.retain(|binding| {
-            binding
-                .name()
-                .is_some_and(|name| self.index.contains_key(name))
-        });
-        if names.is_empty() {
-            return Vec::new();
-        }
         let mut given = FxHashSet::default();
         for &value in values {
             self.given_back(value, &mut given);
         }
         let names = names.iter().filter_map(Binding::name);
         let kept = names.filter(|name| given.contains(name));
-        let kept = kept.map(|name| self.index[name]);
-        let now = &self.scopes[self.scopes.len() - 1].now;
-        kept.map(|at| (at, now.get(at))).collect()
+        let kept = kept.filter_map(|name| self.index.get(name).copied());
+        kept.map(|at| (at, self.lookup(at))).collect()
     }
 
     /// The names that `value` may be. A call may give back what it gets.

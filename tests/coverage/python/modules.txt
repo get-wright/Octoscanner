@@ -964,3 +964,18 @@ def main():
 --- m.py
 def show(x):
     sink(x) #~ report
+
+=== import-again-in-another-spelling
+--- a.py
+def main():
+    q = None
+    try:
+        from p import q
+    except ImportError:
+        pass
+    q.text = src()
+    import p.q as q
+    sink(q.text) #~ report
+--- p/__init__.py
+--- p/q.py
+text = "ok"
