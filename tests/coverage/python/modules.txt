@@ -1,0 +1,563 @@
+Imports, module variables and class attributes.
+
+=== import-inside-function
+--- a.py
+def main():
+    from b import f
+    f(src())
+    import b
+    b.f(src())
+--- b.py
+def f(x):
+    sink(x) #~ report
+
+=== relative-imports
+--- a.py
+from p.m import g
+def main():
+    g(src())
+--- p/__init__.py
+--- p/m.py
+from .n import f
+from . import n
+from . import n as nn
+def g(x):
+    f(x)
+    n.f2(x)
+    nn.f3(x)
+--- p/n.py
+def f(x):
+    sink(x) #~ report
+def f2(x):
+    sink(x) #~ report
+def f3(x):
+    sink(x) #~ report
+
+=== star-import
+--- a.py
+from b import *
+def main():
+    f(src())
+--- b.py
+def f(x):
+    sink(x) #~ report
+
+=== star-import-re-exported
+--- a.py
+from p import f, g
+import p
+def main():
+    f(src())
+    g(src())
+    p.h(src())
+--- p/__init__.py
+from .m import *
+from .m import g
+from .q import h as h
+--- p/m.py
+def f(x):
+    sink(x) #~ report
+def g(x):
+    sink(x) #~ report
+--- p/q.py
+def h(x):
+    sink(x) #~ report
+
+=== import-with-fallback
+--- a.py
+try:
+    from fast import f
+except ImportError:
+    from b import f
+def main():
+    f(src())
+--- b.py
+def f(x):
+    sink(x) #~ report
+
+=== import-from-two-modules
+--- a.py
+try:
+    from real import f
+except ImportError:
+    from stub import f
+def main():
+    f(src())
+--- real.py
+def f(x):
+    sink(x) #~ report, gap no-issue: a name defined or imported in two branches
+--- stub.py
+def f(x):
+    pass
+
+=== import-for-type-checking
+--- a.py
+from __future__ import annotations
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from b import Repo
+def go(r: Repo, x):
+    r.q(x)
+def main():
+    from b import Repo
+    go(Repo(), src())
+--- b.py
+class Repo:
+    def q(self, x):
+        sink(x) #~ report
+
+=== namespace-package
+--- a.py
+from ns.b import f
+import ns.b
+def main():
+    f(src())
+    ns.b.g(src())
+--- ns/b.py
+def f(x):
+    sink(x) #~ report
+def g(x):
+    sink(x) #~ report
+
+=== src-layout
+--- a.py
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+from pk.b import f
+def main():
+    f(src())
+--- src/pk/__init__.py
+--- src/pk/b.py
+def f(x):
+    sink(x) #~ report
+
+=== import-alias
+--- a.py
+import p.m as pm
+def main():
+    pm.f(src())
+--- p/__init__.py
+--- p/m.py
+def f(x):
+    sink(x) #~ report
+
+=== imported-class
+--- a.py
+from b import Repo
+def main():
+    Repo(src()).run()
+    r = Repo(src())
+    sink(r.x) #~ report
+--- b.py
+class Repo:
+    def __init__(self, x):
+        self.x = x
+    def run(self):
+        sink(self.x) #~ report
+
+=== imported-base-class
+--- a.py
+from b import Base
+class A(Base):
+    def go(self):
+        self.q(src())
+        sink(self.get()) #~ report
+def main():
+    A().go()
+--- b.py
+class Base:
+    def q(self, x):
+        sink(x) #~ report
+    def get(self):
+        return src()
+
+=== package-attribute
+--- a.py
+import p
+def main():
+    p.m.f(src())
+--- p/__init__.py
+from . import m
+--- p/m.py
+def f(x):
+    sink(x) #~ report
+
+=== import-cycle
+--- a.py
+import b
+def back(x):
+    sink(x) #~ report
+def main():
+    b.f(src())
+--- b.py
+def f(x):
+    import a
+    a.back(x)
+
+=== imported-classmethod
+--- a.py
+from b import A
+def main():
+    A.c(src())
+    sink(A.r("ok", k=src())) #~ report
+--- b.py
+class A:
+    @classmethod
+    def c(cls, x):
+        sink(x) #~ report, gap #25
+    @classmethod
+    def r(cls, a, k=None):
+        return k
+
+=== imported-object
+--- a.py
+from b import repo
+import b
+def main():
+    repo.q(src())
+    b.repo.q2(src())
+--- b.py
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+    def q2(self, x):
+        sink(x) #~ report, gap #36
+repo = Repo()
+
+=== imported-factory
+--- a.py
+from b import get
+def main():
+    get().q(src())
+--- b.py
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def get():
+    return Repo()
+
+=== imported-service-with-repository
+--- a.py
+from services import make_service
+def main():
+    s = make_service()
+    s.handle(src())
+--- services.py
+from repo import Repo
+class Service:
+    def __init__(self, repo):
+        self.repo = repo
+    def handle(self, x):
+        self.repo.find(x)
+def make_service():
+    return Service(Repo())
+--- repo.py
+class Repo:
+    def find(self, x):
+        sink(x) #~ report, gap #36
+
+=== local-hides-imported-module
+--- a.py
+import db
+class C:
+    def q(self, x):
+        sink(x) #~ report, gap #24
+def main():
+    db = C()
+    db.q(src())
+--- db.py
+def q(x):
+    pass
+
+=== module-level-calls
+def f(x):
+    sink(x) #~ report
+def main():
+    pass
+if True:
+    f(src())
+for i in [1]:
+    f(src())
+try:
+    f(src())
+except Exception:
+    pass
+with open("/dev/null"):
+    f(src())
+
+=== class-body-calls
+def f(x):
+    sink(x) #~ report, gap no-issue: calls in class bodies and decorator arguments
+class A:
+    f(src())
+    y = src()
+    f(y)
+def main():
+    pass
+
+=== module-object
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+repo = Repo()
+def main():
+    repo.q(src())
+
+=== start-up-value-read-in-function
+KEY = src()
+def f():
+    sink(KEY) #~ report, gap #47
+def main():
+    f()
+
+=== start-up-value-imported-by-name
+--- a.py
+from b import KEY
+def main():
+    sink(KEY) #~ report, gap #47
+--- b.py
+KEY = src()
+
+=== start-up-value-imported-by-module
+--- a.py
+import b
+def main():
+    sink(b.KEY) #~ report, gap #47
+--- b.py
+KEY = src()
+
+=== start-up-value-derived
+--- a.py
+import b
+def main():
+    sink(b.URL) #~ report, gap #47
+    sink(b.OTHER)
+--- b.py
+KEY = src()
+URL = "https://x/" + KEY
+OTHER = "y"
+
+=== start-up-value-in-class
+class A:
+    x = src()
+    def go(self):
+        sink(self.x) #~ report, gap #47
+def main():
+    sink(A.x) #~ report, gap #47
+    sink(A().x) #~ report, gap #47
+    A().go()
+
+=== start-up-value-replaced-is-clean
+KEY = src()
+KEY = "x"
+def main():
+    sink(KEY)
+
+=== start-up-value-hidden-by-local
+KEY = src()
+def f():
+    KEY = "x"
+    sink(KEY)
+def main():
+    f()
+
+=== start-up-value-of-another-module
+--- a.py
+import b
+KEY = "x"
+def main():
+    sink(KEY)
+--- b.py
+KEY = src()
+
+=== global-set-by-function
+g = None
+def st():
+    global g
+    g = src()
+def use():
+    sink(g) #~ report, gap #48
+def main():
+    st(); use()
+
+=== global-set-by-setter
+g = None
+def st(v):
+    global g
+    g = v
+def use():
+    sink(g) #~ report, gap #48
+def main():
+    st(src()); use()
+
+=== global-read-by-getter
+g = None
+def st():
+    global g
+    g = src()
+def get():
+    return g
+def main():
+    st()
+    sink(get()) #~ report, gap #48
+
+=== global-dict-filled
+C = {}
+def st():
+    C["a"] = src()
+def use():
+    sink(C["a"]) #~ report, gap #48
+def main():
+    st(); use()
+
+=== global-list-filled
+C = []
+def st():
+    C.append(src())
+def use():
+    sink(C[0]) #~ report, gap #48
+def main():
+    st(); use()
+
+=== global-object-field
+class S: pass
+cfg = S()
+def st():
+    cfg.path = src()
+    cfg.name = "x"
+def main():
+    st()
+    sink(cfg.path) #~ report, gap #48
+    sink(cfg.name)
+
+=== class-attribute-set-by-function
+class C:
+    k = None
+def st():
+    C.k = src()
+def main():
+    st()
+    sink(C.k) #~ report, gap #48
+
+=== global-of-another-module-set
+--- a.py
+import b
+def main():
+    b.g = src()
+    b.use()
+--- b.py
+g = None
+def use():
+    sink(g) #~ report, gap #48
+
+=== global-overwritten-in-reader-is-clean
+g = None
+def st():
+    global g
+    g = src()
+def use():
+    global g
+    g = "x"
+    sink(g)
+def main():
+    st(); use()
+
+=== global-cleared-elsewhere-is-clean
+g = None
+def st():
+    global g
+    g = src()
+def cl():
+    global g
+    g = "x"
+def use():
+    sink(g)
+def main():
+    st(); cl(); use()
+
+=== global-dict-other-key-is-clean
+C = {}
+def st():
+    C["a"] = src()
+    C["b"] = "x"
+def main():
+    st()
+    sink(C["b"])
+
+=== global-in-one-function
+G = ""
+def main():
+    global G
+    G = src()
+    sink(G) #~ report
+
+=== mutable-default-argument
+def f(x, acc=[]):
+    acc.append(x)
+    return acc
+def main():
+    f(src())
+    sink(f("a")[0]) #~ report, gap no-issue: a default value that keeps changes
+
+=== function-attribute
+def f(x):
+    f.last = x
+def main():
+    f(src())
+    sink(f.last) #~ report, gap no-issue: attributes of functions
+
+=== second-name-for-object
+class S: pass
+def main():
+    s = S(); t = s
+    t.a = src()
+    sink(s.a) #~ report, gap not-planned: a second name for the same data
+
+=== second-name-for-field
+class S:
+    def __init__(self): self.d = {}
+    def fill(self):
+        d = self.d
+        d["a"] = src()
+def main():
+    s = S(); s.fill()
+    sink(s.d["a"]) #~ report, gap not-planned: a second name for the same data
+
+=== second-name-rebound-is-clean
+class S: pass
+def main():
+    s = S(); s.a = "x"; t = s
+    t = S()
+    t.a = src()
+    sink(s.a)
+
+=== second-name-for-string-is-clean
+def main():
+    s = "x"; t = s
+    t = src()
+    sink(s)
+
+=== methods-called-together
+class C:
+    def st(self): self.q = src()
+    def use(self): sink(self.q) #~ report
+def main():
+    c = C(); c.st(); c.use()
+
+=== methods-called-by-two-functions
+class C:
+    def st(self): self.q = src()
+    def use(self): sink(self.q) #~ report, gap no-issue: the class of a parameter without annotation
+def one(c): c.st()
+def two(c): c.use()
+def main():
+    c = C(); one(c); two(c)
+
+=== methods-on-other-object-is-clean
+class C:
+    q = "x"
+    def st(self): self.q = src()
+    def use(self): sink(self.q)
+def main():
+    a = C(); b = C()
+    a.st(); b.use()

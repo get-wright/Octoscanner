@@ -1,0 +1,258 @@
+Global variables and second names for the same data.
+
+=== global-in-one-function
+char *g;
+int main() {
+    g = src();
+    sink(g); //~ report
+}
+
+=== global-set-in-main
+static char *key;
+static void run(void) { sink(key); } //~ report, gap #48
+int main() {
+    key = src();
+    run();
+}
+
+=== global-set-by-function
+static char *g;
+static char *h = "x";
+void set(void) { g = src(); }
+void use(void) {
+    sink(g); //~ report, gap #48
+    sink(h);
+}
+int main() {
+    set();
+    use();
+}
+
+=== global-set-by-setter
+static char *g;
+void set(char *p) { g = p; }
+void use(void) { sink(g); } //~ report, gap #48
+int main() {
+    set(src());
+    use();
+}
+
+=== global-read-by-getter
+static char *g;
+void set(void) { g = src(); }
+char *get(void) { return g; }
+int main() {
+    set();
+    sink(get()); //~ report, gap #48
+}
+
+=== global-of-another-file
+--- a.c
+extern char *g;
+void set(void);
+int main() {
+    set();
+    sink(g); //~ report, gap #48
+}
+--- b.c
+char *g;
+void set(void) { g = src(); }
+
+=== global-pointer-to-struct
+struct Cfg { char *path; char *name; };
+static struct Cfg *cfg;
+void load(void) {
+    cfg = malloc(sizeof *cfg);
+    cfg->path = src();
+    cfg->name = "x";
+}
+int main() {
+    load();
+    sink(cfg->path); //~ report, gap #48
+    sink(cfg->name);
+}
+
+=== global-passed-to-function
+struct S { char *a; };
+static struct S g;
+static void set(struct S *s) { s->a = src(); }
+int main() {
+    set(&g);
+    sink(g.a); //~ report
+}
+
+=== static-local
+char *cache(int set) {
+    static char *c;
+    if (set) c = src();
+    return c;
+}
+int main() {
+    cache(1);
+    sink(cache(0)); //~ report
+}
+
+=== global-of-same-name-is-apart
+--- a.c
+static char *g = "a";
+void other(void);
+int main() {
+    other();
+    sink(g);
+}
+--- b.c
+static char *g;
+void other(void) { g = src(); }
+
+=== global-hidden-by-local-is-clean
+static char *g;
+void set(void) { g = src(); }
+void use(void) {
+    char *g = "x";
+    sink(g);
+}
+int main() {
+    set();
+    use();
+}
+
+=== global-overwritten-in-reader-is-clean
+static char *g;
+void set(void) { g = src(); }
+void use(void) {
+    g = "x";
+    sink(g);
+}
+int main() {
+    set();
+    use();
+}
+
+=== global-cleared-elsewhere-is-clean
+static char *g;
+void set(void) { g = src(); }
+void clear(void) { g = "x"; }
+void use(void) { sink(g); }
+int main() {
+    set();
+    clear();
+    use();
+}
+
+=== global-read-before-write-is-clean
+static char *g = "x";
+void set(void) { g = src(); }
+void use(void) { sink(g); }
+int main() {
+    use();
+    set();
+}
+
+=== global-scratch-buffer-reused-is-clean
+static char tmp[64];
+void a(void) { strcpy(tmp, src()); }
+void b(void) {
+    strcpy(tmp, "x");
+    sink(tmp);
+}
+int main() {
+    a();
+    b();
+}
+
+=== second-name-for-context
+struct S { char *a; char *b; };
+void fill(void *ctx) {
+    struct S *s = ctx;
+    s->a = src();
+    s->b = "x";
+}
+int main() {
+    struct S s;
+    fill(&s);
+    sink(s.a); //~ report, gap not-planned: a second name for the same data
+    sink(s.b);
+}
+
+=== second-name-for-pointer
+struct S { char *a; char *b; };
+int main() {
+    struct S s;
+    struct S *p = &s, *q = p;
+    q->a = src();
+    q->b = "x";
+    sink(p->a); //~ report, gap not-planned: a second name for the same data
+    sink(s.a); //~ report, gap not-planned: a second name for the same data
+    sink(s.b);
+}
+
+=== second-name-walks-list
+struct N { char *v; struct N *next; };
+void fill(struct N *n) {
+    for (struct N *p = n; p; p = p->next) p->v = src();
+}
+int main() {
+    struct N b = {"y", 0}, a = {"x", &b};
+    fill(&a);
+    sink(a.v); //~ report, gap not-planned: a second name for the same data
+    sink(b.v); //~ report, gap not-planned: a second name for the same data
+}
+
+=== second-name-read-only
+struct S { char *a; };
+void use(void *ctx) {
+    struct S *s = ctx;
+    sink(s->a); //~ report
+}
+int main() {
+    struct S s;
+    s.a = src();
+    use(&s);
+}
+
+=== second-name-rebound-is-clean
+struct S { char *a; };
+int main() {
+    struct S s = {"x"}, t = {"y"};
+    struct S *p = &s;
+    p = &t;
+    p->a = src();
+    sink(s.a);
+    sink(t.a); //~ report, gap not-planned: a second name for the same data
+}
+
+=== second-name-of-parameter-rebound-is-clean
+struct S { char *a; struct S *n; };
+void fill(struct S *o) {
+    struct S *s = o;
+    s = malloc(sizeof *s);
+    s->a = src();
+}
+int main() {
+    struct S s = {"x", 0};
+    fill(&s);
+    sink(s.a);
+}
+
+=== second-name-cleans
+struct S { char *a; };
+int main() {
+    struct S s;
+    struct S *p = &s;
+    s.a = src();
+    p->a = "x";
+    sink(s.a); //~ clean, gap not-planned: a second name for the same data
+}
+
+=== object-passed-between-functions
+struct C { char *q; };
+struct C *mk(void) {
+    struct C *c = malloc(8);
+    c->q = src();
+    return c;
+}
+void use(struct C *c) { sink(c->q); } //~ report
+int main() {
+    struct C *c = mk();
+    use(c);
+}

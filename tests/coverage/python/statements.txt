@@ -1,0 +1,371 @@
+Assignments, expressions and control flow inside one function.
+
+=== unpack-pairs
+def main():
+    a, b = src(), "ok"
+    sink(a) #~ report
+    sink(b) #~ clean, gap not-planned: elements of a list or tuple are not told apart
+    (c, d), e = ("k", src()), 1
+    sink(d) #~ report
+    sink(c) #~ clean, gap not-planned: elements of a list or tuple are not told apart
+
+=== unpack-with-star
+def main():
+    a, *b = ["ok", src(), src()]
+    sink(b[0]) #~ report, gap #24
+    *c, d = [src(), "ok"]
+    sink(c[0]) #~ report, gap #24
+
+=== unpack-returned-tuple
+def f():
+    return "ok", src()
+def main():
+    a, b = f()
+    sink(b) #~ report
+    sink(a) #~ clean, gap not-planned: elements of a list or tuple are not told apart
+    sink(f()[1]) #~ report
+
+=== unpack-nested-in-for
+def main():
+    for (a, b), c in [((src(), 1), 2)]:
+        sink(a) #~ report
+    for i, (k, v) in enumerate({"a": src()}.items()):
+        sink(v) #~ report
+
+=== unpack-star-in-for
+def main():
+    for a, *b in [("x", src())]:
+        sink(b[0]) #~ report, gap #24
+    first, *_ = [src(), 1]
+    sink(first) #~ report
+    *_, last = [1, src()]
+    sink(last) #~ report
+
+=== chained-assignment
+def main():
+    a = b = c = src()
+    sink(a) #~ report
+    sink(b) #~ report, gap #24
+    sink(c) #~ report, gap #24
+
+=== annotated-variable
+def main():
+    x: str = src()
+    sink(x) #~ report
+
+=== augmented-assignment
+class O: pass
+def main():
+    o = O()
+    o.q = "a"
+    o.q += src()
+    sink(o.q) #~ report
+    d = {"q": ""}
+    d["q"] += src()
+    sink(d["q"]) #~ report
+
+=== reassigned-clean
+def main():
+    x = src()
+    x = "ok"
+    sink(x)
+    y = src()
+    del y
+
+=== string-building
+def main():
+    s = src()
+    sink(f"a{s}") #~ report
+    sink("a%s" % s) #~ report
+    sink("a%s%s" % (s, 1)) #~ report
+    sink("a%(k)s" % {"k": s}) #~ report
+    sink("{}".format(s)) #~ report
+    sink("{k}".format(k=s)) #~ report
+    sink("{k}".format(**{"k": s})) #~ report
+    sink("{k}".format_map({"k": s})) #~ report
+    sink(",".join([s, "a"])) #~ report
+    sink(s.join(["a", "b"])) #~ report
+    sink(s[::-1][::-1]) #~ report
+    sink(s.strip().lower().replace("x", "y")) #~ report
+    sink("abc".replace("b", s)) #~ report
+    sink(s.split(",")[0]) #~ report
+    a, _, c = s.partition("=")
+    sink(a) #~ report
+    sink(s.encode().decode()) #~ report
+    sink(s * 2) #~ report
+    sink(f"{s!r:>10}") #~ report
+    sink(b"%s" % s.encode()) #~ report
+    sink("a" "b" + s) #~ report
+    sink(str(s)) #~ report
+    sink(bytes(s, "utf8")) #~ report
+    s += "x"
+    sink(s) #~ report
+    t = "q"
+    t += s
+    sink(t) #~ report
+
+=== string-methods
+def main():
+    s = src()
+    for l in s.splitlines():
+        sink(l) #~ report
+    sink(s.rsplit("/", 1)[-1]) #~ report
+    sink(s.translate({})) #~ report
+    sink(s.zfill(10)) #~ report
+
+=== conditional-expression
+def main():
+    s = src()
+    x = s if s else "a"
+    sink(x) #~ report
+    y = s or "a"
+    sink(y) #~ report
+    z = s and s
+    sink(z) #~ report
+    sink("a" if not s else s) #~ report
+
+=== walrus
+def main():
+    if (x := src()):
+        sink(x) #~ report
+    while (y := src()):
+        sink(y) #~ report
+        break
+    sink((z := src())) #~ report
+    sink(z) #~ report
+
+=== walrus-in-comprehension
+def main():
+    r = [y for x in [src()] if (y := x)]
+    sink(r[0]) #~ report
+    sink(y) #~ report, gap no-issue: a name bound inside a comprehension
+
+=== list-comprehension
+def main():
+    xs = [src()]
+    a = [x for x in xs]
+    sink(a[0]) #~ report
+    b = [x + "a" for x in xs if x]
+    sink(b) #~ report
+    sink([y for x in [xs] for y in x][0]) #~ report
+
+=== sink-inside-comprehension
+def main():
+    xs = [src()]
+    [sink(x) for x in xs] #~ report
+    r = [sink(x) for x in xs] #~ report
+
+=== dict-and-set-comprehension
+def main():
+    d = {k: src() for k in "ab"}
+    sink(d["a"]) #~ report
+    e = {src(): 1}
+    for k in e:
+        sink(k) #~ report
+    f = {v: k for k, v in d.items()}
+    sink(list(f)[0]) #~ report
+    s = {src() for _ in range(2)}
+    sink(s.pop()) #~ report
+
+=== join-over-generator-expression
+def main():
+    s = src()
+    sink(",".join(f"{x}" for x in [s])) #~ report
+    sink(",".join(str(x) for x in [s, "b"])) #~ report
+
+=== loop-carried
+def main():
+    x = "ok"
+    for i in range(3):
+        sink(x) #~ report
+        x = src()
+    while True:
+        y = src()
+        break
+    sink(y) #~ report
+    for i in range(2):
+        z = src()
+    else:
+        sink(z) #~ report
+
+=== loop-variable-after-loop
+def main():
+    for v in [src()]:
+        pass
+    sink(v) #~ report
+
+=== early-return
+def main():
+    s = src()
+    if not s:
+        return
+    if len(s) > 100:
+        raise ValueError
+    sink(s) #~ report
+
+=== sink-in-conditions
+def main():
+    s = src()
+    if sink(s) is None and s: #~ report
+        pass
+    assert sink(s) is None #~ report
+    while sink(s): #~ report
+        pass
+    return sink(s) #~ report
+
+=== sink-in-nested-expressions
+def main():
+    s = src()
+    d = {None: 1}
+    x = d[sink(s)] #~ report
+    y = [sink(s)] #~ report
+    z = {1: sink(s)} #~ report
+    (sink(s)) #~ report
+    lambda: 0
+    print(sink(s), end="", file=open("/dev/null", "w")) #~ report
+
+=== several-statements-on-a-line
+def main():
+    x = src(); sink(x) #~ report
+    if x: sink(x) #~ report
+
+=== try-value-after
+def main():
+    try:
+        x = src()
+    except ValueError:
+        x = "a"
+    finally:
+        y = 1
+    sink(x) #~ report
+
+=== try-finally
+def main():
+    x = "ok"
+    try:
+        x = src()
+    finally:
+        sink(x) #~ report
+
+=== try-else
+def main():
+    try:
+        x = src()
+    except ValueError:
+        pass
+    else:
+        sink(x) #~ report
+
+=== try-value-overwritten-before-end
+def bad():
+    raise ValueError
+def main():
+    x = ""
+    try:
+        x = src()
+        bad()
+        x = "ok"
+    except ValueError:
+        sink(x) #~ report, gap #24
+
+=== try-then-raise
+def main():
+    p = ""
+    try:
+        p = src()
+        raise ValueError
+    except ValueError:
+        sink(p) #~ report
+
+=== try-return-then-finally
+def f():
+    p = ""
+    try:
+        p = src()
+        return p
+    except ValueError:
+        return ""
+    finally:
+        sink(p) #~ report, gap #24
+def main():
+    f()
+
+=== try-in-loop
+def main():
+    x = None
+    for i in range(1):
+        try:
+            x = src()
+            int(x)
+            x = 1
+        except ValueError:
+            pass
+    sink(x) #~ report, gap #24
+
+=== try-reassigned-from-itself
+def main():
+    v = src()
+    try:
+        v = int(v)
+    except ValueError:
+        sink(v) #~ report
+
+=== match-captures-value
+def main():
+    match src():
+        case x:
+            sink(x) #~ report, gap no-issue: values captured by `match`
+
+=== match-sequence
+def main():
+    match [src(), "b"]:
+        case [a, b]:
+            sink(a) #~ report, gap no-issue: values captured by `match`
+
+=== match-assigns-in-case
+def main():
+    s = src()
+    match "a":
+        case "a":
+            q = "x" + s
+        case _:
+            q = ""
+    sink(q) #~ report, gap no-issue: values captured by `match`
+
+=== match-returns-per-case
+def f(k, x):
+    match k:
+        case "a":
+            return x
+        case _:
+            return ""
+def main():
+    sink(f("a", src())) #~ report, gap no-issue: values captured by `match`
+
+=== match-body-uses-outer-value
+def main():
+    s = src()
+    match 3:
+        case 3:
+            sink(s) #~ report
+        case _:
+            pass
+
+=== exception-carries-value
+def main():
+    try:
+        raise ValueError(src())
+    except ValueError as e:
+        sink(str(e)) #~ report, gap no-issue: values carried by an exception
+        sink(e.args[0]) #~ report, gap no-issue: values carried by an exception
+
+=== exception-field
+class E(Exception):
+    def __init__(self, m):
+        super().__init__(m)
+        self.m = m
+def main():
+    try:
+        raise E(src())
+    except E as e:
+        sink(e.m) #~ report, gap no-issue: values carried by an exception

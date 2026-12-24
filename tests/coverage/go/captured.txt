@@ -1,0 +1,172 @@
+Variables that a function literal takes from the function around it.
+
+=== captured-and-called
+package m
+
+func f() {
+	x := src()
+	g := func() {
+		sink(x) //~ report, gap #19
+	}
+	g()
+}
+
+=== captured-and-called-in-place
+package m
+
+func f() {
+	x := src()
+	func() {
+		sink(x) //~ report, gap #19
+	}()
+}
+
+=== captured-in-go-statement
+package m
+
+func f() {
+	x := src()
+	go func() {
+		sink(x) //~ report, gap #19
+	}()
+}
+
+=== captured-in-defer-statement
+package m
+
+func f() {
+	x := src()
+	defer func() {
+		sink(x) //~ report, gap #19
+	}()
+}
+
+=== captured-by-literal-given-to-unknown-function
+package m
+
+import "sync"
+
+func f() {
+	x := src()
+	var once sync.Once
+	once.Do(func() {
+		sink(x) //~ report, gap #19
+	})
+}
+
+=== captured-by-literal-given-to-own-function
+package m
+
+func run(g func()) { g() }
+
+func f() {
+	x := src()
+	run(func() {
+		sink(x) //~ report, gap #19
+	})
+}
+
+=== captured-by-returned-literal
+package m
+
+func handler(x string) func() {
+	return func() {
+		sink(x) //~ report, gap #19
+	}
+}
+
+func f() { handler(src())() }
+
+=== captured-receiver
+package m
+
+type T struct{ v string }
+
+func (t *T) set() { t.v = src() }
+
+func f(t *T) {
+	t.set()
+	func() {
+		sink(t.v) //~ report, gap #19
+	}()
+}
+
+=== captured-two-levels-up
+package m
+
+func f() {
+	x := src()
+	func() {
+		func() {
+			sink(x) //~ report, gap #19
+		}()
+	}()
+}
+
+=== captured-variable-written-inside
+package m
+
+func f() {
+	var x string
+	func() {
+		x = src()
+	}()
+	sink(x) //~ report, gap #19
+}
+
+=== captured-variable-set-in-deferred-literal
+package m
+
+func f() {
+	x := "ok"
+	defer func() {
+		sink(x) //~ report, gap #19
+	}()
+	x = src()
+}
+
+=== captured-name-hidden-by-parameter-is-clean
+package m
+
+func f() {
+	x := src()
+	func(x string) {
+		sink(x)
+	}("ok")
+	_ = x
+}
+
+=== captured-name-hidden-by-local-is-clean
+package m
+
+func f() {
+	x := src()
+	func() {
+		x := "ok"
+		sink(x)
+	}()
+	_ = x
+}
+
+=== captured-cleaned-before-is-clean
+package m
+
+func f() {
+	x := src()
+	x = "ok"
+	func() {
+		sink(x)
+	}()
+}
+
+=== captured-other-variable-is-clean
+package m
+
+func f() {
+	x := src()
+	y := "ok"
+	func() {
+		sink(y)
+	}()
+	_ = x
+}
