@@ -839,3 +839,30 @@ fn a_python_class_body_runs_in_the_function_around_it() {
         check_python(body);
     }
 }
+
+#[test]
+fn an_inner_function_that_would_run_too_often_is_reported() {
+    // Each run moves the value on by one variable.
+    let program = |count: usize| {
+        let mut code = String::from("def f(run):\n");
+        for var in 0..=count {
+            code += &format!("    v{var} = \"\"\n");
+        }
+        code += "    def shift():\n";
+        for var in 0..=count {
+            code += &format!("        nonlocal v{var}\n");
+        }
+        for var in (0..count).rev() {
+            code += &format!("        v{} = v{var}\n", var + 1);
+        }
+        code + &format!("    run(shift)\n    v0 = src()\n    sink(v{count})")
+    };
+    let code = "LOCAL_FIXPOINT_BUDGET_EXCEEDED";
+    let few = check("python", &format!("{} # reached\n", program(10)));
+    assert_eq!(
+        few["completeness"]["summary"]["degradation"][code],
+        Value::Null
+    );
+    let many = check("python", &format!("{}\n", program(30)));
+    assert_eq!(many["completeness"]["summary"]["degradation"][code], 1);
+}

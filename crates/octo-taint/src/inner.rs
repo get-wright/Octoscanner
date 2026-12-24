@@ -4,6 +4,7 @@
 //! they are then. Until the function around it ends it may run again, after any instruction that
 //! changes one of them. Shared by the solver and the lost-taint pass.
 
+use crate::solver::TaintLimits;
 use octo_core::{
     CallSiteKey, CallTarget, CapturedVar, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
     ParamRef, ProgramModel, RvalKind, VarBase,
@@ -27,6 +28,18 @@ pub(crate) fn captures_of<'a>(
         Some(cfg) if model.func(target).file == model.func(caller).file => &cfg.nesting.captures,
         _ => &[],
     }
+}
+
+/// How [`InnerRuns::step`] ended.
+#[must_use]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Step {
+    /// Nothing changes any more.
+    Settled,
+    /// An inner function was applied [`MAX_RUNS`] times, and may still add taint.
+    GaveUp,
+    /// The scan has to stop.
+    Stopped,
 }
 
 struct Creation<'a> {
@@ -155,23 +168,27 @@ impl<'a> InnerRuns<'a> {
     }
 
     /// Runs `transfer` for `instr`, and again for every inner function that may see a change by
-    /// it. Returns `false` if it had to stop before nothing changed any more.
+    /// it.
     pub(crate) fn step<S: State>(
         &self,
         instr: &'a IlInstr,
         state: &mut S,
+        limits: &TaintLimits<'_>,
         mut transfer: impl FnMut(&'a IlInstr, &mut S),
-    ) -> bool {
+    ) -> Step {
+        if limits.should_stop() {
+            return Step::Stopped;
+        }
         if let IlInstrKind::Call(call) = &instr.kind
             && matches!(call.callee, CallTarget::Inner { .. })
             && call.dst.is_none()
         {
             // The call before it has already run this function with the values at the time.
-            return true;
+            return Step::Settled;
         }
         let Some(live) = self.after.get(&instr.id) else {
             transfer(instr, state);
-            return true;
+            return Step::Settled;
         };
         let watched: BTreeSet<VarBase> = live
             .iter()
@@ -196,7 +213,7 @@ impl<'a> InnerRuns<'a> {
             .collect();
         let mut runs: BTreeMap<usize, u32> = BTreeMap::new();
         let mut pending: VecDeque<usize> = VecDeque::new();
-        let mut settled = true;
+        let mut result = Step::Settled;
         loop {
             for &creation in live.iter() {
                 let captures = &self.creations[creation].captures;
@@ -206,13 +223,16 @@ impl<'a> InnerRuns<'a> {
                 }
             }
             let Some(next) = pending.pop_front() else {
-                return settled;
+                return result;
             };
+            if limits.should_stop() {
+                return Step::Stopped;
+            }
             changed.clear();
             let count = runs.entry(next).or_default();
             *count += 1;
             if *count > MAX_RUNS {
-                settled = false;
+                result = Step::GaveUp;
                 continue;
             }
             let creation = &self.creations[next];

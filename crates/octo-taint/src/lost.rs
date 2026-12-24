@@ -12,7 +12,7 @@ use crate::call::{
     Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
     filled_receiver,
 };
-use crate::inner::{InnerRuns, State, captures_of};
+use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use crate::solver::TaintLimits;
@@ -24,6 +24,7 @@ use octo_core::{
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::ops::ControlFlow;
 
 /// Where a value's taint can come from, relative to one function: bit 0 is a rule source, the
 /// rest of the lower half are declared parameters and the upper half captured variables. Those
@@ -325,6 +326,7 @@ impl<'a> LostTaintPass<'a> {
                     let mut function = Function {
                         model,
                         library_models: self.library_models,
+                        limits: &self.limits,
                         func: fid,
                         cfg,
                         cfgs,
@@ -334,7 +336,10 @@ impl<'a> LostTaintPass<'a> {
                         effects: Effects::default(),
                         facts: Facts::default(),
                     };
-                    function.run();
+                    if function.run().is_break() {
+                        self.stopped = Some(fid);
+                        return;
+                    }
                     let Function {
                         effects: found,
                         facts: fact,
@@ -547,6 +552,7 @@ pub fn callee_first_file_batches(
 struct Function<'a> {
     model: &'a ProgramModel,
     library_models: &'a LibraryModelCatalog,
+    limits: &'a TaintLimits<'a>,
     func: FuncId,
     cfg: &'a FunctionCfg,
     cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
@@ -558,7 +564,8 @@ struct Function<'a> {
 }
 
 impl Function<'_> {
-    fn run(&mut self) {
+    /// Breaks when the scan has to stop.
+    fn run(&mut self) -> ControlFlow<()> {
         let cfg = self.cfg;
         let mut entry = Env::default();
         for (param, symbol) in cfg.all_params() {
@@ -595,7 +602,14 @@ impl Function<'_> {
             };
             let block = &cfg.blocks[block_idx];
             for instr in &block.instrs {
-                runs.step(instr, &mut env, |instr, env| self.instr(instr, env));
+                let limits = self.limits;
+                match runs.step(instr, &mut env, limits, |instr, env| self.instr(instr, env)) {
+                    Step::Settled => {}
+                    Step::GaveUp => {
+                        self.unsupported(instr.origin.file, instr.origin.range, SOURCE);
+                    }
+                    Step::Stopped => return ControlFlow::Break(()),
+                }
             }
             match &block.terminator {
                 Terminator::Return(Some(value)) => self.effects.ret |= self.eval(value, &env),
@@ -630,6 +644,7 @@ impl Function<'_> {
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 
     fn gap(&mut self, file: FileId, span: ByteSpan, code: IncompleteCode, origins: Origins) {

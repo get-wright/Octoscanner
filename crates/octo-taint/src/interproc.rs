@@ -11,7 +11,7 @@ use crate::call::{
     Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
     filled_receiver, passed_lval,
 };
-use crate::inner::{InnerRuns, State, captures_of};
+use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
@@ -3346,6 +3346,7 @@ fn analyze_function_summary(
     let max_visits = limits.max_cfg_iters;
     let mut in_envs: Vec<Option<SymEnv>> = Vec::new();
     let mut cfg_budget_exceeded = false;
+    let mut runs_exceeded = false;
     let mut depth_exceeded = false;
     let mut trace_truncated = false;
     let mut poly_exceeded: Vec<(FileId, ByteSpan)> = Vec::new();
@@ -3385,6 +3386,7 @@ fn analyze_function_summary(
         max_trace_hops,
         max_poly,
         depth_exceeded: &mut depth_exceeded,
+        runs_exceeded: &mut runs_exceeded,
         trace_truncated: &mut trace_truncated,
         poly_exceeded: &mut poly_exceeded,
         written_through: &mut written_through,
@@ -3523,7 +3525,7 @@ fn analyze_function_summary(
     }
 
     let mut incomplete = Vec::new();
-    if cfg_budget_exceeded {
+    if cfg_budget_exceeded || runs_exceeded {
         incomplete.push(IncompleteSiteKey::new(
             cfg.origin.file,
             cfg.origin.range,
@@ -3767,6 +3769,8 @@ struct InterprocTransferCtx<'a> {
     max_trace_hops: usize,
     max_poly: usize,
     depth_exceeded: &'a mut bool,
+    /// Whether an inner function was applied too often ([`Step::GaveUp`]).
+    runs_exceeded: &'a mut bool,
     trace_truncated: &'a mut bool,
     poly_exceeded: &'a mut Vec<(FileId, ByteSpan)>,
     /// Variables whose whole value the caller observes when they are parameters.
@@ -4059,12 +4063,15 @@ impl<'a> InterprocTransferCtx<'a> {
     ) -> ControlFlow<()> {
         let block = self.cfg.block(bb_id);
         for instr in &block.instrs {
-            if limits.should_stop() {
-                return ControlFlow::Break(());
-            }
             let runs = self.inner_runs;
-            let settled = runs.step(instr, env, |instr, env| self.transfer_instr(instr, env));
-            *self.depth_exceeded |= !settled;
+            let step = runs.step(instr, env, limits, |instr, env| {
+                self.transfer_instr(instr, env);
+            });
+            match step {
+                Step::Settled => {}
+                Step::GaveUp => *self.runs_exceeded = true,
+                Step::Stopped => return ControlFlow::Break(()),
+            }
         }
         if limits.should_stop() {
             return ControlFlow::Break(());
