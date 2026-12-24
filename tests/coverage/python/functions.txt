@@ -900,3 +900,90 @@ def run(call=show):
     inner(src())
 def main():
     run()
+
+=== object-in-parameter-with-a-default-class
+class A:
+    def go(self, x):
+        sink(x) #~ report
+class B:
+    @staticmethod
+    def go(x):
+        return "ok"
+def run(x, flag, h=B):
+    if flag:
+        h = A()
+    h.go(x)
+def main():
+    run(src(), True)
+    run(src(), False)
+
+=== default-value-replaced-before-inner-function
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def by_capture(x, call=show):
+    call("ok")
+    call = quiet
+    def inner():
+        call(x)
+    inner()
+def by_default(x, call=show):
+    call = quiet
+    def inner(x, call=call):
+        call(x)
+    inner(x)
+def by_nonlocal(x, flag, call=show):
+    def inner():
+        nonlocal call
+        call = quiet
+        if flag:
+            call(x)
+    inner()
+def by_condition(x, flag, call=show):
+    if flag and (call := quiet):
+        call(x)
+def main():
+    by_capture(src())
+    by_default(src())
+    by_nonlocal(src(), True)
+    by_condition(src(), True)
+    sink(src()) #~ report
+
+=== default-value-after-loop-that-may-not-run
+def show(x):
+    sink(x) #~ report
+def run(x, others, call=show):
+    for call in others:
+        pass
+    call(x)
+def main():
+    run(src(), [])
+
+=== default-value-replaced-by-inner-function-on-one-path
+def show(x):
+    sink(x) #~ report
+def by_def(x, flag, call=show):
+    if flag:
+        def call(y):
+            sink(y) #~ report
+    call(x)
+def by_lambda(x, flag, other=show):
+    if flag:
+        other = lambda y: "ok"
+    other(x)
+def main():
+    by_def(src(), True)
+    by_def(src(), False)
+    by_lambda(src(), False)
+
+=== default-value-replaced-by-inner-function
+def show(x):
+    sink(x)
+def run(x, call=show):
+    call("ok")
+    def call(y):
+        sink(y) #~ report
+    call(x)
+def main():
+    run(src())

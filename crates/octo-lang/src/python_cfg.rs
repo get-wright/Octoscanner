@@ -2,7 +2,7 @@
 //! (Public IR Seam #2 per ADR 0004).
 
 use crate::chain::{names_in, subtree, unfollowed_index};
-use crate::python_index::import_statement;
+use crate::python_index::imported_names;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
@@ -10,7 +10,7 @@ use octo_core::{
     LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId,
     ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 struct LoweringCtx<'a> {
     ast: &'a NormalizedAst,
@@ -487,6 +487,12 @@ impl<'a> SymbolResolver<'a> {
                     }
                 }
             }
+            // At the top of a module, the name table is enough.
+            AstNodeKind::Import if scope != self.module_scope => {
+                for (name, _) in imported_names(self.ast, id) {
+                    self.collect_target_idents(scope, name);
+                }
+            }
             AstNodeKind::Assign => {
                 let (targets, value) = assignment_parts(self.ast, id);
                 for (_, target) in targets {
@@ -640,6 +646,8 @@ struct CfgBuilder<'a, 'r> {
     /// The number of `finally` clauses around the current code.
     finally_depth: u32,
     unreached: Vec<ByteSpan>,
+    /// The names imported so far, each with what it was bound to.
+    imported: FxHashSet<(&'a str, &'a str)>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -684,6 +692,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             seen_by: None,
             finally_depth: 0,
             unreached: Vec::new(),
+            imported: FxHashSet::default(),
         }
     }
 
@@ -943,6 +952,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 (self.scope, self.class) = (class, Some((class, around)));
                 self.lower_block_stmts(&stmts);
                 (self.scope, self.class) = outer;
+                self.replace_variable(kids[0]);
             }
             _ => {}
         }
@@ -1039,7 +1049,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Decorated => {}
             AstNodeKind::Import => {
                 self.may_raise();
-                self.replace_imported(id);
+                for (name, source) in imported_names(self.ast, id) {
+                    // Importing a module again leaves its attributes as they are.
+                    if self.imported.insert((self.ast.node_text(name), source)) {
+                        self.replace_variable(name);
+                    }
+                }
             }
             AstNodeKind::Assign => {
                 let (targets, Some(value)) = assignment_parts(self.ast, id) else {
@@ -1538,29 +1553,24 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         Some((akids[0], target))
     }
 
-    /// Gives the variables that an import binds as well a value that is not followed.
-    fn replace_imported(&mut self, import: AstNodeId) {
-        let origin = self.ast.origin_span(import);
-        for name in import_statement(self.ast, import) {
-            let variables = &self.resolver.frames[self.scope.0 as usize].locals;
-            let Some(&symbol) = name.bound_name().and_then(|name| variables.get(name)) else {
-                continue;
-            };
-            let base = if self.scope == self.resolver.module_scope {
-                VarBase::Global(symbol)
-            } else {
-                VarBase::Local(symbol)
-            };
-            let dst = Lval {
-                base,
-                offsets: Vec::new(),
-                origin_ast: None,
-                origin,
-            };
-            let src = Rval::new(None, origin, RvalKind::Literal);
-            let kind = IlInstrKind::Assign { dst, src };
-            self.push_instr(Some(import), origin, true, false, kind);
+    /// Gives the variable that `name` binds a value that is not followed.
+    fn replace_variable(&mut self, name: AstNodeId) {
+        let variables = &self.resolver.frames[self.scope.0 as usize].locals;
+        let is_module = self.scope == self.resolver.module_scope;
+        if is_module && !variables.contains_key(self.ast.node_text(name)) {
+            return;
         }
+        let origin = self.ast.origin_span(name);
+        let (_, base) = self.resolver.bind_target(self.scope, name);
+        let dst = Lval {
+            base,
+            offsets: Vec::new(),
+            origin_ast: None,
+            origin,
+        };
+        let src = Rval::new(None, origin, RvalKind::Literal);
+        let kind = IlInstrKind::Assign { dst, src };
+        self.push_instr(None, origin, true, false, kind);
     }
 
     fn assign_target(

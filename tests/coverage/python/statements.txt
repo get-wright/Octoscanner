@@ -1146,3 +1146,10 @@ def f(items):
 def main():
     f([])
     f(["a"])
+
+=== class-definition-replaces-variable
+def main():
+    p = src()
+    sink(p) #~ report
+    class p: pass
+    sink(p)

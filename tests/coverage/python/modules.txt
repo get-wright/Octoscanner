@@ -669,7 +669,7 @@ def main():
     f()
 --- m.py
 def show(x):
-    sink(x) #~ clean, gap no-issue: a default value is looked up inside the function
+    sink(x)
 
 === import-replaces-default-value
 --- a.py
@@ -740,4 +740,127 @@ def main():
 def show(x):
     sink(x) #~ report
 def other(x):
+    sink(x)
+
+=== default-value-with-the-name-of-another-import
+--- a.py
+def show(x):
+    sink(x) #~ report
+def run(x, call=show):
+    from m import show
+    show("ok")
+    call(x)
+def main():
+    run(src())
+--- m.py
+def show(x):
+    return "ok"
+
+=== import-replaces-variable-of-another-scope
+--- a.py
+text = "ok"
+def by_global():
+    global text
+    text = src()
+    from m import text
+    sink(text)
+def by_nonlocal():
+    text = src()
+    def inner():
+        nonlocal text
+        from m import text
+        sink(text)
+    inner()
+def by_own():
+    text = src()
+    def inner():
+        from m import text
+        sink(text)
+    inner()
+    sink(text) #~ report
+def main():
+    by_global()
+    by_nonlocal()
+    by_own()
+--- m.py
+text = "ok"
+
+=== import-replaces-default-value-of-outer-function
+--- a.py
+def show(x):
+    sink(x)
+def by_own(x, call=show):
+    call("ok")
+    def inner():
+        from m import quiet as call
+        call(x)
+    inner()
+def by_capture(x, call=show):
+    from m import quiet as call
+    def inner():
+        call(x)
+    inner()
+def main():
+    by_own(src())
+    by_capture(src())
+    sink(src()) #~ report
+--- m.py
+def quiet(x):
+    return "ok"
+
+=== import-again-keeps-attributes
+--- a.py
+def main():
+    m = None
+    import m
+    m.text = src()
+    import m
+    sink(m.text) #~ report
+    import p
+    p.text = src()
+    import p.q
+    sink(p.text) #~ report
+--- m.py
+text = "ok"
+--- p/__init__.py
+--- p/q.py
+text = "ok"
+
+=== import-replaced-in-condition
+--- a.py
+def quiet(x):
+    return "ok"
+def by_and(flag):
+    from m import show
+    if flag and (show := quiet):
+        show(src())
+def by_guard(flag):
+    from m import show
+    if not flag or not (show := quiet):
+        return
+    show(src())
+def main():
+    from m import show
+    show("ok")
+    by_and(True)
+    by_guard(True)
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-replaced-in-while-condition
+--- a.py
+def quiet(x):
+    return "ok"
+def main():
+    n = 1
+    from m import show
+    show("ok")
+    while n and (show := quiet):
+        show(src())
+        n = 0
+    sink(src()) #~ report
+--- m.py
+def show(x):
     sink(x)

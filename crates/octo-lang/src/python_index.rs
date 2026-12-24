@@ -10,11 +10,11 @@ use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_
 use crate::python_modules::{PythonModule, PythonModules, PythonRoot, RootKind};
 use crate::python_names::string_list;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlockId, ByteSpan, CallResolution, CallSiteKey,
-    CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstr,
-    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, Lval,
-    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SymbolId,
-    VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlockId, ByteSpan, CallInstr, CallResolution,
+    CallSiteKey, CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId,
+    FuncMeta, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey,
+    JumpKind, LanguageId, NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval,
+    RvalKind, ScopeId, SymbolId, VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -86,21 +86,6 @@ pub enum PyImport {
 impl PyImport {
     fn is_star(&self) -> bool {
         matches!(self, Self::From { name, .. } if name == "*")
-    }
-
-    /// The name it gets in the file, which is not known for `*`.
-    pub(crate) fn bound_name(&self) -> Option<&str> {
-        match self {
-            Self::From { name, .. } if name == "*" => None,
-            Self::Module {
-                alias: Some(name), ..
-            }
-            | Self::From {
-                alias: Some(name), ..
-            } => Some(name),
-            Self::Module { module, .. } => module.split('.').next(),
-            Self::From { name, .. } => Some(name),
-        }
     }
 }
 
@@ -280,6 +265,8 @@ pub struct PyFuncSummary {
     pub origin: OriginSpan,
     /// The imports inside this function body, after those of the functions around it.
     pub local_imports: Vec<PyImport>,
+    /// How many of them are from the functions around it.
+    pub outer_imports: usize,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
     pub nested_funcs: BTreeMap<String, CallableId>,
     /// Simple local class-constructor bindings and variable copies inside this CFG.
@@ -304,17 +291,15 @@ pub struct CalleeName {
 impl CalleeName {
     /// What may be called: what the name is bound to, and the default value.
     fn meanings(&self) -> impl Iterator<Item = CalleeMeaning<'_>> {
-        let is_default = self.default.is_some();
-        // Nothing else is known of a parameter.
-        let written = (self.start != NameStart::Local || !is_default).then_some(CalleeMeaning {
+        let written = CalleeMeaning {
             text: &self.text,
             start: self.start,
-        });
+        };
         let default = self.default.as_deref().map(|text| CalleeMeaning {
             text,
             start: NameStart::Default,
         });
-        written.into_iter().chain(default)
+        std::iter::once(written).chain(default)
     }
 }
 
@@ -402,7 +387,7 @@ pub fn extract_file_index_summary(
     cfgs: &FileCfgs,
 ) -> FileIndexSummary {
     let mut cfg_by_span: FxHashMap<ByteSpan, CallableId> = FxHashMap::default();
-    let mut cfg_by_id: FxHashMap<CallableId, &octo_core::FunctionCfg> = FxHashMap::default();
+    let mut cfg_by_id: FxHashMap<CallableId, &FunctionCfg> = FxHashMap::default();
     for cfg in &cfgs.cfgs {
         cfg_by_span.insert(cfg.origin.range, cfg.callable);
         cfg_by_id.insert(cfg.callable, cfg);
@@ -444,6 +429,7 @@ pub fn extract_file_index_summary(
             is_module: true,
             origin: mod_cfg.origin,
             local_imports: Vec::new(),
+            outer_imports: 0,
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
@@ -486,6 +472,7 @@ pub fn extract_file_index_summary(
                 is_module: false,
                 origin: cfg.origin,
                 local_imports: Vec::new(),
+                outer_imports: 0,
                 nested_funcs: BTreeMap::new(),
                 local_bindings,
                 calls,
@@ -514,11 +501,13 @@ fn link_local_imports(funcs: &mut [PyFuncSummary], symbols: &FileSymbols) {
         let around = around.get(&func.callable).into_iter().flatten();
         let outer = around.filter_map(|outer| imports.get(outer)).flatten();
         let own = std::mem::take(&mut func.local_imports);
-        func.local_imports = outer.cloned().chain(own).collect();
+        func.local_imports = outer.cloned().collect();
+        func.outer_imports = func.local_imports.len();
+        func.local_imports.extend(own);
     }
 }
 
-fn captured_symbols(cfg: &octo_core::FunctionCfg) -> Vec<SymbolId> {
+fn captured_symbols(cfg: &FunctionCfg) -> Vec<SymbolId> {
     cfg.nesting.captures.iter().map(|var| var.symbol).collect()
 }
 
@@ -793,6 +782,7 @@ impl<'a> SummaryExtractor<'a> {
             is_module: false,
             origin: self.ast.origin_span(fn_id),
             local_imports: Vec::new(),
+            outer_imports: 0,
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
@@ -888,6 +878,8 @@ struct CalleeNames<'a> {
     symbols: &'a FileSymbols,
     /// The names that are default values of parameters (`def f(x, now=time.time)`).
     defaults: FxHashMap<SymbolId, String>,
+    /// The parameters that surely have another value than their default when a block starts.
+    replaced: FxHashMap<(CallableId, BasicBlockId), FxHashSet<SymbolId>>,
 }
 
 impl<'a> CalleeNames<'a> {
@@ -896,24 +888,120 @@ impl<'a> CalleeNames<'a> {
             ast,
             symbols: &cfgs.symbols,
             defaults: FxHashMap::default(),
+            replaced: FxHashMap::default(),
         };
-        let functions = cfgs.cfgs.iter().filter_map(|cfg| cfg.origin_ast);
-        let params = functions.filter_map(|function| function_params(ast, function));
-        for (param, value) in params.flat_map(|params| param_defaults(ast, params)) {
-            let (Some(symbol), Some(value_name)) = (
-                names.symbols.symbol_for_node(param),
-                dotted_expr_name(ast, value),
+        let mut functions: Vec<&FunctionCfg> = cfgs.cfgs.iter().collect();
+        // A function comes before the ones inside it.
+        functions.sort_by_key(|cfg| cfg.callable);
+        // The parameters that are replaced when an inner function is created.
+        let mut created: FxHashMap<AstNodeId, FxHashSet<SymbolId>> = FxHashMap::default();
+        for cfg in functions {
+            let before = cfg
+                .origin_ast
+                .and_then(|function| created.remove(&function));
+            let before = before.unwrap_or_default();
+            names.add_defaults(cfg, &before);
+            names.add_replaced(cfg, &before);
+            for block in &cfg.blocks {
+                let mut replaced = names.replaced_at(cfg, block.id);
+                for instr in &block.instrs {
+                    if let IlInstrKind::Call(call) = &instr.kind
+                        && let CallTarget::Inner { func, .. } = call.callee
+                    {
+                        let known = created.entry(func).or_insert_with(|| replaced.clone());
+                        known.retain(|param| replaced.contains(param));
+                    }
+                    names.replace(&mut replaced, instr);
+                }
+            }
+        }
+        names
+    }
+
+    /// `replaced` are the parameters that have another value when the function is defined.
+    fn add_defaults(&mut self, cfg: &FunctionCfg, replaced: &FxHashSet<SymbolId>) {
+        let params = (cfg.origin_ast).and_then(|function| function_params(self.ast, function));
+        for (param, value) in params
+            .into_iter()
+            .flat_map(|list| param_defaults(self.ast, list))
+        {
+            let (Some(symbol), Some(text)) = (
+                self.symbols.symbol_for_node(param),
+                dotted_expr_name(self.ast, value),
             ) else {
                 continue;
             };
             // In `def g(call=call)`, that of the parameter of the function around it.
-            let value = names.name(&value_name, Some(value), &FxHashSet::default());
+            let value = self.name(&text, Some(value), replaced);
             let is_outer = value.start == NameStart::Outer;
             if let Some(default) = is_outer.then_some(value.text).or(value.default) {
-                names.defaults.insert(symbol, default);
+                self.defaults.insert(symbol, default);
             }
         }
-        names
+    }
+
+    fn may_be_default(&self, call: &CallInstr, replaced: &FxHashSet<SymbolId>) -> bool {
+        let CallTarget::Direct {
+            name, origin_ast, ..
+        } = &call.callee
+        else {
+            return false;
+        };
+        let name = self.name(name, *origin_ast, replaced);
+        name.default.is_some()
+    }
+
+    /// Finds what `cfg` replaces on every way to a block, or was replaced `before`.
+    fn add_replaced(&mut self, cfg: &FunctionCfg, before: &FxHashSet<SymbolId>) {
+        let mut writes: BTreeMap<SymbolId, FxHashSet<BasicBlockId>> = BTreeMap::new();
+        for block in &cfg.blocks {
+            for variable in block.instrs.iter().filter_map(replaced_variable) {
+                if self.defaults.contains_key(&variable) {
+                    writes.entry(variable).or_default().insert(block.id);
+                }
+            }
+        }
+        if !before.is_empty() {
+            let blocks = cfg.blocks.iter().map(|block| (cfg.callable, block.id));
+            (self.replaced).extend(blocks.map(|block| (block, before.clone())));
+        }
+        if writes.is_empty() {
+            return;
+        }
+        let mut next: FxHashMap<BasicBlockId, Vec<BasicBlockId>> = FxHashMap::default();
+        for &(from, to, _) in &cfg.edges {
+            next.entry(from).or_default().push(to);
+        }
+        for (param, writes) in writes {
+            // The blocks at whose start it may still have its default.
+            let mut reached = FxHashSet::from_iter([cfg.entry]);
+            let mut pending = vec![cfg.entry];
+            while let Some(block) = pending.pop() {
+                if !writes.contains(&block) {
+                    let after = next.get(&block).into_iter().flatten();
+                    pending.extend(after.filter(|&&to| reached.insert(to)));
+                }
+            }
+            for block in cfg
+                .blocks
+                .iter()
+                .filter(|block| !reached.contains(&block.id))
+            {
+                let replaced = self.replaced.entry((cfg.callable, block.id));
+                replaced.or_default().insert(param);
+            }
+        }
+    }
+
+    fn replaced_at(&self, cfg: &FunctionCfg, block: BasicBlockId) -> FxHashSet<SymbolId> {
+        let replaced = self.replaced.get(&(cfg.callable, block));
+        replaced.cloned().unwrap_or_default()
+    }
+
+    /// Adds what `instr` replaces.
+    fn replace(&self, replaced: &mut FxHashSet<SymbolId>, instr: &IlInstr) {
+        let variable = replaced_variable(instr);
+        replaced.extend(variable.filter(|variable| self.defaults.contains_key(variable)));
     }
 
     /// What a dotted name starts with, and its symbol. Not every name of the module has one.
@@ -962,59 +1050,21 @@ impl<'a> CalleeNames<'a> {
             default: default.map(|default| format!("{default}{rest}")),
         }
     }
-
-    /// For the parameters that `cfg` gives another value: the blocks at whose start they may still
-    /// have their default value.
-    fn default_reaches(
-        &self,
-        cfg: &octo_core::FunctionCfg,
-    ) -> FxHashMap<SymbolId, FxHashSet<BasicBlockId>> {
-        let writes: FxHashSet<(BasicBlockId, SymbolId)> = (cfg.blocks.iter())
-            .flat_map(|block| {
-                let variables = block.instrs.iter().filter_map(replaced_variable);
-                variables.map(|variable| (block.id, variable))
-            })
-            .filter(|(_, variable)| {
-                cfg.params.contains(variable) && self.defaults.contains_key(variable)
-            })
-            .collect();
-        if writes.is_empty() {
-            return FxHashMap::default();
-        }
-        let mut next: FxHashMap<BasicBlockId, Vec<BasicBlockId>> = FxHashMap::default();
-        for &(from, to, _) in &cfg.edges {
-            next.entry(from).or_default().push(to);
-        }
-        let blocks_of = |param| {
-            let mut reached = FxHashSet::from_iter([cfg.entry]);
-            let mut pending = vec![cfg.entry];
-            while let Some(block) = pending.pop() {
-                if !writes.contains(&(block, param)) {
-                    let after = next.get(&block).into_iter().flatten();
-                    pending.extend(after.filter(|&&to| reached.insert(to)));
-                }
-            }
-            reached
-        };
-        let params = writes.iter().map(|&(_, param)| param);
-        params.map(|param| (param, blocks_of(param))).collect()
-    }
 }
 
-/// The variable that `instr` gives another value. A synthetic one gives a parameter its default.
+/// The variable that `instr` gives another value. What gives a parameter its default stands for no
+/// name in the code.
 fn replaced_variable(instr: &IlInstr) -> Option<SymbolId> {
-    match instr.dst()? {
-        Lval {
-            base: VarBase::Local(symbol),
-            offsets,
-            ..
-        } if offsets.is_empty() && !instr.is_synthetic => Some(*symbol),
+    let dst = instr.dst()?;
+    let is_written = !instr.is_synthetic || dst.origin_ast.is_some();
+    match dst.base {
+        VarBase::Local(symbol) if dst.offsets.is_empty() && is_written => Some(symbol),
         _ => None,
     }
 }
 
 fn extract_cfg_facts(
-    cfg: &octo_core::FunctionCfg,
+    cfg: &FunctionCfg,
     names: &CalleeNames<'_>,
     self_param: Option<SymbolId>,
     param_hints: &[(usize, String)],
@@ -1038,15 +1088,14 @@ fn extract_cfg_facts(
         }
     }
 
-    let default_reaches = names.default_reaches(cfg);
     for bb in &cfg.blocks {
-        let mut replaced: FxHashSet<SymbolId> = (default_reaches.iter())
-            .filter(|(_, blocks)| !blocks.contains(&bb.id))
-            .map(|(&param, _)| param)
-            .collect();
+        let mut replaced = names.replaced_at(cfg, bb.id);
         for instr in &bb.instrs {
             match &instr.kind {
-                IlInstrKind::Call(_) if cfg.nesting.runs.contains_key(&instr.id) => {}
+                // An inner function, unless a parameter may still have its default value.
+                IlInstrKind::Call(call)
+                    if cfg.nesting.runs.contains_key(&instr.id)
+                        && !names.may_be_default(call, &replaced) => {}
                 IlInstrKind::Call(call) => {
                     let dst = &call.dst;
                     let callee = &call.callee;
@@ -1171,7 +1220,7 @@ fn extract_cfg_facts(
                 }
                 IlInstrKind::Opaque { .. } => {}
             }
-            replaced.extend(replaced_variable(instr));
+            names.replace(&mut replaced, instr);
         }
     }
 
@@ -1205,13 +1254,13 @@ fn inspect_receiver(
     }
 }
 
-/// What a Python `import` or `from ... import ...` statement imports; nothing for the parts of
-/// one, which are also [`AstNodeKind::Import`] nodes, and for `from __future__`.
-pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImport> {
+/// The module of a `from` statement, and what an `import` or `from` statement imports. Nothing for
+/// the parts of one, which are also [`AstNodeKind::Import`] nodes, and for `from __future__`.
+fn import_parts(ast: &NormalizedAst, id: AstNodeId) -> Option<(Option<AstNodeId>, &[AstNodeId])> {
     let node = ast.node(id);
     let is_part = |parent: AstNodeId| ast.node(parent).kind == AstNodeKind::Import;
     if node.kind != AstNodeKind::Import || node.parent.is_some_and(is_part) {
-        return Vec::new();
+        return None;
     }
     let text = ast.node_text(id);
     let starts_with = |keyword| {
@@ -1220,19 +1269,25 @@ pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImpo
     };
     let children = ast.child_ids(id);
     if starts_with("import") {
-        let entries = children.iter().map(|&entry| import_entry(ast, entry));
+        return Some((None, children));
+    }
+    let (&module, entries) = children.split_first().filter(|_| starts_with("from"))?;
+    (dotted_path(ast, module) != "__future__").then_some((Some(module), entries))
+}
+
+/// What a Python `import` or `from ... import ...` statement imports.
+pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImport> {
+    let Some((module, entries)) = import_parts(ast, id) else {
+        return Vec::new();
+    };
+    let Some(module) = module else {
+        let entries = entries.iter().map(|&entry| import_entry(ast, entry));
         return entries
             .map(|(module, alias)| PyImport::Module { module, alias })
             .collect();
-    }
-    let Some((&module, entries)) = children.split_first().filter(|_| starts_with("from")) else {
-        return Vec::new();
     };
     let module = dotted_path(ast, module);
     let name = module.trim_start_matches('.');
-    if module == "__future__" {
-        return Vec::new();
-    }
     let entries = entries.iter().map(|&entry| match ast.node_text(entry) {
         "*" => ("*".to_string(), None),
         _ => import_entry(ast, entry),
@@ -1245,6 +1300,27 @@ pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImpo
             alias,
         })
         .collect()
+}
+
+/// The identifiers that an import statement binds, which are not known for `*`. With each goes the
+/// part of the code that says what it is: `a` for `import a.b`, which binds the module `a`.
+pub(crate) fn imported_names(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> impl Iterator<Item = (AstNodeId, &str)> {
+    let (module, entries) = import_parts(ast, id).unwrap_or_default();
+    entries.iter().filter_map(move |&entry| {
+        let alias = match *ast.child_ids(entry) {
+            [name, alias] if ast.node(name).kind == AstNodeKind::Import => Some(alias),
+            _ => None,
+        };
+        let mut name = alias.unwrap_or(entry);
+        while ast.node(name).kind != AstNodeKind::Identifier {
+            name = *ast.child_ids(name).first()?;
+        }
+        let is_module = module.is_none() && alias.is_none();
+        Some((name, ast.node_text(if is_module { name } else { id })))
+    })
 }
 
 /// `name as alias`, or a name alone.
@@ -1445,6 +1521,12 @@ fn resolve_file_calls_with_resolver(
         };
         let current_class = file_func_class.get(&caller_fid).copied();
         let local_imports_map = build_local_import_map(&f.local_imports);
+        let outer_imports = &f.local_imports[..f.outer_imports];
+        let imports = VisibleImports {
+            inside: &local_imports_map,
+            // Most functions have no imports of their own.
+            outside: &build_local_import_map(outer_imports),
+        };
         let nested_map = file_func_nested.get(&caller_fid);
 
         // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
@@ -1476,7 +1558,7 @@ fn resolve_file_calls_with_resolver(
                 } => {
                     for meaning in callee_name.meanings().filter(|_| !*is_super) {
                         if let Some(ResolvedEntity::Class(cid)) =
-                            resolver.resolve_callee(s.file_id, meaning, &local_imports_map)
+                            resolver.resolve_callee(s.file_id, meaning, imports)
                         {
                             var_classes.entry(*var).or_default().insert(cid);
                             if callee_name.default.is_some() {
@@ -1514,23 +1596,30 @@ fn resolve_file_calls_with_resolver(
             file: s.file_id,
             current_class,
             nested_map,
-            local_imports: &local_imports_map,
+            imports,
             var_classes: &var_classes,
             classes,
             mro_memo,
             project_method_names,
             max_poly,
         };
-        out_sites.extend(inner_call_sites(
-            local_to_func,
-            (s.file_id, f.callable),
-            &f.inner_calls,
-        ));
+        let mut inner: BTreeMap<CallSiteKey, CallSiteMeta> =
+            inner_call_sites(local_to_func, (s.file_id, f.callable), &f.inner_calls).collect();
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let is_guess = (call.receiver_var).is_some_and(|var| guessed_vars.contains(&var));
-            let (resolution, receiver_binds_self) =
+            let (mut resolution, mut receiver_binds_self) =
                 resolve_call(&call_ctx, call, is_guess, resolver);
+            // The name may also be bound to an inner function.
+            if let Some(known) = inner.remove(&site_key) {
+                let mut targets = known.resolution.targets().to_vec();
+                if !receiver_binds_self {
+                    targets.extend(resolution.targets());
+                }
+                receiver_binds_self = false;
+                let certain = false;
+                resolution = CallResolution::Guessed { targets, certain };
+            }
             out_sites.push((
                 site_key,
                 CallSiteMeta {
@@ -1540,6 +1629,7 @@ fn resolve_file_calls_with_resolver(
                 },
             ));
         }
+        out_sites.extend(inner);
         classes_in_file.extend(var_classes);
     }
 }
@@ -2011,11 +2101,28 @@ fn build_local_import_map(imports: &[PyImport]) -> BTreeMap<String, ModuleBindin
     map
 }
 
+/// The imports that a function sees, by the name they bind.
+#[derive(Copy, Clone)]
+struct VisibleImports<'a> {
+    inside: &'a BTreeMap<String, ModuleBinding>,
+    /// Without those of the function itself. The default value of a parameter is worked out there.
+    outside: &'a BTreeMap<String, ModuleBinding>,
+}
+
+impl<'a> VisibleImports<'a> {
+    fn of(self, callee: CalleeMeaning<'_>) -> &'a BTreeMap<String, ModuleBinding> {
+        match callee.start {
+            NameStart::Default => self.outside,
+            _ => self.inside,
+        }
+    }
+}
+
 struct CallResolveCtx<'a> {
     file: FileId,
     current_class: Option<ClassId>,
     nested_map: Option<&'a BTreeMap<String, FuncId>>,
-    local_imports: &'a BTreeMap<String, ModuleBinding>,
+    imports: VisibleImports<'a>,
     var_classes: &'a FxHashMap<SymbolId, BTreeSet<ClassId>>,
     classes: &'a [GlobalClassInfo],
     mro_memo: &'a FxHashMap<ClassId, Option<Vec<ClassId>>>,
@@ -2101,7 +2208,14 @@ fn resolve_call(
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
     let names = [&call.callee_name, &call.receiver_dotted];
+    let has_default = |name: &CalleeName| name.default.is_some();
+    let is_known_object =
+        (call.receiver_var).is_some_and(|variable| ctx.var_classes.contains_key(&variable));
     let [callees, created] = names.map(|name| match name {
+        // Without its default, nothing is known of a parameter.
+        Some(name) if has_default(name) && name.start == NameStart::Local && !is_known_object => {
+            name.meanings().skip(1).map(Some).collect()
+        }
         Some(name) => name.meanings().map(Some).collect(),
         None => vec![None],
     });
@@ -2111,10 +2225,11 @@ fn resolve_call(
             found.push(resolve_call_site(ctx, call, callee, created, resolver));
         }
     }
-    let has_default = |name: &CalleeName| name.default.is_some();
     if !is_guess && !names.into_iter().flatten().any(has_default) {
         return found.swap_remove(0);
     }
+    // A call site has either only targets that get a `self` or only others. What the name is bound
+    // to comes first.
     let has_targets = |found: &&(CallResolution, bool)| !found.0.targets().is_empty();
     let binds_self = found.iter().find(has_targets).is_some_and(|found| found.1);
     let targets: BTreeSet<FuncId> = (found.iter())
@@ -2142,7 +2257,6 @@ fn resolve_call_site(
     let file = ctx.file;
     let current_class = ctx.current_class;
     let nested_map = ctx.nested_map;
-    let local_imports = ctx.local_imports;
     let var_classes = ctx.var_classes;
     let classes = ctx.classes;
     let mro_memo = ctx.mro_memo;
@@ -2176,6 +2290,7 @@ fn resolve_call_site(
     };
 
     let name = callee.outside();
+    let local_imports = ctx.imports.of(callee);
 
     // Reflection builtins: `getattr`, `setattr`, `__import__`.
     if matches!(name, Some("getattr" | "setattr" | "__import__")) {
@@ -2202,7 +2317,7 @@ fn resolve_call_site(
         {
             return (CallResolution::Resolved(vec![nfid]), false);
         }
-        if let Some(entity) = resolver.resolve_callee(file, callee, local_imports) {
+        if let Some(entity) = resolver.resolve_callee(file, callee, ctx.imports) {
             return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
         }
         let Some(callee_name) = name else {
@@ -2261,7 +2376,7 @@ fn resolve_call_site(
     }
 
     // 3. Direct constructor-chained call `MyClass().method(...)` or module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
-    if let Some(entity) = resolver.resolve_callee(file, callee, local_imports) {
+    if let Some(entity) = resolver.resolve_callee(file, callee, ctx.imports) {
         return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
     }
 
@@ -2281,8 +2396,7 @@ fn resolve_call_site(
 
     // Check `ClassName.method(...)` (direct class attribute call; does NOT bind `self`).
     if let Some((object, mname)) = callee.method()
-        && let Some(ResolvedEntity::Class(cid)) =
-            resolver.resolve_callee(file, object, local_imports)
+        && let Some(ResolvedEntity::Class(cid)) = resolver.resolve_callee(file, object, ctx.imports)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
             return (CallResolution::Resolved(vec![mfid]), false);
@@ -2302,7 +2416,7 @@ fn resolve_call_site(
     // Check `MyClass().method(...)` (temporary constructor receiver).
     if let (Some(created), Some(mname)) = (created, &call.method_name)
         && let Some(ResolvedEntity::Class(cid)) =
-            resolver.resolve_callee(file, created, local_imports)
+            resolver.resolve_callee(file, created, ctx.imports)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
             return (CallResolution::Resolved(vec![mfid]), true);
@@ -2579,9 +2693,9 @@ impl<'a> PyResolver<'a> {
         &mut self,
         file: FileId,
         callee: CalleeMeaning<'_>,
-        local_imports: &BTreeMap<String, ModuleBinding>,
+        imports: VisibleImports<'_>,
     ) -> Option<ResolvedEntity> {
-        self.resolve_dotted_in_file(file, callee.outside()?, Some(local_imports), 0)
+        self.resolve_dotted_in_file(file, callee.outside()?, Some(imports.of(callee)), 0)
     }
 
     fn resolve_dotted_in_file(
