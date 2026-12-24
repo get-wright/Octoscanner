@@ -131,6 +131,9 @@ pub struct FileIndexSummary {
     pub top_classes: BTreeMap<String, usize>,
     /// Top-level function name -> `CallableId`.
     pub top_funcs: BTreeMap<String, CallableId>,
+    /// Module variable that is assigned a lambda -> the last one, and whether it is assigned
+    /// nothing else.
+    pub top_lambdas: BTreeMap<String, (CallableId, bool)>,
     /// All callables (module top-level, functions, methods, nested functions) in this file.
     pub funcs: Vec<PyFuncSummary>,
     /// Site-deduplicated completeness diagnostics discovered during extraction.
@@ -210,6 +213,7 @@ impl FileIndexSummary {
             || self.classes.len() != other.classes.len()
             || self.top_classes != other.top_classes
             || self.top_funcs != other.top_funcs
+            || self.top_lambdas != other.top_lambdas
             || self.funcs.len() != other.funcs.len()
         {
             return false;
@@ -362,6 +366,7 @@ pub fn extract_file_index_summary(
         classes: Vec::new(),
         top_classes: BTreeMap::new(),
         top_funcs: BTreeMap::new(),
+        top_lambdas: BTreeMap::new(),
         funcs: Vec::new(),
         incomplete: cfgs.incomplete.clone(),
     };
@@ -402,6 +407,7 @@ pub fn extract_file_index_summary(
         cfg_by_span: &cfg_by_span,
         cfg_by_id: &cfg_by_id,
         seen_funcs: &mut seen_funcs,
+        assigned: FxHashSet::default(),
         summary: &mut summary,
     };
     extractor.walk_block(&root_children, true, None, None, false);
@@ -453,6 +459,8 @@ struct SummaryExtractor<'a> {
     cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
     cfg_by_id: &'a FxHashMap<CallableId, &'a octo_core::FunctionCfg>,
     seen_funcs: &'a mut FxHashSet<CallableId>,
+    /// The module variables assigned so far.
+    assigned: FxHashSet<&'a str>,
     summary: &'a mut FileIndexSummary,
 }
 
@@ -566,6 +574,16 @@ impl<'a> SummaryExtractor<'a> {
         }
         if let Some(dotted) = dotted_expr_name(self.ast, rhs) {
             self.summary.module_aliases.insert(name.to_string(), dotted);
+        }
+        let is_first = self.assigned.insert(name);
+        let rhs = self.ast.node(rhs);
+        if rhs.kind == AstNodeKind::Lambda
+            && let Some(&lambda) = self.cfg_by_span.get(&rhs.span)
+        {
+            let lambdas = &mut self.summary.top_lambdas;
+            lambdas.insert(name.to_string(), (lambda, is_first));
+        } else if let Some((_, is_only)) = self.summary.top_lambdas.get_mut(name) {
+            *is_only = false;
         }
     }
 
@@ -1144,6 +1162,8 @@ struct GlobalClassInfo {
 #[derive(Clone, Debug)]
 enum ResolvedEntity {
     Func(FuncId),
+    /// A variable that holds a lambda, and whether it can hold nothing else.
+    Lambda(FuncId, bool),
     Class(ClassId),
     Module(FileId),
     /// Dynamic attribute on a module with PEP 562 `__getattr__`.
@@ -1165,6 +1185,7 @@ enum ModuleBinding {
 #[derive(Clone, Debug)]
 struct PyFileExportTable {
     module_aliases: BTreeMap<String, String>,
+    lambdas: BTreeMap<String, (FuncId, bool)>,
     all_exports: Option<Vec<String>>,
     has_module_getattr: bool,
 }
@@ -1542,6 +1563,7 @@ fn build_program_model_with_state_inner(
             s.file_id,
             PyFileExportTable {
                 module_aliases: s.module_aliases.clone(),
+                lambdas: BTreeMap::new(),
                 all_exports: s.all_exports.clone(),
                 has_module_getattr: s.has_module_getattr,
             },
@@ -1697,6 +1719,13 @@ fn build_program_model_with_state_inner(
             }
         }
         file_top_funcs.insert(s.file_id, top_f);
+        if let Some(exports) = file_exports.get_mut(&s.file_id) {
+            for (name, &(callable, is_only)) in &s.top_lambdas {
+                if let Some(&fid) = model.local_to_func.get(&(s.file_id, callable)) {
+                    exports.lambdas.insert(name.clone(), (fid, is_only));
+                }
+            }
+        }
 
         for (local_ci, cls) in s.classes.iter().enumerate() {
             if let Some(&gid) = file_class_map.get(&(s.file_id, local_ci)) {
@@ -2312,6 +2341,12 @@ fn entity_to_call_resolution(
         ResolvedEntity::Func(fid) => {
             checked_method_resolution(ctx, call_span, fid, receiver_binds_self, resolver)
         }
+        ResolvedEntity::Lambda(fid, true) => (CallResolution::Resolved(vec![fid]), false),
+        ResolvedEntity::Lambda(fid, false) => {
+            let targets = vec![fid];
+            let certain = false;
+            (CallResolution::Guessed { targets, certain }, false)
+        }
         ResolvedEntity::Class(cid) => {
             if let Some(init_fid) = lookup_method_mro(cid, "__init__", ctx.classes, ctx.mro_memo) {
                 checked_method_resolution(ctx, call_span, init_fid, true, resolver)
@@ -2664,6 +2699,13 @@ impl<'a> PyResolver<'a> {
 
         // Not in direct imports — resolve the first segment as local def/alias/wildcard export.
         let head = self.resolve_attr_in_file(file, parts[0], depth + 1)?;
+        // Within the file, `nesting` knows better which variable is meant and what it may hold.
+        if let ResolvedEntity::Lambda(..) = head
+            && depth == 0
+            && self.file_exports[&file].lambdas.contains_key(parts[0])
+        {
+            return None;
+        }
         self.follow_tail(head, &parts[1..], depth + 1)
     }
 
@@ -2705,7 +2747,7 @@ impl<'a> PyResolver<'a> {
                     return Some(ResolvedEntity::DynamicReflection);
                 }
                 ResolvedEntity::ModuleGetAttr => return Some(ResolvedEntity::ModuleGetAttr),
-                ResolvedEntity::Func(_) => return None,
+                ResolvedEntity::Func(_) | ResolvedEntity::Lambda(..) => return None,
             }
         }
         Some(cur)
@@ -2728,6 +2770,9 @@ impl<'a> PyResolver<'a> {
         }
 
         let exports = self.file_exports.get(&file)?;
+        if let Some(&(fid, is_only)) = exports.lambdas.get(name) {
+            return Some(ResolvedEntity::Lambda(fid, is_only));
+        }
         // Module-level alias `x = y`.
         if let Some(alias_target) = exports.module_aliases.get(name).cloned()
             && alias_target != name

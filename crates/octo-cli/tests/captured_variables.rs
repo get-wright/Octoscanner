@@ -996,6 +996,42 @@ fn python_and_cpp_functions_kept_outside_functions_are_called_by_name() {
 }
 
 #[test]
+fn a_python_lambda_of_another_file_is_called_by_its_name() {
+    for (module, user) in [
+        ("g = lambda: src()", "from m import g\nsink(g()) # reached"),
+        ("g = lambda: src()", "from m import *\nsink(g()) # reached"),
+        ("g = lambda: src()", "import m\nsink(m.g()) # reached"),
+        (
+            "g = lambda: src()\nh = g",
+            "from m import h\nsink(h()) # reached",
+        ),
+        ("g = lambda s: 1", "from m import g\nsink(g(src()))"),
+        (
+            "g = lambda s: t[s]",
+            "from m import g\nsink(g(src())) # reached",
+        ),
+        // It may be another function as well.
+        (
+            "g = other\nif x:\n    g = lambda s: 1",
+            "from m import g\nsink(g(src())) # reached",
+        ),
+        // The name means something else here.
+        (
+            "g = lambda s: 1\ndef f(g):\n    return g(src())",
+            "from m import f\nsink(f(x)) # reached",
+        ),
+    ] {
+        let report = scan_files("python", &[("m.py", module), ("user.py", user)]);
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(
+            findings.len(),
+            lines_with(user, "reached").len(),
+            "{module}\n--\n{user}"
+        );
+    }
+}
+
+#[test]
 fn a_python_class_body_runs_in_the_function_around_it() {
     for body in [
         "d = src()\nclass A:\n    sink(d) # reached\n    x = d\n    sink(x) # reached",
