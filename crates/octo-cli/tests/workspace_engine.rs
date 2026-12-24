@@ -2443,6 +2443,42 @@ fn steps_behind_an_untouched_function_follow_an_edit() {
     }
 }
 
+/// A trace names the variable that an inner function captures, also to callers in other files.
+#[test]
+fn a_renamed_captured_variable_is_shown_to_callers_in_other_files() {
+    let code = "def run(a):\n    data = a\n    def inner():\n        sink(data)\n    inner()\n";
+    let renamed = |name: &str| code.replace("data", name);
+    assert_batches_match_cold(
+        &[
+            (
+                "main.py",
+                "import helper\ndef main():\n    helper.run(src())\n",
+            ),
+            ("helper.py", code),
+        ],
+        &[
+            ("same length", &[("helper.py", &renamed("text"))], &[4]),
+            ("longer", &[("helper.py", &renamed("content"))], &[4]),
+            (
+                "with a new statement",
+                &[(
+                    "helper.py",
+                    &renamed("text").replace("    inner()", "    x = 1\n    inner()"),
+                )],
+                &[4],
+            ),
+            (
+                "only the parameter",
+                &[(
+                    "helper.py",
+                    &code.replace("run(a)", "run(b)").replace("= a", "= b"),
+                )],
+                &[4],
+            ),
+        ],
+    );
+}
+
 /// A function that passes very many fields of its parameter to one sink gets a shortened summary.
 /// The finding stays, and watch says so as a cold scan does, also when only a caller was edited.
 #[test]

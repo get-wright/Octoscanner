@@ -2327,7 +2327,7 @@ fn steps_match_under_remaps(
         return false;
     }
     for (o, n) in old_steps.iter().zip(new_steps.iter()) {
-        if o.file != n.file || o.kind != n.kind {
+        if o.file != n.file || o.kind != n.kind || o.message != n.message {
             return false;
         }
         if resolve_span_with_override(o.file, o.span, remaps, override_file) != n.span {
@@ -2338,7 +2338,7 @@ fn steps_match_under_remaps(
 }
 
 /// Verifies that every span in `old_td` maps via the [`FileSpanMap`]-derived remap tables
-/// to the exact corresponding span in `new_td` with identical trace structure.
+/// to the exact corresponding span in `new_td` with identical trace structure and messages.
 fn trace_data_matches_under_remaps(
     old_td: &SummaryTraceData,
     new_td: &SummaryTraceData,
