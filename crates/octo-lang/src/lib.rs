@@ -4,6 +4,7 @@
 //! never leave this crate.
 
 mod c_cfg;
+mod c_context;
 mod c_family;
 mod c_index;
 mod c_lower;

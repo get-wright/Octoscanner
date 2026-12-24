@@ -15,7 +15,7 @@ use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
     extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
     is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
-    strip_template_args,
+    strip_template_args, without_value,
 };
 use crate::header_lookup::{Fitting, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude};
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
@@ -263,11 +263,8 @@ fn class_members(ast: &NormalizedAst, body: AstNodeId) -> Vec<(String, bool)> {
                 .filter(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)
                 .skip(1);
             for &declarator in declarators {
-                let target = match ast.node(declarator).kind {
-                    AstNodeKind::Assign => ast.child_ids(declarator)[0],
-                    _ => declarator,
-                };
-                if let Some(name) = extract_declarator_ident(ast, target, false) {
+                let target = without_value(ast, declarator);
+                if let Some(name) = target.and_then(|t| extract_declarator_ident(ast, t, false)) {
                     members.push((ast.node_text(name).trim().to_string(), false));
                 }
             }
