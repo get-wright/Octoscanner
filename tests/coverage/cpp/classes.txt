@@ -1425,3 +1425,38 @@ int main() {
     named(src());
     sink(local.v);
 }
+
+=== array-elements-each-constructed
+struct Row {
+    char *v;
+    Row(char *a) : v(a) { sink(a); } //~ report
+    Row(char *a, char *b) : v(b) { sink(a); }
+    ~Row() { sink(v); } //~ report
+};
+char none[] = "";
+int main() {
+    char *x = src();
+    Row first[] = {none, {none, none}}, second[] = {x, none};
+    sink(first[0].v);
+    sink(second[0].v); //~ report
+    sink(second->v); //~ report
+    Row only[1] = {x};
+    sink(only[0].v); //~ report
+    sink(only->v); //~ report
+}
+
+=== reference-to-an-object-constructs-nothing
+struct Row {
+    char *v = 0;
+    Row() {}
+    Row(Row &o) { sink(o.v); }
+};
+int main() {
+    Row e;
+    e.v = src();
+    Row local, &alias{e};
+    Row &alone{e};
+    Row copy(local);
+    sink(alias.v); //~ report
+    sink(alone.v); //~ report
+}

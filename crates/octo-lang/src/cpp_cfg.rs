@@ -2434,7 +2434,10 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             return false;
         };
         let var_type = full_decl_type(&norm_owned, ast, declarator);
-        if strip_array_levels(&var_type, ast, declarator).ends_with('*') {
+        // `T &r{x}` only gives the object `x` another name.
+        let is_alias = is_reference_declarator(ast, declarator)
+            && matches!(arg_exprs[..], [arg] if self.infer_expr_type(arg).as_ref() == Some(&norm_owned));
+        if is_alias || strip_array_levels(&var_type, ast, declarator).ends_with('*') {
             return false;
         }
 
@@ -2459,43 +2462,75 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
         let sym = self.resolver.define_local(self.cur_scope, ident_node);
         self.var_types.insert(sym, var_type.clone());
-        let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
-        let mut arg_types = Vec::with_capacity(arg_exprs.len());
-        for a in arg_exprs {
-            arg_types.push(self.infer_expr_type(a));
-            arg_rvals.push(self.lower_expr(a));
-        }
         let name = if is_project_class {
             format!("{norm_type}::{}", short_cpp_name(norm_type))
         } else {
             norm_type.to_string()
         };
+        let callee = CallTarget::Direct {
+            name,
+            origin_ast: Some(type_node),
+            origin: ast.origin_span(type_node),
+        };
+        let class = is_project_class.then_some(norm_type);
+        let variable = Lval::local(sym, Some(ident_node), origin);
+        let is_array =
+            ast.node(declarator).detail == AstNodeDetail::Container(ContainerKind::DeclArray);
+        if is_array && !arg_exprs.is_empty() {
+            // The elements are constructed one by one. The value of the array is all of them
+            // together with what they were made from, as an element is not told from the array.
+            let mut elements = Vec::new();
+            for arg in arg_exprs {
+                let element = Lval::temp(self.fresh_temp(), Some(item), origin);
+                let value = RvalKind::Var(element.clone());
+                elements.push(Rval::new(Some(item), origin, value));
+                let args = list_items(ast, arg);
+                elements.extend(self.construct(item, element, callee.clone(), class, &args));
+            }
+            let src = Rval::new(Some(item), origin, RvalKind::Container(elements));
+            let dst = variable;
+            self.push_instr(Some(item), origin, IlInstrKind::Assign { dst, src });
+        } else {
+            self.construct(item, variable, callee, class, &arg_exprs);
+        }
+        if is_project_class {
+            self.destroy_at_scope_end(sym, &var_type, declarator);
+        }
+        true
+    }
+
+    /// Constructs `dst`, declared in `item`, with `args`, whose values are returned. `class` is its
+    /// class if the project defines it.
+    fn construct(
+        &mut self,
+        item: AstNodeId,
+        dst: Lval,
+        callee: CallTarget,
+        class: Option<&str>,
+        args: &[AstNodeId],
+    ) -> Vec<Rval> {
+        let arg_types = args.iter().map(|&arg| self.infer_expr_type(arg)).collect();
+        let args: Vec<Rval> = args.iter().map(|&arg| self.lower_expr(arg)).collect();
         let instr_id = self.push_instr(
             Some(item),
-            origin,
+            self.ast.origin_span(item),
             IlInstrKind::Call(Box::new(CallInstr {
-                dst: Some(Lval::local(sym, Some(ident_node), origin)),
-                callee: CallTarget::Direct {
-                    name,
-                    origin_ast: Some(type_node),
-                    origin: ast.origin_span(type_node),
-                },
+                dst: Some(dst),
+                callee,
                 receiver: None,
-                args: arg_rvals,
+                args: args.clone(),
                 kwargs: Vec::new(),
             })),
         );
         self.call_arg_types.insert(instr_id, arg_types);
-        if is_project_class {
-            self.call_receiver_types
-                .insert(instr_id, norm_type.to_string());
+        if let Some(class) = class {
+            self.call_receiver_types.insert(instr_id, class.to_string());
             self.call_kind.insert(instr_id, CppCallKind::Ctor);
-            self.destroy_at_scope_end(sym, &var_type, declarator);
         } else {
             self.call_kind
                 .insert(instr_id, CppCallKind::FreeOrQualified);
         }
-        true
+        args
     }
 
     /// Runs the destructor of the variable `sym`, declared as `ty` by `declarator`, when its
@@ -3254,6 +3289,14 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 }
 
+/// What `{a, b}` lists, or else the value itself.
+fn list_items(ast: &NormalizedAst, value: AstNodeId) -> Vec<AstNodeId> {
+    match ast.node(value).detail {
+        AstNodeDetail::Container(ContainerKind::List) => ast.child_ids(value).to_vec(),
+        _ => vec![value],
+    }
+}
+
 /// Whether the parameter of `x(...)` can only be a type: `int`, `const T`, `T *` or `T name`. `a * b`
 /// may also be a product.
 fn is_only_a_type(ast: &NormalizedAst, param: AstNodeId) -> bool {
@@ -3329,18 +3372,8 @@ fn extract_ctor_var_and_args(
                 .first()
                 .copied()
                 .and_then(|c| extract_declarator_ident(ast, c, false));
-            let args = if let Some(&val) = ak.get(1) {
-                if ast.node(val).kind == AstNodeKind::Container
-                    && ast.node(val).detail == AstNodeDetail::Container(ContainerKind::List)
-                {
-                    ast.child_ids(val).to_vec()
-                } else {
-                    vec![val]
-                }
-            } else {
-                Vec::new()
-            };
-            (ident, args)
+            let args = ak.get(1).map(|&value| list_items(ast, value));
+            (ident, args.unwrap_or_default())
         }
         _ => (extract_declarator_ident(ast, decl_node, false), Vec::new()),
     }
