@@ -678,6 +678,10 @@ fn a_captured_parameter_that_is_replaced_does_not_change_the_argument() {
 fn a_function_is_not_tainted_by_what_it_returns() {
     for body in [
         "s := &S{a: \"k\", get: func() string { return src() }}\nsink(s.a)",
+        "s := &S{a: \"k\", get: func() string { return src() }}\nsink(upper(s.a))",
+        "s := &S{a: \"k\", get: func() string { return src() }}\ns.a = append(s.a, 1)\nsink(s.a)",
+        "s := &S{a: \"k\", get: func() string { return src() }}\ng := s.get\nsink(g()) // reached",
+        "s := []S{{get: func() string { return src() }}}\nfor _, t := range s { sink(t.get()) } // reached",
         "s.get = func() string { return src() }\nsink(s.a)",
         "sink(\"q\", func() string { return src() })",
         "m := map[string]any{\"a\": func() string { return src() }}\nsink(m[\"a\"])",

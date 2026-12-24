@@ -15,8 +15,8 @@ use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
-    RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth, is_result, join_walks,
-    push_step, result, walks_cycle, widen,
+    MAYBE_RESULT_FIELD, RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth,
+    is_result, join_walks, push_step, result, walks_cycle, widen,
 };
 use crate::solver::{TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
@@ -651,12 +651,16 @@ impl SymShape {
 
     /// The function that returns `value`.
     fn function(value: Self) -> Self {
+        Self::with_field(RESULT_FIELD, value)
+    }
+
+    fn with_field(name: &str, value: Self) -> Self {
         if value.is_empty() {
             return Self::Bot;
         }
         let mut shape = Self::Bot;
         if let Self::Obj { fields, .. } = shape.ensure_obj() {
-            fields.insert(RESULT_FIELD.to_string(), value);
+            fields.insert(name.to_string(), value);
         }
         shape
     }
@@ -670,9 +674,9 @@ impl SymShape {
         } = self
         {
             for (name, field) in fields {
-                if is_result(name) {
+                if name == RESULT_FIELD {
                     field.collect(out, true, depth_exceeded);
-                } else {
+                } else if !is_result(name) {
                     field.collect_results(out, depth_exceeded);
                 }
             }
@@ -752,7 +756,7 @@ impl SymShape {
     }
 
     /// What reading `step` gives if nothing was stored there: what holds for the value as a whole.
-    /// That a composite value has a function in it holds for each part.
+    /// If a composite value has a function in it, each part may be that function.
     fn element(&self, step: &LvalOffset, max_depth: usize, depth_exceeded: &mut bool) -> Self {
         let Self::Obj { own, fields, .. } = self else {
             return Self::Bot;
@@ -763,13 +767,17 @@ impl SymShape {
         } else {
             own.clone()
         });
-        if let Some(returned) = fields.get(RESULT_FIELD) {
-            if matches!(step, LvalOffset::Field(name) if is_result(name)) {
-                element.join(returned, max_depth, depth_exceeded);
-            } else {
-                let function = Self::function(returned.clone());
-                element.join(&function, max_depth, depth_exceeded);
-            }
+        for name in [RESULT_FIELD, MAYBE_RESULT_FIELD] {
+            let Some(returned) = fields.get(name) else {
+                continue;
+            };
+            let part = match step {
+                LvalOffset::Field(step) if is_result(step) => returned.clone(),
+                // The elements of a list are alike.
+                LvalOffset::DynamicIndex => Self::with_field(name, returned.clone()),
+                _ => Self::with_field(MAYBE_RESULT_FIELD, returned.clone()),
+            };
+            element.join(&part, max_depth, depth_exceeded);
         }
         element
     }
