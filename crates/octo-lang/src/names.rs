@@ -595,7 +595,7 @@ impl PythonProject<'_> {
                 known.certain |= certain;
                 known.or_own |= or_own;
             }
-            None if certain || python_names::is_guessable(&import.path) => names.push(FullName {
+            None if certain || !import.path.starts_with('_') => names.push(FullName {
                 text,
                 certain,
                 or_own,

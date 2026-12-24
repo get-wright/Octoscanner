@@ -338,7 +338,7 @@ fn a_star_import_may_bring_any_name_nothing_else_binds() {
     for text in ["a.$F(...)", "$X.f(...)", "$X.$Y"] {
         assert_python(text, "from a import *\nf(1)\n", &[]);
     }
-    assert_python("a.open(...)", "from a import *\nopen(1)\n", &[]);
+    assert_python("a.open(...)", "from a import *\nopen(1)\n", &[2]);
     assert_python("a._f(...)", "from a import *\n_f(1)\n", &[]);
 }
 
@@ -1462,12 +1462,11 @@ fn a_star_import_of_a_known_module_brings_any_name_it_defines() {
         &files,
         &["main.py:2"],
     );
-    // Of an unknown one, it brings neither Python's own names nor private ones.
+    // Of an unknown one, it brings any name but a private one. That includes Python's own, which
+    // it replaces: `re` and `os` pass on `compile` and `open`.
     assert_python("u.MyError(...)", main, &[2]);
-    for name in ["ValueError", "print", "compile", "_r"] {
-        let source = format!("from u import *\n{name}(1)\n");
-        assert_python(&format!("u.{name}(...)"), &source, &[]);
-    }
+    assert_python("re.compile(...)", "from re import *\ncompile(1)\n", &[2]);
+    assert_python("u._r(...)", "from u import *\n_r(1)\n", &[]);
 }
 
 #[test]

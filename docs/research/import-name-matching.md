@@ -70,7 +70,7 @@ If none of these settles it, the module is unknown and the name keeps the meanin
 
 Whether a rule runs again depends only on the rule and the project, so its result never depends on which other rules are loaded. Nothing is kept in memory for the other files, and taint analysis of a file is redone only if a taint rule is among those run again. If the words of the file and its new names already show that none of these rules can match, the file is not parsed again either.
 
-Running all rules again on these files would need no such choice, but takes twice the time on Django with 25 search rules, where 1,730 of the files are concerned. Choosing by the names in the rules leaves 19.
+Running all rules again on these files would need no such choice, but takes twice the time on Django with 92 search rules, where 1,730 of the files are concerned. Choosing by the names in the rules leaves 19.
 
 `octoscanner watch` keeps the notes, and follows them again after an edit. It also remembers which project files it asked for, such as `pyproject.toml`, and notices when one comes or goes. It then runs the rules again whose answer may have changed. Watch and a new scan therefore use the same steps and give the same result.
 
@@ -114,7 +114,7 @@ This also counts a value that cannot be called, as in `except ImportError: escap
 
 - **Two packages with one name.** In Go, `http.Get(...)` means a package *named* `http`, whichever path it has. A rule has no way to say which one it means, and both reference tools read it this way.
 - **Names of packages outside the project.** Their `package` clause cannot be read, so the last part of the path is taken without a version and without the usual `go-` or `-go`: `yaml` for `gopkg.in/yaml.v3`, `bar` for `example.com/bar/v2`. Go puts a version in a path from `/v2` on, so a last part `v1` is a name: `corev1 "k8s.io/api/core/v1"` is the package `v1`, as its own clause says. This matters only when the import is renamed; otherwise the code writes the real name.
-- **`import *`, `import .` and `using namespace`.** Whether `f` comes from there is known only if the module is part of the project. If not, it is a guess, and only a rule that writes the name out (`a.f(...)`) matches. `a.$F(...)` would match every unknown name in the file. The references make the same distinction. An unknown `import *` is not taken to bring a private name or one of Python's own, such as `print` or `ValueError`.
+- **`import *`, `import .` and `using namespace`.** Whether `f` comes from there is known only if the module is part of the project. If not, it is a guess, and only a rule that writes the name out (`a.f(...)`) matches. `a.$F(...)` would match every unknown name in the file. The references make the same distinction. An unknown `import *` is not taken to bring a private name. It may bring one of Python's own: after `from os import *`, `open` is `os.open`.
 - **Metavariables in imports.** `from $M import f` and `import $X` bind the whole module name, so `$M.f(...)` then finds `f(1)` after `from a.b import f`.
 - **Import statements as patterns.** Importing `a.b` in any form also imports `a`. So `import a` in a rule matches `import a.b`, `from a import b` and `from a.b import c`, and `from a import b` matches `import a.b`. A rule with an alias, a `*` or several names matches only that form.
 - **A name assigned to is not the import.** After `from a import x`, `x = 1` gives the local name a new value and leaves `a.x` alone, so a rule `a.x = $V` does not match it. The references report it.
