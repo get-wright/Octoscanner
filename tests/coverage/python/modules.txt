@@ -1557,3 +1557,33 @@ def show(x):
 --- n.py
 def show(x):
     pass
+
+=== star-import-of-a-name-that-was-deleted
+--- a.py
+from lib import show, save
+from m import *
+show(src())
+save(src())
+late(src())
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- m.py
+show = None
+del show
+def save(x):
+    pass
+if len("ok") > 100:
+    def show(x):
+        pass
+if len("ok") == 2:
+    del save
+from other import *
+if len("ok") > 100:
+    late = None
+    del late
+--- other.py
+def late(x):
+    sink(x) #~ report

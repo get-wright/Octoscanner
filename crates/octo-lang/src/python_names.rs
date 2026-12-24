@@ -41,7 +41,8 @@ pub(crate) struct PythonExports {
     pub(crate) defined: BTreeSet<Box<str>>,
     /// Those that a `del` took away again after an `import *`.
     pub(crate) deleted: BTreeSet<Box<str>>,
-    /// The names that no statement outside of a branch binds. The module may not have them.
+    /// The names that no statement outside of a branch binds, or that one in a branch may delete.
+    /// The module may not have them.
     pub(crate) in_branch: BTreeSet<Box<str>>,
     /// Whether an `import *` is in a branch.
     pub(crate) star_in_branch: bool,
@@ -528,6 +529,19 @@ impl<'a> Resolver<'a> {
         }
         for &child in children {
             self.bindings(child, out);
+        }
+    }
+
+    /// The names that `del` takes away in a statement.
+    fn deletions(&self, id: AstNodeId, out: &mut Vec<Binding<'a>>) {
+        match self.ast.node(id).kind {
+            AstNodeKind::Delete => self.targets(Some(id), out),
+            AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Lambda => {}
+            _ => {
+                for &child in self.ast.child_ids(id) {
+                    self.deletions(child, out);
+                }
+            }
         }
     }
 
@@ -1428,41 +1442,54 @@ impl<'a> Resolver<'a> {
     /// The other names of the module's top level, `__all__` and `import *`.
     fn define(&self, body: &[AstNodeId], exports: &mut PythonExports) {
         let ast = self.ast;
-        let (mut bindings, mut outer) = (Vec::new(), Vec::new());
-        // How many bindings came before the last `del` of a name.
+        // Each binding, and whether it surely runs.
+        let mut bindings: Vec<(Binding, bool)> = Vec::new();
+        let mut outer = Vec::new();
+        // How many bindings came before the last `del` of a name, and before the last one that may
+        // not run.
         let mut gone: FxHashMap<String, usize> = FxHashMap::default();
-        let mut always = FxHashSet::default();
+        let mut perhaps_gone = FxHashMap::default();
         for &id in body {
-            let before = bindings.len();
-            self.bindings(id, &mut bindings);
-            let new = &bindings[before..];
-            if matches!(
+            let is_branch = matches!(
                 ast.node(id).kind,
                 AstNodeKind::If | AstNodeKind::Loop | AstNodeKind::Try | AstNodeKind::Opaque(_)
-            ) {
-                exports.star_in_branch |= new.iter().any(|new| matches!(new, Binding::Star(..)));
+            );
+            let mut new = Vec::new();
+            self.bindings(id, &mut new);
+            exports.star_in_branch |=
+                is_branch && new.iter().any(|new| matches!(new, Binding::Star(..)));
+            bindings.extend(new.into_iter().map(|new| (new, !is_branch)));
+            let mut deleted = Vec::new();
+            self.deletions(id, &mut deleted);
+            let deleted = deleted.iter().filter_map(Binding::name);
+            let deleted = deleted.map(|name| (name.to_string(), bindings.len()));
+            if is_branch {
+                perhaps_gone.extend(deleted);
             } else {
-                always.extend(new.iter().filter_map(Binding::name).map(Box::<str>::from));
-            }
-            if ast.node(id).kind == AstNodeKind::Delete {
-                let mut names = Vec::new();
-                self.targets(Some(id), &mut names);
-                let names = names.iter().filter_map(Binding::name);
-                gone.extend(names.map(|name| (name.to_string(), bindings.len())));
+                gone.extend(deleted);
             }
             if self.declares_outer {
                 self.outer_bindings(id, JumpKind::Global, &mut outer);
             }
         }
-        bindings.extend(outer.into_iter().map(|(_, binding)| binding));
-        let names = bindings.iter().filter_map(Binding::name);
-        let in_branch = names.filter(|name| !always.contains(*name));
-        exports.in_branch = in_branch.map(Box::from).collect();
+        bindings.extend(outer.into_iter().map(|(_, binding)| (binding, false)));
+        let mut always = BTreeSet::new();
         let mut lists = 0;
-        for (at, binding) in bindings.into_iter().enumerate() {
-            let deleted = binding.name().and_then(|name| gone.get(name));
-            if deleted.is_some_and(|&before| at < before) {
+        for (at, (binding, surely_runs)) in bindings.into_iter().enumerate() {
+            let is_before = |gone: &FxHashMap<String, usize>| {
+                let gone = binding.name().and_then(|name| gone.get(name));
+                gone.is_some_and(|&before| at < before)
+            };
+            if is_before(&gone) {
                 continue;
+            }
+            if let Some(name) = binding.name() {
+                let names = if surely_runs && !is_before(&perhaps_gone) {
+                    &mut always
+                } else {
+                    &mut exports.in_branch
+                };
+                names.insert(name.into());
             }
             match binding {
                 Binding::Other("__all__") => lists += 1,
@@ -1472,6 +1499,9 @@ impl<'a> Resolver<'a> {
                 Binding::Import(..) | Binding::Star(..) => {}
             }
         }
+        let perhaps_gone = perhaps_gone.into_keys().map(Box::from);
+        exports.in_branch.extend(perhaps_gone);
+        exports.in_branch.retain(|name| !always.contains(name));
         if lists > 0 {
             let listed = body.iter().find_map(|&id| match *ast.child_ids(id) {
                 [target, .., value]
