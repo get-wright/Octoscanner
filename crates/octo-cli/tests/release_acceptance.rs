@@ -950,6 +950,8 @@ rules:
             2,
             true,
         ),
+        ("int n, char *a, __declspec(noalias) char *s", 2, true),
+        ("int n, __declspec(noalias) char *s, char *a", 0, true),
         (
             "int n ONE TWO, char * __attribute__((nonnull)) a, char *s",
             2,
