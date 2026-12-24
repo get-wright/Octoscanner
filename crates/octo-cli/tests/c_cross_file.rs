@@ -1381,3 +1381,280 @@ fn a_database_that_matches_no_scanned_file_is_reported() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(codes(&json), [""; 0]);
 }
+
+/// Scans `files` with a database that has an entry `(file, options)` for each build, and checks that
+/// the order of the entries does not matter. Returns the places of the findings and the gaps.
+fn scan_with_entries(
+    files: &[(&str, &str)],
+    entries: &[(&str, &[&str])],
+) -> (Vec<String>, Vec<String>) {
+    let dir = make_temp_dir("several_entries");
+    let proj = dir.join("proj");
+    for (name, text) in files {
+        let path = proj.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let rules = write_cmdi_rule(&dir);
+    let mut db: Vec<Value> = (entries.iter().enumerate())
+        .map(|(i, (file, options))| {
+            let output = format!("{i}.o");
+            let mut arguments = vec!["cc", "-c", file, "-o", &output];
+            arguments.extend(*options);
+            serde_json::json!({
+                "directory": proj.to_string_lossy(), "file": file, "arguments": arguments
+            })
+        })
+        .collect();
+    let scan = |db: &[Value]| {
+        let text = serde_json::to_string(db).unwrap();
+        fs::write(proj.join("compile_commands.json"), text).unwrap();
+        run_scan_json(&rules, &proj, &[]).1
+    };
+    let json = scan(&db);
+    db.reverse();
+    let reversed = scan(&db);
+    assert_eq!(json["findings"], reversed["findings"], "{entries:?}");
+    assert_eq!(json["completeness"], reversed["completeness"]);
+    let _ = fs::remove_dir_all(&dir);
+    let findings = json["findings"].as_array().unwrap().iter();
+    let gaps = json["completeness"]["diagnostics"].as_array().unwrap();
+    (
+        findings
+            .map(|f| format!("{}:{}", f["file"].as_str().unwrap(), f["start_line"]))
+            .collect(),
+        (gaps.iter())
+            .map(|d| d["code"].as_str().unwrap().to_string())
+            .collect(),
+    )
+}
+
+/// A file that is built more than once counts with the options of each build.
+#[test]
+fn every_entry_of_a_file_is_used() {
+    let ifdef = "#ifdef SAFE\nint f(void) { return puts(getenv(\"X\")); }\n\
+                 #else\nint f(void) { return system(getenv(\"X\")); }\n#endif\n";
+    let value = "int f(void) {\n#if MODE == 1\nreturn system(getenv(\"X\"));\n#elif MODE == 2\n\
+                 return system(getenv(\"Y\"));\n#else\nreturn 0;\n#endif\n}\n";
+    // Through another macro, and as a truth value.
+    let nested = "#define LEVEL MODE\nint f(void) {\n#if LEVEL\nreturn puts(\"\");\n\
+                  #else\nreturn system(getenv(\"X\"));\n#endif\n}\n";
+    let call = "int f(void) { return RUN(getenv(\"X\")); }\n";
+    // The macro exists in one build only, where it hides the call.
+    let defaults =
+        "#ifndef RUN\n#define RUN puts\n#endif\nint f(void) { return RUN(getenv(\"X\")); }\n";
+    let with_parameter =
+        "#ifndef RUN\n#define RUN(x) puts(x)\n#endif\nint f(void) { return RUN(getenv(\"X\")); }\n";
+    let two_lines = "int f(void) { return RUN(\ngetenv(\"X\")); }\n";
+    let ambiguous = "AMBIGUOUS_PREPROCESSOR_BRANCH".to_string();
+    for (source, first, second, places) in [
+        (ifdef, &["-DSAFE"][..], &[][..], &["a.c:4"][..]),
+        (ifdef, &["-DSAFE"], &["-USAFE"], &["a.c:4"]),
+        // Nothing tells whether the compiler defines it.
+        (ifdef, &["-USAFE"], &[], &["a.c:4"]),
+        (value, &["-DMODE=1"], &["-DMODE=2"], &["a.c:3", "a.c:5"]),
+        // A value that no build has counts too, as for an unknown macro.
+        (value, &["-DMODE=1"], &["-DMODE=3"], &["a.c:3", "a.c:5"]),
+        (nested, &["-DMODE=1"], &["-DMODE=0"], &["a.c:6"]),
+        (nested, &["-DMODE"], &["-UMODE"], &["a.c:6"]),
+        (call, &["-DRUN=puts"], &["-DRUN=system"], &["a.c:1"]),
+        (call, &["-DRUN=puts"], &["-DRUN=printf"], &[]),
+        (call, &["-DRUN=system"], &[], &["a.c:1"]),
+        (defaults, &["-DRUN=system"], &[], &["a.c:4"]),
+        (defaults, &["-DRUN=printf"], &[], &[]),
+        (with_parameter, &["-DRUN=system"], &[], &["a.c:4"]),
+        (with_parameter, &["-DRUN=printf"], &[], &[]),
+        (two_lines, &["-DRUN=puts"], &["-DRUN=system"], &["a.c:2"]),
+        (two_lines, &["-DRUN=puts"], &["-DRUN=printf"], &[]),
+    ] {
+        let entries = [("a.c", first), ("a.c", second)];
+        let (found, gaps) = scan_with_entries(&[("a.c", source)], &entries);
+        assert_eq!(found, places, "{first:?} {second:?}\n{source}");
+        assert!(gaps.contains(&ambiguous), "{first:?} {second:?}: {gaps:?}");
+    }
+
+    // Four values are followed, and the rest is reported.
+    let values = ["-DRUN=a", "-DRUN=b", "-DRUN=c", "-DRUN=d", "-DRUN=system"];
+    let options: Vec<[&str; 1]> = values.iter().map(|value| [*value]).collect();
+    let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+    let (found, gaps) = scan_with_entries(&[("a.c", call)], &entries);
+    assert_eq!(found.len(), 0);
+    assert!(gaps.contains(&ambiguous), "{gaps:?}");
+
+    // What is the same in all builds is known, whatever else they differ in.
+    let entries = [("a.c", &["-DSAFE"][..]), ("a.c", &["-fPIC", "-DSAFE=1"])];
+    let (found, gaps) = scan_with_entries(&[("a.c", ifdef)], &entries);
+    assert_eq!((found.len(), gaps.len()), (0, 0), "{found:?} {gaps:?}");
+}
+
+/// Two builds often differ in the folder with their `config.h`, or in the file that they include
+/// before the first line.
+#[test]
+fn every_entry_finds_its_own_headers() {
+    let safe = "#ifndef CONF_H\n#define CONF_H\n#define RUN(x) puts(x)\n#endif\n";
+    let unsafe_ = "#ifndef CONF_H\n#define CONF_H\n#define RUN(x) system(x)\n#endif\n";
+    let include = "#include \"conf.h\"\nint f(void) { return RUN(getenv(\"X\")); }\n";
+    let plain = "\nint f(void) { return RUN(getenv(\"X\")); }\n";
+    let files = |source| {
+        [
+            ("src/a.c", source),
+            ("one/conf.h", safe),
+            ("two/conf.h", unsafe_),
+            ("three/conf.h", safe),
+            ("three/other.h", "int x;\n"),
+        ]
+    };
+    for (source, first, second, finds) in [
+        (include, &["-Ione"][..], &["-Itwo"][..], true),
+        (include, &["-Ione", "-Itwo"], &["-Itwo", "-Ione"], true),
+        (include, &["-Ione"], &["-Ithree"], false),
+        // The first folder that has the file counts, in each build.
+        (include, &["-Ione", "-Itwo"], &["-Ithree", "-Itwo"], false),
+        (
+            plain,
+            &["-include", "one/conf.h"],
+            &["-include", "two/conf.h"],
+            true,
+        ),
+        (
+            plain,
+            &["-include", "conf.h", "-Ione"],
+            &["-include", "conf.h", "-Itwo"],
+            true,
+        ),
+        (
+            plain,
+            &["-imacros", "one/conf.h"],
+            &["-imacros", "two/conf.h"],
+            true,
+        ),
+        (
+            plain,
+            &["-imacros", "one/conf.h"],
+            &["-include", "two/conf.h"],
+            true,
+        ),
+        (plain, &["-include", "two/conf.h"], &[], true),
+        (
+            plain,
+            &["-include", "one/conf.h"],
+            &["-include", "three/conf.h"],
+            false,
+        ),
+    ] {
+        let entries = [("src/a.c", first), ("src/a.c", second)];
+        let (found, gaps) = scan_with_entries(&files(source), &entries);
+        let places = if finds { vec!["src/a.c:2"] } else { Vec::new() };
+        assert_eq!(found, places, "{first:?} {second:?}");
+        assert!(!finds || !gaps.is_empty(), "{first:?} {second:?}");
+    }
+    // The same folder, written in two ways.
+    let entries = [("src/a.c", &["-Itwo"][..]), ("src/a.c", &["-Ione/../two"])];
+    let (found, gaps) = scan_with_entries(&files(include), &entries);
+    assert_eq!((found.len(), gaps.len()), (1, 0), "{found:?} {gaps:?}");
+}
+
+/// The system can have the header that another build brings along.
+#[test]
+fn a_header_that_only_one_build_finds_is_reported() {
+    let source = "#include <regex.h>\n#ifdef BUNDLED\nint f(void) { return puts(getenv(\"X\")); }\n\
+                  #else\nint f(void) { return system(getenv(\"X\")); }\n#endif\n";
+    let files = [("a.c", source), ("compat/regex.h", "#define BUNDLED 1\n")];
+    let (found, gaps) = scan_with_entries(&files, &[("a.c", &["-Icompat"]), ("a.c", &[])]);
+    assert_eq!(found, ["a.c:5"]);
+    assert!(gaps.contains(&"MISSING_HEADER".to_string()), "{gaps:?}");
+    let (found, gaps) = scan_with_entries(
+        &files,
+        &[("a.c", &["-Icompat"]), ("a.c", &["-Icompat", "-O2"])],
+    );
+    assert_eq!((found.len(), gaps.len()), (0, 0), "{found:?} {gaps:?}");
+
+    // For a header that borrows options, the builds that do not find it are not its own.
+    let files = [
+        (
+            "inc/h.h",
+            "#include <safe.h>\n#ifndef SAFE\nstatic int h(void) { return system(getenv(\"X\")); }\n#endif\n",
+        ),
+        ("lib/safe.h", "#define SAFE\n"),
+        ("s/a.c", "int a;\n"),
+        ("t/b.c", "int b;\n"),
+    ];
+    let (found, gaps) = scan_with_entries(&files, &[("s/a.c", &["-Ilib"]), ("t/b.c", &[])]);
+    assert_eq!((found.len(), gaps.len()), (0, 0), "{found:?} {gaps:?}");
+}
+
+/// A header that is found for one build includes the headers of that build.
+#[test]
+fn headers_of_different_builds_do_not_mix() {
+    let mut files = vec![
+        (
+            "a.c".to_string(),
+            "#include <h0.h>\nint f(void) { return RUN(getenv(\"X\")); }\n".to_string(),
+        ),
+        (
+            "one/last.h".to_string(),
+            "#ifdef ONE\n#define RUN puts\n#else\n#define RUN system\n#endif\n".to_string(),
+        ),
+        (
+            "two/last.h".to_string(),
+            "#ifdef ONE\n#define RUN system\n#else\n#define RUN puts\n#endif\n".to_string(),
+        ),
+    ];
+    // Reading both trees again in each header would take 2^14 times as long.
+    for i in 0..14 {
+        let next = if i == 13 {
+            "last.h".to_string()
+        } else {
+            format!("h{}.h", i + 1)
+        };
+        let guarded =
+            |rest: &str| format!("#ifndef H{i}\n#define H{i}\n{rest}#include <{next}>\n#endif\n");
+        files.push((format!("one/h{i}.h"), guarded("#undef ONE\n#define ONE\n")));
+        files.push((format!("two/h{i}.h"), guarded("#undef ONE\n")));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (&name[..], &text[..]))
+        .collect();
+    let start = std::time::Instant::now();
+    let (found, _) = scan_with_entries(&files, &[("a.c", &["-Ione"]), ("a.c", &["-Itwo"])]);
+    assert_eq!(found, [""; 0]);
+    assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
+}
+
+/// Libraries let a macro name their configuration.
+#[test]
+fn an_include_named_by_a_macro_follows_each_build() {
+    let source = "#include CONF\nint f(void) { return RUN(getenv(\"X\")); }\n";
+    let files = [
+        ("a.c", source),
+        ("one.h", "#define RUN puts\n"),
+        ("two.h", "#define RUN system\n"),
+        ("three.h", "#define RUN printf\n"),
+    ];
+    for (second, places) in [
+        ("-DCONF=\"two.h\"", &["a.c:2"][..]),
+        ("-DCONF=\"three.h\"", &[]),
+    ] {
+        let entries: [(&str, &[&str]); 2] = [("a.c", &["-DCONF=\"one.h\""]), ("a.c", &[second])];
+        let (found, _) = scan_with_entries(&files, &entries);
+        assert_eq!(found, places, "{second}");
+    }
+}
+
+/// The same rule holds for the options that a header borrows from the files next to it.
+#[test]
+fn a_header_borrows_the_options_of_all_its_neighbours() {
+    let header = "#ifdef SAFE\nstatic int h(void) { return puts(getenv(\"X\")); }\n\
+                  #else\nstatic int h(void) { return system(getenv(\"X\")); }\n#endif\n";
+    let files = [("h.h", header), ("a.c", "int a;\n"), ("b.c", "int b;\n")];
+    for (first, second, finds) in [
+        (&["-DSAFE"][..], &[][..], true),
+        (&["-DSAFE"], &["-USAFE"], true),
+        (&["-DSAFE=1"], &["-DSAFE=2"], false),
+        (&["-DSAFE", "-O2"], &["-DSAFE"], false),
+    ] {
+        let (found, _) = scan_with_entries(&files, &[("a.c", first), ("b.c", second)]);
+        assert_eq!(!found.is_empty(), finds, "{first:?} {second:?}: {found:?}");
+    }
+}

@@ -209,6 +209,73 @@ int main(int c, char **v) {
     }
 }
 
+=== if-value-per-branch
+#ifndef FOO
+#define LEVEL 1
+#else
+#define LEVEL 2
+#endif
+int main() {
+    char *p = src();
+#if LEVEL == 1
+    sink(p); //~ report
+#endif
+    p = "x";
+#if LEVEL == 1
+    sink(p);
+#endif
+}
+
+=== if-value-in-one-branch
+#ifdef FOO
+#define HAVE_SAFE 1
+#endif
+#define SAFE HAVE_SAFE
+int main() {
+    char *p = src();
+#if SAFE
+    p = "x";
+#endif
+    sink(p); //~ report
+#if SAFE
+    puts(p);
+#else
+    sink(p); //~ report
+    p = "x";
+    sink(p);
+#endif
+}
+
+=== if-with-a-call-per-branch
+#ifdef FOO
+#define VER(x) 1
+#else
+#define VER(x) 0
+#endif
+int main() {
+#if (0 && VER(3)) || 1
+    sink(src()); //~ report
+    sink("x");
+#endif
+}
+
+=== macro-renames-per-branch
+static void one(char *p) { sink(p); } //~ report
+static void two(char *p) { puts(p); }
+static void three(char *p) { sink(p); }
+#ifndef FOO
+#define RUN one
+#define SHOW two
+#else
+#define RUN two
+#define SHOW puts
+#endif
+int main() {
+    RUN(src());
+    SHOW(src());
+    three("x");
+}
+
 === ifdef-else
 int main() {
     char *p;

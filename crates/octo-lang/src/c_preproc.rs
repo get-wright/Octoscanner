@@ -11,6 +11,7 @@ use octo_core::{
     SpanMapEntry,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -21,12 +22,21 @@ use std::sync::Arc;
 pub struct PreprocConfig {
     /// Additional header search directories (`-I` / `--include-dir`), searched in order.
     pub include_dirs: Vec<PathBuf>,
-    /// Predefined macros (`-D NAME` as `None`, `-D NAME=VALUE` as `Some(value)`).
+    /// The order of each build, if the file is built in several ways that do not search the same
+    /// directories in the same order.
+    pub include_orders: Arc<[Vec<PathBuf>]>,
+    /// The options are those of other files. A build that does not find a header is then not one that
+    /// uses it.
+    pub is_borrowed: bool,
+    /// Predefined macros (`-D NAME` as `None`, `-D NAME=VALUE` as `Some(value)`). A name that is
+    /// there more than once can have each of the values.
     pub defines: Vec<(String, Option<String>)>,
-    /// Explicitly undefined macros (`-U NAME`), distinguished from unknown build flags.
+    /// Explicitly undefined macros (`-U NAME`), distinguished from unknown build flags. A name that
+    /// is also in `defines` can be either.
     pub undefines: Vec<String>,
-    /// Files that count as included before the first line (`-include`, `-imacros`).
-    pub forced_includes: Vec<ForcedInclude>,
+    /// Files that count as included before the first line (`-include`, `-imacros`), for each way in
+    /// which the file is built.
+    pub forced_includes: Vec<Vec<ForcedInclude>>,
     /// Maximum nested macro expansion depth (default `32`).
     pub max_macro_depth: u32,
     /// Maximum nested `#include` depth (default `16`).
@@ -41,6 +51,8 @@ impl Default for PreprocConfig {
     fn default() -> Self {
         Self {
             include_dirs: Vec::new(),
+            include_orders: Arc::default(),
+            is_borrowed: false,
             defines: Vec::new(),
             undefines: Vec::new(),
             forced_includes: Vec::new(),
@@ -52,8 +64,12 @@ impl Default for PreprocConfig {
     }
 }
 
+/// How many definitions of a macro, or files for one `#include`, are followed. The others are left
+/// out, and reported with [`IncompleteCode::AmbiguousPreprocessorBranch`].
+pub(crate) const MAX_VARIANTS: usize = 4;
+
 /// A file that the build options include before the first line of the source.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ForcedInclude {
     pub name: String,
     /// The folder of the build, where the file is looked for first.
@@ -61,6 +77,9 @@ pub struct ForcedInclude {
     /// `-imacros`: the text of the file does not count, only its macros.
     pub only_macros: bool,
 }
+
+/// The search order of each build that the current code belongs to.
+type SearchOrders<'c> = Rc<[&'c [PathBuf]]>;
 
 /// Header file read and expanded during bounded C preprocessing.
 #[derive(Clone, Debug)]
@@ -237,11 +256,17 @@ pub(crate) fn preprocess_c(
     root_text: &str,
     config: &PreprocConfig,
 ) -> PreprocOutput {
+    let orders: SearchOrders = match &config.include_orders[..] {
+        [] => Rc::new([&config.include_dirs[..]]),
+        orders => orders.iter().map(Vec::as_slice).collect(),
+    };
     let mut pp = Preprocessor {
         config,
+        orders,
         macros: FxHashMap::default(),
         include_stack: Vec::new(),
         in_forced_include: false,
+        in_condition: false,
         next_header_file_id: root_file_id.0.saturating_add(100_000),
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
@@ -261,12 +286,11 @@ pub(crate) fn preprocess_c(
         reported_sites: FxHashSet::default(),
     };
 
-    // Seed explicit `-U` undefines first, then `-D` definitions (defines win if also listed).
+    // Seed what each macro may be, with synthetic origin at file start.
+    let mut may_be: FxHashMap<&String, Vec<Option<MacroDef>>> = FxHashMap::default();
     for name in &config.undefines {
-        pp.macros.insert(name.clone(), Rc::new([None]));
+        may_be.insert(name, vec![None]);
     }
-
-    // Seed command-line `-D` definitions with synthetic origin at file start.
     let cli_origin = OriginSpan::direct(root_file_id, ByteSpan::new(0, 0));
     for (name, val) in &config.defines {
         let body_text = val.as_deref().unwrap_or("1");
@@ -279,16 +303,17 @@ pub(crate) fn preprocess_c(
                 t
             })
             .collect();
-        pp.macros.insert(
-            name.clone(),
-            Rc::new([Some(MacroDef {
-                name: name.clone(),
-                params: None,
-                is_variadic: false,
-                has_token_paste: body.iter().any(|t| t.text == "##"),
-                body,
-            })]),
-        );
+        let def = MacroDef {
+            name: name.clone(),
+            params: None,
+            is_variadic: false,
+            has_token_paste: body.iter().any(|t| t.text == "##"),
+            body,
+        };
+        push_unique_macro_variant(may_be.entry(name).or_default(), &Some(def));
+    }
+    for (name, defs) in may_be {
+        pp.macros.insert(name.clone(), defs.into());
     }
 
     if let Some(p) = root_path {
@@ -297,14 +322,26 @@ pub(crate) fn preprocess_c(
     }
 
     pp.in_forced_include = true;
-    let (macro_files, files): (Vec<_>, Vec<_>) =
-        (config.forced_includes.iter()).partition(|file| file.only_macros);
-    for file in macro_files {
-        pp.include_file(&file.name, true, Some(&file.dir), cli_origin, 0);
-    }
-    pp.drop_output();
-    for file in files {
-        pp.include_file(&file.name, true, Some(&file.dir), cli_origin, 0);
+    // Two builds can name the same file from different folders. This is not known earlier, as the
+    // file can appear while `watch` runs.
+    let real_path = |file: &&ForcedInclude| {
+        fs::canonicalize(file.dir.join(&file.name)).unwrap_or_else(|_| PathBuf::from(&file.name))
+    };
+    for only_macros in [true, false] {
+        let mut seen: FxHashSet<Vec<PathBuf>> = FxHashSet::default();
+        let mut lists: Vec<Vec<&ForcedInclude>> = (config.forced_includes.iter())
+            .map(|list| list.iter().filter(|file| file.only_macros == only_macros))
+            .map(Iterator::collect)
+            .collect();
+        lists.retain(|list| seen.insert(list.iter().map(real_path).collect()));
+        pp.include_each(&lists, cli_origin, |pp, list| {
+            for file in list {
+                pp.include_file(&file.name, true, Some(&file.dir), cli_origin, 0);
+            }
+        });
+        if only_macros {
+            pp.drop_output();
+        }
     }
     pp.in_forced_include = false;
 
@@ -328,10 +365,13 @@ pub(crate) fn preprocess_c(
 
 struct Preprocessor<'c> {
     config: &'c PreprocConfig,
+    orders: SearchOrders<'c>,
     macros: MacroTable,
     include_stack: Vec<PathBuf>,
     /// Whether the build options still include files, before the first line of the source.
     in_forced_include: bool,
+    /// Whether the tokens of an `#if` are being expanded.
+    in_condition: bool,
     next_header_file_id: u32,
     included_headers: Vec<IncludedHeader>,
     include_facts: IncludeFacts,
@@ -1009,6 +1049,20 @@ impl<'c> Preprocessor<'c> {
             return;
         }
 
+        // `#include NAME` with several values of `NAME`.
+        if let Some(name) = args.first().filter(|t| t.kind == TokKind::Ident)
+            && let Some(may_be) = self.macros.get(&name.text).cloned()
+            && may_be.iter().flatten().count() > 1
+        {
+            let defs: Vec<&MacroDef> = may_be.iter().flatten().collect();
+            self.include_each(&defs, dir_origin, |pp, def| {
+                let only = Rc::new([Some((*def).clone())]);
+                pp.macros.insert(name.text.clone(), only);
+                pp.handle_include(args, current_dir, dir_origin, include_depth);
+            });
+            return;
+        }
+
         let Some((header_name, is_quoted)) = parse_include_target(args, self) else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
             return;
@@ -1031,14 +1085,53 @@ impl<'c> Preprocessor<'c> {
         dir_origin: OriginSpan,
         include_depth: u32,
     ) {
-        let resolved = self.resolve_header(header_name, is_quoted, current_dir);
-        let Some(path) = resolved else {
-            self.record(dir_origin, IncompleteCode::MissingHeader);
-            self.note_unresolved(header_name.to_string());
-            return;
-        };
+        let ways = self.resolve_header(header_name, is_quoted, current_dir);
+        self.include_each(&ways, dir_origin, |pp, (path, orders)| {
+            let outer = std::mem::replace(&mut pp.orders, Rc::clone(orders));
+            if let Some(path) = path {
+                pp.include_path(path, header_name, dir_origin, include_depth);
+            } else {
+                pp.record(dir_origin, IncompleteCode::MissingHeader);
+                pp.note_unresolved(header_name.to_string());
+            }
+            pp.orders = outer;
+        });
+    }
 
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    /// Goes on with each of `ways` from here, as with the branches of an unknown condition.
+    fn include_each<T>(
+        &mut self,
+        ways: &[T],
+        origin: OriginSpan,
+        mut include: impl FnMut(&mut Self, &T),
+    ) {
+        if ways.len() < 2 {
+            return ways.iter().for_each(|way| include(self, way));
+        }
+        self.record(origin, IncompleteCode::AmbiguousPreprocessorBranch);
+        let unknown_from = self.enter_unknown_condition();
+        let mut frame = CondFrame {
+            saved_state: Some(self.macros.clone()),
+            seen_else: true,
+            ..CondFrame::default()
+        };
+        for way in ways.iter().take(MAX_VARIANTS) {
+            self.restore_saved_macros(&frame);
+            include(self, way);
+            self.capture_branch_macros(&mut frame);
+        }
+        self.finalize_ambiguous_macros(frame);
+        self.leave_condition(unknown_from);
+    }
+
+    fn include_path(
+        &mut self,
+        path: &Path,
+        header_name: &str,
+        dir_origin: OriginSpan,
+        include_depth: u32,
+    ) {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // The source itself, a header analyzed on its own. It comes right after.
         if self.in_forced_include && self.include_stack.first() == Some(&canon) {
             return;
@@ -1046,7 +1139,7 @@ impl<'c> Preprocessor<'c> {
         if self.include_stack.contains(&canon) {
             // Benign mutually-guarded headers (e.g., A.h <-> B.h with `#ifndef GUARD`)
             // are skipped silently once GUARD is active; unguarded cycles still degrade.
-            if let Ok(content) = fs::read_to_string(&path)
+            if let Ok(content) = fs::read_to_string(path)
                 && has_active_include_guard(&content, &self.macros)
             {
                 return;
@@ -1056,7 +1149,7 @@ impl<'c> Preprocessor<'c> {
             return;
         }
 
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(content) = fs::read_to_string(path) else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
             self.note_unresolved(header_name.to_string());
             return;
@@ -1067,7 +1160,7 @@ impl<'c> Preprocessor<'c> {
         let content_arc: Arc<str> = Arc::from(content);
         self.included_headers.push(IncludedHeader {
             file_id: header_id,
-            path: path.clone(),
+            path: path.to_path_buf(),
         });
 
         self.include_stack.push(canon);
@@ -1078,6 +1171,7 @@ impl<'c> Preprocessor<'c> {
 
     /// Forgets the text so far, but not the macros.
     fn drop_output(&mut self) {
+        self.include_facts.conditional.clear();
         self.out_buf.clear();
         self.span_entries.clear();
         self.last_tok_kind = None;
@@ -1088,25 +1182,49 @@ impl<'c> Preprocessor<'c> {
         self.at_line_start = true;
     }
 
+    /// The file that an `#include` means, or `None` if it is not found, with the builds for which it
+    /// is so. There are several if the builds do not find the same.
     fn resolve_header(
         &self,
         header_name: &str,
         is_quoted: bool,
         current_dir: Option<&Path>,
-    ) -> Option<PathBuf> {
-        if is_quoted && let Some(dir) = current_dir {
-            let candidate = dir.join(header_name);
-            if candidate.is_file() {
-                return Some(candidate);
+    ) -> Vec<(Option<PathBuf>, SearchOrders<'c>)> {
+        let path_in = |dir: &Path| Some(dir.join(header_name)).filter(|path| path.is_file());
+        let beside = current_dir.filter(|_| is_quoted).and_then(path_in);
+        if beside.is_some() || self.orders.len() == 1 {
+            let path = beside.or_else(|| self.orders[0].iter().find_map(|dir| path_in(dir)));
+            return vec![(path, Rc::clone(&self.orders))];
+        }
+        // Builds share most directories, so ask for each one once.
+        let has_file: FxHashSet<&PathBuf> = (self.config.include_dirs.iter())
+            .filter(|dir| path_in(dir).is_some())
+            .collect();
+        let mut builds_of: BTreeMap<Option<&PathBuf>, Vec<&'c [PathBuf]>> = BTreeMap::new();
+        for order in self.orders.iter() {
+            let dir = order.iter().find(|dir| has_file.contains(dir));
+            builds_of.entry(dir).or_default().push(order);
+        }
+        if self.config.is_borrowed && builds_of.len() > 1 {
+            builds_of.remove(&None);
+        }
+        // Two directories can be the same one. Of hundreds, only the first few are followed.
+        let mut ways: Vec<(Option<PathBuf>, Vec<&'c [PathBuf]>)> = Vec::new();
+        let real_path = |path: &Option<PathBuf>| fs::canonicalize(path.as_ref()?).ok();
+        for (dir, builds) in builds_of {
+            let path = dir.map(|dir| dir.join(header_name));
+            let real = real_path(&path);
+            if let Some(way) = ways.iter_mut().find(|way| real_path(&way.0) == real) {
+                way.1.extend(builds);
+            } else if ways.len() < MAX_VARIANTS {
+                ways.push((path, builds));
+            } else {
+                break;
             }
         }
-        for inc_dir in &self.config.include_dirs {
-            let candidate = inc_dir.join(header_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        None
+        (ways.into_iter())
+            .map(|(path, builds)| (path, builds.into()))
+            .collect()
     }
 
     fn expand_tokens(
@@ -1135,17 +1253,44 @@ impl<'c> Preprocessor<'c> {
                     i += 1;
                     continue;
                 }
+                let is_call = may_be.len() > 1 && tokens.get(i + 1).is_some_and(|t| t.text == "(");
+                let close = (is_call
+                    .then(|| parse_macro_call_args(tokens, i + 1))
+                    .flatten())
+                .map(|(_, close)| close);
                 if may_be.len() > 1 {
                     self.record(tok.origin, IncompleteCode::AmbiguousPreprocessorBranch);
+                    if self.in_condition {
+                        // This stands for the arguments too.
+                        out.push(PpToken {
+                            kind: TokKind::UnknownSym,
+                            text: String::new(),
+                            ..tok.clone()
+                        });
+                        i = close.unwrap_or(i) + 1;
+                        continue;
+                    }
                 }
 
+                // `NAME(x)` where `NAME` stands for one function or another: the call belongs to each.
+                let call = close.map(|close| {
+                    let args = self.expand_tokens(&tokens[i + 1..=close], depth, hideset);
+                    (args, close + 1)
+                });
                 let mut expanded_variants: Vec<Vec<PpToken>> = Vec::new();
                 let mut max_next_i = i + 1;
                 let mut matched_any = false;
-                for def in may_be.iter().flatten().take(4) {
-                    if let Some((exp, next_i)) =
+                for def in may_be.iter().flatten().take(MAX_VARIANTS) {
+                    if let Some((mut exp, mut next_i)) =
                         self.expand_single_macro(def, tokens, i, depth, hideset)
                     {
+                        if let Some((args, end)) = &call
+                            && next_i == i + 1
+                            && !exp.is_empty()
+                        {
+                            exp.extend(args.iter().cloned());
+                            next_i = *end;
+                        }
                         matched_any = true;
                         max_next_i = max_next_i.max(next_i);
                         if !exp.is_empty() {
@@ -1326,7 +1471,9 @@ impl<'c> Preprocessor<'c> {
         }
 
         let mut hideset = FxHashSet::default();
+        self.in_condition = true;
         let expanded = self.expand_tokens(&pre, 0, &mut hideset);
+        self.in_condition = false;
         let mut parser = IfExprParser {
             tokens: &expanded,
             pos: 0,
@@ -1605,8 +1752,7 @@ fn push_unique_macro_variant(list: &mut Vec<Option<MacroDef>>, item: &Option<Mac
     }
 }
 
-/// Combines multiple expanded token sequences from conflicting unknown-`#ifdef` macro
-/// definitions into a syntax-safe conservative form (`(0 ? (v1) : (v2))` for expressions
+/// Combines the expanded token sequences of a macro that has several possible definitions into a syntax-safe conservative form (`(0 ? (v1) : (v2))` for expressions
 /// or `if (1) { v1; } else { v2; }` for statement-shaped macros).
 fn combine_ambiguous_macro_variants(
     variants: Vec<Vec<PpToken>>,
@@ -1682,10 +1828,10 @@ fn has_open_macro_call(tokens: &[PpToken], macros: &MacroTable) -> bool {
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok.kind == TokKind::Ident {
-            let is_fn_macro = macros
-                .get(&tok.text)
-                .is_some_and(|defs| defs.iter().flatten().any(|d| d.params.is_some()));
-            if is_fn_macro
+            let takes_call = macros.get(&tok.text).is_some_and(|defs| {
+                defs.len() > 1 || defs.iter().flatten().any(|d| d.params.is_some())
+            });
+            if takes_call
                 && tokens.get(i + 1).is_some_and(|t| t.text == "(")
                 && parse_macro_call_args(tokens, i + 1).is_none()
             {
