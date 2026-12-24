@@ -1311,6 +1311,18 @@ func copied(isOn bool) {
 	sink(*q) //~ report
 }
 
+func beside(isOn bool) {
+	x, y := "ok", "ok"
+	p := &x
+	if isOn {
+		p = &y
+	}
+	var q *string
+	x, q = src(), p
+	sink(*q) //~ report
+	sink(y)
+}
+
 === pointer-of-literal-with-outer-name
 package m
 

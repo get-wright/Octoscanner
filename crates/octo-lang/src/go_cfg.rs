@@ -1428,14 +1428,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             self.ast.op_text(id) == ":=" || self.ast.node(id).detail == AstNodeDetail::VarDecl;
         let origin = self.ast.origin_span(id);
         let first = IlNodeId(self.next_instr);
-        let writes_through =
-            |target: &Target| matches!(target, Target::Place { others, .. } if !others.is_empty());
-        let is_parallel = targets.len() > 1 && targets.iter().any(writes_through);
+        let is_parallel = targets.len() > 1;
         for (target, (src, points_to)) in targets.into_iter().zip(values) {
             self.assign_to((id, origin), target, src, is_short_decl, points_to);
         }
         if is_parallel {
-            // In `*p, q = v, p`, the value for `q` was read before the write.
+            // In `*p, q = v, p`, what `q` gets was read before the write.
             self.update_possible(first, &[], None);
         }
     }
