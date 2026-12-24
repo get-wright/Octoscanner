@@ -771,7 +771,8 @@ impl<'a> Resolver<'a> {
                 self.walk_comprehension(id, children);
             }
             AstNodeKind::If => self.walk_if(children),
-            AstNodeKind::BoolOp => {
+            // Broken code may lack an operand.
+            AstNodeKind::BoolOp if children.len() == 2 => {
                 let otherwise = self.walk_condition(id);
                 self.join(&otherwise);
             }

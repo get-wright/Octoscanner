@@ -1922,7 +1922,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 Rval::new(Some(id), origin, RvalKind::Container(parts))
             }
             AstNodeKind::Call => self.lower_call(id, as_stmt_step),
-            AstNodeKind::BoolOp if self.assigns(id) => self.lower_bool_op(id),
+            AstNodeKind::BoolOp if self.ast.child_ids(id).len() == 2 && self.assigns(id) => {
+                self.lower_bool_op(id)
+            }
             AstNodeKind::BinaryOp | AstNodeKind::BoolOp => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if kids.len() >= 2 {

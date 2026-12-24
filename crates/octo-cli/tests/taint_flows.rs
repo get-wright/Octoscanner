@@ -1627,6 +1627,27 @@ def f(c):
     assert_eq!(steps, [2, 7, 8, 9]);
 }
 
+#[test]
+fn a_python_condition_with_a_missing_operand_does_not_end_the_scan() {
+    let whole = "sink(src())\n";
+    let deep = format!("from m import g\nx = {}(p := b)\n", "a or ".repeat(400));
+    for broken in [
+        "from m import g\nx = a and and b\n",
+        "def f(a, b):\n    x = (p := a) and and b\n",
+        "def f(a, b):\n    if (p := a) and and b:\n        pass\n",
+        "from m import g\nassert not\n",
+        &deep,
+    ] {
+        let out = scan(
+            &taint_rule("python", &["src()"], &[], false),
+            &[("a.py", broken), ("b.py", whole)],
+            &[],
+        );
+        let findings = out.report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{broken}");
+    }
+}
+
 const NOT_CHECKED: &str = "Note: lost taint was not checked. Pass --report-lost-taint to report \
                            where tainted data leaves the analyzed code.";
 
