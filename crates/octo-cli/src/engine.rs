@@ -14,14 +14,14 @@ use crate::scan::{
     GoMetadataLoad, TWO_PASS_CFG_THRESHOLD, bind_tu_taint_specs, build_glob_set,
     classify_excluded_dir, compute_header_rel_path, discover_go_metadata,
     filter_spec_covered_incomplete, hydrate_trace_snippets, is_active_target_language,
-    is_default_excluded_file, language_for_path, normalize_slashes, record_incomplete,
-    remap_tu_headers, visit_lost_batch,
+    is_default_excluded_file, language_for_path, normalize_slashes, raw_taint_finding,
+    record_incomplete, remap_tu_headers, visit_lost_batch,
 };
 use octo_core::{
     ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
     IncompleteCollector, IncompleteSiteKey, LanguageId, PathExistenceProbe, ProgramModel,
-    RawFinding, RawSpecMatch, RawTraceStep, ReportHeader, RuleConfigError, RuleDescriptor, RuleId,
-    RuleMode, ScanReport, build_scan_report, classify_exit_code, limits,
+    RawFinding, RawSpecMatch, ReportHeader, RuleConfigError, RuleDescriptor, RuleId, RuleMode,
+    ScanReport, build_scan_report, classify_exit_code, limits,
 };
 use octo_lang::{
     CBuildMetadata, CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig,
@@ -1002,34 +1002,10 @@ fn collect_interproc_raw_findings(
     for tout in outputs {
         incomplete.extend(tout.incomplete);
         for tf in tout.findings {
-            let Some(meta) = rule_meta_by_id.get(&tf.rule_id) else {
-                continue;
-            };
-            let rel_path = file_paths.get(&tf.sink_file).cloned().unwrap_or_default();
-            let trace = tf
-                .trace
-                .into_iter()
-                .map(|step| {
-                    let step_rel = file_paths.get(&step.file).cloned().unwrap_or_default();
-                    RawTraceStep {
-                        kind: step.kind,
-                        file: step.file,
-                        rel_path: step_rel,
-                        span: step.span,
-                        message: step.message,
-                    }
-                })
-                .collect();
-            findings.push(RawFinding {
-                rule_id: tf.rule_id,
-                rule_name: meta.rule_id.clone(),
-                severity: meta.severity,
-                message: meta.message.clone(),
-                file: tf.sink_file,
-                rel_path,
-                span: tf.sink_span,
-                trace,
-            });
+            if let Some(meta) = rule_meta_by_id.get(&tf.rule_id) {
+                let path_of = |file| file_paths.get(&file).cloned().unwrap_or_default();
+                findings.push(raw_taint_finding(tf, meta, path_of));
+            }
         }
     }
     (findings, incomplete)
@@ -3406,8 +3382,6 @@ impl WorkspaceEngine {
                         }
                     }
                 }
-
-                let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
                 let changed_span_refs: BTreeMap<FileId, (&FileSpanMap, &FileSpanMap)> =
                     changed_span_maps
                         .iter()
@@ -3462,7 +3436,6 @@ impl WorkspaceEngine {
                         model: &self.program_model,
                         cfgs: &cfg_map,
                         raw_specs_by_file: &raw_specs_by_file,
-                        file_texts: &file_texts_map,
                         rule_id: job.rule_id,
                         library_models: &self.library_models_py,
                         limits: &taint_limits,
@@ -3496,7 +3469,7 @@ impl WorkspaceEngine {
                     );
                 }
 
-                for (rule_name, rule_id, cache, tout, sstats) in solved_rules {
+                for (rule_name, _, cache, tout, sstats) in solved_rules {
                     let Some(meta) = self.rule_meta_by_name.get(&rule_name) else {
                         continue;
                     };
@@ -3506,42 +3479,15 @@ impl WorkspaceEngine {
                     stats.early_cutoff_2_hits += sstats.early_cutoffs;
                     stats.spans_rematerialized += sstats.spans_rematerialized;
 
-                    let mut rule_findings = Vec::with_capacity(tout.findings.len());
-                    for tf in tout.findings {
-                        let rel_path = self
-                            .files
-                            .get(&tf.sink_file)
-                            .map(|r| r.rel_path.clone())
-                            .unwrap_or_default();
-                        let trace = tf
-                            .trace
-                            .into_iter()
-                            .map(|step| {
-                                let step_rel = self
-                                    .files
-                                    .get(&step.file)
-                                    .map(|r| r.rel_path.clone())
-                                    .unwrap_or_default();
-                                RawTraceStep {
-                                    kind: step.kind,
-                                    file: step.file,
-                                    rel_path: step_rel,
-                                    span: step.span,
-                                    message: step.message,
-                                }
-                            })
-                            .collect();
-                        rule_findings.push(RawFinding {
-                            rule_id,
-                            rule_name: meta.rule_id.clone(),
-                            severity: meta.severity,
-                            message: meta.message.clone(),
-                            file: tf.sink_file,
-                            rel_path,
-                            span: tf.sink_span,
-                            trace,
-                        });
-                    }
+                    let path_of = |file| {
+                        let record = self.files.get(&file);
+                        record.map(|r| r.rel_path.clone()).unwrap_or_default()
+                    };
+                    let rule_findings = tout
+                        .findings
+                        .into_iter()
+                        .map(|tf| raw_taint_finding(tf, meta, path_of))
+                        .collect();
                     self.cached_taint_findings
                         .insert(rule_name.clone(), rule_findings);
                     self.cached_taint_incomplete
@@ -3729,7 +3675,6 @@ impl WorkspaceEngine {
                     .iter()
                     .map(|(&fid, v)| (fid, v.as_slice()))
                     .collect();
-                let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
                 let outputs: Vec<InterprocOutput> = rule_ids_set
                     .into_iter()
                     .map(|rid| {
@@ -3737,7 +3682,6 @@ impl WorkspaceEngine {
                             &self.go_program_model,
                             &cfg_map,
                             &raw_specs_by_file,
-                            &file_texts_map,
                             rid,
                             &self.library_models_go,
                             &taint_limits,
@@ -4363,7 +4307,6 @@ impl WorkspaceEngine {
         let rule_meta_by_id: FxHashMap<RuleId, &CompiledRuleMeta> =
             self.rule_meta_by_name.values().map(|m| (m.id, m)).collect();
         let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-        let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
         let empty_bound: BTreeMap<FuncId, &BoundTaintSpecs> = BTreeMap::new();
         let outputs: Vec<InterprocOutput> = rule_ids_set
             .into_iter()
@@ -4374,7 +4317,6 @@ impl WorkspaceEngine {
                     &cfg_map,
                     prebound,
                     &empty_raw_specs,
-                    &file_texts_map,
                     rid,
                     &self.library_models_c,
                     taint_limits,
