@@ -17,6 +17,7 @@ mod go_lower;
 mod go_pattern;
 mod header_lookup;
 mod index;
+mod nesting;
 mod parser_pool;
 mod pattern_rewrite;
 mod python_cfg;
@@ -50,9 +51,10 @@ pub use c_index::{
     CBuildMetadata, CCallHint, CFileIndexSummary, CFlagSet, CFuncSummary, CIndexConfig,
     CompileCommandEntry, build_c_program_model_from_summaries, extract_c_file_index_summary,
     is_c_header_path, load_c_build_metadata, parse_c_compiler_flags, parse_compile_commands_json,
-    parse_compile_flags_txt, parse_define_flag, resolve_include_dir, split_shell_command,
+    parse_compile_flags_txt, parse_define_flag, read_build_file, resolve_include_dir,
+    split_shell_command,
 };
-pub use c_preproc::{IncludedHeader, PreprocConfig};
+pub use c_preproc::{ForcedInclude, IncludedHeader, PreprocConfig};
 pub use cpp_cfg::{CppProjectTypes, extract_cpp_known_types};
 pub use cpp_index::{
     CppCallHint, CppClassSummary, CppFileIndexSummary, CppFuncSummary, CppIndexConfig,
@@ -71,6 +73,7 @@ pub use index::{
     CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageIndexAdapter,
     ProgramIndex, PythonIndexAdapter,
 };
+pub use nesting::InnerCall;
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, PythonIndexConfig, PythonIndexState,
     build_program_model_from_summaries, build_program_model_with_state,

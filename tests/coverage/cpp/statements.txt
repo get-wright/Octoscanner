@@ -72,20 +72,20 @@ int main() {
 === if-declares
 int main() {
     if (char *p = src()) {
-        sink(p); //~ report, gap #26
+        sink(p); //~ report
     }
 }
 
 === if-with-initializer
 int main() {
     if (auto p = src(); p) {
-        sink(p); //~ report, gap #26
+        sink(p); //~ report
     }
 }
 
 === if-declaration-calls
 int snk(const char *p) {
-    sink(p); //~ report, gap #26
+    sink(p); //~ report
     return 1;
 }
 int main() {
@@ -106,7 +106,7 @@ int main() {
 int main() {
     switch (auto p = src(); p[0]) {
     default:
-        sink(p); //~ report, gap #26
+        sink(p); //~ report
     }
 }
 
@@ -124,7 +124,7 @@ int n;
 char *nx(int) { return n++ ? 0 : src(); }
 int main() {
     while (char *p = nx(1)) {
-        sink(p); //~ report, gap #26
+        sink(p); //~ report
     }
 }
 
@@ -141,7 +141,7 @@ int main() {
 int main() {
     std::vector<std::string> v = {src()};
     for (auto s : v) {
-        sink(s); //~ report, gap #26
+        sink(s); //~ report
     }
 }
 
@@ -150,7 +150,7 @@ int main() {
 int main() {
     std::vector<std::string> v = {src()};
     for (const auto &s : v) {
-        sink(s); //~ report, gap #26
+        sink(s); //~ report
     }
 }
 
@@ -161,10 +161,10 @@ std::vector<std::string> g() {
 }
 int main() {
     for (const auto &s : g()) {
-        sink(s); //~ report, gap #26
+        sink(s); //~ report
     }
     for (const std::string &s : {std::string(src())}) {
-        sink(s); //~ report, gap #26
+        sink(s); //~ report
     }
 }
 
@@ -175,7 +175,7 @@ int main() {
     for (char c : v) {
         o += c;
     }
-    sink(o); //~ report, gap #26
+    sink(o); //~ report
 }
 
 === range-for-sets-variable
@@ -238,10 +238,10 @@ int main() {
     std::map<std::string, std::string> m;
     m["a"] = src();
     for (auto &[k, v] : m) {
-        sink(v); //~ report, gap no-issue: structured bindings, after #26 also in a range-for
+        sink(v); //~ report
     }
     for (const auto &kv : m) {
-        sink(kv.second); //~ report, gap #26
+        sink(kv.second); //~ report
     }
 }
 
@@ -282,4 +282,78 @@ void f() {
 }
 int main() {
     try { f(); } catch (E &e) { sink(e.v); } //~ report, gap no-issue: values carried by an exception
+}
+
+=== range-for-left-by-break
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (auto &s : v) {
+        s = src();
+        break;
+    }
+    sink(v[0]); //~ report
+}
+
+=== range-for-left-by-return
+#include <vector>
+void fill(std::vector<std::string> &v) {
+    for (auto &s : v) {
+        s = src();
+        return;
+    }
+}
+int main() {
+    std::vector<std::string> v;
+    v.push_back("a");
+    fill(v);
+    sink(v[0]); //~ report
+}
+
+=== range-for-over-type-with-const-in-its-name
+#include <vector>
+struct constraint {
+    std::string v, w;
+};
+int main() {
+    std::vector<constraint> l(1);
+    for (constraint &c : l)
+        c.v = src();
+    sink(l[0].v); //~ report
+    sink(l[0].w);
+}
+
+=== range-for-with-initializer
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (std::string p = src(); auto &s : v) {
+        sink(p); //~ report
+        s = p;
+    }
+    sink(v[0]); //~ report
+}
+
+=== range-for-over-pointers
+#include <vector>
+struct T {
+    std::string v;
+};
+int main() {
+    T t;
+    std::vector<T *> l = {&t};
+    for (const auto &p : l)
+        p->v = src();
+    sink(l[0]->v); //~ report
+}
+
+=== range-for-sets-copy-is-clean
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (auto s : v) {
+        s = src();
+        sink(s); //~ report
+    }
+    sink(v[0]);
 }

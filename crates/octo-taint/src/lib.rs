@@ -4,6 +4,7 @@
 
 mod bind;
 mod call;
+mod inner;
 mod interproc;
 mod lost;
 mod models;

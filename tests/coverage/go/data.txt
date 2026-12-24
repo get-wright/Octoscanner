@@ -249,7 +249,7 @@ func g(p *T) { (*p).v = src() }
 func f() {
 	var x T
 	g(&x)
-	sink(x.v) //~ report, gap #22
+	sink(x.v) //~ report
 }
 
 === value-parameter-is-a-copy
@@ -273,7 +273,7 @@ type T struct{ v string }
 func f() {
 	p := &T{}
 	(*p).v = src()
-	sink(p.v) //~ report, gap #22
+	sink(p.v) //~ report
 }
 
 === dereferenced-field-read
@@ -293,7 +293,7 @@ package m
 func f() {
 	m := &map[string]string{}
 	(*m)["a"] = src()
-	sink((*m)["a"]) //~ report, gap #22
+	sink((*m)["a"]) //~ report
 }
 
 === copy-into-slice
@@ -302,7 +302,7 @@ package m
 func f() {
 	a := make([]byte, 9)
 	copy(a, src())
-	sink(a) //~ report, gap #22
+	sink(a) //~ report
 }
 
 === copy-from-clean-is-clean
@@ -323,7 +323,7 @@ func p(b []byte) { copy(b, src()) }
 func f() {
 	b := make([]byte, 9)
 	p(b)
-	sink(b) //~ report, gap #22
+	sink(b) //~ report
 }
 
 === map-clean-value-is-clean
@@ -434,4 +434,15 @@ func f() {
 	w := &W{}
 	w.Write([]byte(src()))
 	sink(w.b) //~ report
+}
+
+=== copy-is-own-function-is-clean
+package m
+
+func copy(b []string, s string) {}
+
+func f() {
+	b := []string{"ok"}
+	copy(b, src())
+	sink(b[0])
 }

@@ -43,8 +43,9 @@ pub enum CallResolution {
     /// into callee sinks and direct side effects while ignoring return values.
     FireAndForget(Vec<FuncId>),
     /// Targets found through an `#include` that was not found, by a guess of which scanned file it
-    /// means. Unless the guess is `certain`, the call may also go to code outside the project, and
-    /// then behaves like an unresolved one as well.
+    /// means, or through a variable that may hold something else. Unless the guess is `certain`,
+    /// the call may also go to code outside the project, and then behaves like an unresolved one
+    /// as well.
     Guessed { targets: Vec<FuncId>, certain: bool },
     /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
     Unresolved(IncompleteCode),
