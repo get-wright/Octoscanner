@@ -887,6 +887,7 @@ fn extract_cfg_facts(
                             )
                         }
                         CallTarget::Dynamic(_) => (None, true, None, None, None, false, None),
+                        CallTarget::Inner { .. } => continue,
                     };
 
                     if let (Some(d), Some(cname)) = (dst, &callee_name) {

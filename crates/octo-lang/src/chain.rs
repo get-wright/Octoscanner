@@ -28,13 +28,15 @@ pub(crate) fn written_through(
     }
 }
 
-/// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::captured`], [`FunctionCfg::whole_args`] and,
-/// for every chain read by `cfgs`, [`FunctionCfg::chain_bases`].
+/// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::nesting`], [`FunctionCfg::captured`],
+/// [`FunctionCfg::whole_args`] and, for every chain read by `cfgs`,
+/// [`FunctionCfg::chain_bases`].
 pub(crate) fn record_cfg_facts(
     cfgs: &mut [FunctionCfg],
     ast: &NormalizedAst,
     symbols: &FileSymbols,
 ) {
+    crate::nesting::link_inner_functions(cfgs, ast, symbols);
     record_captures(cfgs);
     for cfg in cfgs {
         cfg.param_spans = cfg
@@ -207,7 +209,8 @@ fn is_new_value(ast: &NormalizedAst, value: AstNodeId) -> bool {
 }
 
 /// Fills [`FunctionCfg::captured`]: a variable read by a callable that never defines it belongs
-/// to whichever other callable does, and taint does not follow it across.
+/// to whichever other callable does, and taint does not follow it across unless it is one of
+/// [`Nesting::captures`](octo_core::Nesting::captures).
 fn record_captures(cfgs: &mut [FunctionCfg]) {
     if cfgs.len() < 2 {
         return;
@@ -221,8 +224,12 @@ fn record_captures(cfgs: &mut [FunctionCfg]) {
     }
     let mut captured: Vec<(usize, VarBase, ByteSpan)> = Vec::new();
     for (reader, cfg) in cfgs.iter().enumerate() {
+        let captures = &cfg.nesting.captures;
         for_each_read(cfg, |rv, lval| {
-            if !defined[reader].contains(&lval.base) {
+            let is_followed = captures
+                .iter()
+                .any(|var| VarBase::Local(var.symbol) == lval.base);
+            if !is_followed && !defined[reader].contains(&lval.base) {
                 for &owner in owners.get(&lval.base).into_iter().flatten() {
                     captured.push((owner, lval.base, rv.origin.range));
                 }
@@ -253,44 +260,46 @@ fn definitions(cfg: &FunctionCfg) -> BTreeSet<VarBase> {
     out
 }
 
-/// Calls `visit` with every variable read in `cfg`.
-fn for_each_read(cfg: &FunctionCfg, mut visit: impl FnMut(&Rval, &Lval)) {
-    fn walk(rv: &Rval, visit: &mut impl FnMut(&Rval, &Lval)) {
-        match &rv.kind {
-            RvalKind::Var(lval) => visit(rv, lval),
-            RvalKind::Literal => {}
-            RvalKind::Unary(inner) => walk(inner, visit),
-            RvalKind::Binary(l, r) => {
-                walk(l, visit);
-                walk(r, visit);
-            }
-            RvalKind::Container(items) | RvalKind::Format(items) => {
-                items.iter().for_each(|item| walk(item, visit));
-            }
+/// Calls `visit` with every variable read in `rv`.
+pub(crate) fn walk_reads(rv: &Rval, visit: &mut impl FnMut(&Rval, &Lval)) {
+    match &rv.kind {
+        RvalKind::Var(lval) => visit(rv, lval),
+        RvalKind::Literal => {}
+        RvalKind::Unary(inner) => walk_reads(inner, visit),
+        RvalKind::Binary(l, r) => {
+            walk_reads(l, visit);
+            walk_reads(r, visit);
+        }
+        RvalKind::Container(items) | RvalKind::Format(items) => {
+            items.iter().for_each(|item| walk_reads(item, visit));
         }
     }
+}
+
+/// Calls `visit` with every variable read in `cfg`.
+pub(crate) fn for_each_read(cfg: &FunctionCfg, mut visit: impl FnMut(&Rval, &Lval)) {
     for bb in &cfg.blocks {
         for instr in &bb.instrs {
             match &instr.kind {
-                IlInstrKind::Assign { src, .. } => walk(src, &mut visit),
+                IlInstrKind::Assign { src, .. } => walk_reads(src, &mut visit),
                 IlInstrKind::Call(call) => {
                     if let CallTarget::Dynamic(rv) = &call.callee {
-                        walk(rv, &mut visit);
+                        walk_reads(rv, &mut visit);
                     }
                     let kwargs = call.kwargs.iter().map(|(_, v)| v);
                     for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
-                        walk(rv, &mut visit);
+                        walk_reads(rv, &mut visit);
                     }
                 }
                 IlInstrKind::Opaque { inputs, .. } => {
-                    inputs.iter().for_each(|rv| walk(rv, &mut visit));
+                    inputs.iter().for_each(|rv| walk_reads(rv, &mut visit));
                 }
             }
         }
         match &bb.terminator {
             Terminator::Branch { cond: rv, .. }
             | Terminator::Return(Some(rv))
-            | Terminator::Throw(Some(rv)) => walk(rv, &mut visit),
+            | Terminator::Throw(Some(rv)) => walk_reads(rv, &mut visit),
             _ => {}
         }
     }

@@ -843,6 +843,7 @@ pub fn extract_c_file_index_summary(
                         }
                     }
                     CallTarget::Dynamic(_) => (None, bound_fn_ptr_targets.is_none()),
+                    CallTarget::Inner { .. } => continue,
                 };
 
                 calls.push(CCallHint {

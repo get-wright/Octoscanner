@@ -170,6 +170,28 @@ pub enum CallTarget {
     },
     /// Dynamically computed callee expression.
     Dynamic(Box<Rval>),
+    /// Creates the inner function defined at this node: the result is the function's value. What
+    /// [`Nesting::runs`] says about the instruction is what may run at any time from here on.
+    /// Without a result, a call before it created the function and has already run it.
+    Inner {
+        func: AstNodeId,
+        /// Whether something may run the function that does not show in the lowered code.
+        escapes: bool,
+    },
+}
+
+impl IlInstrKind {
+    /// Creates the inner function defined at `func` and stores it in `dst`. See
+    /// [`CallTarget::Inner`].
+    pub fn inner_function(dst: Lval, func: AstNodeId, escapes: bool) -> Self {
+        Self::Call(Box::new(CallInstr {
+            dst: Some(dst),
+            callee: CallTarget::Inner { func, escapes },
+            receiver: None,
+            args: Vec::new(),
+            kwargs: Vec::new(),
+        }))
+    }
 }
 
 /// Heap-boxed payload of [`IlInstrKind::Call`] to keep [`IlInstr`] compact.
@@ -264,9 +286,33 @@ pub struct FunctionCfg {
     /// have moved from where it first pointed. A write that goes there and ends the value leaves
     /// nothing of the old one.
     pub whole_args: FxHashSet<AstNodeId>,
-    /// Variables of this callable that another callable in the file reads without defining
-    /// (closures, module globals), with the span of one such read.
+    /// Variables of this callable that another callable in the file reads without defining and
+    /// that no flow is followed through (module globals), with the span of one such read.
     pub captured: BTreeMap<VarBase, ByteSpan>,
+    pub nesting: Nesting,
+}
+
+/// What links a callable to the functions around and inside it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Nesting {
+    /// The variables of the functions around this one that it, or a function inside it, uses.
+    /// They act as further parameters, after the declared ones and passed by reference, and go by
+    /// the same [`SymbolId`] in every function of the file.
+    pub captures: Vec<CapturedVar>,
+    /// The inner functions of the file that a call may run.
+    pub runs: BTreeMap<IlNodeId, Vec<CallableId>>,
+    /// The variable a call by name goes through, if it is not known what that holds. The value of
+    /// a function that was created elsewhere stands for what the function returns.
+    pub called: BTreeMap<IlNodeId, SymbolId>,
+}
+
+/// A variable of an enclosing function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedVar {
+    pub symbol: SymbolId,
+    pub name: String,
+    /// Where the inner function first uses it.
+    pub origin: OriginSpan,
 }
 
 impl FunctionCfg {
@@ -274,6 +320,12 @@ impl FunctionCfg {
     #[inline]
     pub fn block(&self, id: BasicBlockId) -> &BasicBlock {
         &self.blocks[id.0 as usize]
+    }
+
+    /// The place of `symbol` in [`Nesting::captures`].
+    pub fn captures(&self, symbol: SymbolId) -> Option<usize> {
+        let mut captures = self.nesting.captures.iter();
+        captures.position(|var| var.symbol == symbol)
     }
 
     /// Returns the backward temporary liveness bitset for basic block index `bb_idx`,
@@ -292,6 +344,9 @@ impl FunctionCfg {
     /// canonical project [`FileId`]s while preserving `self.file` as the owning TU [`FileId`].
     pub fn remap_origin_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
         self.origin.file = map_file(self.origin.file);
+        for var in &mut self.nesting.captures {
+            var.origin.file = map_file(var.origin.file);
+        }
         for bb in &mut self.blocks {
             for instr in &mut bb.instrs {
                 instr.origin.file = map_file(instr.origin.file);
@@ -309,6 +364,7 @@ impl FunctionCfg {
                                 origin.file = map_file(origin.file);
                             }
                             CallTarget::Dynamic(rv) => remap_rval_files(rv, &map_file),
+                            CallTarget::Inner { .. } => {}
                         }
                         if let Some(r) = &mut call.receiver {
                             remap_rval_files(r, &map_file);
@@ -467,6 +523,13 @@ impl FileCfgs {
             );
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
             bytes = bytes.saturating_add(cfg.captured.len().saturating_mul(32));
+            for var in &cfg.nesting.captures {
+                bytes = bytes
+                    .saturating_add(size_of::<CapturedVar>())
+                    .saturating_add(var.name.capacity());
+            }
+            bytes = bytes.saturating_add(cfg.nesting.runs.len().saturating_mul(64));
+            bytes = bytes.saturating_add(cfg.nesting.called.len().saturating_mul(16));
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes
@@ -539,6 +602,7 @@ fn il_instr_extra_heap_bytes(instr: &IlInstr) -> usize {
                         .saturating_add(size_of::<Rval>())
                         .saturating_add(rval_extra_heap_bytes(rv));
                 }
+                CallTarget::Inner { .. } => {}
             }
             if let Some(r) = &call.receiver {
                 bytes = bytes.saturating_add(rval_extra_heap_bytes(r));

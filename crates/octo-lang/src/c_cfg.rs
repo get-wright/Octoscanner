@@ -669,6 +669,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             whole_args: Default::default(),
             written_through: self.written_through,
             captured: Default::default(),
+            nesting: Default::default(),
         }
     }
 

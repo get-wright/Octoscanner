@@ -2439,6 +2439,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             whole_args: Default::default(),
             written_through: self.written_through,
             captured: Default::default(),
+            nesting: Default::default(),
         };
         BuiltCppCfg {
             cfg,

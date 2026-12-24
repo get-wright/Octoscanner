@@ -13,6 +13,7 @@
 //! polymorphic target budget overflow, and cgo (`import "C"` / `C.*`) calls.
 
 use crate::go_cfg::spelled_callee;
+use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
@@ -972,6 +973,11 @@ pub struct GoFuncSummary {
     pub origin: OriginSpan,
     pub bindings: Vec<GoBindingFact>,
     pub calls: Vec<GoCallHint>,
+    /// For a function literal: the function or literal it is in.
+    pub created_by: Option<CallableId>,
+    /// The names of the variables it captures.
+    pub captures: Vec<String>,
+    pub inner_calls: Vec<InnerCall>,
 }
 
 /// Lightweight per-file Go summary extracted from `NormalizedAst` + `FileCfgs`.
@@ -1118,6 +1124,12 @@ pub fn extract_go_file_summary(
     for cfg in &cfgs.cfgs {
         if !seen_funcs.contains(&cfg.callable) {
             seen_funcs.insert(cfg.callable);
+            if let Some(literal) = cfg.origin_ast
+                && ast.node(literal).kind == AstNodeKind::Lambda
+            {
+                funcs.push(extract_go_func_summary(ast, cfgs, literal, cfg));
+                continue;
+            }
             let is_module = cfg.name.as_deref() == Some("<init>") || cfg.name.is_none();
             let calls = extract_go_cfg_calls(ast, cfg);
             let mut bindings = Vec::new();
@@ -1152,6 +1164,9 @@ pub fn extract_go_file_summary(
                 origin: cfg.origin,
                 bindings,
                 calls,
+                created_by: None,
+                captures: Vec::new(),
+                inner_calls: inner_calls(cfg, ast),
             });
         }
     }
@@ -1503,9 +1518,10 @@ fn extract_go_func_summary(
     cfg: &octo_core::FunctionCfg,
 ) -> GoFuncSummary {
     let kids = ast.child_ids(fn_id);
-    let is_method = kids
-        .first()
-        .is_some_and(|&c| ast.node(c).kind == AstNodeKind::Parameters);
+    let is_method = ast.node(fn_id).kind == AstNodeKind::FunctionDef
+        && kids
+            .first()
+            .is_some_and(|&c| ast.node(c).kind == AstNodeKind::Parameters);
 
     let mut name = None;
     let mut recv_node = None;
@@ -1638,7 +1654,29 @@ fn extract_go_func_summary(
         origin: cfg.origin,
         bindings,
         calls,
+        captures: cfg
+            .nesting
+            .captures
+            .iter()
+            .map(|var| var.name.clone())
+            .collect(),
+        created_by: enclosing_function(ast, fn_id)
+            .and_then(|around| cfgs.cfgs.iter().find(|cfg| cfg.origin_ast == Some(around)))
+            .map(|cfg| cfg.callable),
+        inner_calls: inner_calls(cfg, ast),
     }
+}
+
+/// The function or function literal that the literal `node` is in.
+fn enclosing_function(ast: &NormalizedAst, node: AstNodeId) -> Option<AstNodeId> {
+    let parents = std::iter::successors(ast.node(node).parent, |&id| ast.node(id).parent);
+    let is_function = |id: &AstNodeId| {
+        matches!(
+            ast.node(*id).kind,
+            AstNodeKind::FunctionDef | AstNodeKind::Lambda
+        )
+    };
+    parents.into_iter().find(is_function)
 }
 
 fn collect_binding_facts_recursive(
@@ -1891,6 +1929,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                 .as_ref()
                 .is_some_and(|rv| !matches!(rv.kind, RvalKind::Literal));
             match callee {
+                CallTarget::Inner { .. } => {}
                 CallTarget::Direct {
                     name, origin_ast, ..
                 } => {
@@ -2250,16 +2289,31 @@ pub fn build_go_program_model_from_summaries(
         max_poly: config.max_polymorphic_targets.max(1) as usize,
     };
 
-    // Pass 3: Resolve call sites inside every active callable.
+    // Pass 3: Resolve call sites inside every active callable. A function comes before the
+    // literals in it, which see the variables around them.
+    let mut types_of: FxHashMap<(FileId, CallableId), BTreeMap<String, VarType>> =
+        FxHashMap::default();
+    let creators: FxHashSet<(FileId, CallableId)> = func_summaries
+        .iter()
+        .filter_map(|(s, f, _)| Some((s.file_id, f.created_by?)))
+        .collect();
     for (s, f, caller_fid) in &func_summaries {
         let env = file_imports_map
             .get(&s.file_id)
             .cloned()
             .unwrap_or_default();
-        let var_types = resolver.infer_local_var_types(s, f, &env);
+        let around = f.created_by.and_then(|id| types_of.get(&(s.file_id, id)));
+        let var_types = resolver.infer_local_var_types(s, f, &env, around);
+        let caller = (s.file_id, f.callable);
+        for (key, site) in inner_call_sites(&model.local_to_func, caller, &f.inner_calls) {
+            model.call_graph.insert_site(key, site);
+        }
 
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
+            if model.call_graph.site(&site_key).is_some() {
+                continue;
+            }
             if call.is_conversion
                 || call
                     .pointer_conversion
@@ -2341,6 +2395,9 @@ pub fn build_go_program_model_from_summaries(
                     origin: call.origin,
                 },
             );
+        }
+        if creators.contains(&(s.file_id, f.callable)) {
+            types_of.insert((s.file_id, f.callable), var_types);
         }
     }
 
@@ -2618,6 +2675,7 @@ impl<'a> GoResolver<'a> {
         file: &GoFileIndexSummary,
         func: &GoFuncSummary,
         env: &FileImportEnv,
+        around: Option<&BTreeMap<String, VarType>>,
     ) -> BTreeMap<String, VarType> {
         let mut vars: BTreeMap<String, VarType> = BTreeMap::new();
         let empty_env = FileImportEnv::default();
@@ -2631,6 +2689,14 @@ impl<'a> GoResolver<'a> {
                     vars.insert(gname.clone(), vt);
                 }
             }
+        }
+
+        // Seed captured variables with what they are in the function around this literal.
+        for name in &func.captures {
+            match around.and_then(|around| around.get(name)) {
+                Some(ty) => vars.insert(name.clone(), ty.clone()),
+                None => vars.remove(name),
+            };
         }
 
         // Seed receiver variable.

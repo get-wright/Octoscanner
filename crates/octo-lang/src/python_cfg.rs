@@ -689,6 +689,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             whole_args: Default::default(),
             written_through: Default::default(),
             captured: Default::default(),
+            nesting: Default::default(),
         }
     }
 

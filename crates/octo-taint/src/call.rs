@@ -1,6 +1,7 @@
 //! How a call's arguments bind to what it calls, shared by the solver and the lost-taint pass so
 //! that they follow the same values.
 
+use crate::inner::Captures;
 use crate::models::{LibraryCallModel, extract_buffer_lval};
 use octo_core::{
     CallInstr, CallResolution, CallSiteMeta, FunctionCfg, Lval, Rval, RvalKind, VarBase,
@@ -25,11 +26,13 @@ impl Input {
 }
 
 /// A call bound to one of its targets.
-pub(crate) struct Binding {
+pub(crate) struct Binding<'a> {
     /// What is passed to each parameter of the target. The `self` of a constructor, and a
     /// parameter the call leaves out, get nothing.
     pub(crate) params: Vec<Vec<Input>>,
-    /// The keyword arguments that name no parameter.
+    /// The variables of the caller that the target captures.
+    pub(crate) captures: Captures<'a>,
+    /// The arguments that match no parameter.
     pub(crate) unmatched: Vec<Input>,
     /// Whether the call creates the `self` the target writes to: it is the call's result.
     pub(crate) constructs: bool,
@@ -37,8 +40,13 @@ pub(crate) struct Binding {
     pub(crate) returns: bool,
 }
 
-impl Binding {
-    pub(crate) fn new(call: &CallInstr, site: &CallSiteMeta, param_names: &[String]) -> Self {
+impl<'a> Binding<'a> {
+    pub(crate) fn new(
+        call: &CallInstr,
+        site: &CallSiteMeta,
+        param_names: &[String],
+        captures: Captures<'a>,
+    ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
         let constructs = site.receiver_binds_self && call.receiver.is_none();
         if site.receiver_binds_self {
@@ -60,8 +68,14 @@ impl Binding {
             }
             params[idx].push(Input::Kwarg(i));
         }
+        if !captures.is_empty() {
+            // What is passed beyond the declared parameters must not land on a captured one.
+            unmatched.extend(params.drain(params.len().min(captures.first())..).flatten());
+            params.resize_with(captures.first(), Vec::new);
+        }
         Self {
             params,
+            captures,
             unmatched,
             constructs,
             returns: !matches!(site.resolution, CallResolution::FireAndForget(_)),
@@ -76,6 +90,9 @@ impl Binding {
         idx: usize,
         place: impl Fn(&Rval) -> Option<Lval>,
     ) -> Option<Lval> {
+        if let Some(var) = self.captures.get(idx) {
+            return Some(Lval::local(var.symbol, None, var.origin));
+        }
         self.params
             .get(idx)?
             .iter()

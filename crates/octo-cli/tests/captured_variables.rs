@@ -1,0 +1,287 @@
+//! Taint through the variables that an inner function captures, driven through the `octoscanner`
+//! binary. In the code of a case, a line with `reached` has a sink that a tainted value reaches;
+//! every other sink must not be reported.
+
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "octoscanner_captured_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scan(language: &str, code: &str) -> Value {
+    let dir = TempDir::new();
+    let rules = format!(
+        "rules:\n  - id: flow\n    languages: [{language}]\n    severity: ERROR\n    message: flow\n    \
+         mode: taint\n    pattern-sources:\n      - pattern: src()\n    pattern-sanitizers:\n      \
+         - pattern: clean(...)\n    pattern-sinks:\n      - pattern: sink(...)\n"
+    );
+    fs::write(dir.0.join("rules.yaml"), rules).unwrap();
+    let extension = match language {
+        "python" => "py",
+        "go" => "go",
+        _ => "cc",
+    };
+    let target = dir.0.join(format!("a.{extension}"));
+    fs::write(&target, code).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+        .args(["scan", "--format", "json", "--report-lost-taint", "--rules"])
+        .arg(dir.0.join("rules.yaml"))
+        .arg(&target)
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        panic!("invalid JSON ({error}); stderr: {stderr}")
+    })
+}
+
+fn lines_with(code: &str, text: &str) -> BTreeSet<u64> {
+    let lines = (1..).zip(code.lines());
+    lines
+        .filter(|(_, line)| line.contains(text))
+        .map(|(number, _)| number)
+        .collect()
+}
+
+/// The report of `code`, whose findings must be on the lines with `reached`.
+fn check(language: &str, code: &str) -> Value {
+    let report = scan(language, code);
+    let found: BTreeSet<u64> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| finding["start_line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(found, lines_with(code, "reached"), "{language}:\n{code}");
+    report
+}
+
+/// [`check`] for the body of a Go function.
+fn check_go(body: &str) -> Value {
+    check("go", &format!("package m\nfunc f() {{\n{body}\n}}\n"))
+}
+
+#[test]
+fn a_go_literal_sees_a_captured_variable_wherever_it_goes() {
+    for body in [
+        "d := src()\nrun(func() { sink(d) }) // reached",
+        "d := src()\nfunc() { sink(d) }() // reached",
+        "d := src()\ng := func() { sink(d) } // reached\ng()",
+        "d := src()\ngo func() { sink(d) }() // reached",
+        "d := src()\ndefer func() { sink(d) }() // reached",
+        "d := src()\ns.field = func() { sink(d) } // reached",
+        "d := src()\nm[1] = func() { sink(d) } // reached",
+        "d := src()\nch <- func() { sink(d) } // reached",
+        "d := src()\nreturn func() { sink(d) } // reached",
+        "d := src()\n_ = func() { sink(d) } // reached",
+    ] {
+        check_go(body);
+        check_go(
+            &body
+                .replace("src()", "clean(src())")
+                .replace("// reached", ""),
+        );
+    }
+}
+
+#[test]
+fn what_a_go_literal_writes_is_seen_outside() {
+    for body in [
+        // The callee may run the literal before the next line.
+        "x := \"\"\nrun(func() { x = src() })\nsink(x) // reached",
+        "x := \"\"\nfunc() { x = src() }()\nsink(x) // reached",
+        "x := \"\"\nset := func() { x = src() }\nsink(x)\nset()\nsink(x) // reached",
+        "x := \"\"\ngo func() { for { x = src() } }()\nsink(x) // reached",
+        // Taint that goes in through one variable and comes out through another.
+        "d := src()\nx := \"\"\nrun(func() { x = d })\nsink(x) // reached",
+        "d := clean(src())\nx := \"\"\nrun(func() { x = d })\nsink(x)",
+        // A field and an element.
+        "r := R{}\nrun(func() { r.a = src() })\nsink(r.a) // reached\nsink(r.b)",
+        "m := map[int]string{}\nrun(func() { m[1] = src() })\nsink(m[1]) // reached",
+        // What the literal is given, and what it gives back.
+        "x := \"\"\nset := func(v string) { x = v }\nset(src())\nsink(x) // reached",
+        "x := \"\"\nset := func(v string) { x = v }\nset(\"a\")\nsink(x)",
+        "d := src()\nget := func() string { return d }\nsink(get()) // reached",
+        "d := src()\nget := func() string { return \"a\" + e }\nsink(get())",
+    ] {
+        check_go(body);
+    }
+}
+
+#[test]
+fn a_go_literal_sees_the_value_at_the_time_it_may_run() {
+    for body in [
+        // It may run after the change.
+        "d := \"\"\nrun(func() { sink(d) }) // reached\nd = src()",
+        "d := \"\"\ndefer func() { sink(d) }() // reached\nd = src()",
+        "d := \"\"\ns.f = func() { sink(d) } // reached\nd = src()",
+        // It may have run before.
+        "d := src()\nrun(func() { sink(d) }) // reached\nd = \"\"",
+        // It runs where it is called, and only there.
+        "d := \"\"\ng := func() { sink(d) }\ng()\nd = src()",
+        "d := \"\"\ng := func() { sink(d) } // reached\nd = src()\ng()",
+        "d := src()\ng := func() { sink(d) }\nd = \"\"\ng()",
+        "d := \"\"\nfunc() { sink(d) }()\nd = src()",
+        "d := \"\"\nfor {\nfunc() { sink(d) }() // reached\nd = src()\n}",
+        // Unless something else gets hold of it.
+        "d := \"\"\ng := func() { sink(d) } // reached\ng()\nrun(g)\nd = src()",
+        // It is created on one path only.
+        "d := \"\"\nif c {\nrun(func() { sink(d) })\n} else {\nd = src()\n}",
+        "d := src()\nd = clean(d)\nrun(func() { sink(d) })",
+        "d := src()\nd = clean(d)\nrun(func() { sink(d) }) // reached\nd = d + src()",
+    ] {
+        check_go(body);
+    }
+}
+
+#[test]
+fn go_literals_share_variables_and_call_each_other() {
+    for body in [
+        "x := \"\"\nrun(func() { x = src() })\nrun(func() { sink(x) }) // reached",
+        "x := \"\"\nrun(func() { sink(x) }) // reached\nrun(func() { x = src() })",
+        "x, y := \"\", \"\"\nrun(func() { sink(y) }) // reached\nrun(func() { y = x })\nrun(func() { x = src() })",
+        "x, y := \"\", \"\"\nrun(func() { sink(y) })\nrun(func() { x = y })\nrun(func() { x = src() })",
+        // Several levels.
+        "d := src()\nrun(func() { run(func() { sink(d) }) }) // reached",
+        "x := \"\"\nrun(func() { run(func() { x = src() }) })\nsink(x) // reached",
+        // One calls another, or itself.
+        "d := src()\nh := func() { sink(d) } // reached\ng := func() { h() }\ng()",
+        "d := src()\nvar walk func(int)\nwalk = func(n int) {\nsink(d) // reached\nwalk(n - 1)\n}\nwalk(3)",
+        "var walk func(string)\nwalk = func(s string) {\nsink(s) // reached\nwalk(s)\n}\nwalk(src())",
+        "d := \"\"\nvar walk func(int)\nwalk = func(n int) {\nsink(d)\nwalk(n - 1)\n}\nwalk(3)",
+    ] {
+        check_go(body);
+    }
+}
+
+#[test]
+fn a_go_variable_of_the_same_name_is_another_variable() {
+    for body in [
+        "d := src()\nrun(func() {\nd := \"\"\nsink(d)\n})",
+        "d := src()\nrun(func(d string) { sink(d) })",
+        "d := \"\"\nrun(func() {\nd := src()\nuse(d)\n})\nsink(d)",
+        "d := \"\"\n{\nrun(func() { sink(d) })\nd := src()\nuse(d)\n}",
+        "d := src()\nrun(func() {\nsink(d) // reached\nd := \"\"\nsink(d)\n})",
+    ] {
+        check_go(body);
+    }
+}
+
+#[test]
+fn go_parameters_receivers_and_results_are_captured() {
+    check(
+        "go",
+        "package m\nfunc show(s string) { run(func() { sink(s) }) } // reached\n\
+         func f() { show(src()) }\nfunc quiet(s string) { run(func() { sink(s) }) }\n\
+         func g() { quiet(\"a\") }\n",
+    );
+    check(
+        "go",
+        "package m\ntype T struct { a, b string }\n\
+         func (t *T) show() { run(func() { sink(t.a) }) } // reached\n\
+         func (t *T) quiet() { run(func() { sink(t.b) }) }\n\
+         func f() { t := &T{}; t.a = src(); t.show(); t.quiet() }\n",
+    );
+    // A call on a captured object.
+    check(
+        "go",
+        "package m\ntype T struct { a string }\n\
+         func (t *T) put(s string) { t.a = s }\nfunc (t *T) show() { sink(t.a) } // reached\n\
+         func (t *T) all() { run(func() { t.show() }) }\n\
+         func f() { t := &T{}; run(func() { t.put(src()) }); run(func() { t.show() }) }\n",
+    );
+    for result in ["src()", "\"a\""] {
+        let reached = if result == "src()" { "// reached" } else { "" };
+        for code in [
+            format!(
+                "func g() (err string) {{\ndefer func() {{ err = {result} }}()\nreturn \"\"\n}}\nfunc f() {{ sink(g()) }} {reached}"
+            ),
+            format!(
+                "func g() (err string) {{\ndefer func() {{ sink(err) }}() {reached}\nreturn {result}\n}}"
+            ),
+            format!(
+                "func g() (n int, err string) {{\ndefer func() {{ sink(err) }}() {reached}\nreturn 1, {result}\n}}"
+            ),
+        ] {
+            check("go", &format!("package m\n{code}\n"));
+        }
+    }
+}
+
+#[test]
+fn a_go_literal_that_is_returned_keeps_what_it_captured() {
+    check(
+        "go",
+        "package m\nfunc mk(s string) func() string { return func() string { return s } }\n\
+         func f() {\nsink(mk(src())()) // reached\nsink(mk(\"a\")())\n\
+         g := mk(src())\nsink(g()) // reached\nh := mk(\"a\")\nsink(h())\n}\n",
+    );
+}
+
+#[test]
+fn a_go_literal_knows_the_types_of_its_variables() {
+    check(
+        "go",
+        "package m\ntype R struct{}\nfunc (r *R) Do(v string) { sink(v) } // reached\n\
+         type Q struct{}\nfunc (q *Q) Do(v string) { use(v) }\n\
+         func f() {\n\treg(func(r *R) { r.Do(src()) })\n\treg(func(q *Q) { q.Do(src()); sink(1) })\n}\n",
+    );
+    check(
+        "go",
+        "package m\ntype R struct{}\nfunc (r *R) Do(v string) { sink(v) } // reached\n\
+         type Q struct{}\nfunc (q *Q) Do(v string) { sink(v) }\n\
+         func f(r *R, q *Q) {\n\treg(func() { r.Do(src()); q.Do(\"\") })\n}\n",
+    );
+}
+
+#[test]
+fn an_inner_function_that_outlives_the_one_around_it_sees_later_values() {
+    for body in [
+        "d := \"\"\nsetup := func() { reg(func() { sink(d) }) } // reached\nsetup()\nd = src()",
+        "d := \"\"\nfunc() { reg(func() { sink(d) }) }() // reached\nd = src()",
+        "d := \"\"\nfunc() { func() { reg(func() { sink(d) }) }() }() // reached\nd = src()",
+        // The second run of what is around it clears the variable, but not for the first one.
+        "d := \"\"\nreg(func() { d = \"\"; reg(func() { sink(d) }) }) // reached\nd = src()",
+        "d := \"\"\nsetup := func() { e := d; reg(func() { sink(e) }) }\nsetup()\nd = src()",
+        "d := \"\"\nsetup := func() { reg(func() { sink(d) }) }\nsetup()\nd = clean(src())",
+        "d := src()\nsetup := func() { d = \"\"; reg(func() { sink(d) }) }\nsetup()",
+        "d := \"\"\nsetup := func() { g := func() { sink(d) }; g() }\nsetup()\nd = src()",
+        // What it writes is seen outside as well.
+        "d, e := \"\", \"\"\nsetup := func() { reg(func() { e = d }) }\nsetup()\nsink(e)\nd = src()\nsink(e) // reached",
+    ] {
+        check_go(body);
+    }
+}
+
+#[test]
+fn a_captured_parameter_that_is_replaced_does_not_change_the_argument() {
+    check(
+        "go",
+        "package m\nfunc g(c string) {\n\tfunc() { func() { c = src() }() }()\n\tsink(c) // reached\n}\n\
+             func m(c *T) { func() { c.v = src() }() }\n\
+             func f(y *T) {\n\tx := \"\"\n\tg(x)\n\tsink(x)\n\tm(y)\n\tsink(y.v) // reached\n}\n",
+    );
+}

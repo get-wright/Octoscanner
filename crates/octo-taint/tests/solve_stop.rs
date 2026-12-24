@@ -120,6 +120,7 @@ impl Functions {
                 live_out: vec![],
                 indirect_call_targets: BTreeMap::new(),
                 captured: BTreeMap::new(),
+                nesting: Default::default(),
                 chain_bases: Default::default(),
                 whole_args: Default::default(),
                 written_through: Default::default(),

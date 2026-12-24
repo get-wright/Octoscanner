@@ -223,6 +223,7 @@ fn extract_summary_from_lowered(
                 let callee_name = match &call.callee {
                     CallTarget::Direct { name, .. } => Some(name.clone()),
                     CallTarget::Dynamic(_) => None,
+                    CallTarget::Inner { .. } => continue,
                 };
                 let kind = meta
                     .call_kind

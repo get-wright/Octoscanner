@@ -11,6 +11,7 @@ use crate::call::{
     Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument, filled_receiver,
     passed_lval,
 };
+use crate::inner::{Captures, InnerRuns, State};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
@@ -63,6 +64,9 @@ pub struct FunctionSummary {
     pub param_to_param_mutation: BTreeMap<AccessPath, BTreeSet<AccessPath>>,
     /// `(mutated_param_path, local_source_id)` for internal sources written into a receiver/out-param.
     pub internal_source_to_param_mutation: BTreeSet<(AccessPath, u32)>,
+    /// The captured variables, by parameter index, that hold a pointer the function writes
+    /// through. Other writes to a whole captured variable replace the value it holds.
+    pub captures_written_through: BTreeSet<u32>,
 }
 
 impl FunctionSummary {
@@ -95,7 +99,23 @@ impl FunctionSummary {
         for item in &other.internal_source_to_param_mutation {
             changed |= self.internal_source_to_param_mutation.insert(item.clone());
         }
+        for &idx in &other.captures_written_through {
+            changed |= self.captures_written_through.insert(idx);
+        }
         changed
+    }
+
+    /// Whether any fact reads or writes parameter `idx`.
+    fn uses_param(&self, idx: u32) -> bool {
+        let is_param = |path: &AccessPath| path.param_idx == idx;
+        let mut mutations = self.param_to_param_mutation.iter();
+        self.param_to_return.values().flatten().any(is_param)
+            || self.param_to_sink.iter().any(|(path, ..)| is_param(path))
+            || mutations.any(|(to, from)| is_param(to) || from.iter().any(is_param))
+            || self
+                .internal_source_to_param_mutation
+                .iter()
+                .any(|(path, _)| is_param(path))
     }
 
     /// Returns true if the summary carries no transfer facts.
@@ -1196,6 +1216,30 @@ impl SymShape {
 
 type SymEnv = FxHashMap<VarBase, SymShape>;
 
+impl State for SymEnv {
+    type Value = SymShape;
+
+    fn value(&self, var: VarBase) -> SymShape {
+        self.get(&var).cloned().unwrap_or_default()
+    }
+
+    fn gained(&self, var: VarBase, before: &SymShape) -> bool {
+        self.get(&var)
+            .is_some_and(|now| before.clone().join(now, usize::MAX, &mut false) == Change::Taint)
+    }
+
+    fn is_tainted(value: &SymShape) -> bool {
+        !value.is_empty()
+    }
+
+    fn add(&mut self, to: VarBase, from: VarBase) {
+        if let Some(added) = self.get(&from).cloned() {
+            let known = self.entry(to).or_default();
+            known.join(&added, usize::MAX, &mut false);
+        }
+    }
+}
+
 // =============================================================================
 // Deterministic callees-first Tarjan SCC computation
 // =============================================================================
@@ -1599,6 +1643,7 @@ fn solve(
                     .unwrap_or(&empty_bound);
                 let env = FnSolveEnv {
                     model,
+                    cfgs,
                     summaries: &summaries,
                     trace_data_map: &trace_data,
                     file_texts,
@@ -2157,6 +2202,7 @@ fn remap_summary_fids(
         param_to_sink,
         param_to_param_mutation: summary.param_to_param_mutation.clone(),
         internal_source_to_param_mutation: summary.internal_source_to_param_mutation.clone(),
+        captures_written_through: summary.captures_written_through.clone(),
     })
 }
 
@@ -2652,6 +2698,7 @@ pub fn solve_taint_flows_incremental(
                 let specs = scc_bound_specs.get(&fid).unwrap_or(&empty_bound);
                 let env = FnSolveEnv {
                     model,
+                    cfgs,
                     summaries: &summaries,
                     trace_data_map: &trace_data,
                     file_texts,
@@ -3154,6 +3201,7 @@ fn widen_recursive_paths(
 
 struct FnSolveEnv<'a> {
     model: &'a ProgramModel,
+    cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
     summaries: &'a BTreeMap<FuncId, FunctionSummary>,
     trace_data_map: &'a BTreeMap<FuncId, SummaryTraceData>,
     file_texts: &'a BTreeMap<FileId, &'a str>,
@@ -3219,6 +3267,26 @@ fn analyze_function_summary(
         }
         entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
     }
+    for (var, idx) in cfg.nesting.captures.iter().zip(cfg.params.len()..) {
+        let origin = SymOrigin::Param {
+            param_idx: idx as u32,
+            offsets: Vec::new(),
+        };
+        let step = TaintTraceStep {
+            kind: TraceStepKind::Parameter,
+            file: var.origin.file,
+            span: var.origin.range,
+            message: format!("captured variable {}", var.name),
+        };
+        let set = SymTaintSet::single(origin, Trace::new(step));
+        entry_env.insert(VarBase::Local(var.symbol), SymShape::from_set(set));
+    }
+    let inner_runs = InnerRuns::new(model, solve_env.cfgs, func_id, cfg, |target, idx| {
+        summaries
+            .get(&target)
+            .is_some_and(|summary| summary.uses_param(idx as u32))
+    });
+    let endless = blocks_without_exit(cfg);
 
     let mut succs: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
     for &(from, to, _) in &cfg.edges {
@@ -3256,6 +3324,9 @@ fn analyze_function_summary(
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,
+        cfgs: solve_env.cfgs,
+        inner_runs: &inner_runs,
+        endless: &endless,
         model,
         specs,
         summaries,
@@ -3440,6 +3511,33 @@ fn analyze_function_summary(
     }
 }
 
+/// The blocks from which `cfg`, an inner function, never returns. What it writes to a captured
+/// variable in an endless loop is seen outside all the same.
+fn blocks_without_exit(cfg: &FunctionCfg) -> BTreeSet<BasicBlockId> {
+    if cfg.nesting.captures.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut preds: BTreeMap<BasicBlockId, Vec<BasicBlockId>> = BTreeMap::new();
+    for &(from, to, _) in &cfg.edges {
+        preds.entry(to).or_default().push(from);
+    }
+    let mut endless: BTreeSet<BasicBlockId> = cfg.blocks.iter().map(|block| block.id).collect();
+    let mut pending = vec![cfg.exit];
+    pending.extend(cfg.blocks.iter().filter_map(|block| {
+        let ends = matches!(
+            block.terminator,
+            Terminator::Return(_) | Terminator::Throw(_)
+        );
+        ends.then_some(block.id)
+    }));
+    while let Some(block) = pending.pop() {
+        if endless.remove(&block) {
+            pending.extend(preds.get(&block).into_iter().flatten());
+        }
+    }
+    endless
+}
+
 /// The diagnostic for paths or values of a function that were folded into less exact ones.
 fn shape_budget_site(cfg: &FunctionCfg, rule_id: RuleId) -> IncompleteSiteKey {
     IncompleteSiteKey::new(
@@ -3595,6 +3693,10 @@ fn snippet_from_texts(file_texts: &BTreeMap<FileId, &str>, file: FileId, span: B
 struct InterprocTransferCtx<'a> {
     func_id: FuncId,
     cfg: &'a FunctionCfg,
+    cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
+    inner_runs: &'a InnerRuns<'a>,
+    /// The blocks from which the function never returns, if it captures variables.
+    endless: &'a BTreeSet<BasicBlockId>,
     model: &'a ProgramModel,
     specs: &'a BoundTaintSpecs,
     summaries: &'a BTreeMap<FuncId, FunctionSummary>,
@@ -3661,7 +3763,10 @@ impl<'a> InterprocTransferCtx<'a> {
 
     fn record_param_mutations(&mut self, env: &SymEnv) {
         let func_meta = self.model.func(self.func_id);
-        for (pidx, &sym) in self.cfg.params.iter().enumerate() {
+        let declared = self.cfg.params.len();
+        let captured = self.cfg.nesting.captures.iter().map(|var| var.symbol);
+        let params = self.cfg.params.iter().copied().chain(captured);
+        for (pidx, sym) in params.enumerate() {
             // Value-receiver methods (e.g. Go `func (r Req) Set(v string)`) mutate only a
             // local copy of param 0 and must not propagate mutations back to the caller.
             if pidx == 0 && func_meta.is_method && !func_meta.is_pointer_receiver {
@@ -3679,10 +3784,17 @@ impl<'a> InterprocTransferCtx<'a> {
                 &mut paths,
             );
             for (dst_off, taint_set) in paths {
-                if dst_off.is_empty() && !self.written_through.contains(&VarBase::Local(sym)) {
-                    // A plain reassignment of a parameter stays local; only field, container and
-                    // write-through mutations reach the caller.
-                    continue;
+                if dst_off.is_empty() {
+                    if pidx >= declared {
+                        if self.written_through.contains(&VarBase::Local(sym)) {
+                            let captures = &mut self.summary.captures_written_through;
+                            captures.insert(pidx as u32);
+                        }
+                    } else if !self.written_through.contains(&VarBase::Local(sym)) {
+                        // A plain reassignment of a parameter stays local; only field, container
+                        // and write-through mutations reach the caller.
+                        continue;
+                    }
                 }
                 let mut_path = AccessPath::new(pidx as u32, dst_off);
                 for (origin, trace) in taint_set.into_ordered() {
@@ -3868,7 +3980,9 @@ impl<'a> InterprocTransferCtx<'a> {
             if limits.should_stop() {
                 return ControlFlow::Break(());
             }
-            self.transfer_instr(instr, env);
+            let runs = self.inner_runs;
+            let settled = runs.step(instr, env, |instr, env| self.transfer_instr(instr, env));
+            *self.depth_exceeded |= !settled;
         }
         if limits.should_stop() {
             return ControlFlow::Break(());
@@ -3906,7 +4020,8 @@ impl<'a> InterprocTransferCtx<'a> {
         if matches!(
             block.terminator,
             Terminator::Return(_) | Terminator::Throw(_)
-        ) {
+        ) || self.endless.contains(&bb_id)
+        {
             self.record_param_mutations(env);
         }
 
@@ -4117,7 +4232,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                     let call_model = match callee {
                         CallTarget::Direct { name, .. } => self.library_models.model_for(name),
-                        CallTarget::Dynamic(_) => None,
+                        CallTarget::Dynamic(_) | CallTarget::Inner { .. } => None,
                     };
                     if let Some(m) = call_model {
                         for buffer in filled_by_source(self.cfg, m, call) {
@@ -4171,7 +4286,9 @@ impl<'a> InterprocTransferCtx<'a> {
                                 continue;
                             };
                             let param_names = &self.model.func(target_fid).param_names;
-                            let binding = Binding::new(call, site_meta, param_names);
+                            let captures =
+                                Captures::of(self.model, self.cfgs, self.func_id, target_fid);
+                            let binding = Binding::new(call, site_meta, param_names, captures);
                             let mut actual_shapes: Vec<SymShape> =
                                 Vec::with_capacity(binding.params.len());
                             for inputs in &binding.params {
@@ -4192,6 +4309,11 @@ impl<'a> InterprocTransferCtx<'a> {
                                 }
                                 actual_shapes.push(shape);
                             }
+                            actual_shapes.extend(
+                                captures
+                                    .vars()
+                                    .map(|var| env.get(&var).cloned().unwrap_or_default()),
+                            );
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
 
@@ -4381,6 +4503,10 @@ impl<'a> InterprocTransferCtx<'a> {
                             }
 
                             // 4. direct receiver / out-parameter mutations
+                            let writes_through = |idx: usize| {
+                                captures.get(idx).is_none()
+                                    || tsum.captures_written_through.contains(&(idx as u32))
+                            };
                             for (mut_ap, src_paths) in &tsum.param_to_param_mutation {
                                 let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
                                 if is_ctor_self {
@@ -4445,7 +4571,9 @@ impl<'a> InterprocTransferCtx<'a> {
                                         self.max_trace_hops,
                                         self.trace_truncated,
                                     );
-                                    self.note_write_through(dst_lv.base, &full_off);
+                                    if writes_through(idx) {
+                                        self.note_write_through(dst_lv.base, &full_off);
+                                    }
                                     let entry =
                                         env.entry(dst_lv.base).or_insert_with(SymShape::bot);
                                     let mut cur = entry.read_shape(
@@ -4519,7 +4647,9 @@ impl<'a> InterprocTransferCtx<'a> {
                                     };
                                     let mut full_off = dst_lv.offsets.clone();
                                     full_off.extend(mut_ap.offsets.iter().cloned());
-                                    self.note_write_through(dst_lv.base, &full_off);
+                                    if writes_through(idx) {
+                                        self.note_write_through(dst_lv.base, &full_off);
+                                    }
                                     let entry =
                                         env.entry(dst_lv.base).or_insert_with(SymShape::bot);
                                     let mut cur = entry.read_shape(
@@ -4569,7 +4699,7 @@ impl<'a> InterprocTransferCtx<'a> {
 
                 let call_model = match callee {
                     CallTarget::Direct { name, .. } => self.library_models.model_for(name),
-                    CallTarget::Dynamic(_) => None,
+                    CallTarget::Dynamic(_) | CallTarget::Inner { .. } => None,
                 };
 
                 if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call)) {
@@ -4623,6 +4753,11 @@ impl<'a> InterprocTransferCtx<'a> {
                     if let CallTarget::Dynamic(rv) = callee {
                         let ds = self.eval_rval(rv, env);
                         out.join(&ds, self.max_shape_depth, self.depth_exceeded);
+                    }
+                    if let Some(&var) = self.cfg.nesting.called.get(&instr.id)
+                        && let Some(function) = env.get(&VarBase::Local(var))
+                    {
+                        out.join(function, self.max_shape_depth, self.depth_exceeded);
                     }
                     out
                 };

@@ -11,6 +11,7 @@ use crate::bind::BoundTaintSpecs;
 use crate::call::{
     Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument, filled_receiver,
 };
+use crate::inner::{Captures, InnerRuns, State};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
 use crate::solver::TaintLimits;
@@ -48,6 +49,8 @@ struct Effects {
     ret: Origins,
     /// Per parameter, what the function stores into the caller's argument.
     writes: BTreeMap<usize, Origins>,
+    /// As [`FunctionSummary::captures_written_through`](crate::interproc::FunctionSummary).
+    captures_written_through: BTreeSet<usize>,
 }
 
 type Gaps = BTreeMap<(FileId, ByteSpan, IncompleteCode), Origins>;
@@ -113,6 +116,27 @@ fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
 }
 
 type Env = FxHashMap<VarBase, Origins>;
+
+impl State for Env {
+    type Value = Origins;
+
+    fn value(&self, var: VarBase) -> Origins {
+        self.get(&var).copied().unwrap_or(0)
+    }
+
+    fn gained(&self, var: VarBase, before: &Origins) -> bool {
+        self.value(var) & !before != 0
+    }
+
+    fn is_tainted(value: &Origins) -> bool {
+        *value != 0
+    }
+
+    fn add(&mut self, to: VarBase, from: VarBase) {
+        let added = self.value(from);
+        *self.entry(to).or_default() |= added;
+    }
+}
 
 /// The lost-taint pass of one rule. It can be fed the CFGs of its scope in several visits, which
 /// lets a caller drop each batch: only what a function passes on is kept.
@@ -295,7 +319,9 @@ impl<'a> LostTaintPass<'a> {
                     let mut function = Function {
                         model,
                         library_models: self.library_models,
+                        func: fid,
                         cfg,
+                        cfgs,
                         specs,
                         is_module: model.func(fid).is_module,
                         callees: &self.effects,
@@ -316,6 +342,9 @@ impl<'a> LostTaintPass<'a> {
                         let slot = entry.writes.entry(param).or_default();
                         changed |= origins & !*slot != 0;
                         *slot |= origins;
+                    }
+                    for idx in found.captures_written_through {
+                        changed |= entry.captures_written_through.insert(idx);
                     }
                 }
                 if !is_cyclic || !changed {
@@ -512,7 +541,9 @@ pub fn callee_first_file_batches(
 struct Function<'a> {
     model: &'a ProgramModel,
     library_models: &'a LibraryModelCatalog,
+    func: FuncId,
     cfg: &'a FunctionCfg,
+    cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
     specs: &'a BoundTaintSpecs,
     is_module: bool,
     callees: &'a FxHashMap<FuncId, Effects>,
@@ -535,6 +566,10 @@ impl Function<'_> {
                 self.unsupported(cfg.file, span, param_bit(idx));
             }
         }
+        for (var, idx) in cfg.nesting.captures.iter().zip(cfg.params.len()..) {
+            entry.insert(VarBase::Local(var.symbol), param_bit(idx));
+        }
+        let runs = InnerRuns::new(self.model, self.cfgs, self.func, cfg, |_, _| true);
 
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); cfg.blocks.len()];
         for &(from, to, _) in &cfg.edges {
@@ -553,7 +588,7 @@ impl Function<'_> {
             };
             let block = &cfg.blocks[block_idx];
             for instr in &block.instrs {
-                self.instr(instr, &mut env);
+                runs.step(instr, &mut env, |instr, env| self.instr(instr, env));
             }
             match &block.terminator {
                 Terminator::Return(Some(value)) => self.effects.ret |= self.eval(value, &env),
@@ -638,11 +673,9 @@ impl Function<'_> {
         }
         env.insert(dst.base, origins);
         // A plain reassignment of a parameter stays local unless it writes through a pointer.
-        if let VarBase::Local(symbol) = dst.base
-            && self.cfg.written_through.contains(&symbol)
-        {
-            self.record_write(dst.base, origins);
-        }
+        let writes_through = matches!(dst.base,
+            VarBase::Local(symbol) if self.cfg.written_through.contains(&symbol));
+        self.record_write(dst.base, origins, writes_through);
         self.escape(instr, dst.base, origins);
     }
 
@@ -652,7 +685,7 @@ impl Function<'_> {
             return;
         }
         *env.entry(base).or_default() |= origins;
-        self.record_write(base, origins);
+        self.record_write(base, origins, true);
         self.escape(instr, base, origins);
     }
 
@@ -664,13 +697,26 @@ impl Function<'_> {
         self.store(instr, buffer.lval.base, origins, env);
     }
 
-    fn record_write(&mut self, base: VarBase, origins: Origins) {
-        let params = &self.cfg.params;
-        if let VarBase::Local(symbol) = base
-            && let Some(idx) = params.iter().position(|&p| p == symbol)
-        {
-            *self.effects.writes.entry(idx).or_default() |= origins;
-        }
+    /// Notes a write that the caller may see. Without `writes_through` it replaces the variable,
+    /// which only shows if that is a captured one.
+    fn record_write(&mut self, base: VarBase, origins: Origins, writes_through: bool) {
+        let cfg = self.cfg;
+        let VarBase::Local(symbol) = base else {
+            return;
+        };
+        let idx = if let Some(capture) = cfg.captures(symbol) {
+            let idx = cfg.params.len() + capture;
+            if writes_through {
+                self.effects.captures_written_through.insert(idx);
+            }
+            idx
+        } else {
+            match cfg.params.iter().position(|&p| p == symbol) {
+                Some(idx) if writes_through => idx,
+                _ => return,
+            }
+        };
+        *self.effects.writes.entry(idx).or_default() |= origins;
     }
 
     /// Reports taint stored where no flow is followed: a global written by a function, or a
@@ -723,7 +769,7 @@ impl Function<'_> {
                     .collect();
                 let model = match &call.callee {
                     CallTarget::Direct { name, .. } => self.library_models.model_for(name),
-                    CallTarget::Dynamic(_) => None,
+                    CallTarget::Dynamic(_) | CallTarget::Inner { .. } => None,
                 };
                 let result = if sanitized {
                     0
@@ -761,8 +807,9 @@ impl Function<'_> {
                         let mut written_out = 0;
                         for &target in targets {
                             let meta = self.model.func(target);
-                            let binding = Binding::new(call, site, &meta.param_names);
-                            let actuals: Vec<Origins> = binding
+                            let captures = Captures::of(self.model, self.cfgs, self.func, target);
+                            let binding = Binding::new(call, site, &meta.param_names, captures);
+                            let mut actuals: Vec<Origins> = binding
                                 .params
                                 .iter()
                                 .map(|inputs| inputs.iter().fold(0, |acc, i| acc | passed(i)))
@@ -787,6 +834,13 @@ impl Function<'_> {
                                     *self.facts.flows.entry((target, idx)).or_default() |= origins;
                                 }
                             }
+                            for (idx, var) in (captures.first()..).zip(captures.vars()) {
+                                let origins = env.value(var);
+                                actuals.push(origins);
+                                if origins != 0 {
+                                    *self.facts.flows.entry((target, idx)).or_default() |= origins;
+                                }
+                            }
                             let callees = self.callees;
                             let Some(callee) = callees.get(&target) else {
                                 continue;
@@ -802,7 +856,19 @@ impl Function<'_> {
                                     binding.written_to(call, idx, extract_buffer_lval)
                                 {
                                     written_out |= origins;
-                                    self.store(instr, lval.base, origins, env);
+                                    if origins != 0
+                                        && captures.get(idx).is_some()
+                                        && !callee.captures_written_through.contains(&idx)
+                                    {
+                                        *env.entry(lval.base).or_default() |= origins;
+                                        self.record_write(lval.base, origins, false);
+                                    } else {
+                                        self.store(instr, lval.base, origins, env);
+                                    }
+                                } else if matches!(call.callee, CallTarget::Inner { .. }) {
+                                    // Whatever runs it passes the arguments.
+                                    let at = instr.origin;
+                                    self.unsupported(at.file, at.range, origins);
                                 }
                             }
                         }
@@ -858,6 +924,8 @@ impl Function<'_> {
                             result
                         } else if let CallTarget::Dynamic(callee) = &call.callee {
                             result | inputs | self.eval(callee, env)
+                        } else if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
+                            result | inputs | env.value(VarBase::Local(var))
                         } else {
                             result | inputs
                         }
