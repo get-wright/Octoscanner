@@ -104,10 +104,12 @@ pub(crate) struct Writer<'w> {
     pub(crate) rest: &'w mut VecDeque<PpToken>,
     pub(crate) next_line: &'w [PpToken],
     pub(crate) statement: Statement<'w>,
-    /// All identifiers in the output so far.
+    /// Whether there is a macro on the line that is one of several names.
+    pub(crate) has_names: bool,
+    /// The identifiers in the output so far, without those in the functions before.
     pub(crate) known_names: &'w FxHashSet<String>,
     /// How many tokens may still be written a second time.
-    pub(crate) copies_left: &'w mut usize,
+    pub(crate) copy_tokens_left: &'w mut usize,
     /// Whether alternatives were left out, because there were too many copies.
     pub(crate) has_left_out: bool,
 }
@@ -138,11 +140,6 @@ impl Writer<'_> {
             return;
         };
         let part = &self.rest.make_contiguous()[..len];
-        let is_assignment = |end: usize| part.get(end).is_some_and(|t| t.text == "=");
-        // `NAME = x` is written as `one = two = x` later.
-        if is_statement && variables_at(part, 0).is_some_and(|(_, end)| is_assignment(end)) {
-            return;
-        }
         let names = (0..len).find_map(|at| {
             let (names, end) = variables_at(part, at)?;
             let is_called = part.get(end).is_some_and(|t| t.text == "(");
@@ -167,9 +164,12 @@ impl Writer<'_> {
         });
     }
 
-    /// How long the next statement with its `;` is, or the value after `=` or in `if (...)`, and
-    /// whether it is a statement.
+    /// How long the next statement with its `;` is, or the value after `=`, in `if (...)` or in a list,
+    /// and whether it is a statement.
     fn next_part(&self) -> Option<(usize, bool)> {
+        if !self.has_names {
+            return None;
+        }
         let before = |count| self.statement.nth_last(count).map_or("", |t| t.text);
         match place(self.statement) {
             Place::Statement => Some((statement_end(self.rest)? + 1, true)),
@@ -179,13 +179,16 @@ impl Writer<'_> {
             Place::Value if before(0) == "(" && matches!(before(1), "if" | "while" | "switch") => {
                 Some((value_end(self.rest, &[")"])?, false))
             }
+            Place::Value if self.statement.tokens.is_empty() => {
+                Some((value_end(self.rest, &[",", "}"])?, false))
+            }
             _ => None,
         }
     }
 
     fn may_copy(&mut self, len: usize, copies: usize) -> bool {
-        let left = self.copies_left.checked_sub(len * (copies - 1));
-        *self.copies_left = left.unwrap_or(*self.copies_left);
+        let left = self.copy_tokens_left.checked_sub(len * (copies - 1));
+        *self.copy_tokens_left = left.unwrap_or(*self.copy_tokens_left);
         self.has_left_out |= left.is_none();
         left.is_some()
     }
@@ -209,9 +212,6 @@ impl Writer<'_> {
         let are_variables = alternatives.iter().all(|a| a.len() == 1)
             && renames
             && are_known(&alternatives.concat(), self.known_names);
-        if are_variables && next[0].is_some_and(|t| t.text == "=") && starts_value(self.statement) {
-            return as_targets(alternatives, open.origin);
-        }
         if renames && !are_variables && is_plain(&alternatives[0]) && alternatives[0].len() == 1 {
             return alternatives.swap_remove(0);
         }
@@ -262,7 +262,7 @@ fn are_known(names: &[PpToken], known_names: &FxHashSet<String>) -> bool {
 
 /// The names in the alternatives that start at `at`, if each of them is one name, and where the code
 /// goes on.
-fn variables_at(tokens: &[PpToken], at: usize) -> Option<(Vec<PpToken>, usize)> {
+pub(crate) fn variables_at(tokens: &[PpToken], at: usize) -> Option<(Vec<PpToken>, usize)> {
     let mut names = Vec::new();
     let mut at = at;
     if tokens[at].kind != TokKind::AltOpen {
@@ -412,18 +412,6 @@ fn as_statements(
         code.extend(alternative);
         code.extend(end.iter().cloned());
         code.extend(synthetic(&["}"], origin));
-    }
-    code
-}
-
-/// `a = b`, before the `=` of an assignment.
-fn as_targets(alternatives: Vec<Vec<PpToken>>, origin: OriginSpan) -> Vec<PpToken> {
-    let mut code = Vec::new();
-    for target in alternatives {
-        if !code.is_empty() {
-            code.extend(synthetic(&["="], origin));
-        }
-        code.extend(target);
     }
     code
 }
@@ -639,6 +627,7 @@ fn takes_value(statement: Statement<'_>, next: [Option<Piece<'_>>; 2], may_be_ty
         // name can be called.
         "(" | "*" | "&" | "&&" | "::" | "<" | ">" => false,
         "," => last != "<",
+        ")" if before(1).is_some_and(|t| is_type_query(t.text)) => false,
         // `(T)x`, but not `f(x)`, `if (x) y`
         ")" if last == "(" => {
             before(1).is_some_and(Piece::ends_value)
@@ -648,12 +637,8 @@ fn takes_value(statement: Statement<'_>, next: [Option<Piece<'_>>; 2], may_be_ty
     }
 }
 
-/// Whether a name that comes next is the one that is assigned to, and not part of `*NAME` or a
-/// declaration.
-fn starts_value(statement: Statement<'_>) -> bool {
-    statement.nth_last(0).is_none_or(|t| {
-        matches!(t.text, "(" | ")" | "=" | "," | "?" | ":") || is_prefix_word(t.text)
-    })
+fn is_type_query(word: &str) -> bool {
+    matches!(word, "typeof" | "__typeof__" | "__typeof" | "decltype")
 }
 
 /// Whether a pointer or reference with the name that comes next is declared: `char *NAME`.
@@ -675,6 +660,16 @@ fn is_declared(statement: Statement<'_>) -> bool {
         || depth == 0 && ends_type && !is_expression && (!statement.in_value || before.text == ",")
 }
 
+/// How long the parentheses at `at` are, if there are some.
+fn parens_len(tokens: &[PpToken], at: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let len = tokens.get(at..)?.iter().position(|t| {
+        depth += t.nesting();
+        depth == 0
+    })?;
+    (tokens[at].text == "(").then_some(len + 1)
+}
+
 /// Whether the code starts with a statement that can stand in a block of its own as a whole. Not a
 /// declaration, a label, an `else`, a block or a lambda.
 fn is_whole_statement(tokens: &[PpToken]) -> bool {
@@ -688,6 +683,7 @@ fn is_whole_statement(tokens: &[PpToken]) -> bool {
     let mut after_type = match variables_at(tokens, 0) {
         Some((_, end)) => end,
         None if tokens[0].piece().is_identifier() => 1,
+        None if first == "::" => 0,
         None => return true,
     };
     // `a::T x`, but not `a::f(x)`
@@ -697,6 +693,8 @@ fn is_whole_statement(tokens: &[PpToken]) -> bool {
     {
         after_type += 2;
     }
+    // `decltype(x) y`
+    after_type += parens_len(tokens, after_type).unwrap_or(0);
     // `T x`, `T *x`, `label:`
     tokens.get(after_type).is_none_or(|next| {
         !matches!(next.text.as_str(), "*" | "&" | "&&" | "::" | "<" | ":")
@@ -894,7 +892,8 @@ fn has_members(tokens: &[Piece<'_>]) -> bool {
         if depth == 1 {
             match tok.text {
                 ";" | "public" | "protected" | "private" => return true,
-                "(" => is_lambda = last == "]",
+                "(" if last == "]" => is_lambda = true,
+                "," => is_lambda = false,
                 "{" if !is_lambda && matches!(last, ")" | "const" | "noexcept" | "override") => {
                     return true;
                 }

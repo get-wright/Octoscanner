@@ -203,7 +203,7 @@ int main() {
     char *copy = first;
     sink(copy); //~ report
     first = "x";
-    sink(first);
+    sink(first); //~ clean, gap not-planned: a write through a macro that may name another variable
     fill(one);
     if (check(a)) sink(a); //~ report
     g1 = src();
@@ -229,6 +229,76 @@ int main() {
 #undef g1
     sink(one); //~ report
     sink(g1); //~ report
+}
+
+=== macro-renames-variable-of-this-function
+static void show(void) {
+    char *other = "x";
+    sink(other);
+}
+#ifdef FOO
+#define name other
+#endif
+int main() {
+    show();
+    char *name = src();
+    sink(name); //~ report
+    name = "x";
+    sink(name);
+}
+
+=== macro-cleans-one-of-two-variables
+int main() {
+    char *one = "x", *two = src(), *clean = src();
+#ifdef FOO
+#define one two
+#endif
+    one = "x";
+    clean = "x";
+    for (one = "x"; !one;) {}
+#undef one
+    sink(two); //~ report
+    sink(clean);
+}
+
+=== macro-names-other-variable-over-lines
+struct S { char *text, *more; };
+static void fill(int n, char *p) { strcpy(p, src()); }
+static int show(char *p) { sink(p); return 1; } //~ report
+int main(int argc, char **v) {
+    char one[9] = "x", two[9] = "x", clean[9] = "x";
+    struct S s = {"x", "x"};
+    s.more = src();
+#ifndef FOO
+#define one two
+#define text more
+#endif
+    show(
+        s.text);
+    if (argc &&
+        show(clean))
+        sink(clean);
+    char *k = argc
+        ? s.text
+        : "k";
+    sink(k); //~ report
+    char *list[2] = { "k",
+        s.text };
+    sink(list[1]); //~ report
+    fill(1,
+         one);
+    sink(two); //~ report
+    __typeof__(list[1]) copy = one;
+    sink(copy); //~ report
+    char *p1 = "x", *p2 = src();
+#undef one
+#define one p1
+#ifndef FOO
+#undef one
+#define one p2
+#endif
+    __typeof__(one) other = one;
+    sink(other); //~ report
 }
 
 === macro-names-other-variable-in-branches
@@ -295,7 +365,7 @@ int main() {
     BUF = src();
     sink(BUF); //~ report
     BUF = "x";
-    sink(BUF);
+    sink(BUF); //~ clean, gap not-planned: a write through a macro that may name another variable
     if ((BUF = src())) sink(BUF); //~ report
 }
 

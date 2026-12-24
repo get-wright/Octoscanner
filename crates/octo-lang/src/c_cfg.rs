@@ -976,13 +976,19 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     self.track_assignment_side_effects(dst, val);
                 }
             }
-            // `c ? f : g` calls either, if both are known.
+            // `c ? f : g` calls either, if both are known, and `c ? f : 0` calls `f`.
             AstNodeKind::Conditional => {
+                let before = self.fn_ptrs.clone();
+                let mut values = self.ast.child_ids(rhs_node).to_vec();
+                values.remove(0);
+                values.retain(|&value| self.ast.node(value).kind != AstNodeKind::Literal);
                 let mut targets = Vec::new();
-                for value in self.ast.child_ids(rhs_node).to_vec().into_iter().skip(1) {
+                for value in values {
+                    self.fn_ptrs.clone_from(&before);
                     self.track_assignment_side_effects(dst, value);
                     targets.push(self.fn_ptrs.remove(&fp_key));
                 }
+                self.fn_ptrs.remove(&fp_key);
                 if let Some(known) = targets.into_iter().collect::<Option<Vec<_>>>() {
                     self.fn_ptrs.insert(fp_key, known.concat());
                 }

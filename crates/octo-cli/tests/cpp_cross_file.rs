@@ -1163,6 +1163,7 @@ fn a_variable_with_braces_is_no_class_with_a_macro() {
         r#"class Config options{};
 struct Config more{1, [](int x) { return x; }};
 union Config last{[] { int k = 1; return k; }()};
+struct Config quiet{[](int x) noexcept(true) { return x; }};
 class API Runner { void run(std::string x) { system(x); } };
 struct API Other { void run(std::string x) { system(x); } };
 int main() {

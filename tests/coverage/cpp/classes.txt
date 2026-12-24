@@ -930,6 +930,10 @@ int main() {
     sink(pair.text); //~ report
     std::string &alias = first;
     sink(alias); //~ report
+    ::std::string copy = first;
+    sink(copy); //~ report
+    decltype(two) other = first;
+    sink(other); //~ report
     auto show = [&](std::string x) { sink(x + first); }; //~ report
     show(clean);
     sink(clean);
