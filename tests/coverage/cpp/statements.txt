@@ -472,3 +472,40 @@ int main() {
     *p = 0;
     sink(p + 1); //~ report, gap no-issue: `*p = 0` when the type of `p` is deduced
 }
+
+=== write-in-operand-that-may-not-run
+int main() {
+    const char *p = src(), *r = src(), *s = src(), *t = src(), *u = src(), *q;
+    char a[] = "a";
+    int one = nsrc() > 0;
+    q = a ?: (p = "x");
+    sink(p); //~ report
+    q = one ? "a" : (r = "x");
+    sink(r); //~ report
+    int n = one || (s = "x");
+    sink(s); //~ report
+    n = !one && (t = "x");
+    sink(t); //~ report
+    q = one ? (u = "a") : (u = "x");
+    sink(u);
+    p = src();
+    q = (p = "x") ?: "y";
+    sink(p);
+    sink(q);
+}
+
+=== value-of-operand-that-may-not-run
+int main() {
+    const char *a = 0, *p = "x", *q = "y";
+    const char *v = a ?: (p = src());
+    sink(p); //~ report
+    sink(v); //~ report
+    v = p ? (q = "x") : (q = src());
+    sink(a);
+    int i = 0, sum = 0;
+    const char *s = src(), *c;
+    while (i < 3 && (c = s + i)) {
+        sink(c); //~ report
+        i++;
+    }
+}

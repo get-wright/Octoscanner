@@ -1,6 +1,7 @@
 //! What the lowering of C and of C++ to IL decides in the same way: which part of its target a write
 //! through a pointer replaces, and what a file declares.
 
+use crate::chain::subtree;
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, Lval, NormalizedAst, Rval, RvalKind,
@@ -136,6 +137,17 @@ pub(crate) fn joined(ast: &NormalizedAst, id: AstNodeId, place: &Lval, value: Rv
     let old = Rval::new(target, place.origin, RvalKind::Var(place.clone()));
     let both = RvalKind::Binary(Box::new(old), Box::new(value));
     Rval::new(Some(id), ast.origin_span(id), both)
+}
+
+/// Whether `id` is `a && b` or `a || b`, where `b` may not run.
+pub(crate) fn is_short_circuit(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    matches!(ast.op_text(id).trim(), "&&" | "||" | "and" | "or")
+}
+
+/// Whether the expression `id` replaces the value of a variable. A call only adds to one.
+pub(crate) fn assigns(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let is_assignment = |id| ast.node(id).kind == AstNodeKind::Assign;
+    subtree(ast, id).into_iter().any(is_assignment)
 }
 
 /// Whether `id` is `op x`.
