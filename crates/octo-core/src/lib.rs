@@ -36,7 +36,7 @@ pub use pattern::{
 };
 pub use program::{
     CallGraph, CallResolution, CallSiteKey, CallSiteMeta, FuncMeta, PathExistenceProbe,
-    ProgramModel,
+    ProgramModel, SelfArg, SelfArgs,
 };
 pub use report::{
     CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,

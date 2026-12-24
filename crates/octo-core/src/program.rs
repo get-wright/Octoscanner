@@ -69,13 +69,52 @@ impl CallResolution {
     }
 }
 
+/// What a target gets for its parameter `0` (`self`) besides the arguments that are written.
+#[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SelfArg {
+    /// Nothing: the written arguments start with parameter `0`.
+    None,
+    /// The receiver of the call, or the object that a call without one creates.
+    Bound,
+}
+
+impl SelfArg {
+    pub fn bound_if(is_bound: bool) -> Self {
+        if is_bound { Self::Bound } else { Self::None }
+    }
+}
+
+/// The [`SelfArg`] of each target of a call.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum SelfArgs {
+    All(SelfArg),
+    /// In the order of the targets.
+    Each(Box<[SelfArg]>),
+}
+
+impl From<SelfArg> for SelfArgs {
+    fn from(of_all: SelfArg) -> Self {
+        Self::All(of_all)
+    }
+}
+
 /// Metadata attached to a resolved call site inside [`CallGraph`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallSiteMeta {
     pub caller: FuncId,
     pub resolution: CallResolution,
-    /// When `true`, the call site's `receiver` expression binds to formal parameter `0` (`self`).
-    pub receiver_binds_self: bool,
+    pub self_args: SelfArgs,
+}
+
+impl CallSiteMeta {
+    /// The targets of the call, each with what it gets for `self`.
+    pub fn bound_targets(&self) -> impl Iterator<Item = (FuncId, SelfArg)> + '_ {
+        let targets = self.resolution.targets().iter().enumerate();
+        targets.map(|(at, &target)| match &self.self_args {
+            SelfArgs::All(self_arg) => (target, *self_arg),
+            SelfArgs::Each(self_args) => (target, self_args[at]),
+        })
+    }
 }
 
 /// Project-wide callable metadata stored inside [`ProgramModel`].

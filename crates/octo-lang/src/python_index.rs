@@ -18,8 +18,8 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallInstr, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta,
     FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId,
-    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SymbolId,
-    VarBase,
+    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SelfArg,
+    SymbolId, VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1425,7 +1425,7 @@ fn resolve_file_calls_with_resolver(
                 CallSiteMeta {
                     caller: caller_fid,
                     resolution,
-                    receiver_binds_self,
+                    self_args: SelfArg::bound_if(receiver_binds_self).into(),
                 },
             ));
         }

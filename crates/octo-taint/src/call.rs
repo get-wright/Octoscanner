@@ -4,7 +4,7 @@
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
     CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
-    IlNodeId, Lval, ParamRef, Rval, RvalKind, SymbolId, VarBase,
+    IlNodeId, Lval, ParamRef, Rval, RvalKind, SelfArg, SymbolId, VarBase,
 };
 use std::collections::BTreeMap;
 
@@ -63,13 +63,14 @@ impl<'a> Binding<'a> {
     pub(crate) fn new(
         call: &CallInstr,
         site: &CallSiteMeta,
+        self_arg: SelfArg,
         param_names: &[String],
         captures: &'a [CapturedVar],
         copied: &'a BTreeMap<SymbolId, Lval>,
     ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
-        let constructs = site.receiver_binds_self && call.receiver.is_none();
-        if site.receiver_binds_self {
+        let constructs = self_arg == SelfArg::Bound && call.receiver.is_none();
+        if self_arg == SelfArg::Bound {
             params.push(if constructs {
                 Vec::new()
             } else {
