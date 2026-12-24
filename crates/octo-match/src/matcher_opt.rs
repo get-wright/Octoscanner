@@ -279,6 +279,17 @@ impl FileIndex {
             {
                 by_kind[b as usize].push(id);
             }
+            // `m.alias` may be `lib`, which rules write as an identifier.
+            if needs_kinds
+                && kind == AstNodeKind::Attribute
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::Identifier)]
+                && ast
+                    .names
+                    .of(id)
+                    .any(|found| ast.names.parent(found.name).is_none())
+            {
+                by_kind[b as usize].push(id);
+            }
             // An `elif` is also a candidate for `if` rules.
             if needs_kinds
                 && ast.language == LanguageId::Python

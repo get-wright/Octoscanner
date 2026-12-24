@@ -678,6 +678,26 @@ fn a_name_passed_on_by_a_project_module_keeps_its_meaning() {
     );
 }
 
+/// A rule that is only the name of the module, as opposed to one of what is in it.
+#[test]
+fn a_module_passed_on_by_a_project_module_is_found_alone() {
+    let user = "import m\nuse(m.alias)\nsink(m.alias)\nm.other\n";
+    for (body, expected) in [
+        (pattern("lib"), &["main.py:2", "main.py:3"][..]),
+        (taint("lib", "sink(...)", None), &["main.py:3"]),
+        (pattern("use(lib)"), &["main.py:2"]),
+    ] {
+        let rules = rule("python", body.clone());
+        for (module, expected) in [("lib", expected), ("json", &[])] {
+            let module = format!("import {module} as alias\nimport os as other\n");
+            let report = scan(&[("m.py", &module), ("main.py", user)], &rules, &[]);
+            let mut found = places(&report);
+            found.retain(|place| place.starts_with("main.py"));
+            assert_eq!(found, expected, "{body} with {module}");
+        }
+    }
+}
+
 #[test]
 fn a_sanitizer_passed_on_by_a_project_module_is_one() {
     let files = [
