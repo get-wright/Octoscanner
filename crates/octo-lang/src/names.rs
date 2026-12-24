@@ -100,6 +100,8 @@ pub(crate) struct Meaning {
     pub(crate) own: bool,
     /// Whatever else binds the name runs before one of the imports that take everything.
     pub(crate) replaced: bool,
+    /// For the package `a`, the modules in it that have been imported: `a.b`.
+    pub(crate) loaded: Vec<Box<str>>,
 }
 
 impl Meaning {

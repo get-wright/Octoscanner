@@ -1557,3 +1557,84 @@ def show(x):
 --- n.py
 def show(x):
     pass
+
+=== star-import-of-a-name-that-was-deleted
+--- a.py
+from lib import show, save
+from m import *
+show(src())
+save(src())
+late(src())
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- m.py
+show = None
+del show
+def save(x):
+    pass
+if len("ok") > 100:
+    def show(x):
+        pass
+if len("ok") == 2:
+    del save
+from other import *
+if len("ok") > 100:
+    late = None
+    del late
+--- other.py
+def late(x):
+    sink(x) #~ report
+
+=== parameter-with-the-name-of-a-none
+--- a.py
+def same(x):
+    return x
+def process(clean, late):
+    if late:
+        from m import clean
+    sink(clean(src())) #~ report
+def other():
+    clean = None
+    return clean
+other()
+process(same, False)
+--- m.py
+def clean(x):
+    return "ok"
+
+=== import-of-a-module-that-its-package-has-a-name-for
+--- a.py
+import pkg
+pkg.early.show(src())
+import pkg.early
+pkg.early.show(src())
+import pkg.kept
+pkg.kept.show(src())
+def main():
+    import pkg.inner.deep
+    pkg.inner.deep.show(src())
+    from pkg.kept import show
+    show("ok")
+--- pkg/__init__.py
+from .kept import kept
+class early:
+    def show(x):
+        sink(x) #~ report
+class inner:
+    pass
+--- pkg/early.py
+def show(x):
+    sink(x) #~ report
+--- pkg/kept.py
+class kept:
+    def show(x):
+        sink(x) #~ report
+def show(x):
+    sink(x)
+--- pkg/inner/__init__.py
+--- pkg/inner/deep.py
+def show(x):
+    sink(x) #~ report

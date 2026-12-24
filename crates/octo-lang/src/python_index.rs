@@ -772,7 +772,7 @@ pub(crate) fn named_defaults(
         .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
-fn only_none(ast: &NormalizedAst) -> FxHashSet<&str> {
+fn only_none(ast: &NormalizedAst, symbols: &FileSymbols) -> FxHashSet<SymbolId> {
     let (mut none, mut others) = (FxHashSet::default(), FxHashSet::default());
     let ids = (0..ast.nodes.len()).map(|at| AstNodeId(at as u32));
     for id in ids.filter(|&id| ast.node(id).kind == AstNodeKind::Assign) {
@@ -780,10 +780,12 @@ fn only_none(ast: &NormalizedAst) -> FxHashSet<&str> {
             continue;
         };
         let is_none = ast.node_text(value) == "None";
-        let names = if is_none { &mut none } else { &mut others };
-        names.extend(targets.iter().map(|&(_, target)| ast.node_text(target)));
+        let variables = if is_none { &mut none } else { &mut others };
+        let targets = targets.iter();
+        variables.extend(targets.filter_map(|&(_, target)| symbols.symbol_for_node(target)));
     }
-    none.retain(|name| !others.contains(name));
+    others.extend(symbols.callable_params.values().flatten());
+    none.retain(|variable| !others.contains(variable));
     none
 }
 
@@ -791,8 +793,9 @@ fn only_none(ast: &NormalizedAst) -> FxHashSet<&str> {
 struct CalleeNames<'a> {
     ast: &'a NormalizedAst,
     meanings: &'a Meanings,
-    /// The variables that are assigned nothing but `None`, as after an import that failed.
-    only_none: FxHashSet<&'a str>,
+    /// The variables of functions that are assigned nothing but `None`, as after an import that
+    /// failed.
+    only_none: FxHashSet<SymbolId>,
     symbols: &'a FileSymbols,
     /// The names that are default values of parameters (`def f(x, now=time.time)`).
     defaults: FxHashMap<SymbolId, DottedName>,
@@ -803,7 +806,7 @@ impl<'a> CalleeNames<'a> {
         let mut names = Self {
             ast: &lowered.ast,
             meanings: &lowered.meanings,
-            only_none: only_none(&lowered.ast),
+            only_none: only_none(&lowered.ast, &cfgs.symbols),
             symbols: &cfgs.symbols,
             defaults: FxHashMap::default(),
         };
@@ -901,7 +904,8 @@ impl<'a> CalleeNames<'a> {
         };
         let mut meaning = self.meanings.0.get(&first).cloned();
         if other == Other::Local
-            && self.only_none.contains(self.ast.node_text(first))
+            && (self.symbols.symbol_for_node(first))
+                .is_some_and(|name| self.only_none.contains(&name))
             && let Some(meaning) = &mut meaning
         {
             Arc::make_mut(meaning).own = false;
@@ -1927,10 +1931,20 @@ fn resolve_call(
             .into_iter()
             .flatten()
             .any(|name| name.default.is_some());
-    if !is_guess && found.iter().all(|other| *other == found[0]) {
-        return found.swap_remove(0);
+    let (mut resolution, binds_self) = if !is_guess && found.iter().all(|other| *other == found[0])
+    {
+        found.swap_remove(0)
+    } else {
+        join_resolutions(call, is_guess, &found, resolver)
+    };
+    if let Some(targets) = resolution.targets_mut()
+        && targets.len() > ctx.max_poly
+    {
+        targets.truncate(ctx.max_poly);
+        let code = IncompleteCode::PolymorphicTargetBudgetExceeded;
+        report(call, code, resolver);
     }
-    join_resolutions(call, is_guess, &found, resolver)
+    (resolution, binds_self)
 }
 
 /// What `name`, one of those of `call`, may stand for, each with the name as written there.
@@ -2102,19 +2116,11 @@ fn resolve_call_site(
             .iter()
             .flat_map(|&class| ctx.methods(class, method, 0));
         let methods: BTreeSet<FuncId> = methods.collect();
-        let mut targets: Vec<FuncId> = methods.into_iter().collect();
+        let targets: Vec<FuncId> = methods.into_iter().collect();
         if targets.len() == 1 {
             return (CallResolution::Resolved(targets), true);
         }
         if targets.len() > 1 {
-            if targets.len() > ctx.max_poly {
-                targets.truncate(ctx.max_poly);
-                report(
-                    call,
-                    IncompleteCode::PolymorphicTargetBudgetExceeded,
-                    resolver,
-                );
-            }
             return (CallResolution::PolymorphicMayTaint(targets), true);
         }
     }

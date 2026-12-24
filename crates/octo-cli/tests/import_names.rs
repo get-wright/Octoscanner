@@ -2434,6 +2434,30 @@ fn a_name_with_too_many_meanings_is_reported() {
     assert!(codes(&files).contains(&limit("main.py")));
 }
 
+/// Whatever makes a call have several targets.
+#[test]
+fn a_call_has_no_more_targets_than_the_option_allows() {
+    let class = "class Base:\n    def show(self, x):\n        sink(x)\n";
+    let function = "def show(x):\n    sink(x)\n";
+    let either = |name: &str| {
+        format!("try:\n    from m import {name}\nexcept ImportError:\n    from n import {name}\n")
+    };
+    let imported = either("show") + "show(src())\n";
+    let inherited = either("Base") + "class A(Base):\n    pass\nA().show(src())\n";
+    for (module, source) in [(function, imported), (class, inherited)] {
+        let files = [("m.py", module), ("n.py", module), ("a.py", &*source)];
+        for (limit, expected) in [("1", 1), ("2", 2)] {
+            let options = ["--max-polymorphic-targets", limit];
+            let rule = rule("python", taint("src()", "sink(...)", None));
+            let report = scan(&files, &rule, &options);
+            assert_eq!(places(&report).len(), expected, "{source}");
+            let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+            let is_limit = |note: &Value| note["code"] == "POLYMORPHIC_TARGET_BUDGET_EXCEEDED";
+            assert_eq!(diagnostics.iter().any(is_limit), limit == "1", "{source}");
+        }
+    }
+}
+
 /// A name with more imports than are followed is not the last one that was.
 #[test]
 fn one_import_too_many_is_not_the_import_before_it() {

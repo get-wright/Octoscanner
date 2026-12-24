@@ -198,7 +198,8 @@ impl<'a> PyResolver<'a> {
             };
             leads.extend(own.into_iter().map(with_origin(Origin::Other(other))));
             for import in meaning.imports.iter().filter(|import| !import.is_star()) {
-                let imported = self.imported(file, import, attributes, way).into_iter();
+                let imported = self.imported(file, import, attributes, &meaning.loaded, way);
+                let imported = imported.into_iter();
                 leads.extend(imported.map(with_origin(Origin::Import)));
             }
         }
@@ -276,18 +277,56 @@ impl<'a> PyResolver<'a> {
         (found, is_on_every_way)
     }
 
-    /// `attributes` of what `import` in `file` binds.
+    /// `path` of the package that `import` in `file` binds, if it leads through a module that has
+    /// been `loaded`. Python makes a module a name of its package when it is imported for the first
+    /// time, which may be before or after the package binds the name itself.
+    fn loaded(
+        &mut self,
+        file: FileId,
+        import: &Import,
+        path: &str,
+        loaded: &[Box<str>],
+        way: &mut Way,
+    ) -> Option<Found> {
+        let full = format!("{}.{path}.", import.module);
+        let inside = loaded.iter().map(|name| &**name).filter(|name| {
+            let rest = full.strip_prefix(name);
+            rest.is_some_and(|rest| rest.starts_with('.'))
+        });
+        let name = inside.max_by_key(|name| name.len())?;
+        let (package, attribute) = name.rsplit_once('.')?;
+        let package = self.imported_module(file, package)?.file?;
+        let module = self.imported_module(file, name)?;
+        // In the package `a`, `from .b import b` imports `a.b` just before it binds the name.
+        if let Some(own) = self.names[&package].imports.imported.get(attribute)
+            && !own.own
+            && own.imports.iter().all(|import| {
+                let source = self.imported_module(package, &import.module);
+                source.is_some_and(|source| source == module)
+            })
+        {
+            return None;
+        }
+        Some(self.in_module(module, full[name.len()..].trim_matches('.'), way))
+    }
+
+    /// `attributes` of what `import` in `file` binds. `loaded` is that of the [`Meaning`].
     fn imported(
         &mut self,
         file: FileId,
         import: &Import,
         attributes: &str,
+        loaded: &[Box<str>],
         way: &mut Way,
     ) -> Found {
         if split_first(&import.module).0 == "importlib" {
             return vec![Some(ResolvedEntity::DynamicReflection)];
         }
         let path = import.with(attributes).path;
+        if let Some(mut found) = self.loaded(file, import, &path, loaded, way) {
+            found.extend(self.imported(file, import, attributes, &[], way));
+            return found;
+        }
         let found = match self.imported_module(file, &import.module) {
             Some(module) => self.in_module(module, &path, way),
             None => vec![None],
@@ -362,13 +401,17 @@ impl<'a> PyResolver<'a> {
                 return (leads.into_iter().map(|lead| lead.target).collect(), is_sure);
             }
             if exports.defined.contains(name) {
-                return (self.bound(file, path, way), is_sure);
+                let mut found = self.bound(file, path, way);
+                if !is_sure {
+                    found.extend(self.brought(file, path, &exports.stars, way).0);
+                }
+                return (found, is_sure);
             }
             if exports.deleted.contains(name) {
                 return (Found::new(), false);
             }
             let (found, is_on_every_way) = self.brought(file, path, &exports.stars, way);
-            (found, is_on_every_way && !exports.star_in_branch)
+            (found, is_sure && is_on_every_way && !exports.star_in_branch)
         })
     }
 }
