@@ -2780,13 +2780,14 @@ fn add_own_names<'a>(
     for &kid in others {
         add_own_names(ast, kid, declared, own);
     }
-    let is_scope = !matches!(
-        node.kind,
-        AstNodeKind::Parameters
-            | AstNodeKind::Parameter
-            | AstNodeKind::Declaration
-            | AstNodeKind::Container
-    );
+    let is_scope = match node.kind {
+        AstNodeKind::Parameter | AstNodeKind::Declaration | AstNodeKind::Container => false,
+        // Those of a function type name nothing.
+        AstNodeKind::Parameters => {
+            node.parent.map(|id| ast.node(id).kind) != Some(AstNodeKind::Lambda)
+        }
+        _ => true,
+    };
     if names.is_empty() && is_scope {
         declared.truncate(around);
     }

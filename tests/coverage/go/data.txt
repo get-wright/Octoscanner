@@ -1436,6 +1436,25 @@ func f(isOn bool) {
 }
 
 
+=== function-type-with-outer-name
+package m
+
+type T struct{ v string }
+
+func run(step func(next func(*T))) { step(func(*T) {}) }
+
+func f() {
+	x, y := T{}, T{}
+	out := &x
+	run(func(next func(out *T)) {
+		out.v = src()
+		next(out)
+	})
+	sink(x.v) //~ report
+	sink(y.v)
+}
+
+
 === out-parameter
 package m
 
