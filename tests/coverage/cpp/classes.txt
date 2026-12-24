@@ -912,6 +912,29 @@ int main() {
     p->Show(src(0));
 }
 
+=== macro-names-other-variable
+namespace lib { void fill(std::string &p) { p = src(0); } }
+struct Pair { std::string text, more; };
+int main() {
+    std::string one = "x", two = "x", first = "x", second = src(0), clean = "x";
+    Pair pair;
+    pair.more = src(0);
+#ifndef FOO
+#define one two
+#define first second
+#define text more
+#endif
+    lib::fill(one);
+    sink(one); //~ report
+    sink(first); //~ report
+    sink(pair.text); //~ report
+    std::string &alias = first;
+    sink(alias); //~ report
+    auto show = [&](std::string x) { sink(x + first); }; //~ report
+    show(clean);
+    sink(clean);
+}
+
 === macro-type-in-heads
 #ifdef FOO
 #define T text
@@ -919,6 +942,7 @@ int main() {
 #define T words
 #endif
 typedef std::string text, words;
+using Global = T;
 int main() {
     std::string s = src(0), k = "k";
     auto show = [](T &x, T &y) { sink(x); //~ report
@@ -927,6 +951,8 @@ int main() {
     using W = T;
     W w = s;
     sink(w); //~ report
+    Global g = s;
+    sink(g); //~ report
     sink(static_cast<T &>(s)); //~ report
     try {
         throw k;

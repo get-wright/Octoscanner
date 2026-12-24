@@ -1186,3 +1186,30 @@ int main() {
         .collect();
     assert_eq!(hidden, macros, "stderr: {stderr}");
 }
+
+/// Each statement stands in two copies of the one around it.
+#[test]
+fn nested_statements_with_alternatives_keep_the_rest_of_the_file() {
+    let proj = TempProject::new("nested-alternatives");
+    let rules = write_cmd_taint_rule(&proj);
+    for (depth, is_reported) in [(3, false), (18, true)] {
+        let mut code = String::from("work();");
+        for _ in 0..depth {
+            code = format!("OUT = run([&] {{ {code} }});");
+        }
+        proj.write(
+            "app.cpp",
+            &format!(
+                "#ifdef A\n#define OUT out[0]\n#else\n#define OUT out[1]\n#endif\nvoid all(int *out) {{ {code} }}\nint main() {{ system(getenv(\"A\")); }}\n"
+            ),
+        );
+        let (_, json, stderr) = scan_json(proj.path(), &rules, &[]);
+        assert_eq!(finding_files_and_lines(&json).len(), 1, "stderr: {stderr}");
+        let over_budget = json["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PREPROC_BUDGET_EXCEEDED");
+        assert_eq!(over_budget, is_reported, "depth {depth}");
+    }
+}

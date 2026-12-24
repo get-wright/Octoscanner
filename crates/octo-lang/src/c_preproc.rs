@@ -6,7 +6,7 @@
 //! `#define` macros under explicit depth, copy, token, and byte budgets without invoking any compiler.
 
 use crate::c_context::{
-    BraceKind, Statement, is_statement_head, take_alternatives, what_opens, write_alternatives,
+    BraceKind, Statement, Writer, is_statement_head, take_alternatives, what_opens,
 };
 use crate::header_lookup::{IncludeFacts, UnresolvedInclude};
 use octo_core::{
@@ -337,6 +337,8 @@ pub(crate) fn preprocess_c(
         statement_start: 0,
         value_parens: None,
         copies: 1,
+        copies_left: config.max_expanded_tokens / 2,
+        known_names: FxHashSet::default(),
         at_line_start: true,
         emitted_tokens: 0,
         budget_exceeded: false,
@@ -438,6 +440,10 @@ struct Preprocessor<'c> {
     /// How often what is being expanded will be in the output, because each alternative of the macros
     /// around it has its own copy.
     copies: usize,
+    /// How many tokens may still be written a second time.
+    copies_left: usize,
+    /// All identifiers in the output so far.
+    known_names: FxHashSet<String>,
     at_line_start: bool,
     emitted_tokens: usize,
     budget_exceeded: bool,
@@ -507,6 +513,11 @@ impl<'c> Preprocessor<'c> {
         self.last_tok_text.push_str(&tok.text);
 
         self.track_statement(tok, ByteSpan::new(start, end));
+        if matches!(tok.kind, TokKind::Ident | TokKind::PlainIdent)
+            && !self.known_names.contains(&tok.text)
+        {
+            self.known_names.insert(tok.text.clone());
+        }
         self.last_sig_text.clear();
         self.last_sig_text.push_str(&tok.text);
 
@@ -838,21 +849,37 @@ impl<'c> Preprocessor<'c> {
             let expanded = self.expand_tokens(&stream, 0, &mut hideset);
             let next_line = lines.get(line_idx).filter(|line| !is_directive_line(line));
             let next_line = next_line.map_or(&[][..], |line| line);
+            let has_alternatives = expanded.iter().any(|t| t.kind == TokKind::AltOpen);
+            let copies_left = self.copies_left.min(expanded.len() * MAX_COPIES);
+            let mut copies_left_here = copies_left;
             let mut expanded = VecDeque::from(expanded);
-            while let Some(tok) = expanded.pop_front() {
-                if self.budget_exceeded {
+            while let Some(origin) = expanded.front().map(|t| t.origin)
+                && !self.budget_exceeded
+            {
+                if has_alternatives {
+                    let mut writer = Writer {
+                        rest: &mut expanded,
+                        next_line,
+                        statement: self.statement(),
+                        known_names: &self.known_names,
+                        copies_left: &mut copies_left_here,
+                        has_left_out: false,
+                    };
+                    writer.resolve_next();
+                    if writer.has_left_out {
+                        self.record(origin, IncompleteCode::PreprocBudgetExceeded);
+                    }
+                }
+                let Some(tok) = expanded.pop_front() else {
                     break;
-                }
-                if tok.kind == TokKind::AltOpen {
-                    write_alternatives(&tok, &mut expanded, next_line, self.statement());
-                    continue;
-                }
+                };
                 let shared_else = self.is_shared_else(&mut cond_stack, &tok, expanded.front());
                 self.emit_token(&tok);
                 if shared_else {
                     self.emit_synthetic_raw(" if (1) ", tok.origin);
                 }
             }
+            self.copies_left -= copies_left - copies_left_here;
             if !self.budget_exceeded && !self.at_line_start {
                 let end_span = stream
                     .last()
@@ -1145,8 +1172,26 @@ impl<'c> Preprocessor<'c> {
         self.collect_header_paths(args, &mut paths);
         if paths.is_empty() {
             self.record(dir_origin, IncompleteCode::MissingHeader);
+        }
+        if let [(name, is_quoted)] = &paths[..] {
+            self.include_file(name, *is_quoted, current_dir, dir_origin, include_depth);
             return;
+        }
+        // A macro with another path in each branch, so each header is a branch too.
+        let mut branches = CondFrame {
+            branch_active: true,
+            seen_else: true,
+            ..CondFrame::default()
         };
+        let unknown_from = self.enter_unknown_condition();
+        for (name, is_quoted) in paths {
+            self.enter_branch(&mut branches, None);
+            self.include_file(&name, is_quoted, current_dir, dir_origin, include_depth);
+            self.leave_branch(&mut branches);
+        }
+        self.finalize_ambiguous_macros(branches);
+        self.leave_condition(unknown_from);
+    }
 
     /// The headers that `#include` may name, by their path and whether it is quoted.
     fn collect_header_paths(&mut self, args: &[PpToken], paths: &mut Vec<(String, bool)>) {
@@ -1184,26 +1229,8 @@ impl<'c> Preprocessor<'c> {
             return;
         };
 
-        }
-        if let [(name, is_quoted)] = &paths[..] {
-            self.include_file(name, *is_quoted, current_dir, dir_origin, include_depth);
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        }
-        // A macro with another path in each branch, so each header is a branch too.
-        let mut branches = CondFrame {
-            branch_active: true,
-            seen_else: true,
-            ..CondFrame::default()
         // The source itself, a header analyzed on its own. It comes right after.
-        let unknown_from = self.enter_unknown_condition();
-        for (name, is_quoted) in paths {
-            self.enter_branch(&mut branches, None);
-            self.include_file(&name, is_quoted, current_dir, dir_origin, include_depth);
-            self.leave_branch(&mut branches);
-        }
-        self.finalize_ambiguous_macros(branches);
-        self.leave_condition(unknown_from);
-    }
         if self.in_forced_include && self.include_stack.first() == Some(&canon) {
             return;
         }
@@ -1800,13 +1827,18 @@ fn same_meaning(a: &Meaning, b: &Meaning) -> bool {
     }
 }
 
+/// Whether the next line belongs to the call of a macro, or to one with a macro in it that may be
+/// several things.
 fn has_open_macro_call(tokens: &[PpToken], macros: &MacroTable) -> bool {
+    let mut open_parens = 0i32;
+    let mut has_alternatives = false;
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok.kind == TokKind::Ident {
             let may_be = macros.get(&tok.text).map_or(&[][..], |may_be| may_be);
             let is_fn_macro = |m: &Meaning| matches!(m, Meaning::Defined(d) if d.params.is_some());
+            has_alternatives |= may_be.len() > 1;
             let takes_arguments = may_be.len() > 1 || may_be.iter().any(is_fn_macro);
             if takes_arguments
                 && tokens.get(i + 1).is_some_and(|t| t.text == "(")
@@ -1815,9 +1847,10 @@ fn has_open_macro_call(tokens: &[PpToken], macros: &MacroTable) -> bool {
                 return true;
             }
         }
+        open_parens += i32::from(tok.text == "(") - i32::from(tok.text == ")");
         i += 1;
     }
-    false
+    has_alternatives && open_parens > 0
 }
 
 fn is_case_label(tok: &PpToken) -> bool {

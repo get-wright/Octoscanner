@@ -181,6 +181,109 @@ int main() {
     sink(clean);
 }
 
+=== macro-names-other-variable
+static char *g1 = "x", *g2 = "x";
+static void fill(char *p) { strcpy(p, src()); }
+static int check(char *p) { strcpy(p, src()); return 1; }
+struct S { char *text, *more, *k; };
+int main() {
+    char *first = "ok", *second = src(), *third = "ok";
+    char one[9] = "x", two[9] = "x", a[9] = "x", b[9] = "x";
+    struct S s = {"x", "x", "x"};
+    s.more = src();
+#ifndef FOO
+#define first second
+#define one two
+#define a b
+#define g1 g2
+#define text more
+#endif
+    sink(first); //~ report
+    sink(third);
+    char *copy = first;
+    sink(copy); //~ report
+    first = "x";
+    sink(first);
+    fill(one);
+    if (check(a)) sink(a); //~ report
+    g1 = src();
+    sink(s.text); //~ report
+    sink(two); //~ report
+    sink(b); //~ report
+    sink(g2); //~ report
+    sink(s.k);
+}
+
+=== macro-names-other-variable-if-defined
+static char *g1 = "x", *g2 = "x";
+static void fill(char *p) { strcpy(p, src()); }
+int main() {
+    char one[9] = "x", two[9] = "x";
+#ifdef FOO
+#define one two
+#define g1 g2
+#endif
+    fill(one);
+    g1 = src();
+#undef one
+#undef g1
+    sink(one); //~ report
+    sink(g1); //~ report
+}
+
+=== macro-names-other-variable-in-branches
+#ifndef FOO
+#define SAY(x) sink(x)
+#else
+#define SAY(x) (void)(x)
+#endif
+static void fill(char *p) { strcpy(p, src()); }
+int main(int argc, char **v) {
+    char one[9] = "x", two[9] = "x", clean[9] = "x";
+#ifndef FOO
+#define one two
+#endif
+    if (argc > 1) SAY(clean); else SAY(one);
+    if (argc > 1) { fill(one); } else fill(one);
+    if (argc > 1) SAY(clean); else SAY(one); //~ report
+    switch (argc) {
+    case 1: sink(one); break; //~ report
+    }
+    do sink(one); while (argc > 9); //~ report
+    goto out;
+out: sink(one); //~ report
+    { sink(clean); }
+}
+
+=== macro-names-other-function
+static void f(char *x) { sink("f"); }
+static void g(char *x) { sink(x); } //~ report
+#ifndef FOO
+#define f g
+#endif
+int main() {
+    void (*run)(char *) = f;
+    run(src());
+#undef f
+    f("x");
+}
+
+=== macro-redeclares-names
+static char *second = "x";
+#ifndef FOO
+#define first second
+#endif
+static void show(char *first, char *k) {
+    sink(first); //~ report
+    sink(k);
+}
+int main() {
+    char *a = "x", *first = src();
+    sink(first); //~ report
+    show(first, a);
+    for (char *first = src(); first; first = 0) sink(first); //~ report
+}
+
 === macro-names-variable-per-branch
 #ifdef FOO
 #define BUF one

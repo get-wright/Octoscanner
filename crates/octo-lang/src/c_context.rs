@@ -4,6 +4,7 @@
 
 use crate::c_preproc::{PpToken, TokKind, ends_statement, identifier_len, tokenize};
 use octo_core::{ByteSpan, FileId, OriginSpan};
+use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -97,73 +98,216 @@ enum Place {
     Declaration,
 }
 
-/// Writes a macro that may be several things into the code. Its alternatives are at the front of
-/// `rest`, after `open`, and come back as code with as many of them as can stand after `statement`.
-pub(crate) fn write_alternatives(
-    open: &PpToken,
-    rest: &mut VecDeque<PpToken>,
-    next_line: &[PpToken],
-    statement: Statement<'_>,
-) {
-    let alternatives = take_alternatives(rest);
-    let mut code = arrange(alternatives, open, rest, next_line, statement);
-    if let Some(first) = code.first_mut() {
-        first.leading_space = open.leading_space;
+/// The code that is about to be written, and what decides how macros in it with several possible
+/// definitions become code.
+pub(crate) struct Writer<'w> {
+    pub(crate) rest: &'w mut VecDeque<PpToken>,
+    pub(crate) next_line: &'w [PpToken],
+    pub(crate) statement: Statement<'w>,
+    /// All identifiers in the output so far.
+    pub(crate) known_names: &'w FxHashSet<String>,
+    /// How many tokens may still be written a second time.
+    pub(crate) copies_left: &'w mut usize,
+    /// Whether alternatives were left out, because there were too many copies.
+    pub(crate) has_left_out: bool,
+}
+
+impl Writer<'_> {
+    /// Brings what comes next into a form without alternatives at the front.
+    pub(crate) fn resolve_next(&mut self) {
+        self.copy_for_variables();
+        while let Some(open) = self.rest.front()
+            && open.kind == TokKind::AltOpen
+        {
+            let open = open.clone();
+            self.rest.pop_front();
+            let alternatives = take_alternatives(self.rest);
+            let mut code = self.arrange(alternatives, &open);
+            if let Some(first) = code.first_mut() {
+                first.leading_space = open.leading_space;
+            }
+            self.put(code);
+            self.copy_for_variables();
+        }
     }
-    for tok in code.into_iter().rev() {
-        rest.push_front(tok);
+
+    /// Where a macro in the next statement or value names one of several variables, writes that part
+    /// once for each of them, so that a call can write to them and `s.NAME` is found.
+    fn copy_for_variables(&mut self) {
+        let Some((len, is_statement)) = self.next_part() else {
+            return;
+        };
+        let part = &self.rest.make_contiguous()[..len];
+        let is_assignment = |end: usize| part.get(end).is_some_and(|t| t.text == "=");
+        // `NAME = x` is written as `one = two = x` later.
+        if is_statement && variables_at(part, 0).is_some_and(|(_, end)| is_assignment(end)) {
+            return;
+        }
+        let names = (0..len).find_map(|at| {
+            let (names, end) = variables_at(part, at)?;
+            let is_called = part.get(end).is_some_and(|t| t.text == "(");
+            (!is_called && are_known(&names, self.known_names)).then_some(names)
+        });
+        let Some(names) = names.filter(|_| is_whole_statement(part)) else {
+            return;
+        };
+        let copies: Vec<Vec<PpToken>> = (0..names.len())
+            .map(|choice| with_variable(part, &names, choice))
+            .collect();
+        let origin = part[0].origin;
+        let is_code = is_statement || copies.iter().all(|copy| is_expression(copy));
+        if !is_code || !self.may_copy(len, copies.len()) {
+            return;
+        }
+        self.rest.drain(..len);
+        self.put(if is_statement {
+            as_statements(copies, &[], origin)
+        } else {
+            as_value(copies, origin)
+        });
+    }
+
+    /// How long the next statement with its `;` is, or the value after `=` or in `if (...)`, and
+    /// whether it is a statement.
+    fn next_part(&self) -> Option<(usize, bool)> {
+        let before = |count| self.statement.nth_last(count).map_or("", |t| t.text);
+        match place(self.statement) {
+            Place::Statement => Some((statement_end(self.rest)? + 1, true)),
+            Place::Value if before(0) == "=" && before(1) != "operator" => {
+                Some((value_end(self.rest, &[";", ",", "}"])?, false))
+            }
+            Place::Value if before(0) == "(" && matches!(before(1), "if" | "while" | "switch") => {
+                Some((value_end(self.rest, &[")"])?, false))
+            }
+            _ => None,
+        }
+    }
+
+    fn may_copy(&mut self, len: usize, copies: usize) -> bool {
+        let left = self.copies_left.checked_sub(len * (copies - 1));
+        *self.copies_left = left.unwrap_or(*self.copies_left);
+        self.has_left_out |= left.is_none();
+        left.is_some()
+    }
+
+    fn put(&mut self, code: Vec<PpToken>) {
+        for tok in code.into_iter().rev() {
+            self.rest.push_front(tok);
+        }
+    }
+
+    /// The code for a macro that may be several things, with as many of them as can stand here.
+    fn arrange(&mut self, mut alternatives: Vec<Vec<PpToken>>, open: &PpToken) -> Vec<PpToken> {
+        // In the alternatives of a macro that follows, the first one stands for all.
+        let is_code = |t: &&PpToken| !matches!(t.kind, TokKind::Newline | TokKind::AltOpen);
+        let mut after = self.rest.iter().chain(self.next_line).filter(is_code);
+        let next = [after.next(), after.next()].map(|t| t.map(PpToken::piece));
+
+        // A macro that only gives something another name. The plain name is the one that is declared,
+        // and the same one everywhere keeps what is written to it. Only calls follow all names.
+        let renames = are_renames(&alternatives);
+        let are_variables = alternatives.iter().all(|a| a.len() == 1)
+            && renames
+            && are_known(&alternatives.concat(), self.known_names);
+        if are_variables && next[0].is_some_and(|t| t.text == "=") && starts_value(self.statement) {
+            return as_targets(alternatives, open.origin);
+        }
+        if renames && !are_variables && is_plain(&alternatives[0]) && alternatives[0].len() == 1 {
+            return alternatives.swap_remove(0);
+        }
+
+        let place = place(self.statement);
+        let all = |test: fn(&[PpToken]) -> bool| alternatives.iter().all(|a| test(a));
+        let are_balanced = all(is_balanced);
+        let are_complete =
+            are_balanced && all(|a| a.last().is_none_or(|t| ends_statement(&t.text)));
+        // Nothing is written through `(0 ? (a) : (b)) = x`.
+        let is_target = next[0].is_some_and(|t| is_assignment(t.text));
+        let are_values = place != Place::Declaration
+            && all(is_expression)
+            && !(is_target && (place != Place::Statement || all(is_name)))
+            && takes_value(self.statement, next, all(is_name));
+
+        if place == Place::Statement {
+            let goes_on = are_values || are_balanced && next[0].is_some_and(|t| t.text == ";");
+            if goes_on && let Some(end) = statement_end(self.rest) {
+                if !self.may_copy(end + 1, alternatives.len()) {
+                    return alternatives.swap_remove(0);
+                }
+                let end: Vec<PpToken> = self.rest.drain(..=end).collect();
+                return as_statements(alternatives, &end, open.origin);
+            }
+            if are_complete {
+                return as_statements(alternatives, &[], open.origin);
+            }
+        }
+        let is_start = self.statement.tokens.is_empty();
+        if place == Place::Declaration && are_complete && is_start {
+            return alternatives.concat();
+        }
+        if are_values {
+            return as_value(alternatives, open.origin);
+        }
+        let more_follows = is_start || next[0].is_some_and(Piece::is_identifier);
+        pick(alternatives, more_follows && !renames)
     }
 }
 
-fn arrange(
-    mut alternatives: Vec<Vec<PpToken>>,
-    open: &PpToken,
-    rest: &mut VecDeque<PpToken>,
-    next_line: &[PpToken],
-    statement: Statement<'_>,
-) -> Vec<PpToken> {
-    // A macro that only gives something another name. The plain name is the one that is declared, and
-    // the same one everywhere keeps what is written to it. Only calls follow all names.
-    let renames = are_renames(&alternatives);
-    if renames && is_plain(&alternatives[0]) && alternatives[0].len() == 1 {
-        return alternatives.swap_remove(0);
+/// Whether at least two of the names are variables, functions or fields, as far as the code before
+/// tells. Else they are one variable that has another name in some builds.
+fn are_known(names: &[PpToken], known_names: &FxHashSet<String>) -> bool {
+    let is_known = |t: &&PpToken| t.kind == TokKind::PlainIdent || known_names.contains(&t.text);
+    names.iter().filter(is_known).count() > 1
+}
+
+/// The names in the alternatives that start at `at`, if each of them is one name, and where the code
+/// goes on.
+fn variables_at(tokens: &[PpToken], at: usize) -> Option<(Vec<PpToken>, usize)> {
+    let mut names = Vec::new();
+    let mut at = at;
+    if tokens[at].kind != TokKind::AltOpen {
+        return None;
     }
-
-    // In the alternatives of a macro that follows, the first one stands for all.
-    let is_code = |t: &&PpToken| !matches!(t.kind, TokKind::Newline | TokKind::AltOpen);
-    let mut after = rest.iter().chain(next_line).filter(is_code);
-    let next = [after.next(), after.next()].map(|t| t.map(PpToken::piece));
-
-    let place = place(statement);
-    let all = |test: fn(&[PpToken]) -> bool| alternatives.iter().all(|a| test(a));
-    let are_balanced = all(is_balanced);
-    let are_complete = are_balanced && all(|a| a.last().is_none_or(|t| ends_statement(&t.text)));
-    // Nothing is written through `(0 ? (a) : (b)) = x`.
-    let is_target = next[0].is_some_and(|t| is_assignment(t.text));
-    let are_values = place != Place::Declaration
-        && all(is_expression)
-        && !(is_target && (place != Place::Statement || all(is_name)))
-        && takes_value(statement, next, all(is_name));
-
-    if place == Place::Statement {
-        let goes_on = are_values || are_balanced && next[0].is_some_and(|t| t.text == ";");
-        if goes_on && let Some(end) = statement_end(rest) {
-            let end: Vec<PpToken> = rest.drain(..=end).collect();
-            return as_statements(alternatives, &end, open.origin);
+    while tokens[at].kind != TokKind::AltClose {
+        let [name, mark, ..] = tokens.get(at + 1..)? else {
+            return None;
+        };
+        let is_end = matches!(mark.kind, TokKind::AltNext | TokKind::AltClose);
+        if !is_end || !name.piece().is_identifier() || is_declaration_or_statement_word(&name.text)
+        {
+            return None;
         }
-        if are_complete {
-            return as_statements(alternatives, &[], open.origin);
+        names.push(name.clone());
+        at += 2;
+    }
+    Some((names, at + 1))
+}
+
+/// The code with the same one of the `names` wherever there is a macro for them.
+fn with_variable(tokens: &[PpToken], names: &[PpToken], choice: usize) -> Vec<PpToken> {
+    let is_same = |found: &[PpToken]| {
+        found
+            .iter()
+            .map(|t| &t.text)
+            .eq(names.iter().map(|t| &t.text))
+    };
+    let mut code = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        match variables_at(tokens, at) {
+            Some((mut found, end)) if is_same(&found) => {
+                let mut name = found.swap_remove(choice);
+                name.leading_space = tokens[at].leading_space;
+                code.push(name);
+                at = end;
+            }
+            _ => {
+                code.push(tokens[at].clone());
+                at += 1;
+            }
         }
     }
-    let is_start = statement.tokens.is_empty();
-    if place == Place::Declaration && are_complete && is_start {
-        return alternatives.concat();
-    }
-    if are_values {
-        return as_value(alternatives, open.origin);
-    }
-    let more_follows = is_start || next[0].is_some_and(Piece::is_identifier);
-    pick(alternatives, more_follows && !renames)
+    code
 }
 
 /// Whether the alternatives differ only in the name that they start with: `f(x)` and `g(x)`.
@@ -193,14 +337,14 @@ fn is_assignment(text: &str) -> bool {
 
 /// What can stand after `statement`.
 fn place(statement: Statement<'_>) -> Place {
+    if statement.iter().next().is_some_and(|t| t.text == "using") {
+        return Place::Declaration;
+    }
     match statement.scope {
         Some(BraceKind::Values) => Place::Value,
         Some(BraceKind::Code) => match statement.nth_last(0).map(|t| t.text) {
             None | Some("else" | "do") => Place::Statement,
             Some(")") if ends_head(statement) => Place::Statement,
-            Some(_) if statement.iter().next().is_some_and(|t| t.text == "using") => {
-                Place::Declaration
-            }
             Some(_) => Place::Value,
         },
         _ if statement.in_value => Place::Value,
@@ -268,6 +412,18 @@ fn as_statements(
         code.extend(alternative);
         code.extend(end.iter().cloned());
         code.extend(synthetic(&["}"], origin));
+    }
+    code
+}
+
+/// `a = b`, before the `=` of an assignment.
+fn as_targets(alternatives: Vec<Vec<PpToken>>, origin: OriginSpan) -> Vec<PpToken> {
+    let mut code = Vec::new();
+    for target in alternatives {
+        if !code.is_empty() {
+            code.extend(synthetic(&["="], origin));
+        }
+        code.extend(target);
     }
     code
 }
@@ -467,7 +623,11 @@ fn takes_value(statement: Statement<'_>, next: [Option<Piece<'_>>; 2], may_be_ty
         },
         None => true,
     };
-    if !fits_before || next[0].is_some_and(Piece::is_operand) || next_text == "{" {
+    if !fits_before
+        || next[0].is_some_and(Piece::is_operand)
+        || next_text == "{"
+        || is_declared(statement)
+    {
         return false;
     }
     if !may_be_type {
@@ -486,6 +646,63 @@ fn takes_value(statement: Statement<'_>, next: [Option<Piece<'_>>; 2], may_be_ty
         }
         _ => true,
     }
+}
+
+/// Whether a name that comes next is the one that is assigned to, and not part of `*NAME` or a
+/// declaration.
+fn starts_value(statement: Statement<'_>) -> bool {
+    statement.nth_last(0).is_none_or(|t| {
+        matches!(t.text, "(" | ")" | "=" | "," | "?" | ":") || is_prefix_word(t.text)
+    })
+}
+
+/// Whether a pointer or reference with the name that comes next is declared: `char *NAME`.
+fn is_declared(statement: Statement<'_>) -> bool {
+    let is_pointer = |t: &Piece<'_>| matches!(t.text, "*" | "&" | "&&");
+    let pointers = statement.iter().rev().take_while(is_pointer).count();
+    let Some(before) = statement.nth_last(pointers).filter(|_| pointers > 0) else {
+        return false;
+    };
+    let mut depth = 0i32;
+    let mut first = None;
+    for tok in statement.iter() {
+        first = first.or(Some(tok));
+        depth += i32::from(tok.text == "(") - i32::from(tok.text == ")");
+    }
+    let is_expression = first.is_some_and(|t| is_prefix_word(t.text));
+    let ends_type = before.is_identifier() || matches!(before.text, ">" | ",");
+    is_declaration_or_statement_word(before.text)
+        || depth == 0 && ends_type && !is_expression && (!statement.in_value || before.text == ",")
+}
+
+/// Whether the code starts with a statement that can stand in a block of its own as a whole. Not a
+/// declaration, a label, an `else`, a block or a lambda.
+fn is_whole_statement(tokens: &[PpToken]) -> bool {
+    let first = tokens[0].text.as_str();
+    if matches!(first, "{" | "[") || is_declaration_or_statement_word(first) && first != "return" {
+        return false;
+    }
+    if is_prefix_word(first) {
+        return true;
+    }
+    let mut after_type = match variables_at(tokens, 0) {
+        Some((_, end)) => end,
+        None if tokens[0].piece().is_identifier() => 1,
+        None => return true,
+    };
+    // `a::T x`, but not `a::f(x)`
+    while let Some([colons, name]) = tokens.get(after_type..after_type + 2)
+        && colons.text == "::"
+        && name.piece().is_identifier()
+    {
+        after_type += 2;
+    }
+    // `T x`, `T *x`, `label:`
+    tokens.get(after_type).is_none_or(|next| {
+        !matches!(next.text.as_str(), "*" | "&" | "&&" | "::" | "<" | ":")
+            && next.kind != TokKind::AltOpen
+            && !next.piece().is_identifier()
+    })
 }
 
 fn is_balanced(tokens: &[PpToken]) -> bool {
@@ -516,6 +733,19 @@ fn statement_end(rest: &VecDeque<PpToken>) -> Option<usize> {
         depth < 0 || depth == 0 && t.text == ";"
     })?;
     (rest[end].text == ";").then_some(end)
+}
+
+/// Where a value ends: at the first of `ends` that is not inside brackets. `None` if there could be a
+/// template with several arguments.
+fn value_end(rest: &VecDeque<PpToken>, ends: &[&str]) -> Option<usize> {
+    let mut depth = 0i32;
+    let end = rest.iter().position(|t| {
+        let is_end = depth == 0 && ends.contains(&t.text.as_str());
+        depth += t.nesting();
+        is_end || depth < 0
+    })?;
+    let is_template = rest[end].text == "," && rest.iter().take(end).any(|t| t.text == "<");
+    (ends.contains(&rest[end].text.as_str()) && !is_template).then_some(end)
 }
 
 /// What a `{` after `head` opens.
