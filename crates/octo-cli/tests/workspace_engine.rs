@@ -2737,6 +2737,84 @@ fn unanalyzed_matches_match_cold_scan_across_edits() {
     }
 }
 
+/// A sink whose focus is in a nested call, in a function that another file calls.
+#[test]
+fn a_focus_in_a_nested_call_matches_cold_scan_across_edits() {
+    let cases = [
+        (
+            "python",
+            ["use.py", "lib.py"],
+            "from lib import h\ndef f():\n    h(src())\n",
+            "def h(x):\n    BODY\n",
+            "",
+        ),
+        (
+            "go",
+            ["use.go", "lib.go"],
+            "package m\n\nfunc f() {\n\th(src())\n}\n",
+            "package m\n\nfunc h(x []int) {\n\tBODY\n}\n",
+            "module m\n\ngo 1.22\n",
+        ),
+        (
+            "c",
+            ["use.c", "lib.h"],
+            "#include \"lib.h\"\nvoid f(void) { h(src()); }\n",
+            "static void h(char *x) { BODY; }\n",
+            "",
+        ),
+        (
+            "cpp",
+            ["use.cpp", "lib.h"],
+            "#include \"lib.h\"\nvoid f() { h(src()); }\n",
+            "static void h(char *x) { BODY; }\n",
+            "",
+        ),
+    ];
+    for (language, [user, library], calls, defines, module) in cases {
+        let rules_yaml = SRC_SINK_RULES.replace("python", language).replace(
+            "- pattern: sink(...)",
+            "- patterns: [{pattern: 'sink(g($X), $Y)'}, {focus-metavariable: $X}]",
+        );
+        for cache in [CacheConfig::default().max_bytes, 0] {
+            let body = |statement| defines.replace("BODY", statement);
+            let mut adapter = InMemoryWatchAdapter::from_files([
+                (user, calls),
+                (library, body("sink(g(x), 1)").as_str()),
+                ("go.mod", module),
+            ]);
+            let rules = [RuleSource {
+                file: "rules.yaml",
+                content: &rules_yaml,
+            }];
+            let config = EngineConfig {
+                cache: CacheConfig { max_bytes: cache },
+                ..reporting()
+            };
+            let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+            assert_eq!(engine.last_result().report.findings.len(), 1, "{language}");
+            for (statement, findings) in [
+                ("sink(g(1), x)", 0),
+                ("sink(g(x.name), 1)", 1),
+                ("sink(x[g(1)], g(x))", 0),
+                ("sink(g(x), 1)", 1),
+            ] {
+                let label = format!("{language}, cache {cache}: {statement}");
+                adapter.write(library, body(statement));
+                let result = engine.poll_and_apply(&mut adapter);
+                assert_eq!(result.report.findings.len(), findings, "{label}");
+                assert_matches_cold(
+                    &label,
+                    &result.report,
+                    result.exit_code,
+                    &adapter,
+                    &rules_yaml,
+                    &["--report-lost-taint"],
+                );
+            }
+        }
+    }
+}
+
 /// Edits of one file, each with the code and the number of findings it has together with the file
 /// that uses it.
 type Edits<'a> = &'a [(&'a str, &'a str, usize)];

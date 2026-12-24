@@ -9,8 +9,8 @@ use octo_core::{
     ByteSpan, CallableId, FileCfgs, FileId, FuncId, FunctionCfg, IlNodeId, IncompleteCode,
     IncompleteCollector, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst,
     ProgramModel, RawFinding, RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId,
-    RuleMode, TraceStepKind, build_scan_report, classify_exit_code, render_human, render_json,
-    render_sarif,
+    RuleMode, TaintClauseKind, TraceStepKind, build_scan_report, classify_exit_code, render_human,
+    render_json, render_sarif,
 };
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
@@ -574,7 +574,7 @@ pub(crate) fn is_active_target_language(lang: LanguageId, active_langs: &[Langua
 #[derive(Clone, Default)]
 pub(crate) struct TuSpecs {
     pub(crate) bound: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
-    pub(crate) unanalyzed: Vec<IncompleteSiteKey>,
+    pub(crate) unanalyzed: Vec<(TaintClauseKind, IncompleteSiteKey)>,
 }
 
 pub(crate) fn bind_tu_taint_specs(
@@ -597,7 +597,7 @@ pub(crate) fn bind_tu_taint_specs(
             let bound =
                 bind_taint_specs_resolved(cfg, ast, raw_taint_specs, rid, indirect_sink_hints);
             if !bound.is_empty() {
-                for &site in bound.sinks.keys() {
+                for &site in &bound.sink_matches {
                     matched_indirect_sites.insert((cfg.callable, site));
                 }
                 for &site in bound.sources.keys() {
@@ -622,19 +622,20 @@ pub(crate) fn bind_tu_taint_specs(
 pub(crate) fn unanalyzed_in_all<'a>(
     units: impl Iterator<Item = &'a TuSpecs> + Clone,
 ) -> impl Iterator<Item = IncompleteSiteKey> {
-    let mut lost: FxHashSet<IncompleteSiteKey> = units
+    let mut lost: FxHashSet<(TaintClauseKind, IncompleteSiteKey)> = units
         .clone()
         .flat_map(|unit| unit.unanalyzed.iter().copied())
         .collect();
     if !lost.is_empty() {
         for (&(_, rule), bound) in units.flat_map(|unit| &unit.bound) {
-            for (file, span) in bound.places() {
+            for (role, file, span) in bound.places() {
                 let code = IncompleteCode::UnsupportedLanguageConstruct;
-                lost.remove(&IncompleteSiteKey::new(file, span, code, Some(rule)));
+                let site = IncompleteSiteKey::new(file, span, code, Some(rule));
+                lost.remove(&(role, site));
             }
         }
     }
-    lost.into_iter()
+    lost.into_iter().map(|(_, site)| site)
 }
 
 pub(crate) fn remap_tu_headers(
@@ -660,7 +661,7 @@ pub(crate) fn remap_tu_headers(
     for bound in specs.bound.values_mut() {
         bound.remap_files(map_file);
     }
-    for site in &mut specs.unanalyzed {
+    for (_, site) in &mut specs.unanalyzed {
         site.file = map_file(site.file);
     }
 }
@@ -1504,6 +1505,7 @@ pub fn run_scan_with_cfg_threshold(
                             &lowered.ast,
                             &match_out.raw_taint_specs,
                         );
+                        let lost = lost.into_iter().map(|(_, site)| site);
                         record_incomplete(&mut acc.incomplete, lost, false);
                         if target.language == LanguageId::Python {
                             let summary = extract_file_index_summary(

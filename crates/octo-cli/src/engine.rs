@@ -329,7 +329,7 @@ enum CachedArtifact {
 }
 
 fn estimate_bound_specs_bytes(specs: &TuSpecs) -> usize {
-    let mut bytes = 64 + specs.unanalyzed.len() * std::mem::size_of::<IncompleteSiteKey>();
+    let mut bytes = 64 + std::mem::size_of_val(specs.unanalyzed.as_slice());
     for b in specs.bound.values() {
         bytes += 64 + (b.sources.len() + b.sinks.len() + b.sanitizers.len()) * 32;
     }
@@ -671,16 +671,16 @@ fn remap_incomplete_sites(
     sites: &mut Vec<IncompleteSiteKey>,
     old_to_new: &FxHashMap<RuleId, RuleId>,
 ) {
-    sites.retain_mut(|inc| match inc.rule {
-        None => true,
-        Some(old_id) => match old_to_new.get(&old_id) {
-            Some(&new_id) => {
-                inc.rule = Some(new_id);
-                true
-            }
-            None => false,
-        },
-    });
+    sites.retain_mut(|site| remap_rule(site, old_to_new));
+}
+
+/// Returns whether the rule of `site` still exists, if it has one.
+fn remap_rule(site: &mut IncompleteSiteKey, old_to_new: &FxHashMap<RuleId, RuleId>) -> bool {
+    let Some(old) = site.rule else {
+        return true;
+    };
+    site.rule = old_to_new.get(&old).copied();
+    site.rule.is_some()
 }
 
 fn collect_interproc_raw_findings(
@@ -1477,7 +1477,8 @@ impl WorkspaceEngine {
                     }
                 }
                 specs.bound = rebuilt;
-                remap_incomplete_sites(&mut specs.unanalyzed, old_to_new_id);
+                let unanalyzed = &mut specs.unanalyzed;
+                unanalyzed.retain_mut(|(_, site)| remap_rule(site, old_to_new_id));
                 Some(estimate_bound_specs_bytes(specs))
             }
             _ => None,
@@ -2001,7 +2002,8 @@ impl WorkspaceEngine {
                 let mut match_incomplete = match_out.incomplete;
                 let (go_summary, cfgs_arc) = if has_taint_rules && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                    match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, &flat_specs));
+                    let lost = unanalyzed_matches(&cfgs, &lowered.ast, &flat_specs);
+                    match_incomplete.extend(lost.into_iter().map(|(_, site)| site));
                     let summary =
                         extract_go_file_summary(fid, &rel_path, &lowered.ast, &cfgs, go_target_ref);
                     cfgs.drop_symbols();
@@ -2289,7 +2291,8 @@ impl WorkspaceEngine {
             if has_taint_rules && !lowered.timed_out {
                 let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                 let specs = &match_out.raw_taint_specs;
-                match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
+                let lost = unanalyzed_matches(&cfgs, &lowered.ast, specs);
+                match_incomplete.extend(lost.into_iter().map(|(_, site)| site));
                 let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
                 cfgs.drop_symbols();
                 if rule_subset.is_none()
@@ -2580,7 +2583,8 @@ impl WorkspaceEngine {
                 if !match_out.raw_taint_specs.is_empty() && !lowered.timed_out {
                     let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                     let specs = &match_out.raw_taint_specs;
-                    match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
+                    let lost = unanalyzed_matches(&cfgs, &lowered.ast, specs);
+                    match_incomplete.extend(lost.into_iter().map(|(_, site)| site));
                 }
 
                 let mut extracted_py = None;
