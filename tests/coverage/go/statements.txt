@@ -110,6 +110,95 @@ func f() {
 	sink(q) //~ report
 }
 
+=== compound-operators
+package m
+
+func f() {
+	a, b, c, d := 0, 1, -1, 0
+	a += nsrc()
+	sink(a) //~ report
+	b *= nsrc()
+	sink(b) //~ report
+	c &= nsrc()
+	sink(c) //~ report
+	d ^= nsrc()
+	sink(d) //~ report
+}
+
+=== compound-operators-keep-taint
+package m
+
+func f() {
+	a, b, c, d, e, g := nsrc(), nsrc(), nsrc(), nsrc(), nsrc(), nsrc()
+	a -= 0
+	sink(a) //~ report
+	b /= 1
+	sink(b) //~ report
+	c %= 9999
+	sink(c) //~ report
+	d <<= 0
+	sink(d) //~ report
+	e >>= 0
+	sink(e) //~ report
+	g &^= 0
+	sink(g) //~ report
+	g++
+	g = 1
+	g *= 2
+	sink(g)
+}
+
+=== plus-assign-to-field-of-pointer
+package m
+
+type T struct{ v, w string }
+
+func g(p *T, d string) { (*p).v += d; p.w += "x" }
+
+func f() {
+	t := T{}
+	g(&t, src())
+	sink(t.v) //~ report
+	sink(t.w)
+}
+
+=== plus-assign-to-element-of-pointer
+package m
+
+func g(p *map[string]string, d string) { (*p)["a"] += d }
+
+func f() {
+	m, n := map[string]string{}, map[string]string{}
+	g(&m, src())
+	g(&n, "x")
+	sink(m["a"]) //~ report
+	sink(n["a"])
+}
+
+=== assign-to-field-of-call
+package m
+
+type T struct{ v string }
+
+func g(s string) *T { sink(s); return &T{} } //~ report
+
+func f() {
+	g(src()).v = "x"
+}
+
+=== assign-to-field-of-assertion
+package m
+
+type T struct{ v string }
+
+func f() {
+	var x any = &T{}
+	x.(*T).v = src()
+	sink(x.(*T).v) //~ report
+	x.(*T).v = "x"
+	sink(x.(*T).v)
+}
+
 === switch
 package m
 

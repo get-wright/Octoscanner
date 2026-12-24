@@ -24,7 +24,7 @@ use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
     FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode,
     IncompleteSiteKey, Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch, RuleId, Rval,
-    RvalKind, TempId, Terminator, TraceStepKind, VarBase,
+    RvalKind, TempId, Terminator, TraceStepKind, VarBase, is_result_number,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
@@ -702,6 +702,10 @@ impl SymShape {
         match (self, offsets.split_first()) {
             (Self::Bot, _) => Self::Bot,
             (_, None) => self.clone(),
+            (_, Some((LvalOffset::Field(name), tail))) if is_result_number(name) => self
+                .clone()
+                .returned(Some(name), max_depth, depth_exceeded)
+                .read_shape(tail, max_depth, depth_exceeded),
             // Any depth below this value: all of its taint, and any path of a parameter in it.
             (_, Some((head, _))) if is_any_depth(head) => {
                 let all = self.flatten_with_results(depth_exceeded);
@@ -754,6 +758,48 @@ impl SymShape {
                 LvalOffset::Repeat(_) => unreachable!("read by `read_repeated`"),
             },
         }
+    }
+
+    /// The result of that number of a call with several, or all of them as one value. What is not
+    /// known to belong to one of them, such as what unknown code returns, may be in each.
+    fn returned(
+        mut self,
+        number: Option<&str>,
+        max_depth: usize,
+        depth_exceeded: &mut bool,
+    ) -> Self {
+        let Self::Obj { fields, .. } = &mut self else {
+            return self;
+        };
+        if !fields.keys().any(|name| is_result_number(name)) {
+            return self;
+        }
+        let mut wanted = Vec::new();
+        fields.retain(|name, result| {
+            let is_result = is_result_number(name);
+            if is_result && number.is_none_or(|number| number == name) {
+                wanted.push(std::mem::take(result));
+            }
+            !is_result
+        });
+        self.prune_empty();
+        for result in &wanted {
+            self.join(result, max_depth, depth_exceeded);
+        }
+        self
+    }
+
+    /// A list that has this value as an element. In `append(list, x...)`, which looks the same as
+    /// `append(list, x)`, `x` is a list itself, whose elements are not nested further.
+    fn into_list(mut self, max_depth: usize, depth_exceeded: &mut bool) -> Self {
+        if let Self::Obj { dynamic_index, .. } = &mut self {
+            *dynamic_index = None;
+        }
+        let mut list = Self::bot();
+        if !self.is_empty() {
+            list.write(&[LvalOffset::DynamicIndex], self, max_depth, depth_exceeded);
+        }
+        list
     }
 
     /// What reading `step` gives if nothing was stored there: what holds for the value as a whole.
@@ -1951,7 +1997,7 @@ fn collect_rval_spans(rv: &Rval, out: &mut Vec<ByteSpan>) {
             collect_rval_spans(l, out);
             collect_rval_spans(r, out);
         }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             for item in items {
                 collect_rval_spans(item, out);
             }
@@ -3853,6 +3899,17 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
                 acc
             }
+            RvalKind::Results(items) => {
+                let mut results = SymShape::bot();
+                for (idx, item) in items.iter().enumerate() {
+                    let value = self.eval_rval(item, env);
+                    if !value.is_empty() {
+                        let place = [LvalOffset::result(idx)];
+                        results.write(&place, value, self.max_shape_depth, self.depth_exceeded);
+                    }
+                }
+                results
+            }
         };
 
         if let Some(srcs) = self.specs.sources_for_rval(rv, rv.origin.range) {
@@ -3889,7 +3946,7 @@ impl<'a> InterprocTransferCtx<'a> {
             RvalKind::Binary(l, r) => self
                 .eval_focused_in_rval(l, focus, env)
                 .or_else(|| self.eval_focused_in_rval(r, focus, env)),
-            RvalKind::Container(items) | RvalKind::Format(items) => {
+            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
                 for item in items {
                     if let Some(hit) = self.eval_focused_in_rval(item, focus, env) {
                         return Some(hit);
@@ -4197,8 +4254,14 @@ impl<'a> InterprocTransferCtx<'a> {
                 let args = &call.args;
                 let kwargs = &call.kwargs;
                 let recv_shape = receiver.as_ref().map(|r| self.eval_rval(r, env));
-                let arg_shapes: Vec<SymShape> =
-                    args.iter().map(|a| self.eval_rval(a, env)).collect();
+                // `f(g())` passes all results of `g`.
+                let arg_shapes: Vec<SymShape> = args
+                    .iter()
+                    .map(|a| {
+                        let value = self.eval_rval(a, env);
+                        value.returned(None, self.max_shape_depth, self.depth_exceeded)
+                    })
+                    .collect();
                 let kwarg_shapes: Vec<SymShape> =
                     kwargs.iter().map(|(_, v)| self.eval_rval(v, env)).collect();
 
@@ -4768,6 +4831,12 @@ impl<'a> InterprocTransferCtx<'a> {
                     SymShape::bot()
                 } else {
                     let mut out = arg_shape;
+                    if call_model.is_some_and(|m| m.adds_elements) {
+                        for added in arg_shapes.into_iter().skip(1) {
+                            let list = added.into_list(self.max_shape_depth, self.depth_exceeded);
+                            out.join(&list, self.max_shape_depth, self.depth_exceeded);
+                        }
+                    }
                     if let Some(rs) = recv_shape {
                         out.join(&rs, self.max_shape_depth, self.depth_exceeded);
                     }

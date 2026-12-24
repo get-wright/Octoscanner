@@ -239,7 +239,7 @@ fn collect_rval_sites(
             collect_rval_sites(ast, owner, l, out);
             collect_rval_sites(ast, owner, r, out);
         }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             for item in items {
                 collect_rval_sites(ast, owner, item, out);
             }

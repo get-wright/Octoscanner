@@ -2220,7 +2220,7 @@ fn record_rval_temps(rv: &Rval, defs: &[u64], uses: &mut [u64]) {
             record_rval_temps(l, defs, uses);
             record_rval_temps(r, defs, uses);
         }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             for item in items {
                 record_rval_temps(item, defs, uses);
             }

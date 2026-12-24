@@ -81,6 +81,21 @@ pub enum LvalOffset {
     Repeat(Box<[LvalOffset]>),
 }
 
+/// No supported language allows this in a field name.
+const RESULT_NUMBER: char = '#';
+
+impl LvalOffset {
+    /// The step from what a call returns to result `idx`, if the function has several.
+    pub fn result(idx: usize) -> Self {
+        Self::Field(format!("{RESULT_NUMBER}{idx}"))
+    }
+}
+
+/// Whether `field` is the name of a [`LvalOffset::result`].
+pub fn is_result_number(field: &str) -> bool {
+    field.starts_with(RESULT_NUMBER)
+}
+
 /// Explicit assignable location: base variable plus zero or more field/index offsets.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Lval {
@@ -148,7 +163,7 @@ impl Rval {
                 left.for_each_var(visit);
                 right.for_each_var(visit);
             }
-            RvalKind::Container(items) | RvalKind::Format(items) => {
+            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
                 items.iter().for_each(|item| item.for_each_var(visit));
             }
         }
@@ -164,6 +179,9 @@ pub enum RvalKind {
     Binary(Box<Rval>, Box<Rval>),
     Container(Vec<Rval>),
     Format(Vec<Rval>),
+    /// What a function with several results returns, each apart from the others.
+    /// [`LvalOffset::result`] reads one of them.
+    Results(Vec<Rval>),
 }
 
 /// Keyword name marking a call with `*`/`**` argument unpacking. Its value is a literal: the
@@ -494,7 +512,7 @@ fn remap_rval_files(rv: &mut Rval, map_file: &impl Fn(FileId) -> FileId) {
             remap_rval_files(l, map_file);
             remap_rval_files(r, map_file);
         }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             for item in items {
                 remap_rval_files(item, map_file);
             }
@@ -663,7 +681,7 @@ fn rval_extra_heap_bytes(rv: &Rval) -> usize {
             .saturating_mul(2)
             .saturating_add(rval_extra_heap_bytes(l))
             .saturating_add(rval_extra_heap_bytes(r)),
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             let mut bytes = items.capacity().saturating_mul(std::mem::size_of::<Rval>());
             for item in items {
                 bytes = bytes.saturating_add(rval_extra_heap_bytes(item));

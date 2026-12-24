@@ -202,6 +202,109 @@ func f() {
 	sink(x)
 }
 
+=== pointer-to-variable-field
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x := T{}
+	p := &x
+	(*p).v = src()
+	sink(x.v) //~ report
+	sink(p.v) //~ report
+	sink((*p).v) //~ report
+	sink(p.w)
+	p.v = "x"
+	sink(x.v)
+	sink(p.v)
+	sink((*p).v)
+}
+
+=== pointer-to-variable-element
+package m
+
+func f() {
+	x := map[string]string{}
+	p := &x
+	(*p)["a"] = src()
+	(*p)["b"] = "x"
+	sink(x["a"]) //~ report
+	sink((*p)["a"]) //~ report
+}
+
+=== pointer-to-variable-changed-by-function
+package m
+
+type T struct{ v, w string }
+
+func g(p *T) { p.v = src() }
+
+func f() {
+	x := T{}
+	p := &x
+	g(p)
+	sink(x.v) //~ report
+	sink(p.v) //~ report
+	sink(x.w)
+}
+
+=== pointer-to-variable-moved
+package m
+
+type T struct{ v string }
+
+func f() {
+	x, y := T{}, T{}
+	p := &x
+	p = &y
+	p.v = src()
+	sink(x.v)
+	sink(y.v) //~ report
+}
+
+=== pointer-to-variable-outlives-branch
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x := T{}
+	p := &x
+	x.v = src()
+	if c {
+		g()
+	}
+	sink(p.v) //~ report
+	sink(p.w)
+}
+
+=== pointer-to-package-variable
+package m
+
+var x string
+
+func f() {
+	p := &x
+	*p = src()
+	sink(x) //~ report
+	*p = "x"
+	sink(x)
+}
+
+=== pointer-to-variable-in-literal
+package m
+
+func f() {
+	x, y := "", ""
+	p := &x
+	func() { q := &y; *q = src() }()
+	func() { *p = src() }()
+	sink(y) //~ report
+	sink(*p) //~ report
+	sink(x) //~ report, gap not-planned: a second name for the same data
+}
+
 === pointer-to-variable-after-branch
 package m
 
@@ -250,6 +353,68 @@ func f() {
 	var x T
 	g(&x)
 	sink(x.v) //~ report
+}
+
+=== out-parameter-with-error
+package m
+
+func h() (string, error) { return src(), nil }
+
+func g(p, q *string) (err error) {
+	*p, err = h()
+	*q = "x"
+	return err
+}
+
+func f() {
+	var x, y string
+	sink(g(&x, &y))
+	sink(x) //~ report
+	sink(y)
+}
+
+=== out-parameter-replaced
+package m
+
+type T struct{ v string }
+
+func g(p *T) {
+	*p = T{}
+	sink(p.v)
+}
+
+func f() {
+	x := T{v: src()}
+	g(&x)
+	sink(x.v) //~ clean, gap no-issue: a called function that replaces the value behind a pointer
+}
+
+=== out-parameter-other-element-stays
+package m
+
+func g(p *map[string]string) { (*p)["b"] = "x" }
+
+func f() {
+	x := map[string]string{"a": src()}
+	g(&x)
+	sink(x["a"]) //~ report
+}
+
+=== out-parameter-captured
+package m
+
+type T struct{ v, w string }
+
+func g(p *T, q *map[string]string) {
+	func() { (*p).v = src(); (*q)["a"] = p.v }()
+}
+
+func f() {
+	x, y := T{}, map[string]string{}
+	g(&x, &y)
+	sink(x.v) //~ report
+	sink(x.w)
+	sink(y["a"]) //~ report
 }
 
 === value-parameter-is-a-copy
@@ -326,6 +491,52 @@ func f() {
 	sink(b) //~ report
 }
 
+=== copy-keeps-taint
+package m
+
+func f() {
+	a := make([]byte, 9)
+	copy(a, src())
+	copy(a[5:], "x")
+	sink(a) //~ report
+}
+
+=== copy-through-pointer
+package m
+
+type T struct{ b, c []byte }
+
+func g(p *[]byte, t *T) {
+	copy((*p)[1:], src())
+	copy((*t).b, src())
+}
+
+func f() {
+	a, t := make([]byte, 9), &T{make([]byte, 9), make([]byte, 9)}
+	g(&a, t)
+	sink(a) //~ report
+	sink(t.b) //~ report
+	sink(t.c)
+}
+
+=== clear
+package m
+
+func f() {
+	a := map[string]string{"a": src()}
+	clear(a)
+	sink(a["a"]) //~ clean, gap no-issue: the builtin `clear`
+}
+
+=== min-and-max
+package m
+
+func f() {
+	sink(min(9999, nsrc())) //~ report
+	sink(max(nsrc(), 1)) //~ report
+	sink(max(1, 2))
+}
+
 === map-clean-value-is-clean
 package m
 
@@ -345,6 +556,19 @@ func f() {
 	v, ok := m["a"]
 	_ = ok
 	sink(v) //~ report
+}
+
+=== comma-ok-is-clean
+package m
+
+func f() {
+	m := map[string]string{"a": src()}
+	_, ok := m["a"]
+	sink(ok)
+	var x any = src()
+	s, ok := x.(string)
+	sink(s) //~ report
+	sink(ok)
 }
 
 === map-range
@@ -386,6 +610,42 @@ func f() {
 	a = append(a, "x")
 	_ = src()
 	sink(a[0])
+}
+
+=== append-struct-with-field
+package m
+
+type T struct{ v, w string }
+
+func add(l []T, t T) []T { return append(l, t) }
+
+func f() {
+	t := T{}
+	t.v = src()
+	a := append([]T{}, t)
+	sink(a[0].v) //~ report
+	sink(a[0].w)
+	b := append([]T{}, a...)
+	b = append(b[:0], b...)
+	sink(b[0].v) //~ report
+	sink(b[0].w)
+	c := add(nil, t)
+	sink(c[0].v) //~ report
+	sink(c[0].w)
+	d := add(nil, T{})
+	sink(d[0].v)
+}
+
+=== list-of-struct-with-field
+package m
+
+type T struct{ v string }
+
+func f() {
+	t := T{}
+	t.v = src()
+	a := []T{t}
+	sink(a[0].v) //~ report, gap no-issue: a value with a tainted field in a list or map literal
 }
 
 === append-struct-other-field-is-clean

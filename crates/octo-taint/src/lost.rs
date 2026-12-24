@@ -671,7 +671,7 @@ impl Function<'_> {
             RvalKind::Literal => 0,
             RvalKind::Unary(inner) => self.eval(inner, env),
             RvalKind::Binary(left, right) => self.eval(left, env) | self.eval(right, env),
-            RvalKind::Container(items) | RvalKind::Format(items) => {
+            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
                 items.iter().fold(0, |acc, item| acc | self.eval(item, env))
             }
         };
