@@ -690,3 +690,47 @@ fn every_limit_rejects_zero() {
         }
     }
 }
+
+#[test]
+fn version_names_the_commit_of_the_build() {
+    for flag in ["--version", "-V"] {
+        let output = Command::new(bin()).arg(flag).output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let version = text.trim().strip_prefix("octoscanner ").expect(&text);
+        let (number, commit) = version.split_once(' ').unwrap_or((version, ""));
+        assert_eq!(number, env!("CARGO_PKG_VERSION"));
+        // Empty when the source did not come from git.
+        assert!(
+            commit.is_empty()
+                || commit
+                    .strip_prefix('(')
+                    .and_then(|c| c.strip_suffix(')'))
+                    .is_some_and(|c| c.len() >= 7 && c.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn strict_complete_lets_findings_decide_the_exit_code() {
+    let dir = TempDir::new("strict_with_findings");
+    let rule = dir.write(
+        "rule.yaml",
+        "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: ERROR\n    pattern: sink(...)\n",
+    );
+    let gap = "match x:\n    case [a, *b]:\n        pass\n";
+    let target = dir.path().join("a.py");
+    for (source, code) in [(gap.to_string(), 3), (format!("sink(1)\n{gap}"), 1)] {
+        fs::write(&target, source).unwrap();
+        let output = Command::new(bin())
+            .args(["scan", "--strict-complete", "--format", "json", "--rules"])
+            .arg(&rule)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["completeness"]["complete"], false);
+    }
+}
