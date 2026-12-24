@@ -134,7 +134,7 @@ int main(void) {
     struct option option;
     snprintf(line, sizeof line, "path = %s \n", src());
     if (parse_line(line, &option) == 0) {
-        sink(option.value); //~ report, gap #26
+        sink(option.value); //~ report
     }
     char fixed[] = "path = /tmp\n";
     struct option other;
@@ -255,7 +255,7 @@ int main(void) {
     if (copy_text(name, src(), sizeof name) >= sizeof name)
         return 1;
     copy_text(city, "Hanoi", sizeof city);
-    sink(name); //~ report, gap no-issue: a pointer parameter that is written and then moved
+    sink(name); //~ report
     sink(city);
     return 0;
 }
