@@ -10,8 +10,8 @@
 
 use crate::ParseLimits;
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
-use crate::python_cfg::{param_default, param_defaults};
-use crate::python_index::{PyImport, dotted_expr_name, import_statement};
+use crate::python_cfg::assigns;
+use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
     ImportedNamesBuilder, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
@@ -286,10 +286,8 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 AstNodeKind::Parameters | AstNodeKind::Lambda => {
-                    for (name, value) in param_defaults(ast, AstNodeId(at as u32)) {
-                        if dotted_expr_name(ast, value).is_some() {
-                            self.track_name(ast.node_text(name));
-                        }
+                    for (name, ..) in named_defaults(ast, AstNodeId(at as u32)) {
+                        self.track_name(ast.node_text(name));
                     }
                 }
                 AstNodeKind::ControlJump => {
@@ -582,9 +580,13 @@ impl<'a> Resolver<'a> {
                 for &id in body {
                     self.outer_bindings(id, jump, &mut outer);
                 }
-                // What this function declares `nonlocal` itself belongs further out.
-                outer
-                    .retain(|binding| !binding.name().is_some_and(|name| elsewhere.contains(name)));
+                // The rest belongs further out.
+                let own = own.iter().chain(parameters).filter_map(Binding::name);
+                let own: FxHashSet<&str> = own.collect();
+                outer.retain(|binding| {
+                    let is_own = |name| own.contains(name) && !elsewhere.contains(name);
+                    kind == ScopeKind::Module || binding.name().is_some_and(is_own)
+                });
                 for binding in outer {
                     self.apply(&binding, |at, value| {
                         scope.ever.add(at, value);
@@ -646,6 +648,15 @@ impl<'a> Resolver<'a> {
         false
     }
 
+    /// Whether the name that `binding` binds surely is that import.
+    fn is_already(&mut self, binding: &Binding<'a>) -> bool {
+        let mut already = false;
+        let now = std::mem::take(&mut self.scope().now);
+        self.apply(binding, |at, value| already = now.get(at) == value);
+        self.scope().now = now;
+        already
+    }
+
     /// Binds names in order. `replace` is false if it may not come to that.
     fn bind_all(&mut self, bindings: &[Binding<'a>], replace: bool) {
         for binding in bindings {
@@ -693,6 +704,11 @@ impl<'a> Resolver<'a> {
             }
             AstNodeKind::Import => {
                 if let Some(bindings) = self.statements.get(&id).cloned() {
+                    for (binding, name) in bindings.iter().zip(imported_names(ast, id)) {
+                        if self.is_already(binding) {
+                            self.names.insert_repeated(name);
+                        }
+                    }
                     self.bind_all(&bindings, true);
                 }
             }
@@ -771,8 +787,7 @@ impl<'a> Resolver<'a> {
                 self.walk_comprehension(id, children);
             }
             AstNodeKind::If => self.walk_if(children),
-            // Broken code may lack an operand.
-            AstNodeKind::BoolOp if children.len() == 2 => {
+            AstNodeKind::BoolOp if children.len() == 2 && assigns(ast, id) => {
                 let otherwise = self.walk_condition(id);
                 self.join(&otherwise);
             }
@@ -806,30 +821,43 @@ impl<'a> Resolver<'a> {
     fn kept(&mut self, target: AstNodeId, values: &[AstNodeId]) -> Vec<(usize, Values)> {
         let mut names = Vec::new();
         self.targets(Some(target), &mut names);
-        let known = names.iter().filter_map(|binding| {
-            let name = binding.name()?;
-            let at = *self.index.get(name)?;
-            let is_kept = values.iter().any(|&value| self.may_give(value, name));
-            is_kept.then_some(at)
+        names.retain(|binding| {
+            binding
+                .name()
+                .is_some_and(|name| self.index.contains_key(name))
         });
-        let known: Vec<usize> = known.collect();
-        let now = &self.scope().now;
-        known.into_iter().map(|at| (at, now.get(at))).collect()
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut given = FxHashSet::default();
+        for &value in values {
+            self.given_back(value, &mut given);
+        }
+        let names = names.iter().filter_map(Binding::name);
+        let kept = names.filter(|name| given.contains(name));
+        let kept = kept.map(|name| self.index[name]);
+        let now = &self.scopes[self.scopes.len() - 1].now;
+        kept.map(|at| (at, now.get(at))).collect()
     }
 
-    /// Whether `value` may be what `name` is. A call may give back what it gets.
-    fn may_give(&self, value: AstNodeId, name: &str) -> bool {
+    /// The names that `value` may be. A call may give back what it gets.
+    fn given_back(&self, value: AstNodeId, out: &mut FxHashSet<&'a str>) {
         let children = self.ast.child_ids(value);
         let parts = match self.ast.node(value).kind {
-            AstNodeKind::Identifier => return self.ast.node_text(value) == name,
+            AstNodeKind::Identifier => {
+                out.insert(self.ast.node_text(value));
+                return;
+            }
             AstNodeKind::Attribute
             | AstNodeKind::Subscript
             | AstNodeKind::Lambda
-            | AstNodeKind::Comprehension => return false,
+            | AstNodeKind::Comprehension => return,
             AstNodeKind::Call | AstNodeKind::KeywordArg => children.get(1..).unwrap_or_default(),
             _ => children,
         };
-        parts.iter().any(|&part| self.may_give(part, name))
+        for &part in parts {
+            self.given_back(part, out);
+        }
     }
 
     /// Walks what a target reads, then binds the names it writes.
@@ -860,18 +888,13 @@ impl<'a> Resolver<'a> {
                 // `*args: T` nests the starred name.
                 self.targets(Some(name), &mut names);
                 self.walk_all(rest);
-                let text = ast.node_text(name);
-                if let Some((_, value)) = param_default(ast, parameter)
-                    && dotted_expr_name(ast, value).is_some()
-                {
-                    let outside = self
-                        .index
-                        .get(text)
-                        .filter(|_| ast.node_text(value) == text);
-                    let values = outside.map_or(0, |&at| self.lookup(at));
-                    names.push(Binding::Default(text, DEFAULT | values));
-                }
             }
+        }
+        for (name, _, value) in named_defaults(ast, list) {
+            let text = ast.node_text(name);
+            let outside = self.index.get(text).filter(|_| value == text);
+            let values = outside.map_or(0, |&at| self.lookup(at));
+            names.push(Binding::Default(text, DEFAULT | values));
         }
         names
     }
@@ -974,7 +997,7 @@ impl<'a> Resolver<'a> {
         let ast = self.ast;
         let operator = ast.op_text(id).trim();
         match (ast.node(id).kind, ast.child_ids(id)) {
-            (AstNodeKind::BoolOp, &[a, b]) => {
+            (AstNodeKind::BoolOp, &[a, b]) if assigns(ast, id) => {
                 let mut otherwise = self.walk_condition(a);
                 if operator == "and" {
                     otherwise.join(&self.walk_condition(b));

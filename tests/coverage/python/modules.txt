@@ -892,3 +892,47 @@ def show(x):
 def quiet(x):
     sink(x)
 quiet.other = str
+
+=== import-again-with-another-name
+--- a.py
+def main():
+    from m import box
+    box.text = src()
+    from m import box, other
+    sink(box.text) #~ report
+    import m
+    m.text = src()
+    import m as m
+    sink(m.text) #~ report
+--- m.py
+class box: pass
+other = 1
+
+=== import-again-after-another-value
+--- a.py
+def main():
+    from m import text
+    sink(text)
+    text = src()
+    sink(text) #~ report
+    from m import text
+    sink(text)
+--- m.py
+text = "ok"
+
+=== import-with-nonlocal-two-functions-further-in
+--- a.py
+def run(x):
+    from m import show
+    def outer():
+        def inner():
+            nonlocal show
+            show(x)
+            show = str
+        inner()
+    outer()
+def main():
+    run(src())
+--- m.py
+def show(x):
+    sink(x) #~ report

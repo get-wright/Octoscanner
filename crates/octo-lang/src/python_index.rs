@@ -265,8 +265,8 @@ pub struct PyFuncSummary {
     pub origin: OriginSpan,
     /// The imports inside this function body, after those of the functions around it.
     pub local_imports: Vec<PyImport>,
-    /// How many of them are from the functions around it.
-    pub outer_imports: usize,
+    /// What the functions around it import.
+    pub outer_imports: Vec<PyImport>,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
     pub nested_funcs: BTreeMap<String, CallableId>,
     /// Simple local class-constructor bindings and variable copies inside this CFG.
@@ -429,7 +429,7 @@ pub fn extract_file_index_summary(
             is_module: true,
             origin: mod_cfg.origin,
             local_imports: Vec::new(),
-            outer_imports: 0,
+            outer_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
@@ -472,7 +472,7 @@ pub fn extract_file_index_summary(
                 is_module: false,
                 origin: cfg.origin,
                 local_imports: Vec::new(),
-                outer_imports: 0,
+                outer_imports: Vec::new(),
                 nested_funcs: BTreeMap::new(),
                 local_bindings,
                 calls,
@@ -500,10 +500,7 @@ fn link_local_imports(funcs: &mut [PyFuncSummary], symbols: &FileSymbols) {
     for func in funcs {
         let around = around.get(&func.callable).into_iter().flatten();
         let outer = around.filter_map(|outer| imports.get(outer)).flatten();
-        let own = std::mem::take(&mut func.local_imports);
-        func.local_imports = outer.cloned().collect();
-        func.outer_imports = func.local_imports.len();
-        func.local_imports.extend(own);
+        func.outer_imports = outer.cloned().collect();
     }
 }
 
@@ -782,7 +779,7 @@ impl<'a> SummaryExtractor<'a> {
             is_module: false,
             origin: self.ast.origin_span(fn_id),
             local_imports: Vec::new(),
-            outer_imports: 0,
+            outer_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
@@ -855,7 +852,7 @@ fn extract_param_type_hints(ast: &NormalizedAst, params_node: AstNodeId) -> Vec<
     out
 }
 
-pub(crate) fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
+fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
     match ast.node(id).kind {
         AstNodeKind::Identifier => Some(ast.node_text(id).to_string()),
         AstNodeKind::Attribute => {
@@ -870,6 +867,15 @@ pub(crate) fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<Str
         }
         _ => None,
     }
+}
+
+/// The parameters of a list with a default value that is a name: `(parameter, value, its text)`.
+pub(crate) fn named_defaults(
+    ast: &NormalizedAst,
+    params: AstNodeId,
+) -> impl Iterator<Item = (AstNodeId, AstNodeId, String)> {
+    param_defaults(ast, params)
+        .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
 /// Finds out what the names of callees in a file start with.
@@ -900,11 +906,8 @@ impl<'a> CalleeNames<'a> {
         let Some(params) = (cfg.origin_ast).and_then(|id| function_params(self.ast, id)) else {
             return;
         };
-        for (param, value) in param_defaults(self.ast, params) {
-            let (Some(symbol), Some(text)) = (
-                self.symbols.symbol_for_node(param),
-                dotted_expr_name(self.ast, value),
-            ) else {
+        for (param, value, text) in named_defaults(self.ast, params) {
+            let Some(symbol) = self.symbols.symbol_for_node(param) else {
                 continue;
             };
             // In `def g(call=call)`, that of the parameter of the function around it.
@@ -917,12 +920,10 @@ impl<'a> CalleeNames<'a> {
     }
 
     fn may_be_default(&self, call: &CallInstr) -> bool {
-        match &call.callee {
-            CallTarget::Direct {
-                name, origin_ast, ..
-            } => self.name(name, *origin_ast).default.is_some(),
-            _ => false,
-        }
+        let CallTarget::Direct { origin_ast, .. } = call.callee else {
+            return false;
+        };
+        origin_ast.is_some_and(|callee| self.start(callee).1.is_some())
     }
 
     /// What a dotted name starts with, and its default value if it is a parameter. Whether it may be
@@ -1203,24 +1204,22 @@ pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImpo
         .collect()
 }
 
-/// The identifiers that an import statement binds, which are not known for `*`. With each goes the
-/// part of the code that says what it is: `a` for `import a.b`, which binds the module `a`.
+/// The identifiers that an import statement binds, which are not known for `*`.
 pub(crate) fn imported_names(
     ast: &NormalizedAst,
     id: AstNodeId,
-) -> impl Iterator<Item = (AstNodeId, &str)> {
-    let (module, entries) = import_parts(ast, id).unwrap_or_default();
-    entries.iter().filter_map(move |&entry| {
-        let alias = match *ast.child_ids(entry) {
-            [name, alias] if ast.node(name).kind == AstNodeKind::Import => Some(alias),
-            _ => None,
+) -> impl Iterator<Item = AstNodeId> {
+    let (_, entries) = import_parts(ast, id).unwrap_or_default();
+    entries.iter().filter_map(|&entry| {
+        // The alias, or `a` of `a.b`.
+        let mut name = match *ast.child_ids(entry) {
+            [name, alias] if ast.node(name).kind == AstNodeKind::Import => alias,
+            _ => entry,
         };
-        let mut name = alias.unwrap_or(entry);
         while ast.node(name).kind != AstNodeKind::Identifier {
             name = *ast.child_ids(name).first()?;
         }
-        let is_module = module.is_none() && alias.is_none();
-        Some((name, ast.node_text(if is_module { name } else { id })))
+        Some(name)
     })
 }
 
@@ -1421,12 +1420,12 @@ fn resolve_file_calls_with_resolver(
             continue;
         };
         let current_class = file_func_class.get(&caller_fid).copied();
-        let local_imports_map = build_local_import_map(&f.local_imports);
-        let outer_imports = &f.local_imports[..f.outer_imports];
+        let local_imports_map =
+            build_local_import_map(f.outer_imports.iter().chain(&f.local_imports));
         let imports = VisibleImports {
             inside: &local_imports_map,
             // Most functions have no imports of their own.
-            outside: &build_local_import_map(outer_imports),
+            outside: &build_local_import_map(&f.outer_imports),
         };
         let nested_map = file_func_nested.get(&caller_fid);
 
@@ -1509,18 +1508,9 @@ fn resolve_file_calls_with_resolver(
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let is_guess = (call.receiver_var).is_some_and(|var| guessed_vars.contains(&var));
-            let (mut resolution, mut receiver_binds_self) =
-                resolve_call(&call_ctx, call, is_guess, resolver);
-            // The name may also be bound to an inner function.
-            if let Some(known) = inner.remove(&site_key) {
-                let mut targets = known.resolution.targets().to_vec();
-                if !receiver_binds_self {
-                    targets.extend(resolution.targets());
-                }
-                receiver_binds_self = false;
-                let certain = false;
-                resolution = CallResolution::Guessed { targets, certain };
-            }
+            let inner = inner.remove(&site_key).map(|site| site.resolution);
+            let (resolution, receiver_binds_self) =
+                resolve_call(&call_ctx, call, is_guess, inner, resolver);
             out_sites.push((
                 site_key,
                 CallSiteMeta {
@@ -1962,7 +1952,9 @@ fn build_program_model_with_state_inner(
     (model, state)
 }
 
-fn build_local_import_map(imports: &[PyImport]) -> BTreeMap<String, ModuleBinding> {
+fn build_local_import_map<'a>(
+    imports: impl IntoIterator<Item = &'a PyImport>,
+) -> BTreeMap<String, ModuleBinding> {
     let mut map = BTreeMap::new();
     for imp in imports {
         match imp {
@@ -2101,11 +2093,13 @@ fn is_python_builtin(name: &str) -> bool {
 }
 
 /// Finds what a call may run. If that rests on the default value of a parameter, or on the class
-/// of an object that does (`is_guess`), it may run something else as well.
+/// of an object that does (`is_guess`), it may run something else as well. `inner` are the inner
+/// functions that the name may be bound to.
 fn resolve_call(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
     is_guess: bool,
+    inner: Option<CallResolution>,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
     let names = [&call.callee_name, &call.receiver_dotted];
@@ -2120,7 +2114,7 @@ fn resolve_call(
         Some(name) => name.meanings().map(Some).collect(),
         None => vec![None],
     });
-    let mut found = Vec::new();
+    let mut found: Vec<_> = inner.into_iter().map(|inner| (inner, false)).collect();
     for &callee in &callees {
         for &created in &created {
             found.push(resolve_call_site(ctx, call, callee, created, resolver));

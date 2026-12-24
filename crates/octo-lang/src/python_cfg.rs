@@ -10,7 +10,7 @@ use octo_core::{
     LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId,
     ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 struct LoweringCtx<'a> {
     ast: &'a NormalizedAst,
@@ -233,25 +233,25 @@ fn is_filled_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
     is_list && ast.child_ids(id).iter().any(is_item)
 }
 
-/// The name and the default value of a parameter that has one.
-pub(crate) fn param_default(
-    ast: &NormalizedAst,
-    param: AstNodeId,
-) -> Option<(AstNodeId, AstNodeId)> {
-    let &[name, .., last] = ast.child_ids(param) else {
-        return None;
-    };
-    let is_param = ast.node(param).kind == AstNodeKind::Parameter;
-    (is_param && !is_annotation(ast, last)).then_some((name, last))
-}
-
 /// The parameters of a list that have a default value: `(name, value)`.
 pub(crate) fn param_defaults(
     ast: &NormalizedAst,
     params: AstNodeId,
 ) -> impl Iterator<Item = (AstNodeId, AstNodeId)> {
-    let params = ast.child_ids(params).iter();
-    params.filter_map(|&param| param_default(ast, param))
+    ast.child_ids(params).iter().filter_map(|&param| {
+        let &[name, .., last] = ast.child_ids(param) else {
+            return None;
+        };
+        let is_param = ast.node(param).kind == AstNodeKind::Parameter;
+        let has_default = is_param && !is_annotation(ast, last);
+        has_default.then_some((name, last))
+    })
+}
+
+/// Whether the expression `id` gives a variable a value.
+pub(crate) fn assigns(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let is_assignment = |id| ast.node(id).kind == AstNodeKind::NamedExpr;
+    subtree(ast, id).into_iter().any(is_assignment)
 }
 
 /// Whether calling `function` only creates a generator or coroutine, which runs later.
@@ -465,6 +465,15 @@ impl<'a> SymbolResolver<'a> {
         (sym, base)
     }
 
+    /// Whether a function around `scope` has a variable with this name.
+    fn is_variable_around(&self, scope: ScopeId, ident_node: AstNodeId) -> bool {
+        let name = self.ast.node_text(ident_node);
+        let parent = |scope: &ScopeId| self.symbols.scopes[scope.0 as usize].parent;
+        let around = std::iter::successors(parent(&scope), parent);
+        let mut functions = around.filter(|&scope| scope != self.module_scope);
+        functions.any(|scope| self.frames[scope.0 as usize].locals.contains_key(name))
+    }
+
     fn collect_scope_decls(&mut self, scope: ScopeId, nodes: &[AstNodeId]) {
         for &id in nodes {
             self.collect_decls_recursive(scope, id);
@@ -503,10 +512,12 @@ impl<'a> SymbolResolver<'a> {
                     }
                 }
             }
-            // At the top of a module, the name table is enough.
-            AstNodeKind::Import if scope != self.module_scope => {
-                for (name, _) in imported_names(self.ast, id) {
-                    self.collect_target_idents(scope, name);
+            // The name table says what an import binds. It only matters here if it hides a variable.
+            AstNodeKind::Import => {
+                for name in imported_names(self.ast, id) {
+                    if self.is_variable_around(scope, name) {
+                        self.collect_target_idents(scope, name);
+                    }
                 }
             }
             AstNodeKind::Assign => {
@@ -662,8 +673,6 @@ struct CfgBuilder<'a, 'r> {
     /// The number of `finally` clauses around the current code.
     finally_depth: u32,
     unreached: Vec<ByteSpan>,
-    /// The names imported so far, each with what it was bound to.
-    imported: FxHashSet<(&'a str, &'a str)>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -708,7 +717,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             seen_by: None,
             finally_depth: 0,
             unreached: Vec::new(),
-            imported: FxHashSet::default(),
         }
     }
 
@@ -1065,9 +1073,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Decorated => {}
             AstNodeKind::Import => {
                 self.may_raise();
-                for (name, source) in imported_names(self.ast, id) {
-                    // Importing a module again leaves its attributes as they are.
-                    if self.imported.insert((self.ast.node_text(name), source)) {
+                for name in imported_names(self.ast, id) {
+                    // Importing something again leaves its attributes as they are.
+                    if self.is_variable(name) && !self.ast.names.is_repeated(name) {
                         self.replace_variable(name);
                     }
                 }
@@ -1573,13 +1581,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         Some((akids[0], target))
     }
 
+    /// Whether something in the current scope gives `name` a value that is followed.
+    fn is_variable(&self, name: AstNodeId) -> bool {
+        let name = self.ast.node_text(name);
+        let frame = &self.resolver.frames[self.scope.0 as usize];
+        frame.locals.contains_key(name)
+            || frame.globals.contains_key(name)
+            || frame.nonlocals.contains_key(name)
+    }
+
     /// Gives the variable that `name` binds a value that is not followed.
     fn replace_variable(&mut self, name: AstNodeId) {
-        let variables = &self.resolver.frames[self.scope.0 as usize].locals;
-        let is_module = self.scope == self.resolver.module_scope;
-        if is_module && !variables.contains_key(self.ast.node_text(name)) {
-            return;
-        }
         let origin = self.ast.origin_span(name);
         let (_, base) = self.resolver.bind_target(self.scope, name);
         let dst = Lval {
@@ -1733,18 +1745,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
-    /// Whether `id` gives a variable a value.
-    fn assigns(&self, id: AstNodeId) -> bool {
-        let is_assignment = |id| self.ast.node(id).kind == AstNodeKind::NamedExpr;
-        subtree(self.ast, id).into_iter().any(is_assignment)
-    }
-
     /// Goes to `then_bb` if `id` is true and to `else_bb` if not. What an operand of `and` or `or`
     /// assigns only holds where that operand has run.
     fn lower_condition(&mut self, id: AstNodeId, then_bb: BasicBlockId, else_bb: BasicBlockId) {
         let kids = self.ast.child_ids(id).to_vec();
         match (self.ast.node(id).kind, &kids[..]) {
-            (AstNodeKind::BoolOp, &[a, b]) if self.assigns(id) => {
+            (AstNodeKind::BoolOp, &[a, b]) if assigns(self.ast, id) => {
                 let next = self.new_block();
                 if self.is_and(id) {
                     self.lower_condition(a, next, else_bb);
@@ -1754,7 +1760,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.switch_to(next);
                 self.lower_condition(b, then_bb, else_bb);
             }
-            (AstNodeKind::UnaryOp, &[operand]) if self.is_not(id) && self.assigns(id) => {
+            (AstNodeKind::UnaryOp, &[operand]) if self.is_not(id) && assigns(self.ast, id) => {
                 self.lower_condition(operand, else_bb, then_bb);
             }
             _ => {
@@ -1922,7 +1928,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 Rval::new(Some(id), origin, RvalKind::Container(parts))
             }
             AstNodeKind::Call => self.lower_call(id, as_stmt_step),
-            AstNodeKind::BoolOp if self.ast.child_ids(id).len() == 2 && self.assigns(id) => {
+            AstNodeKind::BoolOp if self.ast.child_ids(id).len() == 2 && assigns(self.ast, id) => {
                 self.lower_bool_op(id)
             }
             AstNodeKind::BinaryOp | AstNodeKind::BoolOp => {

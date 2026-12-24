@@ -1019,3 +1019,17 @@ def main():
     by_del(src())
     by_finally(src())
     sink(src()) #~ report
+
+=== default-value-with-nonlocal-two-functions-further-in
+def show(x):
+    sink(x) #~ report
+def run(x, call=show):
+    def outer():
+        def inner():
+            nonlocal call
+            call(x)
+            call = str
+        inner()
+    outer()
+def main():
+    run(src())

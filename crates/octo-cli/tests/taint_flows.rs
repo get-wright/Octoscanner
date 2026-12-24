@@ -1628,6 +1628,27 @@ def f(c):
 }
 
 #[test]
+fn taint_stored_in_an_imported_python_module_is_reported_as_lost() {
+    for import in ["import m\n", "from m import box as m\n"] {
+        let code = format!("def f():\n    {import}    m.text = src()\n    m.show()\nsink(1)\n");
+        let files = [
+            ("a.py", code.as_str()),
+            ("m.py", "def show():\n    sink(text)\n"),
+        ];
+        let out = scan(
+            &taint_rule("python", &["src()"], &[], false),
+            &files,
+            &[REPORT],
+        );
+        assert_ne!(
+            out.report["completeness"]["summary"]["precision_gap"],
+            serde_json::json!({}),
+            "{import}"
+        );
+    }
+}
+
+#[test]
 fn a_python_condition_with_a_missing_operand_does_not_end_the_scan() {
     let whole = "sink(src())\n";
     let deep = format!("from m import g\nx = {}(p := b)\n", "a or ".repeat(400));
