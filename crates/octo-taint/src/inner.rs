@@ -5,8 +5,8 @@
 //! changes one of them. Shared by the solver and the lost-taint pass.
 
 use octo_core::{
-    CallInstr, CallSiteKey, CallTarget, CapturedVar, FuncId, FunctionCfg, IlInstr, IlInstrKind,
-    IlNodeId, ProgramModel, Rval, RvalKind, VarBase,
+    CallSiteKey, CallTarget, CapturedVar, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
+    ParamRef, ProgramModel, RvalKind, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -16,46 +16,16 @@ use std::rc::Rc;
 /// variable it captures, which normally ends after one round for each function sharing it.
 const MAX_RUNS: u32 = 16;
 
-/// The captured variables of a call's target, which act as parameters after the declared ones.
-#[derive(Copy, Clone, Default)]
-pub(crate) struct Captures<'a> {
-    first: usize,
-    vars: &'a [CapturedVar],
-}
-
-impl<'a> Captures<'a> {
-    /// Those of `target`, if they can be variables of `caller`: both are in one file.
-    pub(crate) fn of(
-        model: &ProgramModel,
-        cfgs: &BTreeMap<FuncId, &'a FunctionCfg>,
-        caller: FuncId,
-        target: FuncId,
-    ) -> Self {
-        match cfgs.get(&target) {
-            Some(cfg) if model.func(target).file == model.func(caller).file => Self {
-                first: cfg.params.len(),
-                vars: &cfg.nesting.captures,
-            },
-            _ => Self::default(),
-        }
-    }
-
-    pub(crate) fn is_empty(self) -> bool {
-        self.vars.is_empty()
-    }
-
-    /// The parameter index of the first one.
-    pub(crate) fn first(self) -> usize {
-        self.first
-    }
-
-    pub(crate) fn vars(self) -> impl Iterator<Item = VarBase> + use<'a> {
-        self.vars.iter().map(|var| VarBase::Local(var.symbol))
-    }
-
-    /// The one with parameter index `idx`.
-    pub(crate) fn get(self, idx: usize) -> Option<&'a CapturedVar> {
-        self.vars.get(idx.checked_sub(self.first)?)
+/// The captured variables of `target`, if they can be variables of `caller`: both are in one file.
+pub(crate) fn captures_of<'a>(
+    model: &ProgramModel,
+    cfgs: &BTreeMap<FuncId, &'a FunctionCfg>,
+    caller: FuncId,
+    target: FuncId,
+) -> &'a [CapturedVar] {
+    match cfgs.get(&target) {
+        Some(cfg) if model.func(target).file == model.func(caller).file => &cfg.nesting.captures,
+        _ => &[],
     }
 }
 
@@ -87,14 +57,13 @@ pub(crate) trait State {
 }
 
 impl<'a> InnerRuns<'a> {
-    /// `is_relevant` says whether a captured variable, by its parameter index, plays any part in
-    /// what the function does.
+    /// `is_relevant` says whether a captured variable plays any part in what the function does.
     pub(crate) fn new(
         model: &ProgramModel,
         cfgs: &BTreeMap<FuncId, &'a FunctionCfg>,
         func: FuncId,
         cfg: &'a FunctionCfg,
-        is_relevant: impl Fn(FuncId, usize) -> bool,
+        is_relevant: impl Fn(FuncId, ParamRef) -> bool,
     ) -> Self {
         let mut creations = Vec::new();
         let mut places = Vec::new();
@@ -115,11 +84,11 @@ impl<'a> InnerRuns<'a> {
                 else {
                     continue;
                 };
-                let captures = Captures::of(model, cfgs, func, target);
-                let captures: BTreeSet<VarBase> = (captures.first()..)
-                    .zip(captures.vars())
-                    .filter(|&(idx, _)| is_relevant(target, idx))
-                    .map(|(_, var)| var)
+                let captures: BTreeSet<VarBase> = (0..)
+                    .map(ParamRef::Captured)
+                    .zip(captures_of(model, cfgs, func, target))
+                    .filter(|&(param, _)| is_relevant(target, param))
+                    .map(|(_, var)| VarBase::Local(var.symbol))
                     .collect();
                 if !captures.is_empty() {
                     places.push((block, at));
@@ -172,8 +141,8 @@ impl<'a> InnerRuns<'a> {
                 let mut may_change = false;
                 for_each_written(instr, &mut |base| may_change |= captured.contains(&base));
                 for &target in targets_of(instr) {
-                    let mut vars = Captures::of(model, cfgs, func, target).vars();
-                    may_change |= vars.any(|var| captured.contains(&var));
+                    let mut vars = captures_of(model, cfgs, func, target).iter();
+                    may_change |= vars.any(|var| captured.contains(&VarBase::Local(var.symbol)));
                 }
                 if may_change {
                     let live =
@@ -212,12 +181,7 @@ impl<'a> InnerRuns<'a> {
         let values = |state: &S| -> Vec<(VarBase, S::Value)> {
             watched.iter().map(|&var| (var, state.value(var))).collect()
         };
-        let overwritten = match &instr.kind {
-            IlInstrKind::Assign { dst, .. } => Some(dst),
-            IlInstrKind::Call(call) => call.dst.as_ref(),
-            IlInstrKind::Opaque { dst, .. } => dst.as_ref(),
-        };
-        let overwritten = overwritten.map(|dst| dst.base);
+        let overwritten = instr.dst().map(|dst| dst.base);
 
         let before = values(state);
         transfer(instr, state);
@@ -282,38 +246,13 @@ fn copies(cfg: &FunctionCfg, value: VarBase) -> impl Iterator<Item = VarBase> {
 /// Calls `visit` with every variable that `instr` itself may change: what it assigns, and what it
 /// passes to a call, which may write to it.
 fn for_each_written(instr: &IlInstr, visit: &mut impl FnMut(VarBase)) {
-    fn passed(rv: &Rval, visit: &mut impl FnMut(VarBase)) {
-        match &rv.kind {
-            RvalKind::Var(lval) => visit(lval.base),
-            RvalKind::Literal => {}
-            RvalKind::Unary(inner) => passed(inner, visit),
-            RvalKind::Binary(left, right) => {
-                passed(left, visit);
-                passed(right, visit);
-            }
-            RvalKind::Container(items) | RvalKind::Format(items) => {
-                items.iter().for_each(|item| passed(item, visit));
-            }
+    if let IlInstrKind::Call(call) = &instr.kind {
+        let kwargs = call.kwargs.iter().map(|(_, value)| value);
+        for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
+            rv.for_each_var(&mut |_, lval| visit(lval.base));
         }
     }
-    let dst = match &instr.kind {
-        IlInstrKind::Assign { dst, .. } => Some(dst),
-        IlInstrKind::Opaque { dst, .. } => dst.as_ref(),
-        IlInstrKind::Call(call) => {
-            let CallInstr {
-                receiver,
-                args,
-                kwargs,
-                ..
-            } = &**call;
-            let kwargs = kwargs.iter().map(|(_, value)| value);
-            for rv in receiver.iter().chain(args).chain(kwargs) {
-                passed(rv, visit);
-            }
-            call.dst.as_ref()
-        }
-    };
-    if let Some(dst) = dst {
+    if let Some(dst) = instr.dst() {
         visit(dst.base);
     }
 }

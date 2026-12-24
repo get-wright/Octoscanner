@@ -1,10 +1,10 @@
 //! How a call's arguments bind to what it calls, shared by the solver and the lost-taint pass so
 //! that they follow the same values.
 
-use crate::inner::Captures;
 use crate::models::{LibraryCallModel, extract_buffer_lval};
 use octo_core::{
-    CallInstr, CallResolution, CallSiteMeta, FunctionCfg, Lval, Rval, RvalKind, VarBase,
+    CallInstr, CallResolution, CallSiteMeta, CapturedVar, FunctionCfg, Lval, ParamRef, Rval,
+    RvalKind, VarBase,
 };
 
 /// One value a call passes, by its place in the [`CallInstr`].
@@ -25,14 +25,29 @@ impl Input {
     }
 }
 
+/// What a call passes to the parameters of its target.
+pub(crate) struct Actuals<T> {
+    pub(crate) declared: Vec<T>,
+    pub(crate) captured: Vec<T>,
+}
+
+impl<T> Actuals<T> {
+    pub(crate) fn get(&self, param: ParamRef) -> Option<&T> {
+        match param {
+            ParamRef::Declared(idx) => self.declared.get(idx as usize),
+            ParamRef::Captured(idx) => self.captured.get(idx as usize),
+        }
+    }
+}
+
 /// A call bound to one of its targets.
 pub(crate) struct Binding<'a> {
-    /// What is passed to each parameter of the target. The `self` of a constructor, and a
-    /// parameter the call leaves out, get nothing.
+    /// What is passed to each declared parameter of the target. The `self` of a constructor, and
+    /// a parameter the call leaves out, get nothing.
     pub(crate) params: Vec<Vec<Input>>,
     /// The variables of the caller that the target captures.
-    pub(crate) captures: Captures<'a>,
-    /// The arguments that match no parameter.
+    pub(crate) captures: &'a [CapturedVar],
+    /// The keyword arguments that match no parameter.
     pub(crate) unmatched: Vec<Input>,
     /// Whether the call creates the `self` the target writes to: it is the call's result.
     pub(crate) constructs: bool,
@@ -45,7 +60,7 @@ impl<'a> Binding<'a> {
         call: &CallInstr,
         site: &CallSiteMeta,
         param_names: &[String],
-        captures: Captures<'a>,
+        captures: &'a [CapturedVar],
     ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
         let constructs = site.receiver_binds_self && call.receiver.is_none();
@@ -68,11 +83,6 @@ impl<'a> Binding<'a> {
             }
             params[idx].push(Input::Kwarg(i));
         }
-        if !captures.is_empty() {
-            // What is passed beyond the declared parameters must not land on a captured one.
-            unmatched.extend(params.drain(params.len().min(captures.first())..).flatten());
-            params.resize_with(captures.first(), Vec::new);
-        }
         Self {
             params,
             captures,
@@ -82,17 +92,21 @@ impl<'a> Binding<'a> {
         }
     }
 
-    /// Where what the target writes through parameter `idx` lands in the caller. `None` for the
+    /// Where what the target writes through `param` lands in the caller. `None` for the
     /// `self` of a constructor, which is the result, and for a temporary.
     pub(crate) fn written_to(
         &self,
         call: &CallInstr,
-        idx: usize,
+        param: ParamRef,
         place: impl Fn(&Rval) -> Option<Lval>,
     ) -> Option<Lval> {
-        if let Some(var) = self.captures.get(idx) {
-            return Some(Lval::local(var.symbol, None, var.origin));
-        }
+        let idx = match param {
+            ParamRef::Declared(idx) => idx as usize,
+            ParamRef::Captured(idx) => {
+                let var = self.captures.get(idx as usize)?;
+                return Some(Lval::local(var.symbol, None, var.origin));
+            }
+        };
         self.params
             .get(idx)?
             .iter()

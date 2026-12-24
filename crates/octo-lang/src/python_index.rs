@@ -106,7 +106,7 @@ pub struct FileExportSummary {
     pub module_aliases: BTreeMap<String, String>,
     /// `(class_name, base_exprs, sorted_method_names, is_decorated)`
     pub classes: Vec<(String, Vec<String>, Vec<String>, bool)>,
-    /// `top_func_name -> (param_names, is_decorated, has_closure_mutation)`
+    /// `top_func_name -> (param_names, is_decorated, writes_global)`
     pub top_funcs: BTreeMap<String, (Vec<String>, bool, bool)>,
 }
 
@@ -182,11 +182,7 @@ impl FileIndexSummary {
                 let f = func_by_cid.get(cid)?;
                 Some((
                     name.clone(),
-                    (
-                        f.param_names.clone(),
-                        f.is_decorated,
-                        f.has_closure_mutation,
-                    ),
+                    (f.param_names.clone(), f.is_decorated, f.writes_global),
                 ))
             })
             .collect();
@@ -237,7 +233,7 @@ impl FileIndexSummary {
                 || a.is_method != b.is_method
                 || a.is_decorated != b.is_decorated
                 || a.is_module != b.is_module
-                || a.has_closure_mutation != b.has_closure_mutation
+                || a.writes_global != b.writes_global
                 || a.nested_funcs != b.nested_funcs
             {
                 return false;
@@ -267,7 +263,7 @@ pub struct PyFuncSummary {
     pub is_method: bool,
     pub is_decorated: bool,
     pub is_module: bool,
-    pub has_closure_mutation: bool,
+    pub writes_global: bool,
     pub origin: OriginSpan,
     /// Local imports declared inside this function body.
     pub local_imports: Vec<PyImport>,
@@ -387,7 +383,7 @@ pub fn extract_file_index_summary(
             is_method: false,
             is_decorated: false,
             is_module: true,
-            has_closure_mutation: false,
+            writes_global: false,
             origin: mod_cfg.origin,
             local_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
@@ -429,7 +425,7 @@ pub fn extract_file_index_summary(
                 is_method: false,
                 is_decorated: false,
                 is_module: false,
-                has_closure_mutation: false,
+                writes_global: false,
                 origin: cfg.origin,
                 local_imports: Vec::new(),
                 nested_funcs: BTreeMap::new(),
@@ -651,12 +647,12 @@ impl<'a> SummaryExtractor<'a> {
             .unwrap_or_default();
 
         // Check for `global` statements inside this function body (without descending into nested defs).
-        let mut closure_mutation_spans = Vec::new();
+        let mut global_statements = Vec::new();
         if let Some(b) = body_node {
-            collect_closure_mutations(self.ast, b, &mut closure_mutation_spans);
+            collect_global_statements(self.ast, b, &mut global_statements);
         }
-        let has_closure_mutation = !closure_mutation_spans.is_empty();
-        for sp in closure_mutation_spans {
+        let writes_global = !global_statements.is_empty();
+        for sp in global_statements {
             self.summary.incomplete.push(IncompleteSiteKey::new(
                 self.file_id,
                 sp,
@@ -699,7 +695,7 @@ impl<'a> SummaryExtractor<'a> {
             is_method,
             is_decorated,
             is_module: false,
-            has_closure_mutation,
+            writes_global,
             origin: self.ast.origin_span(fn_id),
             local_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
@@ -729,7 +725,7 @@ impl<'a> SummaryExtractor<'a> {
     }
 }
 
-fn collect_closure_mutations(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<ByteSpan>) {
+fn collect_global_statements(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<ByteSpan>) {
     let node = ast.node(node_id);
     match node.kind {
         AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Lambda => {}
@@ -740,7 +736,7 @@ fn collect_closure_mutations(ast: &NormalizedAst, node_id: AstNodeId, out: &mut 
         }
         _ => {
             for &kid in ast.child_ids(node_id) {
-                collect_closure_mutations(ast, kid, out);
+                collect_global_statements(ast, kid, out);
             }
         }
     }
@@ -864,6 +860,7 @@ fn extract_cfg_facts(
     for bb in &cfg.blocks {
         for instr in &bb.instrs {
             match &instr.kind {
+                IlInstrKind::Call(_) if cfg.nesting.runs.contains_key(&instr.id) => {}
                 IlInstrKind::Call(call) => {
                     let dst = &call.dst;
                     let callee = &call.callee;
@@ -1189,7 +1186,7 @@ pub struct PythonIndexState {
     file_class_ids: FxHashMap<FileId, Vec<ClassId>>,
     mro_memo: FxHashMap<ClassId, Option<Vec<ClassId>>>,
     project_method_names: FxHashSet<String>,
-    func_has_closure_mutation: FxHashSet<FuncId>,
+    func_writes_global: FxHashSet<FuncId>,
     file_func_class: FxHashMap<FuncId, ClassId>,
     file_func_nested: FxHashMap<FuncId, BTreeMap<String, FuncId>>,
     max_poly: usize,
@@ -1227,7 +1224,7 @@ impl PythonIndexState {
             &self.classes,
             &self.mro_memo,
             &self.project_method_names,
-            &self.func_has_closure_mutation,
+            &self.func_writes_global,
             &self.file_func_class,
             &self.file_func_nested,
             self.max_poly,
@@ -1272,7 +1269,7 @@ impl PythonIndexState {
                 &self.classes,
                 &self.mro_memo,
                 &self.project_method_names,
-                &self.func_has_closure_mutation,
+                &self.func_writes_global,
                 &self.file_func_class,
                 &self.file_func_nested,
                 self.max_poly,
@@ -1301,7 +1298,7 @@ fn resolve_file_calls_with_resolver(
     classes: &[GlobalClassInfo],
     mro_memo: &FxHashMap<ClassId, Option<Vec<ClassId>>>,
     project_method_names: &FxHashSet<String>,
-    func_has_closure_mutation: &FxHashSet<FuncId>,
+    func_writes_global: &FxHashSet<FuncId>,
     file_func_class: &FxHashMap<FuncId, ClassId>,
     file_func_nested: &FxHashMap<FuncId, BTreeMap<String, FuncId>>,
     max_poly: usize,
@@ -1391,7 +1388,7 @@ fn resolve_file_calls_with_resolver(
             classes,
             mro_memo,
             project_method_names,
-            closure_mutating: func_has_closure_mutation,
+            writes_global: func_writes_global,
             max_poly,
         };
         out_sites.extend(inner_call_sites(
@@ -1400,9 +1397,6 @@ fn resolve_file_calls_with_resolver(
             &f.inner_calls,
         ));
         for call in &f.calls {
-            if f.inner_calls.iter().any(|inner| inner.instr == call.instr) {
-                continue;
-            }
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let (resolution, receiver_binds_self) = resolve_call_site(&call_ctx, call, resolver);
             out_sites.push((
@@ -1627,7 +1621,7 @@ fn build_program_model_with_state_inner(
     let mut file_class_map: FxHashMap<(FileId, usize), ClassId> = FxHashMap::default();
     let mut file_top_classes: FxHashMap<FileId, BTreeMap<String, ClassId>> = FxHashMap::default();
     let mut file_top_funcs: FxHashMap<FileId, BTreeMap<String, FuncId>> = FxHashMap::default();
-    let mut func_has_closure_mutation: FxHashSet<FuncId> = FxHashSet::default();
+    let mut func_writes_global: FxHashSet<FuncId> = FxHashSet::default();
     let mut file_func_nested: FxHashMap<FuncId, BTreeMap<String, FuncId>> = FxHashMap::default();
     let mut file_func_class: FxHashMap<FuncId, ClassId> = FxHashMap::default();
 
@@ -1671,8 +1665,8 @@ fn build_program_model_with_state_inner(
                 (None, Some(n)) => Some(n.clone()),
                 _ => (!mod_name.is_empty()).then(|| mod_name.to_string()),
             };
-            if f.has_closure_mutation {
-                func_has_closure_mutation.insert(fid);
+            if f.writes_global {
+                func_writes_global.insert(fid);
             }
             if let Some(local_ci) = f.class_idx
                 && let Some(&gid) = file_class_map.get(&(s.file_id, local_ci))
@@ -1850,7 +1844,7 @@ fn build_program_model_with_state_inner(
         file_class_ids,
         mro_memo,
         project_method_names,
-        func_has_closure_mutation,
+        func_writes_global,
         file_func_class,
         file_func_nested,
         max_poly,
@@ -1953,7 +1947,7 @@ struct CallResolveCtx<'a> {
     classes: &'a [GlobalClassInfo],
     mro_memo: &'a FxHashMap<ClassId, Option<Vec<ClassId>>>,
     project_method_names: &'a FxHashSet<String>,
-    closure_mutating: &'a FxHashSet<FuncId>,
+    writes_global: &'a FxHashSet<FuncId>,
     max_poly: usize,
 }
 
@@ -2033,7 +2027,7 @@ fn checked_method_resolution(
     receiver_binds_self: bool,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
-    if ctx.closure_mutating.contains(&mfid) {
+    if ctx.writes_global.contains(&mfid) {
         resolver.incomplete.insert(IncompleteSiteKey::new(
             ctx.file,
             call_span,
@@ -2062,7 +2056,7 @@ fn resolve_call_site(
     let classes = ctx.classes;
     let mro_memo = ctx.mro_memo;
     let project_method_names = ctx.project_method_names;
-    let closure_mutating = ctx.closure_mutating;
+    let writes_global = ctx.writes_global;
     let max_poly = ctx.max_poly;
 
     if call.is_dynamic {
@@ -2245,7 +2239,7 @@ fn resolve_call_site(
             let mut saw_closure_mut = false;
             for &cid in cids {
                 if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
-                    if closure_mutating.contains(&mfid) {
+                    if writes_global.contains(&mfid) {
                         saw_closure_mut = true;
                     } else if !targets.contains(&mfid) {
                         targets.push(mfid);

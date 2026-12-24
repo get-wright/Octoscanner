@@ -5,7 +5,6 @@
 //! variable the same symbol in every function that uses it. A capture by value is a copy that the
 //! function around it makes into a variable of its own.
 
-use crate::chain::walk_reads;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, CallInstr, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, CapturedVar, FileId, FileSymbols, FuncId, FunctionCfg, IlInstr,
@@ -33,12 +32,12 @@ struct Held {
     unknown: bool,
 }
 
-/// Fills [`FunctionCfg::nesting`].
+/// Fills [`FunctionCfg::nesting`], and returns what [`add_left_behind`] has to add.
 pub(crate) fn link_inner_functions(
     cfgs: &mut [FunctionCfg],
     ast: &NormalizedAst,
     symbols: &FileSymbols,
-) {
+) -> BTreeMap<CallableId, LeftBehind> {
     let by_node: FxHashMap<AstNodeId, usize> = cfgs
         .iter()
         .enumerate()
@@ -65,7 +64,7 @@ pub(crate) fn link_inner_functions(
     }
     if created.is_empty() {
         find_called_vars(cfgs, symbols);
-        return;
+        return BTreeMap::new();
     }
     let inner: BTreeSet<usize> = created.iter().map(|&(_, _, func)| func).collect();
 
@@ -76,7 +75,7 @@ pub(crate) fn link_inner_functions(
     let mut also_escaped: BTreeSet<usize> = BTreeSet::new();
     for (idx, cfg) in cfgs.iter().enumerate() {
         let mut escape = |rv: &Rval| {
-            walk_reads(rv, &mut |_, lval| {
+            rv.for_each_var(&mut |_, lval| {
                 if let Some(holder) = held.get(&place(idx, lval.base)) {
                     escaped.extend(&holder.funcs);
                 }
@@ -169,13 +168,12 @@ pub(crate) fn link_inner_functions(
     }
     find_called_vars(cfgs, symbols);
     find_captures(cfgs, symbols, &inner, &uses);
-    let left = find_left_behind(cfgs, symbols, &created, &escaped, &uses);
-    add_left_behind(cfgs, &left);
+    find_left_behind(cfgs, symbols, &created, &escaped, &uses)
 }
 
 /// The inner functions that may still run when a function has returned, each with the variables it
 /// captures from outside that function.
-type LeftBehind = BTreeMap<usize, BTreeSet<SymbolId>>;
+pub(crate) type LeftBehind = BTreeMap<usize, BTreeSet<SymbolId>>;
 
 /// What the call or creation of each inner function leaves behind that its caller has to know of.
 ///
@@ -199,7 +197,7 @@ fn find_left_behind(
     };
     for &func in &inner {
         let vars = cfgs[func].blocks.iter().flat_map(|block| &block.instrs);
-        let vars = vars.filter_map(|instr| match written(instr)? {
+        let vars = vars.filter_map(|instr| match instr.dst()? {
             Lval {
                 base: VarBase::Local(var),
                 offsets,
@@ -253,7 +251,7 @@ fn find_left_behind(
 
 /// Adds a creation of each function in `left` after the calls and creations that leave it behind.
 /// It has no result, which says that the function exists from there on but does not run there.
-fn add_left_behind(cfgs: &mut [FunctionCfg], left: &BTreeMap<CallableId, LeftBehind>) {
+pub(crate) fn add_left_behind(cfgs: &mut [FunctionCfg], left: &BTreeMap<CallableId, LeftBehind>) {
     let functions: Vec<_> = cfgs
         .iter()
         .map(|cfg| (cfg.callable, cfg.origin, cfg.origin_ast))
@@ -350,7 +348,7 @@ fn find_holders(cfgs: &[FunctionCfg], held: &mut FxHashMap<Place, Held>) {
     for (idx, cfg) in cfgs.iter().enumerate() {
         unknown.extend(cfg.params.iter().map(|&p| place(idx, VarBase::Local(p))));
         for instr in cfg.blocks.iter().flat_map(|block| &block.instrs) {
-            let Some(dst) = written(instr) else {
+            let Some(dst) = instr.dst() else {
                 continue;
             };
             let is_known = dst.offsets.is_empty()
@@ -401,7 +399,7 @@ fn find_captures(
         };
         crate::chain::for_each_read(cfg, |_, lval| visit(lval.base, lval.origin));
         for instr in cfg.blocks.iter().flat_map(|block| &block.instrs) {
-            if let Some(dst) = written(instr) {
+            if let Some(dst) = instr.dst() {
                 visit(dst.base, dst.origin);
             }
             if let Some(&symbol) = cfg.nesting.called.get(&instr.id) {
@@ -455,14 +453,6 @@ fn instrs(cfgs: &[FunctionCfg]) -> impl Iterator<Item = (usize, &IlInstr)> {
         let instrs = cfg.blocks.iter().flat_map(|block| &block.instrs);
         instrs.map(move |instr| (idx, instr))
     })
-}
-
-fn written(instr: &IlInstr) -> Option<&Lval> {
-    match &instr.kind {
-        IlInstrKind::Assign { dst, .. } => Some(dst),
-        IlInstrKind::Call(call) => call.dst.as_ref(),
-        IlInstrKind::Opaque { dst, .. } => dst.as_ref(),
-    }
 }
 
 /// The variable whose whole value `rv` is.

@@ -141,6 +141,24 @@ impl Rval {
     }
 }
 
+impl Rval {
+    /// Calls `visit` with every variable read in the expression.
+    pub fn for_each_var<'a>(&'a self, visit: &mut impl FnMut(&'a Rval, &'a Lval)) {
+        match &self.kind {
+            RvalKind::Var(lval) => visit(self, lval),
+            RvalKind::Literal => {}
+            RvalKind::Unary(inner) => inner.for_each_var(visit),
+            RvalKind::Binary(left, right) => {
+                left.for_each_var(visit);
+                right.for_each_var(visit);
+            }
+            RvalKind::Container(items) | RvalKind::Format(items) => {
+                items.iter().for_each(|item| item.for_each_var(visit));
+            }
+        }
+    }
+}
+
 /// Side-effect-free expression payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RvalKind {
@@ -288,7 +306,7 @@ pub struct FunctionCfg {
     pub whole_args: FxHashSet<AstNodeId>,
     /// Variables of this callable that another callable in the file reads without defining and
     /// that no flow is followed through (module globals), with the span of one such read.
-    pub captured: BTreeMap<VarBase, ByteSpan>,
+    pub unfollowed: BTreeMap<VarBase, ByteSpan>,
     pub nesting: Nesting,
 }
 
@@ -296,14 +314,29 @@ pub struct FunctionCfg {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Nesting {
     /// The variables of the functions around this one that it, or a function inside it, uses.
-    /// They act as further parameters, after the declared ones and passed by reference, and go by
-    /// the same [`SymbolId`] in every function of the file.
+    /// They act as further parameters passed by reference ([`ParamRef::Captured`]), and go by the
+    /// same [`SymbolId`] in every function of the file.
     pub captures: Vec<CapturedVar>,
     /// The inner functions of the file that a call may run.
     pub runs: BTreeMap<IlNodeId, Vec<CallableId>>,
     /// The variable a call by name goes through, if it is not known what that holds. The value of
     /// a function that was created elsewhere stands for what the function returns.
     pub called: BTreeMap<IlNodeId, SymbolId>,
+}
+
+/// A parameter of a function: a declared one, or a variable it captures, which acts as one.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum ParamRef {
+    /// By its place in [`FunctionCfg::params`].
+    Declared(u32),
+    /// By its place in [`Nesting::captures`].
+    Captured(u32),
+}
+
+impl From<u32> for ParamRef {
+    fn from(declared: u32) -> Self {
+        Self::Declared(declared)
+    }
 }
 
 /// A variable of an enclosing function.
@@ -315,6 +348,17 @@ pub struct CapturedVar {
     pub origin: OriginSpan,
 }
 
+impl IlInstr {
+    /// Where the instruction puts its result.
+    pub fn dst(&self) -> Option<&Lval> {
+        match &self.kind {
+            IlInstrKind::Assign { dst, .. } => Some(dst),
+            IlInstrKind::Call(call) => call.dst.as_ref(),
+            IlInstrKind::Opaque { dst, .. } => dst.as_ref(),
+        }
+    }
+}
+
 impl FunctionCfg {
     /// Returns a basic block by ID.
     #[inline]
@@ -322,10 +366,13 @@ impl FunctionCfg {
         &self.blocks[id.0 as usize]
     }
 
-    /// The place of `symbol` in [`Nesting::captures`].
-    pub fn captures(&self, symbol: SymbolId) -> Option<usize> {
-        let mut captures = self.nesting.captures.iter();
-        captures.position(|var| var.symbol == symbol)
+    /// The declared parameters and the captured variables.
+    pub fn all_params(&self) -> impl Iterator<Item = (ParamRef, SymbolId)> {
+        let declared = (0..)
+            .map(ParamRef::Declared)
+            .zip(self.params.iter().copied());
+        let captured = self.nesting.captures.iter().map(|var| var.symbol);
+        declared.chain((0..).map(ParamRef::Captured).zip(captured))
     }
 
     /// Returns the backward temporary liveness bitset for basic block index `bb_idx`,
@@ -522,7 +569,7 @@ impl FileCfgs {
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
-            bytes = bytes.saturating_add(cfg.captured.len().saturating_mul(32));
+            bytes = bytes.saturating_add(cfg.unfollowed.len().saturating_mul(32));
             for var in &cfg.nesting.captures {
                 bytes = bytes
                     .saturating_add(size_of::<CapturedVar>())

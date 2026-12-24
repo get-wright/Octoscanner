@@ -1922,6 +1922,9 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
             let IlInstrKind::Call(call) = &instr.kind else {
                 continue;
             };
+            if cfg.nesting.runs.contains_key(&instr.id) {
+                continue;
+            }
             let callee = &call.callee;
             let receiver = &call.receiver;
             let is_fire_and_forget = is_direct_spawn_call(ast, instr.origin_ast);
@@ -2311,9 +2314,6 @@ pub fn build_go_program_model_from_summaries(
 
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
-            if model.call_graph.site(&site_key).is_some() {
-                continue;
-            }
             if call.is_conversion
                 || call
                     .pointer_conversion

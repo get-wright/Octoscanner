@@ -8,10 +8,10 @@
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs, span_contains};
 use crate::call::{
-    Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument, filled_receiver,
-    passed_lval,
+    Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
+    filled_receiver, passed_lval,
 };
-use crate::inner::{Captures, InnerRuns, State};
+use crate::inner::{InnerRuns, State, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
 use crate::path::{
@@ -23,7 +23,7 @@ use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
     FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey,
-    Lval, LvalOffset, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator,
+    Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator,
     TraceStepKind, VarBase,
 };
 use rustc_hash::FxHashMap;
@@ -32,18 +32,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Semantic field/container path relative to a formal parameter or return value.
+/// Semantic field/container path relative to a parameter or return value.
 ///
 /// Strictly decoupled from source byte offsets (ADR 0005).
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct AccessPath {
-    pub param_idx: u32,
+    pub param: ParamRef,
     pub offsets: Vec<LvalOffset>,
 }
 
 impl AccessPath {
-    pub fn new(param_idx: u32, offsets: Vec<LvalOffset>) -> Self {
-        Self { param_idx, offsets }
+    pub fn new(param: impl Into<ParamRef>, offsets: Vec<LvalOffset>) -> Self {
+        let param = param.into();
+        Self { param, offsets }
     }
 }
 
@@ -64,8 +65,8 @@ pub struct FunctionSummary {
     pub param_to_param_mutation: BTreeMap<AccessPath, BTreeSet<AccessPath>>,
     /// `(mutated_param_path, local_source_id)` for internal sources written into a receiver/out-param.
     pub internal_source_to_param_mutation: BTreeSet<(AccessPath, u32)>,
-    /// The captured variables, by parameter index, that hold a pointer the function writes
-    /// through. Other writes to a whole captured variable replace the value it holds.
+    /// The captured variables, by their place in [`Nesting::captures`](octo_core::Nesting), that
+    /// hold a pointer the function writes through. Other writes to a whole captured variable replace the value it holds.
     pub captures_written_through: BTreeSet<u32>,
 }
 
@@ -105,9 +106,9 @@ impl FunctionSummary {
         changed
     }
 
-    /// Whether any fact reads or writes parameter `idx`.
-    fn uses_param(&self, idx: u32) -> bool {
-        let is_param = |path: &AccessPath| path.param_idx == idx;
+    /// Whether any fact reads or writes `param`.
+    fn uses_param(&self, param: ParamRef) -> bool {
+        let is_param = |path: &AccessPath| path.param == param;
         let mut mutations = self.param_to_param_mutation.iter();
         self.param_to_return.values().flatten().any(is_param)
             || self.param_to_sink.iter().any(|(path, ..)| is_param(path))
@@ -203,7 +204,7 @@ enum SymOrigin {
         span: ByteSpan,
     },
     Param {
-        param_idx: u32,
+        param: ParamRef,
         offsets: Vec<LvalOffset>,
     },
 }
@@ -242,9 +243,9 @@ struct SymTaintSet {
     /// Every origin with its trace. Shared, because the state of a block is copied on every visit
     /// and differs from the one before in a few variables.
     origins: Arc<FxHashMap<SymOrigin, Trace>>,
-    /// Bitmask of `param_idx < 64` whose symbolic access paths were monotonically widened
-    /// to "anything below the parameter" to prevent combinatorial blowup.
-    widened_params: u64,
+    /// The parameters whose symbolic access paths were monotonically widened to "anything below
+    /// the parameter" to prevent combinatorial blowup.
+    widened_params: BTreeSet<ParamRef>,
 }
 
 impl SymTaintSet {
@@ -259,7 +260,7 @@ impl SymTaintSet {
     fn single(origin: SymOrigin, trace: Trace) -> Self {
         Self {
             origins: Arc::new(FxHashMap::from_iter([(origin, trace)])),
-            widened_params: 0,
+            widened_params: BTreeSet::new(),
         }
     }
 
@@ -271,20 +272,15 @@ impl SymTaintSet {
     }
 
     #[inline]
-    fn is_param_widened(&self, param_idx: u32) -> bool {
-        param_idx < 64 && (self.widened_params & (1u64 << param_idx)) != 0
+    fn is_param_widened(&self, param: ParamRef) -> bool {
+        self.widened_params.contains(&param)
     }
 
-    fn collapse_param(&mut self, param_idx: u32) -> bool {
-        if param_idx >= 64 {
-            return false;
-        }
-        let bit = 1u64 << param_idx;
-        let newly_widened = (self.widened_params & bit) == 0;
-        self.widened_params |= bit;
+    fn collapse_param(&mut self, param: ParamRef) -> bool {
+        let newly_widened = self.widened_params.insert(param);
 
         let root = SymOrigin::Param {
-            param_idx,
+            param,
             offsets: vec![any_depth()],
         };
         let had_root = self.origins.contains_key(&root);
@@ -292,8 +288,8 @@ impl SymTaintSet {
         let mut removed_any = false;
         let origins = Arc::make_mut(&mut self.origins);
         origins.retain(|origin, trace| {
-            if let SymOrigin::Param { param_idx: p, .. } = origin
-                && *p == param_idx
+            if let SymOrigin::Param { param: p, .. } = origin
+                && *p == param
             {
                 if best.as_ref().is_none_or(|cur| trace.is_better_than(cur)) {
                     best = Some(trace.clone());
@@ -316,24 +312,20 @@ impl SymTaintSet {
         if self.origins.len() <= MAX_SYM_PARAM_PATHS_PER_PARAM {
             return false;
         }
-        let mut counts = [0u16; 64];
-        let mut acyclic = [0u16; 64];
+        // Of each parameter: all its paths, and those that walk no cycle.
+        let mut counts: BTreeMap<ParamRef, (usize, usize)> = BTreeMap::new();
         for origin in self.origins.keys() {
-            if let SymOrigin::Param { param_idx, offsets } = origin
-                && *param_idx < 64
-            {
-                let idx = *param_idx as usize;
-                counts[idx] = counts[idx].saturating_add(1);
-                if !walks_cycle(offsets) {
-                    acyclic[idx] = acyclic[idx].saturating_add(1);
-                }
+            if let SymOrigin::Param { param, offsets } = origin {
+                let (all, acyclic) = counts.entry(*param).or_default();
+                *all += 1;
+                *acyclic += usize::from(!walks_cycle(offsets));
             }
         }
         let mut widened = false;
-        for (pidx, &cnt) in counts.iter().enumerate() {
-            if cnt as usize > MAX_SYM_PARAM_PATHS_PER_PARAM {
-                *depth_exceeded |= acyclic[pidx] as usize > MAX_SYM_PARAM_PATHS_PER_PARAM;
-                widened |= self.collapse_param(pidx as u32);
+        for (param, (all, acyclic)) in counts {
+            if all > MAX_SYM_PARAM_PATHS_PER_PARAM {
+                *depth_exceeded |= acyclic > MAX_SYM_PARAM_PATHS_PER_PARAM;
+                widened |= self.collapse_param(param);
             }
         }
         widened
@@ -348,19 +340,16 @@ impl SymTaintSet {
             return Change::None;
         }
         let mut changed = Change::None;
-        let new_widened = other.widened_params & !self.widened_params;
-        if new_widened != 0 {
-            for pidx in 0..64u32 {
-                if (new_widened & (1u64 << pidx)) != 0 {
-                    changed |= Change::taint_if(self.collapse_param(pidx));
-                }
+        for &param in &other.widened_params {
+            if !self.is_param_widened(param) {
+                changed |= Change::taint_if(self.collapse_param(param));
             }
         }
         for (origin, trace) in other.origins.iter() {
             let norm_origin = match origin {
-                SymOrigin::Param { param_idx, .. } if self.is_param_widened(*param_idx) => {
+                SymOrigin::Param { param, .. } if self.is_param_widened(*param) => {
                     SymOrigin::Param {
-                        param_idx: *param_idx,
+                        param: *param,
                         offsets: vec![any_depth()],
                     }
                 }
@@ -408,24 +397,21 @@ impl SymTaintSet {
         });
         Self {
             origins: Arc::new(origins.collect()),
-            widened_params: self.widened_params,
+            widened_params: self.widened_params.clone(),
         }
     }
 
     /// Adds an origin this set does not hold yet, unless a repeating path already describes it.
     /// A new repeating path replaces the paths it describes.
     fn insert_uncovered(&mut self, origin: SymOrigin, trace: &Trace) -> bool {
-        if let SymOrigin::Param { param_idx, offsets } = &origin {
+        if let SymOrigin::Param { param, offsets } = &origin {
             let same_param = |o: &SymOrigin| match o {
-                SymOrigin::Param {
-                    param_idx: p,
-                    offsets,
-                } if p == param_idx => Some(offsets.clone()),
+                SymOrigin::Param { param: p, offsets } if p == param => Some(offsets.clone()),
                 _ => None,
             };
             let covered = self.origins.keys().any(|o| {
-                matches!(o, SymOrigin::Param { param_idx: p, offsets: general }
-                    if p == param_idx && has_repeat(general) && covers(general, offsets))
+                matches!(o, SymOrigin::Param { param: p, offsets: general }
+                    if p == param && has_repeat(general) && covers(general, offsets))
             });
             if covered {
                 return false;
@@ -443,28 +429,26 @@ impl SymTaintSet {
     /// Rewrites the paths a loop has just derived from those in `seen`, the values it had on
     /// entry, so that they converge. See [`widen`].
     fn widen_from(&mut self, seen: &Self, max_depth: usize) {
-        let paths_of = |param: u32| {
+        let paths_of = |of: ParamRef| {
             seen.origins.keys().filter_map(move |o| match o {
-                SymOrigin::Param { param_idx, offsets } if *param_idx == param => {
-                    Some(offsets.as_slice())
-                }
+                SymOrigin::Param { param, offsets } if *param == of => Some(offsets.as_slice()),
                 _ => None,
             })
         };
-        let mut widened: Vec<(SymOrigin, u32, Vec<LvalOffset>)> = self
+        let mut widened: Vec<(SymOrigin, ParamRef, Vec<LvalOffset>)> = self
             .origins
             .keys()
             .filter_map(|origin| {
-                let SymOrigin::Param { param_idx, offsets } = origin else {
+                let SymOrigin::Param { param, offsets } = origin else {
                     return None;
                 };
                 if seen.origins.contains_key(origin)
-                    || paths_of(*param_idx).any(|old| covers(old, offsets))
+                    || paths_of(*param).any(|old| covers(old, offsets))
                 {
                     return None;
                 }
-                let offsets = widen(offsets, paths_of(*param_idx), max_depth)?;
-                Some((origin.clone(), *param_idx, offsets))
+                let offsets = widen(offsets, paths_of(*param), max_depth)?;
+                Some((origin.clone(), *param, offsets))
             })
             .collect();
         let mut walks: Vec<_> = widened.iter_mut().map(|(_, p, to)| (*p, to)).collect();
@@ -473,9 +457,9 @@ impl SymTaintSet {
             return;
         }
         let origins = Arc::make_mut(&mut self.origins);
-        for (from, param_idx, offsets) in widened {
+        for (from, param, offsets) in widened {
             if let Some(trace) = origins.remove(&from) {
-                insert_best(origins, SymOrigin::Param { param_idx, offsets }, trace);
+                insert_best(origins, SymOrigin::Param { param, offsets }, trace);
             }
         }
     }
@@ -492,8 +476,8 @@ impl SymTaintSet {
             FxHashMap::with_capacity_and_hasher(self.origins.len(), Default::default());
         for (origin, trace) in self.origins.iter() {
             let projected = match origin {
-                SymOrigin::Param { param_idx, offsets } => {
-                    let next = if self.is_param_widened(*param_idx) {
+                SymOrigin::Param { param, offsets } => {
+                    let next = if self.is_param_widened(*param) {
                         vec![any_depth()]
                     } else {
                         let mut next = offsets.clone();
@@ -508,7 +492,7 @@ impl SymTaintSet {
                         }
                     };
                     SymOrigin::Param {
-                        param_idx: *param_idx,
+                        param: *param,
                         offsets: next,
                     }
                 }
@@ -518,7 +502,7 @@ impl SymTaintSet {
         }
         Self {
             origins: Arc::new(origins),
-            widened_params: self.widened_params,
+            widened_params: self.widened_params.clone(),
         }
     }
 }
@@ -3032,9 +3016,9 @@ fn merge_summary(
 /// Replaces the paths of a parameter to a sink by "anything below the parameter" once there are
 /// more than [`MAX_SINK_PATHS_PER_PARAM`]. Returns whether it did.
 fn limit_sink_paths(summary: &mut FunctionSummary, traces: &mut SummaryTraceData) -> bool {
-    let mut counts: FxHashMap<(u32, FuncId, u32), usize> = FxHashMap::default();
+    let mut counts: FxHashMap<(ParamRef, FuncId, u32), usize> = FxHashMap::default();
     for (path, func, sink) in &summary.param_to_sink {
-        *counts.entry((path.param_idx, *func, *sink)).or_default() += 1;
+        *counts.entry((path.param, *func, *sink)).or_default() += 1;
     }
     counts.retain(|_, count| *count > MAX_SINK_PATHS_PER_PARAM);
     if counts.is_empty() {
@@ -3043,10 +3027,10 @@ fn limit_sink_paths(summary: &mut FunctionSummary, traces: &mut SummaryTraceData
     type Facts = BTreeSet<(AccessPath, FuncId, u32)>;
     let (over, within): (Facts, Facts) = std::mem::take(&mut summary.param_to_sink)
         .into_iter()
-        .partition(|(path, func, sink)| counts.contains_key(&(path.param_idx, *func, *sink)));
+        .partition(|(path, func, sink)| counts.contains_key(&(path.param, *func, *sink)));
     summary.param_to_sink = within;
     for key in over {
-        let any = AccessPath::new(key.0.param_idx, vec![any_depth()]);
+        let any = AccessPath::new(key.0.param, vec![any_depth()]);
         let to = (any, key.1, key.2);
         rekey_trace(&mut traces.param_sink_traces, &key, Some(to.clone()));
         summary.param_to_sink.insert(to);
@@ -3125,11 +3109,11 @@ fn widen_recursive_paths(
         let mut paths: Vec<(K, AccessPath, Option<AccessPath>)> = found
             .map(|(key, from)| {
                 let seen = seen(key)
-                    .filter(|p| p.param_idx == from.param_idx)
+                    .filter(|p| p.param == from.param)
                     .map(|p| p.offsets.as_slice());
                 let to = (!seen.clone().any(|p| covers(p, &from.offsets))).then(|| {
                     let offsets = widen(&from.offsets, seen, max_depth);
-                    AccessPath::new(from.param_idx, offsets.unwrap_or(from.offsets.clone()))
+                    AccessPath::new(from.param, offsets.unwrap_or(from.offsets.clone()))
                 });
                 (key, from, to)
             })
@@ -3138,7 +3122,7 @@ fn widen_recursive_paths(
             .iter_mut()
             .filter_map(|(key, from, to)| {
                 let to = to.as_mut().filter(|to| *to != from)?;
-                Some(((*key, to.param_idx), &mut to.offsets))
+                Some(((*key, to.param), &mut to.offsets))
             })
             .collect();
         join_walks(&mut walks);
@@ -3242,7 +3226,7 @@ fn analyze_function_summary(
     let mut entry_env = SymEnv::default();
     for (idx, &sym) in cfg.params.iter().enumerate() {
         let origin = SymOrigin::Param {
-            param_idx: idx as u32,
+            param: ParamRef::Declared(idx as u32),
             offsets: Vec::new(),
         };
         let step = TaintTraceStep {
@@ -3267,9 +3251,9 @@ fn analyze_function_summary(
         }
         entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
     }
-    for (var, idx) in cfg.nesting.captures.iter().zip(cfg.params.len()..) {
+    for (var, idx) in cfg.nesting.captures.iter().zip(0..) {
         let origin = SymOrigin::Param {
-            param_idx: idx as u32,
+            param: ParamRef::Captured(idx),
             offsets: Vec::new(),
         };
         let step = TaintTraceStep {
@@ -3281,10 +3265,10 @@ fn analyze_function_summary(
         let set = SymTaintSet::single(origin, Trace::new(step));
         entry_env.insert(VarBase::Local(var.symbol), SymShape::from_set(set));
     }
-    let inner_runs = InnerRuns::new(model, solve_env.cfgs, func_id, cfg, |target, idx| {
+    let inner_runs = InnerRuns::new(model, solve_env.cfgs, func_id, cfg, |target, param| {
         summaries
             .get(&target)
-            .is_some_and(|summary| summary.uses_param(idx as u32))
+            .is_some_and(|summary| summary.uses_param(param))
     });
     let endless = blocks_without_exit(cfg);
 
@@ -3447,8 +3431,8 @@ fn analyze_function_summary(
             // so Early Cutoff #2 and FunctionSummary equality remain order-independent (ADR 0005).
             for (origin, trace) in taint_set.into_ordered() {
                 match origin {
-                    SymOrigin::Param { param_idx, offsets } => {
-                        let ap = AccessPath::new(param_idx, offsets);
+                    SymOrigin::Param { param, offsets } => {
+                        let ap = AccessPath::new(param, offsets);
                         summary
                             .param_to_return
                             .entry(dst_off.clone())
@@ -3763,13 +3747,13 @@ impl<'a> InterprocTransferCtx<'a> {
 
     fn record_param_mutations(&mut self, env: &SymEnv) {
         let func_meta = self.model.func(self.func_id);
-        let declared = self.cfg.params.len();
-        let captured = self.cfg.nesting.captures.iter().map(|var| var.symbol);
-        let params = self.cfg.params.iter().copied().chain(captured);
-        for (pidx, sym) in params.enumerate() {
+        for (param, sym) in self.cfg.all_params() {
             // Value-receiver methods (e.g. Go `func (r Req) Set(v string)`) mutate only a
             // local copy of param 0 and must not propagate mutations back to the caller.
-            if pidx == 0 && func_meta.is_method && !func_meta.is_pointer_receiver {
+            if param == ParamRef::Declared(0)
+                && func_meta.is_method
+                && !func_meta.is_pointer_receiver
+            {
                 continue;
             }
             let Some(shape) = env.get(&VarBase::Local(sym)) else {
@@ -3785,26 +3769,26 @@ impl<'a> InterprocTransferCtx<'a> {
             );
             for (dst_off, taint_set) in paths {
                 if dst_off.is_empty() {
-                    if pidx >= declared {
-                        if self.written_through.contains(&VarBase::Local(sym)) {
-                            let captures = &mut self.summary.captures_written_through;
-                            captures.insert(pidx as u32);
-                        }
-                    } else if !self.written_through.contains(&VarBase::Local(sym)) {
+                    let is_written_through = self.written_through.contains(&VarBase::Local(sym));
+                    match param {
                         // A plain reassignment of a parameter stays local; only field, container
                         // and write-through mutations reach the caller.
-                        continue;
+                        ParamRef::Declared(_) if !is_written_through => continue,
+                        ParamRef::Captured(idx) if is_written_through => {
+                            self.summary.captures_written_through.insert(idx);
+                        }
+                        _ => {}
                     }
                 }
-                let mut_path = AccessPath::new(pidx as u32, dst_off);
+                let mut_path = AccessPath::new(param, dst_off);
                 for (origin, trace) in taint_set.into_ordered() {
                     match origin {
-                        SymOrigin::Param { param_idx, offsets } => {
+                        SymOrigin::Param { param, offsets } => {
                             // Ignore self-referential inherited field reads like `param0.f` -> `param0.f`.
-                            if param_idx == mut_path.param_idx && offsets == mut_path.offsets {
+                            if param == mut_path.param && offsets == mut_path.offsets {
                                 continue;
                             }
-                            let src_path = AccessPath::new(param_idx, offsets);
+                            let src_path = AccessPath::new(param, offsets);
                             self.summary
                                 .param_to_param_mutation
                                 .entry(mut_path.clone())
@@ -3946,8 +3930,8 @@ impl<'a> InterprocTransferCtx<'a> {
                         },
                     );
                 }
-                SymOrigin::Param { param_idx, offsets } => {
-                    let ap = AccessPath::new(*param_idx, offsets.clone());
+                SymOrigin::Param { param, offsets } => {
+                    let ap = AccessPath::new(*param, offsets.clone());
                     let key = (ap, self.func_id, sink_id);
                     self.summary.param_to_sink.insert(key.clone());
                     match self.local_td.param_sink_traces.entry(key) {
@@ -4287,9 +4271,9 @@ impl<'a> InterprocTransferCtx<'a> {
                             };
                             let param_names = &self.model.func(target_fid).param_names;
                             let captures =
-                                Captures::of(self.model, self.cfgs, self.func_id, target_fid);
+                                captures_of(self.model, self.cfgs, self.func_id, target_fid);
                             let binding = Binding::new(call, site_meta, param_names, captures);
-                            let mut actual_shapes: Vec<SymShape> =
+                            let mut declared: Vec<SymShape> =
                                 Vec::with_capacity(binding.params.len());
                             for inputs in &binding.params {
                                 let mut shape = SymShape::bot();
@@ -4307,13 +4291,15 @@ impl<'a> InterprocTransferCtx<'a> {
                                         );
                                     }
                                 }
-                                actual_shapes.push(shape);
+                                declared.push(shape);
                             }
-                            actual_shapes.extend(
-                                captures
-                                    .vars()
-                                    .map(|var| env.get(&var).cloned().unwrap_or_default()),
-                            );
+                            let captured = captures
+                                .iter()
+                                .map(|var| env.value(VarBase::Local(var.symbol)));
+                            let actuals = Actuals {
+                                declared,
+                                captured: captured.collect(),
+                            };
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
 
@@ -4321,8 +4307,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             if binding.returns {
                                 for (dst_off, src_paths) in &tsum.param_to_return {
                                     for ap in src_paths {
-                                        let Some(ash) = actual_shapes.get(ap.param_idx as usize)
-                                        else {
+                                        let Some(ash) = actuals.get(ap.param) else {
                                             continue;
                                         };
                                         let read = ash.read_shape(
@@ -4430,7 +4415,7 @@ impl<'a> InterprocTransferCtx<'a> {
 
                             // 3. param -> sink
                             for (ap, sink_fid, sink_id) in &tsum.param_to_sink {
-                                let Some(ash) = actual_shapes.get(ap.param_idx as usize) else {
+                                let Some(ash) = actuals.get(ap.param) else {
                                     continue;
                                 };
                                 let read = ash
@@ -4480,9 +4465,9 @@ impl<'a> InterprocTransferCtx<'a> {
                                                 },
                                             );
                                         }
-                                        SymOrigin::Param { param_idx, offsets } => {
+                                        SymOrigin::Param { param, offsets } => {
                                             let caller_ap =
-                                                AccessPath::new(*param_idx, offsets.clone());
+                                                AccessPath::new(*param, offsets.clone());
                                             let key = (caller_ap, *sink_fid, *sink_id);
                                             self.summary.param_to_sink.insert(key.clone());
                                             match self.local_td.param_sink_traces.entry(key) {
@@ -4503,16 +4488,18 @@ impl<'a> InterprocTransferCtx<'a> {
                             }
 
                             // 4. direct receiver / out-parameter mutations
-                            let writes_through = |idx: usize| {
-                                captures.get(idx).is_none()
-                                    || tsum.captures_written_through.contains(&(idx as u32))
+                            let writes_through = |param: ParamRef| match param {
+                                ParamRef::Declared(_) => true,
+                                ParamRef::Captured(idx) => {
+                                    tsum.captures_written_through.contains(&idx)
+                                }
                             };
                             for (mut_ap, src_paths) in &tsum.param_to_param_mutation {
-                                let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
+                                let is_ctor_self =
+                                    binding.constructs && mut_ap.param == ParamRef::Declared(0);
                                 if is_ctor_self {
                                     for sp in src_paths {
-                                        let Some(ash) = actual_shapes.get(sp.param_idx as usize)
-                                        else {
+                                        let Some(ash) = actuals.get(sp.param) else {
                                             continue;
                                         };
                                         let read = ash.read_shape(
@@ -4547,15 +4534,15 @@ impl<'a> InterprocTransferCtx<'a> {
                                     }
                                     continue;
                                 }
-                                let idx = mut_ap.param_idx as usize;
-                                let Some(dst_lv) = binding.written_to(call, idx, passed_lval)
+                                let Some(dst_lv) =
+                                    binding.written_to(call, mut_ap.param, passed_lval)
                                 else {
                                     continue;
                                 };
                                 let mut full_off = dst_lv.offsets.clone();
                                 full_off.extend(mut_ap.offsets.iter().cloned());
                                 for sp in src_paths {
-                                    let Some(ash) = actual_shapes.get(sp.param_idx as usize) else {
+                                    let Some(ash) = actuals.get(sp.param) else {
                                         continue;
                                     };
                                     let read = ash.read_shape(
@@ -4571,7 +4558,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                         self.max_trace_hops,
                                         self.trace_truncated,
                                     );
-                                    if writes_through(idx) {
+                                    if writes_through(mut_ap.param) {
                                         self.note_write_through(dst_lv.base, &full_off);
                                     }
                                     let entry =
@@ -4591,7 +4578,8 @@ impl<'a> InterprocTransferCtx<'a> {
                                 }
                             }
                             for (mut_ap, src_id) in &tsum.internal_source_to_param_mutation {
-                                let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
+                                let is_ctor_self =
+                                    binding.constructs && mut_ap.param == ParamRef::Declared(0);
                                 if let Some(td) = ttd
                                     && let Some(&(sfile, sspan, ref ssnip)) =
                                         td.source_meta.get(*src_id as usize)
@@ -4640,14 +4628,14 @@ impl<'a> InterprocTransferCtx<'a> {
                                         );
                                         continue;
                                     }
-                                    let idx = mut_ap.param_idx as usize;
-                                    let Some(dst_lv) = binding.written_to(call, idx, passed_lval)
+                                    let Some(dst_lv) =
+                                        binding.written_to(call, mut_ap.param, passed_lval)
                                     else {
                                         continue;
                                     };
                                     let mut full_off = dst_lv.offsets.clone();
                                     full_off.extend(mut_ap.offsets.iter().cloned());
-                                    if writes_through(idx) {
+                                    if writes_through(mut_ap.param) {
                                         self.note_write_through(dst_lv.base, &full_off);
                                     }
                                     let entry =

@@ -225,6 +225,9 @@ fn extract_summary_from_lowered(
                 let IlInstrKind::Call(call) = &instr.kind else {
                     continue;
                 };
+                if cfg.nesting.runs.contains_key(&instr.id) {
+                    continue;
+                }
                 let callee_name = match &call.callee {
                     CallTarget::Direct { name, .. } => Some(name.clone()),
                     CallTarget::Dynamic(_) => None,
@@ -923,9 +926,6 @@ pub fn build_cpp_program_model_from_summaries(
             }
             for call in &f.calls {
                 let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
-                if call_graph.site(&site_key).is_some() {
-                    continue;
-                }
                 let Some(ref raw_callee) = call.callee_name else {
                     // Dynamic / indirect call (function pointer, member pointer, callable expr):
                     // never silently skip (ADR 0002).

@@ -119,7 +119,7 @@ impl Functions {
                 live_out_words: 0,
                 live_out: vec![],
                 indirect_call_targets: BTreeMap::new(),
-                captured: BTreeMap::new(),
+                unfollowed: BTreeMap::new(),
                 nesting: Default::default(),
                 chain_bases: Default::default(),
                 whole_args: Default::default(),
