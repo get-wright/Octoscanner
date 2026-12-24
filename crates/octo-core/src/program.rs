@@ -67,6 +67,16 @@ impl CallResolution {
             Self::Unresolved(_) => &[],
         }
     }
+
+    pub fn targets_mut(&mut self) -> Option<&mut Vec<FuncId>> {
+        match self {
+            Self::Resolved(ts)
+            | Self::PolymorphicMayTaint(ts)
+            | Self::FireAndForget(ts)
+            | Self::Guessed { targets: ts, .. } => Some(ts),
+            Self::Unresolved(_) => None,
+        }
+    }
 }
 
 /// Metadata attached to a resolved call site inside [`CallGraph`].

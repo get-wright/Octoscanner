@@ -1931,10 +1931,20 @@ fn resolve_call(
             .into_iter()
             .flatten()
             .any(|name| name.default.is_some());
-    if !is_guess && found.iter().all(|other| *other == found[0]) {
-        return found.swap_remove(0);
+    let (mut resolution, binds_self) = if !is_guess && found.iter().all(|other| *other == found[0])
+    {
+        found.swap_remove(0)
+    } else {
+        join_resolutions(call, is_guess, &found, resolver)
+    };
+    if let Some(targets) = resolution.targets_mut()
+        && targets.len() > ctx.max_poly
+    {
+        targets.truncate(ctx.max_poly);
+        let code = IncompleteCode::PolymorphicTargetBudgetExceeded;
+        report(call, code, resolver);
     }
-    join_resolutions(call, is_guess, &found, resolver)
+    (resolution, binds_self)
 }
 
 /// What `name`, one of those of `call`, may stand for, each with the name as written there.
@@ -2106,19 +2116,11 @@ fn resolve_call_site(
             .iter()
             .flat_map(|&class| ctx.methods(class, method, 0));
         let methods: BTreeSet<FuncId> = methods.collect();
-        let mut targets: Vec<FuncId> = methods.into_iter().collect();
+        let targets: Vec<FuncId> = methods.into_iter().collect();
         if targets.len() == 1 {
             return (CallResolution::Resolved(targets), true);
         }
         if targets.len() > 1 {
-            if targets.len() > ctx.max_poly {
-                targets.truncate(ctx.max_poly);
-                report(
-                    call,
-                    IncompleteCode::PolymorphicTargetBudgetExceeded,
-                    resolver,
-                );
-            }
             return (CallResolution::PolymorphicMayTaint(targets), true);
         }
     }
