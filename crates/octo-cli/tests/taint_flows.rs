@@ -885,6 +885,39 @@ void a() {
     );
 }
 
+/// It is not lowered once for each way to get there.
+#[test]
+fn a_finally_deep_inside_others_is_reported() {
+    let code = "\
+def f():
+    x = \"\"
+    try:
+        pass
+    finally:
+        try:
+            pass
+        finally:
+            try:
+                pass
+            finally:
+                try:
+                    try:
+                        x = src()
+                        g()
+                        x = \"\"
+                    finally:
+                        pass
+                    x = \"\"
+                except E:
+                    sink(x)
+";
+    let files = [("a.py", code)];
+    let out = scan(&taint_rule("python", &["src()"], &[], false), &files, &[]);
+    let gaps = out.gaps(&files);
+    let site = gaps.iter().find(|(_, site)| site.starts_with("finally:"));
+    assert!(site.is_some(), "{gaps:?}");
+}
+
 #[test]
 fn python_lost_flows_are_reported() {
     for (code, site) in [

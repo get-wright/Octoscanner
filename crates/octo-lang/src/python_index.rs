@@ -6,7 +6,7 @@
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
-use crate::python_cfg::{assignment_parts, function_params, param_defaults};
+use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_defaults};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstrKind, IlNodeId,
@@ -274,6 +274,30 @@ pub struct CalleeName {
     pub start: NameStart,
 }
 
+impl CalleeName {
+    /// The object and the method of `a.b.method`.
+    fn method(&self) -> Option<(CalleeName, &str)> {
+        let (object, method) = self.text.rsplit_once('.')?;
+        let (text, start) = (object.to_string(), self.start);
+        Some((CalleeName { text, start }, method))
+    }
+
+    /// The name, unless it means nothing outside the function: its first part is a variable that no
+    /// import in the function binds as well, or no name at all.
+    fn outside(&self, local_imports: &BTreeMap<String, ModuleBinding>) -> Option<&str> {
+        let is_visible = match self.start {
+            NameStart::Module | NameStart::Default => true,
+            // Such as `try: from m import f` with `except ImportError: f = None`.
+            NameStart::Local => {
+                let first = self.text.split('.').next();
+                first.is_some_and(|first| local_imports.contains_key(first))
+            }
+            NameStart::Value => false,
+        };
+        is_visible.then_some(self.text.as_str())
+    }
+}
+
 /// What the name of a callee starts with.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NameStart {
@@ -281,7 +305,7 @@ pub enum NameStart {
     Module,
     /// A variable of a function, which hides a name of the module.
     Local,
-    /// A parameter, whose default value the name has instead. The call may pass another value.
+    /// A parameter. The name has its default value instead, which the caller may replace.
     Default,
     /// A value without a name, whose method the module knows nothing about.
     Value,
@@ -763,12 +787,8 @@ fn extract_param_type_hints(ast: &NormalizedAst, params_node: AstNodeId) -> Vec<
             if ckids.is_empty() {
                 continue;
             }
-            // Only inspect `typed_parameter` / `typed_default_parameter` shapes containing `type` container.
-            // `python_lower.rs` lowers `type` to `AstNodeKind::Container` with `ContainerKind::Other`.
             for &pk in &ckids[1..] {
-                let pkn = ast.node(pk);
-                if pkn.kind == AstNodeKind::Container
-                    && pkn.detail == AstNodeDetail::Container(octo_core::ContainerKind::Other)
+                if is_annotation(ast, pk)
                     && let Some(&inner) = ast.child_ids(pk).first()
                     && let Some(tname) = dotted_expr_name(ast, inner)
                 {
@@ -861,9 +881,7 @@ impl<'a> CalleeNames<'a> {
         for (param, value) in params.flat_map(|params| param_defaults(ast, params)) {
             if let Some(symbol) = names.symbols.symbol_for_node(param)
                 && let Some(value_name) = dotted_expr_name(ast, value)
-                && names
-                    .first_symbol(value)
-                    .is_some_and(|first| !names.is_local(first))
+                && names.start(value).0 == NameStart::Module
             {
                 names.defaults.insert(symbol, value_name);
             }
@@ -871,36 +889,37 @@ impl<'a> CalleeNames<'a> {
         names
     }
 
-    /// The variable that a dotted name starts with, unless it is no name (`f().m`). Not every
-    /// name of the module has a symbol.
-    fn first_symbol(&self, name: AstNodeId) -> Option<Option<SymbolId>> {
+    /// What a dotted name starts with, and its symbol. Not every name of the module has one.
+    fn start(&self, name: AstNodeId) -> (NameStart, Option<SymbolId>) {
         let mut first = name;
-        while self.ast.node(first).kind == AstNodeKind::Attribute {
-            first = *self.ast.child_ids(first).first()?;
+        while let (AstNodeKind::Attribute, &[object, ..]) =
+            (self.ast.node(first).kind, self.ast.child_ids(first))
+        {
+            first = object;
         }
-        let is_name = self.ast.node(first).kind == AstNodeKind::Identifier;
-        is_name.then(|| self.symbols.symbol_for_node(first))
-    }
-
-    fn is_local(&self, symbol: Option<SymbolId>) -> bool {
-        symbol.is_some_and(|symbol| !self.symbols.symbol(symbol).is_global)
+        if self.ast.node(first).kind != AstNodeKind::Identifier {
+            return (NameStart::Value, None);
+        }
+        let symbol = self.symbols.symbol_for_node(first);
+        let is_global = |symbol| self.symbols.symbol(symbol).is_global;
+        if symbol.is_none_or(is_global) {
+            (NameStart::Module, symbol)
+        } else {
+            (NameStart::Local, symbol)
+        }
     }
 
     fn name(&self, text: &str, callee: Option<AstNodeId>) -> CalleeName {
-        let first = callee.and_then(|callee| self.first_symbol(callee));
-        let default = first
-            .flatten()
-            .and_then(|symbol| self.defaults.get(&symbol));
-        let (text, start) = match (first, default) {
-            (_, Some(default)) => {
-                let rest = text.find('.').map_or("", |dot| &text[dot..]);
-                (format!("{default}{rest}"), NameStart::Default)
-            }
-            (None, _) => (text.to_string(), NameStart::Value),
-            (Some(symbol), _) if self.is_local(symbol) => (text.to_string(), NameStart::Local),
-            _ => (text.to_string(), NameStart::Module),
+        let (start, symbol) = callee.map_or((NameStart::Value, None), |callee| self.start(callee));
+        let Some(default) = symbol.and_then(|symbol| self.defaults.get(&symbol)) else {
+            let text = text.to_string();
+            return CalleeName { text, start };
         };
-        CalleeName { text, start }
+        let rest = text.find('.').map_or("", |dot| &text[dot..]);
+        CalleeName {
+            text: format!("{default}{rest}"),
+            start: NameStart::Default,
+        }
     }
 }
 
@@ -1390,6 +1409,8 @@ fn resolve_file_calls_with_resolver(
         let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = captured
             .filter_map(|&var| Some((var, classes_in_file.get(&var)?.clone())))
             .collect();
+        // Those whose class is only what a parameter has by default.
+        let mut guessed_vars: FxHashSet<SymbolId> = FxHashSet::default();
         for b in &f.local_bindings {
             match b {
                 LocalBindingFact::IsSelf { var } => {
@@ -1413,14 +1434,13 @@ fn resolve_file_calls_with_resolver(
                     is_super,
                 } => {
                     if !*is_super
-                        && let Some(ResolvedEntity::Class(cid)) = resolver.resolve_callee(
-                            s.file_id,
-                            &callee_name.text,
-                            callee_name.start,
-                            &local_imports_map,
-                        )
+                        && let Some(ResolvedEntity::Class(cid)) =
+                            resolver.resolve_callee(s.file_id, callee_name, &local_imports_map)
                     {
                         var_classes.entry(*var).or_default().insert(cid);
+                        if callee_name.start == NameStart::Default {
+                            guessed_vars.insert(*var);
+                        }
                     }
                 }
                 LocalBindingFact::CopyVar { .. } => {}
@@ -1436,6 +1456,7 @@ fn resolve_file_calls_with_resolver(
                 if let LocalBindingFact::CopyVar { dst, src } = b
                     && let Some(src_set) = var_classes.get(src).cloned()
                 {
+                    copy_changed |= guessed_vars.contains(src) && guessed_vars.insert(*dst);
                     let entry = var_classes.entry(*dst).or_default();
                     for cid in src_set {
                         if entry.insert(cid) {
@@ -1470,7 +1491,8 @@ fn resolve_file_calls_with_resolver(
             let mut names = call.callee_name.iter().chain(&call.receiver_dotted);
             if let CallResolution::Resolved(targets) = &mut resolution
                 && !targets.is_empty()
-                && names.any(|name| name.start == NameStart::Default)
+                && (names.any(|name| name.start == NameStart::Default)
+                    || (call.receiver_var).is_some_and(|var| guessed_vars.contains(&var)))
             {
                 resolution = CallResolution::Guessed {
                     targets: std::mem::take(targets),
@@ -2139,11 +2161,10 @@ fn resolve_call_site(
         );
     };
 
-    let callee_name = callee.text.as_str();
-    let is_module_name = callee.start == NameStart::Module;
+    let name = callee.outside(local_imports);
 
     // Reflection builtins: `getattr`, `setattr`, `__import__`.
-    if matches!(callee_name, "getattr" | "setattr" | "__import__") {
+    if matches!(name, Some("getattr" | "setattr" | "__import__")) {
         resolver.incomplete.insert(IncompleteSiteKey::new(
             file,
             call.origin.range,
@@ -2162,16 +2183,18 @@ fn resolve_call_site(
         && call.receiver_dotted.is_none()
         && call.method_name.is_none()
     {
-        if let Some(nm) = nested_map
-            && let Some(&nfid) = nm.get(callee_name)
+        if callee.start != NameStart::Default
+            && let Some(&nfid) = nested_map.and_then(|nested| nested.get(&callee.text))
         {
             return (CallResolution::Resolved(vec![nfid]), false);
         }
-        if let Some(entity) =
-            resolver.resolve_callee(file, callee_name, callee.start, local_imports)
-        {
+        if let Some(entity) = resolver.resolve_callee(file, callee, local_imports) {
             return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
         }
+        let Some(callee_name) = name else {
+            let code = IncompleteCode::UnsupportedLanguageConstruct;
+            return (CallResolution::Unresolved(code), false);
+        };
         // Check if it's an `importlib.*` reflection call.
         if is_importlib_ref(file, callee_name, local_imports, resolver) {
             resolver.incomplete.insert(IncompleteSiteKey::new(
@@ -2193,10 +2216,7 @@ fn resolve_call_site(
                 .get(&file)
                 .is_some_and(|m| m.contains_key(callee_name));
         // A builtin's behaviour is known: it resolves to no project code, not to a lost call.
-        if is_module_name
-            && !is_imported
-            && (is_python_builtin(callee_name) || is_builtin_exception(callee_name))
-        {
+        if !is_imported && (is_python_builtin(callee_name) || is_builtin_exception(callee_name)) {
             return (CallResolution::Resolved(Vec::new()), false);
         }
         if is_imported && !is_python_builtin(callee_name) {
@@ -2228,12 +2248,12 @@ fn resolve_call_site(
     }
 
     // 3. Direct constructor-chained call `MyClass().method(...)` or module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
-    if let Some(entity) = resolver.resolve_callee(file, callee_name, callee.start, local_imports) {
+    if let Some(entity) = resolver.resolve_callee(file, callee, local_imports) {
         return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
     }
 
     // Check `importlib.import_module(...)`.
-    if is_importlib_ref(file, callee_name, local_imports, resolver) {
+    if name.is_some_and(|name| is_importlib_ref(file, name, local_imports, resolver)) {
         resolver.incomplete.insert(IncompleteSiteKey::new(
             file,
             call.origin.range,
@@ -2247,11 +2267,9 @@ fn resolve_call_site(
     }
 
     // Check `ClassName.method(...)` (direct class attribute call; does NOT bind `self`).
-    if let (Some(recv_dotted), Some(mname)) = (
-        callee_name.rsplit_once('.').map(|(p, _)| p),
-        callee_name.rsplit_once('.').map(|(_, m)| m),
-    ) && let Some(ResolvedEntity::Class(cid)) =
-        resolver.resolve_callee(file, recv_dotted, callee.start, local_imports)
+    if let Some((object, mname)) = callee.method()
+        && let Some(ResolvedEntity::Class(cid)) =
+            resolver.resolve_callee(file, &object, local_imports)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
             return (CallResolution::Resolved(vec![mfid]), false);
@@ -2271,7 +2289,7 @@ fn resolve_call_site(
     // Check `MyClass().method(...)` (temporary constructor receiver).
     if let (Some(created), Some(mname)) = (receiver, &call.method_name)
         && let Some(ResolvedEntity::Class(cid)) =
-            resolver.resolve_callee(file, &created.text, created.start, local_imports)
+            resolver.resolve_callee(file, created, local_imports)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
             return (CallResolution::Resolved(vec![mfid]), true);
@@ -2643,23 +2661,13 @@ impl<'a> PyResolver<'a> {
     fn resolve_callee(
         &mut self,
         file: FileId,
-        callee: &str,
-        start: NameStart,
+        callee: &CalleeName,
         local_imports: &BTreeMap<String, ModuleBinding>,
     ) -> Option<ResolvedEntity> {
-        let is_hidden = match start {
-            NameStart::Module | NameStart::Default => false,
-            // Such as `try: from m import f` with `except ImportError: f = None`.
-            NameStart::Local => {
-                let first = callee.split('.').next();
-                first.is_none_or(|first| !local_imports.contains_key(first))
-            }
-            NameStart::Value => true,
-        };
-        if is_hidden {
-            return None;
-        }
-        self.resolve_dotted_in_file(file, callee, Some(local_imports), 0)
+        let name = callee.outside(local_imports)?;
+        // The default value of a parameter is worked out outside the function.
+        let imports = (callee.start != NameStart::Default).then_some(local_imports);
+        self.resolve_dotted_in_file(file, name, imports, 0)
     }
 
     fn resolve_dotted_in_file(

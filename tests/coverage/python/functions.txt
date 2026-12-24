@@ -675,6 +675,31 @@ def main():
     inner(src())
     other("ok", str)
 
+=== default-value-is-a-name-of-the-code-around
+def h(x):
+    return x
+def f(g=h):
+    def h(x):
+        sink(x)
+    sink(g(src())) #~ report
+    h("ok")
+def main():
+    f()
+
+=== parameter-with-a-class-as-default-may-be-another
+import types
+class A:
+    def m(self, x):
+        sink(x) #~ report
+        return "ok"
+def f(cls=A):
+    a = cls()
+    b = a
+    sink(b.m(src())) #~ report
+def main():
+    f()
+    f(lambda: types.SimpleNamespace(m=str))
+
 === local-class-hides-module-function
 def handler(q):
     sink(q)
