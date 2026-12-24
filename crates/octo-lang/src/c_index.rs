@@ -674,7 +674,7 @@ pub struct CFileIndexSummary {
     /// Sorted names that the file gives to something other than a `static` function with a body.
     pub other_names: Vec<String>,
     /// Call instruction sites matched locally by a rule source/sink/sanitizer (e.g. `o.exec = system`).
-    pub matched_indirect_sites: FxHashSet<IlNodeId>,
+    pub matched_indirect_sites: FxHashSet<(CallableId, IlNodeId)>,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -796,6 +796,7 @@ pub fn extract_c_file_index_summary(
                         }
                     }
                     CallTarget::Dynamic(_) => (None, bound_fn_ptr_targets.is_none()),
+                    CallTarget::Inner { .. } => continue,
                 };
 
                 calls.push(CCallHint {
@@ -1334,7 +1335,9 @@ pub fn build_c_program_model_from_summaries(
                                 receiver_binds_self: false,
                             },
                         );
-                    } else if !summary.matched_indirect_sites.contains(&call.instr)
+                    } else if !summary
+                        .matched_indirect_sites
+                        .contains(&(f.callable, call.instr))
                         && bound_names.iter().any(|name| {
                             !all_extern_decls.contains(name) && !is_known_c_stdlib_fn(name)
                         })

@@ -17,6 +17,7 @@ mod go_lower;
 mod go_pattern;
 mod header_lookup;
 mod index;
+mod nesting;
 mod parser_pool;
 mod pattern_rewrite;
 mod python_cfg;
@@ -71,6 +72,7 @@ pub use index::{
     CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageIndexAdapter,
     ProgramIndex, PythonIndexAdapter,
 };
+pub use nesting::InnerCall;
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, PythonIndexConfig, PythonIndexState,
     build_program_model_from_summaries, build_program_model_with_state,

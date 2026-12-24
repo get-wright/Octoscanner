@@ -1273,9 +1273,9 @@ fn unresolved_call_gaps_match_cold_scan_across_edits() {
             "helper gains a closure without touching specs",
             "h.py",
             "def helper(value):\n    def inner():\n        return value\n",
-            2,
+            1,
         ),
-        ("unrelated file", "u.py", "def u():\n    pass\n", 2),
+        ("unrelated file", "u.py", "def u():\n    pass\n", 1),
         (
             "helper forwards to a second file",
             "h.py",
@@ -2580,4 +2580,325 @@ fn a_file_included_through_a_macro_is_noticed_when_it_appears() {
         &rules_yaml,
         &["--report-lost-taint"],
     );
+}
+
+/// Edits of one file, each with the code and the number of findings it has together with the file
+/// that uses it.
+type Edits<'a> = &'a [(&'a str, &'a str, usize)];
+
+/// Applies `edits` to `file`, and compares the report after each with a cold scan.
+fn assert_edits_match_cold(language: &str, file: &str, user: (&str, &str), edits: Edits) {
+    let rules_yaml = GAP_RULES.replace("[python, c]", &format!("[{language}]"));
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut adapter = InMemoryWatchAdapter::from_files([(file, edits[0].1), user]);
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    // The last edit goes back to the first text.
+    for &(label, content, findings) in edits.iter().skip(1).chain(&edits[..1]) {
+        adapter.write(file, content);
+        let result = engine.poll_and_apply(&mut adapter);
+        let label = format!("{language}: {label}");
+        assert_matches_cold(
+            &label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
+    }
+}
+
+/// Captured variables tie an inner function to the one around it, so an edit to one of them
+/// changes what is found in the other, and in the files that call them.
+#[test]
+fn captured_variables_match_cold_scan_across_edits() {
+    let python: Edits = &[
+        ("capture", "def f(d):\n    run(lambda: sink(d))\n", 1),
+        (
+            "the inner function moves",
+            "\n\ndef f(d):\n    run(lambda: sink(d))\n",
+            1,
+        ),
+        (
+            "the outer variable is cleaned",
+            "def f(d):\n    d = ''\n    run(lambda: sink(d))\n",
+            0,
+        ),
+        (
+            "it is a parameter instead",
+            "def f(d):\n    run(lambda d: sink(d))\n",
+            0,
+        ),
+        ("no capture", "def f(d):\n    run(lambda: sink(1))\n", 0),
+        (
+            "the inner function loses the value",
+            "def f(d):\n    run(lambda: mystery(d))\n",
+            0,
+        ),
+        (
+            "an inner definition",
+            "def f(d):\n    def g():\n        sink(d)\n    g()\n",
+            1,
+        ),
+        (
+            "its variable is its own",
+            "def f(d):\n    def g():\n        d = ''\n        sink(d)\n    g()\n",
+            0,
+        ),
+        (
+            "it writes",
+            "def f(d):\n    x = ''\n    def g():\n        nonlocal x\n        x = d\n    g()\n    sink(x)\n",
+            1,
+        ),
+        (
+            "it writes to its own",
+            "def f(d):\n    x = ''\n    def g():\n        x = d\n    g()\n    sink(x)\n",
+            0,
+        ),
+        ("no inner function", "def f(d):\n    sink(d)\n", 1),
+        (
+            "a second one before it",
+            "def f(d):\n    run(lambda: 1)\n    run(lambda: sink(d))\n",
+            1,
+        ),
+    ];
+    let go: Edits = &[
+        (
+            "capture",
+            "package m\nfunc f(d string) {\n\trun(func() { sink(d) })\n}\n",
+            1,
+        ),
+        (
+            "the outer variable is cleaned",
+            "package m\nfunc f(d string) {\n\td = \"\"\n\trun(func() { sink(d) })\n}\n",
+            0,
+        ),
+        (
+            "the inner one hides it",
+            "package m\nfunc f(d string) {\n\trun(func() { d := \"\"; sink(d) })\n}\n",
+            0,
+        ),
+        (
+            "the outer one is hidden",
+            "package m\nfunc f(d string) {\n\t{\n\t\td := \"\"\n\t\trun(func() { sink(d) })\n\t}\n}\n",
+            0,
+        ),
+        (
+            "it loses the value",
+            "package m\nfunc f(d string) {\n\trun(func() { mystery(d) })\n}\n",
+            0,
+        ),
+        (
+            "it writes",
+            "package m\nfunc f(d string) {\n\tx := \"\"\n\tfunc() { x = d }()\n\tsink(x)\n}\n",
+            1,
+        ),
+        (
+            "no inner function",
+            "package m\nfunc f(d string) {\n\tsink(1)\n}\n",
+            0,
+        ),
+        (
+            "captured again",
+            "package m\nfunc f(d string) {\n\tg := func() { sink(d) }\n\tg()\n}\n",
+            1,
+        ),
+    ];
+    let cpp: Edits = &[
+        (
+            "capture",
+            "void f(const char *d) {\n\trun([&]{ sink(d); });\n}\n",
+            1,
+        ),
+        (
+            "cleaned before",
+            "void f(const char *d) {\n\td = \"\";\n\trun([&]{ sink(d); });\n}\n",
+            0,
+        ),
+        (
+            "tainted after a copy",
+            "void f(const char *d) {\n\tconst char *x = \"\";\n\trun([=]{ sink(x); });\n\tx = d;\n}\n",
+            0,
+        ),
+        (
+            "tainted after a reference",
+            "void f(const char *d) {\n\tconst char *x = \"\";\n\trun([&]{ sink(x); });\n\tx = d;\n}\n",
+            1,
+        ),
+        (
+            "a new variable",
+            "void f(const char *d) {\n\trun([d = \"\"]{ sink(d); });\n}\n",
+            0,
+        ),
+        (
+            "it loses the value",
+            "void f(const char *d) {\n\trun([=]{ mystery(d); });\n}\n",
+            0,
+        ),
+        ("no lambda", "void f(const char *d) {\n\tsink(d);\n}\n", 1),
+    ];
+    // Each language: the file with the inner function, a file that uses it, and the edits.
+    for (language, file, user, edits) in [
+        (
+            "python",
+            "inner.py",
+            ("user.py", "from inner import f\n\ndef k():\n    f(src())\n"),
+            python,
+        ),
+        (
+            "go",
+            "inner.go",
+            ("user.go", "package m\nfunc k() { f(src()) }\n"),
+            go,
+        ),
+        (
+            "cpp",
+            "inner.cpp",
+            (
+                "user.cpp",
+                "void f(const char *d);\nvoid k() { f(src()); }\n",
+            ),
+            cpp,
+        ),
+    ] {
+        assert_edits_match_cold(language, file, user, edits);
+    }
+}
+
+/// Functions kept in module variables, bodies of classes in functions, and C++ pointers that a
+/// lambda copies.
+#[test]
+fn functions_and_objects_with_two_names_match_cold_scan_across_edits() {
+    let lambdas: Edits = &[
+        ("returns taint", "g = lambda: src()\n", 1),
+        ("returns none", "g = lambda: 1\n", 0),
+        ("moves", "\n\ng = lambda: src()\n", 1),
+        ("has another name", "h = lambda: src()\n", 0),
+        ("is an alias", "h = lambda: src()\ng = h\n", 1),
+        ("may be something else", "g = lambda: 1\ng = src()\n", 0),
+        ("is a function", "def g():\n    return src()\n", 1),
+        ("loses the value", "g = lambda: mystery(src())\n", 1),
+    ];
+    for user in ["from m import g\nsink(g())\n", "import m\nsink(m.g())\n"] {
+        assert_edits_match_cold("python", "m.py", ("user.py", user), lambdas);
+    }
+    let own_file: Edits = &[
+        (
+            "returns its argument",
+            "g = lambda x: x\ndef f(d):\n    sink(g(d))\n",
+            1,
+        ),
+        (
+            "returns another",
+            "g = lambda x: 1\ndef f(d):\n    sink(g(d))\n",
+            0,
+        ),
+        (
+            "is hidden",
+            "g = lambda x: x\ndef f(d):\n    g = lambda x: 1\n    sink(g(d))\n",
+            0,
+        ),
+        (
+            "has the sink",
+            "g = lambda x: sink(x)\ndef f(d):\n    g(d)\n",
+            1,
+        ),
+    ];
+    let classes: Edits = &[
+        (
+            "uses the variable",
+            "def f(d):\n    class A:\n        sink(d)\n",
+            1,
+        ),
+        (
+            "has its own",
+            "def f(d):\n    class A:\n        d = ''\n        sink(d)\n",
+            0,
+        ),
+        (
+            "in a method",
+            "def f(d):\n    class A:\n        def m(self):\n            sink(d)\n    run(A())\n",
+            1,
+        ),
+        (
+            "a field is not seen",
+            "def f(d):\n    class A:\n        d = ''\n        def m(self):\n            sink(d)\n    run(A())\n",
+            1,
+        ),
+        ("no use", "def f(d):\n    class A:\n        sink(1)\n", 0),
+    ];
+    let user = ("user.py", "from inner import f\n\ndef k():\n    f(src())\n");
+    for edits in [own_file, classes] {
+        assert_edits_match_cold("python", "inner.py", user, edits);
+    }
+    let pointers: Edits = &[
+        (
+            "written inside",
+            "struct T;\nvoid f(T *t, const char *d) {\n\trun([t, d]{ t->v = d; });\n\tsink(t->v);\n}\n",
+            1,
+        ),
+        (
+            "written outside",
+            "struct T;\nvoid f(T *t, const char *d) {\n\trun([t]{ sink(t->v); });\n\tt->v = d;\n}\n",
+            1,
+        ),
+        (
+            "a copy of the object",
+            "struct T;\nvoid f(T *t, const char *d) {\n\trun([c = *t]{ sink(c.v); });\n\tt->v = d;\n}\n",
+            0,
+        ),
+        (
+            "of unknown type",
+            "struct T;\nvoid f(X t, const char *d) {\n\trun([t]{ sink(t->v); });\n\tt->v = d;\n}\n",
+            0,
+        ),
+        (
+            "written by a call",
+            "struct T;\nvoid f(X t, const char *d) {\n\trun([t, d]{ strcpy(t, d); });\n\tsink(t);\n}\n",
+            1,
+        ),
+        (
+            "the pointer moves",
+            "struct T;\nvoid f(T *t, const char *d) {\n\trun([t]{ sink(t->v); });\n\tt = other(d);\n}\n",
+            0,
+        ),
+        (
+            "in a loop",
+            "struct T;\nvoid f(X l, const char *d) {\n\tfor (auto &t : l) { t = d; break; }\n\tsink(l[0]);\n}\n",
+            1,
+        ),
+    ];
+    let user = (
+        "user.cpp",
+        "struct T;\nvoid f(T *t, const char *d);\nvoid k() { f(get(), src()); }\n",
+    );
+    assert_edits_match_cold("cpp", "inner.cpp", user, pointers);
+}
+
+/// A function of the package hides a builtin, also when it is written later in another file.
+#[test]
+fn a_go_function_that_hides_a_builtin_matches_cold_scan() {
+    let edits: Edits = &[
+        ("the builtin", "package m\n", 1),
+        ("a function", "package m\nfunc copy(b, s string) {}\n", 0),
+        (
+            "a method",
+            "package m\nfunc (t T) copy(b, s string) {}\n",
+            1,
+        ),
+        (
+            "one that writes",
+            "package m\nfunc copy(b *string, s string) { *b = s }\n",
+            1,
+        ),
+    ];
+    let user = (
+        "user.go",
+        "package m\nfunc k() {\n\tvar b string\n\tcopy(b, src())\n\tsink(b)\n}\n",
+    );
+    assert_edits_match_cold("go", "copy.go", user, edits);
 }

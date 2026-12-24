@@ -6,10 +6,11 @@
 
 use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::is_fn_proto;
+use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallTarget, ContainerKind, FileSymbols,
-    FunctionCfg, IlInstrKind, LanguageId, Lval, NormalizedAst, Rval, RvalKind, SymbolId,
-    Terminator, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
+    IlInstrKind, IncompleteCode, LanguageId, Lval, NormalizedAst, Rval, RvalKind, SymbolId,
+    VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,14 +29,18 @@ pub(crate) fn written_through(
     }
 }
 
-/// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::captured`], [`FunctionCfg::whole_args`] and,
-/// for every chain read by `cfgs`, [`FunctionCfg::chain_bases`].
+/// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::nesting`], [`FunctionCfg::unfollowed`],
+/// [`FunctionCfg::whole_args`] and, for every chain read by `cfgs`,
+/// [`FunctionCfg::chain_bases`]. Adds to the instructions what calls leave behind
+/// ([`add_left_behind`]).
 pub(crate) fn record_cfg_facts(
     cfgs: &mut [FunctionCfg],
     ast: &NormalizedAst,
     symbols: &FileSymbols,
 ) {
-    record_captures(cfgs);
+    let left_behind = link_inner_functions(cfgs, ast, symbols);
+    add_left_behind(cfgs, &left_behind);
+    record_unfollowed(cfgs);
     for cfg in cfgs {
         cfg.param_spans = cfg
             .params
@@ -44,7 +49,7 @@ pub(crate) fn record_cfg_facts(
             .collect();
         cfg.whole_args = whole_args(cfg, ast, symbols);
         let mut reads: Vec<AstNodeId> = Vec::new();
-        for_each_read(cfg, |rv, _| reads.extend(rv.origin_ast));
+        cfg.for_each_read(|rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {
             while let Some(base) = chain_base(ast, node) {
                 if cfg
@@ -142,7 +147,7 @@ fn whole_args(
         }
     }
     let span = ast.node(root).span;
-    for_each_read(cfg, |rv, lval| {
+    cfg.for_each_read(|rv, lval| {
         let (VarBase::Local(var), Some(arg)) = (lval.base, rv.origin_ast) else {
             return;
         };
@@ -168,7 +173,7 @@ fn whole_args(
 }
 
 /// `id` and everything below it.
-fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
+pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     let mut found = vec![id];
     let mut next = 0;
     while let Some(&id) = found.get(next) {
@@ -178,9 +183,34 @@ fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     found
 }
 
+/// The value of every name in the statement `id`, which is not followed. They stand for the
+/// statement as a whole, so a sink or a sanitizer in it does not apply to them.
+pub(crate) fn names_in(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+    mut lower: impl FnMut(AstNodeId) -> Rval,
+) -> Vec<Rval> {
+    let names = subtree(ast, id).into_iter();
+    let names = names.filter(|&id| ast.node(id).kind == AstNodeKind::Identifier);
+    let values = names.map(|name| Rval::new(None, ast.origin_span(id), lower(name).kind));
+    values.collect()
+}
+
+/// An instruction that says that no flow is followed from `index`, which an element of something is
+/// read or written with. Only a function that [returns what is not
+/// followed](octo_core::Nesting::returns_unfollowed) needs it.
+pub(crate) fn unfollowed_index(returns_unfollowed: bool, index: Rval) -> Option<IlInstrKind> {
+    let is_known = matches!(index.kind, RvalKind::Literal);
+    (returns_unfollowed && !is_known).then(|| IlInstrKind::Opaque {
+        code: IncompleteCode::UnsupportedLanguageConstruct,
+        inputs: vec![index],
+        dst: None,
+    })
+}
+
 /// The variable that `p` or the declarator `*p` names. An array is not returned, as it is never
 /// assigned and cannot be moved.
-fn declared_name(ast: &NormalizedAst, mut target: AstNodeId) -> Option<&str> {
+pub(crate) fn declared_name(ast: &NormalizedAst, mut target: AstNodeId) -> Option<&str> {
     use ContainerKind::{DeclParen, DeclPointer};
     while matches!(
         ast.node(target).detail,
@@ -206,9 +236,10 @@ fn is_new_value(ast: &NormalizedAst, value: AstNodeId) -> bool {
     }
 }
 
-/// Fills [`FunctionCfg::captured`]: a variable read by a callable that never defines it belongs
-/// to whichever other callable does, and taint does not follow it across.
-fn record_captures(cfgs: &mut [FunctionCfg]) {
+/// Fills [`FunctionCfg::unfollowed`]: a variable read by a callable that never defines it belongs
+/// to whichever other callable does, and taint does not follow it across unless it is one of
+/// [`Nesting::captures`](octo_core::Nesting::captures).
+fn record_unfollowed(cfgs: &mut [FunctionCfg]) {
     if cfgs.len() < 2 {
         return;
     }
@@ -219,18 +250,22 @@ fn record_captures(cfgs: &mut [FunctionCfg]) {
             owners.entry(var).or_default().push(idx);
         }
     }
-    let mut captured: Vec<(usize, VarBase, ByteSpan)> = Vec::new();
+    let mut unfollowed: Vec<(usize, VarBase, ByteSpan)> = Vec::new();
     for (reader, cfg) in cfgs.iter().enumerate() {
-        for_each_read(cfg, |rv, lval| {
-            if !defined[reader].contains(&lval.base) {
+        let captures = &cfg.nesting.captures;
+        cfg.for_each_read(|rv, lval| {
+            let is_followed = captures
+                .iter()
+                .any(|var| VarBase::Local(var.symbol) == lval.base);
+            if !is_followed && !defined[reader].contains(&lval.base) {
                 for &owner in owners.get(&lval.base).into_iter().flatten() {
-                    captured.push((owner, lval.base, rv.origin.range));
+                    unfollowed.push((owner, lval.base, rv.origin.range));
                 }
             }
         });
     }
-    for (owner, var, span) in captured {
-        cfgs[owner].captured.entry(var).or_insert(span);
+    for (owner, var, span) in unfollowed {
+        cfgs[owner].unfollowed.entry(var).or_insert(span);
     }
 }
 
@@ -238,12 +273,7 @@ fn record_captures(cfgs: &mut [FunctionCfg]) {
 fn definitions(cfg: &FunctionCfg) -> BTreeSet<VarBase> {
     let mut out: BTreeSet<VarBase> = cfg.params.iter().map(|&p| VarBase::Local(p)).collect();
     for instr in cfg.blocks.iter().flat_map(|bb| &bb.instrs) {
-        let dst = match &instr.kind {
-            IlInstrKind::Assign { dst, .. } => Some(dst),
-            IlInstrKind::Call(call) => call.dst.as_ref(),
-            IlInstrKind::Opaque { dst, .. } => dst.as_ref(),
-        };
-        if let Some(dst) = dst
+        if let Some(dst) = instr.dst()
             && dst.offsets.is_empty()
             && !matches!(dst.base, VarBase::Temp(_))
         {
@@ -251,49 +281,6 @@ fn definitions(cfg: &FunctionCfg) -> BTreeSet<VarBase> {
         }
     }
     out
-}
-
-/// Calls `visit` with every variable read in `cfg`.
-fn for_each_read(cfg: &FunctionCfg, mut visit: impl FnMut(&Rval, &Lval)) {
-    fn walk(rv: &Rval, visit: &mut impl FnMut(&Rval, &Lval)) {
-        match &rv.kind {
-            RvalKind::Var(lval) => visit(rv, lval),
-            RvalKind::Literal => {}
-            RvalKind::Unary(inner) => walk(inner, visit),
-            RvalKind::Binary(l, r) => {
-                walk(l, visit);
-                walk(r, visit);
-            }
-            RvalKind::Container(items) | RvalKind::Format(items) => {
-                items.iter().for_each(|item| walk(item, visit));
-            }
-        }
-    }
-    for bb in &cfg.blocks {
-        for instr in &bb.instrs {
-            match &instr.kind {
-                IlInstrKind::Assign { src, .. } => walk(src, &mut visit),
-                IlInstrKind::Call(call) => {
-                    if let CallTarget::Dynamic(rv) = &call.callee {
-                        walk(rv, &mut visit);
-                    }
-                    let kwargs = call.kwargs.iter().map(|(_, v)| v);
-                    for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
-                        walk(rv, &mut visit);
-                    }
-                }
-                IlInstrKind::Opaque { inputs, .. } => {
-                    inputs.iter().for_each(|rv| walk(rv, &mut visit));
-                }
-            }
-        }
-        match &bb.terminator {
-            Terminator::Branch { cond: rv, .. }
-            | Terminator::Return(Some(rv))
-            | Terminator::Throw(Some(rv)) => walk(rv, &mut visit),
-            _ => {}
-        }
-    }
 }
 
 /// The expression `node` reads through, when `node` is a field, subscript or dereference.
