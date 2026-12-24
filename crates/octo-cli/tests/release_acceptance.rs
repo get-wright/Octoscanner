@@ -1298,6 +1298,62 @@ rules:
     assert_eq!(code_strict, 3);
 }
 
+/// The condition of a loop or an `if` counts also while its body is only `;`.
+#[test]
+fn empty_bodies_are_the_same_in_watch_and_in_a_cold_scan() {
+    let rules = r#"
+rules:
+  - id: empty-body
+    languages: [c, cpp]
+    severity: ERROR
+    message: m
+    mode: taint
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#;
+    let sources = [RuleSource {
+        file: "rules.yaml",
+        content: rules,
+    }];
+    let dir = TempDir::new("empty_body_watch_eq");
+    let define = |statement: &str| {
+        let get = format!("char *get(char *s) {{ char *v = 0; {statement} return v; }}\n");
+        dir.write("get.c", &get);
+        dir.write("get.cc", &get.replace("get(", "getcc("));
+    };
+    let caller = "char *get(char *s);\nvoid run(void) { system(get(getenv(\"A\"))); }\n";
+    dir.write("run.c", caller);
+    dir.write("run.cc", &caller.replace("get(", "getcc("));
+    define("return s;");
+    let disk = DiskSource::new(dir.path());
+    let mut engine = WorkspaceEngine::initialize(EngineConfig::default(), &sources, &disk).unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 2);
+    for (statement, findings) in [
+        ("while (!(v = s)) ;", 2),
+        ("while (!(v = \"x\")) ;", 0),
+        ("for (v = s; !v; ) ;", 2),
+        ("do ; while (!(v = s));", 2),
+        ("if (*s) ; else v = s;", 2),
+        ("if (*s) ; else ;", 0),
+        ("if ((v = s)) ;", 2),
+    ] {
+        define(statement);
+        let events = ["get.c", "get.cc"].map(|file| WatchEvent::Modified(file.to_string()));
+        let result = engine.apply_events(&events, &disk);
+        assert_eq!(result.report.findings.len(), findings, "{statement}");
+        assert_disk_eq_cold(
+            statement,
+            &result.report,
+            result.exit_code,
+            dir.path(),
+            rules,
+            &[],
+        );
+    }
+}
+
 // =============================================================================
 // 4. Regression tests: floating FileId stability, ShadowWorkspaceDir, Overflow,
 //    and end-to-end `octoscanner watch` CLI parity for Go, C, and C++
