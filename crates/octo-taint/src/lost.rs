@@ -8,7 +8,10 @@
 //! All results are precision-tier gaps: they never change a finding or the default exit code.
 
 use crate::bind::BoundTaintSpecs;
-use crate::call::{Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver};
+use crate::call::{
+    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, exposed_places, filled_receiver,
+    is_modeled,
+};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
@@ -980,6 +983,18 @@ impl Function<'_> {
                         for buffer in filled.into_iter().flatten() {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
                             self.fill(instr, &buffer, rest, env);
+                        }
+                        if unresolved.is_some() && !is_modeled(model, call) {
+                            for (number, place) in exposed_places(self.cfg, instr.id, call) {
+                                let others = args.iter().enumerate();
+                                let others = others.filter(|(idx, _)| *idx != number);
+                                let given =
+                                    others.fold(receiver.unwrap_or(0), |acc, (_, o)| acc | o);
+                                if given != 0 {
+                                    let held = env.value(place.base);
+                                    self.assign(instr, &place, held | given, env);
+                                }
+                            }
                         }
                         if model.is_some_and(|m| !m.return_propagates) {
                             result

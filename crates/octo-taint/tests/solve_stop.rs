@@ -124,6 +124,7 @@ impl Functions {
                 chain_bases: Default::default(),
                 changed_since_base: Default::default(),
                 second_names: Default::default(),
+                address_args: Default::default(),
                 whole_args: Default::default(),
                 written_through: Default::default(),
             });

@@ -57,7 +57,7 @@ func f() {
 	sink(fmt.Sprintf("%+v", point{1, 2}))
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "name=%s", text)
-	sink(out.String()) //~ report, gap #18
+	sink(out.String()) //~ report
 	sink(fmt.Errorf("bad: %w", fmt.Errorf("name %s", text)).Error()) //~ report
 }
 
@@ -180,7 +180,7 @@ import (
 func f() {
 	var out bytes.Buffer
 	io.Copy(&out, strings.NewReader(src()))
-	sink(out.String()) //~ report, gap #18
+	sink(out.String()) //~ report
 	reader := bufio.NewReader(strings.NewReader(src() + "\n"))
 	line, _ := reader.ReadString('\n')
 	sink(line) //~ report
@@ -208,7 +208,7 @@ func f() {
 	if err := json.NewDecoder(input).Decode(&values); err != nil {
 		return
 	}
-	sink(values["name"].(string)) //~ report, gap #18
+	sink(values["name"].(string)) //~ report
 	var out bytes.Buffer
 	json.NewEncoder(&out).Encode(map[string]string{"name": src()})
 	sink(out.String()) //~ report, gap #18
@@ -235,7 +235,7 @@ func render(name string) string {
 }
 
 func f() {
-	sink(render(src())) //~ report, gap #18
+	sink(render(src())) //~ report
 	sink(render("ok"))
 }
 

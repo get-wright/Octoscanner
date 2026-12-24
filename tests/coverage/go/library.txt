@@ -10,7 +10,7 @@ type T struct{ V string }
 func f() {
 	var v T
 	json.Unmarshal([]byte(`{"V": "`+src()+`"}`), &v)
-	sink(v.V) //~ report, gap #18
+	sink(v.V) //~ report
 }
 
 === json-marshal
@@ -25,6 +25,155 @@ func f() {
 	sink(b) //~ report
 }
 
+=== address-given-to-unknown-code
+package m
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+type config struct {
+	Name  string
+	Inner struct{ Name string }
+}
+
+func text(name string) string { return `{"Name": "` + name + `", "Inner": {"Name": "` + name + `"}}` }
+
+func load() (*config, error) {
+	var c config
+	err := json.Unmarshal([]byte(text(src())), &c)
+	return &c, err
+}
+
+func loadValue(name string) (config, error) {
+	var c config
+	if err := json.Unmarshal([]byte(text(name)), &c); err != nil {
+		return config{}, err
+	}
+	return c, nil
+}
+
+func returned() {
+	c, _ := load()
+	sink(c.Name) //~ report
+	value, _ := loadValue(src())
+	sink(value.Name) //~ report
+	other, _ := loadValue("ok")
+	sink(other.Name)
+}
+
+func decoded() {
+	var c, other config
+	reader := strings.NewReader(text(src()))
+	json.NewDecoder(reader).Decode(&c)
+	sink(c.Name) //~ report
+	sink(other.Name)
+}
+
+func partOnly() {
+	var c config
+	json.Unmarshal([]byte(`"`+src()+`"`), &c.Name)
+	sink(c.Name) //~ report
+	sink(c.Inner.Name)
+}
+
+func throughPointer() {
+	var c, other config
+	p := &c
+	json.Unmarshal([]byte(text(src())), p)
+	sink(p.Name) //~ report
+	sink(c.Name) //~ report
+	sink(other.Name)
+}
+
+func ofParameter(c config) {
+	json.Unmarshal([]byte(text(src())), &c)
+	sink(c.Name) //~ report
+}
+
+func inLiteral() {
+	var c, other config
+	func() { json.Unmarshal([]byte(text(src())), &c) }()
+	sink(c.Name) //~ report
+	func() { json.Unmarshal([]byte(`"`+src()+`"`), &other.Name) }()
+	sink(other.Name) //~ report
+	sink(other.Inner.Name)
+}
+
+=== address-given-to-followed-code
+package m
+
+func ignore(from string, to *string) { _ = from }
+
+func fill(from string, to *string) { *to = from }
+
+func f() {
+	x, y := "ok", "ok"
+	ignore(src(), &x)
+	fill(src(), &y)
+	sink(x)
+	sink(y) //~ report
+}
+
+type item struct{}
+
+func (item) ignore(from string, to *string) { _ = from }
+
+func method() {
+	x := "ok"
+	for _, i := range []item{{}} {
+		i.ignore(src(), &x)
+	}
+	sink(x) //~ clean, gap no-issue: methods of the elements of a list are not followed
+}
+
+=== address-from-elsewhere-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type options struct{ Name string }
+
+type server struct {
+	own    options
+	shared *options
+}
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func (s *server) load(name string) {
+	json.Unmarshal(text(name), &s.own)
+	json.Unmarshal(text(name), s.shared)
+}
+
+func fill(name string, into *options) { json.Unmarshal(text(name), into) }
+
+func f() {
+	s := &server{shared: &options{}}
+	s.load(src())
+	sink(s.own.Name) //~ report, gap no-issue: unknown code fills a part of a parameter
+	sink(s.shared.Name) //~ report, gap no-issue: unknown code fills a part of a parameter
+	var o options
+	fill(src(), &o)
+	sink(o.Name) //~ report, gap no-issue: unknown code fills what a parameter points to
+	created := &options{}
+	json.Unmarshal(text(src()), created)
+	sink(created.Name) //~ report, gap no-issue: unknown code fills an object without a variable
+}
+
+func either(isFirst bool) {
+	var x, y options
+	into := &x
+	if isFirst {
+		into = &y
+	}
+	json.Unmarshal(text(src()), into)
+	sink(x.Name) //~ report, gap no-issue: unknown code fills one of several variables
+	sink(y.Name) //~ report, gap no-issue: unknown code fills one of several variables
+}
+
+
 === sscanf
 package m
 
@@ -33,7 +182,7 @@ import "fmt"
 func f() {
 	var s string
 	fmt.Sscanf(src(), "%s", &s)
-	sink(s) //~ report, gap #18
+	sink(s) //~ report
 }
 
 === read-into-buffer
@@ -179,6 +328,6 @@ func f() {
 	err := g()
 	var e *E
 	if errors.As(err, &e) {
-		sink(e.m) //~ report, gap #18
+		sink(e.m) //~ report
 	}
 }

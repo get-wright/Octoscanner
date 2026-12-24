@@ -215,6 +215,39 @@ impl LibraryCalls<'_> {
     }
 }
 
+/// The places that `call`, the instruction `instr` of `cfg`, may fill if it cannot be followed,
+/// because it passes their address, each with the number of the argument. A part of a parameter is
+/// left out: it mostly belongs to the caller, and the summary of each function on the way would grow.
+pub(crate) fn exposed_places(
+    cfg: &FunctionCfg,
+    instr: IlNodeId,
+    call: &CallInstr,
+) -> Vec<(usize, Lval)> {
+    let is_address = |arg: &Rval| {
+        let node = arg.origin_ast;
+        node.is_some_and(|node| cfg.address_args.contains(&node))
+    };
+    let is_own = |place: &Lval| match place.base {
+        VarBase::Temp(_) => false,
+        VarBase::Local(var) => place.offsets.is_empty() || !cfg.params.contains(&var),
+        _ => true,
+    };
+    let args = call.args.iter().enumerate();
+    let args = args.filter(|(_, arg)| is_address(arg));
+    let places = args.filter_map(|(number, arg)| Some((number, passed_lval(arg)?)));
+    let names = cfg.second_names.get(&instr);
+    let places = places.flat_map(|(number, place)| {
+        with_second_names(place, names).map(move |place| (number, place))
+    });
+    places.filter(|(_, place)| is_own(place)).collect()
+}
+
+/// Whether `model` says what `call` does. A method that is called without a receiver is another
+/// function.
+pub(crate) fn is_modeled(model: Option<LibraryCallModel>, call: &CallInstr) -> bool {
+    model.is_some_and(|model| !model.mutates_receiver || filled_receiver(model, call).is_some())
+}
+
 /// The variable a passed value names, directly or behind `&`.
 pub(crate) fn passed_lval(rv: &Rval) -> Option<Lval> {
     match &rv.kind {

@@ -342,6 +342,9 @@ pub struct FunctionCfg {
     /// For a call, the other names of the places that it may write to, such as a pointer to `x` for
     /// `x`: what the call writes to a variable, it also writes to these.
     pub second_names: FxHashMap<IlNodeId, SecondNames>,
+    /// Call arguments of Go written as an address, `&x`, or as a pointer that is known to point to a
+    /// variable. A call that cannot be followed may write there.
+    pub address_args: FxHashSet<AstNodeId>,
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
@@ -644,6 +647,7 @@ impl FileCfgs {
                 ));
             bytes = bytes.saturating_add(
                 (cfg.whole_args.capacity())
+                    .saturating_add(cfg.address_args.capacity())
                     .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
