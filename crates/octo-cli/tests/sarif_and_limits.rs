@@ -839,3 +839,44 @@ fn every_cpp_file_ending_of_gcc_is_scanned() {
         assert_eq!(code, Some(1), "{file}: {stdout} {stderr}");
     }
 }
+
+/// Whether an input is wrong must not depend on how long the search for files takes.
+#[test]
+fn a_wrong_input_is_an_error_even_if_the_time_is_up() {
+    let dir = TempDir::new("wrong_input_no_time");
+    for i in 0..300 {
+        dir.write(&format!("p/d{i}/a.py"), "x = 1\n");
+    }
+    dir.write("notes.txt", "x\n");
+    let short = ["--timeout", "0.000001"];
+    let (code, _, stderr) = run_in(&dir, "scan", &[&["p"][..], &short].concat());
+    assert_eq!(code, Some(3), "{stderr}");
+    for wrong in [
+        &["p", "--python-root", "no/such"][..],
+        &["p", "-I", "no/such"],
+        &["p", "notes.txt"],
+        &["p", "no/such"],
+    ] {
+        let (code, _, stderr) = run_in(&dir, "scan", &[wrong, &short].concat());
+        assert_eq!(code, Some(2), "{wrong:?}: {stderr}");
+    }
+}
+
+#[test]
+fn a_file_does_not_hide_an_include_folder() {
+    let dir = TempDir::new("file_named_inc");
+    dir.write("inc", "a file\n");
+    dir.write("p/inc/h.h", "#define RUN(x) sink(x)\n");
+    dir.write("p/a.c", "#include <h.h>\nvoid f(void) { RUN(src()); }\n");
+    let rule = "rules:\n  - id: r\n    languages: [c]\n    message: m\n    severity: ERROR\n    mode: taint\n    pattern-sources: [{pattern: src()}]\n    pattern-sinks: [{pattern: sink(...)}]\n";
+    let rule = dir.write("taint.yaml", rule);
+    let output = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["scan", "-I", "inc", "--rules"])
+        .arg(&rule)
+        .arg("p")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+}
