@@ -1398,9 +1398,16 @@ impl<'c> Preprocessor<'c> {
             let path = file.dir.join(&file.name);
             fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(&file.name))
         };
+        let builds = &self.config.forced_includes;
+        // A header that borrows options needs no code that only some of the others include: it is
+        // analyzed with those.
+        let has_code = |file: &ForcedInclude| {
+            let is_shared = || builds.iter().all(|list| list.contains(file));
+            !file.only_macros && (!self.config.is_borrowed || is_shared())
+        };
         let mut seen: FxHashSet<Vec<PathBuf>> = FxHashSet::default();
-        let mut lists: Vec<Vec<&ForcedInclude>> = (self.config.forced_includes.iter())
-            .map(|list| list.iter().filter(|file| file.only_macros == only_macros))
+        let mut lists: Vec<Vec<&ForcedInclude>> = (builds.iter())
+            .map(|list| list.iter().filter(|file| has_code(file) != only_macros))
             .map(Iterator::collect)
             .collect();
         lists.retain(|list| seen.insert(list.iter().map(real_path).collect()));

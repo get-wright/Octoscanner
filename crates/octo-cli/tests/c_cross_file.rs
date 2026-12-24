@@ -1811,7 +1811,7 @@ fn a_header_that_no_build_finds_is_missing_in_each() {
     assert_eq!(found, ["two/conf.h:3"]);
 }
 
-/// Each target has its own precompiled header, and all of them the same big one in it.
+/// Each build has its own precompiled header, and all of them the same big one in it.
 #[test]
 fn big_headers_of_many_builds_leave_room_for_the_code() {
     let prototypes: String = (0..3000)
@@ -1820,21 +1820,15 @@ fn big_headers_of_many_builds_leave_room_for_the_code() {
         })
         .collect();
     let big = format!("#ifndef BIG\n#define BIG\n{prototypes}#endif\n");
-    let targets = ["one", "two", "three", "four"];
-    let names = targets.map(|t| (format!("{t}/a.c"), format!("{t}/pch.h")));
-    let pch = targets.map(|t| format!("#define NAME \"{t}\"\n#include \"../big.h\"\n"));
-    let header = "static int h(void) { return system(getenv(\"X\")); }\n";
-    let mut files = vec![("inc/h.h", header), ("big.h", &big)];
-    let mut options = Vec::new();
-    for ((_, own), text) in names.iter().zip(&pch) {
-        files.push((&own[..], &text[..]));
-        options.push(["-include", own]);
-    }
-    let entries: Vec<(&str, &[&str])> = (names.iter().zip(&options))
-        .map(|((source, _), options)| (&source[..], &options[..]))
-        .collect();
+    let own = "#define RUN(x) system(x)\n#include \"../big.h\"\n";
+    let code = "static int f(void) { return RUN(getenv(\"X\")); }\n";
+    let names = ["one", "two", "three", "four"].map(|name| format!("{name}/pch.h"));
+    let options = names.each_ref().map(|name| ["-include", name]);
+    let mut files = vec![("a.c", code), ("inc/h.h", code), ("big.h", &big)];
+    files.extend(names.iter().map(|name| (&name[..], own)));
+    let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
     let (found, gaps) = scan_with_entries(&files, &entries);
-    assert_eq!(found, ["inc/h.h:1"]);
+    assert_eq!(found, ["a.c:1", "inc/h.h:1"]);
     assert!(gaps.contains(&"PREPROC_BUDGET_EXCEEDED".to_string()));
 }
 
