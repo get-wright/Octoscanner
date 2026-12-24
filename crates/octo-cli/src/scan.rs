@@ -570,7 +570,7 @@ pub(crate) fn bind_tu_taint_specs(
     ast: &NormalizedAst,
     raw_taint_specs: &[RawSpecMatch],
     indirect_sink_hints: &[IndirectSinkHint],
-    matched_indirect_sites: &mut FxHashSet<IlNodeId>,
+    matched_indirect_sites: &mut FxHashSet<(CallableId, IlNodeId)>,
 ) -> (
     BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
     BTreeSet<RuleId>,
@@ -589,13 +589,13 @@ pub(crate) fn bind_tu_taint_specs(
                 bind_taint_specs_resolved(cfg, ast, raw_taint_specs, rid, indirect_sink_hints);
             if !bound.is_empty() {
                 for &site in bound.sinks.keys() {
-                    matched_indirect_sites.insert(site);
+                    matched_indirect_sites.insert((cfg.callable, site));
                 }
                 for &site in bound.sources.keys() {
-                    matched_indirect_sites.insert(site);
+                    matched_indirect_sites.insert((cfg.callable, site));
                 }
                 for &site in &bound.sanitizers {
-                    matched_indirect_sites.insert(site);
+                    matched_indirect_sites.insert((cfg.callable, site));
                 }
                 bound_specs.insert((cfg.callable, rid), bound);
             }

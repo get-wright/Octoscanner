@@ -115,7 +115,7 @@ pub struct CppFileIndexSummary {
     /// in it.
     pub other_names: Vec<String>,
     /// Call instruction sites already matched locally by a rule source/sink/sanitizer.
-    pub matched_indirect_sites: FxHashSet<IlNodeId>,
+    pub matched_indirect_sites: FxHashSet<(CallableId, IlNodeId)>,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -929,7 +929,10 @@ pub fn build_cpp_program_model_from_summaries(
                 let Some(ref raw_callee) = call.callee_name else {
                     // Dynamic / indirect call (function pointer, member pointer, callable expr):
                     // never silently skip (ADR 0002).
-                    if !summary.matched_indirect_sites.contains(&call.instr) {
+                    if !summary
+                        .matched_indirect_sites
+                        .contains(&(f.callable, call.instr))
+                    {
                         incomplete_set.insert(IncompleteSiteKey::new(
                             call.origin.file,
                             call.origin.range,
@@ -1119,7 +1122,10 @@ pub fn build_cpp_program_model_from_summaries(
                     let method_short = short_cpp_name(callee_clean).to_string();
                     let Some(ref recv_ty) = call.receiver_type else {
                         // Method call on an unknown receiver type: never silently skip (ADR 0002).
-                        if !summary.matched_indirect_sites.contains(&call.instr) {
+                        if !summary
+                            .matched_indirect_sites
+                            .contains(&(f.callable, call.instr))
+                        {
                             incomplete_set.insert(IncompleteSiteKey::new(
                                 call.origin.file,
                                 call.origin.range,

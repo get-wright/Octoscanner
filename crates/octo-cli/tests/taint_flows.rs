@@ -3411,3 +3411,17 @@ fn cpp_shift_statements_move_taint_through_streams() {
         assert_reached("cpp", "a.cc", &format!("void f() {{\n{body}\n}}\n"));
     }
 }
+
+#[test]
+fn an_unknown_call_is_reported_whatever_other_functions_call() {
+    // Both calls are the first of their function.
+    let code = "void a(void) { src(); }\nvoid b(char *(*g)(void)) { g(); }\n";
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cc")] {
+        let out = scan(
+            &taint_rule(language, &["src()"], &[], false),
+            &[(file, code)],
+            &[],
+        );
+        assert_eq!(out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION"), 1, "{file}");
+    }
+}
