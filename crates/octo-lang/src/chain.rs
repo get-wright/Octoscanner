@@ -183,6 +183,12 @@ pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     found
 }
 
+/// The names in the statement `id`.
+pub(crate) fn names_in(ast: &NormalizedAst, id: AstNodeId) -> impl Iterator<Item = AstNodeId> {
+    let nodes = subtree(ast, id).into_iter();
+    nodes.filter(|&id| ast.node(id).kind == AstNodeKind::Identifier)
+}
+
 /// An instruction that says that no flow is followed from `index`, which an element of something is
 /// read or written with. Only a function that [returns what is not
 /// followed](octo_core::Nesting::returns_unfollowed) needs it.

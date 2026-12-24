@@ -9,7 +9,7 @@
 //! before return/exit), `AmbiguousCallOrCast`, and `Opaque` nodes (emitting
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
 
-use crate::chain::{subtree, unfollowed_index};
+use crate::chain::{names_in, subtree, unfollowed_index};
 use crate::python_cfg::compute_temp_liveness;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -1008,6 +1008,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let mut inputs = Vec::new();
                 for k in kids {
                     inputs.push(self.lower_expr(k, true));
+                }
+                if self.is_literal() {
+                    inputs.extend(names_in(self.ast, id).map(|name| self.lower_expr(name, false)));
                 }
                 self.emit(
                     Some(id),

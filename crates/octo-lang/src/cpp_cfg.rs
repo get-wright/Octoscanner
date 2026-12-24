@@ -13,7 +13,7 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use crate::c_lower::type_property_inputs;
-use crate::chain::{declared_name, subtree, unfollowed_index};
+use crate::chain::{declared_name, names_in, subtree, unfollowed_index};
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -1921,12 +1921,18 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     code,
                     None,
                 ));
+                let inputs = if self.is_lambda() {
+                    let names = names_in(self.ast, id);
+                    names.map(|name| self.lower_expr(name)).collect()
+                } else {
+                    Vec::new()
+                };
                 self.push_instr(
                     Some(id),
                     origin,
                     IlInstrKind::Opaque {
                         code,
-                        inputs: Vec::new(),
+                        inputs,
                         dst: None,
                     },
                 );

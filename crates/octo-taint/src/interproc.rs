@@ -4868,7 +4868,10 @@ impl<'a> InterprocTransferCtx<'a> {
                     self.model.call_graph.site(&site_key).is_some_and(|site| {
                         matches!(&site.resolution, CallResolution::Resolved(_))
                     });
-                if call_model.is_none() && (!is_builtin || self.builtin_may_keep_arguments(call)) {
+                // A method that is called without a receiver is another function.
+                let is_modeled = call_model
+                    .is_some_and(|m| !m.mutates_receiver || filled_receiver(m, call).is_some());
+                if !is_modeled && (!is_builtin || self.builtin_may_keep_arguments(call)) {
                     self.note_handed_over(&arg_shape);
                     // A method can only keep its receiver in an argument.
                     if let Some(receiver) = &recv_shape

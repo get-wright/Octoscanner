@@ -922,6 +922,9 @@ fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
         // The key of an element that is written.
         "q := func(s string) []string { m := map[string]bool{}; m[s] = true; return keys(m) }\nsink(q(src())) // reached",
         "q := func(s string) []string { m := map[string]bool{}; m[clean(s)] = true; return keys(m) }\nsink(q(src()))",
+        // A statement that is not followed.
+        "q := func(s string) string { select { case <-done: return \"\"; default: return s } }\nsink(q(src())) // reached",
+        "q := func(s string) string { select { case <-done: return \"\"; default: return \"a\" } }\nsink(q(src()))",
         // Nothing of the value is left behind.
         "q := func(s string) string { return clean(upper(s)) }\nsink(q(src()))",
         "q := func(s string) string { t := upper(s); use(t); return \"a\" }\nsink(q(src())) // reached",
@@ -943,6 +946,7 @@ fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
         ("return t[s]", true),
         ("m = {}\n    m[s] = 1\n    return m", true),
         ("return t[clean(s)]", false),
+        ("o = []\n    add(o, v=s)\n    return o", true),
     ] {
         let mark = if reached { " # reached" } else { "" };
         check_python(&format!(
