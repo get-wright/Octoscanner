@@ -23,8 +23,7 @@ use octo_lang::{
     parse_go_work, preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
 };
 use octo_match::{
-    CompiledRuleMeta, CompiledRuleSet, FileMatchOutput, MatchLimits, StructuralMatch,
-    match_file_with_mode,
+    CompiledRuleMeta, CompiledRuleSet, MatchLimits, StructuralMatch, match_file_with_mode,
 };
 use octo_taint::{
     BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
@@ -1601,20 +1600,9 @@ pub fn run_scan_with_cfg_threshold(
         let match_file_again = |target: &TargetFile| {
             let file = target.file_id;
             let names = followed.files.get(&file)?;
-            let now = Instant::now();
-            let own_deadline = now.checked_add(file_timeout);
-            if scan_deadline.is_some_and(|d| now >= d) {
-                let code = IncompleteCode::ScanTimeoutExceeded;
-                let site = IncompleteSiteKey::new(file, ByteSpan::new(0, 0), code, None);
-                let output = FileMatchOutput {
-                    incomplete: vec![site],
-                    timed_out: true,
-                    ..FileMatchOutput::default()
-                };
-                return Some((file, None, output, Vec::new(), true));
-            }
             let text = read_bounded_utf8(&target.abs_path, config.max_file_bytes).ok()??;
             let text = Arc::<str>::from(text);
+            let own_deadline = Instant::now().checked_add(file_timeout);
             let bounded_by_scan =
                 scan_deadline.is_some_and(|scan| own_deadline.is_none_or(|own| scan <= own));
             let limits = ParseLimits {
@@ -1645,7 +1633,7 @@ pub fn run_scan_with_cfg_threshold(
                 let cfgs = lower_file_to_cfgs(&ast, file);
                 collect_rule_endpoints(&cfgs, &output.raw_taint_specs)
             });
-            Some((file, Some(text), output, endpoints, bounded_by_scan))
+            Some((file, text, output, endpoints, bounded_by_scan))
         };
         let again: Vec<_> = pool.install(|| {
             let targets = discovery.targets.par_iter();
@@ -1678,25 +1666,22 @@ pub fn run_scan_with_cfg_threshold(
                     worker_result.findings.push(finding);
                 }
             }
-            if let Some(text) = text.filter(|_| !output.findings.is_empty()) {
+            if !output.findings.is_empty() {
                 worker_result.finding_texts.push((file, text));
             }
             specs.insert(file, (output.raw_taint_specs, endpoints));
         }
-        let mut update = |file, raw_specs: &mut Vec<RawSpecMatch>, endpoints: &mut Vec<_>| {
+        let python = worker_result.taint_files.iter_mut();
+        let python = python.map(|d| (d.file_id, &mut d.raw_specs, &mut d.rule_endpoints));
+        let go = worker_result.go_taint_files.iter_mut();
+        let go = go.map(|d| (d.file_id, &mut d.raw_specs, &mut d.rule_endpoints));
+        for (file, raw_specs, endpoints) in python.chain(go) {
             raw_specs.retain(|spec| !replaced(file, spec.rule_id));
-            endpoints
-                .retain(|&(rule, ..): &(RuleId, CallableId, bool, bool)| !replaced(file, rule));
+            endpoints.retain(|&(rule, ..)| !replaced(file, rule));
             if let Some((new_specs, new_endpoints)) = specs.remove(&file) {
                 raw_specs.extend(new_specs);
                 endpoints.extend(new_endpoints);
             }
-        };
-        for data in &mut worker_result.taint_files {
-            update(data.file_id, &mut data.raw_specs, &mut data.rule_endpoints);
-        }
-        for data in &mut worker_result.go_taint_files {
-            update(data.file_id, &mut data.raw_specs, &mut data.rule_endpoints);
         }
     }
 
