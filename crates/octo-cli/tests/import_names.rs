@@ -1901,6 +1901,17 @@ fn a_package_with_an_init_file_comes_before_a_plain_folder() {
             &roots,
             true,
         ),
+        // So a plain folder in the package leaves the module to the other folder.
+        (
+            vec![
+                ("r1/p/__init__.py", ""),
+                ("r1/p/m/extra.py", ""),
+                ("r2/p/m.py", right),
+            ],
+            "p.m",
+            &roots,
+            true,
+        ),
         // Roots that are not named are perhaps not used together.
         (
             vec![
@@ -2332,6 +2343,11 @@ fn a_deleted_name_is_not_passed_on() {
         ("def f(x): pass\ndel f\n", true),
         ("for f in y: pass\ndel f\n", true),
         ("import os\nf = g = os\ndel (f, g)\n", true),
+        // A list of what is passed on, too.
+        (
+            "def f(x): pass\n__all__ = ['f']\ndel __all__\n__all__ = []\n",
+            true,
+        ),
         // Whatever brought it.
         ("from other import *\ndel f\n", true),
         ("from other import *\ndel g\n", false),

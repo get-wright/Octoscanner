@@ -170,7 +170,11 @@ impl PythonModules {
         let entries = self.by_name.get(name)?;
         let place = self.places.get(&file)?;
         let mut packages = name.match_indices('.').map(|(dot, _)| &name[..dot]);
-        let in_package = |package| self.under(self.named_root(place, package)?, name);
+        // A plain folder in the package does not count yet: a module elsewhere comes before it.
+        let in_package = |package| {
+            let found = self.under(self.named_root(place, package)?, name)?;
+            found.file.is_some().then_some(found)
+        };
         if let Some(found) = packages.find_map(in_package) {
             return Some(found);
         }
