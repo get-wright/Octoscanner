@@ -740,6 +740,7 @@ def main():
     b: A
     A().run("ok")
 
+
 === method-named-like-inner-function
 def main():
     def strip(x):

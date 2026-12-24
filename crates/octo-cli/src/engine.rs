@@ -7,6 +7,7 @@
 //! Uses zero `salsa` and zero OS-watcher dependencies (ADR 0004, ADR 0005); OS filesystem
 //! watching lives in [`crate::watcher`].
 
+use crate::follow::{follow_project, match_again, rules_to_run_again};
 use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
@@ -19,20 +20,21 @@ use crate::scan::{
 };
 use octo_core::{
     ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
-    IncompleteCollector, IncompleteSiteKey, LanguageId, PathExistenceProbe, ProgramModel,
-    RawFinding, RawSpecMatch, ReportHeader, RuleConfigError, RuleDescriptor, RuleId, RuleMode,
-    ScanReport, build_scan_report, classify_exit_code, limits,
+    IncompleteCollector, IncompleteSiteKey, LanguageId, NormalizedAst, PathExistenceProbe,
+    ProgramModel, RawFinding, RawSpecMatch, ReportHeader, RuleConfigError, RuleDescriptor, RuleId,
+    RuleMode, ScanReport, build_scan_report, classify_exit_code, limits,
 };
 use octo_lang::{
     CBuildMetadata, CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig,
-    FileIndexSummary, FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig,
-    GoWorkspaceMetadata, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
-    PythonIndexConfig, PythonIndexState, build_program_model_with_state_ext,
-    eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
-    extract_file_index_summary, extract_go_file_summary, file_name, is_c_header_path,
-    load_c_build_metadata, lower_cpp_file_and_extract_summary, lower_file_to_cfgs,
-    normalize_rel_path, parse_and_lower_file_with_limits, parse_define_flag,
-    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
+    FileIndexSummary, FollowedFile, FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig,
+    GoWorkspaceMetadata, ImportFacts, ImportTargets, IndexedFileSummary, LanguageRegistry,
+    ParseLimits, ProgramIndex, PythonIndexConfig, PythonIndexState,
+    build_program_model_with_state_ext, eval_go_file_build_constraint,
+    extract_c_file_index_summary, extract_cpp_known_types, extract_file_index_summary,
+    extract_go_file_summary, file_name, is_c_header_path, load_c_build_metadata,
+    lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
+    parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
+    preprocess_and_lower_cpp_file,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
@@ -321,6 +323,15 @@ type FileToProcess = (
     Option<PathBuf>,
 );
 
+/// What a file's names mean in the project where that matters to a rule, as far as its results
+/// already show it.
+#[derive(Default, PartialEq)]
+struct FollowedNames {
+    targets: ImportTargets,
+    /// The rules that were run with `targets`; the others cannot tell the difference.
+    rules: BTreeSet<String>,
+}
+
 enum CachedArtifact {
     Text(Arc<str>),
     Cfgs(Arc<FileCfgs>),
@@ -342,6 +353,25 @@ fn estimate_cfgs_bytes(cfgs: &FileCfgs) -> usize {
 
 /// The rule specs matched in one file, by rule name.
 type RuleSpecs = BTreeMap<String, Vec<RawSpecMatch>>;
+
+/// Groups the specs of a file by the name of their rule.
+fn group_specs(specs: Vec<RawSpecMatch>, rule_name_by_id: &FxHashMap<RuleId, String>) -> RuleSpecs {
+    let mut grouped = RuleSpecs::new();
+    for spec in specs {
+        if let Some(name) = rule_name_by_id.get(&spec.rule_id) {
+            grouped.entry(name.clone()).or_default().push(spec);
+        }
+    }
+    grouped
+}
+
+/// `known` with the specs of `rules` replaced by `found`.
+fn replace_specs(known: Arc<RuleSpecs>, rules: &BTreeSet<String>, found: RuleSpecs) -> RuleSpecs {
+    let mut known = Arc::unwrap_or_clone(known);
+    known.retain(|name, _| !rules.contains(name));
+    known.extend(found);
+    known
+}
 
 type LoadedPyFile = (FileId, Option<Arc<FileCfgs>>, Option<Arc<RuleSpecs>>);
 
@@ -617,6 +647,11 @@ struct FileRecord {
     /// Compact matched taint-spec spans per rule name so spec-covered precision-gap filtering
     /// stays identical to cold `octoscanner scan` even when `RawSpecs` are evicted from cache.
     spec_match_spans: BTreeMap<String, Vec<ByteSpan>>,
+    /// What the file imports and passes on.
+    imports: Option<ImportFacts>,
+    followed: FollowedNames,
+    /// An import leads to more names than are followed.
+    too_many_names: bool,
     /// Lightweight per-file Python index summary (kept resident for incremental `ProgramIndex`).
     py_summary: Option<FileIndexSummary>,
     /// Lightweight per-file Go index summary.
@@ -639,6 +674,37 @@ impl FileRecord {
         !self.inactive
             && (self.effective_language == language || self.secondary_language == Some(language))
     }
+
+    /// Puts what `rules` find now in place of what they found before.
+    fn replace_results(
+        &mut self,
+        rules: &BTreeSet<String>,
+        findings: Vec<StructuralMatch>,
+        specs: &RuleSpecs,
+        incomplete: Vec<IncompleteSiteKey>,
+        rule_name_by_id: &FxHashMap<RuleId, String>,
+    ) {
+        self.structural_matches
+            .retain(|name, _| !rules.contains(name));
+        self.spec_match_spans
+            .retain(|name, _| !rules.contains(name));
+        for found in findings {
+            if let Some(name) = rule_name_by_id.get(&found.rule_id) {
+                let of_rule = self.structural_matches.entry(name.clone()).or_default();
+                of_rule.push(found);
+            }
+        }
+        for (name, specs) in specs {
+            let spans = specs.iter().map(|spec| spec.match_span).collect();
+            self.spec_match_spans.insert(name.clone(), spans);
+        }
+        self.match_incomplete.retain(|site| {
+            let name = |rule| rule_name_by_id.get(&rule);
+            site.rule
+                .is_none_or(|rule| name(rule).is_some_and(|name| !rules.contains(name)))
+        });
+        self.match_incomplete.extend(incomplete);
+    }
 }
 
 struct ParsedFileUpdate {
@@ -658,6 +724,7 @@ struct ParsedFileUpdate {
     raw_specs: Option<Arc<BTreeMap<String, Vec<RawSpecMatch>>>>,
     bound_specs: Option<Arc<TuSpecs>>,
     c_rule_ids: BTreeSet<RuleId>,
+    imports: Option<ImportFacts>,
     py_summary: Option<FileIndexSummary>,
     py_rule_endpoints: Option<PyRuleEndpointsMap>,
     go_summary: Option<GoFileIndexSummary>,
@@ -725,6 +792,8 @@ pub struct WorkspaceEngine {
     artifacts: ByteLruCache<ArtifactKey, CachedArtifact>,
     program_model: ProgramModel,
     python_index_state: Option<PythonIndexState>,
+    /// Files whose coming or going may change where imports lead.
+    asked_for_imports: BTreeSet<String>,
     go_metadata: GoWorkspaceMetadata,
     go_metadata_errors: Vec<(PathBuf, String)>,
     go_metadata_dirty: bool,
@@ -814,6 +883,7 @@ impl WorkspaceEngine {
             artifacts: ByteLruCache::new(cache_cap),
             program_model: ProgramModel::default(),
             python_index_state: None,
+            asked_for_imports: BTreeSet::new(),
             go_metadata: GoWorkspaceMetadata::default(),
             go_metadata_errors: Vec::new(),
             go_metadata_dirty: true,
@@ -1003,6 +1073,10 @@ impl WorkspaceEngine {
             }
             structure_changed = true;
         }
+
+        // Files that say where imports lead, such as `pyproject.toml`.
+        let mut moved = added_paths.iter().chain(&deleted_paths);
+        structure_changed |= moved.any(|path| self.asked_for_imports.contains(path));
 
         // Check negative-existence path tracking (`probed_missing_paths`) for created/renamed files.
         let mut go_meta_changed = overflow;
@@ -1663,6 +1737,8 @@ impl WorkspaceEngine {
             rec_mut.local_header_rels.clear();
             rec_mut.structural_matches.clear();
             rec_mut.spec_match_spans.clear();
+            rec_mut.imports = None;
+            rec_mut.followed = FollowedNames::default();
             rec_mut.py_summary = None;
             rec_mut.go_summary = None;
             rec_mut.c_summary = None;
@@ -1960,6 +2036,7 @@ impl WorkspaceEngine {
                         raw_specs: None,
                         bound_specs: None,
                         c_rule_ids: BTreeSet::new(),
+                        imports: None,
                         py_summary: None,
                         py_rule_endpoints: None,
                         go_summary: None,
@@ -2031,6 +2108,7 @@ impl WorkspaceEngine {
                     },
                     bound_specs: None,
                     c_rule_ids: BTreeSet::new(),
+                    imports: lowered.imports,
                     py_summary: None,
                     py_rule_endpoints: None,
                     go_summary,
@@ -2240,6 +2318,7 @@ impl WorkspaceEngine {
                     raw_specs: None,
                     bound_specs: bound_specs_arc,
                     c_rule_ids,
+                    imports: None,
                     py_summary: None,
                     py_rule_endpoints: None,
                     go_summary: None,
@@ -2327,6 +2406,7 @@ impl WorkspaceEngine {
                 raw_specs,
                 bound_specs: None,
                 c_rule_ids: BTreeSet::new(),
+                imports: lowered.imports,
                 py_summary,
                 py_rule_endpoints,
                 go_summary: None,
@@ -2430,6 +2510,8 @@ impl WorkspaceEngine {
                             .collect()
                     })
                     .unwrap_or_default();
+                rec.imports = parsed.imports;
+                rec.followed = FollowedNames::default();
                 rec.py_summary = parsed.py_summary;
                 if parsed.py_rule_endpoints.is_some() || rule_subset.is_none() {
                     rec.py_rule_endpoints = parsed.py_rule_endpoints;
@@ -2563,25 +2645,13 @@ impl WorkspaceEngine {
                 stats.files_rematched += 1;
                 stats.rules_rematched += affected_ids.len();
 
-                let mut new_struct: BTreeMap<String, Vec<StructuralMatch>> = BTreeMap::new();
-                for m in match_out.findings {
-                    if let Some(name) = rule_name_by_id.get(&m.rule_id) {
-                        new_struct.entry(name.clone()).or_default().push(m);
-                    }
-                }
-                let mut new_specs: BTreeMap<String, Vec<RawSpecMatch>> = BTreeMap::new();
-                for &s in &match_out.raw_taint_specs {
-                    if let Some(name) = rule_name_by_id.get(&s.rule_id) {
-                        new_specs.entry(name.clone()).or_default().push(s);
-                    }
-                }
-
                 let mut match_incomplete = match_out.incomplete;
                 if !match_out.raw_taint_specs.is_empty() && !lowered.timed_out {
                     let cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                     let specs = &match_out.raw_taint_specs;
                     match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
                 }
+                let new_specs = group_specs(match_out.raw_taint_specs, &rule_name_by_id);
 
                 let mut extracted_py = None;
                 let mut extracted_go = None;
@@ -2628,69 +2698,44 @@ impl WorkspaceEngine {
                     );
                 }
 
-                let new_spec_spans: BTreeMap<String, Vec<ByteSpan>> = new_specs
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.iter().map(|s| s.match_span).collect()))
-                    .collect();
-
-                // Update cached RawSpecs in place if present (or populate directly when the
-                // subset covers all active taint rules, e.g. newly enabled taint).
-                if has_taint_rules {
-                    if let Some(CachedArtifact::RawSpecs(prev_arc)) =
-                        self.artifacts.remove(&ArtifactKey::RawSpecs(fid))
-                    {
-                        let mut merged = (*prev_arc).clone();
-                        for name in affected_names {
-                            merged.remove(name);
-                        }
-                        for (name, hits) in new_specs {
-                            merged.insert(name, hits);
-                        }
-                        let merged_arc = Arc::new(merged);
-                        let sbytes = estimate_raw_specs_bytes(&merged_arc);
-                        fresh_raw_specs.insert(fid, Arc::clone(&merged_arc));
-                        self.artifacts.insert(
-                            ArtifactKey::RawSpecs(fid),
-                            CachedArtifact::RawSpecs(merged_arc),
-                            sbytes,
-                        );
-                    } else if subset_covers_all_taint {
-                        let specs_arc = Arc::new(new_specs);
-                        let sbytes = estimate_raw_specs_bytes(&specs_arc);
-                        fresh_raw_specs.insert(fid, Arc::clone(&specs_arc));
-                        self.artifacts.insert(
-                            ArtifactKey::RawSpecs(fid),
-                            CachedArtifact::RawSpecs(specs_arc),
-                            sbytes,
-                        );
-                    }
-                }
-
                 if let Some(rec) = self.files.get_mut(&fid) {
+                    rec.replace_results(
+                        affected_names,
+                        match_out.findings,
+                        &new_specs,
+                        match_incomplete,
+                        &rule_name_by_id,
+                    );
                     for name in affected_names {
-                        rec.structural_matches.remove(name);
-                        rec.spec_match_spans.remove(name);
+                        rec.followed.rules.remove(name);
                     }
-                    for (name, spans) in new_spec_spans {
-                        rec.spec_match_spans.insert(name, spans);
-                    }
-                    for (name, hits) in new_struct {
-                        rec.structural_matches.insert(name, hits);
-                    }
-                    // Replace match-incomplete entries strictly for the affected rules.
-                    rec.match_incomplete.retain(|inc| {
-                        let Some(rid) = inc.rule else { return true };
-                        let Some(name) = rule_name_by_id.get(&rid) else {
-                            return false;
-                        };
-                        !affected_names.contains(name)
-                    });
-                    rec.match_incomplete.extend(match_incomplete);
                     if subset_has_taint && language == LanguageId::Go {
                         self.go_dirty = true;
                     }
                 }
+                // Update cached RawSpecs in place if present (or populate directly when the
+                // subset covers all active taint rules, e.g. newly enabled taint).
+                if has_taint_rules
+                    && let Some(specs) = match self.known_specs(fid, &fresh_raw_specs) {
+                        None if subset_covers_all_taint => Some(new_specs),
+                        known => known.map(|known| replace_specs(known, affected_names, new_specs)),
+                    }
+                {
+                    self.keep_specs(fid, specs, &mut fresh_raw_specs);
+                }
             }
+        }
+
+        if force_index_rebuild || rule_subset.is_some() || !actually_dirty_files.is_empty() {
+            let dirty = self.follow_project_imports(
+                source,
+                &rule_name_by_id,
+                &match_limits,
+                &mut fresh_cfgs,
+                &mut fresh_raw_specs,
+                stats,
+            );
+            actually_dirty_files.extend(dirty);
         }
 
         // If taint was newly enabled (e.g. a Go taint rule added while Python search files exist),
@@ -3168,22 +3213,13 @@ impl WorkspaceEngine {
                                     cfgs_opt = Some(cfgs);
                                 }
                                 if specs_opt.is_none() {
-                                    let match_out = match_file_with_control(
-                                        &self.compiled,
+                                    let specs = Arc::new(self.match_specs(
                                         &lowered.ast,
-                                        fid,
+                                        text,
                                         &match_limits,
-                                        own_limits.deadline,
-                                        cancel,
-                                    );
-                                    let mut grouped: BTreeMap<String, Vec<RawSpecMatch>> =
-                                        BTreeMap::new();
-                                    for s in match_out.raw_taint_specs {
-                                        if let Some(name) = rule_name_by_id.get(&s.rule_id) {
-                                            grouped.entry(name.clone()).or_default().push(s);
-                                        }
-                                    }
-                                    let specs = Arc::new(grouped);
+                                        &own_limits,
+                                        &rule_name_by_id,
+                                    ));
                                     let sbytes = estimate_raw_specs_bytes(&specs);
                                     self.artifacts.insert(
                                         ArtifactKey::RawSpecs(fid),
@@ -3378,6 +3414,212 @@ impl WorkspaceEngine {
         self.materialize_report(source, *stats)
     }
 
+    /// The rule specs of a file that were worked out before, if they were kept.
+    fn known_specs(
+        &mut self,
+        fid: FileId,
+        fresh: &FxHashMap<FileId, Arc<RuleSpecs>>,
+    ) -> Option<Arc<RuleSpecs>> {
+        if let Some(known) = fresh.get(&fid) {
+            return Some(Arc::clone(known));
+        }
+        match self.artifacts.get(&ArtifactKey::RawSpecs(fid)) {
+            Some(CachedArtifact::RawSpecs(known)) => Some(Arc::clone(known)),
+            _ => None,
+        }
+    }
+
+    fn keep_specs(
+        &mut self,
+        fid: FileId,
+        specs: RuleSpecs,
+        fresh: &mut FxHashMap<FileId, Arc<RuleSpecs>>,
+    ) {
+        let specs = Arc::new(specs);
+        let bytes = estimate_raw_specs_bytes(&specs);
+        fresh.insert(fid, Arc::clone(&specs));
+        let artifact = CachedArtifact::RawSpecs(specs);
+        self.artifacts
+            .insert(ArtifactKey::RawSpecs(fid), artifact, bytes);
+    }
+
+    /// The specs of every taint rule in a file, by the steps that found them the first time.
+    /// `ast` has the names that the file shows by itself.
+    fn match_specs(
+        &self,
+        ast: &NormalizedAst,
+        text: Arc<str>,
+        match_limits: &MatchLimits,
+        limits: &ParseLimits<'_>,
+        rule_name_by_id: &FxHashMap<RuleId, String>,
+    ) -> RuleSpecs {
+        let run = |compiled, ast| {
+            let (deadline, cancel) = (limits.deadline, limits.cancel);
+            match_file_with_control(compiled, ast, ast.file, match_limits, deadline, cancel)
+        };
+        let specs = group_specs(run(&self.compiled, ast).raw_taint_specs, rule_name_by_id);
+        let followed = &self.files[&ast.file].followed;
+        if followed.rules.is_empty() {
+            return specs;
+        }
+        let run = FollowedFile {
+            targets: followed.targets.clone(),
+            rules: self.rule_ids(&followed.rules),
+        };
+        let compiled = self.compiled.subset_by_ids(&run.rules);
+        let (_, found) = match_again(
+            ast.file,
+            ast.language,
+            text,
+            &run,
+            &compiled,
+            limits,
+            match_limits,
+        );
+        let found = group_specs(found.raw_taint_specs, rule_name_by_id);
+        replace_specs(Arc::new(specs), &followed.rules, found)
+    }
+
+    /// The sorted IDs of the rules with these names.
+    fn rule_ids(&self, names: &BTreeSet<String>) -> Vec<RuleId> {
+        let ids = names
+            .iter()
+            .filter_map(|name| Some(self.rule_meta_by_name.get(name)?.id));
+        ids.collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Runs rules again that can tell what a file's names mean in the project from what they
+    /// meant when the rules were run. Returns the files with new results for a taint rule, with
+    /// what solving those again needs in `fresh_cfgs` and `fresh_raw_specs`.
+    fn follow_project_imports(
+        &mut self,
+        source: &dyn WorkspaceSource,
+        rule_name_by_id: &FxHashMap<RuleId, String>,
+        match_limits: &MatchLimits,
+        fresh_cfgs: &mut FxHashMap<FileId, Arc<FileCfgs>>,
+        fresh_raw_specs: &mut FxHashMap<FileId, Arc<RuleSpecs>>,
+        stats: &mut EngineStats,
+    ) -> BTreeSet<FileId> {
+        let files = self.files.iter();
+        let mut project = follow_project(
+            files.filter_map(|(&file, rec)| {
+                Some((file, rec.rel_path.as_str(), rec.imports.as_ref()?))
+            }),
+            &self.config.python_roots,
+            &self.go_metadata,
+            &mut SourceProbe { source },
+            &self.compiled,
+            self.pool.as_ref(),
+        );
+        self.asked_for_imports = std::mem::take(&mut project.asked);
+
+        let mut changed: Vec<(FileId, BTreeSet<String>)> = Vec::new();
+        for (&fid, rec) in &mut self.files {
+            rec.too_many_names = project.exceeded.contains(&fid);
+            let now = project.files.remove(&fid).unwrap_or_default();
+            let names = now.rules.iter().filter_map(|id| rule_name_by_id.get(id));
+            let now = FollowedNames {
+                rules: names.cloned().collect(),
+                targets: now.targets,
+            };
+            if now != rec.followed {
+                // Also those that were run with names the file no longer has.
+                changed.push((fid, rec.followed.rules.union(&now.rules).cloned().collect()));
+                rec.followed = now;
+            }
+        }
+        let mut inputs = Vec::with_capacity(changed.len());
+        for (fid, names) in changed {
+            let rec = &self.files[&fid];
+            let (rel_path, language) = (rec.rel_path.clone(), rec.language);
+            let run = FollowedFile {
+                targets: rec.followed.targets.clone(),
+                rules: self.rule_ids(&names),
+            };
+            let max_bytes = self.config.max_file_bytes;
+            if !run.rules.is_empty()
+                && let Some(text) = self.load_text_cached(fid, &rel_path, source, max_bytes)
+            {
+                inputs.push((fid, language, names, run, text));
+            }
+        }
+        if inputs.is_empty() {
+            return BTreeSet::new();
+        }
+
+        let compiled = rules_to_run_again(&self.compiled, inputs.iter().map(|(.., run, _)| run));
+        let run = |(fid, language, names, run, text): (_, _, _, FollowedFile, _)| {
+            let limits = ParseLimits {
+                max_syntax_depth: self.config.max_syntax_depth,
+                max_syntax_nodes: self.config.max_syntax_nodes,
+                deadline: (self.config.file_timeout)
+                    .and_then(|d| std::time::Instant::now().checked_add(d)),
+                cancel: self.config.cancel.as_deref(),
+            };
+            let (cfgs, mut found) =
+                match_again(fid, language, text, &run, &compiled, &limits, match_limits);
+            let specs = group_specs(std::mem::take(&mut found.raw_taint_specs), rule_name_by_id);
+            // The first solve finds its way by these alone.
+            let has_endpoints = self.files[&fid].py_rule_endpoints.is_some();
+            let endpoints = cfgs
+                .filter(|_| has_endpoints)
+                .map(|cfgs| collect_py_rule_endpoints(&cfgs, &specs));
+            (fid, names, found, specs, endpoints.unwrap_or_default())
+        };
+        let results: Vec<_> = match self.pool.as_ref() {
+            Some(pool) => pool.install(|| inputs.into_par_iter().map(run).collect()),
+            None => inputs.into_iter().map(run).collect(),
+        };
+
+        let mut dirty = BTreeSet::new();
+        for (fid, names, found, specs, endpoints) in results {
+            stats.files_rematched += 1;
+            stats.rules_rematched += names.len();
+            let Some(rec) = self.files.get_mut(&fid) else {
+                continue;
+            };
+            let (findings, incomplete) = (found.findings, found.incomplete);
+            rec.replace_results(&names, findings, &specs, incomplete, rule_name_by_id);
+            if let Some(known) = &mut rec.py_rule_endpoints {
+                known.retain(|name, _| !names.contains(name));
+                known.extend(endpoints);
+            }
+            let is_taint = |name| {
+                self.rule_meta_by_name
+                    .get(name)
+                    .is_some_and(|rule| rule.mode == RuleMode::Taint)
+            };
+            if !names.iter().any(is_taint) {
+                continue;
+            }
+            self.go_dirty |= rec.language == LanguageId::Go;
+            dirty.insert(fid);
+            // If the specs of the other rules were not kept, all are matched when needed.
+            if let Some(known) = self.known_specs(fid, fresh_raw_specs) {
+                self.keep_specs(fid, replace_specs(known, &names, specs), fresh_raw_specs);
+            }
+        }
+        if !self.taint_caches.is_empty() {
+            // Later solves compare the changed files with what they were.
+            let cancel = self.config.cancel.clone();
+            let loaded = self.load_py_files(
+                &dirty,
+                fresh_cfgs,
+                fresh_raw_specs,
+                source,
+                rule_name_by_id,
+                match_limits,
+                cancel.as_deref(),
+                true,
+            );
+            for (fid, cfgs, specs) in loaded {
+                fresh_cfgs.extend(cfgs.map(|cfgs| (fid, cfgs)));
+                fresh_raw_specs.extend(specs.map(|specs| (fid, specs)));
+            }
+        }
+        dirty
+    }
+
     /// The CFGs and rule specs of Python `files`: fresh or cached ones, else lowered and
     /// matched again in parallel. `keep` caches what had to be lowered.
     #[allow(clippy::too_many_arguments)]
@@ -3436,7 +3678,7 @@ impl WorkspaceEngine {
                     .and_then(|d| std::time::Instant::now().checked_add(d)),
                 cancel,
             };
-            let lowered = parse_and_lower_file_with_limits(fid, lang, text, &limits);
+            let lowered = parse_and_lower_file_with_limits(fid, lang, Arc::clone(&text), &limits);
             if lowered.timed_out {
                 return (index, Err(lowered.incomplete));
             }
@@ -3446,21 +3688,17 @@ impl WorkspaceEngine {
                 Arc::new(raw)
             });
             let new_specs = specs.is_none().then(|| {
-                let match_out = match_file_with_control(
-                    &self.compiled,
+                let limits = ParseLimits {
+                    deadline: None,
+                    ..limits
+                };
+                Arc::new(self.match_specs(
                     &lowered.ast,
-                    fid,
+                    text,
                     match_limits,
-                    None,
-                    cancel,
-                );
-                let mut grouped = RuleSpecs::new();
-                for s in match_out.raw_taint_specs {
-                    if let Some(name) = rule_name_by_id.get(&s.rule_id) {
-                        grouped.entry(name.clone()).or_default().push(s);
-                    }
-                }
-                Arc::new(grouped)
+                    &limits,
+                    rule_name_by_id,
+                ))
             });
             (index, Ok((new_cfgs, new_specs)))
         };
@@ -4045,6 +4283,14 @@ impl WorkspaceEngine {
                 rec.match_incomplete.iter().copied(),
                 false,
             );
+            if rec.too_many_names {
+                all_incomplete.record(IncompleteSiteKey::new(
+                    fid,
+                    ByteSpan::new(0, 0),
+                    IncompleteCode::ImportedNameBudgetExceeded,
+                    None,
+                ));
+            }
             for hi in &rec.header_incomplete {
                 let hfid = resolve_fid(&hi.rel_path, fid);
                 all_incomplete.record(IncompleteSiteKey::new(hfid, hi.span, hi.code, hi.rule));
@@ -4293,6 +4539,9 @@ impl WorkspaceEngine {
                 local_header_rels: FxHashMap::default(),
                 structural_matches: BTreeMap::new(),
                 spec_match_spans: BTreeMap::new(),
+                imports: None,
+                followed: FollowedNames::default(),
+                too_many_names: false,
                 py_summary: None,
                 py_rule_endpoints: None,
                 go_summary: None,

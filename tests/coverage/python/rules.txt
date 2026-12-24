@@ -565,7 +565,7 @@ load(1)
 pattern: subprocess.run(...)
 --- a.py
 from subprocess import run
-run(1) #~ report, gap #28
+run(1) #~ report
 other.run(1)
 
 === rule-name-imported-under-another-name
@@ -574,8 +574,8 @@ pattern: subprocess.run(...)
 --- a.py
 import subprocess as sp
 from subprocess import run as go
-sp.run(1) #~ report, gap #28
-go(1) #~ report, gap #28
+sp.run(1) #~ report
+go(1) #~ report
 run(1)
 
 === rule-name-imported-from-package
@@ -584,8 +584,8 @@ pattern: xml.dom.parse(...)
 --- a.py
 from xml import dom
 from xml.dom import parse
-dom.parse(1) #~ report, gap #28
-parse(1) #~ report, gap #28
+dom.parse(1) #~ report
+parse(1) #~ report
 
 === rule-name-imported-from-another-module-is-clean
 --- rule
@@ -621,7 +621,7 @@ patterns:
 --- a.py
 from safe import wrap
 load(1) #~ report
-load(wrap(1)) #~ clean, gap #28
+load(wrap(1))
 
 === rule-constant-of-module
 --- rule
@@ -754,7 +754,7 @@ from html import escape
 x = src()
 sink(x) #~ report
 sink(html.escape(x))
-sink(escape(x)) #~ clean, gap #28
+sink(escape(x))
 
 === rule-taint-sink-is-return
 --- rule

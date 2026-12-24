@@ -787,9 +787,7 @@ fn cpp_catch_ellipsis_matches_any_handler() {
     }
 }
 
-/// Semgrep also equates `import a.b` with `from a import b` and lets `import a` match submodules.
-/// That is import-name normalization, which this scanner does not do, so only the lines that
-/// name the module the same way are expected here.
+/// Importing `a.b` in any form also imports `a`, so rules match across the forms.
 #[test]
 fn imports_match_aliased_and_multi_name_statements() {
     let py = LanguageId::Python;
@@ -813,17 +811,20 @@ from .a import b
 from a import *
 "#;
     for (pattern, expected) in [
-        ("import a", &[1, 2, 7][..]),
-        ("import a.b", &[3, 4, 15]),
-        ("import $X", &[1, 2, 3, 4, 7, 10, 11, 15]),
+        ("import a", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 18][..]),
+        ("import a.b", &[3, 4, 5, 6, 8, 9, 12, 15]),
+        (
+            "import $X",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18],
+        ),
         ("import a as z", &[2]),
         ("import $X as $Y", &[2, 4]),
         ("import a.b as c", &[4]),
         ("import x, a", &[7]),
-        ("from a import b", &[5, 6, 9, 12]),
+        ("from a import b", &[3, 4, 5, 6, 8, 9, 12, 15]),
         ("from a import b as c", &[6]),
-        ("from a import $X", &[5, 6, 9, 12]),
-        ("from $M import b", &[5, 6, 9, 12, 16, 17]),
+        ("from a import $X", &[3, 4, 5, 6, 8, 9, 10, 12, 15]),
+        ("from $M import b", &[3, 4, 5, 6, 8, 9, 11, 12, 15, 16, 17]),
         ("from a import d, b", &[9, 12]),
     ] {
         assert_lines(py, &format!("pattern: {pattern}"), src, expected);
@@ -2772,17 +2773,82 @@ fn ellipses_stand_for_a_callee_or_receiver() {
     );
 }
 
+/// The naive matcher visits every node, so agreeing with it shows that the optimized matcher's
+/// prefilter and call index find a name that is written differently. `import_names.rs` covers
+/// the binding rules themselves.
+#[test]
+fn names_match_through_imports_in_both_matchers() {
+    let py = LanguageId::Python;
+    assert_each(
+        py,
+        "from xml.sax.saxutils import escape\nescape(a)\nxml.sax.saxutils.escape(a)\n",
+        &[("xml.sax.saxutils.escape(...)", &[2, 3])],
+    );
+    let source =
+        "from a import f as g, b\nimport a as z\ng(1, k=2)\nz.f(1)\nx = b.c\nx = z\nfoo(b)\n";
+    assert_each(
+        py,
+        source,
+        &[
+            ("a.f(...)", &[3, 4]),
+            ("a.f(..., k=2, ...)", &[3]),
+            ("$X.f(...)", &[3, 4]),
+            ("$X.$Y(...)", &[3, 4]),
+            ("a.$Y(...)", &[3, 4]),
+            ("a.b", &[5, 7]),
+            ("a.b.c", &[5]),
+            ("$V = a", &[6]),
+            ("foo($M.b)", &[7]),
+            ("a.f(...)\n$M.f(...)", &[3]),
+            ("$X.f(...)\n...\nfoo($X.b)", &[3, 4]),
+        ],
+    );
+    assert_lines(
+        py,
+        "patterns:\n- pattern: $F(...)\n- pattern-not: a.f(...)",
+        source,
+        &[7],
+    );
+    let go = "package m\nimport h \"net/http\"\nimport o \"os\"\nfunc f(c h.Client, a o.Signal) {\n\
+              \th.Get(1)\n\tx := o.Getenv(2)\n\ty := &h.Client{}\n\tz := o.FileInfo{}\n}\n";
+    assert_each(
+        LanguageId::Go,
+        go,
+        &[
+            ("http.Get(...)", &[5]),
+            ("os.Getenv(...)", &[6]),
+            ("$X := os.Getenv(...)", &[6]),
+            ("http.Client{...}", &[7]),
+            ("os.FileInfo{...}", &[8]),
+            ("func $F(..., $A os.Signal) { ... }", &[4]),
+            ("func $F($C http.Client, ...) { ... }", &[4]),
+        ],
+    );
+    let cpp = "using namespace std;\nusing one::two::f;\nnamespace fs = std::filesystem;\n\
+               int g(string s) {\n  f(1);\n  fs::remove(s);\n  getenv(s);\n  vector<int> v;\n  \
+               make_unique<fs::path>(s);\n  new fs::path(s);\n}\n";
+    assert_each(
+        LanguageId::Cpp,
+        cpp,
+        &[
+            ("one::two::f(...)", &[5]),
+            ("$X::two::f(...)", &[5]),
+            ("std::filesystem::remove(...)", &[6]),
+            ("std::filesystem::$F(...)", &[6]),
+            ("std::getenv(...)", &[7]),
+            ("std::vector<$T> $V;", &[8]),
+            ("std::make_unique<$T>(...)", &[9]),
+            ("new std::filesystem::path(...)", &[10]),
+            ("int $F(std::string $S) { ... }", &[4]),
+        ],
+    );
+}
+
 /// Where the engine knowingly differs from Semgrep. Each list is what this engine reports; the
 /// comment above it gives what Semgrep 1.178.0 reports.
 #[test]
 fn known_differences_from_semgrep() {
     let python = LanguageId::Python;
-    // Semgrep resolves the imported name and reports line 2 too.
-    assert_each(
-        python,
-        "from xml.sax.saxutils import escape\nescape(a)\nxml.sax.saxutils.escape(a)\n",
-        &[("xml.sax.saxutils.escape(...)", &[3])],
-    );
     // Semgrep propagates the constant and reports line 3 too.
     assert_each(
         python,

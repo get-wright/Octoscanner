@@ -597,3 +597,72 @@ class C:
 def main():
     a = C(); b = C()
     a.st(); b.use()
+
+=== import-in-function-as-default-of-inner-function
+--- a.py
+def outer():
+    from m import show
+    def same(x, show=show):
+        show(x)
+    def other(x, call=show):
+        call(x)
+    same(src())
+    other(src())
+
+def main():
+    outer()
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== import-in-function-that-a-variable-replaces
+--- a.py
+def main():
+    from m import show
+    show("ok")
+    show = str
+    sink(show(src())) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-in-outer-function-hides-module-function
+--- a.py
+def show(x):
+    sink(x)
+
+def main():
+    from m import show
+    def inner():
+        return show(src())
+    sink(inner())
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    return "ok"
+
+=== import-in-function-that-is-wrapped
+--- a.py
+def main():
+    from m import show
+    show = (lambda call: call)(show)
+    show(src())
+--- m.py
+def show(x):
+    sink(x) #~ report, gap no-issue: a name that is assigned again is not the import
+
+=== default-with-the-name-of-an-import-in-the-function
+--- a.py
+def show(x):
+    return "ok"
+
+def f(call=show):
+    from m import show
+    show("ok")
+    call(src())
+
+def main():
+    f()
+--- m.py
+def show(x):
+    sink(x) #~ clean, gap no-issue: a default value is looked up inside the function
