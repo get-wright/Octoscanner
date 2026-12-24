@@ -731,7 +731,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         let mut pointers = std::mem::take(&mut self.pointers);
         // A jump to a later label in between also leads here.
-        for name in repeated.iter().filter_map(|&id| self.label_of(id)) {
+        for name in repeated.iter().flat_map(|&id| self.labels_of(id)) {
             let bb = self.labels.get(name);
             if let Some(others) = bb.and_then(|bb| self.pointers_at.get(bb)) {
                 pointers = pointers.joined(others.clone());
@@ -748,26 +748,46 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// The statements that may run again after a `goto` back to `label`: from there to the last one
     /// of the same block that jumps to one of them. A `goto` cannot jump into another block.
     fn repeated_from(&self, label: AstNodeId) -> Vec<AstNodeId> {
-        let block = self.ast.node(label).parent;
+        // One statement may have several labels.
+        let mut first = label;
+        while let Some(outer) = self.ast.node(first).parent
+            && self.ast.node(outer).kind == AstNodeKind::LabeledStmt
+        {
+            first = outer;
+        }
+        let block = self.ast.node(first).parent;
         let statements = block.map_or(&[][..], |block| self.ast.child_ids(block));
-        let from_label = statements.iter().skip_while(|&&id| id != label);
-        let last_jump = |id| self.label_of(id).and_then(|name| self.last_gotos.get(name));
-        let mut end = last_jump(label).copied().unwrap_or_default();
+        let from_label = statements.iter().skip_while(|&&id| id != first);
+        let last_jump = |id| {
+            let names = self.labels_of(id).into_iter();
+            names
+                .filter_map(|name| self.last_gotos.get(name).copied())
+                .max()
+        };
+        let mut end = last_jump(first).unwrap_or_default();
         let mut repeated = Vec::new();
         for &id in from_label {
             if self.ast.node(id).span.start > end {
                 break;
             }
-            end = last_jump(id).copied().unwrap_or_default().max(end);
+            end = last_jump(id).unwrap_or_default().max(end);
             repeated.push(id);
         }
         repeated
     }
 
-    fn label_of(&self, id: AstNodeId) -> Option<&'a str> {
-        let is_label = self.ast.node(id).kind == AstNodeKind::LabeledStmt;
-        let name = self.ast.child_ids(id).first().filter(|_| is_label);
-        name.map(|&name| self.ast.node_text(name))
+    fn labels_of(&self, mut id: AstNodeId) -> Vec<&'a str> {
+        let mut labels = Vec::new();
+        while self.ast.node(id).kind == AstNodeKind::LabeledStmt
+            && let &[label, ref labeled @ ..] = self.ast.child_ids(id)
+        {
+            labels.push(self.ast.node_text(label));
+            let Some(&inner) = labeled.first() else {
+                break;
+            };
+            id = inner;
+        }
+        labels
     }
 
     /// Starts lowering `bb`, the start of a loop that consists of `nodes`.

@@ -1704,6 +1704,29 @@ func other(isOn bool) {
 }
 
 
+=== goto-to-one-of-two-labels
+package m
+
+func f(isOn bool) {
+	x, y, z, count := "ok", "ok", "ok", 0
+	p := &x
+	if isOn {
+		goto one
+	}
+one:
+two:
+	*p = src()
+	p = &y
+	if count++; count < 2 {
+		goto two
+	}
+	sink(y) //~ report
+	sink(z)
+	p = &z
+	_ = p
+}
+
+
 === pointer-with-goto
 package m
 
