@@ -1436,3 +1436,90 @@ if show:
 --- m.py
 def show(x):
     sink(x) #~ report
+
+=== star-import-that-may-not-bring-the-name
+--- a.py
+from lib import show, save
+from helper import *
+show(src())
+from passes_on import *
+save(src())
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- helper.py
+def show(x):
+    pass
+def other():
+    pass
+__all__ = ["show"]
+del __all__
+__all__ = ["other"]
+--- passes_on.py
+from inner import *
+--- inner.py
+def save(x):
+    pass
+def another():
+    pass
+__all__ = ["save"]
+del __all__
+__all__ = ["another"]
+
+=== star-import-in-a-branch
+--- a.py
+from lib import show, save, late, defined, imported
+def maybe(x):
+    return len(x) > 100
+if maybe("ok"):
+    from m import *
+show(src())
+from passes_on import *
+save(src())
+if maybe("ok"):
+    from outside_the_project import *
+late(src())
+from has_in_branch import *
+defined(src())
+imported(src())
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+def late(x):
+    sink(x) #~ report
+def defined(x):
+    sink(x) #~ report
+def imported(x):
+    sink(x) #~ report
+--- m.py
+def show(x):
+    pass
+--- has_in_branch.py
+if len("ok") > 100:
+    def defined(x):
+        pass
+    from inner import save as imported
+--- passes_on.py
+if len("ok") > 100:
+    from inner import *
+--- inner.py
+def save(x):
+    pass
+
+=== call-while-the-module-still-loads
+--- a.py
+from m import show
+def run():
+    show(src())
+run()
+from n import *
+--- m.py
+def show(x):
+    sink(x) #~ report, gap no-issue: a function called before a later import binds the name again
+--- n.py
+def show(x):
+    pass

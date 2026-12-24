@@ -90,7 +90,7 @@ fn split_first(path: &str) -> (&str, &str) {
 #[derive(Default)]
 struct Way {
     /// What has not been found yet leads nowhere: it is a circle.
-    known: FxHashMap<(Step, FileId, String), Found>,
+    known: FxHashMap<(Step, FileId, String), (Found, bool)>,
     depth: u32,
 }
 
@@ -106,31 +106,33 @@ const MAX_DEPTH: u32 = 32;
 const MAX_STEPS: usize = 1024;
 
 impl Way {
+    /// Goes one step further with `next`, which also tells whether the name surely exists.
     fn step(
         &mut self,
         step: Step,
         file: FileId,
         path: &str,
-        next: impl FnOnce(&mut Self) -> Found,
-    ) -> Found {
+        next: impl FnOnce(&mut Self) -> (Found, bool),
+    ) -> (Found, bool) {
         let key = (step, file, path.to_string());
         if let Some(found) = self.known.get(&key) {
             return found.clone();
         }
         if self.depth == MAX_DEPTH || self.known.len() == MAX_STEPS {
-            return vec![None];
+            return (vec![None], false);
         }
-        self.known.insert(key.clone(), Found::new());
+        self.known.insert(key.clone(), (Found::new(), false));
         self.depth += 1;
+        let (targets, is_sure) = next(self);
         let mut found = Found::new();
-        for target in next(self) {
+        for target in targets {
             if !found.contains(&target) {
                 found.push(target);
             }
         }
         self.depth -= 1;
-        self.known.insert(key, found.clone());
-        found
+        self.known.insert(key, (found.clone(), is_sure));
+        (found, is_sure)
     }
 }
 
@@ -232,15 +234,16 @@ impl<'a> PyResolver<'a> {
             && alias.text != name
         {
             let alias = alias.with(attributes);
-            return way.step(Step::Alias, file, path, |way| {
+            let (found, _) = way.step(Step::Alias, file, path, |way| {
                 let leads = self.follow(file, &alias, way).into_iter();
                 let found = leads.map(|lead| match lead.target {
                     // `make = A.make`: a class method would be taken for a plain function.
                     Some(ResolvedEntity::ClassAttribute(..)) if attributes.is_empty() => None,
                     target => target,
                 });
-                found.collect()
+                (found.collect(), true)
             });
+            return found;
         }
         Found::new()
     }
@@ -261,13 +264,14 @@ impl<'a> PyResolver<'a> {
             let Some(source) = module.and_then(|module| module.file) else {
                 return false;
             };
-            if self.names[&source].imports.has(name) == Some(Exported::No) {
+            let has_name = self.names[&source].imports.has(name);
+            if has_name == Some(Exported::No) {
                 return false;
             }
-            let of_star = self.exported(source, path, way);
-            let has_name = of_star.iter().any(Option::is_some);
+            let (of_star, is_sure) = self.exported(source, path, way);
+            let is_known = of_star.iter().any(Option::is_some);
             found.extend(of_star);
-            has_name
+            is_known && is_sure && has_name != Some(Exported::Perhaps)
         });
         (found, is_on_every_way)
     }
@@ -326,7 +330,7 @@ impl<'a> PyResolver<'a> {
             return vec![module.file.map(|_| ResolvedEntity::Module)];
         }
         let mut found = match module.file {
-            Some(file) => self.exported(file, path, way),
+            Some(file) => self.exported(file, path, way).0,
             None => Found::new(),
         };
         if found.iter().any(Option::is_some) {
@@ -346,22 +350,25 @@ impl<'a> PyResolver<'a> {
         found
     }
 
-    /// `path` read from the module in `file`; nothing if the module does not have the name.
-    fn exported(&mut self, file: FileId, path: &str, way: &mut Way) -> Found {
+    /// `path` read from the module in `file`, and whether the module surely has the name; nothing if
+    /// it does not have it.
+    fn exported(&mut self, file: FileId, path: &str, way: &mut Way) -> (Found, bool) {
         way.step(Step::Export, file, path, |way| {
             let (name, _) = split_first(path);
             let exports = &self.names[&file].imports;
+            let is_sure = !exports.in_branch.contains(name);
             if let Some(meaning) = exports.imported.get(name) {
                 let leads = self.meant(file, path, meaning, Other::Module, way);
-                return leads.into_iter().map(|lead| lead.target).collect();
+                return (leads.into_iter().map(|lead| lead.target).collect(), is_sure);
             }
             if exports.defined.contains(name) {
-                return self.bound(file, path, way);
+                return (self.bound(file, path, way), is_sure);
             }
             if exports.deleted.contains(name) {
-                return Found::new();
+                return (Found::new(), false);
             }
-            self.brought(file, path, &exports.stars, way).0
+            let (found, is_on_every_way) = self.brought(file, path, &exports.stars, way);
+            (found, is_on_every_way && !exports.star_in_branch)
         })
     }
 }

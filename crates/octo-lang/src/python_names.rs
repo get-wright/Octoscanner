@@ -41,6 +41,10 @@ pub(crate) struct PythonExports {
     pub(crate) defined: BTreeSet<Box<str>>,
     /// Those that a `del` took away again after an `import *`.
     pub(crate) deleted: BTreeSet<Box<str>>,
+    /// The names that no statement outside of a branch binds. The module may not have them.
+    pub(crate) in_branch: BTreeSet<Box<str>>,
+    /// Whether an `import *` is in a branch.
+    pub(crate) star_in_branch: bool,
     pub(crate) all: DunderAll,
 }
 
@@ -1427,8 +1431,19 @@ impl<'a> Resolver<'a> {
         let (mut bindings, mut outer) = (Vec::new(), Vec::new());
         // How many bindings came before the last `del` of a name.
         let mut gone: FxHashMap<String, usize> = FxHashMap::default();
+        let mut always = FxHashSet::default();
         for &id in body {
+            let before = bindings.len();
             self.bindings(id, &mut bindings);
+            let new = &bindings[before..];
+            if matches!(
+                ast.node(id).kind,
+                AstNodeKind::If | AstNodeKind::Loop | AstNodeKind::Try | AstNodeKind::Opaque(_)
+            ) {
+                exports.star_in_branch |= new.iter().any(|new| matches!(new, Binding::Star(..)));
+            } else {
+                always.extend(new.iter().filter_map(Binding::name).map(Box::<str>::from));
+            }
             if ast.node(id).kind == AstNodeKind::Delete {
                 let mut names = Vec::new();
                 self.targets(Some(id), &mut names);
@@ -1440,6 +1455,9 @@ impl<'a> Resolver<'a> {
             }
         }
         bindings.extend(outer.into_iter().map(|(_, binding)| binding));
+        let names = bindings.iter().filter_map(Binding::name);
+        let in_branch = names.filter(|name| !always.contains(*name));
+        exports.in_branch = in_branch.map(Box::from).collect();
         let mut lists = 0;
         for (at, binding) in bindings.into_iter().enumerate() {
             let deleted = binding.name().and_then(|name| gone.get(name));
