@@ -1565,6 +1565,10 @@ from m import *
 show(src())
 save(src())
 late(src())
+if len("ok") > 100:
+    replaced(src())
+from other import replaced
+replaced("ok")
 --- lib.py
 def show(x):
     sink(x) #~ report
@@ -1584,9 +1588,15 @@ from other import *
 if len("ok") > 100:
     late = None
     del late
+def replaced(x):
+    return x
+if len("ok") == 2:
+    del replaced
 --- other.py
 def late(x):
     sink(x) #~ report
+def replaced(x):
+    sink(x)
 
 === parameter-with-the-name-of-a-none
 --- a.py

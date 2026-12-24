@@ -401,11 +401,7 @@ impl<'a> PyResolver<'a> {
                 return (leads.into_iter().map(|lead| lead.target).collect(), is_sure);
             }
             if exports.defined.contains(name) {
-                let mut found = self.bound(file, path, way);
-                if !is_sure {
-                    found.extend(self.brought(file, path, &exports.stars, way).0);
-                }
-                return (found, is_sure);
+                return (self.bound(file, path, way), is_sure);
             }
             if exports.deleted.contains(name) {
                 return (Found::new(), false);
