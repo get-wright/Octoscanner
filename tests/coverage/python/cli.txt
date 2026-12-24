@@ -1,0 +1,436 @@
+Command line tools and maintenance scripts, with rules for command injection and unsafe files.
+
+=== cli-arguments-into-shell
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $PARSER.parse_args(...)
+pattern-sanitizers:
+  - pattern: shlex.quote(...)
+pattern-sinks:
+  - pattern: subprocess.run(..., shell=True, ...)
+  - pattern: os.system(...)
+--- a.py
+#!/usr/bin/env python3
+"""Make a backup of a folder and copy it to another machine."""
+import argparse
+import datetime
+import os
+import shlex
+import subprocess
+import sys
+
+
+def parse_arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder")
+    parser.add_argument("--host", default="backup.example.com")
+    parser.add_argument("--keep", type=int, default=7)
+    return parser.parse_args()
+
+
+def archive_name():
+    return datetime.date.today().strftime("backup-%Y%m%d.tar.gz")
+
+
+def make_archive(folder, archive):
+    command = f"tar czf {archive} {folder}"
+    print("running", command, file=sys.stderr)
+    return subprocess.run(command, shell=True).returncode #~ report
+
+
+def make_archive_quoted(folder, archive):
+    command = f"tar czf {archive} {shlex.quote(folder)}"
+    return subprocess.run(command, shell=True).returncode
+
+
+def copy(archive, host):
+    return subprocess.run(["scp", archive, host + ":/srv/backup/"]).returncode
+
+
+def main():
+    arguments = parse_arguments()
+    archive = archive_name()
+    status = make_archive(arguments.folder, archive)
+    status |= make_archive_quoted(arguments.folder, archive)
+    status |= copy(archive, arguments.host)
+    os.system("rm -f " + archive)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+=== cli-subcommands-set-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: sys.argv
+pattern-sinks:
+  - pattern: os.popen(...)
+--- a.py
+import os
+import sys
+
+
+def show_log(arguments):
+    unit = arguments[0] if arguments else "system"
+    print(os.popen("journalctl -u " + unit).read()) #~ report
+
+
+def show_usage(arguments):
+    count = len(arguments)
+    print(os.popen("df -h").read())
+    print(f"{count} arguments ignored")
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: tool log|usage [unit]")
+        return 2
+    command, rest = sys.argv[1], sys.argv[2:]
+    if command == "log":
+        show_log(rest)
+    elif command == "usage":
+        show_usage(rest)
+    else:
+        print(f"unknown command {command!r}")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+=== cli-runner-class
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: input(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: subprocess.Popen($COMMAND, ..., shell=True, ...)
+          - pattern: subprocess.Popen([$COMMAND, ...], ...)
+      - focus-metavariable: $COMMAND
+--- a.py
+import subprocess
+
+
+class Runner:
+    def __init__(self, folder, verbose=False):
+        self.folder = folder
+        self.verbose = verbose
+        self.history = []
+
+    def run(self, command):
+        if self.verbose:
+            print("$", command)
+        self.history.append(command)
+        process = subprocess.Popen(command, cwd=self.folder, shell=True, stdout=subprocess.PIPE) #~ report
+        output, _ = process.communicate()
+        return output.decode()
+
+    def run_program(self, *arguments):
+        process = subprocess.Popen(["git", *arguments], cwd=self.folder, stdout=subprocess.PIPE)
+        output, _ = process.communicate()
+        return output.decode()
+
+
+def main():
+    runner = Runner(".", verbose=True)
+    branch = input("branch: ")
+    print(runner.run_program("log", "-1", branch))
+    print(runner.run("git log -1 " + branch))
+
+
+if __name__ == "__main__":
+    main()
+
+=== cli-command-as-list
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: os.environ.get(...)
+  - pattern: os.environ[...]
+pattern-sinks:
+  - patterns:
+      - pattern: subprocess.call([$SHELL, "-c", $SCRIPT, ...], ...)
+      - focus-metavariable: $SCRIPT
+--- a.py
+import os
+import subprocess
+
+
+def edit(path):
+    editor = os.environ.get("EDITOR", "vi")
+    return subprocess.call(["sh", "-c", f"{editor} {path}"]) #~ report
+
+
+def edit_without_shell(path):
+    editor = os.environ.get("EDITOR", "vi")
+    return subprocess.call([editor, path])
+
+
+def edit_with_argument(path):
+    editor = os.environ["EDITOR"]
+    return subprocess.call(["sh", "-c", '"$1" "$2"', "sh", editor, path])
+
+
+if __name__ == "__main__":
+    edit("notes.txt")
+    edit_without_shell("notes.txt")
+    edit_with_argument("notes.txt")
+
+=== cli-configuration-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $CONFIG.get(...)
+pattern-sinks:
+  - pattern: os.system(...)
+--- a.py
+import configparser
+import os
+import sys
+
+DEFAULTS = {"mail": {"program": "sendmail", "timeout": "10"}}
+
+
+def load(path):
+    config = configparser.ConfigParser()
+    config.read_dict(DEFAULTS)
+    config.read(path)
+    return config
+
+
+def notify(config, address):
+    program = config.get("mail", "program")
+    timeout = config.getint("mail", "timeout")
+    os.system(f"timeout {timeout} true")
+    os.system(f"timeout {timeout} {program} {address}") #~ report
+
+
+if __name__ == "__main__":
+    notify(load("tool.ini"), "root")
+
+=== cli-extract-archive
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $ARCHIVE.getmembers()
+  - pattern: $ARCHIVE.namelist()
+pattern-sinks:
+  - patterns:
+      - pattern: open($PATH, "wb")
+      - focus-metavariable: $PATH
+--- a.py
+import os
+import tarfile
+import zipfile
+
+
+def extract_zip(source, target):
+    with zipfile.ZipFile(source) as archive:
+        for name in archive.namelist():
+            if name.endswith("/"):
+                os.makedirs(os.path.join(target, name), exist_ok=True)
+                continue
+            with archive.open(name) as member, open(os.path.join(target, name), "wb") as file: #~ report
+                file.write(member.read())
+
+
+def extract_numbered(source, target):
+    with zipfile.ZipFile(source) as archive:
+        for number, name in enumerate(archive.namelist()):
+            path = os.path.join(target, f"{number}.bin")
+            with archive.open(name) as member, open(path, "wb") as file: #~ clean, gap not-planned: elements of a list or tuple are not told apart
+                file.write(member.read())
+
+
+def extract_tar(source, target):
+    with tarfile.open(source) as archive:
+        members = [member for member in archive.getmembers() if member.isfile()]
+        for member in members:
+            path = target + "/" + member.name
+            with open(path, "wb") as file: #~ report
+                file.write(archive.extractfile(member).read())
+
+=== cli-temporary-folder
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: input(...)
+pattern-sinks:
+  - pattern-either:
+      - pattern: shutil.rmtree(...)
+      - pattern: os.remove(...)
+      - pattern: os.unlink(...)
+--- a.py
+import contextlib
+import os
+import shutil
+import tempfile
+
+
+@contextlib.contextmanager
+def working_folder(name):
+    old = os.getcwd()
+    folder = tempfile.mkdtemp()
+    os.chdir(folder)
+    try:
+        with open(name, "w", encoding="utf-8") as file:
+            file.write("started\n")
+        yield folder
+    finally:
+        os.chdir(old)
+        shutil.rmtree(folder)
+
+
+def clean_up(folder, names):
+    for name in names:
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            os.remove(path) #~ report
+
+
+def main():
+    names = input("files to remove: ").split()
+    with working_folder("state.txt") as folder:
+        print("working in", folder)
+    clean_up("/srv/data", names)
+
+
+if __name__ == "__main__":
+    main()
+
+=== cli-dry-run-hides-nothing
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: open(...).read()
+  - pattern: $FILE.readline()
+pattern-sinks:
+  - pattern: exec(...)
+--- a.py
+import sys
+
+
+def read_plugin(path):
+    return open(path, encoding="utf-8").read()
+
+
+def read_name(path):
+    with open(path, encoding="utf-8") as file:
+        name = file.readline()
+        return name.lstrip("# ")
+
+
+def run_plugin(path, dry_run=False):
+    code = read_plugin(path)
+    if dry_run:
+        code = "print('dry run')"
+        exec(code)
+        return
+    exec(code, {"__name__": "plugin"}) #~ report
+
+
+def run_builtin(path):
+    name = read_name(path)
+    code = "print('built in')"
+    print("running", name)
+    exec(code)
+
+
+if __name__ == "__main__":
+    run_plugin(sys.argv[1], dry_run="-n" in sys.argv)
+    run_builtin(sys.argv[1])
+
+=== cli-remote-command
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getpass.getpass(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $CLIENT.exec_command($COMMAND)
+      - focus-metavariable: $COMMAND
+  - pattern: logging.$LEVEL(...)
+--- a.py
+import getpass
+import logging
+
+import paramiko
+
+
+def connect(host, user, password):
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()
+    client.connect(host, username=user, password=password)
+    logging.info("connected to %s as %s", host, user)
+    return client
+
+
+def restart(client, service, password):
+    client.exec_command(f"echo {password} | sudo -S systemctl restart {service}") #~ report
+
+
+def restart_from_input(client, service, password):
+    stdin, stdout, _ = client.exec_command(f"sudo -S systemctl restart {service}")
+    stdin.write(password + "\n")
+    logging.info("exit status %d", stdout.channel.recv_exit_status())
+
+
+def main():
+    password = getpass.getpass()
+    client = connect("web1", "deploy", password)
+    try:
+        restart(client, "nginx", password)
+        restart_from_input(client, "nginx", password)
+    except paramiko.SSHException:
+        logging.error("restart failed with password %s", password) #~ report
+
+
+if __name__ == "__main__":
+    main()
+
+=== cli-options-merged
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: json.load(...)
+pattern-sinks:
+  - patterns:
+      - pattern: subprocess.run($COMMAND, ...)
+      - focus-metavariable: $COMMAND
+--- a.py
+import json
+import subprocess
+import sys
+
+DEFAULTS = {"compiler": "gcc", "flags": ["-O2"]}
+
+
+def load_options(path):
+    options = dict(DEFAULTS)
+    with open(path, encoding="utf-8") as file:
+        options.update(json.load(file))
+    return options
+
+
+def compile_all(options, sources):
+    for source in sources:
+        command = [options["compiler"], *options["flags"], "-c", source]
+        subprocess.run(command, check=True) #~ report
+
+
+def compile_with_defaults(sources):
+    options = dict(DEFAULTS)
+    for source in sources:
+        command = [options["compiler"], *options["flags"], "-c", source]
+        subprocess.run(command, check=True)
+
+
+if __name__ == "__main__":
+    compile_all(load_options("build.json"), sys.argv[1:])
+    compile_with_defaults(sys.argv[1:])
