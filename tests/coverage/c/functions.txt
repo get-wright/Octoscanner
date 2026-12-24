@@ -356,3 +356,38 @@ int main() {
     second(1, src());
     clean(src(), "x");
 }
+
+=== one-character-through-parameters-with-attributes
+void one(char *s [[maybe_unused]]) { *s = 84; sink(s); } //~ report
+void array(char s[] [[maybe_unused]]) { *s = 84; sink(s); } //~ report
+void whole(char *s [[maybe_unused]]) { s = "x"; sink(s); }
+void target(char **s [[maybe_unused]]) { *s = "x"; sink(*s); }
+struct Row { char *f [[maybe_unused]]; };
+int main() {
+    char *p [[maybe_unused]] = src(), *q = src();
+    struct Row r = { src() };
+    one(src());
+    array(src());
+    whole(src());
+    target(&q);
+    *p = 84;
+    sink(p); //~ report
+    *r.f = 84;
+    sink(r.f); //~ report
+}
+
+=== one-character-through-old-style-parameters
+typedef char *str;
+void one(n, s) char *s; int n; { *s = 84; sink(s); } //~ report
+void list(n, s, t) char *t, s[]; int n; { *s = 84; sink(s); sink(t); } //~ report
+void named(n, s) int n; str s; { *s = 84; sink(s); } //~ report
+void whole(n, s) char *s; int n; { s = "x"; sink(s); }
+void target(n, s) char **s; int n; { *s = "x"; sink(*s); }
+int main() {
+    char *q = src();
+    one(1, src());
+    list(1, src(), "x");
+    named(1, src());
+    whole(1, src());
+    target(1, &q);
+}

@@ -127,11 +127,12 @@ impl Declared<'_> {
     }
 }
 
-/// The names that the `typedef` or the declaration of fields `id` declares.
-fn declared_names(ast: &NormalizedAst, id: AstNodeId) -> impl Iterator<Item = AstNodeId> {
-    let kids = ast.child_ids(id).iter().copied();
-    let declarators = kids.filter(|&kid| ast.node(kid).kind != AstNodeKind::Operator);
-    declarators.skip(1).filter_map(|declarator| {
+/// The names that the declaration `id` declares.
+pub(crate) fn declared_names(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> impl Iterator<Item = AstNodeId> {
+    declaration_parts(ast, id).skip(1).filter_map(|declarator| {
         let mut names = subtree(ast, declarator).into_iter();
         names.find(|&id| ast.node(id).kind == AstNodeKind::Identifier)
     })
@@ -160,6 +161,7 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
                     is_array,
                 });
             }
+            _ if has_attribute(ast, around) => {}
             _ => return None,
         }
         at = around;
@@ -167,7 +169,7 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
     None
 }
 
-fn is_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn is_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
     use AstNodeKind::{AmbiguousDeclOrCtor, Declaration, Parameter};
     matches!(
         ast.node(id).kind,
@@ -401,12 +403,19 @@ pub(crate) fn declaration_parts(
 }
 
 /// Whether `id` is `__attribute__((x))`, `__declspec(x)` or `[[x]]`.
-pub(crate) fn is_attribute(ast: &NormalizedAst, id: AstNodeId) -> bool {
+fn is_attribute(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let text = ast.node_text(id);
     ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
         && ["__attribute", "__declspec", "[["]
             .iter()
             .any(|start| text.starts_with(start))
+}
+
+/// Whether `id` is a declarator with attributes, `x [[unused]]`.
+pub(crate) fn has_attribute(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let mut kids = ast.child_ids(id).iter();
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && kids.any(|&kid| is_attribute(ast, kid))
 }
 
 /// The parameters in the list `list`, each at the place that its argument has in a call. `None` stands

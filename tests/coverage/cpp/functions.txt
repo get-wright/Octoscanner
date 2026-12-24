@@ -719,3 +719,27 @@ int main() {
     out(1, src());
     other(src(), 1);
 }
+
+=== one-character-through-parameters-with-attributes
+struct Row {
+    char *f [[maybe_unused]];
+    void one(char *s [[maybe_unused]]) { *s = 84; sink(s); } //~ report
+};
+void array(char s[9] [[maybe_unused]], int) { *s = 84; sink(s); } //~ report
+void array(int s[9] [[maybe_unused]], char *t) { sink(t); }
+void target(const char **s [[maybe_unused]]) { *s = "x"; sink(*s); }
+int main() {
+    char *p [[maybe_unused]] = src();
+    const char *q = src();
+    Row r = { src() };
+    r.one(p);
+    array(p, 1);
+    int n[9] = {0};
+    char k[9] = "x";
+    array(n, k);
+    target(&q);
+    *p = 84;
+    sink(p); //~ report
+    *r.f = 84;
+    sink(r.f); //~ report
+}

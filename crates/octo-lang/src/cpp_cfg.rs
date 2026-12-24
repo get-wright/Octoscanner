@@ -13,7 +13,7 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use crate::c_family::{
-    Condition, Pointees, alternatives, assigns, declaration_parts, declared_params, is_attribute,
+    Condition, Pointees, alternatives, assigns, declaration_parts, declared_params, has_attribute,
     joined, partly_written, scope_items,
 };
 use crate::c_lower::type_property_inputs;
@@ -3865,6 +3865,7 @@ fn full_decl_type(base: &str, ast: &NormalizedAst, decl_id: AstNodeId) -> String
                 ptr_depth += usize::from(ast.node_text(cur).trim_start().starts_with('*'));
             }
             AstNodeDetail::Container(ContainerKind::DeclParen) => {}
+            _ if has_attribute(ast, cur) => {}
             _ => break,
         }
         match declarator_inside(ast, cur) {
@@ -3944,10 +3945,9 @@ pub(crate) fn extract_declarator_ident(
             | ContainerKind::DeclFn
             | ContainerKind::DeclParen,
         ) => true,
-        // A parameter pack, `T... x`, or `x [[unused]]`.
+        // A parameter pack, `T... x`.
         AstNodeDetail::Container(ContainerKind::Other) => {
-            let mut kids = ast.child_ids(id).iter();
-            ast.node_text(id).starts_with("...") || kids.any(|&kid| is_attribute(ast, kid))
+            ast.node_text(id).starts_with("...") || has_attribute(ast, id)
         }
         _ => false,
     };

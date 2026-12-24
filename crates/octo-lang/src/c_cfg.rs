@@ -7,8 +7,8 @@
 //! direct/struct-field function-pointer bindings.
 
 use crate::c_family::{
-    Condition, Pointees, alternatives, assigns, declaration_parts, declared_params,
-    is_cast_to_characters, is_unary, joined, partly_written, without_casts,
+    Condition, Pointees, alternatives, assigns, declaration_parts, declared_names, declared_params,
+    is_cast_to_characters, is_declaration, is_unary, joined, partly_written, without_casts,
 };
 use crate::c_lower::type_property_inputs;
 use crate::chain::{not_followed, written_through};
@@ -121,6 +121,11 @@ fn lower_c_function<'a>(
         }
     }
 
+    // The parameters of an old-style definition, `void f(s) char *s; {}`.
+    let declarations = kids.iter().filter(|&&kid| is_declaration(ast, kid));
+    for name in declarations.flat_map(|&kid| declared_names(ast, kid)) {
+        resolver.define_local(fn_scope, name);
+    }
     let mut param_syms = Vec::new();
     if let Some(pnode) = params_node {
         for param in declared_params(ast, pnode) {
