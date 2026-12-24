@@ -2281,6 +2281,101 @@ fn an_edited_recursion_matches_cold_scan() {
     }
 }
 
+/// Applies batches of edits to a Python project, and compares the report after each with a cold
+/// scan and with the lines of the findings that are expected.
+fn assert_batches_match_cold(files: &[(&str, &str)], batches: &[Batch<'_>]) {
+    for &(label, edits, expected) in batches {
+        let mut adapter = InMemoryWatchAdapter::from_files(files.iter().copied());
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: SRC_SINK_RULES,
+        }];
+        let mut engine =
+            WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+        for &(path, content) in edits {
+            adapter.write(path, content);
+        }
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            SRC_SINK_RULES,
+            &[],
+        );
+        let lines: Vec<u32> = result
+            .report
+            .findings
+            .iter()
+            .map(|f| f.start_line)
+            .collect();
+        assert_eq!(lines, expected, "[{label}]");
+    }
+}
+
+/// A label, the files edited at once, and the lines of the findings after that.
+type Batch<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [u32]);
+
+/// The callers of a recursive function follow what it reaches in another file.
+#[test]
+fn callers_of_a_recursion_follow_a_sink_that_moves() {
+    let run = "def run(a):\n    show(a)\ndef show(a):\n";
+    let first = &format!("{run}    sink(a)\n    other(a)\n");
+    let longer = &format!("{run}    x = 1\n    y = 2\n    sink(a)\n    other(a)\n");
+    let start = "import main\ndef begin():\n    main.start(src())\n";
+    let batches: &[Batch<'_>] = &[
+        (
+            "statements above the sink",
+            &[("helper.py", longer)],
+            &[6, 6],
+        ),
+        (
+            "another caller is edited too",
+            &[
+                ("helper.py", longer),
+                ("begin.py", &format!("x = 1\n{start}")),
+            ],
+            &[6, 6],
+        ),
+        (
+            "the sink changes places with another call",
+            &[("helper.py", &format!("{run}    other(a)\n    sink(a)\n"))],
+            &[5, 5],
+        ),
+        (
+            "the sink moves up into the function called",
+            &[("helper.py", "def run(a):\n    x = 1\n    sink(a)\n")],
+            &[3, 3],
+        ),
+        (
+            "only a comment",
+            &[("helper.py", &format!("# moved\n{first}"))],
+            &[5, 5],
+        ),
+        (
+            "the sink is gone",
+            &[("helper.py", &format!("{run}    other(a)\n"))],
+            &[],
+        ),
+    ];
+    for recursion in [
+        "def start(p):\n    start(p)\n    helper.run(p)\n",
+        "def start(p):\n    odd(p)\ndef odd(p):\n    start(p)\n    helper.run(p)\n",
+        "def start(p):\n    helper.run(p)\n",
+    ] {
+        let main = format!("import helper\n{recursion}def main():\n    start(src())\n");
+        assert_batches_match_cold(
+            &[
+                ("main.py", &main),
+                ("begin.py", start),
+                ("helper.py", first),
+            ],
+            batches,
+        );
+    }
+}
+
 /// A function that passes very many fields of its parameter to one sink gets a shortened summary.
 /// The finding stays, and watch says so as a cold scan does, also when only a caller was edited.
 #[test]

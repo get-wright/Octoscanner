@@ -3081,7 +3081,8 @@ fn widen_recursive_paths(
         return;
     }
     /// Rewrites the `found` paths of each key by those `seen` under it, and calls `moved` with
-    /// every path that changed and what it became. A path that `seen` already describes is dropped.
+    /// every path that changed and what it became. A path that `seen` holds stays, and with it the
+    /// trace; one that `seen` describes in more general terms is dropped.
     fn widened<'a, K: Copy + Ord, S: Iterator<Item = &'a AccessPath> + Clone>(
         found: impl Iterator<Item = (K, AccessPath)>,
         seen: impl Fn(K) -> S,
@@ -3093,10 +3094,15 @@ fn widen_recursive_paths(
                 let seen = seen(key)
                     .filter(|p| p.param == from.param)
                     .map(|p| p.offsets.as_slice());
-                let to = (!seen.clone().any(|p| covers(p, &from.offsets))).then(|| {
+                let to = if seen.clone().any(|p| p == from.offsets) {
+                    Some(from.clone())
+                } else if seen.clone().any(|p| covers(p, &from.offsets)) {
+                    None
+                } else {
                     let offsets = widen(&from.offsets, seen, max_depth);
-                    AccessPath::new(from.param, offsets.unwrap_or(from.offsets.clone()))
-                });
+                    let offsets = offsets.unwrap_or(from.offsets.clone());
+                    Some(AccessPath::new(from.param, offsets))
+                };
                 (key, from, to)
             })
             .collect();
