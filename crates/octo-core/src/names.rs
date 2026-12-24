@@ -49,25 +49,6 @@ impl FullName {
     }
 }
 
-/// What one name in a file means by the file alone, and with what the project's other files say.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NameChange {
-    pub alone: Vec<FullName>,
-    pub in_project: Vec<FullName>,
-}
-
-/// How the names of one file change once the project's other files are known.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct NameChanges {
-    pub names: Vec<NameChange>,
-    /// The names that stay as they are, with how many attributes they end in, and the modules in
-    /// import statements. They matter where names of the file are compared with each other. Only
-    /// recorded for Python.
-    pub others: Vec<(NameChange, usize)>,
-    /// Attributes read from anything but a name, as in `f(x).attribute`.
-    pub attributes: Vec<Box<str>>,
-}
-
 /// Side table of an AST: for each node that stands for something imported, the full names of
 /// what it may be. After `from subprocess import run`, a use of `run` is `subprocess.run`.
 ///

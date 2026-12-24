@@ -30,10 +30,7 @@ pub use ir::{
     LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator,
     UNPACKED_ARGS_MARKER, VarBase,
 };
-pub use names::{
-    FullName, ImportedNames, ImportedNamesBuilder, InternedName, NameChange, NameChanges, NameId,
-    NameUse,
-};
+pub use names::{FullName, ImportedNames, ImportedNamesBuilder, InternedName, NameId, NameUse};
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,
 };

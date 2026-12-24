@@ -1597,8 +1597,7 @@ pub fn run_scan_with_cfg_threshold(
         ));
     }
     if !followed.files.is_empty() {
-        let files = followed.files.values().map(|file| file.rules.as_slice());
-        let rules = rules_to_run_again(&compiled, files);
+        let rules = rules_to_run_again(&compiled, followed.files.values());
         let match_file_again = |target: &TargetFile| {
             let file = target.file_id;
             let names = followed.files.get(&file)?;
@@ -1636,7 +1635,6 @@ pub fn run_scan_with_cfg_threshold(
                 &rules,
                 &limits,
                 &match_limits,
-                false,
             );
             let two_pass = match target.language {
                 LanguageId::Python => py_two_pass,

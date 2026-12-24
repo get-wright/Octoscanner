@@ -824,24 +824,8 @@ impl<'a> Resolver<'a> {
         let children = ast.child_ids(id);
         match node.kind {
             AstNodeKind::Identifier => self.use_name(id),
-            AstNodeKind::Attribute => {
-                let &[base, attribute] = children else {
-                    return self.walk_all(children);
-                };
-                let mut first = base;
-                while ast.node(first).kind == AstNodeKind::Attribute
-                    && let Some(&inner) = ast.child_ids(first).first()
-                {
-                    first = inner;
-                }
-                let attribute = ast.node_text(attribute);
-                if ast.node(first).kind != AstNodeKind::Identifier
-                    && !self.uses.attributes.contains(attribute)
-                {
-                    self.uses.attributes.insert(attribute.into());
-                }
-                self.walk(base);
-            }
+            // Only what an attribute is read from is a name here.
+            AstNodeKind::Attribute => self.walk_all(children.get(..1).unwrap_or_default()),
             AstNodeKind::KeywordArg => {
                 self.walk_all(children.get(1..).unwrap_or_default());
             }

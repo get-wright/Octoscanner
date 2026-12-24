@@ -6,9 +6,9 @@ use crate::semantics::{
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
-    ExactnessDefaults, HoleKind, IndirectArgConstraint, LanguageId, NameChanges, ParsedPattern,
-    PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode,
-    Severity, TaintClauseKind,
+    ExactnessDefaults, HoleKind, IndirectArgConstraint, LanguageId, ParsedPattern, PatternHoleKind,
+    PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity,
+    TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -115,10 +115,10 @@ impl CompiledRuleSet {
         }
     }
 
-    /// The rules whose results may differ when the names in one file of `language` change like
-    /// this. Every other rule finds the same before and after.
-    pub fn rules_that_tell(&self, language: LanguageId, changes: &NameChanges) -> Vec<RuleId> {
-        self.plan.names.that_tell(language, changes)
+    /// The rules whose results may differ in a file of `language` in which something no longer
+    /// has one of the names in `changed`, or has it now. Every other rule finds the same.
+    pub fn rules_that_tell(&self, language: LanguageId, changed: &BTreeSet<&str>) -> Vec<RuleId> {
+        self.plan.names.that_tell(language, changed)
     }
 
     /// Whether one of `rules` could find something in a text of `language`. `words` are the

@@ -66,13 +66,11 @@ Some names cannot be understood from one file:
 
 If none of these settles it, the module is unknown and the name keeps the meaning that the import statement writes. So a `tools/json.py` does not change what `import json` means in another folder. The call graph of the taint analysis uses the same lookup. As a last step it also follows a call into a folder that no project declares, if that folder alone has the module. In Go, the `go.mod` around the importing file comes first, with its own `replace` lines. C and C++ headers that were not found were already treated this way: every file that may be meant counts.
 
-**Only the rules that care run again.** While matching a file, the scanner also notes what the file imports and passes on: names only, no positions. When all files are done it follows these notes through the project. For each file where a name turns out to mean something else than was assumed, it asks which rules could tell the difference, and runs those again on that file. A rule can tell if
+**Only the rules that care run again.** While matching a file, the scanner also notes what the file imports and passes on: names only, no positions. When all files are done it follows these notes through the project. In some files a name then turns out to mean something else than was assumed. There, the rules with a dotted name that matches a name which came or went are run again. All other rules find the same with either meaning, with one exception, given under [What is still missed](#what-is-still-missed).
 
-- a dotted name in it matches one meaning and not the other,
-- it reports what a metavariable in such a name stands for (`focus-metavariable`), and another name matches as well, or
-- it uses a metavariable twice, and two names of the file were the same before and are not now, or the reverse.
+Whether a rule runs again depends only on the rule and the project, so its result never depends on which other rules are loaded. Nothing is kept in memory for the other files, and taint analysis of a file is redone only if a taint rule is among those run again. If the words of the file and its new names already show that none of these rules can match, the file is not parsed again either.
 
-All other rules find the same with either meaning. A rule's result therefore never depends on which other rules are loaded. Nothing is kept in memory for the other files, and taint analysis of a file is redone only if a taint rule is among those run again. If the words of the file and its new names already show that none of these rules can match, the file is not parsed again either.
+Running all rules again on these files would need no such choice, but takes twice the time on Django with 25 search rules, where 1,730 of the files are concerned. Choosing by the names in the rules leaves 19.
 
 `octoscanner watch` keeps the notes, and follows them again after an edit. It also remembers which project files it asked for, such as `pyproject.toml`, and notices when one comes or goes. It then runs the rules again whose answer may have changed. Watch and a new scan therefore use the same steps and give the same result.
 
@@ -147,6 +145,7 @@ A name is followed through at most 32 steps from module to module, and one name 
 
 - **A module of the project that is named like a library.** In a project with its own `html.py`, `from html import escape` is `html.escape`, and a rule for the library matches it. A rule may just as well name functions of the project, so the scanner cannot know which is meant.
 - **`global f; f = 1; f(1)`** in one function: `f` may still be the import there, although it no longer is.
+- **Two names that only the project shows to be the same.** After `from .m import f` and `from pkg.m import f as g`, a rule that uses one metavariable for both, as in `$F(1)` followed by `$F(2)`, takes `f` and `g` for different functions, as it did before names were followed. The rule writes no name that the project changes, so it is not run again. If it does write one, as in `$X.f(...)`, all its metavariables are compared with what the project knows.
 - **A renamed import under a metavariable**: `from a import $X` binds the name `f` in `from a import f as z`, and a later `$X(...)` then finds `f(1)` and not `z(1)`.
 - **Several `import *` in different branches**: the last one that has the name is taken.
 - **A Go package with a file that says `package documentation`**, which the Go tools ignore, may be given that name. **Go packages in a `vendor` folder** are not scanned, so their names are guessed from the path.
