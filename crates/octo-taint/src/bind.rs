@@ -922,16 +922,28 @@ fn has_value(ast: &NormalizedAst, mut id: AstNodeId) -> bool {
     false
 }
 
-/// Whether `id` is `sizeof` and the like, or `decltype` or `noexcept` in C++. They run nothing.
+/// Whether `id` is `sizeof` and the like, what `_Generic` chooses by, or `decltype`, `noexcept` or
+/// `requires` in C++. They run nothing.
 fn is_not_evaluated(ast: &NormalizedAst, id: AstNodeId) -> bool {
-    let starts_with = |keyword| {
-        ast.language == LanguageId::Cpp && ast.node_text(id).split('(').next() == Some(keyword)
+    let keyword = |id| {
+        let text = ast.node_text(id);
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
     };
+    let is_cpp = ast.language == LanguageId::Cpp;
+    let chooses = |parent| {
+        matches!(ast.node(parent).kind, AstNodeKind::Opaque(_))
+            && keyword(parent) == Some("_Generic")
+            && ast.child_ids(parent).first() == Some(&id)
+    };
+    if ast.node(id).parent.is_some_and(chooses) {
+        return true;
+    }
     match ast.node(id).kind {
         // The only unary operators without an operator token.
         AstNodeKind::UnaryOp => ast.op_text(id).is_empty(),
-        AstNodeKind::Call | AstNodeKind::Container => starts_with("noexcept"),
-        AstNodeKind::Opaque(_) => starts_with("decltype"),
+        AstNodeKind::Call | AstNodeKind::Container => is_cpp && keyword(id) == Some("noexcept"),
+        AstNodeKind::Opaque(_) => is_cpp && matches!(keyword(id), Some("decltype" | "requires")),
         _ => false,
     }
 }

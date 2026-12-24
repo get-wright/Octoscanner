@@ -3453,6 +3453,24 @@ void h() noexcept(noexcept(src())) {}
 decltype(auto) i() try { return src(); } catch (...) {} // LOST
 ";
     assert_unanalyzed("cpp", "a.cpp", code);
+    let code = "\
+#define CHECKED(x) if constexpr (requires { x; }) { x; }
+void f() {
+    CHECKED(sink(src()))
+    bool b = requires { sink(src()); };
+    b = requires(int i) { sink(src()); };
+}
+";
+    assert_unanalyzed("cpp", "a.cpp", code);
+    let code = "\
+#define PICK(x) _Generic((x), int: g, default: h)(x)
+void f(int y) {
+    PICK(sink(src()));
+    y = _Generic(sink(src()), int: 1, default: 2);
+    y = _Generic(y, int: sink(src()), default: 2);
+}
+";
+    assert_unanalyzed("c", "a.c", code);
 }
 
 /// Code after a `return` or an endless loop does not run, so nothing is lost there.
