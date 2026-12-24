@@ -936,3 +936,16 @@ def main():
 --- m.py
 def show(x):
     sink(x) #~ report
+
+=== import-again-after-one-that-may-fail
+--- a.py
+def main():
+    try:
+        import m
+    except ImportError:
+        m = None
+    m.text = src()
+    import m
+    sink(m.text) #~ report
+--- m.py
+text = "ok"

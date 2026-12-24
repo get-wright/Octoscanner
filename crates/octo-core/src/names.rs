@@ -63,7 +63,7 @@ pub struct ImportedNames {
     uses: Vec<(AstNodeId, NameUse)>,
     /// The uses of a parameter that may still have its default value. Sorted.
     defaults: Vec<AstNodeId>,
-    /// The names an import statement binds to what they surely are already. Sorted.
+    /// The names an import statement binds to what they may be already. Sorted.
     repeated: Vec<AstNodeId>,
 }
 
@@ -101,7 +101,7 @@ impl ImportedNamesBuilder {
         self.0.defaults.push(node);
     }
 
-    /// Records that the import at `node` binds a name to what it surely is already.
+    /// Records that the import at `node` binds a name to what it may be already.
     pub fn insert_repeated(&mut self, node: AstNodeId) {
         self.0.repeated.push(node);
     }
@@ -131,7 +131,7 @@ impl ImportedNames {
         self.defaults.binary_search(&node).is_ok()
     }
 
-    /// Whether the import at `node` binds a name to what it surely is already.
+    /// Whether the import at `node` binds a name to what it may be already.
     pub fn is_repeated(&self, node: AstNodeId) -> bool {
         self.repeated.binary_search(&node).is_ok()
     }

@@ -648,11 +648,13 @@ impl<'a> Resolver<'a> {
         false
     }
 
-    /// Whether the name that `binding` binds surely is that import.
-    fn is_already(&mut self, binding: &Binding<'a>) -> bool {
+    /// Whether the name that `binding` binds may be that import already.
+    fn may_be_already(&mut self, binding: &Binding<'a>) -> bool {
         let mut already = false;
         let now = std::mem::take(&mut self.scope().now);
-        self.apply(binding, |at, value| already = now.get(at) == value);
+        self.apply(binding, |at, value| {
+            already = now.get(at) & value & !LAST != 0
+        });
         self.scope().now = now;
         already
     }
@@ -705,7 +707,7 @@ impl<'a> Resolver<'a> {
             AstNodeKind::Import => {
                 if let Some(bindings) = self.statements.get(&id).cloned() {
                     for (binding, name) in bindings.iter().zip(imported_names(ast, id)) {
-                        if self.is_already(binding) {
+                        if self.may_be_already(binding) {
                             self.names.insert_repeated(name);
                         }
                     }
