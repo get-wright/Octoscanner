@@ -389,7 +389,7 @@ pub(crate) fn preprocess_c(
         at_line_start: true,
         emitted_tokens: 0,
         budget_exceeded: false,
-        assumed_undefined: Vec::new(),
+        assumed_undefined: FxHashSet::default(),
         changes: FxHashMap::default(),
         incomplete: Vec::new(),
         reported_sites: FxHashSet::default(),
@@ -499,7 +499,7 @@ struct Preprocessor<'c> {
     emitted_tokens: usize,
     budget_exceeded: bool,
     /// Names that a condition says are no macros. A file that is not found may define them.
-    assumed_undefined: Vec<String>,
+    assumed_undefined: FxHashSet<String>,
     /// How many `#define` and `#undef` were read for a name.
     changes: FxHashMap<String, u32>,
     incomplete: Vec<IncompleteSiteKey>,
@@ -1000,9 +1000,9 @@ impl<'c> Preprocessor<'c> {
     }
 
     fn note_unresolved(&mut self, path: String) {
-        for name in std::mem::take(&mut self.assumed_undefined) {
-            if is_defined(&self.macros, &name) == CondVal::False {
-                self.macros.remove(&name);
+        for name in &self.assumed_undefined {
+            if is_defined(&self.macros, name) == CondVal::False {
+                self.macros.remove(name);
             }
         }
         let conditional = self.unknown_conditions > 0;
@@ -1226,7 +1226,7 @@ impl<'c> Preprocessor<'c> {
         if let Some(MacroTest { name, defined }) = tested {
             narrow(saved, name, !defined);
             narrow(&mut self.macros, name, defined);
-            self.assumed_undefined.push(name.to_string());
+            self.assumed_undefined.insert(name.to_string());
         }
     }
 
@@ -1319,7 +1319,14 @@ impl<'c> Preprocessor<'c> {
             seen_else: true,
             ..CondFrame::default()
         };
-        for way in ways {
+        let start = self.emitted_tokens;
+        for (done, way) in ways.iter().enumerate() {
+            // The code after it needs room too, if each way brings the same big header.
+            let next = (self.emitted_tokens - start) / done.max(1);
+            if done > 0 && self.emitted_tokens + next > self.config.max_expanded_tokens / 3 {
+                self.record(origin, IncompleteCode::PreprocBudgetExceeded);
+                break;
+            }
             self.enter_branch(&mut branches, None);
             include(self, way);
             self.leave_branch(&mut branches);

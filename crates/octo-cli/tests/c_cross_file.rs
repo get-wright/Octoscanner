@@ -1773,6 +1773,46 @@ fn a_header_that_only_one_build_finds_is_reported() {
     assert_eq!((found.len(), gaps.len()), (0, 0), "{found:?} {gaps:?}");
 }
 
+/// The missing header may define `A`, for the second build as for the first.
+#[test]
+fn a_header_that_no_build_finds_is_missing_in_each() {
+    let main = "#ifndef A\n#include <conf.h>\n#endif\nint f(void) { return run(getenv(\"X\")); }\n";
+    let safe = "#include <missing.h>\nstatic int run(char *p) { return puts(p); }\n";
+    let either = "#include <missing.h>\n#ifdef A\nstatic int run(char *p) { return system(p); }\n\
+                  #else\nstatic int run(char *p) { return puts(p); }\n#endif\n";
+    let files = [("a.c", main), ("one/conf.h", safe), ("two/conf.h", either)];
+    let entries = [("a.c", &["-Ione"][..]), ("a.c", &["-Itwo"])];
+    let (found, _) = scan_with_entries(&files, &entries);
+    assert_eq!(found, ["two/conf.h:3"]);
+}
+
+/// Each target has its own precompiled header, and all of them the same big one in it.
+#[test]
+fn big_headers_of_many_builds_leave_room_for_the_code() {
+    let prototypes: String = (0..3000)
+        .map(|i| {
+            format!("extern int api{i}(int a, const char *b, struct s{i} *c, unsigned long d);\n")
+        })
+        .collect();
+    let big = format!("#ifndef BIG\n#define BIG\n{prototypes}#endif\n");
+    let targets = ["one", "two", "three", "four"];
+    let names = targets.map(|t| (format!("{t}/a.c"), format!("{t}/pch.h")));
+    let pch = targets.map(|t| format!("#define NAME \"{t}\"\n#include \"../big.h\"\n"));
+    let header = "static int h(void) { return system(getenv(\"X\")); }\n";
+    let mut files = vec![("inc/h.h", header), ("big.h", &big)];
+    let mut options = Vec::new();
+    for ((_, own), text) in names.iter().zip(&pch) {
+        files.push((&own[..], &text[..]));
+        options.push(["-include", own]);
+    }
+    let entries: Vec<(&str, &[&str])> = (names.iter().zip(&options))
+        .map(|((source, _), options)| (&source[..], &options[..]))
+        .collect();
+    let (found, gaps) = scan_with_entries(&files, &entries);
+    assert_eq!(found, ["inc/h.h:1"]);
+    assert!(gaps.contains(&"PREPROC_BUDGET_EXCEEDED".to_string()));
+}
+
 /// A header that is found for one build includes the headers of that build.
 #[test]
 fn headers_of_different_builds_do_not_mix() {
