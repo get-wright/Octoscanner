@@ -42,7 +42,8 @@ pub struct CppProjectTypes {
     pub class_fields: FxHashMap<String, FxHashSet<String>>,
     /// Known member method names per class/struct name (for implicit-`this` calls).
     pub class_methods: FxHashMap<String, FxHashSet<String>>,
-    /// Direct base class names per class/struct name (for inherited fields/methods).
+    /// Direct base classes per class/struct name, with their template arguments (for inherited
+    /// fields/methods).
     pub class_bases: FxHashMap<String, Vec<String>>,
 }
 
@@ -153,40 +154,57 @@ impl CppProjectTypes {
     }
 
     pub fn fields_of(&self, class_name: &str) -> Option<&FxHashSet<String>> {
-        let norm = strip_template_args(class_name);
-        self.class_fields
-            .get(norm)
-            .or_else(|| self.class_fields.get(short_cpp_name(norm)))
+        entry_of(&self.class_fields, strip_template_args(class_name))
+    }
+
+    /// `class_name` and the classes it inherits from through bases that `follows` accepts, the
+    /// nearest ones first.
+    fn lineage<'a>(&'a self, class_name: &'a str, follows: fn(&str) -> bool) -> Vec<&'a str> {
+        let mut found = vec![strip_template_args(class_name)];
+        let mut next = 0;
+        while let Some(&class) = found.get(next) {
+            let bases = entry_of(&self.class_bases, class).into_iter().flatten();
+            for base in bases.filter(|base| follows(base)) {
+                let base = strip_template_args(base);
+                if !found.contains(&base) {
+                    found.push(base);
+                }
+            }
+            next += 1;
+        }
+        found
     }
 
     /// Collects all known member methods of `class_name` including inherited base class methods.
     pub(crate) fn methods_in_hierarchy(&self, class_name: &str) -> FxHashSet<String> {
-        let mut methods = FxHashSet::default();
-        let mut visited = FxHashSet::default();
-        let mut stack = vec![strip_template_args(class_name).to_string()];
-        while let Some(cur) = stack.pop() {
-            if !visited.insert(cur.clone()) {
-                continue;
+        let lineage = self.lineage(class_name, |_| true).into_iter();
+        let methods = lineage.filter_map(|class| entry_of(&self.class_methods, class));
+        methods.flatten().cloned().collect()
+    }
+
+    /// Whether `name` is a field of the class `ty` or of a base that `follows` accepts. Like any
+    /// data, a field that can be called hides functions and is never overridden.
+    fn is_field(&self, ty: &str, name: &str, follows: fn(&str) -> bool) -> bool {
+        let ty = normalize_cpp_type(ty);
+        let declares = |table, class| {
+            entry_of::<FxHashSet<String>>(table, class).is_some_and(|names| names.contains(name))
+        };
+        for class in self.lineage(strip_ptr(&ty), follows) {
+            if declares(&self.class_methods, class) {
+                return false;
             }
-            if let Some(ms) = self
-                .class_methods
-                .get(&cur)
-                .or_else(|| self.class_methods.get(short_cpp_name(&cur)))
-            {
-                methods.extend(ms.iter().cloned());
-            }
-            if let Some(bases) = self
-                .class_bases
-                .get(&cur)
-                .or_else(|| self.class_bases.get(short_cpp_name(&cur)))
-            {
-                for b in bases {
-                    stack.push(strip_template_args(b).to_string());
-                }
+            if declares(&self.class_fields, class) {
+                return true;
             }
         }
-        methods
+        false
     }
+}
+
+/// The entry of `class`, which may be written without its namespace.
+fn entry_of<'a, T>(table: &'a FxHashMap<String, T>, class: &str) -> Option<&'a T> {
+    let entry = table.get(class);
+    entry.or_else(|| table.get(short_cpp_name(class)))
 }
 
 /// Named output struct returned by [`CppCfgBuilder::finish`].
@@ -287,12 +305,13 @@ fn collect_known_types_walk(
                 {
                     for &bk in ast.child_ids(kid) {
                         if is_cpp_name_node(ast, bk) {
-                            let bname = strip_template_args(ast.node_text(bk).trim()).to_string();
-                            if !bname.is_empty() {
-                                let full_base = if !ns_stack.is_empty() && !bname.contains("::") {
-                                    join_ns(ns_stack, &bname)
+                            let base = ast.node_text(bk).trim();
+                            let name = strip_template_args(base);
+                            if !name.is_empty() {
+                                let full_base = if !ns_stack.is_empty() && !name.contains("::") {
+                                    join_ns(ns_stack, base)
                                 } else {
-                                    bname
+                                    base.to_string()
                                 };
                                 bases.push(full_base);
                             }
@@ -317,16 +336,13 @@ fn collect_known_types_walk(
                         && ast.node(member).detail
                             == AstNodeDetail::Container(ContainerKind::StructField)
                     {
-                        for (name, kind) in declared_members(ast, member) {
+                        for (name, is_method) in declared_members(ast, member) {
                             if name.starts_with('~') {
                                 has_dtor = true;
-                                continue;
-                            }
-                            if kind != MemberKind::Method {
-                                fields.insert(name.clone());
-                            }
-                            if kind != MemberKind::Field {
+                            } else if is_method {
                                 methods.insert(name);
+                            } else {
+                                fields.insert(name);
                             }
                         }
                     } else if mk == AstNodeKind::FunctionDef {
@@ -2958,6 +2974,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     None,
                     CppCallKind::FreeOrQualified,
                 )
+            } else if self.is_field(callee_node) {
+                // Which function the field leads to is not followed.
+                let field = self.lower_expr(callee_node);
+                (
+                    CallTarget::Dynamic(Box::new(field)),
+                    None,
+                    None,
+                    CppCallKind::FreeOrQualified,
+                )
             } else if ck == AstNodeKind::Attribute {
                 let ak = self.ast.child_ids(callee_node).to_vec();
                 if ak.len() == 2 {
@@ -2966,11 +2991,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let method_name =
                         strip_template_args(self.ast.node_text(method_node).trim()).to_string();
                     let recv_rv = self.lower_expr(obj_node);
-                    let rtype = self.infer_expr_type(obj_node).or_else(|| {
-                        let name = self.ast.node_text(obj_node).trim();
-                        let sym = self.resolver.lookup(self.cur_scope, name)?;
-                        self.resolver.element_types.get(&sym).cloned()
-                    });
+                    let rtype = self.receiver_type(obj_node);
                     (
                         CallTarget::Direct {
                             name: method_name,
@@ -3084,6 +3105,32 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
         self.call_kind.insert(instr_id, kind);
         Rval::new(Some(call_id), origin, RvalKind::Var(dst_lv))
+    }
+
+    /// Whether `id` is `f` in a method, `a.f` or `p->f`, and `f` is a field.
+    fn is_field(&self, id: AstNodeId) -> bool {
+        let text = |id| self.ast.node_text(id).trim();
+        match (self.ast.node(id).kind, self.ast.child_ids(id)) {
+            // A name alone is not looked up in a base that depends on a template parameter, and
+            // any base with template arguments may do so.
+            (AstNodeKind::Identifier, _) => self.class_name.as_ref().is_some_and(|class| {
+                let types = self.known_types;
+                types.is_field(class, text(id), |base| !base.contains('<'))
+            }),
+            (AstNodeKind::Attribute, &[object, name]) => self
+                .receiver_type(object)
+                .is_some_and(|class| self.known_types.is_field(&class, text(name), |_| true)),
+            _ => false,
+        }
+    }
+
+    /// The type of `object` in `object.f()`.
+    fn receiver_type(&self, object: AstNodeId) -> Option<String> {
+        self.infer_expr_type(object).or_else(|| {
+            let name = self.ast.node_text(object).trim();
+            let sym = self.resolver.lookup(self.cur_scope, name)?;
+            self.resolver.element_types.get(&sym).cloned()
+        })
     }
 
     fn infer_expr_type(&self, id: AstNodeId) -> Option<String> {
@@ -3503,17 +3550,9 @@ fn collect_global_decl<'a>(
     }
 }
 
-#[derive(PartialEq)]
-enum MemberKind {
-    Field,
-    /// The field `T (*f)()`, which is called like a method.
-    FunctionPointer,
-    /// Also a constructor or destructor.
-    Method,
-}
-
-/// The names that `member` of a class declares. `char *value, *get();` has a field and a method.
-fn declared_members(ast: &NormalizedAst, member: AstNodeId) -> Vec<(String, MemberKind)> {
+/// The names that `member` of a class declares, each with whether it is a method, which includes
+/// constructors and destructors. `char *value, *get();` has a field and a method.
+fn declared_members(ast: &NormalizedAst, member: AstNodeId) -> Vec<(String, bool)> {
     let parts = ast.child_ids(member).iter().copied();
     let parts = parts.filter(|&part| ast.node(part).kind != AstNodeKind::Operator);
     let members = parts.enumerate().filter_map(|(at, part)| {
@@ -3523,15 +3562,11 @@ fn declared_members(ast: &NormalizedAst, member: AstNodeId) -> Vec<(String, Memb
         };
         if let Some((name, ..)) = find_fn_declarator_cpp(ast, declarator) {
             let name = strip_template_args(short_cpp_name(&name?)).to_string();
-            let kind = match is_function_pointer(ast, declarator) {
-                true => MemberKind::FunctionPointer,
-                false => MemberKind::Method,
-            };
-            return Some((name, kind));
+            return Some((name, !is_function_pointer(ast, declarator)));
         }
         // Only the type is before the first declarator.
         let name = extract_declarator_ident(ast, declarator, false).filter(|_| at > 0)?;
-        Some((ast.node_text(name).trim().to_string(), MemberKind::Field))
+        Some((ast.node_text(name).trim().to_string(), false))
     });
     members.collect()
 }

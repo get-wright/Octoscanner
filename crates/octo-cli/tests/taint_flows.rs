@@ -2998,26 +2998,37 @@ fn an_overload_in_one_cpp_header_does_not_hide_another_header() {
     assert_eq!(scan(&rules, &files, &[]).findings(), expected);
 }
 
-/// An unqualified name inside a class is looked up in the class and its bases first.
+/// An unqualified name inside a class is looked up in the class and its bases first, so a field
+/// that can be called hides a function, unless the field is in a base that is not known.
 #[test]
 fn a_cpp_call_that_may_be_a_member_does_not_surely_mean_a_header_function() {
+    let header_only: &[&str] = &["pick.h"];
+    let field_only: &[&str] = &["main.cpp"];
+    let both: &[&str] = &["main.cpp", "pick.h"];
+    let field = "struct Y { Callable pick; };\n";
+    let known = format!("{field}struct Z : Y");
+    let parameter = format!("{field}template <class T> struct Z : T");
+    let dependent = format!("template <class T> {field}template <class T> struct Z : Y<T>");
     let classes = [
-        ("struct Z", "int n;", true),
-        ("struct Y { int n; };\nstruct Z : Y", "", true),
-        ("struct Z : Missing", "", false),
-        ("struct Z", "Callable pick;", false),
-        ("struct Y { Callable pick; };\nstruct Z : Y", "", false),
+        ("struct Z", "int n;", header_only),
+        ("struct Y { int n; };\nstruct Z : Y", "", header_only),
+        ("struct Z : Missing", "", both),
+        ("struct Z", "Callable pick;", field_only),
+        (&known, "", field_only),
+        (&parameter, "", both),
+        (&dependent, "", both),
     ];
     let rules = taint_rule("cpp", &["src()"], &[], false);
-    for (class, member, sure) in classes {
+    for (class, member, found_in) in classes {
         let main = format!(
             "#include \"lib/pick.h\"\n{class} {{ {member}\nvoid m() {{ sink(pick(src())); }}\n}};\n"
         );
         let call = main.lines().count() as u64 - 1;
-        let mut expected = lines("pick.h", &[1]);
-        if !sure {
-            expected.insert(("main.cpp".to_string(), call));
-        }
+        let line_in = |file| if file == "main.cpp" { call } else { 1 };
+        let expected = found_in
+            .iter()
+            .map(|&file| (file.to_string(), line_in(file)));
+        let expected: BTreeSet<_> = expected.collect();
         let files = [("a/lib/pick.h", TAKES), ("src/main.cpp", main.as_str())];
         assert_eq!(scan(&rules, &files, &[]).findings(), expected, "{main}");
     }

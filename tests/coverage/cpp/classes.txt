@@ -1031,3 +1031,76 @@ int main() {
     A a;
     a.run(src());
 }
+
+=== callable-field-is-not-a-virtual-method
+#include <functional>
+static char *pass(char *p) { return p; }
+struct Base {
+    using F = char *(*)(char *);
+    char *(*a)(char *) = pass;
+    F b = pass;
+    std::function<char *(char *)> c = pass;
+    char *(*d[1])(char *) = {pass};
+    void run(char *p) {
+        sink(a(p)); //~ report
+        sink(b(p)); //~ report
+        sink(c(p)); //~ report
+        sink(d[0](p)); //~ report
+        sink(this->a(p)); //~ report
+        sink(this->b(p)); //~ report
+        sink(this->c(p)); //~ report
+        sink(this->d[0](p)); //~ report
+    }
+};
+struct Derived : Base {
+    virtual char *a(char *p) { sink(p); return p; }
+    virtual char *b(char *p) { sink(p); return p; }
+    virtual char *c(char *p) { sink(p); return p; }
+    virtual char *d(char *p) { sink(p); return p; }
+};
+int main() {
+    Derived x;
+    char k[] = "k";
+    x.a(k), x.b(k), x.c(k), x.d(k);
+    x.run(src());
+    Base y, *z = &y;
+    sink(y.a(src())); //~ report
+    sink(z->b(src())); //~ report
+    sink(z->c(src())); //~ report
+}
+
+=== method-hides-callable-field-of-base
+static char *drop(char *) { return strdup("k"); }
+struct Base {
+    char *(*call)(char *) = drop;
+    virtual char *other(char *p) { return p; }
+};
+struct Derived : Base {
+    char *call(char *p) { sink(p); return p; } //~ report
+    char *(*other)(char *) = drop;
+    void run(char *p) { call(p); }
+};
+struct Last : Derived {
+    char *other(char *p) { return p; }
+};
+int main() {
+    Derived x;
+    x.run(src());
+    Base *y = &x;
+    char *s = y->other(src());
+    sink(s); //~ report
+}
+
+=== callable-field-in-a-base-with-template-arguments
+static char *call(char *p) { sink(p); return p; } //~ report
+static char *pass(char *p) { return p; }
+template <class T> struct Base { char *(*call)(char *) = pass; };
+template <class T> struct Derived : Base<T> {
+    void bare(char *p) { call(p); }
+    void through_this(char *p) { sink(this->call(p)); } //~ report
+};
+int main() {
+    Derived<int> x;
+    x.bare(src());
+    x.through_this(src());
+}
