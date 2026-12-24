@@ -1498,6 +1498,66 @@ func inHeader(isOn bool) {
 }
 
 
+=== pointer-moved-later-in-loop
+package m
+
+type holder struct{ pp **string }
+
+func (h *holder) move(q *string) { *h.pp = q }
+
+func inTwoTurns() {
+	x, y, z := "ok", "ok", "ok"
+	p, q := &x, &x
+	for range 3 {
+		*p = src()
+		p = q
+		q = &y
+	}
+	sink(y) //~ report
+	sink(z)
+}
+
+func byCase() {
+	x, y := src(), "ok"
+	ch := make(chan *string, 2)
+	ch <- &y
+	ch <- &y
+	p := &x
+	for range 2 {
+		select {
+		case p = <-ch:
+		}
+	}
+	*p = "ok"
+	sink(x) //~ report
+}
+
+func byCall() {
+	x, y := src(), "ok"
+	p := &y
+	h := &holder{pp: &p}
+	p = &x
+	for range 2 {
+		h.move(&y)
+	}
+	*p = "ok"
+	sink(x) //~ report
+	sink(y)
+}
+
+func byGoto() {
+	x, y, count := "ok", "ok", 0
+	p := &x
+again:
+	*p = src()
+	if count++; count < 2 {
+		p = &y
+		goto again
+	}
+	sink(y) //~ report
+}
+
+
 === function-type-with-outer-name
 package m
 

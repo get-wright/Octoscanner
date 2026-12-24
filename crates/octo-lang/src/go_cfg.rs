@@ -618,6 +618,8 @@ struct CfgBuilder<'a, 'r> {
     /// [`FunctionCfg::chain_bases`] and [`FunctionCfg::changed_since_base`].
     addresses: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
     changed_since_address: FxHashSet<AstNodeId>,
+    /// The names whose address some code in the function takes.
+    addressed: FxHashSet<&'a str>,
     /// The last instruction that may have written to each variable, and the last call, which may
     /// have written to what other functions use as well.
     last_writes: FxHashMap<VarBase, IlNodeId>,
@@ -682,6 +684,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             pointers_at: FxHashMap::default(),
             addresses: FxHashMap::default(),
             changed_since_address: FxHashSet::default(),
+            addressed: addressed_names(ast, header.node),
             last_writes: FxHashMap::default(),
             last_call: None,
             second_names: FxHashMap::default(),
@@ -713,50 +716,64 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.pointers = self.pointers_at.remove(&bb).unwrap_or_default();
     }
 
-    /// Starts lowering `bb`, a label, which later code may jump back to.
+    /// Starts lowering `bb`, a label. A `goto` may jump back to it from any later place.
     fn switch_to_label(&mut self, bb: BasicBlockId) {
         self.switch_to(bb);
-        self.pointers = std::mem::take(&mut self.pointers).doubted();
+        let nodes = subtree(self.ast, self.node);
+        let goto = AstNodeDetail::Jump(JumpKind::Goto);
+        if nodes.iter().any(|&id| self.ast.node(id).detail == goto) {
+            self.pointers = std::mem::take(&mut self.pointers).doubted();
+            self.add_assigned_by(&nodes);
+        }
     }
 
     /// Starts lowering `bb`, the start of a loop that consists of `nodes`.
     fn switch_to_loop(&mut self, bb: BasicBlockId, nodes: &[AstNodeId]) {
         self.switch_to(bb);
-        let mut moved = self.moved_in(nodes);
-        let targets = self.pointers.all_targets();
+        let mut moved = self.assigned_in(nodes);
         for pointer in self.pointers.known() {
-            let var = VarBase::Local(pointer);
-            if self.is_shared(var) || targets.contains(&var) {
+            let name = &self.resolver.symbols.symbol(pointer).name;
+            if self.addressed.contains(name.as_str()) || self.is_shared(VarBase::Local(pointer)) {
                 moved.insert(pointer);
             }
         }
-        let assigned: Vec<_> = nodes
-            .iter()
-            .flat_map(|&node| self.pointers_assigned_by(node))
-            .collect();
         self.pointers = std::mem::take(&mut self.pointers).doubted_of(&moved);
-        for (pointer, vars) in assigned {
-            self.pointers.set_possible(pointer, vars);
-        }
+        self.add_assigned_by(nodes);
     }
 
-    /// The variables that `nodes` may assign directly, or whose address they take.
-    fn moved_in(&self, nodes: &[AstNodeId]) -> BTreeSet<SymbolId> {
-        let mut named = Vec::new();
+    /// The variables that `nodes` assign by name.
+    fn assigned_in(&self, nodes: &[AstNodeId]) -> BTreeSet<SymbolId> {
+        let mut targets = Vec::new();
         for &id in nodes {
             let node = self.ast.node(id);
             let kids = self.ast.child_ids(id);
-            match node.kind {
-                AstNodeKind::Assign => named.extend(self.list_items(kids[0])),
-                AstNodeKind::UnaryOp if self.ast.op_text(id) == "&" => named.extend(kids),
-                AstNodeKind::Opaque(_) => named.extend(kids),
+            let kids = match node.kind {
+                // Such as a `case` of `select`.
+                AstNodeKind::Opaque(_) => kids,
+                AstNodeKind::Assign => &kids[..kids.len().min(1)],
                 _ if node.detail == AstNodeDetail::Clause(ClauseKind::Range) => {
-                    named.extend(self.list_items(kids[0]));
+                    &kids[..kids.len().min(1)]
                 }
-                _ => {}
+                _ => continue,
+            };
+            targets.extend(kids.iter().flat_map(|&kid| self.list_items(kid)));
+        }
+        self.local_vars(&targets)
+    }
+
+    /// Follows that `nodes`, which come later, may have run already: the pointers that they assign
+    /// may point to what they get there.
+    fn add_assigned_by(&mut self, nodes: &[AstNodeId]) {
+        let mut count = None;
+        // In `p = q; q = &y`, `p` gets `&y` one turn later than `q`.
+        while count != Some(self.pointers.possible().count()) {
+            count = Some(self.pointers.possible().count());
+            for &node in nodes {
+                for (pointer, vars) in self.pointers_assigned_by(node) {
+                    self.pointers.set_possible(pointer, vars);
+                }
             }
         }
-        self.local_vars(&named)
     }
 
     /// Follows that the reads of pointers in the loop of `nodes`, which started with the
@@ -2803,6 +2820,16 @@ fn add_pointers_to(first: VarBase, same: &mut BTreeSet<VarBase>, pointers_to: &S
         }
     }
     same.remove(&first);
+}
+
+/// The names of variables whose address is taken in `id`.
+fn addressed_names(ast: &NormalizedAst, id: AstNodeId) -> FxHashSet<&str> {
+    let nodes = subtree(ast, id).into_iter();
+    let addresses =
+        nodes.filter(|&id| ast.node(id).kind == AstNodeKind::UnaryOp && ast.op_text(id) == "&");
+    let operands = addresses.filter_map(|id| ast.child_ids(id).first().copied());
+    let names = operands.filter(|&id| ast.node(id).kind == AstNodeKind::Identifier);
+    names.map(|id| ast.node_text(id)).collect()
 }
 
 /// The names in `nodes`, which follow each other, that stand for variables declared there.

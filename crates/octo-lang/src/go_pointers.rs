@@ -112,14 +112,6 @@ impl Pointers {
         self
     }
 
-    /// The variables that some pointer points to, for sure or possibly.
-    pub(crate) fn all_targets(&self) -> BTreeSet<VarBase> {
-        let known = self.known.values().map(|pointee| pointee.var);
-        known
-            .chain(self.possible.values().flatten().copied())
-            .collect()
-    }
-
     /// What holds where a way with `self` and a way with `other` meet. A pointer is still known if
     /// both have it from the same place. It then counts from the earlier copy, so that no write is
     /// missed.
