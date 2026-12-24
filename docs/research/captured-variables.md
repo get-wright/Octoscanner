@@ -1,6 +1,6 @@
 # Captured variables: why taint stops at an inner function, and how to follow it
 
-Issue #19. Code: 9707e81. This was written before the change. Afterwards section 7 was added, and sections 4 and 6 were completed.
+Issue #19. Code: 9707e81. This was written before the change. Afterwards section 7 was added, and sections 4 and 6 were completed; both were revised again after a review.
 
 ## 1. The problem
 
@@ -49,18 +49,18 @@ What others do, from their own source code:
 
 ## 4. The choice: A
 
-Each language only says two things: which function is created where, and which variable each name means. Everything else is shared.
+Each language says which function is created where, which variable each name means, and what a capture by value copies. Linking the functions, solving and Lost taint are shared.
 
-1. **Creating an inner function is a call that may happen.** The lowered code of the outer function gets an instruction "this inner function may run from here on". It is a call without arguments, resolved to the inner function, so the call graph, the order of solving, the choice of relevant functions, Lost taint and watch mode need nothing new.
+1. **Creating an inner function is a call that may happen.** The lowered code of the outer function gets an instruction "this inner function may run from here on". It is a call without arguments, resolved to the inner function, so the call graph, the order of solving and watch mode need nothing new. The solver and the Lost taint pass share a part that decides when the function is applied again (below). The price is one more call edge for each inner function, see section 7.
 2. **The captured variables are passed along.** Inner and outer function use the same symbol, so passing one is: take the value of this symbol in the caller. What the inner function writes to a captured variable is added to the caller's value.
-3. **Nesting.** If a function inside the inner function uses the variable, the inner function captures it too, and passes it on.
-4. **Capture by value is a copy.** For C++ `[x]`, `[=]` and `[y = x]`, and for Python default arguments, the outer function copies the value into a new variable at that point, and the inner function captures the copy. No second mechanism is needed.
+3. **Nesting.** If an inner function creates or calls another one that uses the variable, it captures the variable too, and passes it on.
+4. **Capture by value is a copy.** For C++ `[x]`, `[=]` and `[y = x]`, and for Python default arguments, the outer function copies the value into a new variable at that point, and the inner function captures the copy. C++ pointers are different, see below.
 
 ### When does an inner function run?
 
-Usually nobody knows. It is passed to a function outside the project, started with `go`, deferred, stored, returned, or never seen to be called. The scanner then assumes that it may run at any moment after it was created. So it is applied at its creation, and again after each later instruction that changes a variable it captured. If two inner functions share a variable, a write by one makes the other run again, until nothing changes.
+Usually nobody knows. It is passed to a function outside the project, started with `go`, deferred, stored, returned, or never seen to be called. The scanner then assumes that it may run at any moment after it was created. So it is applied at its creation, and again after each later instruction that changes a variable it captured. If two inner functions share a variable, a write by one makes the other run again, until nothing changes. One function is applied at most 16 times after one instruction. When that is not enough, the report has LOCAL_FIXPOINT_BUDGET_EXCEEDED for the function around it.
 
-In one case it is known: if the variable that holds the function is only ever used to call it, or if the function literal is called on the spot, the function runs at those calls and nowhere else. There the value at the call counts. A function that nothing calls is treated as one that may run.
+In one case it is known: if the variable that holds the function is only ever used to call it, or if the function literal is called on the spot, the function runs at those calls and nowhere else. There the value at the call counts. A function that nothing calls is treated as one that may run. So is one that is stored through a pointer or a reference (`*t = g`), and one that is called where a variable it captures no longer exists, because another inner function put it in an outer variable.
 
 An inner function can also leave another one behind:
 
@@ -73,7 +73,39 @@ dir = os.Getenv("DIR")
 
 `setup` runs once, but the function it registers can still run after the last line. So the outer function also applies what its inner functions leave behind, after each later change.
 
-The value of the function itself carries what the function may return. So the result of `get()` is tainted when `get` is `func() string { return dir }`, also after `get` was returned or passed on.
+### What a function returns
+
+The value of a function carries what the function may return. So the result of `get()` is tainted when `get` is `func() string { return dir }`, also after `get` was returned or passed on.
+
+This is kept apart from the value's own taint, under a name of its own, as if it were a field called `()`. Only a call reads it. In `&Option{Name: "a", Get: func() string { return dir }}` neither the name nor the function is tainted. An unknown function that gets a callback may call it and return what it returned, so its result has that taint.
+
+### Arguments of a function literal
+
+A call of a function literal used to be unknown, and a tainted argument tainted its result. Now the body decides. Nothing that was found before may be lost by that (issue #20), but the body often does its work with library functions that the scanner does not know:
+
+```go
+quote := func(s string) string { var b strings.Builder; b.WriteString(s); return b.String() }
+```
+
+So if a body gives the argument to an unknown call that may keep it, the result of the literal stays tainted, as before. A call may keep an argument if it gets the address of something as well, or if nothing uses what it returns. If its result is used, that shows where the value went, and the body decides. The same holds if the body sends the argument through a channel or looks something up with it (`return table[s]`). Named functions had no such guess before, and have none now. The exception is a Python function with `nonlocal`, which was not followed before either.
+
+### C++ pointers
+
+`[p]` copies a pointer, and the copy points to the same object. `p->v = src()` in the lambda is seen outside, and what is written to the object outside is seen in the lambda. The type of `p` is often unknown (`auto`, `shared_ptr`, an iterator), so the use decides instead of a list of types. A name counts as a pointer if
+
+- it is declared with `*` or as an array parameter, or
+- the function uses it with `->` or `*p`, or
+- a lambda that is not `mutable` writes to a part of it, which C++ only allows through a pointer or handle.
+
+The lambda and the function around it then share the variable, as with `[&p]`. The same holds for `this`, and for a capture of a part of something, as in `[&r = t.v]`. A plain value such as a `std::string` is copied.
+
+This is only wrong when one side lets its pointer point to another object, with `p = other`. If a `mutable` lambda does so, or the function around it does after the lambda and never writes through the pointer, the lambda gets a copy. What is then not followed is reported by Lost taint. A step within the object (`p++`, `p = p->next`) is not such a change.
+
+### Which variable a name means
+
+A Go name is not visible in its own initial value: in `d := wrap(func() { sink(d) })` the inner `d` is an outer one, or nothing. In C++ it is, and `std::function<void()> f = [&] { f(); };` calls itself.
+
+A Python function that a class defines does not see the names of the class. The statements of the class body do, and run where the class is.
 
 ### What this means for reports
 
@@ -101,48 +133,63 @@ Issue #18 lets a rule author say that a function calls the function passed to it
 - Module-level variables of Python, and package variables of Go. They are globals, not captured variables. Lost taint still reports them.
 - The arguments of an inner function that is passed to an unknown function (issue #18). If the function writes to such an argument, Lost taint reports it.
 - Which function a variable holds when it came in as a parameter, or out of a call, a field or a map. What the function captured is followed, but the arguments of such a call are not connected. The call is reported as unresolved.
-- A value that an inner function puts into a captured variable and replaces before it ends, and a change that another function makes while the inner one runs. Only a thread, or a call back into the outer function at that moment, could make them visible. This is not reported.
+- A function that came in as a parameter and is passed on to an unknown function: that the result may be what the function returns is not known to the callers. The same holds for `t.get()` when `t` is a parameter or a captured variable. Lost taint reports both. Following them doubled the time of the largest project, and lost findings there to limits.
+- A value that goes from a function literal through a goroutine and a channel, or through `once.Do`, into its result. The guess for unknown calls was right about these. Both are reported by Lost taint.
+- A value that an inner function puts into a captured variable and replaces before it ends. Another inner function may see it, if it runs at that moment. Lost taint reports the assignment that replaces the value, if there is such another function.
 - A Python default value when the caller passes a clean argument. The parameter may still have the default, so this can be a false finding.
-- Statements directly in the body of a Python class inside a function, such as `x = run(dir)`. Bodies of classes are not executed by the analysis, with or without a capture.
+- What a Python class in a function defines, when it is read as an attribute (`A.x`), and the bodies of classes outside functions. Lost taint does not report this. It was the same before.
+- In `s := &S{a: "k", get: func() string { return src() }}` it is not known which field has the function, so a call of any part of `s` returns the taint. Passing `s.get` itself on to an unknown function is not followed.
+- A Go pointer to a local variable that is used in a function literal (`p := &x`, then `*p = v` in the literal). Lost taint reports it.
+- A C++ function in a member with a default value (`std::function<S()> get = [] { ... };`). It is analysed, but calls through the member do not find it, and are not reported. It was the same before.
 
 ## 7. Results
 
-Measured on 3ec9559 against 9707e81.
+Measured on 8b87d3a against 9707e81.
 
 ### Generated programs
 
-A script writes one random program in three languages: up to three levels of inner functions that read, write, copy, hide and return shared variables, and are called, stored or passed on. The Python and C++ versions are run 150 times each with random branches and random callbacks, which gives the lines that taint can reach. The Go answers come from the Python run. These are 480 programs with 2,594 sinks.
+A script writes one random program in three languages: up to three levels of inner functions that read, write, copy, hide and return shared variables, and are called, stored or passed on. The Python and C++ versions are run 150 times each with random branches and random callbacks, which gives the lines that taint can reach. The Go answers come from the Python run. These are 640 programs with 3,589 sinks.
 
-| | Lines reached | Before: missed | Now: missed | Now: false | OpenGrep, one function: missed / false | OpenGrep, one file: missed / false |
-|---|---|---|---|---|---|---|
-| Python | 936 | 279 | 2 | 9 | 148 / 4 | 105 / 23 |
-| C++ | 925 | 696 | 1 | 25 | 194 / 3 | 171 / 21 |
-| Go | 936 | 290 | 11 | 18 | 231 / 3 | 176 / 24 |
+| | Lines reached | Before: missed / false | Now: missed / false | OpenGrep, one function: missed / false | OpenGrep, one file: missed / false |
+|---|---|---|---|---|---|
+| Python | 1,363 | 427 / 3 | 1 / 18 | 253 / 10 | 190 / 43 |
+| C++ | 1,326 | 968 / 1 | 3 / 64 | 268 / 6 | 219 / 34 |
+| Go | 1,363 | 444 / 2 | 11 / 28 | 363 / 6 | 245 / 45 |
 
-- The two in Python, the one in C++ and two of those in Go need a callback that runs between two neighbouring statements (section 6). The other nine in Go pass an argument to a function that came out of a call.
-- The nine false ones in Python need an order that cannot happen: a variable is tainted in one branch and the function is created in the other, or a loop runs zero times where it always runs twice. C++ and Go have the same nine.
-- The other sixteen in C++ come from the test, which ends a callback with its block. The same lines are true in Python, where a callback can live longer.
-- The other nine in Go use a copy that keeps its value between calls, which the Python version does not. Those that were read are true in Go.
+- The one in Python, the three in C++ and one of those in Go need a callback that runs between two neighbouring statements (section 6). The other ten in Go pass an argument to a function that came out of a call.
+- Those of the false ones that were read need an order that cannot happen: a variable is tainted in one branch and the function is created in the other, or a loop runs zero times where it always runs twice. C++ has more of them because the test ends a callback with its block; the same lines are true in Python, where a callback can live longer. Some in Go use a copy that keeps its value between calls, which the Python version does not.
 
 ### Projects
 
 | | Time | Memory | Places |
 |---|---|---|---|
-| Prometheus, taint | 2.6 s → 3.4 s | 593 → 685 MiB | 7 → 11 |
-| Django, taint | 0.75 s → 0.76 s | 346 → 355 MiB | 0 → 0 |
-| Redis, taint | 14.9 s → 15.2 s | about 1,130 MiB | 39 → 39, same output |
-| Caddy 2.8.4, broad rules | 6.6 s → 7.0 s | 601 → 952 MiB | 1,252 → 1,479, none lost |
-| Celery 5.4.0, broad rules | 0.31 s → 0.29 s | 122 → 128 MiB | 21 → 21 |
+| Prometheus, taint | 2.7 s → 4.7 s | 601 → 740 MiB | 7 → 11 |
+| Django, taint | 0.8 s → 0.8 s | 337 → 361 MiB | 0 → 0 |
+| Redis, taint | 15 s → 17 s | about 1,120 MiB | 39 → 39 |
+| Caddy 2.8.4, broad rules | 6.1 s → 6.3 s | 538 → 938 MiB | 1,073 → 1,317, one lost |
+| restic 0.17.3, one broad rule | 4.4 s → 11.8 s | 789 → 1,582 MiB | 165 → 190, none lost |
+| restic 0.17.3, taint | 0.6 s → 1.5 s | 165 → 239 MiB | 4 → 7 |
+| Caddy 2.8.4, taint | 1.1 s → 1.5 s | 115 → 263 MiB | 2 → 2 |
+| Celery 5.4.0, broad rules | 0.3 s → 0.3 s | 120 → 128 MiB | 21 → 21 |
+| Drogon 1.9.7, broad rules | 0.4 s → 0.4 s | 136 → 150 MiB | 0 → 0 |
 
-The search rules give the same output as before on Prometheus, Django and Redis.
+"Taint" are the rules that Octoscanner is measured with. The broad rules were written for this test, with many common calls as sources and sinks. The search rules give the same output as before on Prometheus, Django and Redis.
 
 The four new places in Prometheus:
 
 - `tsdb/wlog/reader_test.go:302` is the flow of the issue. `tsdb/wlog/wlog.go:460` and `tsdb/fileutil/dir_unix.go:22` come from the same directory name. All three are true.
 - `opentsdb/client.go:107` is false. The tainted value is an authentication token, and the sink uses the address from another field of the same struct literal. The scanner taints such a literal as a whole. That was so before, but the flow ended at a function literal.
 
-Of the 227 new places in Caddy, 200 have a trace that passes through an inner function. The other 27 were not explained one by one. In 18 of the 200 that were read, the step through the inner function was right every time. Eight of those 18 start at an error text, and most of them go on through a configuration object that is tainted as a whole, which is the same imprecision as in the last item above. The rules were made broad on purpose, and the memory grows with the number of findings (12,639 to 19,764).
+The lost place in Caddy was false: it went from the text of an error to a storage object to the names in it.
 
-### Cost of extreme code
+Many of the 245 new places in Caddy are false as well. Of ten that were read, four are true: they come from the text of an imported configuration file. The other six start at an error text: `a, err := f()` gives the taint of the error to `a` too, and `a` is an object that is then tainted as a whole. The same kinds of false findings were there before. There are more now because more flows go on past a function literal. The traces do not always show that step: they end after 32 steps, and it is visible in 62 of the 245.
 
-A function with 800 inner functions over 10 shared variables takes 0.08 s. The worst case found has 1,600 inner functions in one function and a new tainted value after each of them: 4 s and 450 MiB, because each value may be seen by every inner function before it.
+### What it costs, and why
+
+The solver only looks at functions that lie between a source and a sink. An inner function is now connected to the one around it, so more functions do. In restic, with 4,076 functions of which 1,072 are inner, 2,590 have to be solved instead of 1,698. The time is spread over all of them. The slowest one takes 7%. There are also more flows to keep, with 2,932 findings instead of 1,531.
+
+Prometheus takes 8.3 s on one core before, and 14.5 s now. Of the 6.2 s, 2.7 s come from connecting the inner functions, 1.6 s mostly from keeping what a function returns apart from its value, and 1.7 s mostly from Go's `x += y`, `copy` and writes through `*p` (issue #22).
+
+Two ways to save were measured and dropped. Leaving out the creation of functions that neither capture nor return anything removes 3% of the functions to solve, and no time. Leaving out every connection that cannot carry taint in the direction that is asked for would remove 9%. The inner functions of real code do use the variables around them.
+
+The worst case found is test code with nested `Describe` and `It` blocks that share variables: every block may run at any time, and may see what any other wrote. With 200 blocks and 20 variables this takes 0.5 s. With 600 blocks and 40 variables it takes 0.6 s if all are in one context, 6 s with 5 contexts, and 25 s and 467 MiB with 20 contexts, each of which writes all variables before its tests. A review of the first version measured 33 s for this. A function with 800 inner functions over 10 shared variables takes 0.08 s.

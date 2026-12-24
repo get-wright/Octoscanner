@@ -66,7 +66,8 @@ pub struct FunctionSummary {
     /// `(mutated_param_path, local_source_id)` for internal sources written into a receiver/out-param.
     pub internal_source_to_param_mutation: BTreeSet<(AccessPath, u32)>,
     /// The captured variables, by their place in [`Nesting::captures`](octo_core::Nesting), that
-    /// hold a pointer the function writes through. Other writes to a whole captured variable replace the value it holds.
+    /// hold a pointer the function writes through. Other writes to a whole captured variable
+    /// replace the value it holds.
     pub captures_written_through: BTreeSet<u32>,
     /// The declared parameters given to unknown code that may keep them where the function does
     /// not see it, if a call of the function [was a guess](was_guessed) before.
