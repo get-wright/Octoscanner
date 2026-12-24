@@ -509,3 +509,19 @@ int main() {
         i++;
     }
 }
+
+=== character-types-with-other-names
+typedef unsigned char byte_type;
+using bytes = byte_type *;
+using number = int;
+int main() {
+    bytes b = (bytes)calloc(64, 1);
+    strcpy((char *)b + 1, src());
+    int one = 1;
+    *b = one;
+    sink((char *)b + 1); //~ report
+    number *p = new number(nsrc());
+    sink(*p); //~ report
+    *p = one;
+    sink(*p);
+}

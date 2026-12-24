@@ -1091,12 +1091,16 @@ fn what_is_not_followed_in_writes_and_loops_is_reported() {
     let place = "int *place(void);\nvoid f(void) { *place() ";
     let class =
         "struct R { void run(const char *s); };\nvoid f(R (&all)[2]) { for (auto &r : all) ";
+    // Either of the two may be the pointer.
+    let sum = "struct B { char *at; };\nvoid f(struct B b, index i) { *(i + b.at) ";
     let written = "(long)getenv(\"A\")";
     for (file, start, lost) in [
         ("a.c", place, format!("= {written}")),
         ("a.c", place, format!("+= {written}")),
         ("a.cc", place, format!("+= {written}")),
         ("a.cc", class, "r.run(getenv(\"A\"))".to_string()),
+        ("a.c", sum, format!("= {written}")),
+        ("a.cc", sum, format!("= {written}")),
     ] {
         for (value, is_reported) in [(lost.clone(), true), (lost.replace("getenv", "f"), false)] {
             let proj = TempProject::new("lost-write");

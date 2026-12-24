@@ -353,7 +353,7 @@ struct CSymbolResolver<'a> {
     symbols: FileSymbols,
     frames: Vec<CScopeFrame>,
     module_scope: ScopeId,
-    pointees: Pointees,
+    pointees: Pointees<'a>,
 }
 
 impl<'a> CSymbolResolver<'a> {
@@ -363,7 +363,7 @@ impl<'a> CSymbolResolver<'a> {
             symbols: FileSymbols::default(),
             frames: Vec::new(),
             module_scope: ScopeId(0),
-            pointees: Pointees::default(),
+            pointees: Pointees::new(ast),
         }
     }
 
@@ -406,7 +406,7 @@ impl<'a> CSymbolResolver<'a> {
         });
         frame.locals.insert(name, id);
         self.symbols.node_symbols.insert(ident_node, id);
-        self.pointees.declare(self.ast, id, ident_node);
+        self.pointees.declare(id, ident_node);
         id
     }
 

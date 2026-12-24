@@ -469,5 +469,45 @@ int main() {
     sink(*p);
     *p = n;
     *p = 'x';
-    sink(*p); //~ clean, gap no-issue: `*p = 'x'` for a type that is not known to be a number
+    sink(*p);
+}
+
+=== index-of-named-type-before-pointer
+typedef unsigned long number;
+struct B { char *cur; };
+int main() {
+    char m[64] = {0}, *s = src();
+    struct B b = {m};
+    number i = 0;
+    for (; i < 6; i++) *(i + b.cur) = s[i];
+    sink(i);
+    sink(b.cur); //~ report
+    char n[64] = {0};
+    struct B c = {n};
+    for (i = 0; i < 6; i++) *(c.cur + i) = s[i];
+    sink(i);
+    sink(c.cur); //~ report
+}
+
+=== character-types-with-other-names
+typedef unsigned char byte;
+typedef byte *bytes, block[64];
+typedef int number;
+int main() {
+    byte *a = calloc(64, 1);
+    bytes b = calloc(64, 1);
+    block c = {0};
+    strcpy((char *)a + 1, src());
+    strcpy((char *)b + 1, src());
+    strcpy((char *)c + 1, src());
+    int one = 1;
+    *a = one;
+    *b = one;
+    *c = one;
+    sink((char *)a + 1); //~ report
+    sink((char *)b + 1); //~ report
+    sink((char *)c + 1); //~ report
+    number n = nsrc(), *p = &n;
+    *p = one;
+    sink(n);
 }

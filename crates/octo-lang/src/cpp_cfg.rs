@@ -931,7 +931,7 @@ struct CppSymbolResolver<'a> {
     aliases: FxHashMap<SymbolId, Lval>,
     /// The [`pointer_names`] of the last function they were asked for.
     pointers: Option<(AstNodeId, PointerNames<'a>)>,
-    pointees: Pointees,
+    pointees: Pointees<'a>,
     /// The types of the variables of range-based loops. They only say which method a call means: as
     /// types of arguments they would rule out functions that need a conversion.
     element_types: FxHashMap<SymbolId, String>,
@@ -947,7 +947,7 @@ impl<'a> CppSymbolResolver<'a> {
             scope_bindings: Vec::new(),
             aliases: FxHashMap::default(),
             pointers: None,
-            pointees: Pointees::default(),
+            pointees: Pointees::new(ast),
             element_types: FxHashMap::default(),
             next_sym: 0,
             next_callable: 0,
@@ -989,7 +989,7 @@ impl<'a> CppSymbolResolver<'a> {
         });
         self.scope_bindings[scope.0 as usize].insert(name, sym);
         self.symbols.node_symbols.insert(ident_node, sym);
-        self.pointees.declare(self.ast, sym, ident_node);
+        self.pointees.declare(sym, ident_node);
         sym
     }
 
