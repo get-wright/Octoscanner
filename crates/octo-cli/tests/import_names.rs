@@ -1796,8 +1796,8 @@ fn a_name_that_may_be_the_files_own_does_not_suppress_a_finding() {
             Some(5),
         ),
         (
-            "from html import escape\ndef f():\n    global escape\n    escape = lambda x: x\n    sink(escape(src()))\n",
-            Some(5),
+            "from html import escape\ndef f():\n    global escape\n    if RAW:\n        escape = lambda x: x\n    sink(escape(src()))\n",
+            Some(6),
         ),
         (
             "from html import escape\ndef f(raw):\n    if raw:\n        escape = str\n    else:\n        from html import escape\n    sink(escape(src()))\n",
@@ -2513,6 +2513,43 @@ fn a_nonlocal_import_stays_in_the_function_that_has_the_name() {
         let source = format!("def outer():\n    from b import f\n{inner}    go()\n    f(1)\n");
         assert_python("a.f(...)", &source, lines);
     }
+    // A class that binds the name does not see the one of the function around it.
+    let source = "from a import f\ndef outer():\n    f = 1\n    class K:\n        f(1)\n        f = 2\n    class L:\n        f(1)\n";
+    assert_python("a.f(...)", source, &[5]);
+}
+
+/// In a function that says `global` or `nonlocal`, statements count in order, as elsewhere.
+#[test]
+fn a_function_knows_what_it_made_of_a_global_name() {
+    for (body, lines) in [
+        ("    f = own\n    f(1)\n", &[][..]),
+        ("    f(1)\n    f = own\n    f(1)\n", &[4]),
+        ("    if x:\n        f = own\n    f(1)\n", &[6]),
+        (
+            "    if x:\n        f = own\n    else:\n        return\n    f(1)\n",
+            &[],
+        ),
+        (
+            "    try:\n        pass\n    finally:\n        if x:\n            f = own\n        else:\n            raise E\n    f(1)\n",
+            &[],
+        ),
+        ("    f = own\n    from a import f\n    f(1)\n", &[6]),
+        ("    for x in y:\n        f(1)\n        f = own\n", &[5]),
+        // Another function may have run in between.
+        (
+            "    f = own\n    g()\n    f(1)\ndef g():\n    global f\n    from a import f\n",
+            &[6],
+        ),
+    ] {
+        let source = format!("from a import f\ndef k(x):\n    global f\n{body}");
+        assert_python("a.f(...)", &source, lines);
+    }
+    let source = "def o():\n    from a import f\n    def k():\n        nonlocal f\n        f(1)\n        f = own\n        f(1)\n";
+    assert_python("a.f(...)", source, &[5]);
+    // What the module itself binds counts in order too.
+    let source =
+        "from a import f\nf(1)\nfrom b import f\nf(1)\ndef k():\n    global f\n    f = own\n";
+    assert_python("a.f(...)", source, &[2]);
 }
 
 /// Sources, sinks and sanitizers inside a function literal, whose names are imported outside it.

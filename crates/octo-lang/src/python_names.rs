@@ -195,10 +195,20 @@ struct Scope {
     now: State,
     /// Every value the scope ever gives each name.
     ever: State,
-    /// Names a nested function also assigns, by `global` or `nonlocal`.
-    shared: FxHashSet<usize>,
+    /// Names that functions in it also assign, by `global` or `nonlocal`.
+    shared: FxHashMap<usize, Shared>,
+    /// Names from further out that only this function assigns, so it knows their values.
+    controls: FxHashSet<usize>,
     /// Names it declares `global`, which they are in the functions in it as well.
     globals: FxHashSet<usize>,
+}
+
+#[derive(Copy, Clone)]
+struct Shared {
+    /// What the functions make of the name.
+    values: Values,
+    /// The body of the function if only one does.
+    only: Option<AstNodeId>,
 }
 
 /// The place of `item` in a list of what is known, where it is added if it is new and `max` allows.
@@ -542,8 +552,14 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The bindings nested functions make here through `global` or `nonlocal`.
-    fn outer_bindings(&self, id: AstNodeId, jump: JumpKind, out: &mut Vec<Binding<'a>>) {
+    /// The bindings nested functions make here through `global` or `nonlocal`, each with the
+    /// body it is in.
+    fn outer_bindings(
+        &self,
+        id: AstNodeId,
+        jump: JumpKind,
+        out: &mut Vec<(AstNodeId, Binding<'a>)>,
+    ) {
         let ast = self.ast;
         let children = ast.child_ids(id);
         let mut inner = Vec::new();
@@ -568,9 +584,12 @@ impl<'a> Resolver<'a> {
                         .iter()
                         .for_each(|&part| self.parameter_names(part, &mut names));
                     names.retain(|name| !is_declared(name));
-                    inner.retain(|binding| names.iter().all(|name| name.name() != binding.name()));
+                    inner.retain(|(_, binding)| {
+                        names.iter().all(|name| name.name() != binding.name())
+                    });
                 }
-                out.extend(own.into_iter().filter(is_declared));
+                let own = own.into_iter().filter(is_declared);
+                out.extend(own.map(|binding| (body, binding)));
             }
         }
         out.append(&mut inner);
@@ -615,7 +634,8 @@ impl<'a> Resolver<'a> {
             kind,
             now: State::default(),
             ever: State::default(),
-            shared: FxHashSet::default(),
+            shared: FxHashMap::default(),
+            controls: FxHashSet::default(),
             globals: FxHashSet::default(),
         };
         for parameter in parameters {
@@ -656,12 +676,17 @@ impl<'a> Resolver<'a> {
                     self.outer_bindings(id, jump, &mut outer);
                 }
                 // What this function declares `nonlocal` itself belongs further out.
-                outer
-                    .retain(|binding| !binding.name().is_some_and(|name| elsewhere.contains(name)));
-                for binding in outer {
+                outer.retain(|(_, binding)| {
+                    !binding.name().is_some_and(|name| elsewhere.contains(name))
+                });
+                for (function, binding) in outer {
                     self.apply(&binding, |at, bind| {
-                        scope.ever.add(at, bind(Values::default()));
-                        scope.shared.insert(at);
+                        let values = bind(Values::default());
+                        scope.ever.add(at, values);
+                        let only = Some(function);
+                        let shared = scope.shared.entry(at).or_insert(Shared { values, only });
+                        shared.values = shared.values.or(values);
+                        shared.only = shared.only.filter(|_| shared.only == only);
                     });
                 }
             }
@@ -675,10 +700,25 @@ impl<'a> Resolver<'a> {
             });
         }
         self.scopes.push(scope);
+        for name in elsewhere {
+            if let Some(&at) = self.index.get(name)
+                && let Some((owner, values)) = self.find(at)
+                && owner.shared.get(&at).and_then(|shared| shared.only) == body.first().copied()
+            {
+                self.scope().now.set(at, values);
+                self.scope().controls.insert(at);
+            }
+        }
     }
 
     /// What `at` may be in the current statement.
     fn lookup(&self, at: usize) -> Values {
+        self.find(at)
+            .map_or(Values::default(), |(_, values)| values)
+    }
+
+    /// The scope that has the name, and what it may be in the current statement.
+    fn find(&self, at: usize) -> Option<(&Scope, Values)> {
         // Whether the scopes further out are where they were when this code was reached.
         let mut current = true;
         let mut is_global = false;
@@ -690,24 +730,29 @@ impl<'a> Resolver<'a> {
             }
             is_global |= scope.globals.contains(&at);
             let (now, ever) = (scope.now.get(at), scope.ever.get(at));
-            let in_order = current || (scope.kind == ScopeKind::Module && now.is_bound());
-            let values = if in_order && !scope.shared.contains(&at) {
-                now
-            } else {
-                Values {
+            if current && scope.controls.contains(&at) {
+                return Some((scope, now));
+            }
+            let values = match scope.shared.get(&at) {
+                None if current || (scope.kind == ScopeKind::Module && now.is_bound()) => now,
+                // Any call may have run one of the functions.
+                Some(shared) if current => now.or(shared.values),
+                _ => Values {
                     either: now.either,
                     maybe: now.maybe | (ever.stars & !now.stars),
                     ..ever
-                }
+                },
             };
             if scope.kind == ScopeKind::Module
                 || (ever.is_bound() && (scope.kind != ScopeKind::Class || values.is_bound()))
             {
-                return values;
+                return Some((scope, values));
             }
             current &= scope.kind != ScopeKind::Function;
+            // A class body does not see what the functions around it call by a name of its own.
+            is_global |= ever.is_bound();
         }
-        Values::default()
+        None
     }
 
     /// Binds names in order.
@@ -1202,13 +1247,14 @@ impl<'a> Resolver<'a> {
     /// The other names of the module's top level, `__all__` and `import *`.
     fn define(&self, body: &[AstNodeId], exports: &mut PythonExports) {
         let ast = self.ast;
-        let mut bindings = Vec::new();
+        let (mut bindings, mut outer) = (Vec::new(), Vec::new());
         for &id in body {
             self.bindings(id, &mut bindings);
             if self.declares_outer {
-                self.outer_bindings(id, JumpKind::Global, &mut bindings);
+                self.outer_bindings(id, JumpKind::Global, &mut outer);
             }
         }
+        bindings.extend(outer.into_iter().map(|(_, binding)| binding));
         let mut lists = 0;
         for binding in bindings {
             match binding {
