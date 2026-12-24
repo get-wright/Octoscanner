@@ -69,14 +69,14 @@ pub(crate) fn solve_rules(
         LostTaint::FoundByCaller => solve_taint_flows,
     };
     solve_each(pool, rule_ids.into_iter().collect(), |rule_id| {
-        solve(
+        without_summaries(solve(
             model,
             &cfg_map,
             &raw_specs_by_file,
             rule_id,
             library_models,
             limits,
-        )
+        ))
     })
 }
 
@@ -108,7 +108,7 @@ pub(crate) fn solve_bound_rules(
         pool,
         bound_by_rule.into_iter().collect(),
         |(rule_id, bound)| {
-            solve_taint_rule_with_bound_specs(
+            without_summaries(solve_taint_rule_with_bound_specs(
                 model,
                 &cfg_map,
                 &bound,
@@ -116,9 +116,16 @@ pub(crate) fn solve_bound_rules(
                 rule_id,
                 library_models,
                 limits,
-            )
+            ))
         },
     )
+}
+
+/// Frees the summaries of a solved rule. They can take as much memory as all CFGs, and
+/// nothing reads them once the findings are there.
+fn without_summaries(mut output: InterprocOutput) -> InterprocOutput {
+    output.summaries = BTreeMap::new();
+    output
 }
 
 pub(crate) fn cfgs_by_function<'a>(

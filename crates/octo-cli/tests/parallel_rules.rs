@@ -1,7 +1,8 @@
-//! Watch solves the taint rules of an edit at the same time, in every language.
+//! Watch solves the taint rules of an edit at the same time, in every language. In Go, C and C++,
+//! where the next edit solves them again, it keeps little of a rule once it is solved.
 //!
-//! The allocator of this test program makes two threads wait for each other, so the test does not
-//! depend on how fast they are.
+//! The allocator of this test program counts, and makes two threads wait for each other, so the
+//! tests do not depend on how fast they are.
 
 mod memory_workspace;
 
@@ -23,6 +24,8 @@ static NOBODY_CAME: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static IS_TEST_THREAD: Cell<bool> = const { Cell::new(false) };
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    /// The bytes in use, and the most there have been.
+    static HELD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 struct MeetingAllocator;
@@ -51,11 +54,16 @@ fn wait_for_a_second_worker() {
 unsafe impl GlobalAlloc for MeetingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         wait_for_a_second_worker();
+        let (held, most) = HELD.get();
+        let held = held + layout.size();
+        HELD.set((held, most.max(held)));
         // SAFETY: the caller meets the contract of `alloc`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        let (held, most) = HELD.get();
+        HELD.set((held.saturating_sub(layout.size()), most));
         // SAFETY: `pointer` comes from `alloc` above, with this layout.
         unsafe { System.dealloc(pointer, layout) }
     }
@@ -131,5 +139,55 @@ fn watch_solves_two_rules_at_the_same_time() {
         assert_eq!(result.report.findings.len(), 2, "{file}");
         assert_eq!(ARRIVED.load(Ordering::SeqCst), 2, "busy workers in {file}");
         assert!(!NOBODY_CAME.load(Ordering::SeqCst), "one by one in {file}");
+    }
+}
+
+/// The most bytes that a watch of one file holds while it solves `rules` rules with one job.
+fn held_while_solving(rules: usize, (file, code): (&str, &str)) -> usize {
+    let mut rules_yaml = String::from("rules:\n");
+    for i in 0..rules {
+        rules_yaml += &format!(
+            "  - {{id: rule{i}, languages: [go, c], mode: taint, message: m, severity: ERROR, \
+             pattern-sources: [{{pattern: src()}}], pattern-sinks: [{{pattern: sink(...)}}]}}\n"
+        );
+    }
+    let config = EngineConfig {
+        jobs: 1,
+        ..EngineConfig::default()
+    };
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let adapter = InMemoryWatchAdapter::from_files([(file, code)]);
+    let before = HELD.get().0;
+    HELD.set((before, before));
+    WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+    HELD.get().1 - before
+}
+
+#[test]
+fn a_solved_rule_does_not_hold_its_summaries() {
+    IS_TEST_THREAD.set(true);
+    // The summary of every function in the chain lists all sinks. The source has to be there for the
+    // chain to be solved, but nothing is found.
+    let sinks = "\tsink(p);\n".repeat(100);
+    let mut chain = String::new();
+    for i in 0..100 {
+        chain += &format!("FUNC f{i}(PARAM) {{\n\tf{}(p);\n}}\n", i + 1);
+    }
+    chain += &format!("FUNC f100(PARAM) {{\n{sinks}}}\n");
+    chain += "FUNC start(PARAM) {\n\tsrc();\n\tf0(p);\n}\n";
+    let go =
+        "package a\n".to_string() + &chain.replace("FUNC", "func").replace("PARAM", "p string");
+    let c = chain.replace("FUNC", "void").replace("PARAM", "char *p");
+    for program in [("a.go", go.as_str()), ("a.c", c.as_str())] {
+        let one = held_while_solving(1, program);
+        let eight = held_while_solving(8, program);
+        assert!(
+            eight < one * 2,
+            "{}: {one} bytes for one rule, {eight} for eight",
+            program.0
+        );
     }
 }
