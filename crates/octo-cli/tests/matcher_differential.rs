@@ -2809,8 +2809,8 @@ fn names_match_through_imports_in_both_matchers() {
         source,
         &[7],
     );
-    let go = "package m\nimport h \"net/http\"\nimport . \"os\"\nfunc f(c h.Client, a Signal) {\n\
-              \th.Get(1)\n\tx := Getenv(2)\n\ty := &h.Client{}\n\tz := FileInfo{}\n}\n";
+    let go = "package m\nimport h \"net/http\"\nimport o \"os\"\nfunc f(c h.Client, a o.Signal) {\n\
+              \th.Get(1)\n\tx := o.Getenv(2)\n\ty := &h.Client{}\n\tz := o.FileInfo{}\n}\n";
     assert_each(
         LanguageId::Go,
         go,

@@ -1,40 +1,32 @@
-//! What a package name in Go code means, for packages the file renames or imports with a dot.
+//! What a package name in Go code means, for packages the file renames.
 //!
 //! A package imported in the plain way is always written by its own name, as rules write it.
-//! `import h "net/http"` makes `h` mean `http`, except where a variable `h` hides it, and after
-//! `import . "os"` a capitalized name that is not declared here is from `os`.
+//! `import h "net/http"` makes `h` mean `http`, except where a variable `h` hides it.
 //!
 //! A package goes by the name in its `package` clause. For one outside the project that is not
 //! known, and the last part of the import path is taken without a version: `yaml` for
 //! `gopkg.in/yaml.v3`.
+//!
+//! Not followed: `import . "os"`, after which `Exit` is `os.Exit`.
 
 use crate::ParseLimits;
 use crate::go_index::{GoImportAlias, extract_imports, strip_major_version_suffix};
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
-use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
-    ImportedNamesBuilder, NormalizedAst,
-};
+use octo_core::{AstNodeId, AstNodeKind, ByteSpan, FullName, ImportedNamesBuilder, NormalizedAst};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::ops::Range;
 
-/// What a Go file imports under another name, and what it adds to its package.
+/// What a Go file imports under another name, and the package it belongs to.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GoImports {
     pub(crate) uses: BTreeSet<Import>,
     pub(crate) package: Box<str>,
-    /// The capitalized names declared at the top level.
-    pub(crate) declared: BTreeSet<Box<str>>,
 }
 
 /// The name an import stands for as far as its path tells.
 pub(crate) fn name_alone(import: &Import) -> Option<FullName> {
-    let package = package_name(&import.module)?;
-    Some(match &*import.path {
-        "" => FullName::sure(package),
-        name => FullName::guess(format!("{package}.{name}")),
-    })
+    package_name(&import.module).map(FullName::sure)
 }
 
 /// The name of the package at an import path by convention, if the path has one.
@@ -65,342 +57,157 @@ pub(crate) fn resolve(
     targets: &ImportTargets,
     limits: &ParseLimits<'_>,
 ) -> Option<ResolvedNames> {
-    let mut resolver = Resolver {
-        ast,
-        targets,
-        renamed: FxHashMap::default(),
-        dots: Vec::new(),
-        declared: BTreeSet::new(),
-        local: Vec::new(),
-        names: ImportedNamesBuilder::default(),
-        uses: BTreeSet::new(),
-    };
-    let mut package = "";
+    let mut facts = GoImports::default();
     let mut imports = Vec::new();
-    let top = ast.child_ids(ast.root);
-    for &id in top {
+    for &id in ast.child_ids(ast.root) {
         match ast.node(id).kind {
             AstNodeKind::Import => extract_imports(ast, id, &mut imports),
-            AstNodeKind::FunctionDef => {
-                // A method starts with its receiver.
-                if let Some(&name) = ast.child_ids(id).first() {
-                    resolver.declare_top(name);
-                }
-            }
             AstNodeKind::Declaration if ast.node_text(id).starts_with("package") => {
-                package = ast.child_ids(id).first().map_or("", |&n| ast.node_text(n));
-            }
-            AstNodeKind::Declaration => {
-                for &spec in ast.child_ids(id) {
-                    for name in resolver.declared_names(spec) {
-                        resolver.declare_top(name);
-                    }
-                }
+                let name = ast.child_ids(id).first();
+                facts.package = name.map_or("", |&name| ast.node_text(name)).into();
             }
             _ => {}
         }
     }
-    for import in imports {
-        match import.alias {
-            GoImportAlias::Named(name) => {
-                let import = Import::module(import.path.into());
-                resolver.renamed.insert(name, import);
-            }
-            GoImportAlias::Dot => resolver.dots.push(import.path.into()),
-            GoImportAlias::Default | GoImportAlias::Blank => {}
-        }
-    }
-    if !resolver.renamed.is_empty() || !resolver.dots.is_empty() {
-        for &id in top {
-            if limits.interrupted() {
+    let renamed = imports.into_iter().filter_map(|import| match import.alias {
+        GoImportAlias::Named(name) => Some((name, Import::module(import.path.into()))),
+        _ => None,
+    });
+    let renamed: FxHashMap<String, Import> = renamed.collect();
+    let mut names = ImportedNamesBuilder::default();
+    if !renamed.is_empty() {
+        let is_renamed = |id: AstNodeId| renamed.contains_key(ast.node_text(id));
+        // Where each name is a variable, a type or a parameter instead.
+        let mut hidden: FxHashMap<&str, Vec<Range<u32>>> = FxHashMap::default();
+        let mut uses = Vec::new();
+        for at in 0..ast.nodes.len() {
+            if at.is_multiple_of(1024) && limits.interrupted() {
                 return None;
             }
-            resolver.walk(id);
+            let id = AstNodeId(at as u32);
+            for (name, place) in declared(ast, id) {
+                if is_renamed(name) {
+                    hidden.entry(ast.node_text(name)).or_default().push(place);
+                }
+            }
+            if ast.node(id).kind == AstNodeKind::Attribute || is_qualified_type(ast, id) {
+                uses.extend(ast.child_ids(id).first().filter(|&&base| is_renamed(base)));
+            }
+        }
+        for id in uses {
+            let (name, start) = (ast.node_text(id), ast.node(id).span.start);
+            let places = hidden.get(name).into_iter().flatten();
+            if places.into_iter().any(|place| place.contains(&start)) {
+                continue;
+            }
+            let import = &renamed[name];
+            for name in Meaning::of(import.clone()).names(targets, name_alone) {
+                let name = names.intern(&name);
+                names.insert(id, name);
+            }
+            facts.uses.insert(import.clone());
         }
     }
     Some(ResolvedNames {
-        names: resolver.names.finish(),
-        facts: Some(ImportFacts::Go(GoImports {
-            uses: resolver.uses,
-            package: package.into(),
-            declared: resolver.declared,
-        })),
+        names: names.finish(),
+        facts: Some(ImportFacts::Go(facts)),
         exceeded: false,
     })
 }
 
-struct Resolver<'a> {
-    ast: &'a NormalizedAst,
-    targets: &'a ImportTargets,
-    /// The import behind each name that is not the package's own.
-    renamed: FxHashMap<String, Import>,
-    /// The paths of dot imports.
-    dots: Vec<Arc<str>>,
-    declared: BTreeSet<Box<str>>,
-    /// Names declared in the blocks around the current node, innermost last.
-    local: Vec<&'a str>,
-    names: ImportedNamesBuilder,
-    uses: BTreeSet<Import>,
-}
-
-fn is_exported(name: &str) -> bool {
-    name.starts_with(char::is_uppercase)
-}
-
-impl<'a> Resolver<'a> {
-    fn declare_top(&mut self, id: AstNodeId) {
-        let name = self.ast.node_text(id);
-        if self.ast.node(id).kind == AstNodeKind::Identifier && is_exported(name) {
-            self.declared.insert(name.into());
-        }
-    }
-
-    fn declare(&mut self, id: AstNodeId) {
-        let name = self.ast.node_text(id);
-        if self.ast.node(id).kind == AstNodeKind::Identifier
-            && (self.renamed.contains_key(name) || (!self.dots.is_empty() && is_exported(name)))
-        {
-            self.local.push(name);
-        }
-    }
-
-    fn walk_all(&mut self, ids: &[AstNodeId]) {
-        for &id in ids {
-            self.walk(id);
-        }
-    }
-
-    /// The names one `var`, `const` or `type` specification declares.
-    fn declared_names(&self, spec: AstNodeId) -> Vec<AstNodeId> {
-        let children = self.ast.child_ids(spec);
-        let Some((&first, _)) = children.split_first() else {
-            return Vec::new();
-        };
-        match self.ast.node(spec).kind {
-            // `a, b = 1, 2`
-            AstNodeKind::Assign => match self.ast.node(first).kind {
-                AstNodeKind::Identifier => vec![first],
-                _ => self.ast.child_ids(first).to_vec(),
-            },
-            // `a, b T`
-            AstNodeKind::Declaration => children[..children.len() - 1].to_vec(),
-            // `T struct { ... }`
-            _ => vec![first],
-        }
-    }
-
-    fn walk(&mut self, id: AstNodeId) {
-        let ast = self.ast;
-        let node = ast.node(id);
-        let children = ast.child_ids(id);
-        match node.kind {
-            AstNodeKind::Import | AstNodeKind::ControlJump | AstNodeKind::Literal => {}
-            AstNodeKind::Identifier => self.use_name(id),
-            AstNodeKind::Attribute => {
-                if let Some(&base) = children.first() {
-                    self.use_qualifier(base);
-                }
-            }
-            AstNodeKind::FunctionDef | AstNodeKind::Lambda => self.walk_function(children),
-            AstNodeKind::Block
+/// The names that a statement or parameter list declares, each with the part of the text in which
+/// it means that.
+fn declared(ast: &NormalizedAst, id: AstNodeId) -> Vec<(AstNodeId, Range<u32>)> {
+    let (node, children) = (ast.node(id), ast.child_ids(id));
+    let end = || {
+        let is_block = |&id: &AstNodeId| match ast.node(id).kind {
+            AstNodeKind::FunctionDef
+            | AstNodeKind::Lambda
+            | AstNodeKind::Block
             | AstNodeKind::If
             | AstNodeKind::Loop
             | AstNodeKind::Switch
-            | AstNodeKind::Case => self.walk_block(children),
-            AstNodeKind::Opaque(_) => {
-                // `case v := <-c`, in a block of its own.
-                if let [targets, value] = *children
-                    && ast.text
-                        [ast.node(targets).span.end as usize..ast.node(value).span.start as usize]
-                        .contains(":=")
-                {
-                    self.walk(value);
-                    self.declare_all(targets);
-                } else if ast.node_text(id).starts_with("case") {
-                    self.walk_block(children);
-                } else {
-                    self.walk_all(children);
-                }
-            }
-            AstNodeKind::Assign if ast.op_text(id) == ":=" => {
-                self.walk_all(children.get(1..).unwrap_or_default());
-                if let Some(&targets) = children.first() {
-                    self.declare_all(targets);
-                }
-            }
-            AstNodeKind::Declaration if !ast.node_text(id).starts_with("package") => {
-                for &spec in children {
-                    let names = self.declared_names(spec);
-                    let is_type = ast.node(spec).kind == AstNodeKind::Container;
-                    if is_type {
-                        self.declare_all(names[0]);
-                    }
-                    for &child in ast.child_ids(spec) {
-                        if !names.contains(&child) && ast.node(child).kind != AstNodeKind::Literal {
-                            self.walk(child);
-                        }
-                    }
-                    if !is_type {
-                        for name in names {
-                            self.declare(name);
-                        }
-                    }
-                }
-            }
-            AstNodeKind::LabeledStmt => self.walk_all(children.get(1..).unwrap_or_default()),
-            AstNodeKind::Container => self.walk_container(id, children),
-            _ => self.walk_all(children),
-        }
-    }
-
-    fn walk_container(&mut self, id: AstNodeId, children: &[AstNodeId]) {
-        let ast = self.ast;
-        let is_name = |id: AstNodeId| ast.node(id).kind == AstNodeKind::Identifier;
-        match ast.node(id).detail {
-            AstNodeDetail::Clause(ClauseKind::Range) => {
-                if let [targets, value] = *children {
-                    self.walk(value);
-                    if ast.op_text(id) == ":=" {
-                        self.declare_all(targets);
-                    } else {
-                        self.walk(targets);
-                    }
-                } else {
-                    self.walk_all(children);
-                }
-            }
-            // `Name: value`, where the name is that of a field.
-            AstNodeDetail::Container(ContainerKind::Pair) => {
-                let field = children
-                    .first()
-                    .is_some_and(|&key| matches!(ast.child_ids(key), [name] if is_name(*name)));
-                self.walk_all(&children[usize::from(field)..]);
-            }
-            AstNodeDetail::Container(ContainerKind::Other) => {
-                if is_qualified_type(ast, id) {
-                    return self.use_qualifier(children[0]);
-                }
-                // Fields of a struct, methods of an interface and type parameters: names, then
-                // a type. A lone name is an embedded type.
-                let text = ast.node_text(id);
-                let named = text.starts_with(|c: char| c.is_alphabetic() || c == '_')
-                    && !["map", "chan", "struct", "interface", "func"]
-                        .iter()
-                        .any(|word| {
-                            text.strip_prefix(word).is_some_and(|rest| {
-                                !rest.starts_with(|c: char| c.is_alphanumeric())
-                            })
-                        });
-                let kinds = |&&id: &&AstNodeId| ast.node(id).kind != AstNodeKind::Literal;
-                let parts = children.iter().filter(kinds).count();
-                let names = children.iter().take_while(|&&child| is_name(child)).count();
-                let skip = if named {
-                    names.min(parts.saturating_sub(1))
-                } else {
-                    0
-                };
-                self.walk_all(&children[skip..]);
-            }
-            _ => self.walk_all(children),
-        }
-    }
-
-    fn walk_block(&mut self, children: &[AstNodeId]) {
-        let outer = self.local.len();
-        self.walk_all(children);
-        self.local.truncate(outer);
-    }
-
-    fn walk_function(&mut self, children: &[AstNodeId]) {
-        let ast = self.ast;
-        let outer = self.local.len();
-        let mut names = Vec::new();
-        let Some((&body, signature)) = children.split_last() else {
-            return;
+            | AstNodeKind::Case => true,
+            AstNodeKind::Opaque(_) => ast.node_text(id).starts_with("case"),
+            _ => false,
         };
-        for &part in signature {
-            match ast.node(part).kind {
-                AstNodeKind::Parameters => {
-                    // Types are not read among the names: `func (t *t) f(h h.T)`.
-                    for &parameter in ast.child_ids(part) {
-                        let parts = ast.child_ids(parameter);
-                        let (typ, own) = match parts.split_last() {
-                            Some((&typ, own)) => (typ, own),
-                            None => (parameter, parts),
-                        };
-                        names.extend_from_slice(own);
-                        self.walk(typ);
+        let mut around = std::iter::successors(node.parent, |&id| ast.node(id).parent);
+        let block = around.find(is_block).unwrap_or(ast.root);
+        ast.node(block).span.end
+    };
+    let from = |start: u32, names: &[AstNodeId]| {
+        let end = end();
+        names.iter().map(|&name| (name, start..end)).collect()
+    };
+    // `a` in `a := 1`, `a, b` in `a, b := 1, 2`
+    let targets = |id: AstNodeId| match ast.node(id).kind {
+        AstNodeKind::Identifier => vec![id],
+        _ => ast.child_ids(id).to_vec(),
+    };
+    let is_declaration = |id: AstNodeId| ast.node(id).kind == AstNodeKind::Declaration;
+    match node.kind {
+        AstNodeKind::Assign if ast.op_text(id) == ":=" => match children.first() {
+            Some(&first) => from(node.span.end, &targets(first)),
+            None => Vec::new(),
+        },
+        // `case v := <-c`, and `range`
+        AstNodeKind::Opaque(_) | AstNodeKind::Container => match *children {
+            [first, value]
+                if ast.text
+                    [ast.node(first).span.end as usize..ast.node(value).span.start as usize]
+                    .contains(":=") =>
+            {
+                from(node.span.end, &targets(first))
+            }
+            _ => Vec::new(),
+        },
+        AstNodeKind::Declaration if !node.parent.is_some_and(is_declaration) => {
+            let specs = children.iter().flat_map(|&spec| {
+                let (ByteSpan { start, end }, parts) = (ast.node(spec).span, ast.child_ids(spec));
+                match (ast.node(spec).kind, parts) {
+                    (_, []) => Vec::new(),
+                    // `a, b = 1, 2`
+                    (AstNodeKind::Assign, &[first, ..]) => from(end, &targets(first)),
+                    // `a, b T`
+                    (AstNodeKind::Declaration, [names @ .., _]) => from(end, names),
+                    // `T struct { ... }`, which may name itself.
+                    (_, [name, ..]) => from(start, &[*name]),
+                }
+            });
+            specs.collect()
+        }
+        AstNodeKind::FunctionDef | AstNodeKind::Lambda => {
+            let Some((&body, signature)) = children.split_last() else {
+                return Vec::new();
+            };
+            let mut found = Vec::new();
+            for &part in signature {
+                let text = ast.node_text(part);
+                // The types among the parameters do not see them: `func (t *t) f(h h.T)`. Type
+                // parameters are seen at once.
+                let start = match ast.node(part).kind {
+                    AstNodeKind::Parameters => ast.node(body).span.start,
+                    _ if text.starts_with('[') && !text.starts_with("[]") => {
+                        ast.node(part).span.start
+                    }
+                    _ => continue,
+                };
+                for &parameter in ast.child_ids(part) {
+                    if let [names @ .., _] = ast.child_ids(parameter) {
+                        found.extend(names.iter().map(|&name| (name, start..node.span.end)));
                     }
                 }
-                AstNodeKind::Identifier => {}
-                _ => {
-                    // Type parameters, or a result type.
-                    if ast.node_text(part).starts_with('[')
-                        && !ast.node_text(part).starts_with("[]")
-                    {
-                        for &parameter in ast.child_ids(part) {
-                            if let Some((_, own)) = ast.child_ids(parameter).split_last() {
-                                for &name in own {
-                                    self.declare(name);
-                                }
-                            }
-                        }
-                    }
-                    self.walk(part);
-                }
             }
+            found
         }
-        for name in names {
-            self.declare(name);
-        }
-        self.walk(body);
-        self.local.truncate(outer);
-    }
-
-    fn declare_all(&mut self, targets: AstNodeId) {
-        self.declare(targets);
-        for &target in self.ast.child_ids(targets) {
-            self.declare(target);
-        }
-    }
-
-    /// The base of `base.Name`.
-    fn use_qualifier(&mut self, base: AstNodeId) {
-        let name = self.ast.node_text(base);
-        if self.ast.node(base).kind == AstNodeKind::Identifier
-            && let Some(import) = self.renamed.get(name).cloned()
-        {
-            if !self.local.contains(&name) {
-                self.record(base, import);
-            }
-        } else {
-            self.walk(base);
-        }
-    }
-
-    /// A name that stands alone.
-    fn use_name(&mut self, id: AstNodeId) {
-        let name = self.ast.node_text(id);
-        if is_exported(name) && !self.declared.contains(name) && !self.local.contains(&name) {
-            for at in 0..self.dots.len() {
-                let import = Import::star(Arc::clone(&self.dots[at]), name);
-                self.record(id, import);
-            }
-        }
-    }
-
-    fn record(&mut self, id: AstNodeId, import: Import) {
-        for name in Meaning::of(import.clone()).names(self.targets, name_alone) {
-            let name = self.names.intern(&name);
-            self.names.insert(id, name);
-        }
-        self.uses.insert(import);
+        _ => Vec::new(),
     }
 }
 
 /// `http.Client` where a type is expected.
 fn is_qualified_type(ast: &NormalizedAst, id: AstNodeId) -> bool {
     matches!(ast.child_ids(id), &[base, last]
-        if [base, last].iter().all(|&part| ast.node(part).kind == AstNodeKind::Identifier)
+        if ast.node(id).kind == AstNodeKind::Container
+            && [base, last].iter().all(|&part| ast.node(part).kind == AstNodeKind::Identifier)
             && ast.text[ast.node(base).span.end as usize..].starts_with('.'))
 }

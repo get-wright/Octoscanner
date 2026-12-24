@@ -44,7 +44,7 @@ After a file is parsed, one pass follows its imports and writes the table: *this
 - The body of a function runs later than the code around it. It sees a name of the module as the module leaves it in the end, and every value that the functions around it ever give the name.
 - Class bodies, comprehensions, `lambda`, `global`, `nonlocal`, `:=`, `del`, `except ... as` and `match` have the scopes Python gives them.
 
-**Go.** A package imported in the plain way is always written by its own name, which is also what rules write, so it needs no entry. An entry is made for a renamed import (`h "net/http"`) and for a capitalized name after a dot import. Blocks decide what a local variable hides: a receiver called `h` is not the package `h`.
+**Go.** A package imported in the plain way is always written by its own name, which is also what rules write, so it needs no entry. An entry is made for a renamed import (`h "net/http"`). Blocks decide what a local variable hides: a receiver called `h` is not the package `h`.
 
 **C++.** Entries come from `using a::b`, `using namespace a`, `namespace x = a::b`, and from code inside a namespace that names its own functions without the prefix. Names are looked up from the innermost block outwards.
 
@@ -114,7 +114,7 @@ This also counts a value that cannot be called, as in `except ImportError: escap
 
 - **Two packages with one name.** In Go, `http.Get(...)` means a package *named* `http`, whichever path it has. A rule has no way to say which one it means, and both reference tools read it this way.
 - **Names of packages outside the project.** Their `package` clause cannot be read, so the last part of the path is taken without a version and without the usual `go-` or `-go`: `yaml` for `gopkg.in/yaml.v3`, `bar` for `example.com/bar/v2`. Go puts a version in a path from `/v2` on, so a last part `v1` is a name: `corev1 "k8s.io/api/core/v1"` is the package `v1`, as its own clause says. This matters only when the import is renamed; otherwise the code writes the real name.
-- **`import *`, `import .` and `using namespace`.** Whether `f` comes from there is known only if the module is part of the project. If not, it is a guess, and only a rule that writes the name out (`a.f(...)`) matches. `a.$F(...)` would match every unknown name in the file. The references make the same distinction. An unknown `import *` is not taken to bring a private name. It may bring one of Python's own: after `from os import *`, `open` is `os.open`.
+- **`import *` and `using namespace`.** Whether `f` comes from there is known only if the module is part of the project. If not, it is a guess, and only a rule that writes the name out (`a.f(...)`) matches. `a.$F(...)` would match every unknown name in the file. The references make the same distinction. An unknown `import *` is not taken to bring a private name. It may bring one of Python's own: after `from os import *`, `open` is `os.open`.
 - **Metavariables in imports.** `from $M import f` and `import $X` bind the whole module name, so `$M.f(...)` then finds `f(1)` after `from a.b import f`.
 - **Import statements as patterns.** Importing `a.b` in any form also imports `a`. So `import a` in a rule matches `import a.b`, `from a import b` and `from a.b import c`, and `from a import b` matches `import a.b`. A rule with an alias, a `*` or several names matches only that form.
 - **A name assigned to is not the import.** After `from a import x`, `x = 1` gives the local name a new value and leaves `a.x` alone, so a rule `a.x = $V` does not match it. The references report it.
@@ -131,7 +131,7 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 | `try: from a import f` / `except: from b import f` | know only the last import | matches rules for both |
 | `from .m import f` for a rule `pkg.m.f(...)` | do not | reports it |
 | A name passed on by a module of the project | do not | reports it |
-| Go: `import . "os"`, or a renamed `gopkg.in/yaml.v3` | do not | reports it |
+| Go: a renamed `gopkg.in/yaml.v3` | do not | reports it |
 | Go: a renamed `k8s.io/api/core/v1` | call it `core` | calls it `v1` |
 | Go: a project package whose `package` clause differs from its directory | use the directory's name | uses the clause |
 | C++: `using namespace std;` and a function that the file defines itself | report it as `std::` | does not |
@@ -149,6 +149,7 @@ A name is followed through at most 32 steps from module to module, and one name 
 - **A renamed import under a metavariable**: `from a import $X` binds the name `f` in `from a import f as z`, and a later `$X(...)` then finds `f(1)` and not `z(1)`.
 - **A metavariable for a module with dots, or for a relative one**, compared with its use: after `import a.b`, the rule `import $X` followed by `$X.f(...)` does not find `a.b.f(1)`, and after `from .m import f`, `from $M import f` followed by `$M.f(...)` does not find `f(1)`. The usual `from a.b import f` is found.
 - **Several `import *` in different branches**: the last one that has the name is taken.
+- **Go names after `import . "os"`**, where `Exit` is `os.Exit`. The references miss them as well. Telling them needs every name that the package and the file's own package declare. Of 6,628 files in the packages of a Go module cache, tests left out, 5 have such an import.
 - **A Go package with a file that says `package documentation`**, which the Go tools ignore, may be given that name. **Go packages in a `vendor` folder** are not scanned, so their names are guessed from the path.
 - **A rule with `...` inside a dotted name**, `a.b. ... .g(...)`, does not see that `c` is `a.b.c`.
 - **Values that hold a function**: `h = subprocess.run; h(x)`. The references miss this as well.

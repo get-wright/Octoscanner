@@ -300,19 +300,6 @@ impl Following {
     }
 }
 
-/// What a directory of Go files holds.
-#[derive(Default)]
-struct GoPackage<'a> {
-    name: &'a str,
-    files: Vec<&'a GoImports>,
-}
-
-impl GoPackage<'_> {
-    fn declares(&self, name: &str) -> bool {
-        self.files.iter().any(|file| file.declared.contains(name))
-    }
-}
-
 fn follow_go(
     files: &[(&str, FileId, &GoImports)],
     metadata: &GoWorkspaceMetadata,
@@ -320,44 +307,28 @@ fn follow_go(
     rules_that_tell: &RulesThatTell<'_>,
 ) -> Vec<(FileId, Following)> {
     let dir_of = |rel_path: &'_ str| rel_path.rfind('/').unwrap_or(0);
-    // `m_test` in the directory of `m` is a package of its own, which nothing imports.
-    let is_test = |rel_path: &str, imports: &GoImports| {
-        rel_path.ends_with("_test.go") && imports.package.ends_with("_test")
-    };
-    let mut packages: BTreeMap<(&str, bool), GoPackage<'_>> = BTreeMap::new();
+    let mut packages: BTreeMap<String, &str> = BTreeMap::new();
     for &(rel_path, _, imports) in files {
-        let at = (&rel_path[..dir_of(rel_path)], is_test(rel_path, imports));
-        let package = packages.entry(at).or_default();
-        if package.name.is_empty() {
-            package.name = &imports.package;
+        // `m_test` in the directory of `m` is a package of its own, which nothing imports.
+        let is_test = rel_path.ends_with("_test.go") && imports.package.ends_with("_test");
+        if !is_test && !imports.package.is_empty() {
+            let dir = rel_path[..dir_of(rel_path)].to_string();
+            packages.entry(dir).or_insert(&imports.package);
         }
-        package.files.push(imports);
     }
-    let dirs = packages.keys().filter(|(_, is_test)| !is_test);
-    let dirs: BTreeSet<String> = dirs.map(|(dir, _)| dir.to_string()).collect();
+    let dirs: BTreeSet<String> = packages.keys().cloned().collect();
     let mut probed = BTreeSet::new();
     let follow = |&(rel_path, file, imports): &(&str, FileId, &GoImports)| {
         let dir = &rel_path[..dir_of(rel_path)];
         let mut found = Following::default();
         for import in &imports.uses {
-            let name = &*import.path;
-            let hidden =
-                !name.is_empty() && packages[&(dir, is_test(rel_path, imports))].declares(name);
             let target =
                 resolve_import_to_dir(&import.module, dir, metadata, &dirs, probe, &mut probed);
-            let in_project = match target {
-                _ if hidden => Vec::new(),
-                ImportResolveResult::Local(dir) => {
-                    let package = &packages[&(dir.as_str(), false)];
-                    let has = name.is_empty() || package.declares(name);
-                    let text = has.then(|| join(package.name, name));
-                    text.map(FullName::sure).into_iter().collect()
-                }
-                ImportResolveResult::MissingLocal | ImportResolveResult::External => continue,
-            };
-            let meaning = Meaning::of(import.clone());
-            let alone = meaning.names_alone("", go_names::name_alone);
-            found.add(&meaning, "", alone, in_project);
+            if let ImportResolveResult::Local(dir) = target {
+                let meaning = Meaning::of(import.clone());
+                let alone = meaning.names_alone("", go_names::name_alone);
+                found.add(&meaning, "", alone, vec![FullName::sure(packages[&dir])]);
+            }
         }
         (file, found.finish(LanguageId::Go, rules_that_tell))
     };

@@ -840,7 +840,6 @@ fn assert_go(text: &str, source: &str, expected: &[u64]) {
 fn a_go_package_goes_by_its_own_name() {
     for (text, imports, uses) in [
         ("http.Get(...)", r#"h "net/http""#, "h.Get(1)"),
-        ("http.Get(...)", r#". "net/http""#, "Get(1)"),
         // The references do the same: a rule cannot say which `http` it means.
         ("http.Get(...)", r#"h "example.com/http""#, "h.Get(1)"),
         ("bar.F(...)", r#""example.com/bar/v2""#, "bar.F(1)"),
@@ -857,9 +856,7 @@ fn a_go_package_goes_by_its_own_name() {
             r#"h "net/http""#,
             "c := &h.Client{Timeout: 1}",
         ),
-        ("http.Client{...}", r#". "net/http""#, "c := Client{}"),
         ("var $X http.Client", r#"h "net/http""#, "var c h.Client"),
-        ("var $X http.Client", r#". "net/http""#, "var c Client"),
         (
             "sha1.New().Write(...)",
             r#"s "crypto/sha1""#,
@@ -873,11 +870,6 @@ fn a_go_package_goes_by_its_own_name() {
     assert_go(
         handler,
         "import h \"net/http\"\nfunc f(w h.ResponseWriter, r *h.Request) {}\n",
-        &[3],
-    );
-    assert_go(
-        handler,
-        "import . \"net/http\"\nfunc f(w ResponseWriter, r *Request) {}\n",
         &[3],
     );
     let clean = taint("src()", "sink(...)", Some("html.EscapeString(...)"));
@@ -924,22 +916,22 @@ fn a_go_name_declared_nearer_is_not_the_package() {
         let source = format!("import h \"net/http\"\n{body}\n");
         assert_go("http.Get(...)", &source, lines);
     }
-    // After a dot import, a name the file declares itself is not from the package.
-    for (body, lines) in [
-        ("func Get(x int) {}\nfunc f() {\n\tGet(1)\n}", &[][..]),
-        ("func (t T) Get(x int) {}\nfunc f() {\n\tGet(1)\n}", &[5]),
-        ("var Get = 1\nfunc f() {\n\tGet(1)\n}", &[]),
-        ("func f(Get T) {\n\tGet(1)\n}", &[]),
-        ("func f() {\n\tx.Get(1)\n\tT{Get: 1}\n}", &[]),
+}
+
+/// Still missed, as by the references: whether `Get` comes from a dot import. Hardly any code uses
+/// one, and it takes every name that the package declares to tell.
+#[test]
+fn a_name_from_a_go_dot_import_is_only_what_is_written() {
+    for body in [
+        "func f() {\n\tGet(1)\n}",
+        "func Get(x int) {}\nfunc f() {\n\tGet(1)\n}",
+        "func f(Get T) {\n\tGet(1)\n}",
+        "func f() {\n\tx.Get(1)\n\tT{Get: 1}\n}",
     ] {
         let source = format!("import . \"net/http\"\n{body}\n");
-        assert_go("http.Get(...)", &source, lines);
+        assert_go("http.Get(...)", &source, &[]);
     }
-    assert_go(
-        "http.Get",
-        "import . \"net/http\"\ntype T struct {\n\tGet int\n}\nvar x = T{Get: 1}\n",
-        &[],
-    );
+    assert_go("Get(...)", "import . \"net/http\"\nvar x = Get(1)\n", &[3]);
 }
 
 #[test]
@@ -980,13 +972,8 @@ fn a_go_package_of_the_project_goes_by_its_package_clause() {
             "renamed.go",
             "package main\n\nimport l \"example.com/app/lib\"\n\nfunc b() {\n\tl.F(1)\n}\n",
         ),
-        (
-            "dot.go",
-            "package main\n\nimport . \"example.com/app/lib\"\n\nfunc c() {\n\tF(1)\n\tOther(1)\n\tHere(1)\n}\n",
-        ),
-        ("here.go", "package main\n\nfunc Here(x int) {}\n"),
     ];
-    let expected = ["dot.go:6", "plain.go:6", "renamed.go:6"];
+    let expected = ["plain.go:6", "renamed.go:6"];
     assert_places("go", pattern("real.$F(...)"), &files, &expected);
     assert_places("go", pattern("lib.$F(...)"), &files, &[]);
     // The package of external tests is another one, in the same folder.
@@ -995,7 +982,7 @@ fn a_go_package_of_the_project_goes_by_its_package_clause() {
         ("lib/lib.go", "package lib\n\nfunc F(x int) {}\n"),
         (
             "lib/lib_test.go",
-            "package lib_test\n\nimport . \"example.com/app/lib\"\n\nfunc T() {\n\tF(1)\n}\n",
+            "package lib_test\n\nimport l \"example.com/app/lib\"\n\nfunc T() {\n\tl.F(1)\n}\n",
         ),
     ];
     let rules = rule("go", pattern("lib.F(...)"));
@@ -1016,29 +1003,20 @@ fn watch_follows_go_package_names() {
             ),
             (
                 "b.go",
-                "package main\n\nimport . \"example.com/app/lib\"\n\nfunc c() {\n\tF(1)\n}\n",
+                "package main\n\nimport \"example.com/app/lib\"\n\nfunc c() {\n\treal.F(1)\n}\n",
             ),
         ],
     );
-    files.check(&[]);
+    files.check(&["b.go:6"]);
     files.write(
         "lib/lib.go",
         "package real\n\nfunc F(x int) {}\n",
         &["a.go:6", "b.go:6"],
     );
-    files.write(
-        "lib/lib.go",
-        "package real\n\nfunc G(x int) {}\n",
-        &["a.go:6"],
-    );
-    files.write(
-        "lib/more.go",
-        "package real\n\nfunc F(x int) {}\n",
-        &["a.go:6", "b.go:6"],
-    );
-    files.write("c.go", "package main\n\nfunc F(x int) {}\n", &["a.go:6"]);
-    files.edit(|files| files.delete("c.go"), &["a.go:6", "b.go:6"]);
-    files.write("go.mod", "module example.com/other\n", &[]);
+    // The first file of the folder names the package.
+    files.write("lib/a.go", "package other\n", &["b.go:6"]);
+    files.edit(|files| files.delete("lib/a.go"), &["a.go:6", "b.go:6"]);
+    files.write("go.mod", "module example.com/other\n", &["b.go:6"]);
     files.write("go.mod", "module example.com/app\n", &["a.go:6", "b.go:6"]);
     files.write(
         "a.go",
