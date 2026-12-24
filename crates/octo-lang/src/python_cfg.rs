@@ -617,6 +617,8 @@ struct CfgBuilder<'a, 'r> {
     origin_ast: Option<AstNodeId>,
     params: Vec<SymbolId>,
     scope: ScopeId,
+    /// In the body of a class: its scope, and the one that the functions in it see instead.
+    class: Option<(ScopeId, ScopeId)>,
     resolver: &'r mut SymbolResolver<'a>,
     incomplete: &'r mut Vec<IncompleteSiteKey>,
     blocks: Vec<BasicBlock>,
@@ -657,6 +659,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             origin_ast: header.origin_ast,
             params: header.params,
             scope: header.scope,
+            class: None,
             resolver,
             incomplete,
             blocks: vec![entry, exit],
@@ -819,22 +822,46 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 }
             }
             AstNodeKind::ClassDef => {
-                let mut pending = self.ast.child_ids(id).to_vec();
-                while let Some(node) = pending.pop() {
-                    match self.ast.node(node).kind {
-                        AstNodeKind::FunctionDef | AstNodeKind::Lambda => {
-                            self.create_inner_function(node, true);
-                        }
-                        _ => pending.extend(self.ast.child_ids(node)),
+                let kids = self.ast.child_ids(id).to_vec();
+                let body = kids
+                    .iter()
+                    .find(|&&kid| self.ast.node(kid).kind == AstNodeKind::Block);
+                for &kid in &kids[1..] {
+                    if Some(&kid) != body {
+                        self.lower_expr(kid, false);
                     }
                 }
+                let Some(&body) = body else {
+                    return;
+                };
+                // The names a class defines are only visible in its own statements.
+                let outer = (self.scope, self.class);
+                let around = self.scope_for_functions();
+                let stmts = self.ast.child_ids(body).to_vec();
+                let class = self
+                    .resolver
+                    .push_scope(Some(around), false, Some(self.callable));
+                self.resolver.collect_scope_decls(class, &stmts);
+                (self.scope, self.class) = (class, Some((class, around)));
+                self.lower_block_stmts(&stmts);
+                (self.scope, self.class) = outer;
             }
             _ => {}
         }
     }
 
+    /// The scope around a function that is defined here.
+    fn scope_for_functions(&self) -> ScopeId {
+        match self.class {
+            Some((class, around)) if class == self.scope => around,
+            _ => self.scope,
+        }
+    }
+
     /// Lowers the creation of the function that `function` defines, and returns its value.
     fn create_inner_function(&mut self, function: AstNodeId, escapes: bool) -> Rval {
+        // A method is called through its class.
+        let escapes = escapes || self.class.is_some();
         let params = function_params(self.ast, function);
         let defaults = params.map(|params| param_defaults(self.ast, params).collect::<Vec<_>>());
         for (param, value) in defaults.into_iter().flatten() {
@@ -1742,7 +1769,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
             AstNodeKind::Comprehension => self.lower_comprehension(id, origin),
             AstNodeKind::Lambda => {
-                self.resolver.lambda_scopes.insert(id, self.scope);
+                let around = self.scope_for_functions();
+                self.resolver.lambda_scopes.insert(id, around);
                 self.create_inner_function(id, runs_when_consumed(self.ast, id))
             }
             AstNodeKind::Opaque(code) => {

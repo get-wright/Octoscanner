@@ -821,3 +821,21 @@ fn python_and_cpp_functions_kept_outside_functions_are_called_by_name() {
         check("cpp", body);
     }
 }
+
+#[test]
+fn a_python_class_body_runs_in_the_function_around_it() {
+    for body in [
+        "d = src()\nclass A:\n    sink(d) # reached\n    x = d\n    sink(x) # reached",
+        "d = src()\nclass A:\n    x = clean(d)\n    sink(x)",
+        "d = src()\nclass A(sink(d)): # reached\n    pass",
+        "@reg(1)\nclass A:\n    if a:\n        x = src()\n        sink(x) # reached",
+        // What a class defines is not visible in its functions, nor afterwards.
+        "x = \"a\"\nclass A:\n    x = src()\n    def m(self): sink(x)\n    n = lambda self: sink(x)\nsink(x)",
+        "x = src()\nclass A:\n    x = \"a\"\n    def m(self): sink(x) # reached\n    n = lambda self: sink(x) # reached\nsink(x) # reached",
+        "d = \"a\"\nclass A:\n    def m(self): sink(d) # reached\nd = src()",
+        "class A:\n    def m(self, p=src()): sink(p) # reached",
+        "class A:\n    x = src()\n    class B:\n        sink(x)",
+    ] {
+        check_python(body);
+    }
+}
