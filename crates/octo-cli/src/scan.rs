@@ -1049,6 +1049,11 @@ pub fn run_scan_with_cfg_threshold(
     } else {
         octo_lang::CBuildMetadata::fallback(discovery.probe_root.clone())
     };
+    let is_database_unmatched = c_build_metadata.is_database_unmatched(
+        (discovery.targets.iter())
+            .filter(|t| is_c_family(t.language))
+            .map(|t| t.abs_path.as_path()),
+    );
     let rule_descriptors: Vec<RuleDescriptor> = rule_meta
         .iter()
         .map(|r| RuleDescriptor {
@@ -1600,6 +1605,7 @@ pub fn run_scan_with_cfg_threshold(
     for (err_path, err_msg) in c_build_metadata
         .metadata_errors
         .iter()
+        .chain(&c_build_metadata.unmatched_error(is_database_unmatched))
         .chain(&go_load.errors)
     {
         eprintln!("warning: {err_msg}");
@@ -1854,7 +1860,7 @@ pub fn run_scan_with_cfg_threshold(
             .collect();
         let c_index_config = CIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
-            has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
+            has_build_metadata_or_overrides: c_build_metadata.has_options(is_database_unmatched),
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut c_probe = FsPathProbe::new(probe_root.clone());
@@ -1901,7 +1907,7 @@ pub fn run_scan_with_cfg_threshold(
             .collect();
         let cpp_index_config = CppIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
-            has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
+            has_build_metadata_or_overrides: c_build_metadata.has_options(is_database_unmatched),
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut cpp_probe = FsPathProbe::new(probe_root);

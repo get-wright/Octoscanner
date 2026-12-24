@@ -1323,3 +1323,61 @@ fn build_files_that_are_not_ordinary_files_are_reported() {
         }
     }
 }
+
+#[test]
+fn a_database_that_matches_no_scanned_file_is_reported() {
+    let dir = make_temp_dir("db_without_match");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("inc")).unwrap();
+    // The macro is only known from the database, so without it the sink is missed.
+    let source = "int main(int argc, char **argv) { return RUN(argv[1]); }\n";
+    fs::write(proj.join("a.c"), source).unwrap();
+    fs::write(proj.join("inc/only.h"), "int x;\n").unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let db = proj.join("compile_commands.json");
+    let named = ["--compile-commands", db.to_str().unwrap()];
+    let entry = |directory: &str, file: &str| {
+        serde_json::json!([{
+            "directory": directory, "file": file, "arguments": ["cc", "-DRUN=system", "-c", file]
+        }])
+        .to_string()
+    };
+    let here = proj.to_string_lossy();
+    let codes = |json: &Value| -> Vec<String> {
+        let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+        (diagnostics
+            .iter()
+            .map(|d| d["code"].as_str().unwrap().to_string()))
+        .collect()
+    };
+
+    for content in [entry("/elsewhere/build", "a.c"), "[]".to_string()] {
+        fs::write(&db, &content).unwrap();
+        let (code, json, stderr) = run_scan_json(&rules, &proj, &named);
+        assert_eq!(code, 3, "{content}: {stderr}");
+        assert_eq!(codes(&json), ["BUILD_METADATA_ERROR"], "{content}");
+        assert!(stderr.contains("no entry for any scanned"), "{stderr}");
+
+        // Found on its own, it is as if there were none.
+        let (code, json, _) = run_scan_json(&rules, &proj, &[]);
+        assert_eq!(code, 0, "{content}");
+        assert_eq!(codes(&json), ["MISSING_BUILD_METADATA"], "{content}");
+        // Options given by hand still count.
+        let (code, json, _) = run_scan_json(&rules, &proj, &["-D", "RUN=system"]);
+        assert_eq!(code, 1, "{content}");
+        assert_eq!(codes(&json), [""; 0], "{content}");
+    }
+
+    // One match is enough: other files may be new or generated.
+    fs::write(proj.join("new.c"), "int y;\n").unwrap();
+    fs::write(&db, entry(&here, "a.c")).unwrap();
+    for args in [&named[..], &[]] {
+        let (code, json, stderr) = run_scan_json(&rules, &proj, args);
+        assert_eq!(code, 1, "{stderr}");
+        assert_eq!(codes(&json), [""; 0]);
+    }
+    // Headers have no entry of their own.
+    let (code, json, stderr) = run_scan_json(&rules, &proj.join("inc"), &named);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(codes(&json), [""; 0]);
+}

@@ -2948,3 +2948,46 @@ fn a_go_function_that_hides_a_builtin_matches_cold_scan() {
     );
     assert_edits_match_cold("go", "copy.go", user, edits);
 }
+
+#[test]
+fn a_database_that_starts_and_stops_matching_is_like_in_a_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let dir = TempDir::new("db_match");
+    let db = dir.0.join("db.json");
+    let entry = r#"[{"directory": ".", "file": "built.c", "arguments": ["cc", "-DRUN=sink"]}]"#;
+    fs::write(&db, entry).unwrap();
+    let main = "void f(void) { RUN(src()); }\n";
+    let mut adapter = InMemoryWatchAdapter::from_files([("other.c", main)]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let config = EngineConfig {
+        compile_commands: Some(db.clone()),
+        ..reporting()
+    };
+    let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+    let args = [
+        "--report-lost-taint",
+        "--compile-commands",
+        db.to_str().unwrap(),
+    ];
+    for (label, found) in [("added", true), ("removed", false), ("added again", true)] {
+        if found {
+            adapter.write("built.c", main);
+        } else {
+            adapter.delete("built.c");
+        }
+        let result = engine.poll_and_apply(&mut adapter);
+        let expected = if found { 1 } else { 3 };
+        assert_eq!(result.exit_code as i32, expected, "{label}");
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &args,
+        );
+    }
+}

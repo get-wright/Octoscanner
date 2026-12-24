@@ -55,11 +55,13 @@ pub struct CBuildMetadata {
     /// none, from all.
     flags_of_dir: BTreeMap<PathBuf, CFlagSet>,
     flags_of_all: CFlagSet,
+    /// The compilation database that was read, and whether the user named it.
+    database: Option<(PathBuf, bool)>,
     cli_include_dirs: Vec<PathBuf>,
     cli_defines: Vec<(String, Option<String>)>,
     fallback_root: PathBuf,
     /// True when `compile_commands.json` / `compile_flags.txt` was loaded or explicit `-I`/`-D` were supplied.
-    pub has_metadata_or_overrides: bool,
+    has_metadata_or_overrides: bool,
     /// Metadata paths probed during auto-discovery that did not exist (ADR 0005).
     pub probed_missing_paths: BTreeSet<String>,
     /// Unreadable or malformed build metadata files recorded as ADR 0003 `AnalysisDegradation`.
@@ -75,6 +77,7 @@ impl CBuildMetadata {
             default_flags: CFlagSet::default(),
             flags_of_dir: BTreeMap::new(),
             flags_of_all: CFlagSet::default(),
+            database: None,
             cli_include_dirs: Vec::new(),
             cli_defines: Vec::new(),
             fallback_root,
@@ -130,6 +133,36 @@ impl CBuildMetadata {
             forced_includes: base_flags.forced_includes.clone(),
             ..PreprocConfig::default()
         }
+    }
+
+    /// Whether the compilation database has an entry for none of the scanned files `scanned`, as if
+    /// it belonged to another project or folder. Headers do not count: they have no entries.
+    pub fn is_database_unmatched<'a>(&self, scanned: impl Iterator<Item = &'a Path>) -> bool {
+        let mut sources = scanned.filter(|path| !is_c_header_path(path)).peekable();
+        self.database.is_some()
+            && sources.peek().is_some()
+            && sources.all(|path| self.lookup_entry(path).is_none())
+    }
+
+    /// Whether the files are analyzed with options from the build or the user, or the lack of
+    /// them is already an error.
+    pub fn has_options(&self, is_unmatched: bool) -> bool {
+        match &self.database {
+            Some((_, is_named)) if is_unmatched && !is_named => {
+                !self.cli_include_dirs.is_empty() || !self.cli_defines.is_empty()
+            }
+            _ => self.has_metadata_or_overrides,
+        }
+    }
+
+    /// The error of naming a database that fits no scanned file.
+    pub fn unmatched_error(&self, is_unmatched: bool) -> Option<(PathBuf, String)> {
+        let (path, _) = (self.database.as_ref()).filter(|(_, named)| is_unmatched && *named)?;
+        let message = format!(
+            "`--compile-commands` file `{}` has no entry for any scanned C or C++ file",
+            path.display()
+        );
+        Some((path.clone(), message))
     }
 
     fn lookup_entry(&self, file_abs: &Path) -> Option<&CompileCommandEntry> {
@@ -425,6 +458,7 @@ pub fn load_c_build_metadata(
             Ok(content) => match parse_compile_commands_json(&content) {
                 Ok(entries) => {
                     register_entries(&mut meta, entries);
+                    meta.database = Some((explicit_path.to_path_buf(), true));
                     meta.has_metadata_or_overrides = true;
                 }
                 Err(err) => {
@@ -469,6 +503,7 @@ pub fn load_c_build_metadata(
                         match parse_compile_commands_json(&content) {
                             Ok(entries) => {
                                 register_entries(&mut meta, entries);
+                                meta.database = Some((full, false));
                                 loaded_file = true;
                                 break;
                             }
