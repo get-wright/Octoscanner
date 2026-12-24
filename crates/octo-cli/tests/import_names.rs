@@ -1029,6 +1029,113 @@ fn watch_follows_names_through_edits() {
 }
 
 #[test]
+fn imports_that_lead_to_each_other_end() {
+    let taint_rule = || taint("src()", "sink(...)", None);
+    // Each of these programs has more ways than can be gone.
+    let mut stars = vec![("a.py".to_string(), String::new())];
+    for i in 0..50 {
+        let others = (0..50).filter(|&other| other != i);
+        let imports = others.map(|other| format!("from m{other} import *\n"));
+        stars.push((format!("m{i}.py"), imports.collect()));
+    }
+    stars[0].1 = "from m0 import *\nmissing(src())\n".into();
+    let mut attributes = vec![("a.py".to_string(), "from m import f\nf(src())\n".into())];
+    let mut imports = String::from("if 0:\n    pass\n");
+    for i in 0..8 {
+        imports.push_str(&format!("elif c({i}):\n    from b{i} import f\n"));
+        attributes.push((format!("b{i}.py"), format!("import m\nf = m.f.p{i}\n")));
+    }
+    attributes.push(("m.py".into(), imports));
+    let mut layers = vec![("a.py".to_string(), "from l0 import f\nf(src())\n".into())];
+    for i in 0..30 {
+        let next = i + 1;
+        let text = format!(
+            "if c:\n    from l{next} import f, g\nelse:\n    from l{next} import g as f, f as g\n"
+        );
+        layers.push((format!("l{i}.py"), text));
+    }
+    let last = "def f(x):\n    sink(x)\ndef g(x):\n    sink(x)\n";
+    layers.push(("l30.py".into(), last.into()));
+    for (files, expected) in [
+        (stars, &[][..]),
+        (attributes, &[]),
+        (layers, &["l30.py:2", "l30.py:4"]),
+    ] {
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+        assert_places("python", taint_rule(), &files, expected);
+    }
+}
+
+#[test]
+fn watch_follows_calls_through_import_edits() {
+    let reports = "def show(x):\n    sink(x)\n";
+    let either = |first: &str, second: &str| {
+        format!(
+            "try:\n    from {first} import show\nexcept ImportError:\n    from {second} import show\n"
+        )
+    };
+    let direct = format!("{}show(src())\n", either("m", "n"));
+    let mut files = Watched::new(
+        rule("python", taint("src()", "sink(...)", None)),
+        &[
+            ("m.py", reports),
+            ("n.py", reports),
+            ("o.py", "\n\n\ndef show(x):\n    sink(x)\n"),
+            ("a.py", &direct),
+        ],
+    );
+    files.check(&["m.py:2", "n.py:2"]);
+    // One of the modules changes, inside the function and in what it has.
+    files.write("n.py", "def show(x):\n    pass\n", &["m.py:2"]);
+    files.write("m.py", "show = None\n", &[]);
+    files.write("n.py", reports, &["n.py:2"]);
+    files.edit(|files| files.delete("n.py"), &[]);
+    files.write("m.py", reports, &["m.py:2"]);
+    files.write("n.py", reports, &["m.py:2", "n.py:2"]);
+    // The import changes, for the call alone and for a base class.
+    files.write(
+        "a.py",
+        &format!("{}show(src())\n", either("m", "o")),
+        &["m.py:2", "o.py:5"],
+    );
+    files.write("a.py", "from n import show\nshow(src())\n", &["n.py:2"]);
+    files.write(
+        "a.py",
+        "from n import show\nshow(src())\nfrom m import show\n",
+        &["n.py:2"],
+    );
+    let base = "    class Base:\n        def show(self, x):\n            sink(x)\n";
+    for module in ["m.py", "n.py"] {
+        files.adapter.write(module, format!("if True:\n{base}"));
+    }
+    let child = "class A(Base):\n    pass\nA().show(src())\n";
+    let import = either("m", "n").replace("show", "Base");
+    files.write("a.py", &format!("{import}{child}"), &["m.py:4", "n.py:4"]);
+    files.write("a.py", &format!("from n import Base\n{child}"), &["n.py:4"]);
+    // A package passes the name on, and changes from where.
+    files.adapter.write("m.py", reports);
+    files.adapter.write("n.py", reports);
+    files
+        .adapter
+        .write("a.py", "from pkg import show\nshow(src())\n");
+    files.write("pkg/__init__.py", &either("m", "n"), &["m.py:2", "n.py:2"]);
+    files.write("pkg/__init__.py", &either("n", "o"), &["n.py:2", "o.py:5"]);
+    files.write("pkg/__init__.py", "from m import show\n", &["m.py:2"]);
+    files.write("pkg/__init__.py", "from o import *\n", &["o.py:5"]);
+    // The package binds the name itself.
+    files.write("pkg/__init__.py", "from o import *\nshow = None\n", &[]);
+    files.write("pkg/__init__.py", "from o import *\n", &["o.py:5"]);
+    files.write(
+        "pkg/__init__.py",
+        "from o import *\n__all__ = []\n",
+        &["o.py:5"],
+    );
+    files.write("o.py", &format!("{reports}__all__ = []\n"), &[]);
+    files.write("pkg/__init__.py", "", &[]);
+    files.write("pkg/show.py", reports, &[]);
+}
+
+#[test]
 fn watch_follows_names_through_rule_edits() {
     let two = |first: &str, second: Value| {
         let parse = |rule: String| serde_json::from_str::<Value>(&rule).unwrap()["rules"][0].take();

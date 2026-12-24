@@ -1189,6 +1189,45 @@ def show(x):
 --- n.py
 def show(x):
     sink(x) #~ report
+
+=== package-passes-on-a-name-from-two-modules
+--- a.py
+from pkg import show
+import pkg
+show(src())
+pkg.save(src())
+--- pkg/__init__.py
+try:
+    from ._fast import show, save
+except ImportError:
+    from ._slow import show, save
+--- pkg/_fast.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+--- pkg/_slow.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    sink(x) #~ report
+
+=== package-passes-on-all-names-of-two-modules
+--- a.py
+from pkg import show
+show(src())
+--- pkg/__init__.py
+try:
+    from ._fast import *
+except ImportError:
+    from ._slow import *
+--- pkg/_fast.py
+def show(x):
+    sink(x) #~ report
+--- pkg/_slow.py
+def show(x):
+    sink(x) #~ report
+
 === import-that-may-fail-and-none
 --- a.py
 try:
@@ -1251,6 +1290,24 @@ def clean(x):
     return "ok"
 def show(x):
     sink(x) #~ report
+
+=== names-that-lead-in-a-circle
+--- a.py
+from m import first, show
+if first:
+    first(src())
+show(src())
+--- m.py
+second = None
+first = second
+second = first
+from n import show
+--- n.py
+try:
+    from m import show
+except ImportError:
+    def show(x):
+        sink(x) #~ report
 
 === package-with-a-module-of-the-same-name
 --- a.py

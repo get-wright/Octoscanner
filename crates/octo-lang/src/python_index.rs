@@ -6,11 +6,11 @@
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
 use crate::LoweredFile;
-use crate::names::{Import, Meaning, Meanings, Star};
+use crate::names::{ImportFacts, Meanings};
 use crate::nesting::{InnerCall, enclosing_functions, inner_call_sites, inner_calls};
 use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_defaults};
 use crate::python_modules::{PythonModules, PythonRoot, RootKind};
-use crate::python_names::{DunderAll, PythonExports, string_list};
+use crate::python_names::{PythonExports, string_list};
 use crate::python_resolve::{
     DottedName, Lead, ModuleNames, Origin, Other, PyResolver, ResolvedEntity,
 };
@@ -89,12 +89,6 @@ pub enum PyImport {
     },
 }
 
-impl PyImport {
-    fn is_star(&self) -> bool {
-        matches!(self, Self::From { name, .. } if name == "*")
-    }
-}
-
 /// Zero-offset semantic export summary for ADR 0005 Early Cutoff #1.
 ///
 /// In-body edits that do not alter imports, `__all__`, module aliases, class
@@ -104,9 +98,7 @@ impl PyImport {
 pub struct FileExportSummary {
     pub rel_path: String,
     pub language: LanguageId,
-    /// `(kind_tag, module_or_name, alias_or_empty, level)` — strictly zero byte offsets.
-    pub imports: Vec<(u8, String, String, usize)>,
-    pub all_exports: Option<Vec<String>>,
+    pub(crate) exports: Arc<PythonExports>,
     pub has_module_getattr: bool,
     pub module_aliases: BTreeMap<String, DottedName>,
     /// `(class_name, base_exprs, sorted_method_names, is_decorated)`
@@ -123,9 +115,7 @@ pub struct FileIndexSummary {
     pub file_id: FileId,
     pub rel_path: String,
     pub language: LanguageId,
-    pub imports: Vec<PyImport>,
-    /// Static `__all__ = [...]` / `(...)` list of exported symbol names when present.
-    pub all_exports: Option<Vec<String>>,
+    pub(crate) exports: Arc<PythonExports>,
     /// True when the module defines a top-level `def __getattr__(...)` (PEP 562).
     pub has_module_getattr: bool,
     /// Top-level `name = other` aliases (module scope simple identifier aliases).
@@ -148,27 +138,6 @@ pub struct FileIndexSummary {
 impl FileIndexSummary {
     /// Extracts the zero-offset [`FileExportSummary`] for ADR 0005 Early Cutoff #1.
     pub fn export_summary(&self) -> FileExportSummary {
-        let imports = self
-            .imports
-            .iter()
-            .map(|imp| match imp {
-                PyImport::Module { module, alias, .. } => {
-                    (0, module.clone(), alias.clone().unwrap_or_default(), 0)
-                }
-                PyImport::From {
-                    level,
-                    module,
-                    name,
-                    alias,
-                    ..
-                } => (
-                    1,
-                    format!("{}:{name}", module.as_deref().unwrap_or("")),
-                    alias.clone().unwrap_or_default(),
-                    *level,
-                ),
-            })
-            .collect();
         let classes = self
             .classes
             .iter()
@@ -194,8 +163,7 @@ impl FileIndexSummary {
         FileExportSummary {
             rel_path: self.rel_path.clone(),
             language: self.language,
-            imports,
-            all_exports: self.all_exports.clone(),
+            exports: Arc::clone(&self.exports),
             has_module_getattr: self.has_module_getattr,
             module_aliases: self.module_aliases.clone(),
             classes,
@@ -339,7 +307,8 @@ pub fn normalize_rel_path(path: &str) -> String {
     if s == "." { String::new() } else { s }
 }
 
-/// Extracts a lightweight [`FileIndexSummary`] from one parsed Python file and its lowered CFGs.
+/// Extracts a lightweight [`FileIndexSummary`] from one parsed Python file, read without
+/// the rest of its project, and its lowered CFGs.
 pub fn extract_file_index_summary(
     file_id: FileId,
     rel_path: &str,
@@ -347,6 +316,10 @@ pub fn extract_file_index_summary(
     cfgs: &FileCfgs,
 ) -> FileIndexSummary {
     let ast = &lowered.ast;
+    let exports = match &lowered.imports {
+        Some(ImportFacts::Python(imports)) => Arc::clone(&imports.exports),
+        _ => Arc::default(),
+    };
     let mut cfg_by_span: FxHashMap<ByteSpan, CallableId> = FxHashMap::default();
     let mut cfg_by_id: FxHashMap<CallableId, &FunctionCfg> = FxHashMap::default();
     for cfg in &cfgs.cfgs {
@@ -358,8 +331,7 @@ pub fn extract_file_index_summary(
         file_id,
         rel_path: normalize_rel_path(rel_path),
         language: ast.language,
-        imports: Vec::new(),
-        all_exports: None,
+        exports,
         has_module_getattr: false,
         module_aliases: BTreeMap::new(),
         classes: Vec::new(),
@@ -496,14 +468,7 @@ impl<'a> SummaryExtractor<'a> {
             match node.kind {
                 AstNodeKind::Import => {
                     let parsed = import_statement(self.ast, id);
-                    let is_star = parsed.iter().any(PyImport::is_star);
-                    let may_not_run = node.parent != Some(self.ast.root);
-                    if is_module_level && is_star && may_not_run {
-                        // The last `*` that surely runs counts, or else the first of the others.
-                        self.summary.imports.splice(..0, parsed);
-                    } else if is_module_level {
-                        self.summary.imports.extend(parsed);
-                    } else if let Some(fidx) = enclosing_func_idx {
+                    if let Some(fidx) = enclosing_func_idx {
                         self.summary.funcs[fidx].local_imports.extend(parsed);
                     }
                 }
@@ -584,9 +549,7 @@ impl<'a> SummaryExtractor<'a> {
         }
         let name = self.ast.node_text(target);
         if name == "__all__" {
-            if let Some(exports) = string_list(self.ast, rhs) {
-                self.summary.all_exports = Some(exports.into_iter().map(String::from).collect());
-            } else {
+            if string_list(self.ast, rhs).is_none() {
                 // Non-static `__all__` is outside the Python precision tier.
                 self.summary.incomplete.push(IncompleteSiteKey::new(
                     self.file_id,
@@ -1632,7 +1595,7 @@ fn build_program_model_with_state_inner(
     for s in summaries {
         files_by_path.insert(s.rel_path.clone(), s.file_id);
         let of_module = ModuleNames {
-            imports: Arc::new(last_imports(s)),
+            imports: Arc::clone(&s.exports),
             aliases: s.module_aliases.clone(),
             has_getattr: s.has_module_getattr,
             ..ModuleNames::default()
@@ -1857,54 +1820,6 @@ fn build_program_model_with_state_inner(
     model.incomplete = incomplete_set.into_iter().collect();
     model.incomplete.sort_unstable();
     (model, state)
-}
-
-/// The imports that a module ends with.
-fn last_imports(s: &FileIndexSummary) -> PythonExports {
-    let mut last = PythonExports {
-        all: match &s.all_exports {
-            Some(names) => DunderAll::Listed(names.iter().map(|name| (**name).into()).collect()),
-            None => DunderAll::Missing,
-        },
-        ..PythonExports::default()
-    };
-    let bound = [
-        s.top_funcs.keys().collect::<Vec<_>>(),
-        s.top_classes.keys().collect(),
-        s.top_lambdas.keys().collect(),
-        s.module_aliases.keys().collect(),
-    ];
-    last.defined = (bound.iter().flatten())
-        .map(|name| name.as_str().into())
-        .collect();
-    for import in &s.imports {
-        let (name, import) = match import {
-            PyImport::Module { module, alias } => {
-                let first = module.split('.').next().unwrap_or(module);
-                let name = alias.as_deref().unwrap_or(first);
-                let module = alias.as_ref().map_or(first, |_| module);
-                (name, Import::module(module.into()))
-            }
-            PyImport::From {
-                level,
-                module,
-                name,
-                alias,
-            } => {
-                let module = ".".repeat(*level) + module.as_deref().unwrap_or("");
-                if name == "*" {
-                    let star = Star::Always;
-                    let import = Import::name(module.into(), "");
-                    last.stars.push(Import { star, ..import });
-                    continue;
-                }
-                let import = Import::name(module.into(), name.as_str());
-                (alias.as_deref().unwrap_or(name), import)
-            }
-        };
-        last.imported.insert(name.into(), Meaning::of(import));
-    }
-    last
 }
 
 /// The classes among what a name may stand for.
