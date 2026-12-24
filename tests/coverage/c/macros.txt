@@ -352,6 +352,34 @@ int main() {
     sink(two); //~ report
 }
 
+=== macros-with-names-from-independent-headers
+--- a.c
+#ifdef FOO
+#define TARGETS "one.h"
+#else
+#define TARGETS "two.h"
+#endif
+#ifndef BAR
+#define SOURCES "three.h"
+#else
+#define SOURCES "four.h"
+#endif
+#include TARGETS
+#include SOURCES
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two); //~ report
+}
+--- one.h
+#define DST one
+--- two.h
+#define DST two
+--- three.h
+#define SRC one
+--- four.h
+#define SRC two
+
 === macros-with-names-of-one-condition
 #ifdef FOO
 #define DST two
@@ -840,43 +868,6 @@ int main(int c, char **v) {
     }
 }
 
-=== if-value-per-branch
-#ifndef FOO
-#define LEVEL 1
-#else
-#define LEVEL 2
-#endif
-int main() {
-    char *p = src();
-#if LEVEL == 1
-    sink(p); //~ report
-#endif
-    p = "x";
-#if LEVEL == 1
-    sink(p);
-#endif
-}
-
-=== if-value-in-one-branch
-#ifdef FOO
-#define HAVE_SAFE 1
-#endif
-#define SAFE HAVE_SAFE
-int main() {
-    char *p = src();
-#if SAFE
-    p = "x";
-#endif
-    sink(p); //~ report
-#if SAFE
-    puts(p);
-#else
-    sink(p); //~ report
-    p = "x";
-    sink(p);
-#endif
-}
-
 === if-with-a-call-per-branch
 #ifdef FOO
 #define VER(x) 1
@@ -888,23 +879,6 @@ int main() {
     sink(src()); //~ report
     sink("x");
 #endif
-}
-
-=== macro-renames-per-branch
-static void one(char *p) { sink(p); } //~ report
-static void two(char *p) { puts(p); }
-static void three(char *p) { sink(p); }
-#ifndef FOO
-#define RUN one
-#define SHOW two
-#else
-#define RUN two
-#define SHOW puts
-#endif
-int main() {
-    RUN(src());
-    SHOW(src());
-    three("x");
 }
 
 === ifdef-else

@@ -1848,3 +1848,35 @@ fn a_header_borrows_the_options_of_all_its_neighbours() {
         assert_eq!(!found.is_empty(), finds, "{first:?} {second:?}: {found:?}");
     }
 }
+
+/// Whether two macros have the same condition is known from the code, but not from the order in which
+/// their values or files are followed.
+#[test]
+fn macros_of_several_builds_do_not_choose_together() {
+    let main =
+        "int f(void) { char *one = getenv(\"X\"), *two = \"x\"; DST = SRC; return system(two); }\n";
+    let headers = format!("#include <to.h>\n#include <from.h>\n{main}");
+    let flag = "#if A == 1\n#define DST two\n#else\n#define DST one\n#endif\n\
+                #if A == 1\n#define SRC two\n#else\n#define SRC one\n#endif\n";
+    let flag = format!("{flag}{main}");
+    for (source, first, second, count) in [
+        (
+            main,
+            &["-DDST=one", "-DSRC=two"][..],
+            &["-DDST=two", "-DSRC=one"][..],
+            1,
+        ),
+        (&headers[..], &["-Ix"], &["-Iy"], 1),
+        (&flag, &["-DA=1"], &["-DA=2"], 0),
+    ] {
+        let files = [
+            ("a.c", source),
+            ("x/to.h", "#define DST two\n"),
+            ("x/from.h", "#define SRC one\n"),
+            ("y/to.h", "#define DST one\n"),
+            ("y/from.h", "#define SRC two\n"),
+        ];
+        let (found, _) = scan_with_entries(&files, &[("a.c", first), ("a.c", second)]);
+        assert_eq!(found.len(), count, "{first:?} {second:?}");
+    }
+}
