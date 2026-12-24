@@ -736,6 +736,18 @@ fn names_that_may_be_the_same_hide_no_finding() {
         let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
         assert_lines("python", body, source, lines);
     }
+    // It is about the names themselves, whatever holds them.
+    let source = "from lib import f as a, f as b\nif x:\n    a = own\ng(k(a), k(b))\ng(k(a.h), k(b.h))\ng(k(a), k(b), 1)\n";
+    for (matches, except, lines) in [
+        ("g(k($X), k($X))", "g($Y, $Y)", &[][..]),
+        ("g(k($X.h), k($X.h))", "g($Y, $Y)", &[]),
+        ("g($Y, $Y)", "g(k($X), k($X))", &[]),
+        ("g(k($X), k($Y))", "g($Y, $Y)", &[4, 5]),
+        ("g(k($X), k($X), $Z)", "g($Y, $Y, 2)", &[6]),
+    ] {
+        let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
+        assert_lines("python", body, source, lines);
+    }
     // The module in `$X.clean` comes from the name of the function.
     let source = "import lib as a\nfrom lib import clean\nsink(clean(a, src()))\n";
     assert_lines("python", method.clone(), source, &[]);

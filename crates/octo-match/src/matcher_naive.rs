@@ -905,54 +905,63 @@ fn operators_equal(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
 
-fn children_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
+fn children_equal(
+    ast: &NormalizedAst,
+    a: AstNodeId,
+    b: AstNodeId,
+    doubts: &mut Vec<Doubt>,
+) -> bool {
     let (ca, cb) = (ast.child_ids(a), ast.child_ids(b));
-    if ca.len() != cb.len() {
-        return Same::No;
-    }
-    let mut same = Same::Yes;
-    for (&x, &y) in ca.iter().zip(cb) {
-        same = same.min(nodes_equal(ast, x, y));
-        if same == Same::No {
-            break;
-        }
-    }
-    same
+    let mut pairs = ca.iter().zip(cb);
+    ca.len() == cb.len() && pairs.all(|(&x, &y)| nodes_equal(ast, x, y, doubts))
 }
 
-/// Whether two bindings of one metavariable agree, perhaps with one more of `doubts`.
+/// Whether two bindings of one metavariable agree, perhaps with more `doubts`.
 fn agree(ast: &NormalizedAst, a: Binding, b: Binding, doubts: &mut Vec<Doubt>) -> bool {
-    let same = bindings_equal(ast, a, b).unwrap_or_else(|| nodes_equal(ast, a.node, b.node));
+    match bindings_equal(ast, a, b) {
+        Some(same) => holds(same, a.node, b.node, doubts),
+        None => nodes_equal(ast, a.node, b.node, doubts),
+    }
+}
+
+/// Whether two parts of the code that are the `same` may count as that, perhaps with one more of
+/// `doubts`.
+fn holds(same: Same, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
     if same == Same::Perhaps {
-        doubts.push((a.node.min(b.node), a.node.max(b.node)));
+        doubts.push((a.min(b), a.max(b)));
     }
     same != Same::No
 }
 
-/// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
-fn nodes_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
+/// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers. Names
+/// inside that only may be the same are added to `doubts`.
+fn nodes_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
     if a == b {
-        return Same::Yes;
+        return true;
     }
-    match same_import(ast, a, b) {
-        Same::Yes => Same::Yes,
-        // `a` and `a` are the same, whatever the name stands for.
-        imported => imported.max(written_equal(ast, a, b)),
+    let imported = same_import(ast, a, b);
+    if imported == Same::Yes {
+        return true;
     }
+    // `a` and `a` are the same, whatever the name stands for.
+    let known = doubts.len();
+    if written_equal(ast, a, b, doubts) {
+        return true;
+    }
+    doubts.truncate(known);
+    holds(imported, a, b, doubts)
 }
 
-fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
+fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
     let na = ast.node(a);
     let nb = ast.node(b);
     if na.kind != nb.kind || na.detail != nb.detail {
-        return Same::No;
+        return false;
     }
     match na.kind {
-        AstNodeKind::Identifier => (ast.node_text(a) == ast.node_text(b)).into(),
-        AstNodeKind::Literal => {
-            literal_equal(ast.language, ast.node_text(a), ast.node_text(b)).into()
-        }
-        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)).into(),
+        AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
+        AstNodeKind::Literal => literal_equal(ast.language, ast.node_text(a), ast.node_text(b)),
+        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
@@ -960,7 +969,7 @@ fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
         | AstNodeKind::Attribute
             if ast.op_text(a) != ast.op_text(b) =>
         {
-            Same::No
+            false
         }
         AstNodeKind::Slice
         | AstNodeKind::Yield
@@ -969,9 +978,9 @@ fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
         | AstNodeKind::FormatInterpolation
             if written_around_children(ast, a) != written_around_children(ast, b) =>
         {
-            Same::No
+            false
         }
-        _ => children_equal(ast, a, b),
+        _ => children_equal(ast, a, b, doubts),
     }
 }
 
