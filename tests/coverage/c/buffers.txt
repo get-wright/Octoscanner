@@ -180,7 +180,7 @@ static void cp(char *d, const char *s) {
 int main() {
     char b[64];
     cp(b, src());
-    sink(b); //~ report, gap #26
+    sink(b); //~ report
 }
 
 === copy-function-post-increment
@@ -188,7 +188,7 @@ static void cp(char *d, const char *s) { while (*s) *d++ = *s++; }
 int main() {
     char b[64] = {0};
     cp(b, src());
-    sink(b); //~ report, gap no-issue: a pointer parameter that is written and then moved
+    sink(b); //~ report
 }
 
 === first-character-overwritten
@@ -196,7 +196,7 @@ int main() {
     char b[64];
     strcpy(b, src());
     *b = 'T';
-    sink(b); //~ report, gap #26
+    sink(b); //~ report
 }
 
 === last-character-overwritten
@@ -218,7 +218,7 @@ int main() {
     while (*p) p++;
     *p = 0;
     sink(s); //~ report
-    sink(p - 5); //~ report, gap #26
+    sink(p - 5); //~ report
 }
 
 === terminated-inside-function
@@ -265,4 +265,287 @@ int main() {
     char *b;
     asprintf(&b, "%s", src());
     sink(b); //~ report, gap #18
+}
+
+=== character-overwritten-in-middle-of-line
+int main() {
+    char b[64] = "k=";
+    strcpy(b + 2, src());
+    char *v = strchr(b, '=');
+    *v = 0;
+    v++;
+    sink(v); //~ report
+    char *w = b + 1;
+    *w++ = 0;
+    sink(w); //~ report
+}
+
+=== character-written-through-cast
+int main() {
+    char b[64] = "xx";
+    strcpy(b + 2, src());
+    *(short *)b = 0x4141;
+    sink(b); //~ report
+    unsigned char *u = (unsigned char *)src();
+    *u = 'T';
+    sink((char *)u); //~ report
+}
+
+=== global-buffer-overwritten-at-start
+char g[64], h[64];
+int main() {
+    strcpy(g, src());
+    *g = 'T';
+    sink(g); //~ report
+    *h = 'T';
+    sink(h);
+}
+
+=== single-value-overwritten-is-clean
+int main() {
+    int *n = malloc(sizeof *n);
+    *n = nsrc();
+    sink(*n); //~ report
+    *n = 'x';
+    sink(*n);
+    char **p = malloc(sizeof *p);
+    *p = src();
+    sink(*p); //~ report
+    *p = "x";
+    sink(*p);
+    char c = src()[0], *q = &c;
+    *q = 'x';
+    sink(c);
+}
+
+=== first-string-of-array-overwritten
+int main() {
+    char *a[2] = {"a", src()};
+    *a = "x";
+    sink(a[1]); //~ report
+}
+
+=== written-with-pointer-arithmetic
+int main() {
+    char *s = src(), b[64] = "", c[64] = "", d[64] = "x";
+    for (int i = 0; i < 6; i++) {
+        *(b + i) = s[i];
+        *(i + c) = s[i];
+    }
+    *(d + 1) = 'x';
+    sink(b); //~ report
+    sink(c); //~ report
+    sink(d);
+}
+
+=== changed-in-place-through-moving-pointer
+int main() {
+    char *s = src(), *d = calloc(9, 1);
+    for (int i = 0; i < 6; i++) *d++ |= s[i];
+    sink(d - 6); //~ report
+}
+
+=== written-through-moving-field
+struct B { char *cur; };
+static void put(struct B *b, char c) { *b->cur++ = c; }
+int main() {
+    char m[64] = {0};
+    struct B b = {m};
+    char *s = src();
+    for (int i = 0; i < 6; i++) put(&b, s[i]);
+    sink(b.cur - 6); //~ report
+}
+
+=== emptied-string
+int main() {
+    char b[64] = "=";
+    strcpy(b + 1, src());
+    b[0] = 0;
+    sink(b); //~ clean, gap no-issue: a string emptied by its first character
+    char *v = b;
+    v[0] = 0;
+    v++;
+    sink(v); //~ report
+}
+
+=== written-through-address-of-something-else
+struct H {
+    char tag;
+    char name[63];
+};
+int main() {
+    struct H h = {0}, k = {0}, empty = {0};
+    strcpy(h.name, src());
+    char *p = (char *)&h;
+    *p = 1;
+    *p++ = 1;
+    sink(h.name); //~ report
+    strcpy(k.name, src());
+    struct H *q = &k;
+    *q = empty;
+    sink(k.name);
+    int n = nsrc();
+    p = (char *)&n;
+    *(p + 3) = 0;
+    sink(n); //~ report
+}
+
+=== pointer-replaced-through-its-address
+int main() {
+    int n = nsrc(), *p = &n;
+    *(void **)&p = calloc(4, 1);
+    sink(n); //~ report
+    sink(*p);
+    char *s = src();
+    *&s = "x";
+    sink(s);
+}
+
+=== value-of-character-write
+int main() {
+    char t[64] = "-";
+    strcpy(t + 1, src());
+    char c = (*t = 'x');
+    sink(c);
+    sink(t); //~ report
+    int n, *p = &n, m = (*p = nsrc());
+    sink(m); //~ report
+    int numbers[1] = {nsrc()};
+    int k = (*numbers |= 0);
+    sink(k); //~ report
+}
+
+=== index-before-pointer
+struct B { char *cur; };
+int main() {
+    char m[64] = {0}, *s = src();
+    struct B b = {m};
+    int i = 0;
+    for (; i < 6; i++) *(i + b.cur) = s[i];
+    sink(i);
+    sink(b.cur); //~ report
+}
+
+=== character-type-with-other-name
+typedef unsigned char byte;
+int main() {
+    byte *b = calloc(64, 1);
+    strcpy((char *)b + 1, src());
+    *b = 'x';
+    sink((char *)b); //~ report
+    b = (byte *)"x";
+    sink((char *)b);
+}
+
+=== character-behind-two-pointers
+static void change(char **p) {
+    *p = calloc(64, 1);
+    strcpy(*p + 1, src());
+    **p = 'x';
+    sink(*p); //~ report
+    *p = "x";
+    sink(*p);
+}
+int main() {
+    char *s;
+    change(&s);
+}
+
+=== first-element-of-allocated-array
+int main() {
+    int *a = calloc(4, sizeof *a);
+    a[2] = nsrc();
+    *a = 0;
+    sink(a[2]); //~ report, gap no-issue: `*p = v` for a pointer to numbers that is an array
+}
+
+=== character-written-to-number-of-named-type
+typedef int number;
+int main() {
+    number n = nsrc(), *p = malloc(sizeof *p);
+    *p = n;
+    sink(*p); //~ report
+    *p = 1;
+    sink(*p);
+    *p = n;
+    *p = 'x';
+    sink(*p);
+}
+
+=== index-of-named-type-before-pointer
+typedef unsigned long number;
+struct B { char *cur; };
+int main() {
+    char m[64] = {0}, *s = src();
+    struct B b = {m};
+    number i = 0;
+    for (; i < 6; i++) *(i + b.cur) = s[i];
+    sink(i);
+    sink(b.cur); //~ report
+    char n[64] = {0};
+    struct B c = {n};
+    for (i = 0; i < 6; i++) *(c.cur + i) = s[i];
+    sink(i);
+    sink(c.cur); //~ report
+}
+
+=== character-types-with-other-names
+typedef unsigned char byte;
+typedef byte *bytes, block[64];
+typedef int number;
+int main() {
+    byte *a = calloc(64, 1);
+    bytes b = calloc(64, 1);
+    block c = {0};
+    strcpy((char *)a + 1, src());
+    strcpy((char *)b + 1, src());
+    strcpy((char *)c + 1, src());
+    int one = 1;
+    *a = one;
+    *b = one;
+    *c = one;
+    sink((char *)a + 1); //~ report
+    sink((char *)b + 1); //~ report
+    sink((char *)c + 1); //~ report
+    number n = nsrc(), *p = &n;
+    *p = one;
+    sink(n);
+}
+
+=== pointer-and-index-in-a-struct
+struct B {
+    char *at, own[64];
+    int n;
+};
+static void add(struct B *b, char c) {
+    *(b->at + b->n) = c;
+    *(b->n + b->own) = c;
+    b->n++;
+}
+int main() {
+    char m[64] = {0}, *s = src();
+    struct B b = {m, {0}, 0};
+    for (int i = 0; i < 6; i++) add(&b, s[i]);
+    sink(b.at); //~ report
+    sink(b.own); //~ report
+    sink(b.n);
+}
+
+=== type-name-of-another-function
+struct L { int n; };
+static char *f(void) {
+    typedef char *T;
+    static char m[64];
+    T q = m;
+    struct L l = {0};
+    char *s = src();
+    for (; l.n < 6; l.n++) *(q + l.n) = s[l.n];
+    sink(l.n);
+    return m;
+}
+int main() {
+    typedef int T;
+    T n = 1;
+    sink(f()); //~ report, gap no-issue: a pointer whose type name has two meanings in the file
+    sink(n);
 }

@@ -586,3 +586,61 @@ func f(s int) {
 	receive(s, b)
 	sink(b) //~ report, gap #44
 }
+
+=== rule-taint-focus-in-nested-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.Run(quote($V), $W)
+      - focus-metavariable: $V
+--- a.go
+package main
+
+func f(a string) {
+	x := read()
+	db.Run(quote(x), a) //~ report
+	db.Run(quote(a), x)
+	db.Run(quote(read()), a) //~ report
+	db.Run(quote(a), read())
+}
+
+=== rule-taint-focus-on-base-of-field
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.Run($V.Text, $W)
+      - focus-metavariable: $V
+--- a.go
+package main
+
+func f(a *Page) {
+	x := read()
+	db.Run(x.Text, a) //~ report
+	db.Run(a.Text, x)
+	a.Title = x
+	db.Run(a.Text, 1)
+}
+
+=== rule-taint-focus-on-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.Run($T[$V])
+      - focus-metavariable: $V
+--- a.go
+package main
+
+func f(a map[string]string, b []string) {
+	x := read()
+	db.Run(a[x]) //~ report, gap #27
+	db.Run(b[1])
+}
