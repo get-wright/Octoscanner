@@ -61,8 +61,6 @@ pub struct ImportedNames {
     index: FxHashMap<Option<NameId>, FxHashMap<Box<str>, NameId>>,
     /// Sorted by node.
     uses: Vec<(AstNodeId, NameUse)>,
-    /// A bit for each node that has a name, as matching asks this of most nodes.
-    named: Vec<u64>,
 }
 
 /// Collects the entries of an [`ImportedNames`].
@@ -99,11 +97,6 @@ impl ImportedNamesBuilder {
         table.uses.sort_unstable();
         table.uses.dedup();
         table.uses.shrink_to_fit();
-        let nodes = table.uses.last().map_or(0, |(last, _)| last.0 as usize + 1);
-        table.named = vec![0; nodes.div_ceil(64)];
-        for (node, _) in &table.uses {
-            table.named[node.0 as usize / 64] |= 1 << (node.0 % 64);
-        }
         table
     }
 }
@@ -111,17 +104,12 @@ impl ImportedNamesBuilder {
 impl ImportedNames {
     /// Whether `node` has a name.
     pub fn has(&self, node: AstNodeId) -> bool {
-        self.named
-            .get(node.0 as usize / 64)
-            .is_some_and(|bits| bits & (1 << (node.0 % 64)) != 0)
+        self.uses.binary_search_by_key(&node, |&(at, _)| at).is_ok()
     }
 
     /// The names of `node`.
     pub fn of(&self, node: AstNodeId) -> impl Iterator<Item = NameUse> + Clone + '_ {
-        let uses = match self.has(node) {
-            true => &self.uses[self.uses.partition_point(|(at, _)| *at < node)..],
-            false => &[],
-        };
+        let uses = &self.uses[self.uses.partition_point(|(at, _)| *at < node)..];
         let uses = uses.iter().take_while(move |(at, _)| *at == node);
         uses.map(|&(_, found)| found)
     }

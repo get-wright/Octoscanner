@@ -6,7 +6,7 @@ use crate::cpp_names;
 use crate::go_index::{GoWorkspaceMetadata, ImportResolveResult, resolve_import_to_dir};
 use crate::go_names::{self, GoImports};
 use crate::python_index::{PythonIndexConfig, resolve_python_roots};
-use crate::python_modules::PythonModules;
+use crate::python_modules::{PythonModule, PythonModules};
 use crate::python_names::{self, DunderAll, PythonExports, PythonImports};
 use octo_core::{
     FileId, FullName, ImportedNames, LanguageId, NormalizedAst, PathExistenceProbe, RuleId,
@@ -484,6 +484,16 @@ impl PythonProject<'_> {
         chosen.collect()
     }
 
+    /// The full name of a module written in an import statement, and the module if the project has
+    /// it. `None` if its dots lead out of what is scanned.
+    fn module(&self, file: FileId, module: &str) -> Option<(String, Option<PythonModule>)> {
+        let written = module.trim_start_matches('.');
+        match module.len() - written.len() {
+            0 => Some((written.to_string(), self.modules.find(file, written))),
+            level => self.modules.relative(file, level, written),
+        }
+    }
+
     fn follow(
         &self,
         file: FileId,
@@ -493,17 +503,9 @@ impl PythonProject<'_> {
         names: &mut Vec<FullName>,
         pending: &mut Vec<Step>,
     ) {
-        let written = import.module.trim_start_matches('.');
-        let (name, mut module) = match import.module.len() - written.len() {
-            0 => (written.to_string(), self.modules.find(file, written)),
-            level => match self.modules.relative(file, level, written) {
-                Some(found) => found,
-                None => {
-                    // Dots that lead out of what is scanned lead nowhere known.
-                    let name = python_names::name_alone(import);
-                    return names.extend(name.map(|name| FullName { or_own, ..name }));
-                }
-            },
+        let Some((name, mut module)) = self.module(file, &import.module) else {
+            let name = python_names::name_alone(import);
+            return names.extend(name.map(|name| FullName { or_own, ..name }));
         };
         let text = join(&name, &import.path);
         match names.iter_mut().find(|name| name.text == text) {
@@ -563,14 +565,7 @@ impl PythonProject<'_> {
         name: &str,
         seen: &mut Vec<FileId>,
     ) -> Exported {
-        let written = module.trim_start_matches('.');
-        let found = match module.len() - written.len() {
-            0 => self.modules.find(file, written),
-            level => {
-                let found = self.modules.relative(file, level, written);
-                found.and_then(|(_, found)| found)
-            }
-        };
+        let found = self.module(file, module).and_then(|(_, found)| found);
         // Modules that a folder without an `__init__.py` holds are not taken from it, but it may
         // stand for a package elsewhere.
         found

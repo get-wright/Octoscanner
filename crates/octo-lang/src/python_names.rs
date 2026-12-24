@@ -11,7 +11,7 @@ use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
 use crate::python_index::{PyImport, import_statement};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
-    ImportedNamesBuilder, JumpKind, LiteralKind, NameUse, NormalizedAst, string_literal_parts,
+    ImportedNamesBuilder, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,8 +143,6 @@ struct Resolver<'a> {
     later: Vec<Later<'a>>,
     names: ImportedNamesBuilder,
     uses: BTreeMap<Meaning, BTreeSet<Box<str>>>,
-    /// The names behind what an identifier was found to be, as the same comes up often.
-    found: FxHashMap<(usize, Values), Rc<FoundNames>>,
     /// Whether the file has a `global` or `nonlocal` statement at all.
     declares_outer: bool,
     /// A name has more imports than fit in [`Values`].
@@ -152,8 +150,6 @@ struct Resolver<'a> {
     steps: u32,
     interrupted: bool,
 }
-
-type FoundNames = (Meaning, Vec<NameUse>);
 
 /// `None` if the time for the file ran out.
 pub(crate) fn resolve(
@@ -172,7 +168,6 @@ pub(crate) fn resolve(
         later: Vec::new(),
         names: ImportedNamesBuilder::default(),
         uses: BTreeMap::new(),
-        found: FxHashMap::default(),
         declares_outer: false,
         exceeded: false,
         steps: 0,
@@ -963,19 +958,9 @@ impl<'a> Resolver<'a> {
         if values & !(OTHER | LAST) == 0 {
             return;
         }
-        let found = match self.found.get(&(at, values)) {
-            Some(found) => Rc::clone(found),
-            None => {
-                let meaning = self.meaning(at, values);
-                let names = meaning.names(self.targets, name_alone);
-                let names = names.iter().map(|name| self.names.intern(name));
-                let found = Rc::new((meaning, names.collect()));
-                self.found.insert((at, values), Rc::clone(&found));
-                found
-            }
-        };
-        let (meaning, names) = &*found;
-        for &name in names {
+        let meaning = &self.meaning(at, values);
+        for name in meaning.names(self.targets, name_alone) {
+            let name = self.names.intern(&name);
             self.names.insert(id, name);
         }
         // `name.a.b`: a module of the project may pass on what it imported.
