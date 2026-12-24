@@ -2376,6 +2376,73 @@ fn callers_of_a_recursion_follow_a_sink_that_moves() {
     }
 }
 
+/// A function that is solved again may call one that is not, which goes on into the edited file.
+/// The steps it takes over from there have to be where the edit moved them.
+#[test]
+fn steps_behind_an_untouched_function_follow_an_edit() {
+    let show = "def show(a):\n    sink(a)\n";
+    let get = "def get():\n    return src()\n";
+    let walk = "import a\ndef walk(p):\n    a.show(p)\ndef fetch():\n    return a.get()\n";
+    // The value reaches `show` in a function that is passed to another file.
+    let inner = "import a\nimport run\ndef walk(p):\n    def back():\n        a.show(p)\n    \
+                 run.later(back)\ndef fetch():\n    return a.get()\n";
+    let start = "import b\ndef start():\n    b.walk(src())\n    other(b.fetch())\n";
+    let one_file = &format!("{start}{show}{get}");
+    let sink_file = &format!("{show}{get}");
+    let run = ("run.py", "def later(f):\n    f()\n");
+    for between in [walk, inner] {
+        assert_batches_match_cold(
+            &[("a.py", one_file), ("b.py", between), run],
+            &[
+                (
+                    "comment",
+                    &[("a.py", &format!("# moved\n{one_file}"))],
+                    &[7],
+                ),
+                (
+                    "the file in between moves too",
+                    &[
+                        ("a.py", &format!("# moved\n{one_file}")),
+                        ("b.py", &format!("# moved\n{between}")),
+                    ],
+                    &[7],
+                ),
+                (
+                    "the source comes back that way",
+                    &[(
+                        "a.py",
+                        &format!("# moved\n{}", one_file.replace("other(", "sink(")),
+                    )],
+                    &[5, 7],
+                ),
+            ],
+        );
+        assert_batches_match_cold(
+            &[("a.py", sink_file), ("b.py", between), ("c.py", start), run],
+            &[
+                (
+                    "the caller stays",
+                    &[("a.py", &format!("# moved\n{sink_file}"))],
+                    &[3],
+                ),
+                (
+                    "the caller moves",
+                    &[
+                        ("a.py", &format!("# moved\n{sink_file}")),
+                        ("c.py", &format!("# moved\n{start}")),
+                    ],
+                    &[3],
+                ),
+                (
+                    "only the caller moves",
+                    &[("c.py", &format!("# moved\n{start}"))],
+                    &[2],
+                ),
+            ],
+        );
+    }
+}
+
 /// A function that passes very many fields of its parameter to one sink gets a shortened summary.
 /// The finding stays, and watch says so as a cold scan does, also when only a caller was edited.
 #[test]

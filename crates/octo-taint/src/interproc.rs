@@ -2459,15 +2459,35 @@ fn apply_remaps_to_trace_data(
         .chain(td.param_sink_traces.values_mut())
         .chain(td.internal_src_mut_traces.values_mut())
     {
-        for step in steps {
-            let (next, changed) = remap_span(step.file, step.span, remaps);
-            if changed {
-                step.span = next;
-                updated += 1;
-            }
-        }
+        updated += apply_remaps_to_steps(steps, remaps);
     }
     updated
+}
+
+fn apply_remaps_to_steps(
+    steps: &mut [TaintTraceStep],
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> usize {
+    let mut updated = 0;
+    for step in steps {
+        let (next, changed) = remap_span(step.file, step.span, remaps);
+        step.span = next;
+        updated += usize::from(changed);
+    }
+    updated
+}
+
+fn apply_remaps_to_finding(
+    finding: &mut InterprocFinding,
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> usize {
+    let (source, source_moved) = remap_span(finding.source_file, finding.source_span, remaps);
+    let (sink, sink_moved) = remap_span(finding.sink_file, finding.sink_span, remaps);
+    finding.source_span = source;
+    finding.sink_span = sink;
+    usize::from(source_moved)
+        + usize::from(sink_moved)
+        + apply_remaps_to_steps(&mut finding.trace, remaps)
 }
 
 /// Incrementally solves context-sensitive interprocedural taint for one rule, reusing cached
@@ -2664,7 +2684,6 @@ pub fn solve_taint_flows_incremental(
         library_models,
         limits,
     };
-    let mut solved_fids: BTreeSet<FuncId> = BTreeSet::new();
     let mut file_span_remaps: BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>> = BTreeMap::new();
     let mut new_scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>> =
         BTreeMap::new();
@@ -2685,8 +2704,14 @@ pub fn solve_taint_flows_incremental(
                 if let Some(s) = summaries.get(&fid) {
                     cache.summaries.insert(key, s.clone());
                 }
-                if let Some(td) = trace_data.get(&fid) {
+                // Every step comes from these functions or from callees, which are done by now.
+                if let Some(td) = trace_data.get_mut(&fid) {
+                    stats.spans_rematerialized += apply_remaps_to_trace_data(td, &file_span_remaps);
                     cache.trace_data.insert(key, td.clone());
+                }
+                for finding in cache.fn_findings.get_mut(&key).into_iter().flatten() {
+                    stats.spans_rematerialized +=
+                        apply_remaps_to_finding(finding, &file_span_remaps);
                 }
             }
             if let Some(inc) = cache.scc_incomplete.get(&scc_keys) {
@@ -2749,12 +2774,14 @@ pub fn solve_taint_flows_incremental(
         // and derive exact span remaps via `FileSpanMap::diff_callable_spans` (ADR 0005).
         let scc_set: BTreeSet<FuncId> = scc.iter().copied().collect();
         for &fid in scc {
-            solved_fids.insert(fid);
             let key = cur_keys[&fid];
             let (file, callable) = key;
             let new_sum = summaries.get(&fid).cloned().unwrap_or_default();
             let new_td = trace_data.get(&fid).cloned().unwrap_or_default();
 
+            // A caller may be skipped only if everything it could show is unchanged, or is moved
+            // along by `file_span_remaps` when its turn comes. What it shows of this function is
+            // in the summary and the trace data.
             let mut propagate_to_callers = true;
             if cache.initialized
                 && let Some(old_sum) = old_summaries.get(&fid)
@@ -2837,39 +2864,6 @@ pub fn solve_taint_flows_incremental(
             scc.iter().map(|fid| cur_keys[fid]).collect(),
             stopped_site(model, scc, limits).into_iter().collect(),
         );
-    }
-
-    // Materialize updated UTF-8 byte spans for un-solved cached callers via FileSpanMap remaps.
-    if !file_span_remaps.is_empty() {
-        for (&fid, &key) in &cur_keys {
-            if solved_fids.contains(&fid) {
-                continue;
-            }
-            if let Some(findings) = cache.fn_findings.get_mut(&key) {
-                for f in findings.iter_mut() {
-                    let (ns, c1) = remap_span(f.source_file, f.source_span, &file_span_remaps);
-                    if c1 {
-                        f.source_span = ns;
-                        stats.spans_rematerialized += 1;
-                    }
-                    let (nk, c2) = remap_span(f.sink_file, f.sink_span, &file_span_remaps);
-                    if c2 {
-                        f.sink_span = nk;
-                        stats.spans_rematerialized += 1;
-                    }
-                    for step in &mut f.trace {
-                        let (ns, c) = remap_span(step.file, step.span, &file_span_remaps);
-                        if c {
-                            step.span = ns;
-                            stats.spans_rematerialized += 1;
-                        }
-                    }
-                }
-            }
-            if let Some(td) = cache.trace_data.get_mut(&key) {
-                stats.spans_rematerialized += apply_remaps_to_trace_data(td, &file_span_remaps);
-            }
-        }
     }
 
     // Ensure rule_id on cached findings/incomplete matches the active compiled RuleId.
