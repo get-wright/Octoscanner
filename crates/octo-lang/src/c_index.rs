@@ -462,26 +462,10 @@ pub fn load_c_build_metadata(
 ) -> CBuildMetadata {
     let mut meta = CBuildMetadata::fallback(probe_root.to_path_buf());
     for inc in cli_include_dirs {
-        // Resolve relative CLI `-I` paths against CWD first (matching `--rules` / `--compile-commands`),
-        // falling back to `probe_root` only if CWD-relative does not exist while `probe_root`-relative does.
-        let resolved = if inc.is_absolute() {
-            inc.clone()
-        } else {
-            let cwd_candidate = std::env::current_dir()
-                .map(|cwd| cwd.join(inc))
-                .unwrap_or_else(|_| inc.clone());
-            if cwd_candidate.exists() {
-                cwd_candidate
-            } else {
-                let root_candidate = probe_root.join(inc);
-                if root_candidate.exists() {
-                    root_candidate
-                } else {
-                    cwd_candidate
-                }
-            }
-        };
-        push_unique_path(&mut meta.cli_include_dirs, resolved);
+        push_unique_path(
+            &mut meta.cli_include_dirs,
+            resolve_include_dir(inc, probe_root),
+        );
     }
     meta.cli_defines = cli_defines.to_vec();
 
@@ -566,10 +550,25 @@ pub fn load_c_build_metadata(
     meta
 }
 
-fn is_c_header_path(path: &Path) -> bool {
+/// The folder that a `-I` path means: relative to the current folder or, if it does not exist
+/// there, to the scanned one.
+pub fn resolve_include_dir(dir: &Path, probe_root: &Path) -> PathBuf {
+    let from_cwd = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let from_root = probe_root.join(dir);
+    if !from_cwd.exists() && from_root.exists() {
+        from_root
+    } else {
+        from_cwd
+    }
+}
+
+/// Whether the file ending is one that other C or C++ files include.
+pub fn is_c_header_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|s| s.to_str()),
-        Some("h" | "hh" | "hpp" | "hxx")
+        Some(
+            "h" | "H" | "hh" | "hp" | "hpp" | "HPP" | "hxx" | "h++" | "tcc" | "ipp" | "inl" | "tpp"
+        )
     )
 }
 
