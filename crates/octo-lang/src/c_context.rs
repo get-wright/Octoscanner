@@ -3,7 +3,8 @@
 //! that of a class are macros.
 
 use crate::c_preproc::{PpToken, TokKind, ends_statement, identifier_len, tokenize};
-use octo_core::{ByteSpan, FileId, OriginSpan};
+use crate::parser_pool::with_parser;
+use octo_core::{ByteSpan, FileId, LanguageId, OriginSpan};
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -818,7 +819,12 @@ pub(crate) fn hide_class_macros(text: &str) -> Option<(Vec<u8>, Vec<ByteSpan>)> 
         .enumerate()
         .filter(|(_, t)| KEYS.contains(&t.text))
     {
-        for found in class_macros(&pieces, at) {
+        let macros = class_macros(&pieces, at);
+        let len = macros.last().map_or(0, |last| last.end - at - 1);
+        if macros.is_empty() || is_variable(text, &tokens[at..], len) {
+            continue;
+        }
+        for found in macros {
             let (first, last) = (&tokens[found.start], &tokens[found.end - 1]);
             hidden.push(ByteSpan::new(
                 first.origin.range.start,
@@ -857,8 +863,8 @@ fn may_have_macro(after: &str) -> bool {
     rest.starts_with(['{', ':', '<', '(', '/']) || identifier_len(rest) > 0
 }
 
-/// Which tokens are macros between the keyword at `key` and the name of the class that it defines. Two
-/// names there are only valid in `struct stat st{}`, which is a variable.
+/// Which tokens are macros between the keyword at `key` and the name of the class that it defines, if
+/// it is not a variable as in `struct stat st{}`.
 fn class_macros(tokens: &[Piece<'_>], key: usize) -> Vec<Range<usize>> {
     let start = key + 1;
     let head = tokens[start..]
@@ -878,42 +884,37 @@ fn class_macros(tokens: &[Piece<'_>], key: usize) -> Vec<Range<usize>> {
         at += len;
     }
     names.pop();
-    let is_class = match tokens[at].text {
-        "{" => has_members(&tokens[brace..]),
-        ":" | "<" | "::" | "final" => true,
-        _ => false,
-    };
+    let is_class = matches!(tokens[at].text, "{" | ":" | "<" | "::" | "final");
     names.retain(|name| is_class && !is_declaration_or_statement_word(tokens[name.start].text));
     names
 }
 
-/// Whether the `{` at the start opens the body of a class, with a `;`, `public:` or a function in it,
-/// and not the values of a variable. An empty one can be both, and the parser takes it for a variable.
-fn has_members(tokens: &[Piece<'_>]) -> bool {
+/// Whether the tokens start with `class A b{...}`, a variable, and not with a class that has `macros`
+/// tokens before its name. Empty braces can be both.
+fn is_variable(text: &str, tokens: &[PpToken], macros: usize) -> bool {
     let mut depth = 0i32;
-    let mut last = "";
-    let mut is_lambda = false;
-    for tok in tokens {
-        if depth == 1 {
-            match tok.text {
-                ";" | "public" | "protected" | "private" => return true,
-                "(" if last == "]" => is_lambda = true,
-                "," => is_lambda = false,
-                "{" if !is_lambda && matches!(last, ")" | "const" | "noexcept" | "override") => {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        match tok.text {
-            "{" | "(" | "[" => depth += 1,
-            "}" | ")" | "]" => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 {
-            break;
-        }
-        last = tok.text;
+    let end = tokens.iter().find(|t| {
+        depth += t.nesting();
+        depth == 0 && t.text == "}" || depth == 1 && t.text == ";"
+    });
+    let Some(end) = end else {
+        return true;
+    };
+    let has_brace = tokens.get(macros + 2).is_some_and(|t| t.text == "{");
+    if !has_brace || end.text == ";" {
+        return false;
     }
-    false
+    let range = tokens[0].origin.range.start as usize..end.origin.range.end as usize;
+    let definition = format!("{};", &text[range]);
+    let tree = with_parser(LanguageId::Cpp, |parser| {
+        parser
+            .parse(&definition, None)
+            .ok_or_else(|| "no syntax tree".to_string())
+    });
+    // A class looks like a function `b` with functions in it. An error inside does not matter: the
+    // parser does not know every value.
+    tree.is_ok_and(|tree| {
+        let first = tree.root_node().child(0);
+        first.is_some_and(|node| node.kind() == "declaration")
+    })
 }

@@ -1164,8 +1164,17 @@ fn a_variable_with_braces_is_no_class_with_a_macro() {
 struct Config more{1, [](int x) { return x; }};
 union Config last{[] { int k = 1; return k; }()};
 struct Config quiet{[](int x) noexcept(true) { return x; }};
+struct Config unread{[](int x) { return x; }, va_arg(ap, int)};
+struct Config after{call([] { return 1; }), sizeof(int) SEPARATOR 1};
 class API Runner { void run(std::string x) { system(x); } };
 struct API Other { void run(std::string x) { system(x); } };
+class API Late { auto run(std::string x) -> void { system(x); } };
+class API Made { Made() : a(1) {} ~Made() {} operator int() const& { return 1; } };
+struct API Guarded { int run() try { return 1; } catch (...) { return 0; } };
+union API Generic { template <class T> T* run(T x) { return &x; } };
+class API Marked { DECLARE(int) void run(std::string x) { system(x); } };
+class API Named { DECLARE(int, x) Named() {} };
+class API Derived : Runner {};
 int main() {
     class Config inner{first(1), {2}};
 }
