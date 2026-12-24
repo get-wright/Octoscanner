@@ -631,11 +631,15 @@ def show(x):
 def show(x):
     sink(x)
 
+def show_text():
+    show("ok")
+
 def main():
     from m import show
     def inner():
         return show(src())
     sink(inner())
+    show_text()
     sink(src()) #~ report
 --- m.py
 def show(x):
