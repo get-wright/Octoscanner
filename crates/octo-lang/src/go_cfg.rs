@@ -1517,7 +1517,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     };
                     range_info = Some((lhs_items, elem_rv, is_short_decl));
                 } else if let Some(&rhs) = rkids.first() {
-                    let _ = self.lower_expr(rhs, true);
+                    // `for range x`: no variable, but the loop still ends.
+                    let src_rv = self.lower_expr(rhs, true);
+                    range_info = Some((Vec::new(), src_rv, false));
                 }
             } else {
                 // Condition-only `for cond { ... }`.

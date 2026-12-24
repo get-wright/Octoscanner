@@ -187,6 +187,71 @@ func f() {
 	}
 }
 
+=== range-without-variable
+package m
+
+func f() {
+	n := 0
+	for range []int{1, 2} {
+		n++
+	}
+	sink(src()) //~ report
+	sink("ok")
+}
+
+=== range-over-number-without-variable
+package m
+
+func f() {
+	d := "ok"
+	for range 3 {
+		sink(d) //~ report
+		d = src()
+	}
+	sink(d) //~ report
+}
+
+=== range-over-channel-without-variable
+package m
+
+func f() {
+	c := make(chan int, 1)
+	c <- 1
+	close(c)
+	d := src()
+	for range c {
+		d = "x"
+	}
+	sink(d) //~ report
+}
+
+=== range-over-call-without-variable
+package m
+
+func g(s string) []string { sink(s); return nil } //~ report
+
+func f() {
+	for range g(src()) {
+	}
+	sink("ok")
+}
+
+=== endless-loop-is-not-left
+package m
+
+func f() {
+	if nsrc() == 0 {
+		return
+	}
+	d := src()
+	for {
+		if len(d) > 0 {
+			sink(d) //~ report
+			return
+		}
+	}
+}
+
 === type-assertion
 package m
 
