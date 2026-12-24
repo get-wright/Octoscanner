@@ -2,7 +2,7 @@
 
 mod allocations;
 
-use allocations::held_by;
+use allocations::{allocated_by, held_by};
 use octo_core::{
     BasicBlock, BasicBlockId, ByteSpan, CallGraph, CallInstr, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, EdgeKind, FileId, FuncId, FuncMeta, FunctionCfg, IlInstr,
@@ -10,8 +10,8 @@ use octo_core::{
     RawSpecMatch, RuleId, Rval, RvalKind, SymbolId, TaintClauseKind, TempId, Terminator, VarBase,
 };
 use octo_taint::{
-    AccessPath, IncrementalRuleCache, IncrementalSolveInput, LibraryModelCatalog, TaintLimits,
-    compute_tarjan_sccs, solve_taint_flows_incremental, solve_taint_rule,
+    AccessPath, IncrementalRuleCache, IncrementalSolveInput, InterprocOutput, LibraryModelCatalog,
+    TaintLimits, compute_tarjan_sccs, solve_taint_flows_incremental, solve_taint_rule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1682,12 +1682,9 @@ fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
     );
 }
 
-/// A long chain of calls that ends in a function with many sinks: every function on the way has a
-/// trace to each of them, and nobody reads it once the next function is solved.
-#[test]
-fn traces_are_kept_only_until_the_last_caller_is_solved() {
-    const DEPTH: u32 = 60;
-    const SINKS: u32 = 50;
+/// Solves a chain of calls, each function passing its parameter on to the next. The last one passes
+/// what is at `path` of it to `sinks` sinks, and the first one a source.
+fn solve_chain(calls: u32, sinks: u32, path: &[&str]) -> InterprocOutput {
     let call = |file: u32, id: u32, name: &str, dst: Option<Lval>, args: Vec<Rval>| {
         let (start, end) = (10 * id, 10 * id + 5);
         let callee = CallTarget::Direct {
@@ -1704,31 +1701,31 @@ fn traces_are_kept_only_until_the_last_caller_is_solved() {
         };
         instr(id, file, start, end, IlInstrKind::Call(Box::new(call)))
     };
-    let cfgs: Vec<FunctionCfg> = (0..=DEPTH)
+    let cfgs: Vec<FunctionCfg> = (0..=calls)
         .map(|f| {
-            let value = |id: u32| vec![var_rv(0, f, 10 * id, 10 * id + 5, vec![])];
-            let instrs = match f {
-                0 => (0..SINKS)
-                    .map(|id| call(f, id, "sink", None, value(id)))
-                    .collect(),
-                DEPTH => vec![
-                    call(
-                        f,
-                        0,
-                        "src",
-                        Some(Lval::local(SymbolId(0), None, orig(f, 0, 5))),
-                        vec![],
-                    ),
-                    call(f, 1, "next", None, value(1)),
-                ],
-                _ => vec![call(f, 1, "next", None, value(1))],
+            let value = |id: u32, path: &[&str]| {
+                let path = path.iter().map(|name| LvalOffset::Field(name.to_string()));
+                vec![var_rv(0, f, 10 * id, 10 * id + 5, path.collect())]
             };
-            let params = if f == DEPTH { vec![] } else { vec![0] };
+            let instrs = if f == 0 {
+                (0..sinks)
+                    .map(|id| call(f, id, "sink", None, value(id, path)))
+                    .collect()
+            } else if f == calls {
+                let result = Lval::local(SymbolId(0), None, orig(f, 0, 5));
+                vec![
+                    call(f, 0, "src", Some(result), vec![]),
+                    call(f, 1, "next", None, value(1, &[])),
+                ]
+            } else {
+                vec![call(f, 1, "next", None, value(1, &[]))]
+            };
+            let params = if f == calls { vec![] } else { vec![0] };
             mk_cfg(f, 0, "f", params, instrs, None, (0, 1000))
         })
         .collect();
     let mut call_graph = CallGraph::new();
-    for f in 1..=DEPTH {
+    for f in 1..=calls {
         call_graph.insert_site(
             CallSiteKey::new(FileId(f), CallableId(0), IlNodeId(1)),
             CallSiteMeta {
@@ -1739,28 +1736,49 @@ fn traces_are_kept_only_until_the_last_caller_is_solved() {
         );
     }
     let model = ProgramModel {
-        funcs: (0..=DEPTH)
-            .map(|f| func_meta(f, f, 0, "f", usize::from(f != DEPTH)))
+        funcs: (0..=calls)
+            .map(|f| func_meta(f, f, 0, "f", usize::from(f != calls)))
             .collect(),
         call_graph,
         ..ProgramModel::default()
     };
-    let sinks: Vec<RawSpecMatch> = (0..SINKS)
+    let sinks: Vec<RawSpecMatch> = (0..sinks)
         .map(|id| spec(0, TaintClauseKind::Sink, true, 10 * id, 10 * id + 5))
         .collect();
     let source = [spec(0, TaintClauseKind::Source, true, 0, 5)];
-    let (held, out) = held_by(|| {
-        solve_taint_rule(
-            &model,
-            &(0..).map(FuncId).zip(&cfgs).collect(),
-            &BTreeMap::from([(FileId(0), &sinks[..]), (FileId(DEPTH), &source[..])]),
-            RuleId(0),
-            &LibraryModelCatalog::empty(),
-            &TaintLimits::default(),
-        )
-    });
-    assert_eq!(out.findings.len(), SINKS as usize);
+    solve_taint_rule(
+        &model,
+        &(0..).map(FuncId).zip(&cfgs).collect(),
+        &BTreeMap::from([(FileId(0), &sinks[..]), (FileId(calls), &source[..])]),
+        RuleId(0),
+        &LibraryModelCatalog::empty(),
+        &TaintLimits::default(),
+    )
+}
+
+/// Every function on the way has a trace to each sink, and nobody reads it once the next function
+/// is solved.
+#[test]
+fn traces_are_kept_only_until_the_last_caller_is_solved() {
+    let (held, out) = held_by(|| solve_chain(60, 50, &[]));
+    assert_eq!(out.findings.len(), 50);
     assert!(out.findings.iter().all(|f| f.trace.len() == 32));
     let kilobytes = held / 1000;
     assert!(kilobytes < 1500, "held {kilobytes} kB");
+}
+
+/// A caller reads and copies the path once, not again for each of the sinks it leads to.
+#[test]
+fn many_sinks_of_one_path_do_not_multiply_the_work() {
+    let path = ["request", "headers", "content", "length"];
+    let kilobytes = |sinks: u32| {
+        let (bytes, out) = allocated_by(|| solve_chain(10, sinks, &path));
+        assert_eq!(out.findings.len(), sinks as usize);
+        // The source, a call and a parameter for each of the ten calls, and the sink.
+        assert_eq!(out.findings[0].trace.len(), 22);
+        bytes / 1000
+    };
+    let (one, hundred) = (kilobytes(1), kilobytes(100));
+    assert!(one < 200, "allocated {one} kB");
+    assert!(hundred < 2000, "allocated {hundred} kB");
 }

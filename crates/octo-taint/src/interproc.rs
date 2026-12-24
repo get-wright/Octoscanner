@@ -48,6 +48,9 @@ impl AccessPath {
     }
 }
 
+/// A sink, as [`FunctionSummary::param_to_sink`] names it.
+type SinkKey = (FuncId, u32);
+
 /// Span-decoupled semantic summary of one callable for one rule.
 ///
 /// Implements `Eq + PartialEq` without source byte offsets so whitespace or sibling
@@ -58,8 +61,9 @@ pub struct FunctionSummary {
     pub param_to_return: BTreeMap<Vec<LvalOffset>, BTreeSet<AccessPath>>,
     /// `(return_offsets, local_source_id)` for rule sources created inside this callable/callees.
     pub internal_source_to_return: BTreeSet<(Vec<LvalOffset>, u32)>,
-    /// `(param_path, sink_func, local_sink_id)` for parameter taint reaching an internal sink.
-    pub param_to_sink: BTreeSet<(AccessPath, FuncId, u32)>,
+    /// Parameter access path -> `(sink_func, local_sink_id)` of the internal sinks its taint
+    /// reaches, never an empty set.
+    pub param_to_sink: BTreeMap<AccessPath, BTreeSet<SinkKey>>,
     /// Direct mutations of receiver (`self`, param 0) or out-parameter fields/containers:
     /// `mutated_param_path -> set of source param paths`.
     pub param_to_param_mutation: BTreeMap<AccessPath, BTreeSet<AccessPath>>,
@@ -90,8 +94,11 @@ impl FunctionSummary {
         for item in &other.internal_source_to_return {
             changed |= self.internal_source_to_return.insert(item.clone());
         }
-        for item in &other.param_to_sink {
-            changed |= self.param_to_sink.insert(item.clone());
+        for (path, sinks) in &other.param_to_sink {
+            let entry = self.param_to_sink.entry(path.clone()).or_default();
+            for &sink in sinks {
+                changed |= entry.insert(sink);
+            }
         }
         for (dst_p, srcs) in &other.param_to_param_mutation {
             let entry = self
@@ -119,7 +126,7 @@ impl FunctionSummary {
         let is_param = |path: &AccessPath| path.param == param;
         let mut mutations = self.param_to_param_mutation.iter();
         self.param_to_return.values().flatten().any(is_param)
-            || self.param_to_sink.iter().any(|(path, ..)| is_param(path))
+            || self.param_to_sink.keys().any(is_param)
             || mutations.any(|(to, from)| is_param(to) || from.iter().any(is_param))
             || self
                 .internal_source_to_param_mutation
@@ -148,8 +155,9 @@ struct SummaryTraceData {
     internal_src_ret_traces: BTreeMap<(Vec<LvalOffset>, u32), Vec<TaintTraceStep>>,
     /// `(return_offsets, param_path) -> shortest trace steps from parameter to return`.
     param_ret_traces: BTreeMap<(Vec<LvalOffset>, AccessPath), Vec<TaintTraceStep>>,
-    /// `(param_path, sink_func, sink_id) -> shortest trace steps from parameter to sink`.
-    param_sink_traces: BTreeMap<(AccessPath, FuncId, u32), Vec<TaintTraceStep>>,
+    /// `param_path -> sink -> shortest trace steps from parameter to sink`. Grouped by path, as in
+    /// the summary: one path can reach hundreds of sinks, and paths are slow to compare.
+    param_sink_traces: BTreeMap<AccessPath, BTreeMap<SinkKey, Vec<TaintTraceStep>>>,
     /// `(mutated_path, src_id) -> shortest trace steps`.
     internal_src_mut_traces: BTreeMap<(AccessPath, u32), Vec<TaintTraceStep>>,
 }
@@ -2290,10 +2298,12 @@ fn remap_summary_fids(
     summary: &FunctionSummary,
     old_to_new: &BTreeMap<FuncId, FuncId>,
 ) -> Option<FunctionSummary> {
-    let mut param_to_sink = BTreeSet::new();
-    for (ap, old_sf, sink_id) in &summary.param_to_sink {
-        let &new_sf = old_to_new.get(old_sf)?;
-        param_to_sink.insert((ap.clone(), new_sf, *sink_id));
+    let mut param_to_sink = BTreeMap::new();
+    for (path, sinks) in &summary.param_to_sink {
+        let sinks = sinks
+            .iter()
+            .map(|(func, id)| Some((*old_to_new.get(func)?, *id)));
+        param_to_sink.insert(path.clone(), sinks.collect::<Option<_>>()?);
     }
     Some(FunctionSummary {
         param_to_return: summary.param_to_return.clone(),
@@ -2311,9 +2321,12 @@ fn remap_trace_data_fids(
     old_to_new: &BTreeMap<FuncId, FuncId>,
 ) -> Option<SummaryTraceData> {
     let mut param_sink_traces = BTreeMap::new();
-    for ((ap, old_sf, sink_id), steps) in &td.param_sink_traces {
-        let &new_sf = old_to_new.get(old_sf)?;
-        param_sink_traces.insert((ap.clone(), new_sf, *sink_id), steps.clone());
+    for (path, sinks) in &td.param_sink_traces {
+        let sinks = sinks.iter().map(|((func, id), steps)| {
+            let func = *old_to_new.get(func)?;
+            Some(((func, *id), steps.clone()))
+        });
+        param_sink_traces.insert(path.clone(), sinks.collect::<Option<_>>()?);
     }
     Some(SummaryTraceData {
         source_meta: td.source_meta.clone(),
@@ -2412,13 +2425,18 @@ fn trace_data_matches_under_remaps(
             return false;
         }
     }
-    for ((ok, ov), (nk, nv)) in old_td
+    for ((old_path, old), (new_path, new)) in old_td
         .param_sink_traces
         .iter()
         .zip(new_td.param_sink_traces.iter())
     {
-        if ok != nk || !steps_match_under_remaps(ov, nv, remaps, override_file) {
+        if old_path != new_path || old.len() != new.len() {
             return false;
+        }
+        for ((ok, ov), (nk, nv)) in old.iter().zip(new) {
+            if ok != nk || !steps_match_under_remaps(ov, nv, remaps, override_file) {
+                return false;
+            }
         }
     }
     for ((ok, ov), (nk, nv)) in old_td
@@ -2486,7 +2504,11 @@ fn apply_remaps_to_trace_data(
         .internal_src_ret_traces
         .values_mut()
         .chain(td.param_ret_traces.values_mut())
-        .chain(td.param_sink_traces.values_mut())
+        .chain(
+            td.param_sink_traces
+                .values_mut()
+                .flat_map(BTreeMap::values_mut),
+        )
         .chain(td.internal_src_mut_traces.values_mut())
     {
         updated += apply_remaps_to_steps(steps, remaps);
@@ -3020,24 +3042,25 @@ fn merge_summary(
 /// Replaces the paths of a parameter to a sink by "anything below the parameter" once there are
 /// more than [`MAX_SINK_PATHS_PER_PARAM`]. Returns whether it did.
 fn limit_sink_paths(summary: &mut FunctionSummary, traces: &mut SummaryTraceData) -> bool {
-    let mut counts: FxHashMap<(ParamRef, FuncId, u32), usize> = FxHashMap::default();
-    for (path, func, sink) in &summary.param_to_sink {
-        *counts.entry((path.param, *func, *sink)).or_default() += 1;
+    let mut counts: FxHashMap<(ParamRef, SinkKey), usize> = FxHashMap::default();
+    for (path, sinks) in &summary.param_to_sink {
+        for &sink in sinks {
+            *counts.entry((path.param, sink)).or_default() += 1;
+        }
     }
     counts.retain(|_, count| *count > MAX_SINK_PATHS_PER_PARAM);
     if counts.is_empty() {
         return false;
     }
-    type Facts = BTreeSet<(AccessPath, FuncId, u32)>;
-    let (over, within): (Facts, Facts) = std::mem::take(&mut summary.param_to_sink)
-        .into_iter()
-        .partition(|(path, func, sink)| counts.contains_key(&(path.param, *func, *sink)));
-    summary.param_to_sink = within;
-    for key in over {
-        let any = AccessPath::new(key.0.param, vec![any_depth()]);
-        let to = (any, key.1, key.2);
-        rekey_trace(&mut traces.param_sink_traces, &key, Some(to.clone()));
-        summary.param_to_sink.insert(to);
+    for (path, sinks) in std::mem::take(&mut summary.param_to_sink) {
+        for sink in sinks {
+            let mut to = path.clone();
+            if counts.contains_key(&(path.param, sink)) {
+                to.offsets = vec![any_depth()];
+                rekey_sink_trace(traces, &path, sink, Some(&to));
+            }
+            summary.param_to_sink.entry(to).or_default().insert(sink);
+        }
     }
     true
 }
@@ -3048,6 +3071,26 @@ fn rekey_trace<K: Ord>(map: &mut BTreeMap<K, Vec<TaintTraceStep>>, from: &K, to:
         && let Some(to) = to
     {
         upsert_shortest_trace(map, to, steps);
+    }
+}
+
+/// [`rekey_trace`] for a path to a sink.
+fn rekey_sink_trace(
+    traces: &mut SummaryTraceData,
+    from: &AccessPath,
+    sink: SinkKey,
+    to: Option<&AccessPath>,
+) {
+    let by_path = &mut traces.param_sink_traces;
+    let Some(steps) = by_path.get_mut(from).and_then(|sinks| sinks.remove(&sink)) else {
+        return;
+    };
+    if by_path[from].is_empty() {
+        by_path.remove(from);
+    }
+    if let Some(to) = to {
+        let sinks = by_path.entry(to.clone()).or_default();
+        upsert_shortest_trace(sinks, sink, steps);
     }
 }
 
@@ -3081,8 +3124,11 @@ fn merge_trace_data(dst: &mut SummaryTraceData, src: SummaryTraceData) -> Vec<u3
     for (k, steps) in src.param_ret_traces {
         upsert_shortest_trace(&mut dst.param_ret_traces, k, steps);
     }
-    for (k, steps) in src.param_sink_traces {
-        upsert_shortest_trace(&mut dst.param_sink_traces, k, steps);
+    for (path, sinks) in src.param_sink_traces {
+        let known = dst.param_sink_traces.entry(path).or_default();
+        for (sink, steps) in sinks {
+            upsert_shortest_trace(known, sink, steps);
+        }
     }
     for ((mp, sid), steps) in src.internal_src_mut_traces {
         let key = (mp, src_remap[sid as usize]);
@@ -3166,20 +3212,18 @@ fn widen_recursive_paths(
 
     let found = std::mem::take(&mut new.param_to_sink)
         .into_iter()
-        .map(|(path, func, id)| ((func, id), path));
+        .flat_map(|(path, sinks)| sinks.into_iter().map(move |sink| (sink, path.clone())));
     let old = |sink| {
-        let same_sink = seen
-            .param_to_sink
-            .iter()
-            .filter(move |(_, f, k)| (*f, *k) == sink);
-        same_sink.map(|(path, ..)| path)
+        let same_sink = seen.param_to_sink.iter();
+        let same_sink = same_sink.filter(move |(_, sinks)| sinks.contains(&sink));
+        same_sink.map(|(path, _)| path)
     };
-    let kept = widened(found, old, max_depth, |(func, id), from, to| {
-        let to = to.map(|to| (to, func, id));
-        rekey_trace(&mut trace_data.param_sink_traces, &(from, func, id), to);
+    let kept = widened(found, old, max_depth, |sink, from, to| {
+        rekey_sink_trace(trace_data, &from, sink, to.as_ref());
     });
-    new.param_to_sink
-        .extend(kept.into_iter().map(|((func, id), path)| (path, func, id)));
+    for (sink, path) in kept {
+        new.param_to_sink.entry(path).or_default().insert(sink);
+    }
 
     for (dst, sources) in &mut new.param_to_param_mutation {
         let Some(old) = seen.param_to_param_mutation.get(dst) else {
@@ -3434,6 +3478,12 @@ fn analyze_function_summary(
     if let Some(exit_env) = &in_envs[cfg.exit.0 as usize] {
         ctx.record_param_mutations(exit_env);
     }
+
+    // Every path to a sink has a trace.
+    let traces = local_td.param_sink_traces.iter();
+    summary.param_to_sink = traces
+        .map(|(path, sinks)| (path.clone(), sinks.keys().copied().collect()))
+        .collect();
 
     // Finalize `param_to_return` and `internal_source_to_return` from joined `ret_shape`.
     if !ret_shape.is_empty() {
@@ -3934,6 +3984,65 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
+    /// Records that taint of `origin`, which came here on `trace`, reaches `sinks` through the
+    /// function called at `call_step`. `callee_traces` has the rest of the way to each.
+    fn pass_to_sinks(
+        &mut self,
+        origin: &SymOrigin,
+        trace: &Trace,
+        call_step: &TaintTraceStep,
+        sinks: &BTreeSet<SinkKey>,
+        callee_traces: Option<&BTreeMap<SinkKey, Vec<TaintTraceStep>>>,
+    ) {
+        let mut reached = Vec::with_capacity(sinks.len());
+        for &(func, id) in sinks {
+            let sink_td = self.trace_data_map.get(&func);
+            let Some(&place) = sink_td.and_then(|td| td.sink_meta.get(id as usize)) else {
+                continue;
+            };
+            let callee_steps = callee_traces
+                .and_then(|traces| traces.get(&(func, id)))
+                .map_or(&[][..], Vec::as_slice);
+            let mut stitched = trace.to_vec_with_room(1 + callee_steps.len());
+            for step in std::iter::once(call_step).chain(callee_steps) {
+                push_trace_step(
+                    &mut stitched,
+                    step,
+                    self.max_trace_hops,
+                    self.trace_truncated,
+                );
+            }
+            reached.push(((func, id), place, stitched));
+        }
+        if reached.is_empty() {
+            return;
+        }
+        match origin {
+            SymOrigin::Source { file, span } => {
+                for (_, (sink_file, sink_span), trace) in reached {
+                    insert_shortest_interproc_finding(
+                        self.findings,
+                        InterprocFinding {
+                            rule_id: self.rule_id,
+                            source_file: *file,
+                            source_span: *span,
+                            sink_file,
+                            sink_span,
+                            trace,
+                        },
+                    );
+                }
+            }
+            SymOrigin::Param { param, offsets } => {
+                let path = AccessPath::new(*param, offsets.clone());
+                let known = self.local_td.param_sink_traces.entry(path).or_default();
+                for (sink, _, trace) in reached {
+                    upsert_shortest_trace(known, sink, trace);
+                }
+            }
+        }
+    }
+
     fn record_sink_taint(&mut self, sink: &BoundSink, taint: &SymTaintSet) {
         if taint.is_empty() {
             return;
@@ -3970,19 +4079,9 @@ impl<'a> InterprocTransferCtx<'a> {
                     );
                 }
                 SymOrigin::Param { param, offsets } => {
-                    let ap = AccessPath::new(*param, offsets.clone());
-                    let key = (ap, self.func_id, sink_id);
-                    self.summary.param_to_sink.insert(key.clone());
-                    match self.local_td.param_sink_traces.entry(key) {
-                        std::collections::btree_map::Entry::Vacant(v) => {
-                            v.insert(full_trace);
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut o) => {
-                            if is_better_trace(&full_trace, o.get()) {
-                                o.insert(full_trace);
-                            }
-                        }
-                    }
+                    let path = AccessPath::new(*param, offsets.clone());
+                    let sinks = self.local_td.param_sink_traces.entry(path).or_default();
+                    upsert_shortest_trace(sinks, (self.func_id, sink_id), full_trace);
                 }
             }
         }
@@ -4482,76 +4581,26 @@ impl<'a> InterprocTransferCtx<'a> {
                             }
 
                             // 3. param -> sink
-                            for (ap, sink_fid, sink_id) in &tsum.param_to_sink {
-                                let Some(ash) = actuals.get(ap.param) else {
+                            for (path, sinks) in &tsum.param_to_sink {
+                                let Some(ash) = actuals.get(path.param) else {
                                     continue;
                                 };
                                 let read = ash
                                     .read_shape(
-                                        &ap.offsets,
+                                        &path.offsets,
                                         self.max_shape_depth,
                                         self.depth_exceeded,
                                     )
                                     .flatten_all(self.depth_exceeded);
-                                if read.is_empty() {
-                                    continue;
-                                }
-                                let sink_td = self.trace_data_map.get(sink_fid);
-                                let Some((sink_file, sink_span)) = sink_td
-                                    .and_then(|td| td.sink_meta.get(*sink_id as usize))
-                                    .copied()
-                                else {
-                                    continue;
-                                };
-                                let callee_steps = ttd
-                                    .and_then(|td| {
-                                        td.param_sink_traces.get(&(ap.clone(), *sink_fid, *sink_id))
-                                    })
-                                    .map_or(&[][..], Vec::as_slice);
+                                let traces = ttd.and_then(|td| td.param_sink_traces.get(path));
                                 for (origin, caller_trace) in read.origins.iter() {
-                                    let mut stitched =
-                                        caller_trace.to_vec_with_room(1 + callee_steps.len());
-                                    for st in std::iter::once(&call_step).chain(callee_steps) {
-                                        push_trace_step(
-                                            &mut stitched,
-                                            st,
-                                            self.max_trace_hops,
-                                            self.trace_truncated,
-                                        );
-                                    }
-                                    match origin {
-                                        SymOrigin::Source { file, span } => {
-                                            insert_shortest_interproc_finding(
-                                                self.findings,
-                                                InterprocFinding {
-                                                    rule_id: self.rule_id,
-                                                    source_file: *file,
-                                                    source_span: *span,
-                                                    sink_file,
-                                                    sink_span,
-                                                    trace: stitched,
-                                                },
-                                            );
-                                        }
-                                        SymOrigin::Param { param, offsets } => {
-                                            let caller_ap =
-                                                AccessPath::new(*param, offsets.clone());
-                                            let key = (caller_ap, *sink_fid, *sink_id);
-                                            self.summary.param_to_sink.insert(key.clone());
-                                            match self.local_td.param_sink_traces.entry(key) {
-                                                std::collections::btree_map::Entry::Vacant(v) => {
-                                                    v.insert(stitched);
-                                                }
-                                                std::collections::btree_map::Entry::Occupied(
-                                                    mut o,
-                                                ) => {
-                                                    if is_better_trace(&stitched, o.get()) {
-                                                        o.insert(stitched);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    self.pass_to_sinks(
+                                        origin,
+                                        caller_trace,
+                                        &call_step,
+                                        sinks,
+                                        traces,
+                                    );
                                 }
                             }
 
