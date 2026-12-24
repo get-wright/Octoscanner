@@ -1,0 +1,459 @@
+Declarations, statements, expressions and library functions of C that no other program uses.
+
+=== enumeration-and-switch
+enum level { LOW = 1, MIDDLE, HIGH = 10 };
+
+static const char *level_name(enum level level, const char *other) {
+    switch (level) {
+    case LOW:
+        return "low";
+    case MIDDLE:
+        return "middle";
+    default:
+        return other;
+    }
+}
+
+int main(void) {
+    enum level level = HIGH;
+    sink(level_name(level, src())); //~ report
+    sink(level_name(LOW, "none"));
+}
+
+=== storage-classes-and-qualifiers
+static char *restrict_copy(char *restrict to, const char *restrict from) {
+    return strcpy(to, from);
+}
+
+int main(void) {
+    register char *fast = src();
+    char *const fixed = fast;
+    const char *volatile watched = fixed;
+    sink(watched); //~ report
+    char copy[16];
+    sink(restrict_copy(copy, fixed)); //~ report
+}
+
+=== generic-selection
+#define describe(value) _Generic((value), int: describe_number, char *: describe_text)(value)
+
+static const char *describe_number(int number) {
+    return number > 0 ? "some" : "none";
+}
+
+static const char *describe_text(char *text) {
+    return text;
+}
+
+int main(void) {
+    sink(describe(src())); //~ report
+    sink(describe(nsrc())); //~ clean, gap no-issue: `_Generic` chooses by type
+}
+
+=== shifts-and-masks
+int main(void) {
+    int port = nsrc();
+    unsigned char wire[2];
+    wire[0] = (port >> 8) & 0xff;
+    wire[1] = port & 0xff;
+    int received = wire[0] << 8 | wire[1];
+    sink(received); //~ report
+    int flags = 0;
+    flags |= 1 << 3;
+    flags &= ~(1 << 3);
+    flags ^= 5;
+    sink(flags);
+}
+
+=== every-compound-assignment
+int main(void) {
+    int size = 0;
+    size += nsrc();
+    size *= 2;
+    size /= 2;
+    size -= 1;
+    size++;
+    size <<= 1;
+    size >>= 1;
+    sink(size); //~ report
+    size %= 7;
+    size = 7;
+    size += 1;
+    sink(size);
+}
+
+=== loop-with-continue-in-a-switch
+int main(void) {
+    const char *words[] = {"skip", src(), "stop", "never"};
+    const char *kept = "none";
+    for (int i = 0; i < 4; i++) {
+        switch (words[i][0]) {
+        case 's':
+            if (words[i][1] == 'k')
+                continue;
+            i = 4;
+            break;
+        default:
+            kept = words[i];
+        }
+    }
+    sink(kept); //~ report
+}
+
+=== do-while-with-continue
+int main(void) {
+    char *text = "ok";
+    int left = 3;
+    do {
+        if (left == 2) {
+            text = src();
+            continue;
+        }
+        if (left == 1)
+            break;
+        text = "ok";
+    } while (--left > 0);
+    sink(text); //~ report
+}
+
+=== nested-conditional-expression
+int main(void) {
+    char *name = src();
+    int kind = (int)strlen(name) % 3;
+    const char *shown = kind == 0 ? "zero" : kind == 2 ? name : "one";
+    sink(shown); //~ report
+    sink(kind == 0 ? "zero" : kind == 2 ? "two" : "one");
+}
+
+=== array-with-positions-in-its-initializer
+enum { NAME, CITY, FIELDS };
+
+int main(void) {
+    const char *fields[FIELDS] = {[CITY] = "Hue", [NAME] = src()};
+    sink(fields[NAME]); //~ report
+    sink(fields[CITY]); //~ clean, gap no-issue: one tainted value taints the whole initializer
+}
+
+=== array-with-its-size-at-run-time
+static void join(int count, const char *words[static count], size_t size, char out[size]) {
+    out[0] = '\0';
+    for (int i = 0; i < count; i++)
+        strcat(out, words[i]);
+}
+
+int main(void) {
+    const char *words[] = {"a", src()};
+    int count = sizeof words / sizeof words[0];
+    char joined[32 * count];
+    join(count, words, sizeof joined, joined);
+    sink(joined); //~ report
+    sink(count);
+}
+
+=== array-behind-a-pointer
+static void fill(char (*rows)[16], const char *text) {
+    strcpy(rows[1], text);
+}
+
+int main(void) {
+    char table[2][16] = {"ok", "ok"};
+    fill(table, src());
+    sink(table[1]); //~ report
+    sink(table[0]); //~ clean, gap not-planned: elements of a list or tuple are not told apart
+}
+
+=== text-with-wide-characters
+#include <wchar.h>
+
+int main(void) {
+    wchar_t wide[32];
+    swprintf(wide, 32, L"%s!", src());
+    char text[64];
+    wcstombs(text, wide, sizeof text);
+    sink(text); //~ report, gap #18
+    wcscpy(wide, L"ok");
+    wcstombs(text, wide, sizeof text);
+    sink(text);
+}
+
+=== jump-back-with-longjmp
+#include <setjmp.h>
+
+static jmp_buf start;
+static char reason[64];
+
+static void check(const char *name) {
+    if (strlen(name) > 2) {
+        snprintf(reason, sizeof reason, "bad name %s", name);
+        longjmp(start, 1);
+    }
+}
+
+int main(void) {
+    if (setjmp(start) == 0) {
+        check("ok");
+        check(src());
+    } else {
+        sink(reason); //~ report, gap #48
+    }
+}
+
+=== signal-sets-a-flag
+#include <signal.h>
+
+static volatile sig_atomic_t stopped;
+
+static void on_stop(int number) {
+    stopped = number;
+}
+
+int main(void) {
+    char *name = src();
+    signal(SIGUSR1, on_stop);
+    raise(SIGUSR1);
+    if (stopped) {
+        sink(name); //~ report
+        sink((int)stopped);
+    }
+}
+
+=== variable-of-each-thread
+static _Thread_local char *current;
+
+int main(void) {
+    current = "ok";
+    sink(current);
+    current = src();
+    sink(current); //~ report
+}
+
+=== atomic-variable
+#include <stdatomic.h>
+
+int main(void) {
+    _Atomic int size = 0;
+    atomic_int count = 0;
+    size = nsrc();
+    sink(size); //~ report
+    atomic_store(&count, nsrc());
+    sink(atomic_load(&count)); //~ report, gap #18
+}
+
+=== text-functions-that-return-a-place
+#define _GNU_SOURCE
+#include <string.h>
+
+int main(void) {
+    char *line = strdup("name=TAINT;rest");
+    strcpy(line + 5, src());
+    char *found = memchr(line, '=', 6);
+    sink(found); //~ report
+    sink(line + strspn(line, "aemn=")); //~ report
+    char *last = strrchr(line, 'T');
+    sink(last - 4); //~ report
+    char *any = strpbrk(line, "T");
+    sink(any); //~ report
+    char *rest = strdup("a;b");
+    sink(strsep(&rest, ";"));
+}
+
+=== text-functions-that-copy
+#define _GNU_SOURCE
+#include <string.h>
+
+int main(void) {
+    char out[64] = "";
+    strncat(out, src(), sizeof out - 1);
+    sink(out); //~ report
+    char *copy = strndup(out, 20);
+    sink(copy); //~ report
+    char *end = stpcpy(out, "ok");
+    sink(out);
+    stpcpy(end, src());
+    sink(out); //~ report, gap not-planned: a second name for the same data
+    memmove(out, out + 2, strlen(out + 2) + 1);
+    sink(out); //~ report, gap not-planned: a second name for the same data
+}
+
+=== text-to-number
+#include <errno.h>
+
+static int parse_size(const char *text, long *size) {
+    char *end;
+    errno = 0;
+    *size = strtol(text, &end, 10);
+    return errno == 0 && *end == '\0';
+}
+
+int main(void) {
+    char text[16];
+    snprintf(text, sizeof text, "%d", nsrc());
+    long size;
+    if (parse_size(text, &size)) {
+        sink(size); //~ report
+    }
+    if (parse_size("12", &size)) {
+        sink(size); //~ clean, gap no-issue: a helper that overwrites with a clean value
+    }
+    sink(atoi(text)); //~ report
+}
+
+=== sort-and-search
+static int by_text(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+int main(void) {
+    char *names[] = {"b", src(), "a"};
+    qsort(names, 3, sizeof names[0], by_text);
+    sink(names[0]); //~ report
+    char *others[] = {"b", "a"};
+    char **found = bsearch(&names[0], others, 2, sizeof others[0], by_text);
+    sink(found ? *found : "none"); //~ clean, gap #18
+}
+
+=== field-of-a-returned-struct
+struct result {
+    int status;
+    char text[32];
+};
+
+static struct result run(const char *command) {
+    struct result result = {0};
+    snprintf(result.text, sizeof result.text, "ran %s", command);
+    return result;
+}
+
+int main(void) {
+    sink(run(src()).text); //~ report
+    sink(run(src()).status); //~ clean, gap no-issue: a field of the result of a call
+    sink(run("ls").text);
+}
+
+=== declarations-of-several-pointers
+int main(void) {
+    char *first = src(), *second = "ok", **both[2] = {&first, &second};
+    sink(*both[0]); //~ report
+    sink(*both[1]); //~ clean, gap no-issue: one tainted value taints the whole initializer
+    char *third = first, *fourth = second;
+    sink(third); //~ report
+    sink(fourth);
+}
+
+=== loop-with-two-counters
+int main(void) {
+    const char *from = src();
+    char to[16];
+    int i, j;
+    for (i = 0, j = (int)strlen(from) - 1; j >= 0; i++, j--)
+        to[i] = from[j];
+    to[i] = '\0';
+    char again[16] = "";
+    for (int k = i; k-- > 0;)
+        again[i - 1 - k] = to[k];
+    sink(again); //~ report
+}
+
+=== struct-assigned-as-a-whole
+struct request {
+    char *path;
+    int size;
+};
+
+int main(void) {
+    struct request request = {src(), 3};
+    struct request *current = &request;
+    struct request saved = *current;
+    *current = (struct request){.path = "ok", .size = 4};
+    sink(saved.path); //~ report
+    sink(request.path); //~ clean, gap not-planned: a second name for the same data
+    sink(saved.size); //~ clean, gap no-issue: one tainted value taints the whole initializer
+}
+
+=== union-of-two-views
+union address {
+    char text[8];
+    struct {
+        char host[4];
+        char port[4];
+    } part;
+};
+
+int main(void) {
+    union address address;
+    memcpy(address.text, src(), 6);
+    char whole[9] = "";
+    memcpy(whole, address.part.host, 4);
+    memcpy(whole + 4, address.part.port, 2);
+    sink(whole); //~ report, gap no-issue: union members share their storage
+}
+
+=== pointer-difference-and-index
+int main(void) {
+    char *line = src();
+    char *end = line + strlen(line);
+    size_t length = end - line;
+    char copy[32];
+    memcpy(copy, line, length);
+    copy[length] = '\0';
+    sink(copy); //~ report
+    sink((int)length); //~ clean, gap no-issue: the distance between two pointers
+}
+
+=== function-through-its-type
+typedef char *reader(void);
+typedef reader *reader_pointer;
+
+static char *read_input(void) {
+    return src();
+}
+
+static char *read_nothing(void) {
+    return "ok";
+}
+
+int main(void) {
+    reader_pointer read = read_input;
+    sink((*read)()); //~ report
+    read = read_nothing;
+    sink(read());
+}
+
+=== name-of-function-and-line
+static const char *place(const char *function, int line, const char *text) {
+    static char out[96];
+    snprintf(out, sizeof out, "%s:%d %s", function, line, text);
+    return out;
+}
+
+#define HERE(text) place(__func__, __LINE__, text)
+
+int main(void) {
+    sink(HERE(src())); //~ report
+    sink(HERE("ok"));
+}
+
+=== block-ends-the-life-of-a-variable
+int main(void) {
+    char *kept = "ok";
+    {
+        char *text = src();
+        if (text[0] == 'T')
+            kept = text;
+        text = "ok";
+        sink(text);
+    }
+    char *text = "ok";
+    sink(text);
+    sink(kept); //~ report
+}
+
+=== text-pasted-by-the-compiler
+#define PREFIX "/srv"
+
+int main(void) {
+    char path[64];
+    snprintf(path, sizeof path, PREFIX "/" "%s", src());
+    sink(path); //~ report
+    sink(PREFIX "/" "index");
+}
