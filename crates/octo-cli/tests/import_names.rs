@@ -1409,6 +1409,8 @@ fn a_cpp_call_reaches_an_overload_that_is_passed_on() {
         format!(
             "{lib}namespace m {{ {own} }}\nnamespace app {{ using lib::send; using m::send; }}\n{call}"
         ),
+        "namespace n { void send(char *p) { sink(p); } }\nnamespace m { void send(char *p, int n) {} }\nusing namespace m;\nusing namespace n;\nvoid f() { send(src()); }\n".to_string(),
+        "namespace n { void send(char *p) { sink(p); } }\nnamespace m { void send(char *p, int n) {} }\nusing m::send;\nvoid f() { using namespace n; send(src()); }\n".to_string(),
         // Of the global scope, by several names.
         format!("{global}namespace x {{ using ::send; }}\nnamespace app = x;\n{call}"),
         format!(
@@ -1423,6 +1425,19 @@ fn a_cpp_call_reaches_an_overload_that_is_passed_on() {
         "{lib}namespace app {{ using lib::send; {own} }}\nvoid f() {{ app::send(src(), 1); }}\n"
     );
     assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[]);
+    // Which one it is, is not sure, unless both are the same.
+    let clean = taint("src()", "sink(...)", Some("m::esc(...)"));
+    let spaces = "namespace m { char *esc(int n); }\nnamespace n { char *esc(char *p) { return p; } }\nnamespace k { using m::esc; }\n";
+    for (using, lines) in [
+        ("using namespace m;\nusing namespace n;\n", &[6][..]),
+        ("using m::esc;\nusing n::esc;\n", &[6]),
+        ("using m::esc;\nusing k::esc;\n", &[]),
+        ("using k::esc;\nusing m::esc;\n", &[]),
+        ("using namespace k;\nusing namespace m;\n", &[]),
+    ] {
+        let source = format!("{spaces}{using}void f() {{ sink(esc(src())); }}\n");
+        assert_lines("cpp", clean.clone(), &source, lines);
+    }
 }
 
 /// Every way to write a name leads to one place, which decides whether two of them are the same.

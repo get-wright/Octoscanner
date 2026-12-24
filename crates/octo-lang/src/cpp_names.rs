@@ -74,6 +74,17 @@ struct Resolver<'a> {
     names: ImportedNamesBuilder,
 }
 
+/// Adds what another `using` brings to the names of something. The arguments choose between two
+/// functions.
+fn add_overloads(known: &mut Vec<FullName>, mut more: Vec<FullName>) {
+    more.retain(|name| known.iter().all(|known| known.text != name.text));
+    let is_another = !known.is_empty() && more.iter().any(|name| !name.passed_on);
+    known.extend(more);
+    if is_another {
+        known.iter_mut().for_each(|name| name.or_own = true);
+    }
+}
+
 /// How many names something can have on its way through namespaces that pass it on.
 const MAX_NAMES: usize = 32;
 
@@ -126,13 +137,14 @@ impl<'a> Resolver<'a> {
         if let Some(names) = self.around().find_map(|scope| scope.names(name)) {
             return names;
         }
-        let mut guesses = Vec::new();
+        let (mut known, mut guesses) = (Vec::new(), Vec::new());
         for directive in self.around().flat_map(|scope| &scope.directives) {
             if let Some(names) = self
                 .namespace(directive)
                 .and_then(|space| space.names(name))
             {
-                return names;
+                add_overloads(&mut known, names);
+                continue;
             }
             // `std` in `std::string` is `std` itself.
             if directive.split('.').next() == Some(name) {
@@ -144,7 +156,7 @@ impl<'a> Resolver<'a> {
                 ..guess
             });
         }
-        guesses
+        if known.is_empty() { guesses } else { known }
     }
 
     fn namespace(&self, path: &str) -> Option<&Scope<'a>> {
@@ -340,14 +352,7 @@ impl<'a> Resolver<'a> {
             if let Some((_, short)) = name.rsplit_once("::") {
                 let full = self.full_names(name);
                 let known = self.scope().aliases.entry(short.trim()).or_default();
-                let is_known = |name: &FullName| known.iter().any(|known| known.text == name.text);
-                if known.is_empty() {
-                    *known = full;
-                } else if !full.iter().all(is_known) {
-                    // The arguments choose between the overloads of each.
-                    known.extend(full);
-                    known.iter_mut().for_each(|name| name.or_own = true);
-                }
+                add_overloads(known, full);
             }
         }
     }

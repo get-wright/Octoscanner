@@ -148,8 +148,9 @@ fn callee_names(ast: &NormalizedAst, callee: Option<AstNodeId>, written: &str) -
         }
     });
     let mut names: Vec<String> = full.collect();
-    // No name is recorded for a function of the file's own global scope.
-    if found.iter().all(|name| name.or_own) {
+    // No name is recorded for a function of the file's own global scope, nor for one that a
+    // `using namespace` brings from another file.
+    if !written.contains("::") || found.iter().all(|name| name.or_own) {
         names.push(written.to_string());
     }
     names
