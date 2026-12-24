@@ -1405,7 +1405,7 @@ fn substitute_function_macro(
 /// include guard (`#ifndef GUARD` or `#if !defined(GUARD)`) whose `GUARD` macro is
 /// already defined in `macros`.
 fn has_active_include_guard(content: &str, macros: &MacroTable) -> bool {
-    let mut rest = content;
+    let mut rest = content.trim_start_matches(BYTE_ORDER_MARK);
     loop {
         rest = rest.trim_start();
         if let Some(after) = rest.strip_prefix("/*") {
@@ -1437,12 +1437,8 @@ fn has_active_include_guard(content: &str, macros: &MacroTable) -> bool {
     if let Some(after) = dir.strip_prefix("if")
         && let Some(after_not) = after.trim_start().strip_prefix("!defined")
     {
-        let name = after_not
-            .trim_start()
-            .trim_start_matches('(')
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
+        let name = after_not.trim_start().trim_start_matches('(');
+        let name = &name[..identifier_len(name)];
         return !name.is_empty() && macros.contains_key(name);
     }
     false
@@ -1808,11 +1804,18 @@ fn tokens_need_separator(prev_kind: Option<TokKind>, prev_text: &str, next: &PpT
     false
 }
 
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
 /// Lexes C source into preprocessor tokens with exact original UTF-8 byte spans.
 fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0usize;
+    // Some editors start a file with a byte order mark, which is not part of the code.
+    let mut i = if text.starts_with(BYTE_ORDER_MARK) {
+        BYTE_ORDER_MARK.len_utf8()
+    } else {
+        0
+    };
     let mut leading_space = false;
     let token = |out: &mut Vec<PpToken>, kind, start: usize, end: usize, leading_space| {
         out.push(PpToken {
@@ -1942,12 +1945,10 @@ fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
         }
 
         // Identifier.
-        if b.is_ascii_alphabetic() || b == b'_' {
+        let ident_len = identifier_len(&text[i..]);
+        if ident_len > 0 {
             let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
+            i += ident_len;
             token(&mut out, TokKind::Ident, start, i, leading_space);
             leading_space = false;
             continue;
@@ -1975,15 +1976,9 @@ fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
             continue;
         }
 
-        // Multi-character punctuation tokens.
+        // Punctuation, or any other character.
         let start = i;
-        let punct_len = match_punct_len(&bytes[i..]);
-        let ch_len = if punct_len > 0 {
-            punct_len
-        } else {
-            text[i..].chars().next().map_or(1, char::len_utf8)
-        };
-        i = (i + ch_len).min(bytes.len());
+        i += match_punct_len(&text[i..]);
         token(&mut out, TokKind::Punct, start, i, leading_space);
         leading_space = false;
     }
@@ -1991,7 +1986,19 @@ fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
     out
 }
 
-fn match_punct_len(rest: &[u8]) -> usize {
+/// Length in bytes of the identifier that `text` starts with. Its letters can be of any script.
+fn identifier_len(text: &str) -> usize {
+    if text.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        text.find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(text.len())
+    } else {
+        0
+    }
+}
+
+/// Length in bytes of the operator that `text` starts with, or of its first character.
+fn match_punct_len(text: &str) -> usize {
+    let rest = text.as_bytes();
     if rest.len() >= 3 {
         let s3 = &rest[..3];
         if matches!(s3, b"..." | b"<<=" | b">>=" | b"->*") {
@@ -2028,7 +2035,7 @@ fn match_punct_len(rest: &[u8]) -> usize {
             return 2;
         }
     }
-    1
+    text.chars().next().map_or(0, char::len_utf8)
 }
 
 /// Tri-state integer constant expression evaluator for `#if` / `#elif`.

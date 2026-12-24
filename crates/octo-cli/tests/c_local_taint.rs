@@ -986,3 +986,48 @@ rules:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_byte_order_mark_and_other_scripts_do_not_stop_the_scan() {
+    let dir = make_temp_dir("non_ascii");
+    let rules = dir.join("rule.yaml");
+    fs::write(
+        &rules,
+        r#"
+rules:
+  - id: taint
+    languages: [c, cpp]
+    mode: taint
+    severity: ERROR
+    message: m
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#,
+    )
+    .unwrap();
+    // The mark comes before a directive, which still counts: without it, `RUN` would
+    // not be known and the call would be missed.
+    let header = "\u{feff}#ifndef TWICE_H\n#define TWICE_H\n#define RUN(x) sink(x)\n#endif\n";
+    let code = "\u{feff}#include \"twice.h\"\n#include \"twice.h\"\nvoid f(void) { RUN(src()); }\n";
+    for name in ["a.c", "a.cc"] {
+        let target = dir.join(name);
+        let _ = fs::remove_dir_all(&target);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("twice.h"), header).unwrap();
+        fs::write(target.join(name), code).unwrap();
+        // Characters that no C program may contain outside strings and comments.
+        fs::write(
+            target.join(format!("bad_{name}")),
+            "#define A 1\nint x = A \u{2013} 1; \u{1f600} \u{a0}\u{feff}\n",
+        )
+        .unwrap();
+        let (code, json, stderr) = run_scan_json(&rules, &target, &[]);
+        assert_eq!(code, 1, "{stderr}");
+        let findings = json["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0]["file"].as_str().unwrap().ends_with(name));
+        assert_eq!(findings[0]["start_line"], 3);
+    }
+}

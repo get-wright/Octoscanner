@@ -312,3 +312,27 @@ int main() {
 #endif
     sink(p); //~ report
 }
+
+=== letters-outside-ascii
+#define LIMIT 10
+int main() {
+    int größe = LIMIT;
+    char *имя = src();
+    if (größe) sink(имя); //~ report
+    sink("ok");
+}
+
+=== macro-name-inside-longer-name
+#define gr "x"
+int main() {
+    char *größe = src();
+    sink(größe); //~ report
+    sink(gr);
+}
+
+=== macro-named-in-another-script
+#define ИМЯ src()
+int main() {
+    char *p = ИМЯ;
+    sink(p); //~ report
+}
