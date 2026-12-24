@@ -108,3 +108,94 @@ int main() {
     auto g = [&] { sink(y); };
     g();
 }
+
+=== captured-pointer-given-to-function
+#include <memory>
+struct T {
+    std::string v, w;
+};
+void fill(std::shared_ptr<T> t) { t->v = src(); }
+int main() {
+    std::shared_ptr<T> p = std::make_shared<T>();
+    auto g = [p] { fill(p); };
+    g();
+    sink(p->v); //~ report
+    sink(p->w);
+}
+
+=== captured-pointer-of-named-type
+using P = char *;
+void f(P p) {
+    auto g = [p] { strcpy(p, src()); };
+    g();
+    sink(p); //~ report
+}
+int main() {
+    char b[64] = "";
+    f(b);
+}
+
+=== captured-pointer-set-outside
+struct T {
+    std::string v;
+};
+int main() {
+    T t;
+    T *p = &t;
+    auto g = [p] { sink(p->v); }; //~ report
+    p->v = src();
+    g();
+}
+
+=== captured-shared-pointer-set-outside
+#include <memory>
+struct T {
+    std::string v;
+};
+int main() {
+    std::shared_ptr<T> p = std::make_shared<T>();
+    auto g = [p] { sink(p->v); }; //~ report, gap no-issue: a type outside the scan may be a pointer or a copy
+    p->v = src();
+    g();
+}
+
+=== captured-optional-is-a-copy
+#include <optional>
+struct T {
+    std::string v;
+};
+int main() {
+    std::optional<T> o = T{"ok"};
+    auto g = [o] { sink(o->v); };
+    o->v = src();
+    g();
+    sink(o->v); //~ report
+}
+
+=== captured-object-behind-pointer-is-a-copy
+struct T {
+    std::string v;
+};
+int main() {
+    T t;
+    T *p = &t;
+    auto g = [c = *p] { sink(c.v); };
+    p->v = src();
+    g();
+    sink(p->v); //~ report
+}
+
+=== captured-copy-of-this
+struct A {
+    std::string v = "ok";
+    void go() {
+        auto g = [self = *this] { sink(self.v); };
+        v = src();
+        g();
+        sink(v); //~ report
+    }
+};
+int main() {
+    A a;
+    a.go();
+}

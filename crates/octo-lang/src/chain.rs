@@ -183,10 +183,17 @@ pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     found
 }
 
-/// The names in the statement `id`.
-pub(crate) fn names_in(ast: &NormalizedAst, id: AstNodeId) -> impl Iterator<Item = AstNodeId> {
-    let nodes = subtree(ast, id).into_iter();
-    nodes.filter(|&id| ast.node(id).kind == AstNodeKind::Identifier)
+/// The value of every name in the statement `id`, which is not followed. They stand for the
+/// statement as a whole, so a sink or a sanitizer in it does not apply to them.
+pub(crate) fn names_in(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+    mut lower: impl FnMut(AstNodeId) -> Rval,
+) -> Vec<Rval> {
+    let names = subtree(ast, id).into_iter();
+    let names = names.filter(|&id| ast.node(id).kind == AstNodeKind::Identifier);
+    let values = names.map(|name| Rval::new(None, ast.origin_span(id), lower(name).kind));
+    values.collect()
 }
 
 /// An instruction that says that no flow is followed from `index`, which an element of something is

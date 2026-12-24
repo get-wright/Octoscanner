@@ -999,9 +999,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 for k in kids {
                     inputs.push(self.lower_expr(k, true));
                 }
-                if self.is_literal() {
-                    inputs.extend(names_in(self.ast, id).map(|name| self.lower_expr(name, false)));
-                }
+                inputs.extend(names_in(self.ast, id, |name| self.lower_expr(name, false)));
                 self.emit(
                     Some(id),
                     origin,

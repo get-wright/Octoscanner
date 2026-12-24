@@ -402,3 +402,74 @@ func f() {
 	c.Log(src())
 	c.Run("ok")
 }
+
+=== literal-with-any-number-of-arguments
+package m
+
+import "fmt"
+
+func f() {
+	g := func(m string, a ...any) string { return fmt.Sprintf(m, a...) }
+	sink(g("%s %s", "x", src())) //~ report
+	sink(g("%s %s", "x", "y"))
+}
+
+=== literal-that-looks-at-an-error
+package m
+
+import (
+	"bytes"
+	"encoding/json"
+)
+
+func f() {
+	g := func(s string) string {
+		b := new(bytes.Buffer)
+		if err := json.NewEncoder(b).Encode(s); err != nil {
+			return ""
+		}
+		return b.String()
+	}
+	sink(g(src())) //~ report
+	sink(g("ok"))
+}
+
+=== literal-argument-is-key
+package m
+
+func f() {
+	g := func(s string) string {
+		m := map[string]bool{}
+		m[s] = true
+		for k := range m {
+			return k
+		}
+		return ""
+	}
+	sink(g(src())) //~ report
+	sink(g("ok"))
+}
+
+=== literal-argument-given-on
+package m
+
+import "strings"
+
+func join(s string) string {
+	var b strings.Builder
+	b.WriteString(s)
+	return b.String()
+}
+
+func f() {
+	g := func(s string) string { return join(s) }
+	h := func(s string) string {
+		var b strings.Builder
+		func() { b.WriteString(s) }()
+		return b.String()
+	}
+	sink(g(src())) //~ report
+	sink(h(src())) //~ report
+	sink(g("ok"))
+	sink(h("ok"))
+}

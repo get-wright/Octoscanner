@@ -283,3 +283,77 @@ void f() {
 int main() {
     try { f(); } catch (E &e) { sink(e.v); } //~ report, gap no-issue: values carried by an exception
 }
+
+=== range-for-left-by-break
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (auto &s : v) {
+        s = src();
+        break;
+    }
+    sink(v[0]); //~ report
+}
+
+=== range-for-left-by-return
+#include <vector>
+void fill(std::vector<std::string> &v) {
+    for (auto &s : v) {
+        s = src();
+        return;
+    }
+}
+int main() {
+    std::vector<std::string> v;
+    v.push_back("a");
+    fill(v);
+    sink(v[0]); //~ report
+}
+
+=== range-for-over-type-with-const-in-its-name
+#include <vector>
+struct constraint {
+    std::string v, w;
+};
+int main() {
+    std::vector<constraint> l(1);
+    for (constraint &c : l)
+        c.v = src();
+    sink(l[0].v); //~ report
+    sink(l[0].w);
+}
+
+=== range-for-with-initializer
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (std::string p = src(); auto &s : v) {
+        sink(p); //~ report
+        s = p;
+    }
+    sink(v[0]); //~ report
+}
+
+=== range-for-over-pointers
+#include <vector>
+struct T {
+    std::string v;
+};
+int main() {
+    T t;
+    std::vector<T *> l = {&t};
+    for (const auto &p : l)
+        p->v = src();
+    sink(l[0]->v); //~ report
+}
+
+=== range-for-sets-copy-is-clean
+#include <vector>
+int main() {
+    std::vector<std::string> v = {"a"};
+    for (auto s : v) {
+        s = src();
+        sink(s); //~ report
+    }
+    sink(v[0]);
+}

@@ -435,3 +435,14 @@ func f() {
 	w.Write([]byte(src()))
 	sink(w.b) //~ report
 }
+
+=== copy-is-own-function-is-clean
+package m
+
+func copy(b []string, s string) {}
+
+func f() {
+	b := []string{"ok"}
+	copy(b, src())
+	sink(b[0])
+}

@@ -1884,29 +1884,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     self.emit_unreachable();
                 }
             }
-            AstNodeKind::Opaque(code) => {
-                self.incomplete.push(IncompleteSiteKey::new(
-                    origin.file,
-                    origin.range,
-                    code,
-                    None,
-                ));
-                let inputs = if self.is_lambda() {
-                    let names = names_in(self.ast, id);
-                    names.map(|name| self.lower_expr(name)).collect()
-                } else {
-                    Vec::new()
-                };
-                self.push_instr(
-                    Some(id),
-                    origin,
-                    IlInstrKind::Opaque {
-                        code,
-                        inputs,
-                        dst: None,
-                    },
-                );
-            }
+            AstNodeKind::Opaque(code) => self.lower_opaque(id, code),
             AstNodeKind::Lambda => {
                 self.lower_lambda(id);
             }
@@ -2835,25 +2813,21 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             AstNodeKind::Lambda => self.lower_lambda(id),
             AstNodeKind::Opaque(code) => {
-                self.incomplete.push(IncompleteSiteKey::new(
-                    origin.file,
-                    origin.range,
-                    code,
-                    None,
-                ));
-                self.push_instr(
-                    Some(id),
-                    origin,
-                    IlInstrKind::Opaque {
-                        code,
-                        inputs: Vec::new(),
-                        dst: None,
-                    },
-                );
+                self.lower_opaque(id, code);
                 Rval::new(Some(id), origin, RvalKind::Literal)
             }
             _ => Rval::new(Some(id), origin, RvalKind::Literal),
         }
+    }
+
+    /// Lowers a statement or expression that is not followed.
+    fn lower_opaque(&mut self, id: AstNodeId, code: IncompleteCode) {
+        let origin = self.ast.origin_span(id);
+        let site = IncompleteSiteKey::new(origin.file, origin.range, code, None);
+        self.incomplete.push(site);
+        let inputs = names_in(self.ast, id, |name| self.lower_expr(name));
+        let dst = None;
+        self.push_instr(Some(id), origin, IlInstrKind::Opaque { code, inputs, dst });
     }
 
     fn lower_call(&mut self, call_id: AstNodeId) -> Rval {

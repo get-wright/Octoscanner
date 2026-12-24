@@ -515,3 +515,39 @@ int main() {
     void (A::*m)(const std::string &) = &A::run;
     (a.*m)(src());
 }
+
+=== lambda-argument-constructs-object
+#include <string_view>
+int main() {
+    auto g = [](std::string s) {
+        std::string_view t(s);
+        return std::string(t);
+    };
+    sink(g(src())); //~ report
+    sink(g("ok"));
+}
+
+=== lambda-argument-is-key
+#include <map>
+int main() {
+    auto g = [](std::string s) {
+        std::map<std::string, int> m;
+        m[s] = 1;
+        return m.begin()->first;
+    };
+    sink(g(src())); //~ report
+    sink(g("ok"));
+}
+
+=== lambda-parameter-pack
+template <class... A> std::string cat(A... a) {
+    std::string r;
+    ((r += a), ...);
+    return r;
+}
+int main() {
+    auto g = [](auto... a) { return cat(a...); };
+    sink(g(src())); //~ report
+    sink(g("a", "b", src())); //~ report
+    sink(g("a", "b"));
+}

@@ -1080,9 +1080,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     .into_iter()
                     .map(|k| self.lower_expr(k, false))
                     .collect();
-                if self.returns_unfollowed() {
-                    inputs.extend(names_in(self.ast, id).map(|name| self.lower_expr(name, false)));
-                }
+                inputs.extend(names_in(self.ast, id, |name| self.lower_expr(name, false)));
                 self.push_instr(
                     Some(id),
                     origin,
