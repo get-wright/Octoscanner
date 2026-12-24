@@ -195,12 +195,13 @@ def check_go(go, selected, pool, jobs, root):
 
     problems = {name: [] for name, *_ in selected}
     left_out = {name: [] for name, *_ in selected}
-    folders, parts, arguments = {}, {}, []
+    folders, parts, ruled, arguments = {}, {}, set(), []
     for index, (name, files, _, has_rule) in enumerate(selected):
         folder = folders[name] = root / f"p{index}"
         write(files, folder)
         module = re.search(r"^module (\S+)", "\n".join(files.values()), re.M)
         if has_rule:
+            ruled.add(folder)
             arguments += ["rule", folder, "-"]
         elif module:
             arguments += ["run", folder, module[1]]
@@ -214,6 +215,9 @@ def check_go(go, selected, pool, jobs, root):
         raise SystemExit(f"cannot prepare the Go programs: {prepared.stderr}")
     for line in prepared.stdout.splitlines():
         folder, _, message = line.partition("\t")
+        # A program with a rule of its own is not run, so its packages need not be found.
+        if "could not import" in message and Path(folder) in ruled:
+            continue
         (left_out if message.startswith("!") else problems)[names[folder]].append(message.lstrip("!"))
 
     (root / "go.mod").write_text("module coverage\n\ngo 1.22\n", encoding="utf-8")

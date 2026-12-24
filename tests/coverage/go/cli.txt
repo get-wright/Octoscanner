@@ -1,0 +1,402 @@
+Command line tools and background services, with rules for commands, paths and files that use the
+real names of the standard library.
+
+=== cli-flags-into-shell
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: flag.String(...)
+  - pattern: flag.Arg(...)
+  - pattern: flag.Args()
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: exec.Command("sh", "-c", $SCRIPT, ...)
+          - pattern: exec.Command("bash", "-c", $SCRIPT, ...)
+      - focus-metavariable: $SCRIPT
+--- a.go
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+)
+
+func run(script string) error {
+	command := exec.Command("sh", "-c", script) //~ report
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	return command.Run()
+}
+
+func runDirectly(name string, arguments ...string) error {
+	command := exec.Command(name, arguments...)
+	command.Stdout = os.Stdout
+	return command.Run()
+}
+
+func main() {
+	folder := flag.String("folder", ".", "folder to pack")
+	level := flag.Int("level", 6, "level of compression")
+	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "unexpected arguments:", flag.Args())
+		os.Exit(2)
+	}
+	script := fmt.Sprintf("tar c %s | gzip -%d > backup.tgz", *folder, *level)
+	if err := run(script); err != nil {
+		fmt.Fprintln(os.Stderr, "backup:", err)
+		os.Exit(1)
+	}
+	if err := runDirectly("tar", "czf", "again.tgz", "--", *folder); err != nil {
+		os.Exit(1)
+	}
+	exec.Command("bash", "-c", "sync; sleep 1").Run()
+}
+
+=== cli-flag-stored-in-variable
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: flag.StringVar($TARGET, ...)
+      - focus-metavariable: $TARGET
+    by-side-effect: true
+pattern-sinks:
+  - patterns:
+      - pattern: os.RemoveAll($PATH)
+      - focus-metavariable: $PATH
+--- a.go
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+	"path/filepath"
+)
+
+type options struct {
+	cache string
+	quiet bool
+}
+
+func main() {
+	var o options
+	flag.StringVar(&o.cache, "cache", "/var/cache/tool", "folder of the cache")
+	flag.BoolVar(&o.quiet, "quiet", false, "print nothing")
+	flag.Parse()
+	if err := os.RemoveAll(filepath.Join(o.cache, "old")); err != nil && !o.quiet { //~ report, gap #44
+		log.Print(err)
+	}
+	if err := os.RemoveAll("/var/cache/tool/lock"); err != nil {
+		log.Fatal(err)
+	}
+}
+
+=== cli-extract-archive
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $HEADER.Name
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: os.Create($PATH)
+          - pattern: os.OpenFile($PATH, ...)
+          - pattern: os.MkdirAll($PATH, ...)
+      - focus-metavariable: $PATH
+--- a.go
+package archive
+
+import (
+	"archive/tar"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+func Extract(source io.Reader, folder string) error {
+	reader := tar.NewReader(source)
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("extract: %w", err)
+		}
+		path := filepath.Join(folder, header.Name)
+		switch header.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(path, 0o755); err != nil { //~ report
+				return err
+			}
+		case tar.TypeReg:
+			if err := save(path, reader); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func save(path string, content io.Reader) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644) //~ report
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = io.Copy(file, content)
+	return err
+}
+
+func ExtractNumbered(source io.Reader, folder string) error {
+	reader := tar.NewReader(source)
+	for number := 0; ; number++ {
+		header, err := reader.Next()
+		if err != nil {
+			return err
+		}
+		if header.Name == "" {
+			continue
+		}
+		file, err := os.Create(filepath.Join(folder, fmt.Sprintf("%d.bin", number)))
+		if err != nil {
+			return err
+		}
+		io.Copy(file, reader)
+		file.Close()
+	}
+}
+
+=== cli-environment-into-config
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: os.Getenv(...)
+  - pattern: os.LookupEnv(...)
+pattern-sinks:
+  - patterns:
+      - pattern: sql.Open($DRIVER, $SOURCE)
+      - focus-metavariable: $SOURCE
+--- a.go
+package main
+
+import (
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+)
+
+type config struct {
+	host string
+	name string
+	port int
+}
+
+func envOr(key, fallback string) string {
+	if value, ok := os.LookupEnv(key); ok {
+		return value
+	}
+	return fallback
+}
+
+func load() config {
+	return config{
+		host: envOr("DB_HOST", "localhost"),
+		name: envOr("DB_NAME", "app"),
+		port: 5432,
+	}
+}
+
+func (c config) source() string {
+	return fmt.Sprintf("host=%s port=%d dbname=%s", c.host, c.port, c.name)
+}
+
+func main() {
+	db, err := sql.Open("postgres", load().source()) //~ report
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	local := config{host: "localhost", name: "cache", port: 5433}
+	cache, err := sql.Open("postgres", local.source())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cache.Close()
+}
+
+=== cli-lines-of-a-host-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $SCANNER.Text()
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: net.Dial($NETWORK, $ADDRESS)
+          - pattern: net.DialTimeout($NETWORK, $ADDRESS, ...)
+      - focus-metavariable: $ADDRESS
+--- a.go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+func readHosts(path string) ([]string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	var hosts []string
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		hosts = append(hosts, line)
+	}
+	return hosts, scanner.Err()
+}
+
+func check(host string) error {
+	connection, err := net.DialTimeout("tcp", net.JoinHostPort(host, "22"), time.Second) //~ report
+	if err != nil {
+		return fmt.Errorf("%s: %w", host, err)
+	}
+	return connection.Close()
+}
+
+func main() {
+	hosts, err := readHosts("hosts.txt")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	var group sync.WaitGroup
+	for _, host := range hosts {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if err := check(host); err != nil {
+				fmt.Println(err)
+			}
+		}()
+	}
+	group.Wait()
+	if connection, err := net.Dial("tcp", "localhost:22"); err == nil {
+		connection.Close()
+	}
+}
+
+=== cli-arguments-by-position
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: os.Args
+pattern-sinks:
+  - patterns:
+      - pattern: exec.Command($PROGRAM, ...)
+      - focus-metavariable: $PROGRAM
+--- a.go
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+)
+
+type command struct {
+	name string
+	run  func(arguments []string) error
+}
+
+func execute(arguments []string) error {
+	if len(arguments) == 0 {
+		return fmt.Errorf("nothing to execute")
+	}
+	return exec.Command(arguments[0], arguments[1:]...).Run() //~ report
+}
+
+func list(arguments []string) error {
+	return exec.Command("ls", arguments...).Run()
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Println("usage: tool execute|list ...")
+		os.Exit(2)
+	}
+	var err error
+	switch name, rest := os.Args[1], os.Args[2:]; name {
+	case "execute":
+		err = execute(rest)
+	case "list":
+		err = list(rest)
+	default:
+		err = fmt.Errorf("unknown command %q", name)
+	}
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+}
+
+=== cli-template-from-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $CONNECTION.ReadString(...)
+  - pattern: os.ReadFile(...)
+pattern-sinks:
+  - pattern: template.New(...).Parse(...)
+--- a.go
+package render
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"os"
+	"text/template"
+)
+
+func FromFile(out io.Writer, path string) error {
+	text, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	page, err := template.New("file").Parse(string(text)) //~ report
+	if err != nil {
+		return err
+	}
+	return page.Execute(out, nil)
+}
+
+func FromClient(connection net.Conn) error {
+	line, err := bufio.NewReader(connection).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	page, err := template.New("line").Parse("<p>{{.}}</p>")
+	if err != nil {
+		return err
+	}
+	return page.Execute(connection, line)
+}
