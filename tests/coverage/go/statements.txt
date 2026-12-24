@@ -202,6 +202,167 @@ func f() {
 	sink(x.(*T).v)
 }
 
+=== assignment-target-runs-first
+package m
+
+type T struct{ v string }
+
+func get(p *string) *T {
+	*p = src()
+	return &T{}
+}
+
+func at(p *string) int {
+	*p = src()
+	return 0
+}
+
+func read(p *string) string {
+	sink(*p) //~ report
+	return "ok"
+}
+
+func readSecond(p *string) string {
+	sink(*p) //~ report
+	return "ok"
+}
+
+func readTwo(p *string) (string, error) {
+	sink(*p) //~ report
+	return "ok", nil
+}
+
+func field() {
+	x := "ok"
+	get(&x).v = read(&x)
+}
+
+func element() {
+	x := "ok"
+	list := make([]string, 1)
+	list[at(&x)] = readSecond(&x)
+}
+
+func severalResults() {
+	x := "ok"
+	list := make([]string, 1)
+	var err error
+	list[at(&x)], err = readTwo(&x)
+	_ = err
+}
+
+=== assignment-value-runs-last
+package m
+
+type T struct{ v string }
+
+func get(p *string) *T {
+	sink(*p)
+	return &T{}
+}
+
+func at(p *string) int {
+	sink(*p)
+	return 0
+}
+
+func fill(p *string) string {
+	*p = src()
+	return "ok"
+}
+
+func fillTwo(p *string) (string, error) {
+	*p = src()
+	return "ok", nil
+}
+
+func field() {
+	x := "ok"
+	get(&x).v = fill(&x)
+}
+
+func severalResults() {
+	x := "ok"
+	list := make([]string, 1)
+	var err error
+	list[at(&x)], err = fillTwo(&x)
+	_ = err
+}
+
+func operator() {
+	x := "ok"
+	get(&x).v += fill(&x)
+}
+
+=== assignment-to-several-runs-in-order
+package m
+
+func at(p *string) int {
+	sink(*p)
+	return 0
+}
+
+func fill(p *string) string {
+	*p = src()
+	return "ok"
+}
+
+func read(p *string) string {
+	sink(*p) //~ report
+	return "ok"
+}
+
+func f() {
+	x, b := "ok", ""
+	list := make([]string, 1)
+	list[at(&x)], b = fill(&x), read(&x)
+	_ = b
+}
+
+=== operator-assignment-runs-target-once
+package m
+
+func at(p *string) int {
+	sink(*p)
+	*p = src()
+	return 0
+}
+
+func f() {
+	x := "ok"
+	list := make([]string, 1)
+	list[at(&x)] += "ok"
+}
+
+=== assignment-target-uses-old-pointer
+package m
+
+type T struct{ v string }
+
+func f() {
+	x, y := T{}, T{}
+	p := &x
+	p, p.v = &y, src()
+	sink(x.v) //~ report
+	sink(y.v)
+	sink(p.v)
+}
+
+=== assignment-value-gets-pointer-of-target
+package m
+
+type T struct{ v string }
+
+func look(p **T) string { return src() }
+
+func f() {
+	x := T{}
+	p := &x
+	p.v = look(&p)
+	sink(p.v) //~ report
+	sink(x.v) //~ report
+}
+
 === switch
 package m
 

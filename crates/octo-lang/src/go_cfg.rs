@@ -561,6 +561,17 @@ struct BreakTarget {
     continue_bb: Option<BasicBlockId>,
 }
 
+/// What a value is assigned to, evaluated before the value is.
+enum Target {
+    /// A variable, which `:=` declares only after the value.
+    Name(AstNodeId),
+    /// `is_through` if it is `*p` and only `p` itself can stand for what it points to.
+    Place {
+        place: Option<Lval>,
+        is_through: bool,
+    },
+}
+
 struct CfgBuilder<'a, 'r> {
     ast: &'a NormalizedAst,
     file_id: FileId,
@@ -1121,15 +1132,20 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
+    /// Go evaluates the operands and calls of both sides in the order they are written, then
+    /// stores the values.
     fn lower_assign(&mut self, id: AstNodeId) {
-        let kids = self.ast.child_ids(id).to_vec();
-        if kids.len() < 2 {
-            return;
-        }
-        let op = self.ast.op_text(id);
-        let is_short_decl = op == ":=" || self.ast.node(id).detail == AstNodeDetail::VarDecl;
-        let lhs = kids[0];
-        let rhs = kids[1];
+        let targets = self.lower_targets(id);
+        let values = self.lower_assigned(id);
+        self.assign_values(id, targets, values);
+    }
+
+    /// Evaluates the right side of the assignment `id`. Gives a value for each target, and the
+    /// variable whose address the value is.
+    fn lower_assigned(&mut self, id: AstNodeId) -> Vec<(Rval, Option<VarBase>)> {
+        let &[lhs, rhs, ..] = self.ast.child_ids(id) else {
+            return Vec::new();
+        };
         let origin = self.ast.origin_span(id);
 
         let lhs_items = self.list_items(lhs);
@@ -1159,16 +1175,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.ast.node(rhs_items[0]).kind,
                 AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast
             );
-            for (idx, target) in lhs_items.into_iter().enumerate() {
-                let src = match idx {
+            let part = |(idx, &target): (usize, &AstNodeId)| {
+                let part = match idx {
                     _ if is_call => Self::result_of(&value, idx),
                     0 => value.clone(),
                     // The `ok` of `v, ok := m[k]`, `x.(T)` or `<-ch`.
                     _ => Rval::new(None, self.ast.origin_span(target), RvalKind::Literal),
                 };
-                self.assign_to((id, origin), target, src, is_short_decl, None);
-            }
-            return;
+                (part, None)
+            };
+            return lhs_items.iter().enumerate().map(part).collect();
         }
 
         // Case 2: Parallel assignment `a, b := e1, e2` or single `a := e1`.
@@ -1186,9 +1202,44 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             staged.push((rv, addr_target));
         }
 
-        for (target, (src, addr_target)) in lhs_items.into_iter().zip(staged) {
+        staged
+    }
+
+    /// Evaluates the left side of the assignment `id`.
+    fn lower_targets(&mut self, id: AstNodeId) -> Vec<Target> {
+        let targets = self.ast.child_ids(id).first();
+        let targets = targets.map_or(Vec::new(), |&lhs| self.list_items(lhs));
+        targets
+            .into_iter()
+            .map(|id| self.lower_target(id))
+            .collect()
+    }
+
+    /// Assigns `values` to the `targets` of the assignment `id`.
+    fn assign_values(
+        &mut self,
+        id: AstNodeId,
+        targets: Vec<Target>,
+        values: Vec<(Rval, Option<VarBase>)>,
+    ) {
+        let is_short_decl =
+            self.ast.op_text(id) == ":=" || self.ast.node(id).detail == AstNodeDetail::VarDecl;
+        let origin = self.ast.origin_span(id);
+        for (target, (src, addr_target)) in targets.into_iter().zip(values) {
             self.assign_to((id, origin), target, src, is_short_decl, addr_target);
         }
+    }
+
+    /// Evaluates what is assigned to, without what is stored there.
+    fn lower_target(&mut self, id: AstNodeId) -> Target {
+        if self.ast.node(id).kind == AstNodeKind::Identifier {
+            return Target::Name(id);
+        }
+        let is_through = self
+            .deref_operand(id)
+            .is_some_and(|pointer| self.pointed_var(pointer).is_none());
+        let place = self.lower_lval(id, false);
+        Target::Place { place, is_through }
     }
 
     /// Assigns `src` to `target` in the statement `id`, which a trace shows at `origin`. `points_to`
@@ -1196,16 +1247,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn assign_to(
         &mut self,
         (id, origin): (AstNodeId, OriginSpan),
-        target: AstNodeId,
+        target: Target,
         src: Rval,
         is_short_decl: bool,
         points_to: Option<VarBase>,
     ) {
-        // Whether `target` is `*p` and only `p` itself can stand for what it points to.
-        let is_through = self
-            .deref_operand(target)
-            .is_some_and(|pointer| self.pointed_var(pointer).is_none());
-        let Some(dst) = self.lower_lval(target, is_short_decl) else {
+        let (place, is_through) = match target {
+            Target::Name(name) => (self.lower_lval(name, is_short_decl), false),
+            Target::Place { place, is_through } => (place, is_through),
+        };
+        let Some(dst) = place else {
             return;
         };
         if let VarBase::Local(symbol) = dst.base
@@ -1393,8 +1444,15 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             return;
         };
         // Both sides are parsed as lists, which have one item here.
-        let (target, value) = (self.list_items(target)[0], self.list_items(value)[0]);
-        let lhs_rv = self.lower_expr(target, false);
+        let (target_id, value) = (self.list_items(target)[0], self.list_items(value)[0]);
+        let target = self.lower_target(target_id);
+        let lhs_rv = match &target {
+            Target::Name(name) => self.lower_expr(*name, false),
+            Target::Place { place, .. } => {
+                let kind = place.clone().map_or(RvalKind::Literal, RvalKind::Var);
+                Rval::new(Some(target_id), self.ast.origin_span(target_id), kind)
+            }
+        };
         let rhs_rv = self.lower_expr(value, false);
         let operands = RvalKind::Binary(Box::new(lhs_rv), Box::new(rhs_rv));
         let combined = Rval::new(Some(id), origin, operands);
@@ -1796,8 +1854,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.switch_to(body_bb);
 
         if let Some((lhs_items, elem_rv, is_short_decl)) = range_info {
-            for target in lhs_items {
-                let at = (id, self.ast.origin_span(target));
+            let targets = lhs_items.into_iter();
+            let targets: Vec<_> = targets.map(|id| (id, self.lower_target(id))).collect();
+            for (target_id, target) in targets {
+                let at = (id, self.ast.origin_span(target_id));
                 self.assign_to(at, target, elem_rv.clone(), is_short_decl, None);
             }
         }
