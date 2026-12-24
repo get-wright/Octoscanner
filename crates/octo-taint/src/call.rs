@@ -132,10 +132,10 @@ pub(crate) fn library_model(
     call: &CallInstr,
 ) -> Option<LibraryCallModel> {
     // A variable that has the name of a library function is not that function.
-    match cfg.nesting.called.contains_key(&instr) {
-        true => None,
-        false => models.model_for(call),
+    if cfg.nesting.called.contains_key(&instr) {
+        return None;
     }
+    models.model_for(call)
 }
 
 /// The variable a passed value names, directly or behind `&`.
