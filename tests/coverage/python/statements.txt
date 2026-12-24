@@ -605,6 +605,20 @@ def main():
     except StopIteration:
         pass
 
+=== try-around-comparison
+def f(a):
+    x = "ok"
+    try:
+        x = src()
+        is_small = a < 1
+        x = "ok"
+        sink(x)
+    except TypeError:
+        sink(x) #~ report
+def main():
+    f(1)
+    f(None)
+
 === try-value-changed-by-the-call-that-raises
 def fill(d):
     d["a"] = src()

@@ -1774,6 +1774,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         parts.push(self.lower_expr(k, false));
                     }
                 }
+                self.may_raise();
                 Rval::new(Some(id), origin, RvalKind::Container(parts))
             }
             AstNodeKind::UnaryOp | AstNodeKind::Await | AstNodeKind::Yield => {
