@@ -112,6 +112,7 @@ fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
                     key_of(model, target).hash(&mut hash);
                     meta.param_count.hash(&mut hash);
                     meta.param_names.hash(&mut hash);
+                    meta.never_writes.hash(&mut hash);
                 }
             }
         }
@@ -317,7 +318,7 @@ impl<'a> LostTaintPass<'a> {
                         return;
                     }
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
-                    let library = LibraryCalls::new(self.library_models, &model.call_graph, cfg);
+                    let library = LibraryCalls::new(self.library_models, model, cfg);
                     let mut function = Function {
                         model,
                         library: &library,
@@ -812,10 +813,7 @@ impl Function<'_> {
                 let result = if sanitized {
                     0
                 } else if source != 0 {
-                    for buffer in model
-                        .iter()
-                        .flat_map(|&m| self.library.filled_by_source(m, call))
-                    {
+                    for buffer in self.library.filled_by_source(instr.id, call) {
                         self.fill(instr, &buffer, SOURCE, env);
                     }
                     SOURCE

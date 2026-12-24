@@ -11,6 +11,7 @@
 //!   resolves reaches the internal functions of the scanned files the include may mean.
 
 use crate::c_index::{is_known_c_stdlib_fn, names_given_to_others, unknown_callee_resolution};
+use crate::chain::never_writes;
 use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
     extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
@@ -68,6 +69,8 @@ pub struct CppFuncSummary {
     /// Total parameter count (INCLUDING implicit `this` for methods/ctors/dtors).
     pub total_param_count: usize,
     pub param_names: Vec<String>,
+    /// See [`FuncMeta::never_writes`].
+    pub never_writes: bool,
     pub param_types: Vec<String>,
     pub is_method: bool,
     pub is_virtual: bool,
@@ -207,6 +210,9 @@ fn extract_summary_from_lowered(
             }
         }
 
+        let is_conditional = cfg
+            .origin_ast
+            .is_some_and(|fn_ast| includes.is_conditional(ast.node(fn_ast).span));
         funcs.push(CppFuncSummary {
             callable: cfg.callable,
             namespace: meta.namespace.clone(),
@@ -215,6 +221,7 @@ fn extract_summary_from_lowered(
             full_name: cfg.name.clone(),
             explicit_param_count: meta.param_types.len(),
             total_param_count: cfg.params.len(),
+            never_writes: !is_conditional && never_writes(ast, cfg),
             param_names,
             param_types: meta.param_types.clone(),
             is_method: meta.is_method,
@@ -222,9 +229,7 @@ fn extract_summary_from_lowered(
             is_override: meta.is_override,
             is_template: meta.is_template,
             is_internal,
-            is_conditional: cfg
-                .origin_ast
-                .is_some_and(|fn_ast| includes.is_conditional(ast.node(fn_ast).span)),
+            is_conditional,
             using_namespaces: meta.using_namespaces.clone(),
             using_decls: meta.using_decls.clone(),
             origin: cfg.origin,
@@ -540,6 +545,7 @@ pub fn build_cpp_program_model_from_summaries(
                 qualified_name: f.full_name.clone(),
                 param_count: f.total_param_count,
                 param_names: f.param_names.clone(),
+                never_writes: f.never_writes,
                 is_method: f.is_method,
                 is_pointer_receiver: f.is_method,
                 is_decorated: false,

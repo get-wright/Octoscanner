@@ -2347,6 +2347,117 @@ void across(void) {{ char *s = change(src()); sink(s); }}
     }
 }
 
+/// A function of the project with the name of a library function often wraps or replaces it, and
+/// fills the same buffer. Only one that surely writes nothing leaves it clean.
+#[test]
+fn a_source_with_the_name_of_a_library_function_fills_what_the_project_function_may_write() {
+    let main = "void f(int fd) {
+  char b[9];
+  recv(fd, b, 9);
+  USE(b);
+}
+void g(void) { sink(1); }
+";
+    for (body, filled) in [
+        ("return real(fd, b, n);", true),
+        ("while (n--) b[n] = next(fd); return 1;", true),
+        ("*b++ = 0; return 1;", true),
+        ("kept = b; return 1;", true),
+        ("char *end = b + n; *--end = 0; return 1;", true),
+        ("if ((n = real(fd, b, n)) < 0) return 0; return n;", true),
+        ("asm(\"\" : : \"r\"(b)); return 1;", true),
+        ("\n#ifdef ZERO\n  b[0] = 0;\n#endif\n  return 1;", true),
+        ("return !b[0]--;", true),
+        ("return n == b[0]++;", true),
+        ("FILL; return 1;", true),
+        ("return 0;", false),
+        ("return b[0] == n;", false),
+        (
+            "if (!b || *b == 'x' || b[1] != 0) return 1; return 0;",
+            false,
+        ),
+    ] {
+        let own = format!("int recv(int fd, char *b, int n) {{ {body} }}\n");
+        // Under a condition nobody told us, the library function may be the one that is called.
+        let guarded = format!("#ifndef HAVE_RECV\n{own}#endif\n");
+        for (own, filled) in [(own, filled), (guarded, true)] {
+            for (language, main_file, own_file) in [("c", "a.c", "b.c"), ("cpp", "a.cpp", "b.cpp")]
+            {
+                let rules = taint_rule(language, &["recv(...)"], &[], false);
+                let expected: &[u64] = if filled { &[4] } else { &[] };
+                let found = main.replace("USE", "sink");
+                let files = [(main_file, found.as_str()), (own_file, own.as_str())];
+                let found = scan(&rules, &files, &[]).findings();
+                assert_eq!(found, lines(main_file, expected), "{language}: {own}");
+
+                let files = [(main_file, main), (own_file, own.as_str())];
+                let mut lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+                lost.retain(|(_, code)| code.starts_with("USE"));
+                assert_eq!(!lost.is_empty(), filled, "{language}: {own}");
+            }
+        }
+    }
+}
+
+/// The parameters of the function can be written in ways that are not understood.
+#[test]
+fn a_source_fills_its_buffer_whatever_the_parameters_look_like() {
+    let main = "void f(int fd) { char b[9]; recv(fd, b, 9); sink(b); }\n";
+    for (language, main_file, own_file) in [("c", "a.c", "b.c"), ("cpp", "a.cpp", "b.cpp")] {
+        let rules = taint_rule(language, &["recv(...)"], &[], false);
+        for head in [
+            "int recv(int, char *b, int n)",
+            "int recv(UNUSED(int fd), char *b, int n)",
+            "int recv(int fd, char *b __attribute__((nonnull)), int n)",
+            "int recv(int fd, char *b UNUSED, int n)",
+            "int recv(fd, b, n) int fd; char *b; int n;",
+            "int recv(int fd, char *b, int n)\n#ifdef A\n{ b[0] = 1; return 0; }\n#else\n",
+            "int recv(int fd, char *b, int n)\n#ifdef A\n{ return 0; }\n#endif\n",
+        ] {
+            let own = format!("{head} {{ b[0] = 1; return 0; }}\n");
+            let files = [(main_file, main), (own_file, own.as_str())];
+            let found = scan(&rules, &files, &[]).findings();
+            assert_eq!(found, lines(main_file, &[1]), "{language}: {own}");
+        }
+    }
+}
+
+/// An overload that wraps the library function takes something else in front of the buffer, and a
+/// method can be named with or without its object.
+#[test]
+fn a_wrapper_with_the_name_of_a_library_function_fills_its_buffer() {
+    let code = "\
+struct Sock { int fd; };
+int recv(Sock &s, char *b, int n) { return ::recv(s.fd, b, n, 0); }
+void f(Sock &s) { char b[9]; recv(s, b, 9); USE(b); }
+struct Reader {
+  int recv(int *seen, char *b, int n) { b[0] = 0; return 0; }
+  int peek(int *seen, char *b, int n);
+  void run() { char b[9]; int seen = 0; recv(&seen, b, 9); USE(b); }
+};
+struct Guarded {
+  int recv(int *seen, char *b, int n) try { b[0] = 0; return 0; } catch (...) { return 1; }
+  void run() { char b[9]; int seen = 0; recv(&seen, b, 9); USE(b); }
+};
+struct Fixed {
+  static int recv(int *seen, char *b, int n) { b[0] = 0; return 0; }
+  void run() { char b[9]; int seen = 0; recv(&seen, b, 9); USE(b); }
+};
+struct Spelled {
+  int recv(int *seen, char *b, int n) { b[0] = 0; return 0; }
+  void run() { char b[9]; int seen = 0; this->recv(&seen, b, 9); USE(b); }
+};
+struct Quiet {
+  int recv(int *seen, char *b, int n) { return n > 1; }
+  void run() { char b[9]; int seen = 0; recv(&seen, b, 9); USE(b); }
+};
+void g() { sink(1); }
+";
+    let rules = taint_rule("cpp", &["recv(...)", "this->recv(...)"], &[], false);
+    let found = scan(&rules, &[("a.cpp", &code.replace("USE", "sink"))], &[]).findings();
+    assert_eq!(found, lines("a.cpp", &[3, 7, 11, 15, 19]));
+}
+
 /// What is known of the buffer of a library function says nothing about a function of the project
 /// with the same name, which is only a source because the rule says so: its result is tainted.
 #[test]

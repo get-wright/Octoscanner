@@ -2055,6 +2055,7 @@ pub fn build_go_program_model_from_summaries(
                 qualified_name,
                 param_count: f.param_count + usize::from(is_method),
                 param_names: f.param_names.clone(),
+                never_writes: false,
                 is_method,
                 is_pointer_receiver: f.is_pointer_receiver,
                 is_decorated: false,

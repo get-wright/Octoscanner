@@ -221,6 +221,14 @@ impl LibraryModelCatalog {
             .or_else(|| self.methods.get(method))
             .copied()
     }
+
+    /// The model of the library function with the name of the function or method `call` names.
+    pub fn function_named(&self, call: &CallInstr) -> Option<LibraryCallModel> {
+        let CallTarget::Direct { name, .. } = &call.callee else {
+            return None;
+        };
+        self.functions.get(without_std_prefix(name)).copied()
+    }
 }
 
 /// Extracts the base buffer [`Lval`] from a variable, cast/address-of unary expression,

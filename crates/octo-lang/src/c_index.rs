@@ -6,6 +6,7 @@
 
 use crate::c_cfg::find_fn_declarator;
 use crate::c_preproc::{ForcedInclude, PreprocConfig};
+use crate::chain::never_writes;
 use crate::cpp_cfg::{
     extract_declarator_ident, find_func_def_header, is_fn_proto, record_using_declaration,
     short_cpp_name,
@@ -727,6 +728,8 @@ pub struct CFuncSummary {
     pub name: Option<String>,
     pub param_count: usize,
     pub param_names: Vec<String>,
+    /// See [`FuncMeta::never_writes`].
+    pub never_writes: bool,
     /// How many arguments a call can pass: at least so many, and whether more. `None` when the
     /// definition does not say, as `f()` and old-style definitions do not.
     pub arity: Option<(usize, bool)>,
@@ -888,16 +891,18 @@ pub fn extract_c_file_index_summary(
             }
         }
 
+        let is_conditional = cfg
+            .origin_ast
+            .is_some_and(|fn_ast| includes.is_conditional(ast.node(fn_ast).span));
         funcs.push(CFuncSummary {
             callable: cfg.callable,
             name: cfg.name.clone(),
             param_count: cfg.params.len(),
+            never_writes: !is_conditional && never_writes(ast, cfg),
             param_names,
             arity: cfg.origin_ast.and_then(|fn_ast| c_arity(ast, fn_ast)),
             is_static,
-            is_conditional: cfg
-                .origin_ast
-                .is_some_and(|fn_ast| includes.is_conditional(ast.node(fn_ast).span)),
+            is_conditional,
             origin: cfg.origin,
             calls,
         });
@@ -1178,6 +1183,7 @@ pub fn build_c_program_model_from_summaries(
                 qualified_name: qualified,
                 param_count: f.param_count,
                 param_names: f.param_names.clone(),
+                never_writes: f.never_writes,
                 is_method: false,
                 is_pointer_receiver: false,
                 is_decorated: false,
