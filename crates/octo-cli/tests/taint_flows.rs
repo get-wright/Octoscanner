@@ -1523,6 +1523,24 @@ fn a_recursion_to_anything_below_a_field_settles_at_once() {
     assert_eq!(out.findings(), BTreeSet::new());
 }
 
+/// Joining two values with fields as deep as allowed cuts nothing off.
+#[test]
+fn a_field_at_the_depth_limit_is_not_reported_as_too_deep() {
+    let program = |field: &str| {
+        format!(
+            "def main(x, c):\n    x.{field} = src()\n    if c:\n        x.n = 1\n    sink(x.{field})\n    sink(x.a.b.c.d.e.f.g.i)\n"
+        )
+    };
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let scan = |field| scan(&rules, &[("a.py", &program(field))], &[]);
+    let at_limit = scan("a.b.c.d.e.f.g.h");
+    assert_eq!(at_limit.findings(), lines("a.py", &[5]));
+    assert_eq!(at_limit.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 0);
+    let deeper = scan("a.b.c.d.e.f.g.h.i");
+    assert!(deeper.findings().is_superset(&lines("a.py", &[5])));
+    assert_eq!(deeper.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 1);
+}
+
 /// A loop or a recursion that can step to twelve fields finds twelve walks at once. Together they
 /// must stay one walk over twelve fields, not overflow into "anything below the parameter".
 #[test]

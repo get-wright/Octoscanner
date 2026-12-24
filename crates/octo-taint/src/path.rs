@@ -77,6 +77,19 @@ pub(crate) fn push_step(path: &mut Vec<LvalOffset>, off: &LvalOffset) {
     path.push(off.clone());
 }
 
+/// Whether `longer` is `path` with `step` appended by [`push_step`].
+pub(crate) fn is_step_further(
+    path: &[LvalOffset],
+    step: &LvalOffset,
+    longer: &[LvalOffset],
+) -> bool {
+    match path.last() {
+        Some(last) if is_any_depth(last) => path == longer,
+        Some(LvalOffset::Repeat(set)) if set.contains(step) => path == longer,
+        _ => longer.split_last() == Some((step, path)),
+    }
+}
+
 /// Whether every access `specific` describes is also described by `general`.
 pub(crate) fn covers(general: &[LvalOffset], specific: &[LvalOffset]) -> bool {
     let Some((head, rest)) = general.split_first() else {
