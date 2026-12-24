@@ -789,15 +789,26 @@ impl SymShape {
         self
     }
 
-    /// A list that has this value as an element. In `append(list, x...)`, which looks the same as
-    /// `append(list, x)`, `x` is a list itself, whose elements are not nested further.
+    /// The list that `append` adds for this argument. In `append(list, x...)`, which looks the same
+    /// as `append(list, x)`, `x` is a list itself. Its fields can only be those of an element.
     fn into_list(mut self, max_depth: usize, depth_exceeded: &mut bool) -> Self {
-        if let Self::Obj { dynamic_index, .. } = &mut self {
-            *dynamic_index = None;
-        }
-        let mut list = Self::bot();
-        if !self.is_empty() {
-            list.write(&[LvalOffset::DynamicIndex], self, max_depth, depth_exceeded);
+        let Self::Obj {
+            own, dynamic_index, ..
+        } = &mut self
+        else {
+            return self;
+        };
+        let mut list = Self::from_set(own.clone());
+        let elements = dynamic_index.take().map(|elements| *elements);
+        for element in elements.into_iter().chain([self]) {
+            if !element.is_empty() {
+                list.write(
+                    &[LvalOffset::DynamicIndex],
+                    element,
+                    max_depth,
+                    depth_exceeded,
+                );
+            }
         }
         list
     }
@@ -4832,7 +4843,9 @@ impl<'a> InterprocTransferCtx<'a> {
                 } else {
                     let mut out = arg_shape;
                     if call_model.is_some_and(|m| m.adds_elements) {
-                        for added in arg_shapes.into_iter().skip(1) {
+                        let mut args = arg_shapes.into_iter();
+                        out = args.next().unwrap_or_default();
+                        for added in args {
                             let list = added.into_list(self.max_shape_depth, self.depth_exceeded);
                             out.join(&list, self.max_shape_depth, self.depth_exceeded);
                         }
