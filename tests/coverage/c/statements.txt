@@ -332,10 +332,40 @@ int main() {
     sink(v); //~ report
     v = p ? (q = "x") : (q = src());
     sink(a);
-    int i = 0, sum = 0;
+    int i = 0;
     char *s = src(), *c;
     while (i < 3 && (c = s + i)) {
         sink(c); //~ report
         i++;
     }
+}
+
+=== write-in-condition-that-guards
+int main() {
+    char *t[4] = {"a", "b", "c", 0};
+    int n = nsrc() > 0, i;
+    char *p = src(), *q = src(), *r = src(), *s = src(), *u = src(), *w = src();
+    if (n && (p = "x")) sink(p);
+    for (i = 0; i < 3 && (q = t[i]); i++) sink(q);
+    i = 0;
+    while (i < 3 && !((r = t[i]) == 0)) {
+        sink(r);
+        i++;
+    }
+    i = 0;
+    do i++;
+    while ((s = "x") && i < 3);
+    sink(s);
+    if (!n || (u = strdup("x")) == 0) return 1;
+    sink(u);
+    char *v = n && (w = "x") ? w : "k";
+    sink(v);
+}
+
+=== written-through-either-operand
+int main() {
+    char a[64] = "a", b[64] = "b", *p;
+    char *s = src();
+    strcpy((p = a) ? a : b, s);
+    sink(a); //~ report
 }

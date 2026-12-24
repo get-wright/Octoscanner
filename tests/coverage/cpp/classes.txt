@@ -732,7 +732,7 @@ int main() {
 === own-method-returning-pointer
 struct S { char *get(); void run(); void out(const char *p); };
 char *S::get() { return src(); }
-void S::run() { sink(get()); } //~ report, gap no-issue: methods that return a pointer or reference
+void S::run() { sink(get()); } //~ report
 int main() {
     S s;
     s.run();
@@ -941,17 +941,30 @@ int main() {
 struct Row {
     void run(const std::string &s) { sink(s); } //~ report, gap no-issue: what a loop over a range that is a class goes through
 };
-struct Bag {
+struct Rows {
     Row rows[2];
     Row *begin();
     Row *end();
+};
+struct Bag : Rows {
     void run(const std::string &s) { sink(s); }
 };
-Row *Bag::begin() { return rows; }
-Row *Bag::end() { return rows + 2; }
+Row *Rows::begin() { return rows; }
+Row *Rows::end() { return rows + 2; }
 int main() {
     Bag bag;
     bag.run("x");
     std::ranges::ref_view<Bag> view(bag);
     for (auto &row : view) row.run(src());
+}
+
+=== receiver-range-for-with-a-field-named-begin
+#include <vector>
+struct Part {
+    int begin, end;
+    void run(const std::string &s) { sink(s); } //~ report
+};
+int main() {
+    std::vector<Part> parts(1);
+    for (auto &part : parts) part.run(src());
 }

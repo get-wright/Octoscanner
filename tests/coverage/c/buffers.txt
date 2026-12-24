@@ -511,3 +511,41 @@ int main() {
     *p = one;
     sink(n);
 }
+
+=== pointer-and-index-in-a-struct
+struct B {
+    char *at, own[64];
+    int n;
+};
+static void add(struct B *b, char c) {
+    *(b->at + b->n) = c;
+    *(b->n + b->own) = c;
+    b->n++;
+}
+int main() {
+    char m[64] = {0}, *s = src();
+    struct B b = {m, {0}, 0};
+    for (int i = 0; i < 6; i++) add(&b, s[i]);
+    sink(b.at); //~ report
+    sink(b.own); //~ report
+    sink(b.n);
+}
+
+=== type-name-of-another-function
+struct L { int n; };
+static char *f(void) {
+    typedef char *T;
+    static char m[64];
+    T q = m;
+    struct L l = {0};
+    char *s = src();
+    for (; l.n < 6; l.n++) *(q + l.n) = s[l.n];
+    sink(l.n);
+    return m;
+}
+int main() {
+    typedef int T;
+    T n = 1;
+    sink(f()); //~ report, gap no-issue: a pointer whose type name has two meanings in the file
+    sink(n);
+}

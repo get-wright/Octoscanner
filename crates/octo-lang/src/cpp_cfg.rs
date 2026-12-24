@@ -12,7 +12,9 @@
 //! - Templates (one generic callable summary per template definition)
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
-use crate::c_family::{Pointees, assigns, is_short_circuit, joined, partly_written, scope_items};
+use crate::c_family::{
+    Condition, Pointees, alternatives, assigns, joined, partly_written, scope_items,
+};
 use crate::c_lower::type_property_inputs;
 use crate::chain::{
     declared_name, names_in, not_followed, subtree, unfollowed_index, written_through,
@@ -155,15 +157,6 @@ impl CppProjectTypes {
         self.class_fields
             .get(norm)
             .or_else(|| self.class_fields.get(short_cpp_name(norm)))
-    }
-
-    /// Whether a loop can go through a `class_name`, because it has a member `begin`.
-    fn is_range(&self, class_name: &str) -> bool {
-        // A method that returns a pointer is listed as a field.
-        self.methods_in_hierarchy(class_name).contains("begin")
-            || self
-                .fields_of(class_name)
-                .is_some_and(|fields| fields.contains("begin"))
     }
 
     /// Collects all known member methods of `class_name` including inherited base class methods.
@@ -2086,16 +2079,22 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
     }
 
+    /// Lowers what stands before the condition in `if (init; condition)`, and gives the condition.
+    fn lower_condition_init(&mut self, id: AstNodeId) -> AstNodeId {
+        let is_list = self.ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other);
+        match self.ast.child_ids(id) {
+            &[ref init @ .., value] if is_list => {
+                self.lower_init(init);
+                value
+            }
+            _ => id,
+        }
+    }
+
     /// Lowers the condition of a statement, with what it declares.
     fn lower_condition(&mut self, id: AstNodeId) -> Rval {
         let ast = self.ast;
-        let is_list =
-            |id: AstNodeId| ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other);
-        let kids = ast.child_ids(id);
-        let (&[ref init @ .., value], true) = (kids, is_list(id)) else {
-            return self.lower_expr(id);
-        };
-        self.lower_init(init);
+        let value = self.lower_condition_init(id);
         if ast.node(value).kind != AstNodeKind::Declaration {
             return self.lower_expr(value);
         }
@@ -2122,13 +2121,12 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         if kids.len() < 2 {
             return;
         }
-        let cond_rv = self.lower_condition(kids[0]);
         let then_bb = self.new_block();
         let has_else = kids.len() >= 3;
         let else_bb = self.new_block();
         let join_bb = if has_else { self.new_block() } else { else_bb };
 
-        self.emit_branch(cond_rv, then_bb, else_bb);
+        self.lower_branch(kids[0], then_bb, else_bb);
 
         self.cur_bb = then_bb;
         self.lower_stmt(kids[1]);
@@ -2167,8 +2165,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 self.emit_jump(cond_bb, EdgeKind::Normal);
 
                 self.cur_bb = cond_bb;
-                let cond_rv = self.lower_condition(kids[0]);
-                self.emit_branch(cond_rv, body_bb, exit_bb);
+                self.lower_branch(kids[0], body_bb, exit_bb);
 
                 self.loop_stack.push(LoopTarget {
                     continue_bb: cond_bb,
@@ -2202,8 +2199,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 self.loop_stack.pop();
 
                 self.cur_bb = cond_bb;
-                let cond_rv = self.lower_expr(kids[1]);
-                self.emit_branch(cond_rv, body_bb, exit_bb);
+                self.lower_branch(kids[1], body_bb, exit_bb);
                 self.cur_bb = exit_bb;
             }
             AstNodeDetail::Loop(LoopKind::For)
@@ -2221,8 +2217,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
                 self.cur_bb = cond_bb;
                 if self.ast.node(kids[1]).kind != AstNodeKind::ControlJump {
-                    let cond_rv = self.lower_condition(kids[1]);
-                    self.emit_branch(cond_rv, body_bb, exit_bb);
+                    self.lower_branch(kids[1], body_bb, exit_bb);
                 } else {
                     self.emit_jump(body_bb, EdgeKind::Normal);
                 }
@@ -2738,40 +2733,61 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
     }
 
-    /// Lowers `cond ? a : b`, or an expression with the value of `cond` or of `b`, as `cond ?: b`
-    /// and `cond && b`. What `a` and `b` write is kept apart, as only one of them runs.
-    fn lower_either(
-        &mut self,
-        id: AstNodeId,
-        cond: AstNodeId,
-        a: Option<AstNodeId>,
-        b: AstNodeId,
-    ) -> Rval {
+    /// Goes on in `then_bb` if the condition `id` holds, else in `else_bb`. What an operand of `&&`
+    /// or `||` writes is only seen where it ran.
+    fn lower_branch(&mut self, id: AstNodeId, then_bb: BasicBlockId, else_bb: BasicBlockId) {
+        let id = self.lower_condition_init(id);
+        match Condition::of(self.ast, id) {
+            Condition::And(a, b) => {
+                let next_bb = self.new_block();
+                self.lower_branch(a, next_bb, else_bb);
+                self.cur_bb = next_bb;
+                self.lower_branch(b, then_bb, else_bb);
+            }
+            Condition::Or(a, b) => {
+                let next_bb = self.new_block();
+                self.lower_branch(a, then_bb, next_bb);
+                self.cur_bb = next_bb;
+                self.lower_branch(b, then_bb, else_bb);
+            }
+            Condition::Not(a) => self.lower_branch(a, else_bb, then_bb),
+            Condition::Value => {
+                let cond = self.lower_condition(id);
+                self.emit_branch(cond, then_bb, else_bb);
+            }
+        }
+    }
+
+    /// Lowers `cond ? a : b`, `a ?: b`, `a && b` or `a || b`. What an operand writes is only seen
+    /// where it ran.
+    fn lower_either(&mut self, id: AstNodeId) -> Rval {
         let origin = self.ast.origin_span(id);
-        let cond = self.lower_expr(cond);
-        if ![a, Some(b)]
-            .into_iter()
-            .flatten()
-            .any(|it| assigns(self.ast, it))
+        let Some((cond, operands)) = alternatives(self.ast, id) else {
+            return Rval::new(Some(id), origin, RvalKind::Literal);
+        };
+        let assigns_in = |it: Option<AstNodeId>| it.is_some_and(|it| assigns(self.ast, it));
+        if !operands.into_iter().any(assigns_in)
+            && Condition::of(self.ast, cond) == Condition::Value
         {
-            let a = a.map_or(cond, |a| self.lower_expr(a));
-            let b = self.lower_expr(b);
+            let cond = self.lower_expr(cond);
+            let [a, b] = operands.map(|it| it.map_or(cond.clone(), |it| self.lower_expr(it)));
             return Rval::new(Some(id), origin, RvalKind::Binary(Box::new(a), Box::new(b)));
         }
         let place = Lval::temp(self.fresh_temp(), Some(id), origin);
         let [then_bb, else_bb, join_bb] = std::array::from_fn(|_| self.new_block());
-        self.emit_branch(cond.clone(), then_bb, else_bb);
-        for (bb, operand) in [(then_bb, a), (else_bb, Some(b))] {
+        let value = operands.contains(&None).then(|| self.lower_expr(cond));
+        match &value {
+            Some(cond) => self.emit_branch(cond.clone(), then_bb, else_bb),
+            None => self.lower_branch(cond, then_bb, else_bb),
+        }
+        for (bb, operand) in [then_bb, else_bb].into_iter().zip(operands) {
             self.cur_bb = bb;
-            let src = operand.map_or(cond.clone(), |operand| self.lower_expr(operand));
-            let dst = place.clone();
-            self.push_instr_flags(
-                Some(id),
-                origin,
-                false,
-                true,
-                IlInstrKind::Assign { dst, src },
-            );
+            let src = operand.map(|operand| self.lower_expr(operand));
+            if let Some(src) = src.or_else(|| value.clone()) {
+                let dst = place.clone();
+                let step = IlInstrKind::Assign { dst, src };
+                self.push_instr_flags(Some(id), origin, false, true, step);
+            }
             self.emit_jump(join_bb, EdgeKind::Normal);
         }
         self.cur_bb = join_bb;
@@ -2853,10 +2869,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             AstNodeKind::BinaryOp => {
                 let kids = self.ast.child_ids(id).to_vec();
-                if let [a, b] = kids[..]
-                    && is_short_circuit(self.ast, id)
-                {
-                    return self.lower_either(id, a, None, b);
+                if alternatives(self.ast, id).is_some() {
+                    return self.lower_either(id);
                 }
                 if kids.len() >= 2 {
                     let l = self.lower_expr(kids[0]);
@@ -2872,14 +2886,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 }
                 Rval::new(Some(id), origin, RvalKind::Literal)
             }
-            AstNodeKind::Conditional => {
-                let kids = self.ast.child_ids(id).to_vec();
-                match kids[..] {
-                    [cond, a, b] => self.lower_either(id, cond, Some(a), b),
-                    [a, b] => self.lower_either(id, a, None, b),
-                    _ => Rval::new(Some(id), origin, RvalKind::Literal),
-                }
-            }
+            AstNodeKind::Conditional => self.lower_either(id),
             AstNodeKind::Container => {
                 let kids = self.ast.child_ids(id).to_vec();
                 let mut elems = Vec::with_capacity(kids.len());
@@ -3145,7 +3152,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let (container, rest) = ty.split_once('<')?;
         let element = rest.strip_suffix('>')?.trim();
         let is_single = !element.contains(',') && !self.known_types.is_known_class(container);
-        (is_single && !self.known_types.is_range(element)).then(|| element.to_string())
+        let methods = self.known_types.methods_in_hierarchy(element);
+        (is_single && !methods.contains("begin")).then(|| element.to_string())
     }
 
     /// The object type built by calling `callee`: `S(..)` or `std::make_unique<S>(..)`.
@@ -3503,8 +3511,14 @@ fn is_member_dtor_decl(ast: &NormalizedAst, field_id: AstNodeId) -> bool {
 
 fn is_member_method_proto(ast: &NormalizedAst, field_id: AstNodeId) -> bool {
     ast.child_ids(field_id).iter().any(|&c| {
-        ast.node(c).kind == AstNodeKind::Container
-            && ast.node(c).detail == AstNodeDetail::Container(ContainerKind::DeclFn)
+        let is_function =
+            |id: AstNodeId| ast.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclFn);
+        // In `T *f()`, the function is in the `*`. `T *(*f)()` is a variable.
+        let is_named = |&id: &AstNodeId| {
+            let name = ast.child_ids(id).first();
+            is_function(id) && name.is_some_and(|&name| is_cpp_name_node(ast, name))
+        };
+        is_function(c) || subtree(ast, c).iter().any(is_named)
     })
 }
 

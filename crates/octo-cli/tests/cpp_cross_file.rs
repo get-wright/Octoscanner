@@ -1092,7 +1092,7 @@ fn what_is_not_followed_in_writes_and_loops_is_reported() {
     let class =
         "struct R { void run(const char *s); };\nvoid f(R (&all)[2]) { for (auto &r : all) ";
     // Either of the two may be the pointer.
-    let sum = "struct B { char *at; };\nvoid f(struct B b, index i) { *(i + b.at) ";
+    let sum = "void f(struct B *b, index i) { *(i + b->at) ";
     let written = "(long)getenv(\"A\")";
     for (file, start, lost) in [
         ("a.c", place, format!("= {written}")),

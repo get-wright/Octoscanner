@@ -4,27 +4,32 @@
 use crate::chain::subtree;
 use crate::cpp_index::is_number_type_word;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, Lval, NormalizedAst, Rval, RvalKind,
-    SymbolId, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, Lval, LvalOffset, NormalizedAst, Rval,
+    RvalKind, SymbolId, VarBase,
 };
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 
-/// What the declaration of a variable `p` tells about `*p = v`.
+/// What the declaration of a variable or field `p` tells about `*p = v`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Pointee {
     /// It replaces one character or element, as `p` is an array or points to characters.
     Element,
     /// It replaces everything that `p` points to.
     Whole,
+    /// `p` is a pointer, but to a type that is not known.
+    Unknown,
     /// `p` is a number.
     Nothing,
 }
 
-/// The variables of a file whose declaration tells what they point to.
+/// The variables and fields of a file whose declaration tells what they point to. The name of a
+/// field or type that is declared in different ways tells nothing.
 pub(crate) struct Pointees<'a> {
     ast: &'a NormalizedAst,
     /// What the names of `typedef` and `using` stand for.
-    types: FxHashMap<&'a str, Declared<'a>>,
+    types: FxHashMap<&'a str, Option<Declared<'a>>>,
+    fields: FxHashMap<&'a str, Option<Pointee>>,
     variables: FxHashMap<SymbolId, Pointee>,
 }
 
@@ -33,82 +38,106 @@ impl<'a> Pointees<'a> {
         let mut pointees = Self {
             ast,
             types: FxHashMap::default(),
+            fields: FxHashMap::default(),
             variables: FxHashMap::default(),
         };
         for id in (0..ast.nodes.len()).map(|id| AstNodeId(id as u32)) {
             if is_typedef(ast, id) {
-                for &declarator in ast.child_ids(id).iter().skip(1) {
-                    let mut names = subtree(ast, declarator).into_iter();
-                    let name = names.find(|&id| ast.node(id).kind == AstNodeKind::Identifier);
-                    if let Some(name) = name {
-                        pointees.name_type(name, declared(ast, name));
-                    }
+                for name in declared_names(ast, id) {
+                    let ty = pointees.declared(name);
+                    add(&mut pointees.types, ast.node_text(name), ty);
+                }
+            } else if is_field(ast, id) {
+                for name in declared_names(ast, id) {
+                    let pointee = pointees.declared(name).and_then(Declared::pointee);
+                    add(&mut pointees.fields, ast.node_text(name), pointee);
                 }
             } else if let Some((name, ty)) = using_type(ast, id) {
-                pointees.name_type(name, Some(ty));
+                let ty = pointees.without_typedef(ty);
+                add(&mut pointees.types, ast.node_text(name), Some(ty));
             }
         }
         pointees
     }
 
-    fn name_type(&mut self, name: AstNodeId, ty: Option<Declared<'a>>) {
-        let ty = ty.map(|ty| self.without_typedef(ty));
-        self.types
-            .extend(ty.map(|ty| (self.ast.node_text(name), ty)));
+    /// Adds the variable `sym`, which is declared at `name`.
+    pub(crate) fn declare(&mut self, sym: SymbolId, name: AstNodeId) {
+        let pointee = self.declared(name).and_then(Declared::pointee);
+        self.variables.extend(pointee.map(|pointee| (sym, pointee)));
+    }
+
+    /// What the declaration of `place` tells, if it is a variable or a field.
+    pub(crate) fn of(&self, place: &Lval) -> Option<Pointee> {
+        match (place.offsets.last(), place.base) {
+            (Some(LvalOffset::Field(name)), _) => *self.fields.get(name.as_str())?,
+            (None, VarBase::Local(sym) | VarBase::Global(sym)) => self.variables.get(&sym).copied(),
+            _ => None,
+        }
+    }
+
+    fn declared(&self, name: AstNodeId) -> Option<Declared<'a>> {
+        declared(self.ast, name).map(|declared| self.without_typedef(declared))
     }
 
     fn without_typedef(&self, declared: Declared<'a>) -> Declared<'a> {
-        match self.types.get(declared.ty) {
-            Some(named) => Declared {
+        match declared.ty.and_then(|ty| self.types.get(ty)) {
+            Some(Some(named)) => Declared {
                 levels: declared.levels + named.levels,
                 is_array: declared.is_array || named.is_array,
                 ty: named.ty,
             },
-            None => declared,
+            _ => declared,
         }
     }
+}
 
-    /// Adds the variable `sym`, which is declared at `name`.
-    pub(crate) fn declare(&mut self, sym: SymbolId, name: AstNodeId) {
-        let declared = declared(self.ast, name).map(|declared| self.without_typedef(declared));
-        let pointee = declared.and_then(Declared::pointee);
-        self.variables.extend(pointee.map(|pointee| (sym, pointee)));
-    }
-
-    /// What the declaration of `place` tells, if it is a variable.
-    pub(crate) fn of(&self, place: &Lval) -> Option<Pointee> {
-        match place.base {
-            VarBase::Local(sym) | VarBase::Global(sym) if place.offsets.is_empty() => {
-                self.variables.get(&sym).copied()
+/// Adds what `name` stands for, or that this is not known if it already stands for something else.
+fn add<'a, T: PartialEq>(names: &mut FxHashMap<&'a str, Option<T>>, name: &'a str, it: Option<T>) {
+    match names.entry(name) {
+        Entry::Vacant(new) => {
+            new.insert(it);
+        }
+        Entry::Occupied(mut known) => {
+            if *known.get() != it {
+                known.insert(None);
             }
-            _ => None,
         }
     }
 }
 
 /// The declared type `ty **`, with as many `*` as `levels`, or an array of it.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 struct Declared<'a> {
-    ty: &'a str,
+    /// `None` for `struct S` and the like.
+    ty: Option<&'a str>,
     levels: usize,
     is_array: bool,
 }
 
 impl Declared<'_> {
-    /// `None` for a type that is not known.
     fn pointee(self) -> Option<Pointee> {
-        let is_known = self.ty.split_whitespace().all(is_number_type_word);
+        let is_number = self.ty.is_some_and(is_number_type);
         match self.levels {
             _ if self.is_array => Some(Pointee::Element),
-            0 => is_known.then_some(Pointee::Nothing),
-            1 if names_character(self.ty) => Some(Pointee::Element),
-            1 if !is_known => None,
+            0 => is_number.then_some(Pointee::Nothing),
+            1 if self.ty.is_some_and(names_character) => Some(Pointee::Element),
+            1 if !is_number => Some(Pointee::Unknown),
             _ => Some(Pointee::Whole),
         }
     }
 }
 
-/// The type of the variable or `typedef` that is declared at `name`, if it is a name.
+/// The names that the `typedef` or the declaration of fields `id` declares.
+fn declared_names(ast: &NormalizedAst, id: AstNodeId) -> impl Iterator<Item = AstNodeId> {
+    let kids = ast.child_ids(id).iter().copied();
+    let declarators = kids.filter(|&kid| ast.node(kid).kind != AstNodeKind::Operator);
+    declarators.skip(1).filter_map(|declarator| {
+        let mut names = subtree(ast, declarator).into_iter();
+        names.find(|&id| ast.node(id).kind == AstNodeKind::Identifier)
+    })
+}
+
+/// The type of the variable, field or `typedef` that is declared at `name`.
 fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
     let mut levels = 0;
     let mut is_array = false;
@@ -122,14 +151,12 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
             }
             AstNodeDetail::Container(ContainerKind::DeclParen) => {}
             _ if node.kind == AstNodeKind::Assign => {}
-            _ if matches!(node.kind, AstNodeKind::Declaration | AstNodeKind::Parameter)
-                || is_typedef(ast, around) =>
-            {
+            _ if is_declaration(ast, around) => {
                 let mut kids = ast.child_ids(around).iter();
                 let &ty = kids.find(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)?;
                 let is_name = ast.node(ty).kind == AstNodeKind::Identifier;
-                return is_name.then(|| Declared {
-                    ty: ast.node_text(ty),
+                return Some(Declared {
+                    ty: is_name.then(|| ast.node_text(ty)),
                     levels,
                     is_array,
                 });
@@ -139,6 +166,19 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
         at = around;
     }
     None
+}
+
+fn is_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    use AstNodeKind::{AmbiguousDeclOrCtor, Declaration, Parameter};
+    matches!(
+        ast.node(id).kind,
+        Declaration | AmbiguousDeclOrCtor | Parameter
+    ) || is_field(ast, id)
+        || is_typedef(ast, id)
+}
+
+fn is_field(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::StructField)
 }
 
 fn is_typedef(ast: &NormalizedAst, id: AstNodeId) -> bool {
@@ -156,11 +196,15 @@ fn using_type(ast: &NormalizedAst, id: AstNodeId) -> Option<(AstNodeId, Declared
     let ty = ast.node_text(ty);
     let name_part = ty.trim_end_matches(['*', ' ']);
     let declared = Declared {
-        ty: name_part,
+        ty: Some(name_part),
         levels: ty[name_part.len()..].matches('*').count(),
         is_array: false,
     };
     (!name_part.contains(['*', '&', '(', '[', '<'])).then_some((name, declared))
+}
+
+fn is_number_type(ty: &str) -> bool {
+    ty.split_whitespace().all(is_number_type_word)
 }
 
 /// Whether the type `ty` is made with the name of a type that is as large as one character.
@@ -177,7 +221,7 @@ fn names_character(ty: &str) -> bool {
 /// The pointer `p` of `*p = value`, `*p++ = value` or `*(p + n) = value`, if the write leaves the
 /// rest of what `p` points to as it is. `None` also if `p` cannot be told from `n`: then the target
 /// is no place that can be followed. `pointee_of` gives what the declaration of a variable
-/// tells. If it tells nothing, a `value` like `'x'` shows that `p` points to characters.
+/// or field tells. If it tells nothing, a `value` like `'x'` shows that `p` points to characters.
 pub(crate) fn partly_written(
     ast: &NormalizedAst,
     target: AstNodeId,
@@ -201,8 +245,9 @@ pub(crate) fn partly_written(
     let is_part = pointer != place
         || is_cast_to_characters(ast, written)
         || match expr_pointee(ast, place, &mut pointee_of) {
-            Some(pointee) => pointee == Pointee::Element,
-            None => is_character_literal(ast, without_casts(ast, value)),
+            Some(Pointee::Element) => true,
+            Some(Pointee::Whole | Pointee::Nothing) => false,
+            Some(Pointee::Unknown) | None => is_character_literal(ast, without_casts(ast, value)),
         };
     is_part.then_some(pointer)
 }
@@ -214,39 +259,49 @@ fn pointer_operand(
     operation: AstNodeId,
     pointee_of: &mut impl FnMut(AstNodeId) -> Option<Pointee>,
 ) -> Option<(AstNodeId, Option<Pointee>)> {
-    use Pointee::{Element, Nothing, Whole};
+    use Pointee::{Element, Nothing, Unknown, Whole};
     let &[a, b] = ast.child_ids(operation) else {
         return None;
     };
     let op = ast.op_text(operation).trim();
+    if !matches!(op, "+" | "-" | "&" | "|" | "^") {
+        return Some((a, Some(Nothing)));
+    }
     let left = expr_pointee(ast, a, pointee_of);
     let right = expr_pointee(ast, b, pointee_of);
     match (left, right) {
         // The distance of two pointers.
-        (_, Some(Element | Whole)) if op == "-" => Some((a, Some(Nothing))),
+        (_, Some(Element | Whole | Unknown)) if op == "-" => Some((a, Some(Nothing))),
         // `n + p` is `p + n`.
-        (Some(Nothing), None) | (None | Some(Nothing), Some(Element | Whole)) if op == "+" => {
-            Some((b, right))
-        }
+        (Some(Nothing), None | Some(Element | Whole | Unknown)) if op != "-" => Some((b, right)),
+        (None, Some(Element | Whole | Unknown)) => Some((b, right)),
         (None, None) if op == "+" => None,
         _ => Some((a, left)),
     }
 }
 
-/// What the expression `id` points to. `pointee_of` tells it for a variable.
+/// What the expression `id` points to. `pointee_of` tells it for a variable or field.
 fn expr_pointee(
     ast: &NormalizedAst,
     id: AstNodeId,
     pointee_of: &mut impl FnMut(AstNodeId) -> Option<Pointee>,
 ) -> Option<Pointee> {
     match (ast.node(id).kind, ast.child_ids(id)) {
-        (AstNodeKind::Identifier, _) => pointee_of(id),
+        (AstNodeKind::Identifier | AstNodeKind::Attribute, _) => pointee_of(id),
+        (AstNodeKind::Literal, _) if ast.node_text(id).ends_with('"') => Some(Pointee::Element),
         (AstNodeKind::Literal, _) => Some(Pointee::Nothing),
         (AstNodeKind::Cast, &[ty, ..]) if ast.node_text(ty).contains('*') => Some(Pointee::Whole),
+        (AstNodeKind::Cast, &[ty, ..]) if is_number_type(ast.node_text(ty)) => {
+            Some(Pointee::Nothing)
+        }
         (AstNodeKind::Cast, &[.., value]) => expr_pointee(ast, value, pointee_of),
         (AstNodeKind::BinaryOp, _) => pointer_operand(ast, id, pointee_of)?.1,
-        // What `*p` points to is not what `p` points to.
-        (AstNodeKind::UnaryOp, _) if is_unary(ast, id, "&") => Some(Pointee::Whole),
+        (AstNodeKind::UnaryOp, _) => match ast.op_text(id).trim() {
+            "&" => Some(Pointee::Whole),
+            // What `*p` points to is not what `p` points to.
+            "*" => None,
+            _ => Some(Pointee::Nothing),
+        },
         _ => None,
     }
 }
@@ -259,9 +314,42 @@ pub(crate) fn joined(ast: &NormalizedAst, id: AstNodeId, place: &Lval, value: Rv
     Rval::new(Some(id), ast.origin_span(id), both)
 }
 
-/// Whether `id` is `a && b` or `a || b`, where `b` may not run.
-pub(crate) fn is_short_circuit(ast: &NormalizedAst, id: AstNodeId) -> bool {
-    matches!(ast.op_text(id).trim(), "&&" | "||" | "and" | "or")
+/// How a condition in which something is assigned is decided by its operands.
+#[derive(PartialEq)]
+pub(crate) enum Condition {
+    And(AstNodeId, AstNodeId),
+    Or(AstNodeId, AstNodeId),
+    Not(AstNodeId),
+    /// By its value. Also if nothing is assigned: then it does not matter which operand ran.
+    Value,
+}
+
+impl Condition {
+    pub(crate) fn of(ast: &NormalizedAst, id: AstNodeId) -> Self {
+        match (ast.op_text(id).trim(), ast.child_ids(id)) {
+            _ if !assigns(ast, id) => Self::Value,
+            ("&&" | "and", &[a, b]) => Self::And(a, b),
+            ("||" | "or", &[a, b]) => Self::Or(a, b),
+            ("!" | "not", &[a]) => Self::Not(a),
+            _ => Self::Value,
+        }
+    }
+}
+
+/// The condition of `cond ? a : b`, `a ?: b`, `a && b` or `a || b`, and the operands that run if it
+/// holds and if it does not. Without an operand, the condition is the value.
+pub(crate) fn alternatives(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> Option<(AstNodeId, [Option<AstNodeId>; 2])> {
+    let is_conditional = ast.node(id).kind == AstNodeKind::Conditional;
+    match (ast.op_text(id).trim(), ast.child_ids(id)) {
+        (_, &[cond, a, b]) if is_conditional => Some((cond, [Some(a), Some(b)])),
+        (_, &[a, b]) if is_conditional => Some((a, [None, Some(b)])),
+        ("&&" | "and", &[a, b]) => Some((a, [Some(b), None])),
+        ("||" | "or", &[a, b]) => Some((a, [None, Some(b)])),
+        _ => None,
+    }
 }
 
 /// Whether the expression `id` replaces the value of a variable. A call only adds to one.

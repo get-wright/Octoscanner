@@ -7,8 +7,8 @@
 //! direct/struct-field function-pointer bindings.
 
 use crate::c_family::{
-    Pointees, assigns, is_cast_to_characters, is_short_circuit, is_unary, joined, partly_written,
-    without_casts,
+    Condition, Pointees, alternatives, assigns, is_cast_to_characters, is_unary, joined,
+    partly_written, without_casts,
 };
 use crate::c_lower::type_property_inputs;
 use crate::chain::{not_followed, written_through};
@@ -946,8 +946,10 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
     /// The place `*pointer`: `x` for `&x` and for a variable that was bound to it by `p = &x`.
     fn pointed_to(&mut self, pointer: AstNodeId) -> Option<Lval> {
         let place = self.lower_lval(pointer)?;
-        let alias = self.alias_of(pointer, &place);
-        Some(alias.map_or(place.clone(), |alias| alias.place.clone()))
+        match self.alias_of(pointer, &place) {
+            Some(alias) => Some(alias.place.clone()),
+            None => Some(place),
+        }
     }
 
     /// Tracks local direct/struct-field function-pointer bindings and `&x` address-of aliases.
@@ -1032,18 +1034,13 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if kids.len() < 2 {
             return;
         }
-        let cond = self.lower_expr(kids[0]);
         let then_bb = self.new_block();
         let has_else = kids.len() >= 3;
         let else_bb = self.new_block();
         let join_bb = if has_else { self.new_block() } else { else_bb };
 
+        self.lower_condition(kids[0], then_bb, else_bb);
         let saved_fp = self.fn_ptrs.clone();
-        self.terminate(Terminator::Branch {
-            cond: Box::new(cond),
-            then_bb,
-            else_bb,
-        });
 
         self.switch_to(then_bb);
         self.lower_stmt(kids[1]);
@@ -1105,12 +1102,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         if is_pass_placeholder(self.ast, cond_id) {
             self.terminate(Terminator::Goto(body_bb));
         } else {
-            let cond = self.lower_expr(cond_id);
-            self.terminate(Terminator::Branch {
-                cond: Box::new(cond),
-                then_bb: body_bb,
-                else_bb: after_bb,
-            });
+            self.lower_condition(cond_id, body_bb, after_bb);
         }
 
         self.loop_stack.push(LoopTargets {
@@ -1147,12 +1139,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         self.terminate(Terminator::Goto(cond_bb));
 
         self.switch_to(cond_bb);
-        let cond = self.lower_expr(kids[0]);
-        self.terminate(Terminator::Branch {
-            cond: Box::new(cond),
-            then_bb: body_bb,
-            else_bb: after_bb,
-        });
+        self.lower_condition(kids[0], body_bb, after_bb);
 
         self.loop_stack.push(LoopTargets {
             continue_bb: Some(cond_bb),
@@ -1191,15 +1178,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         self.loop_stack.pop();
 
         self.switch_to(cond_bb);
-        let cond = self.lower_expr(kids[1]);
-        let last_bb = self.current_bb;
-        self.terminate(Terminator::Branch {
-            cond: Box::new(cond),
-            then_bb: body_bb,
-            else_bb: after_bb,
-        });
-        // Mark the do-while loop edge explicitly as a back-edge for convergence clarity.
-        self.edges.push((last_bb, body_bb, EdgeKind::BackEdge));
+        self.lower_condition(kids[1], body_bb, after_bb);
 
         self.switch_to(after_bb);
     }
@@ -1351,47 +1330,71 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
     }
 
-    /// Lowers `cond ? a : b`, or an expression with the value of `cond` or of `b`, as `cond ?: b`
-    /// and `cond && b`. What `a` and `b` write is kept apart, as only one of them runs.
-    fn lower_either(
-        &mut self,
-        id: AstNodeId,
-        cond: AstNodeId,
-        a: Option<AstNodeId>,
-        b: AstNodeId,
-    ) -> Rval {
+    /// Goes on in `then_bb` if the condition `id` holds, else in `else_bb`. What an operand of `&&`
+    /// or `||` writes is only seen where it ran.
+    fn lower_condition(&mut self, id: AstNodeId, then_bb: BasicBlockId, else_bb: BasicBlockId) {
+        match Condition::of(self.ast, id) {
+            Condition::And(a, b) => {
+                let next_bb = self.new_block();
+                self.lower_condition(a, next_bb, else_bb);
+                self.switch_to(next_bb);
+                self.lower_condition(b, then_bb, else_bb);
+            }
+            Condition::Or(a, b) => {
+                let next_bb = self.new_block();
+                self.lower_condition(a, then_bb, next_bb);
+                self.switch_to(next_bb);
+                self.lower_condition(b, then_bb, else_bb);
+            }
+            Condition::Not(a) => self.lower_condition(a, else_bb, then_bb),
+            Condition::Value => {
+                let cond = Box::new(self.lower_expr(id));
+                self.terminate(Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                });
+            }
+        }
+    }
+
+    /// Lowers `cond ? a : b`, `a ?: b`, `a && b` or `a || b`. What an operand writes is only seen
+    /// where it ran.
+    fn lower_either(&mut self, id: AstNodeId) -> Rval {
         let origin = self.node_origin(id);
-        let cond = self.lower_expr(cond);
-        if ![a, Some(b)]
-            .into_iter()
-            .flatten()
-            .any(|it| assigns(self.ast, it))
+        let Some((cond, operands)) = alternatives(self.ast, id) else {
+            return Rval::new(Some(id), origin, RvalKind::Literal);
+        };
+        let assigns_in = |it: Option<AstNodeId>| it.is_some_and(|it| assigns(self.ast, it));
+        if !operands.into_iter().any(assigns_in)
+            && Condition::of(self.ast, cond) == Condition::Value
         {
-            let a = a.map_or(cond, |a| self.lower_expr(a));
-            let b = self.lower_expr(b);
+            let cond = self.lower_expr(cond);
+            let [a, b] = operands.map(|it| it.map_or(cond.clone(), |it| self.lower_expr(it)));
             return Rval::new(Some(id), origin, RvalKind::Binary(Box::new(a), Box::new(b)));
         }
         let place = Lval::temp(self.fresh_temp(), Some(id), origin);
         let [then_bb, else_bb, join_bb] = std::array::from_fn(|_| self.new_block());
-        self.terminate(Terminator::Branch {
-            cond: Box::new(cond.clone()),
-            then_bb,
-            else_bb,
-        });
+        let value = operands.contains(&None).then(|| self.lower_expr(cond));
+        match &value {
+            Some(cond) => self.terminate(Terminator::Branch {
+                cond: Box::new(cond.clone()),
+                then_bb,
+                else_bb,
+            }),
+            None => self.lower_condition(cond, then_bb, else_bb),
+        }
         let before = self.fn_ptrs.clone();
         let mut after = Vec::new();
-        for (bb, operand) in [(then_bb, a), (else_bb, Some(b))] {
+        for (bb, operand) in [then_bb, else_bb].into_iter().zip(operands) {
             self.switch_to(bb);
             self.fn_ptrs = before.clone();
-            let src = operand.map_or(cond.clone(), |operand| self.lower_expr(operand));
-            let dst = place.clone();
-            self.push_instr(
-                Some(id),
-                origin,
-                false,
-                true,
-                IlInstrKind::Assign { dst, src },
-            );
+            let src = operand.map(|operand| self.lower_expr(operand));
+            if let Some(src) = src.or_else(|| value.clone()) {
+                let dst = place.clone();
+                let step = IlInstrKind::Assign { dst, src };
+                self.push_instr(Some(id), origin, false, true, step);
+            }
             self.terminate(Terminator::Goto(join_bb));
             after.push(std::mem::take(&mut self.fn_ptrs));
         }
@@ -1481,10 +1484,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             }
             AstNodeKind::BinaryOp => {
                 let kids = self.ast.child_ids(id).to_vec();
-                if let [a, b] = kids[..]
-                    && is_short_circuit(self.ast, id)
-                {
-                    return self.lower_either(id, a, None, b);
+                if alternatives(self.ast, id).is_some() {
+                    return self.lower_either(id);
                 }
                 if kids.len() == 2 {
                     let l = self.lower_expr(kids[0]);
@@ -1494,14 +1495,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 let items: Vec<Rval> = kids.iter().map(|&k| self.lower_expr(k)).collect();
                 Rval::new(Some(id), origin, RvalKind::Container(items))
             }
-            AstNodeKind::Conditional => {
-                let kids = self.ast.child_ids(id).to_vec();
-                match kids[..] {
-                    [cond, a, b] => self.lower_either(id, cond, Some(a), b),
-                    [a, b] => self.lower_either(id, a, None, b),
-                    _ => Rval::new(Some(id), origin, RvalKind::Literal),
-                }
-            }
+            AstNodeKind::Conditional => self.lower_either(id),
             // `x++` leaves the taint of `x` as it is.
             AstNodeKind::AugAssign if let &[place] = self.ast.child_ids(id) => {
                 self.lower_expr(place)
