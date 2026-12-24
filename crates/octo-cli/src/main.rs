@@ -107,7 +107,7 @@ struct ScanArgs {
     /// Maximum intraprocedural CFG fixpoint iterations per basic block.
     #[arg(long = "max-cfg-iters", default_value_t = limits::MAX_CFG_ITERS, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_cfg_iters: u32,
-    /// Explicit Python import source root (repeatable).
+    /// Explicit Python import source root, relative to the scanned folder (repeatable).
     #[arg(long = "python-root")]
     python_roots: Vec<PathBuf>,
     /// Target Go operating system (`GOOS`) for build-constraint filtering (defaults to host OS).
@@ -119,7 +119,7 @@ struct ScanArgs {
     /// Optional path to a Clang JSON Compilation Database (`compile_commands.json`).
     #[arg(long = "compile-commands")]
     compile_commands: Option<PathBuf>,
-    /// Additional C/C++ header include search directory (repeatable).
+    /// Additional C/C++ header folder, relative to the current or the scanned one (repeatable).
     #[arg(short = 'I', long = "include-dir")]
     include_dirs: Vec<PathBuf>,
     /// Predefined C/C++ preprocessor macro `NAME` or `NAME=VALUE` (repeatable).

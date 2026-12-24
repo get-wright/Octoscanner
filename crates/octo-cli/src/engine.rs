@@ -30,9 +30,10 @@ use octo_lang::{
     ParseLimits, ProgramIndex, PythonIndexConfig, PythonIndexState,
     build_program_model_with_state_ext, eval_go_file_build_constraint,
     extract_c_file_index_summary, extract_cpp_known_types, extract_file_index_summary,
-    extract_go_file_summary, file_name, load_c_build_metadata, lower_cpp_file_and_extract_summary,
-    lower_file_to_cfgs, normalize_rel_path, parse_and_lower_file_with_limits, parse_define_flag,
-    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
+    extract_go_file_summary, file_name, is_c_header_path, load_c_build_metadata,
+    lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
+    parse_and_lower_file_with_limits, parse_define_flag, preprocess_and_lower_c_file,
+    preprocess_and_lower_cpp_file,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, RuleSource, StructuralMatch, compile_rules,
@@ -567,13 +568,6 @@ impl ContentDigest {
             h2,
         }
     }
-}
-
-fn is_c_header_rel(rel: &str) -> bool {
-    matches!(
-        Path::new(rel).extension().and_then(|s| s.to_str()),
-        Some("h" | "hh" | "hpp" | "hxx" | "ipp" | "inl" | "tpp")
-    )
 }
 
 fn is_go_metadata_rel(rel: &str) -> bool {
@@ -1112,7 +1106,7 @@ impl WorkspaceEngine {
             if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
                 c_meta_changed = true;
             }
-            if is_c_header_rel(path) || self.is_dependency(path) {
+            if is_c_header_path(Path::new(path)) || self.is_dependency(path) {
                 header_structural_change = true;
             }
         }
@@ -1132,7 +1126,7 @@ impl WorkspaceEngine {
             if is_c_metadata_rel(path, self.config.compile_commands.as_deref()) {
                 c_meta_changed = true;
             }
-            if is_c_header_rel(path) || self.is_dependency(path) {
+            if is_c_header_path(Path::new(path)) || self.is_dependency(path) {
                 header_structural_change = true;
             }
         }
@@ -1254,7 +1248,7 @@ impl WorkspaceEngine {
                     .any(|h| modified_any.contains(h))
                     || modified_any.contains(&rec.rel_path)
                     || (has_missing_or_budget_inc
-                        && modified_any.iter().any(|p| is_c_header_rel(p)));
+                        && modified_any.iter().any(|p| is_c_header_path(Path::new(p))));
                 if depends_on_modified {
                     rec.digest = None;
                     dirty_files.insert(fid);

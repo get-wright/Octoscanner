@@ -20,7 +20,7 @@ use octo_lang::{
     extract_cpp_known_types, extract_file_index_summary, extract_go_file_summary,
     load_c_build_metadata, lower_cpp_file_and_extract_summary, lower_file_to_cfgs,
     normalize_rel_path, parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod,
-    parse_go_work, preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
+    parse_go_work, preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, resolve_include_dir,
 };
 use octo_match::{
     CompiledRuleMeta, CompiledRuleSet, MatchLimits, StructuralMatch, match_file_with_mode,
@@ -985,7 +985,7 @@ pub fn run_scan_with_cfg_threshold(
     };
 
     let (mut discovery, discovery_timed_out) =
-        match discover_targets(&config.paths, compiled.active_languages(), &discovery_opts) {
+        match discover_checked_targets(&config, compiled.active_languages(), &discovery_opts) {
             Ok(d) => (d, false),
             Err(DiscoveryError::Cancelled) => {
                 eprintln!("cancelled: scan interrupted by signal");
@@ -1009,6 +1009,11 @@ pub fn run_scan_with_cfg_threshold(
     if cancel.load(Ordering::Relaxed) {
         eprintln!("cancelled: scan interrupted by signal");
         return ExitCode::from(130);
+    }
+    if discovery.targets.is_empty() && !discovery_timed_out {
+        eprintln!(
+            "warning: no file was scanned: none fits the paths, the filters and the languages of the rules"
+        );
     }
 
     let pool = match rayon::ThreadPoolBuilder::new()
@@ -2204,6 +2209,43 @@ pub(crate) struct DiscoveryOptions<'a> {
     pub(crate) cancel: &'a AtomicBool,
 }
 
+/// [`discover_targets`] for paths and folders as the user named them: one that cannot have an
+/// effect is an error, so that a typing error does not look like a clean scan.
+pub(crate) fn discover_checked_targets(
+    config: &ScanConfig,
+    active_langs: &[LanguageId],
+    opts: &DiscoveryOptions<'_>,
+) -> Result<DiscoveryOutput, DiscoveryError> {
+    let discovery = discover_targets(&config.paths, active_langs, opts)?;
+    let root = &discovery.probe_root;
+    for path in &config.paths {
+        if path.is_file() && language_for_path(path).is_none() {
+            return Err(DiscoveryError::Fatal(format!(
+                "target file `{}` is not in a supported language, judging by its file ending",
+                path.display()
+            )));
+        }
+    }
+    let include_dirs = config
+        .include_dirs
+        .iter()
+        .map(|dir| ("--include-dir", dir, resolve_include_dir(dir, root)));
+    let python_roots = config
+        .python_roots
+        .iter()
+        .map(|dir| ("--python-root", dir, root.join(dir)));
+    for (flag, given, resolved) in include_dirs.chain(python_roots) {
+        if !resolved.is_dir() {
+            return Err(DiscoveryError::Fatal(format!(
+                "`{}` passed to {flag} is not a folder (looked for `{}`)",
+                given.display(),
+                resolved.display()
+            )));
+        }
+    }
+    Ok(discovery)
+}
+
 pub(crate) fn discover_targets(
     roots: &[PathBuf],
     active_langs: &[LanguageId],
@@ -2585,9 +2627,8 @@ pub(crate) fn language_for_path(path: &Path) -> Option<LanguageId> {
         "py" | "pyi" => Some(LanguageId::Python),
         "go" => Some(LanguageId::Go),
         "c" | "h" => Some(LanguageId::C),
-        "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" | "cppm" | "ixx" | "ipp" | "inl" | "tpp" => {
-            Some(LanguageId::Cpp)
-        }
+        "C" | "cc" | "cp" | "cpp" | "CPP" | "cxx" | "c++" | "H" | "hh" | "hp" | "hpp" | "HPP"
+        | "hxx" | "h++" | "tcc" | "cppm" | "ixx" | "ipp" | "inl" | "tpp" => Some(LanguageId::Cpp),
         _ => None,
     }
 }
