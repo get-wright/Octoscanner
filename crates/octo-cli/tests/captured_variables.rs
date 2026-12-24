@@ -241,6 +241,14 @@ fn a_go_literal_that_is_returned_keeps_what_it_captured() {
     );
 }
 
+#[test]
+fn go_literals_of_package_variables_are_analyzed() {
+    check(
+        "go",
+        "package m\nvar cmd = &C{Run: func(s string) {\nd := src()\nrun(func() { sink(d) }) // reached\nrun(func() { sink(s) })\n}}\n",
+    );
+}
+
 /// [`check`] for the body of a Python function.
 fn check_python(body: &str) -> Value {
     check(
@@ -532,6 +540,43 @@ fn a_cpp_lambda_captures_this() {
         "cpp",
         "struct S {\nconst char *a, *b;\nvoid f() {\nrun([this]{ a = src(); });\nsink(a); // reached\nsink(b);\n}\n};\n",
     );
+}
+
+#[test]
+fn an_inner_function_is_analyzed_wherever_it_is_written() {
+    for (language, code) in [
+        (
+            "go",
+            "package m\nvar h = func() { sink(src()) } // reached\n\
+             var c = &C{Run: func(a []string) { sink(src()) }} // reached\n\
+             var w = wrap(func() { d := src(); sink(d) }) // reached\n\
+             var q = wrap(func() { d := src(); use(d); sink(1) })\n\
+             var n = wrap(func() { d := src(); run(func() { sink(d) }) }) // reached\n",
+        ),
+        (
+            "python",
+            "h = lambda: sink(src())  # reached\nq = lambda: [src(), sink(1)]\nrun(lambda d=src(): sink(d))  # reached\n\
+             class A(make(lambda: sink(src()))):  # reached\n    k = lambda self: sink(src())  # reached\n    \
+             def m(self, f=lambda: sink(src())):  # reached\n        pass\n\
+             @on(lambda: sink(src()))  # reached\ndef g(k=lambda: sink(src())):  # reached\n    pass\n\
+             match v:\n    case 1:\n        z = lambda: sink(src())  # reached\n",
+        ),
+        (
+            "cpp",
+            "auto h = []{ sink(src()); }; // reached\nauto q = []{ src(); sink(1); };\n\
+             namespace n { static auto c = wrap([](int a){ auto d = src(); run([&]{ sink(d); }); }); } // reached\n\
+             struct S {\nstd::function<void()> f = []{ sink(src()); }; // reached\n\
+             S() : g([]{ sink(src()); }) {} // reached\nstd::function<void()> g;\n\
+             void m(F f = []{ sink(src()); }) {} // reached\nvoid p(F f = []{ sink(src()); }); // reached\n};\n\
+             template <class T> auto t = []{ sink(src()); }; // reached\n\
+             void k() {\nstruct L {\nvoid m() { sink(src()); } // reached\nvoid n() { src(); sink(1); }\n\
+             void o(const char *d) { sink(d); } // reached\n};\nL l;\nl.o(src());\n\
+             run([]{ struct M { void m() { sink(src()); } }; }); // reached\n\
+             struct N { void m() { sink(src()); } } one; // reached\n}\n",
+        ),
+    ] {
+        check(language, code);
+    }
 }
 
 #[test]

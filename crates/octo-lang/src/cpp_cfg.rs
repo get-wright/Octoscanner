@@ -192,6 +192,7 @@ struct BuiltCppCfg {
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
     lambdas: Vec<(FunctionCfg, CppCallableMeta)>,
+    local_classes: Vec<AstNodeId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -497,6 +498,7 @@ fn lower_scope_items<'a>(
 
     for kid in kids {
         let node = ast.node(kid);
+        lower_outer_lambdas(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
         match node.kind {
             AstNodeKind::Import => {
                 record_using_declaration(ast, kid, &mut ctx.using_namespaces, &mut ctx.using_decls);
@@ -505,19 +507,7 @@ fn lower_scope_items<'a>(
                 collect_global_decl(ast, kid, parent_scope, resolver, &mut ctx.global_var_types);
             }
             AstNodeKind::ClassDef => {
-                let prev_class = ctx.class_name.take();
-                let prev_tpl = ctx.is_template;
-                if let Some(short) = extract_class_name(ast, kid) {
-                    let qual = join_ns(&ctx.ns_stack, &short);
-                    ctx.class_name = Some(qual);
-                }
-                // Preserve `ctx.is_template` so methods/ctors declared inside a class template
-                // (`template<typename T> class Box { T get(T x) { ... } };`) stay generic templates.
-                if let Some(body) = find_class_body(ast, kid) {
-                    lower_scope_items(ast, body, file_id, parent_scope, known_types, resolver, ctx);
-                }
-                ctx.class_name = prev_class;
-                ctx.is_template = prev_tpl;
+                lower_class(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
             }
             AstNodeKind::FunctionDef if !has_no_body(ast, kid) => {
                 lower_cpp_function(ast, file_id, kid, parent_scope, known_types, resolver, ctx);
@@ -571,6 +561,126 @@ fn lower_scope_items<'a>(
 
     ctx.using_namespaces.truncate(saved_ns_len);
     ctx.using_decls.truncate(saved_decl_len);
+}
+
+fn lower_class<'a>(
+    ast: &'a NormalizedAst,
+    class: AstNodeId,
+    file_id: FileId,
+    parent_scope: ScopeId,
+    known_types: &CppProjectTypes,
+    resolver: &mut CppSymbolResolver<'a>,
+    ctx: &mut WalkCtx,
+) {
+    let prev_class = ctx.class_name.take();
+    let prev_tpl = ctx.is_template;
+    if let Some(short) = extract_class_name(ast, class) {
+        let qual = join_ns(&ctx.ns_stack, &short);
+        ctx.class_name = Some(qual);
+    }
+    // Preserve `ctx.is_template` so methods/ctors declared inside a class template
+    // (`template<typename T> class Box { T get(T x) { ... } };`) stay generic templates.
+    if let Some(body) = find_class_body(ast, class) {
+        lower_scope_items(ast, body, file_id, parent_scope, known_types, resolver, ctx);
+    }
+    ctx.class_name = prev_class;
+    ctx.is_template = prev_tpl;
+}
+
+/// Lowers the lambdas of `item`, which is not in a function: those in the value of a variable or
+/// member, and in the default value of a parameter.
+fn lower_outer_lambdas<'a>(
+    ast: &'a NormalizedAst,
+    item: AstNodeId,
+    file_id: FileId,
+    parent_scope: ScopeId,
+    known_types: &CppProjectTypes,
+    resolver: &mut CppSymbolResolver<'a>,
+    ctx: &mut WalkCtx,
+) {
+    let node = ast.node(item);
+    let holds_values = match node.kind {
+        AstNodeKind::Declaration | AstNodeKind::FunctionDef => true,
+        _ => node.detail == AstNodeDetail::Container(ContainerKind::StructField),
+    };
+    let lambdas = if holds_values {
+        outermost_lambdas(ast, item)
+    } else {
+        Vec::new()
+    };
+    if lambdas.is_empty() {
+        return;
+    }
+    let scope = resolver.push_scope(Some(parent_scope), false, None);
+    let class_name = ctx.class_name.clone();
+    let mut var_types = FxHashMap::default();
+    let this_sym = class_name.as_ref().map(|class| {
+        let this = resolver.define_synthetic(scope, "this", false);
+        var_types.insert(this, format!("{class}*"));
+        this
+    });
+    let class = class_name.as_deref().unwrap_or_default();
+    // Nothing runs this function: it only gives the lambdas a place.
+    let mut builder = CppCfgBuilder::new(
+        CppCfgInit {
+            ast,
+            file_id,
+            callable: CallableId(u32::MAX),
+            name: None,
+            origin: ast.origin_span(item),
+            origin_ast: None,
+            params: Vec::new(),
+            cur_scope: scope,
+            this_sym,
+            class_fields: known_types.fields_of(class).cloned().unwrap_or_default(),
+            class_methods: known_types.methods_in_hierarchy(class),
+            class_name,
+            ns_stack: &ctx.ns_stack,
+            base_using_ns: &ctx.using_namespaces,
+            var_types,
+            global_var_types: &ctx.global_var_types,
+            known_types,
+            reference_params: Default::default(),
+        },
+        resolver,
+        &mut ctx.incomplete,
+    );
+    for lambda in lambdas {
+        builder.lower_lambda(lambda);
+    }
+    let CppCfgBuilder {
+        lambdas,
+        local_classes,
+        ..
+    } = builder;
+    ctx.add_lambdas(lambdas);
+    for class in local_classes {
+        lower_class(
+            ast,
+            class,
+            file_id,
+            parent_scope,
+            known_types,
+            resolver,
+            ctx,
+        );
+    }
+}
+
+/// The lambdas under `id` that are not in a function body, the initializers of a constructor or
+/// another lambda.
+fn outermost_lambdas(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
+    let mut found = Vec::new();
+    let mut pending = vec![id];
+    while let Some(node) = pending.pop() {
+        match ast.node(node).kind {
+            AstNodeKind::Lambda => found.push(node),
+            AstNodeKind::Block | AstNodeKind::ClassDef => {}
+            AstNodeKind::Container if ast.node_text(node).starts_with(':') => {}
+            _ => pending.extend(ast.child_ids(node).iter().rev()),
+        }
+    }
+    found
 }
 
 /// Whether what is parsed as a function definition ends in `= delete`, `= default` or `= 0`, so
@@ -787,6 +897,9 @@ fn lower_cpp_function<'a>(
     });
     ctx.cfgs.push(built.cfg);
     ctx.add_lambdas(built.lambdas);
+    for class in built.local_classes {
+        lower_class(ast, class, file_id, mod_scope, known_types, resolver, ctx);
+    }
 }
 
 // =============================================================================
@@ -999,6 +1112,8 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     written_through: std::collections::BTreeSet<SymbolId>,
     /// The lambdas in the function, each after the one it is in.
     lambdas: Vec<(FunctionCfg, CppCallableMeta)>,
+    /// The classes defined in the function or its lambdas. Their methods see no variable of it.
+    local_classes: Vec<AstNodeId>,
 }
 
 impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
@@ -1050,6 +1165,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_decls: Vec::new(),
             written_through: init.reference_params,
             lambdas: Vec::new(),
+            local_classes: Vec::new(),
         }
     }
 
@@ -1078,6 +1194,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             let mut parts = ast.child_ids(declarator).iter().copied();
             parts.find(|&part| ast.node(part).kind == AstNodeKind::Parameters)
         });
+        for lambda in params.map_or(Vec::new(), |params| outermost_lambdas(ast, params)) {
+            self.lower_lambda(lambda);
+        }
         let params = params.map(|params| self.resolver.define_params(scope, params));
         let params = params.unwrap_or_default();
         let mut reference_params = std::collections::BTreeSet::new();
@@ -1130,6 +1249,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         };
         self.lambdas.push((built.cfg, meta));
         self.lambdas.extend(built.lambdas);
+        self.local_classes.extend(built.local_classes);
 
         let dst = Lval::temp(self.fresh_temp(), Some(id), origin);
         let kind = IlInstrKind::inner_function(dst.clone(), id, false);
@@ -1582,6 +1702,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             AstNodeKind::Lambda => {
                 self.lower_lambda(id);
             }
+            AstNodeKind::ClassDef => self.local_classes.push(id),
             AstNodeKind::Import => {
                 record_using_declaration(
                     self.ast,
@@ -2078,6 +2199,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             .into_iter()
             .filter(|&c| self.ast.node(c).kind != AstNodeKind::Operator)
             .collect();
+        let defined = non_op.iter().copied();
+        self.local_classes
+            .extend(defined.filter(|&kid| self.ast.node(kid).kind == AstNodeKind::ClassDef));
         if non_op.len() < 2 {
             return;
         }
@@ -2650,6 +2774,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_ns: self.local_using_ns,
             local_using_decls: self.local_using_decls,
             lambdas: self.lambdas,
+            local_classes: self.local_classes,
         }
     }
 }

@@ -72,7 +72,9 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
             &mut resolver,
         );
         builder.lower_stmts(&top_inits);
+        let nested_lambdas = std::mem::take(&mut builder.nested_lambdas);
         ctx.cfgs.push(builder.finish());
+        lower_discovered_lambdas(&mut ctx, nested_lambdas, &mut resolver);
     }
 
     // Lower every top-level function declaration and method declaration.

@@ -99,7 +99,6 @@ fn lower_nested_function_defs<'a>(
                 lower_nested_function_defs(ctx, defaults.as_slice(), enclosing_scope, resolver);
                 lower_nested_function_defs(ctx, body_stmts, fn_scope, resolver);
             }
-            AstNodeKind::Lambda if enclosing_scope == resolver.module_scope => {}
             AstNodeKind::Lambda => {
                 let callable = CallableId(ctx.next_callable);
                 ctx.next_callable += 1;
