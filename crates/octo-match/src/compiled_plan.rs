@@ -1203,7 +1203,7 @@ impl CompiledPlan {
     }
 
     /// See [`crate::CompiledRuleSet::may_find`]. This is the matcher's own quick filter, asked
-    /// before the text is parsed.
+    /// before the text is parsed. Indirect sinks, which it leaves out, exist only in C.
     pub(crate) fn may_find(
         &self,
         language: LanguageId,
@@ -1219,53 +1219,41 @@ impl CompiledPlan {
                 present.set(id);
             }
         }
+        let can = |pattern: &PatternRef| {
+            let required = &self.patterns[pattern.pattern_id.0 as usize].required_tokens;
+            pattern.language == language && required.is_subset_of(&present)
+        };
         let mut rules = self.rules.iter().enumerate();
         rules.any(|(at, rule)| {
             asked(at)
                 && match rule {
-                    CompiledRulePlan::Search { formula } => {
-                        self.formula_may_match(formula, language, &present)
-                    }
+                    CompiledRulePlan::Search { formula } => may_match(formula, &can),
                     CompiledRulePlan::Taint {
                         sources,
                         sanitizers,
                         sinks,
-                        indirect_hints,
+                        ..
                     } => {
                         let mut clauses = sources.iter().chain(sanitizers).chain(sinks);
-                        !indirect_hints.is_empty()
-                            || clauses.any(|clause| {
-                                self.formula_may_match(&clause.formula, language, &present)
-                            })
+                        clauses.any(|clause| may_match(&clause.formula, &can))
                     }
                 }
         })
     }
+}
 
-    fn formula_may_match(
-        &self,
-        formula: &CompiledFormulaPlan,
-        language: LanguageId,
-        present: &TokenBitSet,
-    ) -> bool {
-        let one_of = |patterns: &[PatternRef]| {
-            patterns.iter().any(|pattern| {
-                let required = &self.patterns[pattern.pattern_id.0 as usize].required_tokens;
-                pattern.language == language && required.is_subset_of(present)
-            })
-        };
-        let may_match = |formula| self.formula_may_match(formula, language, present);
-        match formula {
-            CompiledFormulaPlan::Pattern { patterns, .. } => one_of(patterns),
-            CompiledFormulaPlan::Either { alternatives, .. } => {
-                alternatives.iter().any(|(formula, _)| may_match(formula))
-            }
-            CompiledFormulaPlan::Conjunction {
-                positives, insides, ..
-            } => {
-                positives.iter().all(|(formula, _)| may_match(formula))
-                    && insides.iter().all(|patterns| one_of(patterns))
-            }
+/// Whether a formula could match if each pattern did where it `can`.
+fn may_match(formula: &CompiledFormulaPlan, can: &dyn Fn(&PatternRef) -> bool) -> bool {
+    match formula {
+        CompiledFormulaPlan::Pattern { patterns, .. } => patterns.iter().any(can),
+        CompiledFormulaPlan::Either { alternatives, .. } => alternatives
+            .iter()
+            .any(|(formula, _)| may_match(formula, can)),
+        CompiledFormulaPlan::Conjunction {
+            positives, insides, ..
+        } => {
+            positives.iter().all(|(formula, _)| may_match(formula, can))
+                && insides.iter().all(|patterns| patterns.iter().any(can))
         }
     }
 }
