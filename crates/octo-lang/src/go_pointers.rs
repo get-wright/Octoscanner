@@ -42,6 +42,8 @@ impl PointsTo {
 pub(crate) struct Pointers {
     known: BTreeMap<SymbolId, Pointee>,
     possible: BTreeMap<SymbolId, BTreeSet<VarBase>>,
+    /// Those of `possible` that surely point to one of their variables.
+    surely_one: BTreeSet<SymbolId>,
 }
 
 impl Pointers {
@@ -51,6 +53,30 @@ impl Pointers {
 
     pub(crate) fn known(&self) -> impl Iterator<Item = SymbolId> {
         self.known.keys().copied()
+    }
+
+    /// The pointers that surely point to one of the variables they may point to.
+    pub(crate) fn certain(&self) -> impl Iterator<Item = SymbolId> {
+        self.known().chain(self.surely_one.iter().copied())
+    }
+
+    fn is_certain(&self, pointer: SymbolId) -> bool {
+        self.known.contains_key(&pointer) || self.surely_one.contains(&pointer)
+    }
+
+    /// The variable that `var` surely points to.
+    pub(crate) fn only_target(&self, var: VarBase) -> Option<VarBase> {
+        let VarBase::Local(pointer) = var else {
+            return None;
+        };
+        let targets = self.targets(var);
+        let only = targets.first().filter(|_| targets.len() == 1);
+        only.copied().filter(|_| self.is_certain(pointer))
+    }
+
+    /// Follows that `pointer` may point to something else as well.
+    pub(crate) fn set_uncertain(&mut self, pointer: SymbolId) {
+        self.surely_one.remove(&pointer);
     }
 
     /// Each pointer that possibly points to a variable, with the variable.
@@ -73,16 +99,18 @@ impl Pointers {
     pub(crate) fn forget(&mut self, pointer: SymbolId) {
         self.known.remove(&pointer);
         self.possible.remove(&pointer);
+        self.set_uncertain(pointer);
     }
 
     pub(crate) fn set_known(&mut self, pointer: SymbolId, pointee: Pointee) {
-        self.possible.remove(&pointer);
+        self.forget(pointer);
         self.known.insert(pointer, pointee);
     }
 
     /// Follows that `pointer` may point to `vars`, or to something else.
     pub(crate) fn set_possible(&mut self, pointer: SymbolId, vars: BTreeSet<VarBase>) {
         self.known.remove(&pointer);
+        self.set_uncertain(pointer);
         self.possible.entry(pointer).or_default().extend(vars);
     }
 
@@ -98,7 +126,7 @@ impl Pointers {
 
     /// The same, but nothing is known for sure.
     pub(crate) fn doubted(self) -> Self {
-        let all = self.known().collect();
+        let all = self.certain().collect();
         self.doubted_of(&all)
     }
 
@@ -108,6 +136,7 @@ impl Pointers {
             if let Some(pointee) = self.get(pointer) {
                 self.set_possible(pointer, [pointee.var].into());
             }
+            self.set_uncertain(pointer);
         }
         self
     }
@@ -125,10 +154,13 @@ impl Pointers {
                 agreed.push((pointer, same));
             }
         }
+        let surely_one = self.certain().filter(|&pointer| other.is_certain(pointer));
+        let surely_one = surely_one.collect();
         let mut both = self.doubted();
         for (pointer, vars) in other.doubted().possible {
             both.set_possible(pointer, vars);
         }
+        both.surely_one = surely_one;
         for (pointer, pointee) in agreed {
             both.set_known(pointer, pointee);
         }

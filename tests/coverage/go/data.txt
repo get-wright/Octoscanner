@@ -1636,6 +1636,74 @@ func f() {
 }
 
 
+=== pointer-same-target-on-both-ways
+package m
+
+type T struct{ v, w string }
+
+func f(isOn bool) {
+	x := src()
+	p := &x
+	if isOn {
+		p = &x
+	}
+	*p = "ok"
+	sink(x)
+	*p = src()
+	sink(x) //~ report
+}
+
+func field(isOn bool) {
+	x := T{v: src(), w: src()}
+	var p *T
+	if isOn {
+		p = &x
+	} else {
+		p = &x
+	}
+	p.v = "ok"
+	sink(x.v)
+	sink(x.w) //~ report
+}
+
+func move(pp **string, q *string) { *pp = q }
+
+func movedByCall(isOn bool) {
+	x, y := src(), "ok"
+	p := &x
+	if isOn {
+		p = &x
+	}
+	move(&p, &y)
+	*p = "ok"
+	sink(x) //~ report
+}
+
+func movedInLoop(isOn bool) {
+	x, y := src(), "ok"
+	p := &x
+	if isOn {
+		p = &x
+	}
+	for range 2 {
+		*p = "ok"
+		p = &y
+		x = src()
+	}
+	sink(x) //~ report
+}
+
+func other(isOn bool) {
+	x, y := src(), "ok"
+	p := &x
+	if !isOn {
+		p = &y
+	}
+	*p = "ok"
+	sink(x) //~ report
+}
+
+
 === pointer-with-goto
 package m
 

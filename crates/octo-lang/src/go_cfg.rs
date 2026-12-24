@@ -774,7 +774,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn switch_to_loop(&mut self, bb: BasicBlockId, nodes: &[AstNodeId]) {
         self.switch_to(bb);
         let mut moved = self.assigned_in(nodes);
-        for pointer in self.pointers.known() {
+        for pointer in self.pointers.certain() {
             let name = &self.resolver.symbols.symbol(pointer).name;
             if self.addressed.contains(name.as_str()) || self.is_shared(VarBase::Local(pointer)) {
                 moved.insert(pointer);
@@ -1036,19 +1036,37 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.last_writes.get(&var).copied().max(last_call) >= Some(first)
     }
 
+    /// Writes what `from` holds at `offsets` to the same place in `to`.
+    fn copy_silently(&mut self, to: VarBase, from: VarBase, offsets: &[LvalOffset]) {
+        let from = self.silent_place(from, offsets);
+        let from = Rval::new(None, from.origin, RvalKind::Var(from));
+        self.write_silently(to, offsets, from);
+    }
+
     /// Adds what is in the part `offsets` of `from` to the same part of `to`.
     fn add_silently(&mut self, to: VarBase, from: VarBase, offsets: &[LvalOffset]) {
+        let nowhere = self.outside_of_rules();
+        let read = |var| {
+            let place = self.silent_place(var, offsets);
+            Box::new(Rval::new(None, nowhere, RvalKind::Var(place)))
+        };
+        let both = RvalKind::Binary(read(to), read(from));
+        self.write_silently(to, offsets, Rval::new(None, nowhere, both));
+    }
+
+    fn write_silently(&mut self, to: VarBase, offsets: &[LvalOffset], value: Rval) {
         if let VarBase::Local(pointer) = to {
             self.doubt(pointer);
         }
-        let nowhere = self.outside_of_rules();
-        let part = |var| Lval {
+        let place = self.silent_place(to, offsets);
+        self.assign_silently(place, value);
+    }
+
+    fn silent_place(&self, var: VarBase, offsets: &[LvalOffset]) -> Lval {
+        Lval {
             offsets: offsets.to_vec(),
-            ..whole_var(var, None, nowhere)
-        };
-        let read = |var| Box::new(Rval::new(None, nowhere, RvalKind::Var(part(var))));
-        let both = RvalKind::Binary(read(to), read(from));
-        self.assign_silently(part(to), Rval::new(None, nowhere, both));
+            ..whole_var(var, None, self.outside_of_rules())
+        }
     }
 
     /// Adds an assignment that is not in the source code.
@@ -1643,10 +1661,15 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         let (base, offsets) = (dst.base, dst.offsets.clone());
+        let is_only_target = levels == 1 && self.pointers.only_target(base).is_some();
         let kind = IlInstrKind::Assign { dst, src };
         let first = self.push_instr(Some(id), origin, true, false, kind);
         for (var, _) in others {
-            self.add_silently(var, base, &offsets);
+            if is_only_target {
+                self.copy_silently(var, base, &offsets);
+            } else {
+                self.add_silently(var, base, &offsets);
+            }
         }
         self.update_possible(first, &offsets, Some(base));
     }
@@ -1774,6 +1797,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.unfollowed.insert(var, origin.range);
                 self.unfollowed.insert(pointee.var, origin.range);
             }
+            self.pointers.set_uncertain(pointer);
         }
     }
 
@@ -1783,6 +1807,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             self.update_pointer(pointer);
             self.pointers.set_possible(pointer, [pointee.var].into());
         }
+        self.pointers.set_uncertain(pointer);
     }
 
     /// The variable at the end of `var`, `*var`, `**var` and so on.
