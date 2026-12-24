@@ -58,7 +58,7 @@ pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Opt
         (Bound::Content, _) | (_, Bound::Content) => Some(content(a) == content(b)),
         _ => {
             let written = |binding: Binding| match binding.what {
-                Bound::Name(name) => Some(full_name(ast, name)),
+                Bound::Name(name) => Some(ast.names.text(name)),
                 Bound::LastPart(name) => Some(ast.names.last_part(name).to_string()),
                 _ => written_name(ast, binding.node),
             };
@@ -87,14 +87,6 @@ pub(crate) fn same_import(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bo
     }
     let others = meant_names(ast, b);
     !others.is_empty() && meant_names(ast, a).iter().any(|name| others.contains(name))
-}
-
-fn full_name(ast: &NormalizedAst, name: NameId) -> String {
-    let last = ast.names.last_part(name);
-    match ast.names.parent(name) {
-        Some(parent) => format!("{}.{last}", full_name(ast, parent)),
-        None => last.to_string(),
-    }
 }
 
 /// `a.b.c` as it is written, for a node that is only a dotted name.
@@ -277,7 +269,7 @@ pub(crate) fn imported_matches(
         match &written {
             Some((bases, base, last)) => !names.parent(name).is_some_and(|parent| {
                 *last == names.last_part(name)
-                    && (bases.contains(&parent) || *base == Some(full_name(source, parent)))
+                    && (bases.contains(&parent) || *base == Some(names.text(parent)))
             }),
             None => parts.len() > 1 || names.last_part(name) != source.node_text(src_id),
         }

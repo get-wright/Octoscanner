@@ -272,7 +272,7 @@ namespace ab = a::b;
 int main() {
     sink(a::b::g()); //~ report
     sink(c::d::g()); //~ report
-    sink(ab::g()); //~ report, gap #28
+    sink(ab::g()); //~ report
     using a::b::g;
     sink(g()); //~ report
 }

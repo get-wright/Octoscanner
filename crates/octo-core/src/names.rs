@@ -114,6 +114,15 @@ impl ImportedNames {
         uses.map(|&(_, found)| found)
     }
 
+    /// The whole name, with dots.
+    pub fn text(&self, name: NameId) -> String {
+        let last = self.last_part(name);
+        match self.parent(name) {
+            Some(parent) => format!("{}.{last}", self.text(parent)),
+            None => last.to_string(),
+        }
+    }
+
     /// The last part of a name.
     pub fn last_part(&self, name: NameId) -> &str {
         &self.names[name.0 as usize].1

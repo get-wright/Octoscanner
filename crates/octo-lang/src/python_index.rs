@@ -5,12 +5,12 @@
 //! `from m import *` honoring static `__all__`, direct calls, and methods on locally known
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
-use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
+use crate::nesting::{InnerCall, enclosing_functions, inner_call_sites, inner_calls};
 use crate::python_modules::{PythonModule, PythonModules, PythonRoot, RootKind};
 use crate::python_names::string_list;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
-    CallTarget, CallableId, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind, IlNodeId,
+    CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstrKind, IlNodeId,
     IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, NormalizedAst, OriginSpan,
     PathExistenceProbe, ProgramModel, Rval, RvalKind, SymbolId, VarBase,
 };
@@ -260,7 +260,7 @@ pub struct PyFuncSummary {
     pub is_module: bool,
     pub writes_global: bool,
     pub origin: OriginSpan,
-    /// Local imports declared inside this function body.
+    /// The imports inside this function body, after those of the functions around it.
     pub local_imports: Vec<PyImport>,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
     pub nested_funcs: BTreeMap<String, CallableId>,
@@ -302,6 +302,8 @@ pub struct PyCallHint {
     pub receiver_is_self_attr: Option<String>,
     pub receiver_dotted: Option<String>,
     pub method_name: Option<String>,
+    /// The name before the first dot is a local variable that no import gave its value.
+    pub is_own_variable: bool,
 }
 
 /// Normalizes a path string to forward slashes without leading `./` or trailing `/`.
@@ -352,7 +354,7 @@ pub fn extract_file_index_summary(
     // Module-level CFG (CallableId(0) or matching root span).
     if let Some(mod_cfg) = cfgs.cfgs.iter().find(|c| c.name.is_none()) {
         seen_funcs.insert(mod_cfg.callable);
-        let (local_bindings, calls) = extract_cfg_facts(mod_cfg, None, &[]);
+        let (local_bindings, calls) = extract_cfg_facts(mod_cfg, ast, &cfgs.symbols, None, &[]);
         summary.funcs.push(PyFuncSummary {
             callable: mod_cfg.callable,
             name: None,
@@ -390,7 +392,7 @@ pub fn extract_file_index_summary(
     for cfg in &cfgs.cfgs {
         if !seen_funcs.contains(&cfg.callable) {
             seen_funcs.insert(cfg.callable);
-            let (local_bindings, calls) = extract_cfg_facts(cfg, None, &[]);
+            let (local_bindings, calls) = extract_cfg_facts(cfg, ast, &cfgs.symbols, None, &[]);
             summary.funcs.push(PyFuncSummary {
                 callable: cfg.callable,
                 name: cfg.name.clone(),
@@ -418,7 +420,38 @@ pub fn extract_file_index_summary(
     }
 
     summary.funcs.sort_unstable_by_key(|f| f.callable);
+    link_local_imports(&mut summary.funcs, &cfgs.symbols);
     summary
+}
+
+/// Lets inner functions see what the functions around them import.
+fn link_local_imports(funcs: &mut [PyFuncSummary], symbols: &FileSymbols) {
+    let mut imports: BTreeMap<CallableId, Vec<PyImport>> = BTreeMap::new();
+    for func in funcs.iter_mut().filter(|f| !f.is_module) {
+        if func.local_imports.is_empty() {
+            continue;
+        }
+        // An import counts in its function even if the name is then given another value.
+        let names = build_local_import_map(&func.local_imports);
+        for call in &mut func.calls {
+            let first = call
+                .callee_name
+                .as_deref()
+                .and_then(|n| n.split('.').next());
+            call.is_own_variable &= !first.is_some_and(|name| names.contains_key(name));
+        }
+        imports.insert(func.callable, func.local_imports.clone());
+    }
+    if imports.is_empty() {
+        return;
+    }
+    let around = enclosing_functions(symbols);
+    for func in funcs {
+        let around = around.get(&func.callable).into_iter().flatten();
+        let outer = around.filter_map(|outer| imports.get(outer)).flatten();
+        let own = std::mem::take(&mut func.local_imports);
+        func.local_imports = outer.cloned().chain(own).collect();
+    }
 }
 
 fn captured_symbols(cfg: &octo_core::FunctionCfg) -> Vec<SymbolId> {
@@ -661,6 +694,8 @@ impl<'a> SummaryExtractor<'a> {
         let (local_bindings, calls) = match cfg {
             Some(c) => extract_cfg_facts(
                 c,
+                self.ast,
+                self.symbols_ref,
                 is_method.then_some(c.params.first().copied()).flatten(),
                 &param_type_hints,
             ),
@@ -783,6 +818,8 @@ fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
 
 fn extract_cfg_facts(
     cfg: &octo_core::FunctionCfg,
+    ast: &NormalizedAst,
+    symbols: &FileSymbols,
     self_param: Option<SymbolId>,
     param_hints: &[(usize, String)],
 ) -> (Vec<LocalBindingFact>, Vec<PyCallHint>) {
@@ -876,6 +913,7 @@ fn extract_cfg_facts(
                         receiver_is_self_attr: recv_self_attr,
                         receiver_dotted,
                         method_name,
+                        is_own_variable: is_own_variable(ast, symbols, callee),
                     });
                 }
                 IlInstrKind::Assign { dst, src } => {
@@ -934,6 +972,24 @@ fn extract_cfg_facts(
     }
 
     (bindings, calls)
+}
+
+/// Whether the name that a call starts with is a local variable, and not one that may have its
+/// value from an import. Rules follow names by the same table.
+fn is_own_variable(ast: &NormalizedAst, symbols: &FileSymbols, callee: &CallTarget) -> bool {
+    let CallTarget::Direct { origin_ast, .. } = callee else {
+        return false;
+    };
+    let base = |&id: &AstNodeId| match ast.node(id).kind {
+        AstNodeKind::Attribute => ast.child_ids(id).first().copied(),
+        _ => None,
+    };
+    std::iter::successors(*origin_ast, base)
+        .last()
+        .is_some_and(|name| {
+            let symbol = symbols.symbol_for_node(name);
+            symbol.is_some_and(|symbol| !symbols.symbol(symbol).is_global) && !ast.names.has(name)
+        })
 }
 
 fn inspect_receiver(
@@ -1946,6 +2002,12 @@ fn resolve_call_site(
         {
             return checked_method_resolution(ctx, call.origin.range, nfid, false, resolver);
         }
+        if call.is_own_variable {
+            return (
+                CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                false,
+            );
+        }
         if let Some(entity) =
             resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
         {
@@ -2003,7 +2065,9 @@ fn resolve_call_site(
     }
 
     // 3. Direct constructor-chained call `MyClass().method(...)` or module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
-    if let Some(entity) = resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
+    if !call.is_own_variable
+        && let Some(entity) =
+            resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
     {
         return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
     }
@@ -2026,8 +2090,9 @@ fn resolve_call_site(
     if let (Some(recv_dotted), Some(mname)) = (
         callee_name.rsplit_once('.').map(|(p, _)| p),
         callee_name.rsplit_once('.').map(|(_, m)| m),
-    ) && let Some(ResolvedEntity::Class(cid)) =
-        resolver.resolve_dotted_in_file(file, recv_dotted, Some(local_imports), 0)
+    ) && !call.is_own_variable
+        && let Some(ResolvedEntity::Class(cid)) =
+            resolver.resolve_dotted_in_file(file, recv_dotted, Some(local_imports), 0)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
             return checked_method_resolution(ctx, call.origin.range, mfid, false, resolver);

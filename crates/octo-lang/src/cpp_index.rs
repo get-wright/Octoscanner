@@ -133,6 +133,16 @@ pub fn lower_cpp_file_and_extract_summary(
     (lowered.file_cfgs, summary)
 }
 
+/// What `ns::f` stands for if `ns` is another name for a namespace.
+fn full_path(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
+    let mut names = ast.names.of(callee);
+    let (Some(only), None) = (names.next(), names.next()) else {
+        return None;
+    };
+    let is_path = ast.node(callee).kind == AstNodeKind::Attribute;
+    (is_path && only.certain).then(|| ast.names.text(only.name).replace('.', "::"))
+}
+
 fn extract_summary_from_lowered(
     file_id: FileId,
     rel_path: &str,
@@ -175,7 +185,12 @@ fn extract_summary_from_lowered(
                     continue;
                 }
                 let callee_name = match &call.callee {
-                    CallTarget::Direct { name, .. } => Some(name.clone()),
+                    CallTarget::Direct {
+                        name, origin_ast, ..
+                    } => {
+                        let full = origin_ast.and_then(|callee| full_path(ast, callee));
+                        Some(full.unwrap_or_else(|| name.clone()))
+                    }
                     CallTarget::Dynamic(_) => None,
                     CallTarget::Inner { .. } => continue,
                 };

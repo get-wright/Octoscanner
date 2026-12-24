@@ -65,6 +65,8 @@ struct Tracked {
 #[derive(Clone)]
 enum Binding<'a> {
     Other(&'a str),
+    /// The parameter of `def f(name=name)`, which may be what the name is outside.
+    Default(&'a str),
     Import(Rc<str>, Import),
     Star(Arc<str>),
 }
@@ -72,7 +74,7 @@ enum Binding<'a> {
 impl Binding<'_> {
     fn name(&self) -> Option<&str> {
         match self {
-            Self::Other(name) => Some(name),
+            Self::Other(name) | Self::Default(name) => Some(name),
             Self::Import(name, _) => Some(name),
             Self::Star(_) => None,
         }
@@ -305,7 +307,7 @@ impl<'a> Resolver<'a> {
     /// Which names a binding sets, and to what.
     fn apply(&mut self, binding: &Binding<'a>, mut set: impl FnMut(usize, Values)) {
         match binding {
-            Binding::Other(name) => {
+            Binding::Other(name) | Binding::Default(name) => {
                 if let Some(&at) = self.index.get(*name) {
                     set(at, OTHER | LAST);
                 }
@@ -509,11 +511,14 @@ impl<'a> Resolver<'a> {
             shared: FxHashSet::default(),
         };
         for parameter in parameters {
-            if let Binding::Other(name) = parameter
-                && let Some(&at) = self.index.get(*name)
-            {
-                scope.now.set(at, OTHER | LAST);
-            }
+            let Some(&at) = parameter.name().and_then(|name| self.index.get(name)) else {
+                continue;
+            };
+            let outside = match parameter {
+                Binding::Default(_) => self.lookup(at),
+                _ => 0,
+            };
+            scope.now.set(at, OTHER | LAST | outside);
         }
         scope.ever = scope.now.clone();
         let mut own = Vec::new();
@@ -746,6 +751,13 @@ impl<'a> Resolver<'a> {
                 // `*args: T` nests the starred name.
                 self.targets(Some(name), &mut names);
                 self.walk_all(rest);
+                let text = ast.node_text(name);
+                if rest
+                    .last()
+                    .is_some_and(|&value| ast.node_text(value) == text)
+                {
+                    names.push(Binding::Default(text));
+                }
             }
         }
         names
@@ -1030,7 +1042,7 @@ impl<'a> Resolver<'a> {
         for binding in bindings {
             match binding {
                 Binding::Other("__all__") => lists += 1,
-                Binding::Other(name) => {
+                Binding::Other(name) | Binding::Default(name) => {
                     exports.defined.insert(name.into());
                 }
                 Binding::Star(module) => {

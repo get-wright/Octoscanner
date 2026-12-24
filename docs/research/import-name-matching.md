@@ -42,6 +42,7 @@ After a file is parsed, one pass follows its imports and writes the table: *this
 - If the other branch gives the name a value of the project's own, the table says so. See [Sure and possible names](#sure-and-possible-names).
 - `from m import *` replaces what the name was before if `m` is a module of the project that has the name. Of two such imports the later one wins.
 - The body of a function runs later than the code around it. It sees a name of the module as the module leaves it in the end, and every value that the functions around it ever give the name.
+- `def f(x, run=run)` makes a global name a local one. There `run` may be the import, or what the caller passes.
 - Class bodies, comprehensions, `lambda`, `global`, `nonlocal`, `:=`, `del`, `except ... as` and `match` have the scopes Python gives them.
 
 **Go.** A package imported in the plain way is always written by its own name, which is also what rules write, so it needs no entry. An entry is made for a renamed import (`h "net/http"`). Blocks decide what a local variable hides: a receiver called `h` is not the package `h`.
@@ -64,7 +65,7 @@ Some names cannot be understood from one file:
 3. the nearest project around the file: a folder with a `pyproject.toml` or `setup.py`, its `src`, or the scanned folder;
 4. a project elsewhere, if only one has such a module.
 
-If none of these settles it, the module is unknown and the name keeps the meaning that the import statement writes. So a `tools/json.py` does not change what `import json` means in another folder. The call graph of the taint analysis uses the same lookup. As a last step it also follows a call into a folder that no project declares, if that folder alone has the module. In Go, the `go.mod` around the importing file comes first, with its own `replace` lines. C and C++ headers that were not found were already treated this way: every file that may be meant counts.
+If none of these settles it, the module is unknown and the name keeps the meaning that the import statement writes. So a `tools/json.py` does not change what `import json` means in another folder. The call graph of the taint analysis uses the same lookup, and the table tells it when a variable hides an import: after `from m import g`, a call of the parameter `g` does not run `m.g`. For C++ it takes the full name behind a namespace alias from the table. As a last step it also follows a call into a folder that no project declares, if that folder alone has the module. In Go, the `go.mod` around the importing file comes first, with its own `replace` lines. C and C++ headers that were not found were already treated this way: every file that may be meant counts.
 
 **Only the rules that care run again.** While matching a file, the scanner also notes what the file imports and passes on: names only, no positions. When all files are done it follows these notes through the project. In some files a name then turns out to mean something else than was assumed. There, the rules with a dotted name that matches a name which came or went are run again. All other rules find the same with either meaning, with one exception, given under [What is still missed](#what-is-still-missed).
 

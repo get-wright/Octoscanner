@@ -1697,3 +1697,218 @@ fn a_call_reaches_the_module_next_to_the_caller() {
     ];
     assert_places("python", flows, &files, &["app/main.py:2"]);
 }
+
+/// Asserts that taint analysis and a rule that names a function agree on which calls reach it.
+/// `defining` is the file with the function, which returns `src()`; `expected` are lines of `user`.
+fn assert_agree(
+    language: &str,
+    name: &str,
+    defining: &[(&str, &str)],
+    (file, user): (&str, &str),
+    expected: &[u64],
+) {
+    let files: Vec<(&str, &str)> = defining.iter().copied().chain([(file, user)]).collect();
+    let expected: Vec<String> = expected
+        .iter()
+        .map(|line| format!("{file}:{line}"))
+        .collect();
+    for body in [
+        taint("src()", "sink(...)", None),
+        pattern(&format!("{name}(...)")),
+    ] {
+        let report = scan(&files, &rule(language, body.clone()), &[]);
+        assert_eq!(places(&report), expected, "{body} on\n{user}");
+    }
+}
+
+/// Taint analysis finds what a call runs, and rules find what a name means, each in its own way.
+#[test]
+fn a_python_call_and_a_rule_agree_on_what_a_name_means() {
+    for module in ["def g(): return src()\n", "g = lambda: src()\n"] {
+        for (user, lines) in [
+            (
+                "from m import g\nsink(g())\nreg(lambda: sink(g()))\n",
+                &[2, 3][..],
+            ),
+            (
+                "from m import g as h\ndef f():\n    def i():\n        sink(h())\n    reg(i)\n",
+                &[4],
+            ),
+            ("import m as n\nreg(lambda: sink(n.g()))\n", &[2]),
+            ("from m import *\nreg(lambda: sink(g()))\n", &[2]),
+            // What an outer function imports, its inner functions see.
+            (
+                "def f():\n    from m import g\n    reg(lambda: sink(g()))\n",
+                &[3],
+            ),
+            (
+                "def f():\n    try:\n        import m\n    except ImportError:\n        m = None\n    def i():\n        sink(m.g())\n    reg(i)\n",
+                &[7],
+            ),
+            // A variable hides the import, wherever it is declared.
+            ("from m import g\ndef f(g):\n    sink(g())\n", &[]),
+            ("import m as n\ndef f(n):\n    sink(n.g())\n", &[]),
+            ("from m import g\nreg(lambda g: sink(g()))\n", &[]),
+            (
+                "from m import g\ndef f(g):\n    reg(lambda: sink(g()))\n",
+                &[],
+            ),
+            ("from m import g\ndef f():\n    g = k\n    sink(g())\n", &[]),
+            (
+                "from m import g\ndef f(x):\n    [sink(g()) for g in x]\n",
+                &[],
+            ),
+            (
+                "def f():\n    from m import g\n    def i(g):\n        sink(g())\n    reg(i)\n",
+                &[],
+            ),
+            // The usual way to make a global name a local one.
+            ("from m import g\ndef f(g=g):\n    sink(g())\n", &[3]),
+            ("from m import g\nreg(lambda x, *, g=g: sink(g()))\n", &[2]),
+            // The variables of a class are not those of its methods.
+            (
+                "from m import g\nclass C:\n    g = 1\n    def f(self):\n        sink(g())\n",
+                &[5],
+            ),
+        ] {
+            assert_agree("python", "m.g", &[("m.py", module)], ("a.py", user), lines);
+        }
+    }
+}
+
+#[test]
+fn a_go_call_and_a_rule_agree_on_what_a_name_means() {
+    let library = [
+        ("go.mod", "module example.com/app\n"),
+        (
+            "lib/lib.go",
+            "package lib\n\nfunc G() string { return src() }\n",
+        ),
+    ];
+    for (user, lines) in [
+        (
+            "func f() {\n\tsink(l.G())\n\tgo func() { sink(l.G()) }()\n}\n",
+            &[4, 5][..],
+        ),
+        ("var v = func() { sink(l.G()) }\n", &[3]),
+        ("func f(l T) { sink(l.G()) }\n", &[]),
+        ("func f() { go func(l T) { sink(l.G()) }(t) }\n", &[]),
+        (
+            "func f() {\n\tgo func() { sink(l.G()) }()\n\tl := t\n\tgo func() { sink(l.G()) }()\n}\n",
+            &[4],
+        ),
+        (
+            "func f(x []T) {\n\tfor _, l := range x {\n\t\tsink(l.G())\n\t}\n\tsink(l.G())\n}\n",
+            &[7],
+        ),
+        (
+            "func f(x any) {\n\tswitch l := x.(type) {\n\tcase T:\n\t\tsink(l.G())\n\t}\n\tsink(l.G())\n}\n",
+            &[8],
+        ),
+    ] {
+        let user = format!("package m\nimport l \"example.com/app/lib\"\n{user}");
+        assert_agree("go", "lib.G", &library, ("a.go", &user), lines);
+    }
+    // The same for a function of the package itself.
+    let own = "package m\nfunc G() string { return src() }\nfunc f(G func() string) {\n\tsink(G())\n\tgo func() { sink(G()) }()\n}\nfunc h() { sink(G()) }\n";
+    assert_lines("go", taint("src()", "sink(...)", None), own, &[7]);
+}
+
+#[test]
+fn a_cpp_call_and_a_rule_agree_on_what_a_name_means() {
+    for (user, lines) in [
+        (
+            "using a::b::g;\nvoid f() {\n  sink(g());\n  reg([] { sink(g()); });\n}\n",
+            &[4, 5][..],
+        ),
+        (
+            "namespace n = a::b;\nvoid f() {\n  sink(n::g());\n  reg([] { sink(n::g()); });\n}\n",
+            &[4, 5],
+        ),
+        (
+            "void f() {\n  namespace n = a::b;\n  reg([] { sink(n::g()); });\n}\n",
+            &[4],
+        ),
+        (
+            "void f() {\n  using namespace a::b;\n  reg([] { sink(g()); });\n}\n",
+            &[4],
+        ),
+        (
+            "void f() {\n  reg([] { using a::b::g; sink(g()); });\n  sink(g());\n}\n",
+            &[3],
+        ),
+        ("using a::b::g;\nvoid f(F g) { sink(g()); }\n", &[]),
+        (
+            "using a::b::g;\nvoid f() { reg([](F g) { sink(g()); }); }\n",
+            &[],
+        ),
+        (
+            "using a::b::g;\nvoid f(F g) { reg([=] { sink(g()); }); }\n",
+            &[],
+        ),
+        (
+            "using a::b::g;\nvoid f() { reg([g = k] { sink(g()); }); }\n",
+            &[],
+        ),
+    ] {
+        let user = format!("namespace a {{ namespace b {{ S g() {{ return src(); }} }} }}\n{user}");
+        assert_agree("cpp", "a::b::g", &[], ("a.cc", &user), lines);
+    }
+}
+
+/// Sources, sinks and sanitizers inside a function literal, whose names are imported outside it.
+#[test]
+fn names_are_followed_into_function_literals() {
+    let read = |name: &str| taint(name, "sink(...)", None);
+    let clean = |name: &str| taint("src()", "sink(...)", Some(name));
+    let python = "from os import getenv as g\nfrom html import escape as h\ndef f(x):\n";
+    for (body, text, lines) in [
+        (
+            read("os.getenv(...)"),
+            "    a = lambda: g(x)\n    sink(a())\n    reg(lambda: sink(g(x)))\n",
+            &[5, 6][..],
+        ),
+        (
+            clean("html.escape(...)"),
+            "    x = src()\n    c = lambda s: h(s)\n    sink(c(x))\n    reg(lambda: sink(h(x)))\n    reg(lambda: sink(x))\n",
+            &[8],
+        ),
+        (
+            taint("src()", "html.escape(...)", None),
+            "    reg(lambda: h(src()))\n    reg(lambda h: h(src()))\n",
+            &[4],
+        ),
+    ] {
+        assert_lines("python", body, &format!("{python}{text}"), lines);
+    }
+    let go = "package m\nimport o \"os\"\nimport h \"html\"\nfunc f() {\n";
+    for (body, text, lines) in [
+        (
+            read("os.Getenv(...)"),
+            "\tg := func() string { return o.Getenv(k) }\n\tsink(g())\n\tgo func() { sink(o.Getenv(k)) }()\n}\n",
+            &[6, 7][..],
+        ),
+        (
+            clean("html.EscapeString(...)"),
+            "\tx := src()\n\tg := func(s string) string { return h.EscapeString(s) }\n\tsink(g(x))\n\tgo func() { sink(h.EscapeString(x)) }()\n\tgo func() { sink(x) }()\n}\n",
+            &[9],
+        ),
+    ] {
+        assert_lines("go", body, &format!("{go}{text}"), lines);
+    }
+    let cpp = "using std::getenv;\nusing lib::esc;\nvoid f() {\n";
+    for (body, text, lines) in [
+        (
+            read("std::getenv(...)"),
+            "  auto g = [] { return getenv(k); };\n  sink(g());\n  reg([] { sink(getenv(k)); });\n}\n",
+            &[5, 6][..],
+        ),
+        (
+            clean("lib::esc(...)"),
+            "  S x = src();\n  auto c = [](S s) { return esc(s); };\n  sink(c(x));\n  reg([x] { sink(esc(x)); });\n  reg([x] { sink(x); });\n}\n",
+            &[8],
+        ),
+    ] {
+        assert_lines("cpp", body, &format!("{cpp}{text}"), lines);
+    }
+}

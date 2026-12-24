@@ -926,6 +926,8 @@ pub struct GoCallHint {
     /// The `T` of `(*T)(x)`, to be looked up: it is a conversion if `T` is a type.
     pub pointer_conversion: Option<String>,
     pub has_receiver: bool,
+    /// What is called is a local variable.
+    pub is_variable: bool,
     pub is_fire_and_forget: bool,
     /// When `callee_name` is `pkg.Func` or `recv.Method`, holds `(prefix, member)`.
     pub receiver_expr: Option<String>,
@@ -1854,6 +1856,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
             }
             let callee = &call.callee;
             let receiver = &call.receiver;
+            let is_variable = cfg.nesting.called.contains_key(&instr.id);
             let is_fire_and_forget = is_direct_spawn_call(ast, instr.origin_ast);
             let has_receiver = receiver
                 .as_ref()
@@ -1880,6 +1883,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                         is_conversion: false,
                         pointer_conversion: None,
                         has_receiver,
+                        is_variable,
                         is_fire_and_forget,
                         receiver_expr,
                         member_name,
@@ -1898,6 +1902,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                             _ => None,
                         },
                         has_receiver,
+                        is_variable,
                         is_fire_and_forget,
                         receiver_expr: None,
                         member_name: None,
@@ -2993,8 +2998,11 @@ impl<'a> GoResolver<'a> {
     ) -> (CallResolution, bool, Option<IncompleteCode>) {
         // Case 1: Qualified call `prefix.Member(...)`
         if let (Some(prefix), Some(member)) = (&call.receiver_expr, &call.member_name) {
+            // A variable hides the package that is imported under its name.
+            let may_be_package = !call.has_receiver;
+
             // 1a. cgo call `C.run(...)` or aliased cgo package -> explicit PrecisionTierGap!
-            if env.cgo_aliases.contains(prefix) {
+            if may_be_package && env.cgo_aliases.contains(prefix) {
                 return (
                     CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
                     false,
@@ -3003,7 +3011,7 @@ impl<'a> GoResolver<'a> {
             }
 
             // 1b. Cross-package call via import alias or default package name.
-            if let Some(target_dir) = env.named.get(prefix) {
+            if may_be_package && let Some(target_dir) = env.named.get(prefix) {
                 if let Some(pkg) = self.packages.get(target_dir) {
                     if let Some(&fid) = pkg.funcs.get(member) {
                         return (CallResolution::Resolved(vec![fid]), false, None);
@@ -3021,7 +3029,7 @@ impl<'a> GoResolver<'a> {
             }
 
             // 1b2. Missing local workspace/module import (probed missing directory).
-            if env.missing_local_named.contains(prefix) {
+            if may_be_package && env.missing_local_named.contains(prefix) {
                 return (
                     CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
                     false,
@@ -3102,7 +3110,9 @@ impl<'a> GoResolver<'a> {
 
         // Case 2: Unqualified call `fn(...)`
         // Same-package function (including multi-file same-package calls).
-        if let Some(pkg) = self.packages.get(&file.pkg_dir) {
+        if !call.is_variable
+            && let Some(pkg) = self.packages.get(&file.pkg_dir)
+        {
             if let Some(&fid) = pkg.funcs.get(full_name) {
                 return (CallResolution::Resolved(vec![fid]), false, None);
             }
