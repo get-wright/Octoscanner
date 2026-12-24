@@ -2327,10 +2327,15 @@ fn steps_match_under_remaps(
         return false;
     }
     for (o, n) in old_steps.iter().zip(new_steps.iter()) {
-        if o.file != n.file || o.kind != n.kind || o.message != n.message {
-            return false;
-        }
-        if resolve_span_with_override(o.file, o.span, remaps, override_file) != n.span {
+        // Taken apart, so that a new field of a step cannot be forgotten here.
+        let TaintTraceStep {
+            kind,
+            file,
+            span,
+            message,
+        } = o;
+        let span = resolve_span_with_override(*file, *span, remaps, override_file);
+        if (*kind, *file, span, message) != (n.kind, n.file, n.span, &n.message) {
             return false;
         }
     }
