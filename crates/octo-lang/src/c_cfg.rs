@@ -926,29 +926,27 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let Some(pointer) = partly_written(ast, target, value, pointee_of) else {
             return Some((self.lower_lval(target)?, false));
         };
+        let place = self.lower_lval(pointer)?;
+        let Some(alias) = self.alias_of(pointer, &place) else {
+            return Some((place, true));
+        };
         // With `char c, *p = &c;`, `*p = v` replaces all of `c`.
-        let is_all = ast.node(pointer).parent == Some(target)
-            && self.alias_of(pointer).is_some_and(|alias| !alias.is_cast);
-        Some((self.pointed_to(pointer)?, !is_all))
+        let is_all = ast.node(pointer).parent == Some(target) && !alias.is_cast;
+        Some((alias.place.clone(), !is_all))
     }
 
-    /// What the variable `pointer` was bound to by `p = &x`.
-    fn alias_of(&mut self, pointer: AstNodeId) -> Option<Alias> {
-        let pointer = without_casts(self.ast, pointer);
-        let place = self.lower_lval(pointer)?;
-        let is_variable = place.offsets.is_empty() && !is_unary(self.ast, pointer, "&");
-        self.addr_of
-            .get(&place.base)
-            .filter(|_| is_variable)
-            .cloned()
+    /// What `pointer`, which is lowered as `place`, was bound to by `p = &x`, if it is a variable.
+    fn alias_of(&self, pointer: AstNodeId, place: &Lval) -> Option<&Alias> {
+        let is_address = is_unary(self.ast, without_casts(self.ast, pointer), "&");
+        let is_variable = place.offsets.is_empty() && !is_address;
+        self.addr_of.get(&place.base).filter(|_| is_variable)
     }
 
     /// The place `*pointer`: `x` for `&x` and for a variable that was bound to it by `p = &x`.
     fn pointed_to(&mut self, pointer: AstNodeId) -> Option<Lval> {
-        match self.alias_of(pointer) {
-            Some(alias) => Some(alias.place),
-            None => self.lower_lval(pointer),
-        }
+        let place = self.lower_lval(pointer)?;
+        let alias = self.alias_of(pointer, &place);
+        Some(alias.map_or(place.clone(), |alias| alias.place.clone()))
     }
 
     /// Tracks local direct/struct-field function-pointer bindings and `&x` address-of aliases.

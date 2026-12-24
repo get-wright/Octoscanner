@@ -300,3 +300,9 @@ int main() {
     *&s.a = src();
     sink(s.a); //~ report
 }
+
+=== dereferenced-sixty-times
+char *last(char *************************************************************p) { return ************************************************************p; }
+int main() {
+    sink(src()); //~ report
+}
