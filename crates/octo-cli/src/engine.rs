@@ -329,7 +329,7 @@ enum CachedArtifact {
 }
 
 fn estimate_bound_specs_bytes(specs: &TuSpecs) -> usize {
-    let mut bytes = 64 + specs.unanalyzed.len() * std::mem::size_of::<IncompleteSiteKey>();
+    let mut bytes = 64 + std::mem::size_of_val(specs.unanalyzed.as_slice());
     for b in specs.bound.values() {
         bytes += 64 + (b.sources.len() + b.sinks.len() + b.sanitizers.len()) * 32;
     }
@@ -671,16 +671,16 @@ fn remap_incomplete_sites(
     sites: &mut Vec<IncompleteSiteKey>,
     old_to_new: &FxHashMap<RuleId, RuleId>,
 ) {
-    sites.retain_mut(|inc| match inc.rule {
-        None => true,
-        Some(old_id) => match old_to_new.get(&old_id) {
-            Some(&new_id) => {
-                inc.rule = Some(new_id);
-                true
-            }
-            None => false,
-        },
-    });
+    sites.retain_mut(|site| remap_rule(&mut site.rule, old_to_new));
+}
+
+/// Returns whether `rule` still exists, if there is one.
+fn remap_rule(rule: &mut Option<RuleId>, old_to_new: &FxHashMap<RuleId, RuleId>) -> bool {
+    let Some(old) = *rule else {
+        return true;
+    };
+    *rule = old_to_new.get(&old).copied();
+    rule.is_some()
 }
 
 fn collect_interproc_raw_findings(
@@ -1477,7 +1477,8 @@ impl WorkspaceEngine {
                     }
                 }
                 specs.bound = rebuilt;
-                remap_incomplete_sites(&mut specs.unanalyzed, old_to_new_id);
+                let unanalyzed = &mut specs.unanalyzed;
+                unanalyzed.retain_mut(|(_, site)| remap_rule(&mut site.rule, old_to_new_id));
                 Some(estimate_bound_specs_bytes(specs))
             }
             _ => None,

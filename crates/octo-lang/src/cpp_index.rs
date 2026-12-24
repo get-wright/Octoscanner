@@ -1432,6 +1432,16 @@ pub(crate) fn is_builtin_type_word(word: &str) -> bool {
     )
 }
 
+/// Whether `word` is part of the name of a type of numbers that are no addresses.
+pub(crate) fn is_number_type_word(word: &str) -> bool {
+    let word = word.strip_prefix("std::").unwrap_or(word);
+    let is_exact = |digits: &str| matches!(digits, "8_t" | "16_t" | "32_t" | "64_t");
+    let sized = word.trim_start_matches('u').strip_prefix("int");
+    is_builtin_type_word(word)
+        || matches!(word, "size_t" | "ssize_t" | "ptrdiff_t")
+        || sized.is_some_and(is_exact)
+}
+
 /// Whether an unresolved call is a C or C++ library function whose effect is known: it only
 /// returns a value derived from its receiver and arguments.
 fn is_known_library_call(call: &CppCallHint) -> bool {

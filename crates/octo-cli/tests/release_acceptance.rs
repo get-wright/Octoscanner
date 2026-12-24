@@ -827,6 +827,84 @@ rules:
     );
 }
 
+#[test]
+fn extern_c_and_partial_writes_are_the_same_in_watch_and_in_a_cold_scan() {
+    let rules = r#"
+rules:
+  - id: copied-input
+    languages: [c, cpp]
+    severity: ERROR
+    message: m
+    mode: taint
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#;
+    let sources = [RuleSource {
+        file: "rules.yaml",
+        content: rules,
+    }];
+    let dir = TempDir::new("extern_c_watch_eq");
+    let header = |body: &str| {
+        format!(
+            "#pragma once\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\
+             static inline char *trim(char *s) {{ {body} return s; }}\n\
+             void run(char *s);\n#ifdef __cplusplus\n}}\n#endif\n"
+        )
+    };
+    let caller = "#include \"cmd.h\"\nvoid main_NAME(void) { run(trim(getenv(\"A\"))); }\n";
+    dir.write("cmd.h", &header("*s = 'x';"));
+    dir.write("a.c", &caller.replace("NAME", "c"));
+    dir.write("b.cc", &caller.replace("NAME", "cc"));
+    let run = "#include \"cmd.h\"\nvoid run(char *s) { system(s); }\n";
+    dir.write("run_c.c", run);
+    let in_block = format!("extern \"C\" {{\n{run}}}\n");
+    dir.write("run_cc.cc", &in_block);
+    let row = |body: &str| format!("struct Row {{ void run(char *s) {{ {body}; }} }};\n");
+    dir.write("row.h", &row("(void)s"));
+    dir.write(
+        "loop.cc",
+        "#include \"row.h\"\nvoid go(void) {\n  Row rows[2];\n  \
+         for (auto &r : rows) r.run(getenv(\"B\"));\n}\n",
+    );
+
+    let disk = DiskSource::new(dir.path());
+    let mut engine = WorkspaceEngine::initialize(EngineConfig::default(), &sources, &disk).unwrap();
+    let first = engine.last_result().clone();
+    assert_eq!(first.report.findings.len(), 2, "one in each language");
+    assert_disk_eq_cold(
+        "init",
+        &first.report,
+        first.exit_code,
+        dir.path(),
+        rules,
+        &[],
+    );
+
+    let clean = in_block.replace("system(s)", "system(\"x\")");
+    for (label, file, content, findings) in [
+        ("whole string replaced", "cmd.h", header("s = \"x\";"), 0),
+        ("one character", "cmd.h", header("*s++ = 0;"), 2),
+        ("callee is clean", "run_cc.cc", clean, 1),
+        ("callee is back", "run_cc.cc", in_block.clone(), 2),
+        ("method of a loop variable", "row.h", row("system(s)"), 3),
+        ("method is clean", "row.h", row("s = 0"), 2),
+    ] {
+        dir.write(file, &content);
+        let result = engine.apply_events(&[WatchEvent::Modified(file.to_string())], &disk);
+        assert_eq!(result.report.findings.len(), findings, "{label}");
+        assert_disk_eq_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            dir.path(),
+            rules,
+            &[],
+        );
+    }
+}
+
 // =============================================================================
 // 2. Paired core vulnerability classes + HTML-escape context isolation
 // =============================================================================
