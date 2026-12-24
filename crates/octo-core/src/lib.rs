@@ -27,7 +27,7 @@ pub use ir::{
     BasicBlock, CallInstr, CallTarget, CapturedVar, DirectCallPatternSpec, EdgeKind, FileCfgs,
     FileSymbols, FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint,
     IndirectSinkHint, Lval, LvalOffset, Nesting, ParamRef, RawSpecMatch, Rval, RvalKind, ScopeInfo,
-    SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, c_function_name,
 };
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,

@@ -551,3 +551,51 @@ int main() {
     sink(g("a", "b", src())); //~ report
     sink(g("a", "b"));
 }
+
+=== c-function-with-its-namespace
+#include <cstdio>
+#include <cstring>
+int main() {
+    char a[64], b[64], c[64], d[64], e[64], f[64] = "";
+    std::strcpy(a, src());
+    sink(a); //~ report
+    ::strcpy(b, src());
+    sink(b); //~ report
+    ::std::memcpy(c, src(), 9);
+    sink(c); //~ report
+    std::snprintf(d, sizeof d, "%s", src());
+    sink(d); //~ report
+    std::strncpy(e, src(), sizeof e);
+    sink(e); //~ report
+    std::strcat(f, src());
+    sink(f); //~ report
+    std::strcpy(a, "ok");
+    sink(a);
+    ::snprintf(b, sizeof b, "%d", 1);
+    sink(b);
+}
+
+=== c-function-name-of-something-else
+struct Copier { void strcpy(char *to, const char *from) { to[0] = 'k'; } };
+struct Log { void (*strcpy)(char *, const char *); };
+static void drop(char *, const char *) {}
+namespace mine { void strcpy(char *to, const char *from) { to[0] = 'k'; } }
+int main() {
+    char a[64] = "ok", b[64] = "ok", c[64] = "ok";
+    Copier copier;
+    copier.strcpy(a, src());
+    sink(a);
+    mine::strcpy(b, src());
+    sink(b);
+    Log log = {drop};
+    log.strcpy(c, src());
+    sink(c);
+}
+
+=== project-function-with-a-c-name
+#include <string>
+void write(const std::string &to, const std::string &text) { sink(text); } //~ report, gap #32
+int main() {
+    std::string text = src();
+    write("log", text);
+}

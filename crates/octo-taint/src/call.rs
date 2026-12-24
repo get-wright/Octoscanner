@@ -134,7 +134,8 @@ pub(crate) fn library_model(
     match &call.callee {
         // A variable that has the name of a library function is not that function.
         CallTarget::Direct { name, .. } if !cfg.nesting.called.contains_key(&instr) => {
-            models.model_for(name)
+            let function = models.function_model(call);
+            function.or_else(|| models.method_model(name))
         }
         _ => None,
     }

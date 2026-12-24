@@ -2022,6 +2022,24 @@ void elsewhere(void) {{ sink(1); }}
     found
 }
 
+/// `code` in every way in which `language` can name the C library functions in it.
+fn spellings(language: &str, code: &str) -> Vec<String> {
+    let functions = [
+        "strcpy", "stpcpy", "strncpy", "stpncpy", "strcat", "strncat", "sprintf", "snprintf",
+        "memcpy", "memmove", "strlen", "fgets", "recv", "scanf",
+    ];
+    let prefixes: &[&str] = match language {
+        "cpp" => &["", "std::", "::", "::std::"],
+        _ => &[""],
+    };
+    let spelled = prefixes.iter().map(|prefix| {
+        functions.iter().fold(code.to_string(), |code, function| {
+            code.replace(&format!("{function}("), &format!("{prefix}{function}("))
+        })
+    });
+    spelled.collect()
+}
+
 #[test]
 fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
     for language in ["c", "cpp"] {
@@ -2052,8 +2070,10 @@ fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
             // Only one of the two is written.
             "strcpy(n ? s : t, t);",
         ] {
-            let kept = still_tainted_after(language, write);
-            assert_eq!(kept, [true, true], "{language}: {write}");
+            for write in spellings(language, write) {
+                let kept = still_tainted_after(language, &write);
+                assert_eq!(kept, [true, true], "{language}: {write}");
+            }
         }
     }
 }
@@ -2071,8 +2091,10 @@ fn a_write_of_the_whole_buffer_removes_its_taint() {
             "s = t;",
             "s = clean(s);",
         ] {
-            let kept = still_tainted_after(language, write);
-            assert_eq!(kept, [false, false], "{language}: {write}");
+            for write in spellings(language, write) {
+                let kept = still_tainted_after(language, &write);
+                assert_eq!(kept, [false, false], "{language}: {write}");
+            }
         }
     }
 }
@@ -2237,12 +2259,10 @@ fn a_compound_assignment_keeps_the_taint_of_its_target() {
 #[test]
 fn a_source_read_into_part_of_a_buffer_keeps_the_taint_of_the_rest() {
     for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
-        let rules = taint_rule(
-            language,
-            &["src()", "fgets(...)", "recv(...)", "scanf(...)"],
-            &[],
-            false,
-        );
+        let readers = spellings(language, "fgets(...) recv(...) scanf(...)");
+        let mut patterns: Vec<&str> = readers.iter().flat_map(|r| r.split(' ')).collect();
+        patterns.push("src()");
+        let rules = taint_rule(language, &patterns, &[], false);
         for (read, sources) in [
             ("fgets(s + 3, 9, stdin);", 2),
             ("recv(0, s + 3, 9, 0);", 2),
@@ -2252,20 +2272,22 @@ fn a_source_read_into_part_of_a_buffer_keeps_the_taint_of_the_rest() {
             // `%c` writes one character, and the format is not looked at.
             ("scanf(\"%c\", s);", 2),
         ] {
-            let code = format!(
-                "char *change(char *s) {{ {read} return s; }}
+            for read in spellings(language, read) {
+                let code = format!(
+                    "char *change(char *s) {{ {read} return s; }}
 void within(void) {{ char *s = src(); {read} sink(s); }}
 void across(void) {{ char *s = change(src()); sink(s); }}
 "
-            );
-            let out = scan(&rules, &[(file, &code)], &[]);
-            // One finding per sink, whose trace names every source that reaches it.
-            for finding in out.report["findings"].as_array().unwrap() {
-                let trace = finding["trace"].as_array().unwrap();
-                let count = trace.iter().filter(|step| step["kind"] == "source").count();
-                assert_eq!(count, sources, "{language}: {read}");
+                );
+                let out = scan(&rules, &[(file, &code)], &[]);
+                // One finding per sink, whose trace names every source that reaches it.
+                for finding in out.report["findings"].as_array().unwrap() {
+                    let trace = finding["trace"].as_array().unwrap();
+                    let count = trace.iter().filter(|step| step["kind"] == "source").count();
+                    assert_eq!(count, sources, "{language}: {read}");
+                }
+                assert_eq!(out.findings(), lines(file, &[2, 3]), "{language}: {read}");
             }
-            assert_eq!(out.findings(), lines(file, &[2, 3]), "{language}: {read}");
         }
     }
 }
@@ -2954,6 +2976,71 @@ fn a_call_that_may_mean_something_else_keeps_its_taint_and_follows_the_body() {
             ),
         ],
     );
+}
+
+/// A project may have functions with the names of library functions. A call that may mean one of
+/// them and cannot be followed is reported, like a call to a function with any other name.
+#[test]
+fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
+    // The argument needs a conversion, which is not modeled.
+    let own = |name: &str| format!("void {name}(const std::string &to, const std::string &s) {{}}");
+    for (name, declared) in [
+        ("fetch", own("fetch")),
+        ("read", own("read")),
+        ("strcpy", own("strcpy")),
+        ("strcpy", format!("static {}", own("strcpy"))),
+        ("app::read", format!("namespace app {{ {} }}", own("read"))),
+    ] {
+        let call = format!("{name}(b, src())");
+        let code =
+            format!("{declared}\nvoid f() {{ char b[9]; {call}; }}\nvoid g() {{ sink(1); }}\n");
+        let files = [("a.cpp", code.as_str())];
+        let out = scan(
+            &taint_rule("cpp", &["src()"], &[], false),
+            &files,
+            &[REPORT],
+        );
+        assert_eq!(out.gaps(&files), gap_sites("a.cpp", &[&call]), "{declared}");
+    }
+    // Here the library function is meant: the others are out of reach.
+    let main =
+        "void f() { char b[9]; read(0, src(), 9); strcpy(b, src()); }\nvoid g() { sink(1); }\n";
+    let elsewhere = format!(
+        "static {}\nstruct A {{ {} }};\nnamespace app {{ {} }}\n",
+        own("strcpy"),
+        own("strcpy"),
+        own("read"),
+    );
+    let files = [("a.cpp", main), ("b.cpp", elsewhere.as_str())];
+    let out = scan(
+        &taint_rule("cpp", &["src()"], &[], false),
+        &files,
+        &[REPORT],
+    );
+    assert_eq!(out.gaps(&files), BTreeSet::new());
+}
+
+/// A library function may be meant as well as the one in a header that was not found, so both are
+/// followed.
+#[test]
+fn a_header_function_with_the_name_of_a_library_function_is_followed() {
+    let header = "static inline char *strcpy(char *to, char *s) { sink(s); return to; }\n";
+    let main = "#include \"lib/pick.h\"
+void f(void) { char b[9]; strcpy(b, src()); sink(b); }
+";
+    let files = [("a/lib/pick.h", header), ("src/main.c", main)];
+    for (language, out) in scan_c_family(&files, &[]) {
+        let expected = [("main".to_string(), 2), ("pick".to_string(), 1)];
+        assert_eq!(places(&out), BTreeSet::from(expected), "{language}");
+    }
+    let unrelated = [("a/lib/other.h", header), ("src/main.c", main)];
+    for (language, out) in scan_c_family(&unrelated, &[]) {
+        assert_eq!(
+            places(&out),
+            BTreeSet::from([("main".to_string(), 2)]),
+            "{language}"
+        );
+    }
 }
 
 /// In C the number of arguments decides whether a function can be meant at all.

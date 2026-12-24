@@ -23,7 +23,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan,
-    ProgramModel,
+    ProgramModel, c_function_name,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -886,19 +886,20 @@ pub fn build_cpp_program_model_from_summaries(
                     let own =
                         visible_if(&|cand| !cand.f.is_internal || cand.file == summary.file_id);
                     let (targets, tied) = best(&own);
-                    let own = Found {
+                    let mut own = Found {
+                        in_reach: !own.is_empty(),
                         targets,
                         tied,
                         certain: None,
                     };
-                    // Those of a header whose `#include` was not found come last, and what is
-                    // known about a library function goes before them.
-                    if !own.targets.is_empty() || is_known_library_call(call) {
+                    // Those of a header whose `#include` was not found come last.
+                    if !own.targets.is_empty() {
                         return own;
                     }
                     let in_text = visible_if(&|cand| {
                         cand.f.is_internal && lookup.may_include(&text, cand.file)
                     });
+                    own.in_reach |= !in_text.is_empty();
                     // An overload is chosen for each header on its own, since only one of several
                     // may be meant.
                     let by_file =
@@ -918,8 +919,9 @@ pub fn build_cpp_program_model_from_summaries(
                     let Some(mut guess) = lookup.guess(&text, names, max_poly, candidates) else {
                         return own;
                     };
-                    guess.certain &= !may_differ;
+                    guess.certain &= !may_differ && !is_known_library_call(call);
                     Found {
+                        in_reach: true,
                         tied: guess.targets.len() > 1,
                         certain: Some(guess.certain),
                         targets: guess.record(call.origin, incomplete).targets().to_vec(),
@@ -949,6 +951,7 @@ pub fn build_cpp_program_model_from_summaries(
                             mut targets,
                             tied,
                             certain,
+                            ..
                         } = find_targets(
                             cands,
                             &[&member],
@@ -1284,6 +1287,7 @@ pub fn build_cpp_program_model_from_summaries(
                         mut targets,
                         tied,
                         certain,
+                        in_reach,
                     } = find_targets(
                         &candidate_idxs,
                         &names,
@@ -1315,6 +1319,16 @@ pub fn build_cpp_program_model_from_summaries(
                             CallSiteMeta {
                                 caller: caller_fid,
                                 resolution,
+                                receiver_binds_self: false,
+                            },
+                        );
+                    } else if in_reach {
+                        // The call may mean one of them, whatever a library calls by that name.
+                        call_graph.insert_site(
+                            site_key,
+                            CallSiteMeta {
+                                caller: caller_fid,
+                                resolution: unknown_callee_resolution(false),
                                 receiver_binds_self: false,
                             },
                         );
@@ -1360,6 +1374,8 @@ pub fn build_cpp_program_model_from_summaries(
 /// The functions a call may mean.
 struct Found {
     targets: Vec<FuncId>,
+    /// There are functions of that name to call, even if none of them fits.
+    in_reach: bool,
     tied: bool,
     /// Set when they come from headers that were guessed: whether the call surely means one.
     certain: Option<bool>,
@@ -1384,8 +1400,7 @@ fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certain: Option<bool>) 
 /// Whether a call by this name is a conversion to a built-in or standard type, or an operator
 /// spelled like a call. None of these names can be a function of the project.
 fn is_cpp_conversion(name: &str) -> bool {
-    let name = name.trim_start_matches("::");
-    let name = name.strip_prefix("std::").unwrap_or(name);
+    let name = c_function_name(name);
     is_builtin_type_word(name)
         || matches!(
             name,
@@ -1450,11 +1465,9 @@ fn is_known_library_call(call: &CppCallHint) -> bool {
                 "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
             );
     }
-    let name = name.trim_start_matches("::");
-    let name = name.strip_prefix("std::").unwrap_or(name);
     is_known_c_stdlib_fn(name)
         || matches!(
-            name,
+            c_function_name(name),
             "move"
                 | "forward"
                 | "to_string"

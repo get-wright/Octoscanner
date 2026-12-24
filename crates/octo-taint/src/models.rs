@@ -3,7 +3,7 @@
 //! Unknown calls default to conservative argument/receiver-to-return propagation
 //! unless overridden by a rule **Sanitizer** or an entry in [`LibraryModelCatalog`].
 
-use octo_core::{Lval, Rval, RvalKind};
+use octo_core::{CallInstr, CallTarget, Lval, Rval, RvalKind, c_function_name};
 use std::collections::BTreeMap;
 
 /// Which argument buffer(s) a C/POSIX input call populates when matched as a taint source.
@@ -60,7 +60,7 @@ impl LibraryCallModel {
 #[derive(Clone, Debug)]
 pub struct LibraryModelCatalog {
     methods: BTreeMap<String, LibraryCallModel>,
-    /// Functions that are only called by their bare name, unlike a method with the same name.
+    /// Functions by their plain name, as they are called without a receiver.
     functions: BTreeMap<String, LibraryCallModel>,
 }
 
@@ -140,8 +140,8 @@ impl LibraryModelCatalog {
             ("strcat", false),
             ("strncat", false),
         ] {
-            catalog.register(
-                name,
+            catalog.functions.insert(
+                name.to_string(),
                 LibraryCallModel {
                     mutates_receiver: false,
                     mutates_arg0_from_rest: true,
@@ -157,8 +157,8 @@ impl LibraryModelCatalog {
             ("scanf", SourceOutArgs::From(1), false),
             ("fscanf", SourceOutArgs::From(2), false),
         ] {
-            catalog.register(
-                name,
+            catalog.functions.insert(
+                name.to_string(),
                 LibraryCallModel {
                     mutates_receiver: false,
                     mutates_arg0_from_rest: false,
@@ -169,8 +169,8 @@ impl LibraryModelCatalog {
             );
         }
         // An operator on types that the grammar reads as a call.
-        catalog.register(
-            "__builtin_types_compatible_p",
+        catalog.functions.insert(
+            "__builtin_types_compatible_p".to_string(),
             LibraryCallModel::UNTAINTED_RESULT,
         );
         catalog
@@ -205,14 +205,22 @@ impl LibraryModelCatalog {
         self.methods.insert(name.into(), model);
     }
 
-    /// Looks up a model by exact `callee_name` first, then by its trailing `.method` segment.
-    pub fn model_for(&self, callee_name: &str) -> Option<LibraryCallModel> {
-        let exact = self.methods.get(callee_name);
-        if let Some(&model) = exact.or_else(|| self.functions.get(callee_name)) {
-            return Some(model);
+    /// The model of the function that `call` names, unless a function of the project has that name
+    /// and is meant. The call graph says so.
+    pub fn function_model(&self, call: &CallInstr) -> Option<LibraryCallModel> {
+        match &call.callee {
+            CallTarget::Direct { name, .. } if call.receiver.is_none() => {
+                self.functions.get(c_function_name(name)).copied()
+            }
+            _ => None,
         }
+    }
+
+    /// Looks up a method by its full name first, then by its trailing `.method` segment.
+    pub fn method_model(&self, callee_name: &str) -> Option<LibraryCallModel> {
         let method = callee_name.rsplit('.').next()?;
-        self.methods.get(method).copied()
+        let full = self.methods.get(callee_name);
+        full.or_else(|| self.methods.get(method)).copied()
     }
 }
 

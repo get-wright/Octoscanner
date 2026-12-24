@@ -194,6 +194,12 @@ pub enum CallTarget {
     },
 }
 
+/// The plain name of a C library function. C++ may write `std::` or `::` before it.
+pub fn c_function_name(callee: &str) -> &str {
+    let name = callee.trim_start_matches("::");
+    name.strip_prefix("std::").unwrap_or(name)
+}
+
 impl IlInstrKind {
     /// Creates the inner function defined at `func` and stores it in `dst`. See
     /// [`CallTarget::Inner`].

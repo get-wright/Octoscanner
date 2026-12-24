@@ -2396,6 +2396,56 @@ fn an_edited_buffer_write_matches_cold_scan() {
     }
 }
 
+/// Edits that decide whether `strcpy` is the library function or one of the project.
+#[test]
+fn an_edited_function_with_a_library_name_matches_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "cpp");
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("own.cpp", ""),
+        (
+            "main.cpp",
+            "void f() {\n    char b[9];\n    ::strcpy(b, src());\n    sink(b);\n}\n",
+        ),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert_eq!(engine.last_result().report.findings.len(), 1);
+
+    for (own, findings, gaps) in [
+        (
+            "void strcpy(const std::string &a, const std::string &b) {}",
+            1,
+            1,
+        ),
+        ("char *strcpy(char *a, char *b) { return a; }", 0, 0),
+        ("static char *strcpy(char *a, char *b) { return a; }", 1, 0),
+        (
+            "namespace n { void strcpy(std::string a, std::string b) {} }",
+            1,
+            0,
+        ),
+    ] {
+        adapter.write("own.cpp", own);
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{own}");
+        let json = report_to_json(&result.report);
+        let summary = &json["completeness"]["summary"]["precision_gap"];
+        let found = summary["UNSUPPORTED_LANGUAGE_CONSTRUCT"].as_u64();
+        assert_eq!(found.unwrap_or(0), gaps, "{own}");
+        assert_matches_cold(
+            own,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
 /// Edits of an `#ifdef` that decide whether the code after it can be reached.
 #[test]
 fn an_edited_ifdef_around_an_else_matches_cold_scan() {
