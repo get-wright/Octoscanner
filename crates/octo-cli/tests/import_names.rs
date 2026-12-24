@@ -1844,6 +1844,20 @@ fn a_named_root_comes_before_the_folder_of_the_file() {
     }
 }
 
+/// A plain folder in a package holds modules, whatever another named root has under its name.
+#[test]
+fn a_module_in_a_plain_folder_of_a_package_is_found() {
+    let files = [
+        ("r1/p/__init__.py", ""),
+        ("r1/p/m/g.py", "def run(x):\n    sink(x)\n"),
+        ("r2/p/m.py", ""),
+        ("app/main.py", "from p.m import g\ng.run(src())\n"),
+    ];
+    let rule = rule("python", taint("src()", "sink(...)", None));
+    let roots = ["--python-root", "r1", "--python-root", "r2"];
+    assert_eq!(places(&scan(&files, &rule, &roots)), ["r1/p/m/g.py:2"]);
+}
+
 /// Python looks for the first part of a name alone. A package with an `__init__.py` comes before
 /// folders without one, whatever the order of the named roots, and holds all the rest.
 #[test]
@@ -1901,16 +1915,16 @@ fn a_package_with_an_init_file_comes_before_a_plain_folder() {
             &roots,
             true,
         ),
-        // So a plain folder in the package leaves the module to the other folder.
+        // What the package has comes first, also a plain folder.
         (
             vec![
                 ("r1/p/__init__.py", ""),
                 ("r1/p/m/extra.py", ""),
-                ("r2/p/m.py", right),
+                ("r2/p/m.py", wrong),
             ],
             "p.m",
             &roots,
-            true,
+            false,
         ),
         // Roots that are not named are perhaps not used together.
         (
