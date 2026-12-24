@@ -168,7 +168,15 @@ pub(crate) struct RuleNames {
 
 /// The parts after the first; `None` for a hole.
 type RuleName = Vec<Option<Box<str>>>;
-type RulesByName = FxHashMap<RuleName, Vec<RuleId>>;
+type RulesByName = FxHashMap<RuleName, NameRules>;
+
+/// The rules that write one dotted name.
+#[derive(Clone, Debug, Default)]
+struct NameRules {
+    rules: Vec<RuleId>,
+    /// Those that report what a hole in the name stands for.
+    focused: Vec<RuleId>,
+}
 
 impl RuleNames {
     pub(crate) fn add(&mut self, rule: RuleId, compiled: &CompiledRule) {
@@ -185,15 +193,20 @@ impl RuleNames {
                 .collect(),
         };
         for formula in formulas {
-            let uses = self.add_formula(rule, formula).into_iter();
+            let uses = self.add_formula(rule, formula, &mut Vec::new()).into_iter();
             let twice = uses.filter(|(_, uses)| uses.count > 1);
             self.compare
                 .extend(twice.map(|((language, _), uses)| (language, rule, uses)));
         }
     }
 
-    /// Returns how often a match may use each metavariable.
-    fn add_formula(&mut self, rule: RuleId, formula: &CompiledFormula) -> HoleUses {
+    /// Returns how often a match may use each metavariable. `focus` are those that are reported.
+    fn add_formula<'a>(
+        &mut self,
+        rule: RuleId,
+        formula: &'a CompiledFormula,
+        focus: &mut Vec<&'a str>,
+    ) -> HoleUses {
         let mut uses = HoleUses::default();
         let mut add = |more: HoleUses| {
             for (hole, more) in more {
@@ -204,11 +217,13 @@ impl RuleNames {
         };
         match formula {
             CompiledFormula::Pattern { patterns } => {
-                patterns.iter().for_each(|p| add(self.add_pattern(rule, p)));
+                patterns
+                    .iter()
+                    .for_each(|p| add(self.add_pattern(rule, p, focus)));
             }
             CompiledFormula::Either { alternatives } => {
                 for alternative in alternatives {
-                    for (hole, more) in self.add_formula(rule, alternative) {
+                    for (hole, more) in self.add_formula(rule, alternative, focus) {
                         let most = uses.entry(hole).or_default();
                         most.count = more.count.max(most.count);
                         most.places.extend(more.places);
@@ -219,19 +234,22 @@ impl RuleNames {
                 positives,
                 insides,
                 nots,
-                ..
+                focus_metavariable,
             } => {
+                let outer = focus.len();
+                focus.extend(focus_metavariable.as_deref());
                 positives
                     .iter()
-                    .for_each(|f| add(self.add_formula(rule, f)));
+                    .for_each(|f| add(self.add_formula(rule, f, focus)));
                 let patterns = insides.iter().chain(nots).flatten();
-                patterns.for_each(|p| add(self.add_pattern(rule, p)));
+                patterns.for_each(|p| add(self.add_pattern(rule, p, focus)));
+                focus.truncate(outer);
             }
         }
         uses
     }
 
-    fn add_pattern(&mut self, rule: RuleId, pattern: &ParsedPattern) -> HoleUses {
+    fn add_pattern(&mut self, rule: RuleId, pattern: &ParsedPattern, focus: &[&str]) -> HoleUses {
         let mut uses = HoleUses::default();
         let ast = &pattern.ast;
         let hole = |id: AstNodeId| {
@@ -255,12 +273,17 @@ impl RuleNames {
             if matches!(first, AstNodeKind::Identifier | AstNodeKind::Hole { .. })
                 || is_ellipsis_literal(ast, parts[0])
             {
+                let mut holes = parts.iter().filter_map(|&part| hole(part));
+                let focused = holes.any(|(_, name)| focus.contains(&name.as_str()));
                 let mut parts = parts.into_iter().map(|part| name_part(ast, part));
                 let first = parts.next().flatten();
                 let names = self.names.entry((ast.language, first)).or_default();
                 let rules = names.entry(parts.collect()).or_default();
-                if rules.last() != Some(&rule) {
-                    rules.push(rule);
+                if rules.rules.last() != Some(&rule) {
+                    rules.rules.push(rule);
+                }
+                if focused && rules.focused.last() != Some(&rule) {
+                    rules.focused.push(rule);
                 }
             }
         }
@@ -275,7 +298,7 @@ impl RuleNames {
         }
         for change in &changes.names {
             let [alone, in_project] = [&change.alone, &change.in_project].map(|names| {
-                let split = |name: &FullName| -> (Vec<Box<str>>, FullNameKind) {
+                let split = |name: &FullName| -> Split {
                     let kind = (name.certain, name.or_own);
                     (name.text.split('.').map(Into::into).collect(), kind)
                 };
@@ -291,28 +314,36 @@ impl RuleNames {
                 let Some(names) = self.names.get(&(language, first.cloned())) else {
                     continue;
                 };
-                for (wanted, rules) in names {
+                for (wanted, NameRules { rules, focused }) in names {
                     if rules.iter().all(|rule| found.contains(rule)) {
                         continue;
                     }
-                    let matched = |names: &[(Vec<Box<str>>, FullNameKind)]| {
-                        // Those that may be the file's own are told from those that are sure.
-                        let mut matched = [0, 0];
-                        for (name, (certain, or_own)) in names {
-                            matched[usize::from(*or_own)] |= match first {
-                                Some(first) if *first == name[0] => {
-                                    matched_parts(wanted, &name[1..], *certain)
-                                }
-                                None if *certain => (1..name.len()).fold(0, |all, at| {
-                                    all | matched_parts(wanted, &name[at..], true)
-                                }),
-                                _ => 0,
-                            };
+                    let parts_of = |(name, (certain, _)): &Split| match first {
+                        Some(first) if *first == name[0] => {
+                            matched_parts(wanted, &name[1..], *certain)
                         }
-                        matched
+                        None if *certain => (1..name.len())
+                            .fold(0, |all, at| all | matched_parts(wanted, &name[at..], true)),
+                        _ => 0,
+                    };
+                    // Those that may be the file's own are told from those that are sure.
+                    let matched = |names: &[Split]| {
+                        names.iter().fold([0, 0], |mut all, name| {
+                            all[usize::from(name.1.1)] |= parts_of(name);
+                            all
+                        })
                     };
                     if matched(&alone) != matched(&in_project) {
                         found.extend(rules);
+                    } else if !focused.is_empty() {
+                        // Another name that matches as well gives another place to report.
+                        let matching = |names: &'_ [Split]| -> BTreeSet<Split> {
+                            let matching = names.iter().filter(|name| parts_of(name) != 0);
+                            matching.cloned().collect()
+                        };
+                        if matching(&alone) != matching(&in_project) {
+                            found.extend(focused);
+                        }
                     }
                 }
             }
@@ -477,6 +508,7 @@ impl HolePlace {
 
 /// [`FullName::certain`] and [`FullName::or_own`].
 type FullNameKind = (bool, bool);
+type Split = (Vec<Box<str>>, FullNameKind);
 
 /// How many parts of `rule` a name takes up, as a bit; none when they differ.
 fn matched_parts(rule: &RuleName, name: &[Box<str>], certain: bool) -> u64 {

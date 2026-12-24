@@ -1583,6 +1583,21 @@ fn a_rule_finds_the_same_whatever_other_rules_are_loaded() {
     assert!(!found.contains(&("\"r9\"".into(), "\"main.py\":7".into())));
 }
 
+/// The rule matches `m.f(1)` with `$X` as `m` already. In the project `$X` is `lib` as well, which
+/// is written nowhere, so the name it comes from is reported.
+#[test]
+fn a_focus_reports_every_module_a_name_comes_from() {
+    let body = json!({ "patterns": [pattern("$X.f(...)"), { "focus-metavariable": "$X" }] });
+    let files = [
+        ("m.py", "from lib import f\n"),
+        ("main.py", "import m\nm.f(1)\n"),
+    ];
+    let report = scan(&files, &rule("python", body), &[]);
+    let findings = report["findings"].as_array().unwrap().iter();
+    let ends: Vec<_> = findings.map(|found| found["end_col"].clone()).collect();
+    assert_eq!(ends, [2, 4], "{report:#}");
+}
+
 /// Without a taint rule nothing else looks at these files.
 #[test]
 fn watch_notices_a_new_or_removed_project_file() {
