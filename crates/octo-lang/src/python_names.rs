@@ -887,10 +887,12 @@ impl<'a> Resolver<'a> {
                 self.targets(Some(name), &mut names);
                 self.walk_all(rest);
                 let text = ast.node_text(name);
-                if rest
-                    .last()
-                    .is_some_and(|&value| ast.node_text(value) == text)
-                {
+                let is_default = |&value: &AstNodeId| {
+                    let before = &ast.text[..ast.node(value).span.start as usize];
+                    let before = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+                    ast.node_text(value) == text && before.ends_with('=')
+                };
+                if rest.last().is_some_and(is_default) {
                     let values = self.index.get(text).map(|&at| self.lookup(at));
                     names.push(Binding::Default(text, values.unwrap_or_default()));
                 }

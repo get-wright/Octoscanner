@@ -289,6 +289,15 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             &[],
         ),
         ("def g(f=f):\n    f(1)\nfrom a import f\n", &[]),
+        // A type says nothing about the value.
+        ("from a import f\ndef g(f: f):\n    f(1)\n", &[]),
+        ("from a import f\ndef g(*, f: f):\n    f(1)\n", &[]),
+        ("from a import f\ndef g(f: f = None):\n    f(1)\n", &[]),
+        ("from a import f\ndef g(f: f = f):\n    f(1)\n", &[3]),
+        (
+            "from a import f\ndef g(x: f, f: T = (f)):\n    f(1)\n",
+            &[3],
+        ),
         (
             "from a import f\ng = lambda f=f: f(1)\nfrom b import f\n",
             &[2],
