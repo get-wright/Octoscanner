@@ -632,7 +632,7 @@ int main() {
 === receiver-range-for-variable
 #include <vector>
 struct I {
-    void run(const std::string &s) { sink(s); } //~ report, gap #26 #38
+    void run(const std::string &s) { sink(s); } //~ report
 };
 int main() {
     std::vector<I> a(2);
@@ -864,4 +864,39 @@ int main() {
     S s;
     s.set(t);
     s.run();
+}
+
+=== receiver-range-for-of-each-type
+#include <vector>
+struct I {
+    std::string v;
+    void set(const std::string &s) { v = s; }
+    void run(const std::string &s) { sink(s); } //~ report
+};
+struct J {
+    void run(const std::string &s) { sink(s); }
+};
+int main() {
+    std::vector<I> a(2);
+    std::vector<J> b(2);
+    I c[2];
+    std::vector<I *> d = {&c[0]};
+    for (auto &x : a) x.set(src());
+    sink(a[0].v); //~ report
+    for (const I &x : a) const_cast<I &>(x).run("x");
+    for (auto &x : c) [&] { x.run(src()); }();
+    for (auto *x : d) x->run(src());
+    for (auto &x : b) x.run("x");
+}
+
+=== receiver-made-with-template-arguments
+template <class T> struct W {
+    std::string v;
+    W(const std::string &s) : v(s) {}
+    void run() { sink(v); } //~ report
+};
+int main() {
+    std::string s = src();
+    W<int> w(s);
+    w.run();
 }

@@ -1044,3 +1044,42 @@ rules:
         "expected cross-file constructor->implicit destructor finding at mod_impl.cpp:13: {hits:?}"
     );
 }
+
+/// C and C++ files are solved apart, so a call from one to the other is not followed. The tainted
+/// argument is reported as lost, if the rule has a sink in the language of the caller.
+#[test]
+fn a_call_between_a_c_and_a_cpp_file_is_reported_as_not_followed() {
+    let run = "void run(const char *s) { system(s); }\n";
+    let in_cpp = format!("extern \"C\" {{\n{run}}}\n");
+    let from_c = "void run(const char *s);\nvoid f(void) { run(getenv(\"A\")); system(\"x\"); }\n";
+    let from_cpp =
+        "extern \"C\" void run(const char *s);\nvoid f() { run(getenv(\"A\")); system(\"x\"); }\n";
+    for (label, caller, callee) in [
+        ("c-calls-cpp", ("a.c", from_c), ("b.cc", in_cpp.as_str())),
+        ("cpp-calls-c", ("a.cc", from_cpp), ("b.c", run)),
+        (
+            "cpp-calls-cpp",
+            ("a.cc", from_cpp),
+            ("b.cc", in_cpp.as_str()),
+        ),
+    ] {
+        let proj = TempProject::new(label);
+        let rules = write_cmd_taint_rule(&proj);
+        let both = fs::read_to_string(&rules).unwrap();
+        fs::write(&rules, both.replace("[cpp]", "[c, cpp]")).unwrap();
+        for (file, text) in [caller, callee] {
+            proj.write(&format!("src/{file}"), text);
+        }
+        let args = ["--report-lost-taint"];
+        let (_, json, _) = scan_json(&proj.path().join("src"), &rules, &args);
+        let call_start = caller.1.find("run(getenv").unwrap() as u64;
+        let is_reported = json["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["file"] == caller.0 && d["start_byte"] == call_start);
+        let is_followed = !finding_files_and_lines(&json).is_empty();
+        assert_eq!(is_followed, label == "cpp-calls-cpp", "{label}");
+        assert_eq!(is_reported, !is_followed, "{label}: {json}");
+    }
+}

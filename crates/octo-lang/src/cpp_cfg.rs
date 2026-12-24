@@ -13,7 +13,10 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use crate::c_lower::type_property_inputs;
-use crate::chain::{declared_name, names_in, subtree, unfollowed_index};
+use crate::chain::{
+    Pointees, declared_name, joined, names_in, not_followed, partly_written, scope_items, subtree,
+    unfollowed_index, written_through,
+};
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -482,9 +485,8 @@ fn lower_scope_items<'a>(
 ) {
     let saved_ns_len = ctx.using_namespaces.len();
     let saved_decl_len = ctx.using_decls.len();
-    let kids = ast.child_ids(container_id).to_vec();
 
-    for kid in kids {
+    for kid in scope_items(ast, container_id) {
         let node = ast.node(kid);
         match node.kind {
             AstNodeKind::Import => {
@@ -529,8 +531,6 @@ fn lower_scope_items<'a>(
                     ctx.is_template = true;
                     lower_scope_items(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
                     ctx.is_template = prev_tpl;
-                } else if is_linkage_spec(ast, kid) {
-                    lower_scope_items(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
                 }
             }
             AstNodeKind::Opaque(code) => {
@@ -922,6 +922,10 @@ struct CppSymbolResolver<'a> {
     aliases: FxHashMap<SymbolId, Lval>,
     /// The [`pointer_names`] of the last function they were asked for.
     pointers: Option<(AstNodeId, PointerNames<'a>)>,
+    pointees: Pointees,
+    /// The types of the variables of range-based loops. They only say which method a call means: as
+    /// types of arguments they would rule out functions that need a conversion.
+    element_types: FxHashMap<SymbolId, String>,
     next_sym: u32,
     next_callable: u32,
 }
@@ -934,6 +938,8 @@ impl<'a> CppSymbolResolver<'a> {
             scope_bindings: Vec::new(),
             aliases: FxHashMap::default(),
             pointers: None,
+            pointees: Pointees::default(),
+            element_types: FxHashMap::default(),
             next_sym: 0,
             next_callable: 0,
         }
@@ -974,6 +980,7 @@ impl<'a> CppSymbolResolver<'a> {
         });
         self.scope_bindings[scope.0 as usize].insert(name, sym);
         self.symbols.node_symbols.insert(ident_node, sym);
+        self.pointees.declare(self.ast, sym, ident_node);
         sym
     }
 
@@ -1001,7 +1008,10 @@ impl<'a> CppSymbolResolver<'a> {
         let ast = self.ast;
         let params = ast.child_ids(params).iter().copied();
         params
-            .filter(|&p| ast.node(p).kind == AstNodeKind::Parameter)
+            // `f(void)` has none.
+            .filter(|&p| {
+                ast.node(p).kind == AstNodeKind::Parameter && ast.node_text(p).trim() != "void"
+            })
             .map(|p| {
                 let sym = if let Some(ident) = extract_declarator_ident(ast, p, true) {
                     self.define_local(scope, ident)
@@ -1809,11 +1819,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                         thrown.origin,
                         false,
                         true,
-                        IlInstrKind::Opaque {
-                            code: IncompleteCode::UnsupportedLanguageConstruct,
-                            inputs: vec![thrown],
-                            dst: None,
-                        },
+                        not_followed(thrown),
                     );
                 }
                 if let Some(try_tgt) = self.try_stack.last() {
@@ -2284,6 +2290,12 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     } else if self.is_value_type(&element_type) != Some(true) {
                         self.parted.insert(sym, elem_lv.origin.range);
                     }
+                    let ty = if element_type.starts_with("auto") {
+                        self.element_type_of(right_id)
+                    } else {
+                        Some(element_type.clone())
+                    };
+                    self.resolver.element_types.extend(ty.map(|ty| (sym, ty)));
                     self.push_instr(
                         Some(loop_id),
                         self.ast.origin_span(loop_id),
@@ -2388,7 +2400,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             AstNodeKind::Assign => self.ast.child_ids(decl_node)[0],
             _ => decl_node,
         };
-        let var_type = full_decl_type(norm_type, self.ast, declarator);
+        let var_type = full_decl_type(&norm_owned, self.ast, declarator);
 
         let mut active_using_ns: Vec<String> = self.base_using_ns.to_vec();
         active_using_ns.extend(self.local_using_ns.iter().cloned());
@@ -2585,18 +2597,18 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         {
             self.lower_index(index);
         }
-        let stepped = stepped_pointer(self.ast, kids[0]);
-        if let Some(dst_lv) = self.lower_lval(stepped.unwrap_or(kids[0])) {
-            if self.ast.node(id).kind == AstNodeKind::AugAssign || stepped.is_some() {
-                let old = Rval::new(Some(kids[0]), dst_lv.origin, RvalKind::Var(dst_lv.clone()));
-                rhs_rv = Rval::new(
-                    Some(id),
-                    origin,
-                    RvalKind::Binary(Box::new(old), Box::new(rhs_rv)),
-                );
+        let ast = self.ast;
+        let pointee_of = |pointer| {
+            let pointer = self.lower_lval(pointer)?;
+            self.resolver.pointees.of(&pointer)
+        };
+        let part = partly_written(ast, kids[0], kids[1], pointee_of);
+        if let Some(dst_lv) = self.lower_lval(part.unwrap_or(kids[0])) {
+            if self.ast.node(id).kind == AstNodeKind::AugAssign || part.is_some() {
+                rhs_rv = joined(ast, id, &dst_lv, rhs_rv);
             }
             self.written_through
-                .extend(crate::chain::written_through(self.ast, kids[0], &dst_lv));
+                .extend(written_through(self.ast, kids[0], &dst_lv));
             self.push_instr(
                 Some(id),
                 origin,
@@ -2607,6 +2619,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             );
             return Rval::new(Some(id), origin, RvalKind::Var(dst_lv));
         }
+        self.push_instr_flags(None, origin, false, true, not_followed(rhs_rv.clone()));
         rhs_rv
     }
 
@@ -2795,10 +2808,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             AstNodeKind::Conditional => {
                 let kids = self.ast.child_ids(id).to_vec();
-                if kids.len() >= 3 {
-                    let _ = self.lower_expr(kids[0]);
-                    let a = self.lower_expr(kids[1]);
-                    let b = self.lower_expr(kids[2]);
+                // In `a ?: b`, the condition is the first value.
+                if let &[ref cond @ .., a, b] = &kids[..] {
+                    for &cond in cond {
+                        self.lower_expr(cond);
+                    }
+                    let a = self.lower_expr(a);
+                    let b = self.lower_expr(b);
                     return Rval::new(Some(id), origin, RvalKind::Binary(Box::new(a), Box::new(b)));
                 }
                 Rval::new(Some(id), origin, RvalKind::Literal)
@@ -2884,7 +2900,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let method_name =
                         strip_template_args(self.ast.node_text(method_node).trim()).to_string();
                     let recv_rv = self.lower_expr(obj_node);
-                    let rtype = self.infer_expr_type(obj_node);
+                    let rtype = self.infer_expr_type(obj_node).or_else(|| {
+                        let name = self.ast.node_text(obj_node).trim();
+                        let sym = self.resolver.lookup(self.cur_scope, name)?;
+                        self.resolver.element_types.get(&sym).cloned()
+                    });
                     (
                         CallTarget::Direct {
                             name: method_name,
@@ -3036,7 +3056,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 if op == "&" {
                     Some(format!("{inner_ty}*"))
                 } else if op == "*" {
-                    Some(strip_ptr(&inner_ty).to_string())
+                    Some(inner_ty.strip_suffix('*').unwrap_or(&inner_ty).to_string())
                 } else {
                     Some(inner_ty)
                 }
@@ -3051,6 +3071,19 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             _ => None,
         }
+    }
+
+    /// The type of what a loop over `range` goes through: `T` for an array of `T`, and for a
+    /// template with the single argument `T` that is not defined in the project.
+    fn element_type_of(&self, range: AstNodeId) -> Option<String> {
+        let ty = self.infer_expr_type(range)?;
+        if let Some(element) = ty.strip_suffix('*') {
+            return Some(element.to_string());
+        }
+        let (container, rest) = ty.split_once('<')?;
+        let element = rest.strip_suffix('>')?.trim();
+        let is_single = !element.contains(',') && !self.known_types.is_known_class(container);
+        is_single.then(|| element.to_string())
     }
 
     /// The object type built by calling `callee`: `S(..)` or `std::make_unique<S>(..)`.
@@ -3317,10 +3350,6 @@ pub(crate) fn is_template_decl(ast: &NormalizedAst, node_id: AstNodeId) -> bool 
             .is_some_and(|c| c.is_ascii_whitespace() || c == '<')
 }
 
-pub(crate) fn is_linkage_spec(ast: &NormalizedAst, node_id: AstNodeId) -> bool {
-    ast.node_text(node_id).trim_start().starts_with("extern")
-}
-
 /// The `T` of `static_cast<T>` when it builds a `T`, not a pointer or reference to one.
 fn static_cast_value_type(callee: &str) -> Option<&str> {
     let target = callee
@@ -3576,20 +3605,6 @@ fn writes_through(ast: &NormalizedAst, function: AstNodeId, name: &str) -> bool 
                 && base.is_some_and(|&base| ast.node_text(base).trim() == name)
         })
     })
-}
-
-/// The pointer `p` in the target `*p++`, which is only a part of what `p` points to.
-fn stepped_pointer(ast: &NormalizedAst, target: AstNodeId) -> Option<AstNodeId> {
-    let &[step] = ast.child_ids(target) else {
-        return None;
-    };
-    let is_step = ast.node(target).kind == AstNodeKind::UnaryOp
-        && ast.op_text(target).trim() == "*"
-        && ast.node(step).kind == AstNodeKind::AugAssign;
-    match ast.child_ids(step) {
-        &[pointer] if is_step => Some(pointer),
-        _ => None,
-    }
 }
 
 /// The function that `lambda` is in, or else the item.

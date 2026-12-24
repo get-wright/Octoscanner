@@ -6,6 +6,7 @@
 
 use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::is_fn_proto;
+use crate::cpp_index::is_builtin_type_word;
 use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
@@ -27,6 +28,139 @@ pub(crate) fn written_through(
         VarBase::Local(sym) if is_deref && dst.offsets.is_empty() => Some(sym),
         _ => None,
     }
+}
+
+/// What `*p = v` replaces, by how `p` is declared.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Pointee {
+    /// One character or element, as `p` is an array or points to characters. The others stay.
+    Element,
+    /// Everything that `p` points to.
+    Whole,
+}
+
+/// The variables whose declaration tells what they point to.
+#[derive(Default)]
+pub(crate) struct Pointees(FxHashMap<SymbolId, Pointee>);
+
+impl Pointees {
+    /// Adds the variable `sym`, which is declared at `name`.
+    pub(crate) fn declare(&mut self, ast: &NormalizedAst, sym: SymbolId, name: AstNodeId) {
+        let pointee = declared_pointee(ast, name);
+        self.0.extend(pointee.map(|pointee| (sym, pointee)));
+    }
+
+    /// What `place` points to, if it is such a variable.
+    pub(crate) fn of(&self, place: &Lval) -> Option<Pointee> {
+        match place.base {
+            VarBase::Local(sym) | VarBase::Global(sym) if place.offsets.is_empty() => {
+                self.0.get(&sym).copied()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What the variable that is declared at `name` points to, if its declaration tells.
+fn declared_pointee(ast: &NormalizedAst, name: AstNodeId) -> Option<Pointee> {
+    let mut levels = 0;
+    let mut at = name;
+    while let Some(around) = ast.node(at).parent {
+        let node = ast.node(around);
+        match node.detail {
+            AstNodeDetail::Container(ContainerKind::DeclArray) => return Some(Pointee::Element),
+            AstNodeDetail::Container(ContainerKind::DeclPointer) => {
+                levels += usize::from(ast.node_text(around).starts_with('*'));
+            }
+            AstNodeDetail::Container(ContainerKind::DeclParen) => {}
+            _ if node.kind == AstNodeKind::Assign => {}
+            _ if matches!(node.kind, AstNodeKind::Declaration | AstNodeKind::Parameter) => {
+                let mut kids = ast.child_ids(around).iter();
+                let ty = kids.find(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)?;
+                if ast.node(*ty).kind != AstNodeKind::Identifier {
+                    return None;
+                }
+                let mut words = ast.node_text(*ty).split_whitespace();
+                return match levels {
+                    0 => None,
+                    1 if words.any(is_character_type) => Some(Pointee::Element),
+                    1 if !words.all(is_builtin_type_word) => None,
+                    _ => Some(Pointee::Whole),
+                };
+            }
+            _ => return None,
+        }
+        at = around;
+    }
+    None
+}
+
+/// Whether `word` names a type that is as large as one character.
+fn is_character_type(word: &str) -> bool {
+    matches!(
+        word,
+        "char" | "wchar_t" | "char8_t" | "char16_t" | "char32_t" | "uint8_t" | "int8_t"
+    )
+}
+
+/// The pointer `p` that is assigned through in `*p = value`, `*p++ = value` or
+/// `*(p + n) = value`, when this leaves the rest of what `p` points to as it is. `pointee_of` says
+/// what the declaration of a variable tells.
+pub(crate) fn partly_written(
+    ast: &NormalizedAst,
+    target: AstNodeId,
+    value: AstNodeId,
+    mut pointee_of: impl FnMut(AstNodeId) -> Option<Pointee>,
+) -> Option<AstNodeId> {
+    let is_deref =
+        ast.node(target).kind == AstNodeKind::UnaryOp && ast.op_text(target).trim() == "*";
+    let place = without_casts(ast, *ast.child_ids(target).first().filter(|_| is_deref)?);
+    let mut pointer = place;
+    loop {
+        pointer = match (ast.node(pointer).kind, ast.child_ids(pointer)) {
+            (AstNodeKind::AugAssign, &[moved, ..]) => moved,
+            // `n + p` is `p + n`.
+            (AstNodeKind::BinaryOp, &[n, p])
+                if pointee_of(p).is_some() && pointee_of(n).is_none() =>
+            {
+                p
+            }
+            (AstNodeKind::BinaryOp, &[p, _]) => p,
+            _ => break,
+        };
+        pointer = without_casts(ast, pointer);
+    }
+    let is_part = pointer != place
+        || match pointee_of(place) {
+            Some(pointee) => pointee == Pointee::Element,
+            None => is_character_literal(ast, without_casts(ast, value)),
+        };
+    is_part.then_some(pointer)
+}
+
+/// What `place` holds after `value` was added to it by the assignment `id`.
+pub(crate) fn joined(ast: &NormalizedAst, id: AstNodeId, place: &Lval, value: Rval) -> Rval {
+    let target = ast.child_ids(id).first().copied();
+    let old = Rval::new(target, place.origin, RvalKind::Var(place.clone()));
+    let both = RvalKind::Binary(Box::new(old), Box::new(value));
+    Rval::new(Some(id), ast.origin_span(id), both)
+}
+
+fn without_casts(ast: &NormalizedAst, mut id: AstNodeId) -> AstNodeId {
+    while ast.node(id).kind == AstNodeKind::Cast
+        && let Some(&value) = ast.child_ids(id).last()
+    {
+        id = value;
+    }
+    id
+}
+
+fn is_character_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let text = ast.node_text(id);
+    ast.node(id).kind == AstNodeKind::Literal
+        && text
+            .trim_start_matches(['L', 'u', 'U', '8'])
+            .starts_with('\'')
 }
 
 /// Fills [`FunctionCfg::param_spans`], [`FunctionCfg::nesting`], [`FunctionCfg::unfollowed`],
@@ -172,6 +306,25 @@ fn whole_args(
     whole
 }
 
+/// What is declared in `scope`, with what is in an `extern "C"`, as this opens no scope.
+pub(crate) fn scope_items(ast: &NormalizedAst, scope: AstNodeId) -> Vec<AstNodeId> {
+    let mut items = Vec::new();
+    for &item in ast.child_ids(scope) {
+        let node = ast.node(item);
+        let is_linkage = node.detail == AstNodeDetail::Container(ContainerKind::Other)
+            && ast.node_text(item).starts_with("extern");
+        if !is_linkage {
+            items.push(item);
+            continue;
+        }
+        // `extern "C" { ... }`, or one declaration without the braces.
+        let block = ast.child_ids(item).last().copied();
+        let block = block.filter(|&block| ast.node_text(block).starts_with('{'));
+        items.extend(scope_items(ast, block.unwrap_or(item)));
+    }
+    items
+}
+
 /// `id` and everything below it.
 pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     let mut found = vec![id];
@@ -201,11 +354,16 @@ pub(crate) fn names_in(
 /// followed](octo_core::Nesting::returns_unfollowed) needs it.
 pub(crate) fn unfollowed_index(returns_unfollowed: bool, index: Rval) -> Option<IlInstrKind> {
     let is_known = matches!(index.kind, RvalKind::Literal);
-    (returns_unfollowed && !is_known).then(|| IlInstrKind::Opaque {
+    (returns_unfollowed && !is_known).then(|| not_followed(index))
+}
+
+/// An instruction that says that `value` goes somewhere where it is not followed.
+pub(crate) fn not_followed(value: Rval) -> IlInstrKind {
+    IlInstrKind::Opaque {
         code: IncompleteCode::UnsupportedLanguageConstruct,
-        inputs: vec![index],
+        inputs: vec![value],
         dst: None,
-    })
+    }
 }
 
 /// The variable that `p` or the declarator `*p` names. An array is not returned, as it is never

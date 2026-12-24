@@ -357,3 +357,71 @@ int main() {
     }
     sink(v[0]);
 }
+
+=== condition-hides-variable
+int main() {
+    char *p = src();
+    if (const char *p = "x") {
+        sink(p);
+    }
+    if (int n = 0) {
+        return n;
+    } else if (char *q = src()) {
+        sink(q); //~ report
+        sink(n);
+    }
+    sink(p); //~ report
+}
+
+=== condition-declares-after-initializer
+const char *id(const char *p) { return p; }
+int main() {
+    if (const char *q = src(); const char *p = id(q)) {
+        sink(p); //~ report
+    }
+    if (const char *q = "a"; const char *p = id(q)) {
+        sink(p);
+    }
+    switch (int n = nsrc()) {
+    default:
+        sink(n); //~ report
+    }
+}
+
+=== for-condition-declares
+int k;
+const char *nx() { return k++ ? 0 : src(); }
+int main() {
+    for (; const char *p = nx();) {
+        sink(p); //~ report, gap no-issue: a variable declared in the condition of a `for`
+    }
+}
+
+=== conditional-without-middle
+int main() {
+    const char *z = 0;
+    sink(src() ?: "x"); //~ report
+    sink(z ?: src()); //~ report
+    sink(z ?: "a");
+}
+
+=== range-for-over-array
+int main() {
+    const char *a[] = {src(), src()}, *b[] = {"a", "b"};
+    for (const char *s : a) sink(s); //~ report
+    for (auto *s : b) sink(s);
+    char *c[2] = {0, 0}, *d[2] = {0, 0};
+    for (char *&s : c) s = src();
+    for (char *s : d) s = src();
+    sink(c[0]); //~ report
+    sink(d[0]);
+}
+
+=== range-for-ends-with-the-loop
+#include <vector>
+int main() {
+    const char *s = "x";
+    std::vector<char *> v = {src()};
+    for (char *s : v) sink(s); //~ report
+    sink(s);
+}

@@ -180,7 +180,7 @@ static void cp(char *d, const char *s) {
 int main() {
     char b[64];
     cp(b, src());
-    sink(b); //~ report, gap #26
+    sink(b); //~ report
 }
 
 === copy-function-post-increment
@@ -188,7 +188,7 @@ static void cp(char *d, const char *s) { while (*s) *d++ = *s++; }
 int main() {
     char b[64] = {0};
     cp(b, src());
-    sink(b); //~ report, gap no-issue: a pointer parameter that is written and then moved
+    sink(b); //~ report
 }
 
 === first-character-overwritten
@@ -196,7 +196,7 @@ int main() {
     char b[64];
     strcpy(b, src());
     *b = 'T';
-    sink(b); //~ report, gap #26
+    sink(b); //~ report
 }
 
 === last-character-overwritten
@@ -218,7 +218,7 @@ int main() {
     while (*p) p++;
     *p = 0;
     sink(s); //~ report
-    sink(p - 5); //~ report, gap #26
+    sink(p - 5); //~ report
 }
 
 === terminated-inside-function
@@ -265,4 +265,105 @@ int main() {
     char *b;
     asprintf(&b, "%s", src());
     sink(b); //~ report, gap #18
+}
+
+=== character-overwritten-in-middle-of-line
+int main() {
+    char b[64] = "k=";
+    strcpy(b + 2, src());
+    char *v = strchr(b, '=');
+    *v = 0;
+    v++;
+    sink(v); //~ report
+    char *w = b + 1;
+    *w++ = 0;
+    sink(w); //~ report
+}
+
+=== character-written-through-cast
+int main() {
+    char b[64] = "xx";
+    strcpy(b + 2, src());
+    *(short *)b = 0x4141;
+    sink(b); //~ report
+    unsigned char *u = (unsigned char *)src();
+    *u = 'T';
+    sink((char *)u); //~ report
+}
+
+=== global-buffer-overwritten-at-start
+char g[64], h[64];
+int main() {
+    strcpy(g, src());
+    *g = 'T';
+    sink(g); //~ report
+    *h = 'T';
+    sink(h);
+}
+
+=== single-value-overwritten-is-clean
+int main() {
+    int *n = malloc(sizeof *n);
+    *n = nsrc();
+    sink(*n); //~ report
+    *n = 'x';
+    sink(*n);
+    char **p = malloc(sizeof *p);
+    *p = src();
+    sink(*p); //~ report
+    *p = "x";
+    sink(*p);
+    char c = src()[0], *q = &c;
+    *q = 'x';
+    sink(c);
+}
+
+=== first-string-of-array-overwritten
+int main() {
+    char *a[2] = {"a", src()};
+    *a = "x";
+    sink(a[1]); //~ report
+}
+
+=== written-with-pointer-arithmetic
+int main() {
+    char *s = src(), b[64] = "", c[64] = "", d[64] = "x";
+    for (int i = 0; i < 6; i++) {
+        *(b + i) = s[i];
+        *(i + c) = s[i];
+    }
+    *(d + 1) = 'x';
+    sink(b); //~ report
+    sink(c); //~ report
+    sink(d);
+}
+
+=== changed-in-place-through-moving-pointer
+int main() {
+    char *s = src(), *d = calloc(9, 1);
+    for (int i = 0; i < 6; i++) *d++ |= s[i];
+    sink(d - 6); //~ report
+}
+
+=== written-through-moving-field
+struct B { char *cur; };
+static void put(struct B *b, char c) { *b->cur++ = c; }
+int main() {
+    char m[64] = {0};
+    struct B b = {m};
+    char *s = src();
+    for (int i = 0; i < 6; i++) put(&b, s[i]);
+    sink(b.cur - 6); //~ report
+}
+
+=== emptied-string
+int main() {
+    char b[64] = "=";
+    strcpy(b + 1, src());
+    b[0] = 0;
+    sink(b); //~ clean, gap no-issue: a string emptied by its first character
+    char *v = b;
+    v[0] = 0;
+    v++;
+    sink(v); //~ report
 }

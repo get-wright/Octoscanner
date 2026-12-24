@@ -59,7 +59,7 @@ int main(int argc,char**v) {
 === conditional-without-middle
 int main() {
     char *p = src() ?: "x";
-    sink(p); //~ report, gap #26
+    sink(p); //~ report
 }
 
 === assignment-in-if
@@ -289,4 +289,16 @@ int main() {
 void logit(const char *fmt, ...) { sink(fmt); } //~ report
 int main() {
     logit(src(), 1);
+}
+
+=== conditional-without-middle-nested
+static char *f(char *p) {
+    sink(p); //~ report
+    return p;
+}
+int main(int argc, char **v) {
+    char *z = argc > 5 ? "q" : 0;
+    char *p = z ?: (argc > 9 ? "x" : f(src()));
+    sink(p); //~ report
+    sink(z ?: "a");
 }

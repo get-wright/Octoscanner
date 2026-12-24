@@ -7,6 +7,7 @@
 //! direct/struct-field function-pointer bindings.
 
 use crate::c_lower::type_property_inputs;
+use crate::chain::{Pointees, joined, not_followed, partly_written, scope_items, written_through};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
@@ -22,7 +23,7 @@ use std::collections::BTreeMap;
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let mut resolver = CSymbolResolver::new(ast);
     let mod_scope = resolver.push_scope(None, true, None);
-    let root_children = ast.child_ids(ast.root).to_vec();
+    let root_children = scope_items(ast, ast.root);
 
     // Collect top-level global variable declarations (and file-scope function-pointer initializers).
     let mut global_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>> = FxHashMap::default();
@@ -348,6 +349,7 @@ struct CSymbolResolver<'a> {
     symbols: FileSymbols,
     frames: Vec<CScopeFrame>,
     module_scope: ScopeId,
+    pointees: Pointees,
 }
 
 impl<'a> CSymbolResolver<'a> {
@@ -357,6 +359,7 @@ impl<'a> CSymbolResolver<'a> {
             symbols: FileSymbols::default(),
             frames: Vec::new(),
             module_scope: ScopeId(0),
+            pointees: Pointees::default(),
         }
     }
 
@@ -399,6 +402,7 @@ impl<'a> CSymbolResolver<'a> {
         });
         frame.locals.insert(name, id);
         self.symbols.node_symbols.insert(ident_node, id);
+        self.pointees.declare(self.ast, id, ident_node);
         id
     }
 
@@ -718,15 +722,10 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 let kids = self.ast.child_ids(id).to_vec();
                 if kids.len() == 2 {
                     let rhs = self.lower_expr(kids[1]);
-                    if let Some(dst) = self.lower_lval(kids[0]) {
+                    if let Some((dst, _)) = self.lower_target(kids[0], kids[1]) {
                         self.written_through
-                            .extend(crate::chain::written_through(self.ast, kids[0], &dst));
-                        let cur = Rval::new(Some(kids[0]), dst.origin, RvalKind::Var(dst.clone()));
-                        let combined = Rval::new(
-                            Some(id),
-                            origin,
-                            RvalKind::Binary(Box::new(cur), Box::new(rhs)),
-                        );
+                            .extend(written_through(self.ast, kids[0], &dst));
+                        let combined = joined(self.ast, id, &dst, rhs);
                         self.push_instr(
                             Some(id),
                             origin,
@@ -890,11 +889,14 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
         let origin = self.node_origin(id);
         let rhs_node = kids[1];
-        let rhs_val = self.lower_expr(rhs_node);
-        if let Some(dst) = self.lower_lval(kids[0]) {
+        let mut rhs_val = self.lower_expr(rhs_node);
+        if let Some((dst, is_part)) = self.lower_target(kids[0], rhs_node) {
             self.written_through
-                .extend(crate::chain::written_through(self.ast, kids[0], &dst));
+                .extend(written_through(self.ast, kids[0], &dst));
             self.track_assignment_side_effects(&dst, rhs_node);
+            if is_part {
+                rhs_val = joined(self.ast, id, &dst, rhs_val);
+            }
             let dst_ret = if need_val { Some(dst.clone()) } else { None };
             self.push_instr(
                 Some(id),
@@ -908,7 +910,35 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             );
             return dst_ret.map(|d| Rval::new(Some(id), origin, RvalKind::Var(d)));
         }
+        let lost = not_followed(rhs_val.clone());
+        self.push_instr(None, origin, false, true, lost);
         Some(rhs_val)
+    }
+
+    /// The place that an assignment of `value` to `target` writes to, and whether what was there
+    /// stays, because only a part of it is written.
+    fn lower_target(&mut self, target: AstNodeId, value: AstNodeId) -> Option<(Lval, bool)> {
+        let ast = self.ast;
+        let pointee_of = |pointer| {
+            let pointer = self.lower_lval(pointer)?;
+            self.resolver.pointees.of(&pointer)
+        };
+        let Some(pointer) = partly_written(ast, target, value, pointee_of) else {
+            return Some((self.lower_lval(target)?, false));
+        };
+        let pointer = self.lower_lval(pointer)?;
+        let base = pointer.base;
+        let place = self.pointed_to(pointer);
+        let is_part = place.base == base;
+        Some((place, is_part))
+    }
+
+    /// What `*pointer` is: `x` if `pointer` was bound to it by `p = &x`.
+    fn pointed_to(&self, pointer: Lval) -> Lval {
+        match self.addr_of.get(&pointer.base) {
+            Some(target) if pointer.offsets.is_empty() => target.clone(),
+            _ => pointer,
+        }
     }
 
     /// Tracks local direct/struct-field function-pointer bindings and `&x` address-of aliases.
@@ -1287,14 +1317,16 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             }
             AstNodeKind::UnaryOp if self.ast.op_text(id) == "*" => {
                 let &inner = self.ast.child_ids(id).first()?;
-                let ptr_lval = self.lower_lval(inner)?;
-                // If `p` was locally bound via `p = &x`, resolve `*p` directly to `x`!
-                if ptr_lval.offsets.is_empty()
-                    && let Some(target) = self.addr_of.get(&ptr_lval.base)
-                {
-                    return Some(target.clone());
+                let pointer = self.lower_lval(inner)?;
+                // `*&p` is `p` itself.
+                if self.ast.op_text(inner) == "&" {
+                    return Some(pointer);
                 }
-                Some(ptr_lval)
+                Some(self.pointed_to(pointer))
+            }
+            AstNodeKind::UnaryOp if self.ast.op_text(id) == "&" => {
+                let &inner = self.ast.child_ids(id).first()?;
+                self.lower_lval(inner)
             }
             AstNodeKind::Cast => {
                 let &val = self.ast.child_ids(id).last()?;
@@ -1395,10 +1427,13 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             }
             AstNodeKind::Conditional => {
                 let kids = self.ast.child_ids(id).to_vec();
-                if kids.len() == 3 {
-                    let _ = self.lower_expr(kids[0]);
-                    let t = self.lower_expr(kids[1]);
-                    let f = self.lower_expr(kids[2]);
+                // In `a ?: b`, the condition is the first value.
+                if let &[ref cond @ .., t, f] = &kids[..] {
+                    for &cond in cond {
+                        self.lower_expr(cond);
+                    }
+                    let t = self.lower_expr(t);
+                    let f = self.lower_expr(f);
                     return Rval::new(Some(id), origin, RvalKind::Binary(Box::new(t), Box::new(f)));
                 }
                 Rval::new(Some(id), origin, RvalKind::Literal)
@@ -1410,15 +1445,10 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 let kids = self.ast.child_ids(id).to_vec();
                 if kids.len() == 2 {
                     let rhs = self.lower_expr(kids[1]);
-                    if let Some(dst) = self.lower_lval(kids[0]) {
+                    if let Some((dst, _)) = self.lower_target(kids[0], kids[1]) {
                         self.written_through
-                            .extend(crate::chain::written_through(self.ast, kids[0], &dst));
-                        let cur = Rval::new(Some(kids[0]), dst.origin, RvalKind::Var(dst.clone()));
-                        let combined = Rval::new(
-                            Some(id),
-                            origin,
-                            RvalKind::Binary(Box::new(cur), Box::new(rhs)),
-                        );
+                            .extend(written_through(self.ast, kids[0], &dst));
+                        let combined = joined(self.ast, id, &dst, rhs);
                         self.push_instr(
                             Some(id),
                             origin,

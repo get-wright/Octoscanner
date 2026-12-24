@@ -129,7 +129,7 @@ struct S { char *a; char *b; };
 int main() {
     struct S s;
     (&s)->a = src();
-    sink(s.a); //~ report, gap #26
+    sink(s.a); //~ report
 }
 
 === address-of-then-arrow-read
@@ -139,7 +139,7 @@ int main() {
     s.a = src();
     s.b = "x";
     sink((&s)->a); //~ report
-    sink((&s)->b); //~ clean, gap #26
+    sink((&s)->b);
 }
 
 === union-other-member
@@ -277,4 +277,26 @@ int main() {
     t.a = src();
     sink(s.a);
     sink(t.a); //~ report
+}
+
+=== address-of-element-then-arrow
+struct S { char *a; char *b; };
+int main() {
+    struct S s[2] = {{0}};
+    (&s[1])->a = src();
+    sink(s[1].a); //~ report
+    sink(s[1].b);
+    (s + 1)->b = src();
+    sink(s[1].b); //~ report, gap no-issue: a field of an element found by pointer arithmetic
+}
+
+=== address-of-then-arrow-overwritten-is-clean
+struct S { char *a; };
+int main() {
+    struct S s;
+    s.a = src();
+    (&s)->a = "x";
+    sink(s.a);
+    *&s.a = src();
+    sink(s.a); //~ report
 }
