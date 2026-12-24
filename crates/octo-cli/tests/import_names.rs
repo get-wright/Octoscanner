@@ -2068,6 +2068,19 @@ fn a_python_call_and_a_rule_agree_on_what_a_name_means() {
             ),
             ("import m as n\nreg(lambda: sink(n.g()))\n", &[2]),
             ("from m import *\nreg(lambda: sink(g()))\n", &[2]),
+            // The operand may not run.
+            (
+                "from m import g\ndef f(c):\n    from m import g as h\n    c or (h := k)\n    sink(h())\n",
+                &[5],
+            ),
+            (
+                "def f(c):\n    from m import g\n    1 if c else (g := k)\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f(c):\n    from m import g\n    (g := k) if c else (g := k)\n    sink(g())\n",
+                &[],
+            ),
             // What an outer function imports, its inner functions see.
             (
                 "def f():\n    from m import g\n    reg(lambda: sink(g()))\n",

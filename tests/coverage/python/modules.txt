@@ -709,3 +709,35 @@ def main():
     sink(text)
 --- m.py
 text = "ok"
+
+=== import-replaced-in-operand-that-may-not-run
+--- a.py
+def quiet(x):
+    return "ok"
+def by_or(flag):
+    from m import show
+    flag or (show := quiet)
+    show(src())
+def by_else(flag):
+    from m import show
+    "a" if flag else (show := quiet)
+    show(src())
+def always(flag):
+    from m import other
+    other("ok")
+    (other := quiet) or flag
+    "a" if (other := quiet) else "b"
+    (other := quiet) if flag else (other := quiet)
+    other(src())
+def main():
+    by_or(True)
+    by_else(True)
+    by_or(False)
+    by_else(False)
+    always(True)
+    always(False)
+--- m.py
+def show(x):
+    sink(x) #~ report
+def other(x):
+    sink(x)

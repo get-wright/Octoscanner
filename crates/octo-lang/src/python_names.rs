@@ -730,6 +730,20 @@ impl<'a> Resolver<'a> {
                 self.walk_comprehension(id, children);
             }
             AstNodeKind::If => self.walk_if(children),
+            AstNodeKind::BoolOp if let [first, rest @ ..] = children => {
+                self.walk(*first);
+                let before = self.scope().now.clone();
+                self.walk_all(rest);
+                self.join(&before);
+            }
+            AstNodeKind::Conditional if let &[then, condition, other] = children => {
+                self.walk(condition);
+                let before = self.scope().now.clone();
+                self.walk(then);
+                let after = std::mem::replace(&mut self.scope().now, before);
+                self.walk(other);
+                self.join(&after);
+            }
             AstNodeKind::Loop => self.walk_loop(id, children),
             AstNodeKind::Try => self.walk_try(children),
             _ if self.is_type_alias(id) => {
