@@ -105,7 +105,8 @@ A search for `html.escape(...)` reports `escape(x)`, because it may be that. But
 
 - a sanitizer matches only through names that cannot be the project's own;
 - a `pattern-not` excludes a match only through such names, unless the match itself rests on a possible name;
-- a `pattern-not` inside a sanitizer excludes already if the name is possible, since that too makes the sanitizer match less.
+- a `pattern-not` inside a sanitizer excludes already if the name is possible, since that too makes the sanitizer match less;
+- two names under one metavariable, as in `clean($X, $X)`, are surely the same only if both are surely imports, and of the same names. If they only may be the same, the match counts as resting on a possible name.
 
 Two alternative imports are both sure in this sense: the name is one library function or the other. In C++, a name after `using namespace std;` that nothing in the text declares is only possible, because a header that was not found may declare it.
 
