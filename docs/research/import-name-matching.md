@@ -40,7 +40,7 @@ After a file is parsed, one pass follows its imports and writes the table: *this
 - `run = None` after the import ends its meaning.
 - An import in one branch of an `if` or a `try` leaves a name that *may* be the import, and that is enough for a match. The usual `try: from a import f` / `except ImportError: from b import f` therefore matches rules for both.
 - If the other branch gives the name a value of the project's own, the table says so. See [Sure and possible names](#sure-and-possible-names).
-- `from m import *` replaces what the name was before if `m` is a module of the project that has the name. Of two such imports the later one wins.
+- `from m import *` replaces what the name was before if `m` is a module of the project that has the name. Of two such imports the later one wins, if every way to the name runs it. If it is in a branch, the earlier one counts as well.
 - The body of a function runs later than the code around it. It sees a name of the module as the module leaves it in the end, and every value that the functions around it ever give the name.
 - `def f(x, run=run)` makes a global name a local one. There `run` may be the import, or what the caller passes.
 - Class bodies, comprehensions, `lambda`, `global`, `nonlocal`, `:=`, `del`, `except ... as` and `match` have the scopes Python gives them.
@@ -65,7 +65,7 @@ Some names cannot be understood from one file:
 3. the nearest project around the file: a folder with a `pyproject.toml` or `setup.py`, its `src`, or the scanned folder;
 4. a project elsewhere, if only one has such a module.
 
-If none of these settles it, the module is unknown and the name keeps the meaning that the import statement writes. So a `tools/json.py` does not change what `import json` means in another folder. The call graph of the taint analysis uses the same lookup, and the table tells it when a variable hides an import: after `from m import g`, a call of the parameter `g` does not run `m.g`. For C++ it takes the full name behind a namespace alias from the table. As a last step it also follows a call into a folder that no project declares, if that folder alone has the module. In Go, the `go.mod` around the importing file comes first, with its own `replace` lines. C and C++ headers that were not found were already treated this way: every file that may be meant counts.
+If none of these settles it, the module is unknown and the name keeps the meaning that the import statement writes. So a `tools/json.py` does not change what `import json` means in another folder. The call graph of the taint analysis uses the same lookup, and the table tells it when a variable hides an import: after `from m import g`, a call of the parameter `g` does not run `m.g`. For C++ it takes the full names from the table: a function that a `using` or a namespace alias brings goes by all of them, and the arguments of the call choose among the functions with these names, as for any overload. As a last step it also follows a call into a folder that no project declares, if that folder alone has the module. In Go, the `go.mod` around the importing file comes first, with its own `replace` lines. C and C++ headers that were not found were already treated this way: every file that may be meant counts.
 
 **Only the rules that care run again.** While matching a file, the scanner also notes what the file imports and passes on: names only, no positions. When all files are done it follows these notes through the project. In some files a name then turns out to mean something else than was assumed. There, the rules with a dotted name that matches a name which came or went are run again. All other rules find the same with either meaning, with one exception, given under [What is still missed](#what-is-still-missed).
 
@@ -106,7 +106,7 @@ A search for `html.escape(...)` reports `escape(x)`, because it may be that. But
 - a sanitizer matches only through names that cannot be the project's own;
 - a `pattern-not` excludes a match only through such names, unless the match itself rests on the same possible names;
 - a `pattern-not` inside a sanitizer excludes already if the name is possible, since that too makes the sanitizer match less;
-- two names under one metavariable, as in `clean($X, $X)`, are surely the same only if both are surely imports, and of the same names. If they only may be the same, the match counts as resting on a possible name.
+- two names under one metavariable, as in `clean($X, $X)`, are surely the same only if both are surely imports, and come from the same place, whichever modules or namespaces pass them on. If they only may be the same, the match counts as resting on these two names, also where they are part of something larger, as in `clean(k(a), k(b))`.
 
 Two alternative imports are both sure in this sense: the name is one library function or the other. In C++, a name after `using namespace std;` that nothing in the text declares is only possible, because a header that was not found may declare it.
 
@@ -141,21 +141,22 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 
 ## Limits
 
-A name is followed through at most 32 steps from module to module, and one name keeps at most 62 different imports in a file, where every `import *` counts. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
+A name is followed through at most 32 steps from module to module, and one name keeps at most 62 different imports in a file. A file has at most 64 `import *`. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
 
 ## What is still missed
 
 - **A module of the project that is named like a library.** In a project with its own `html.py`, `from html import escape` is `html.escape`, and a rule for the library matches it. A rule may just as well name functions of the project, so the scanner cannot know which is meant.
-- **`global f; f = 1; f(1)`** in one function: `f` may still be the import there, although it no longer is.
+- **`global` and `nonlocal` between functions.** A function that alone assigns such a name knows what it made of it: after `global f; f = 1`, `f` is no longer the import there. In the functions inside it, and wherever several functions assign the name, it may still be. A class that says `global f` counts as such a function, although its body runs in place.
 - **Two names that only the project shows to be the same.** After `from .m import f` and `from pkg.m import f as g`, a rule that uses one metavariable for both, as in `$F(1)` followed by `$F(2)`, takes `f` and `g` for different functions, as it did before names were followed. The rule writes no name that the project changes, so it is not run again. If it does write one, as in `$X.f(...)`, all its metavariables are compared with what the project knows.
 - **A renamed import under a metavariable**: `from a import $X` binds the name `f` in `from a import f as z`, and a later `$X(...)` then finds `f(1)` and not `z(1)`.
 - **A metavariable for a module with dots, or for a relative one**, compared with its use: after `import a.b`, the rule `import $X` followed by `$X.f(...)` does not find `a.b.f(1)`, and after `from .m import f`, `from $M import f` followed by `$M.f(...)` does not find `f(1)`. The usual `from a.b import f` is found.
-- **Several `import *` in different branches**: the last one that has the name is taken.
+- **`import *` after branches.** After an `if` that names `f` in one branch and has an `import *` that brings `f` in the other, a further `import *` that does not bring it hides the first `f`. After two branches with an `import *` each, one before them is still taken for possible if only one of the two brings the name, or if another one that may not run is near. For calls in taint analysis, an `import *` that may not run only counts if no other brings the function.
 - **Go names after `import . "os"`**, where `Exit` is `os.Exit`. A sanitizer or a `pattern-not` written `os.Exit(...)` does not take effect there either. The references miss them as well. Telling them needs every name that the package and the file's own package declare. Of 6,628 files in the packages of a Go module cache, tests left out, 5 have such an import.
 - **A Go package with a file that says `package documentation`**, which the Go tools ignore, may be given that name. **Go packages in a `vendor` folder** are not scanned, so their names are guessed from the path.
 - **A rule with `...` inside a dotted name**, `a.b. ... .g(...)`, does not see that `c` is `a.b.c`.
 - **Values that hold a function**: `h = subprocess.run; h(x)`. The references miss this as well.
 - **C++ types that rename a type**: `using S = std::string;` and `typedef`. The references miss these as well.
+- **C++ overloads added later.** `using a::f` brings the functions declared before it. Those that `a` declares after it are taken for possible as well.
 - **C++ headers.** A `using` or a declaration inside a header is seen in the view that taint rules use, where headers are filled in, and not by search rules, which read the file as it is written.
 - **C++ template arguments**: `std::vector<std::string>` in a rule does not match `vector<string>`. The name `vector` is resolved, but the text between the brackets is compared as written.
 - **Names used inside the module that defines them.** In `pkg/m.py`, a call `f()` to its own function is not `pkg.m.f`.
