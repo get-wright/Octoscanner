@@ -13,6 +13,7 @@
 use crate::IncludeFacts;
 use crate::LoweredFile;
 use crate::ParseLimits;
+use crate::c_context::hide_class_macros;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
 use crate::parser_pool::with_parser;
 use octo_core::{
@@ -82,7 +83,11 @@ fn parse_and_lower_buffer(
 ) -> LoweredFile {
     let mut cancelled = false;
     let mut timed_out = false;
-    let bytes = text.as_bytes();
+    let hidden = hide_class_macros(&text);
+    let (bytes, hidden) = match &hidden {
+        Some((bytes, spans)) => (&bytes[..], &spans[..]),
+        None => (text.as_bytes(), &[][..]),
+    };
     let deadline = limits.deadline;
     let cancel = limits.cancel;
 
@@ -108,7 +113,19 @@ fn parse_and_lower_buffer(
     });
 
     match parse_res {
-        Ok(tree) => lower_tree(language, file_id, text, tree.root_node(), span_map, limits),
+        Ok(tree) => {
+            let root = tree.root_node();
+            let mut lowered = lower_tree(language, file_id, text, root, span_map, limits);
+            // In the expanded text, these are macros that nothing defines.
+            if let Some(span_map) = &lowered.ast.span_map {
+                lowered.incomplete.extend(hidden.iter().map(|&span| {
+                    let origin = span_map.resolve_span(span, file_id);
+                    let code = IncompleteCode::UnsupportedLanguageConstruct;
+                    IncompleteSiteKey::new(origin.file, origin.range, code, None)
+                }));
+            }
+            lowered
+        }
         Err(_err) => {
             let len = text.len().min(u32::MAX as usize) as u32;
             let orig = match &span_map {

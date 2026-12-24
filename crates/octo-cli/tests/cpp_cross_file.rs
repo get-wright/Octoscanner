@@ -1044,3 +1044,259 @@ rules:
         "expected cross-file constructor->implicit destructor finding at mod_impl.cpp:13: {hits:?}"
     );
 }
+
+/// C and C++ files are solved apart, so a call from one to the other is not followed. The tainted
+/// argument is reported as lost, if the rule has a sink in the language of the caller.
+#[test]
+fn a_call_between_a_c_and_a_cpp_file_is_reported_as_not_followed() {
+    let run = "void run(const char *s) { system(s); }\n";
+    let in_cpp = format!("extern \"C\" {{\n{run}}}\n");
+    let from_c = "void run(const char *s);\nvoid f(void) { run(getenv(\"A\")); system(\"x\"); }\n";
+    let from_cpp =
+        "extern \"C\" void run(const char *s);\nvoid f() { run(getenv(\"A\")); system(\"x\"); }\n";
+    for (label, caller, callee) in [
+        ("c-calls-cpp", ("a.c", from_c), ("b.cc", in_cpp.as_str())),
+        ("cpp-calls-c", ("a.cc", from_cpp), ("b.c", run)),
+        (
+            "cpp-calls-cpp",
+            ("a.cc", from_cpp),
+            ("b.cc", in_cpp.as_str()),
+        ),
+    ] {
+        let proj = TempProject::new(label);
+        let rules = write_cmd_taint_rule(&proj);
+        let both = fs::read_to_string(&rules).unwrap();
+        fs::write(&rules, both.replace("[cpp]", "[c, cpp]")).unwrap();
+        for (file, text) in [caller, callee] {
+            proj.write(&format!("src/{file}"), text);
+        }
+        let args = ["--report-lost-taint"];
+        let (_, json, _) = scan_json(&proj.path().join("src"), &rules, &args);
+        let call_start = caller.1.find("run(getenv").unwrap() as u64;
+        let is_reported = json["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["file"] == caller.0 && d["start_byte"] == call_start);
+        let is_followed = !finding_files_and_lines(&json).is_empty();
+        assert_eq!(is_followed, label == "cpp-calls-cpp", "{label}");
+        assert_eq!(is_reported, !is_followed, "{label}: {json}");
+    }
+}
+
+/// A value written to a place that is not followed, and a call on a loop variable whose method is
+/// not found, are reported.
+#[test]
+fn what_is_not_followed_in_writes_and_loops_is_reported() {
+    let place = "int *place(void);\nvoid f(void) { *place() ";
+    let class =
+        "struct R { void run(const char *s); };\nvoid f(R (&all)[2]) { for (auto &r : all) ";
+    // Either of the two may be the pointer.
+    let sum = "void f(struct B *b, index i) { *(i + b->at) ";
+    let written = "(long)getenv(\"A\")";
+    for (file, start, lost) in [
+        ("a.c", place, format!("= {written}")),
+        ("a.c", place, format!("+= {written}")),
+        ("a.cc", place, format!("+= {written}")),
+        ("a.cc", class, "r.run(getenv(\"A\"))".to_string()),
+        ("a.c", sum, format!("= {written}")),
+        ("a.cc", sum, format!("= {written}")),
+    ] {
+        for (value, is_reported) in [(lost.clone(), true), (lost.replace("getenv", "f"), false)] {
+            let proj = TempProject::new("lost-write");
+            let rules = write_cmd_taint_rule(&proj);
+            let both = fs::read_to_string(&rules).unwrap();
+            fs::write(&rules, both.replace("[cpp]", "[c, cpp]")).unwrap();
+            let program = format!("{start}{value}; system(\"x\"); }}\n");
+            proj.write(&format!("src/{file}"), &program);
+            let args = ["--report-lost-taint"];
+            let (_, json, _) = scan_json(&proj.path().join("src"), &rules, &args);
+            let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+            let is_lost = |d: &serde_json::Value| d["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT";
+            assert_eq!(
+                diagnostics.iter().any(is_lost),
+                is_reported,
+                "{program}{json}"
+            );
+        }
+    }
+}
+
+/// `class API S { ... }` when nothing says what `API` is, because its header was not found.
+#[test]
+fn a_class_with_an_unknown_macro_before_its_name_is_analyzed() {
+    let proj = TempProject::new("class-macro");
+    proj.write(
+        "app.cpp",
+        r#"#include "generated/export.h"
+class API Command {
+    std::string text, other;
+public:
+    Command() : other("ls") {}
+    void set(std::string x) { text = x; }
+    void run() { system(text); }
+    void safe() { system(other); }
+};
+class API(1) OLD Worker final : public Command {
+    std::string text;
+public:
+    Worker() : text("ls") {}
+    void set(std::string x);
+    void run() { system(text); }
+};
+void Worker::set(std::string x) { text = x; }
+struct API Box { std::string text; };
+int main() {
+    struct stat info{};
+    Command c;
+    c.set(getenv("A"));
+    c.run();
+    c.safe();
+    Worker w;
+    w.set(getenv("B"));
+    w.run();
+    Box b;
+    b.text = getenv("C");
+    system(b.text);
+    system(info.name);
+}
+"#,
+    );
+    let taint = write_cmd_taint_rule(&proj);
+    let (code, json, stderr) = scan_json(proj.path(), &taint, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let lines: Vec<u64> = finding_files_and_lines(&json)
+        .iter()
+        .map(|(_, _, line)| *line)
+        .collect();
+    assert_eq!(lines, [7, 15, 30]);
+    let codes: Vec<&str> = json["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"MISSING_HEADER"), "{codes:?}");
+    assert!(!codes.contains(&"SYNTAX_PARSE_ERROR"), "{codes:?}");
+}
+
+/// Names before `{` that look like a macro and a class, but are not.
+#[test]
+fn only_macros_before_a_class_name_are_left_out() {
+    let proj = TempProject::new("class-lookalikes");
+    proj.write(
+        "app.cpp",
+        r#"// The settings of this class
+Config options{};
+struct Entry { std::string text; };
+struct API Holder { const char *end = "}"; std::string text; void set(std::string x) { text = x; } void run() { system(text); } };
+class OLD(1) API(2) Runner : public Base<int(int)> {
+public:
+#ifdef WITH_COUNT
+    int count;
+#endif
+    std::string text;
+    void set(std::string x) { text = x; }
+    void run() { system(text); }
+};
+struct Entry make(std::string x) { struct Entry e{}; e.text = x; return e; }
+int main() {
+    Holder h;
+    h.set(getenv("A"));
+    h.run();
+    Runner r;
+    r.set(getenv("B"));
+    r.run();
+    struct Entry e = make(getenv("C"));
+    system(e.text);
+    struct Entry clean = make("ls");
+    system(clean.text);
+}
+"#,
+    );
+    let rules = write_cmd_taint_rule(&proj);
+    let (_, json, stderr) = scan_json(proj.path(), &rules, &[]);
+    let lines: Vec<u64> = finding_files_and_lines(&json)
+        .iter()
+        .map(|(_, _, line)| *line)
+        .collect();
+    assert_eq!(lines, [4, 12, 23], "stderr: {stderr}");
+    let search = proj.path().join("search.yaml");
+    fs::write(
+        &search,
+        "rules: [{id: config, languages: [cpp], message: m, severity: ERROR, pattern: 'Config $X{};'}]",
+    )
+    .unwrap();
+    let (_, json, stderr) = scan_json(proj.path(), &search, &[]);
+    assert_eq!(finding_files_and_lines(&json).len(), 1, "stderr: {stderr}");
+}
+
+/// `class Config options{}` defines a variable, and `class API S { ... }` a class.
+#[test]
+fn a_variable_with_braces_is_no_class_with_a_macro() {
+    let proj = TempProject::new("class-variable");
+    proj.write(
+        "app.cpp",
+        r#"class Config options{};
+struct Config more{1, [](int x) { return x; }};
+union Config last{[] { int k = 1; return k; }()};
+struct Config quiet{[](int x) noexcept(true) { return x; }};
+struct Config unread{[](int x) { return x; }, va_arg(ap, int)};
+struct Config after{call([] { return 1; }), sizeof(int) SEPARATOR 1};
+class API Runner { void run(std::string x) { system(x); } };
+struct API Other { void run(std::string x) { system(x); } };
+class API Late { auto run(std::string x) -> void { system(x); } };
+class API Made { Made() : a(1) {} ~Made() {} operator int() const& { return 1; } };
+struct API Guarded { int run() try { return 1; } catch (...) { return 0; } };
+union API Generic { template <class T> T* run(T x) { return &x; } };
+class API Marked { DECLARE(int) void run(std::string x) { system(x); } };
+class API Named { DECLARE(int, x) Named() {} };
+class API Derived : Runner {};
+int main() {
+    class Config inner{first(1), {2}};
+}
+"#,
+    );
+    let rules = write_cmd_taint_rule(&proj);
+    let (_, json, stderr) = scan_json(proj.path(), &rules, &[]);
+    let hidden: Vec<u64> = json["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT")
+        .map(|d| d["start_byte"].as_u64().unwrap())
+        .collect();
+    let source = fs::read_to_string(proj.path().join("app.cpp")).unwrap();
+    let macros: Vec<u64> = source
+        .match_indices("API")
+        .map(|(at, _)| at as u64)
+        .collect();
+    assert_eq!(hidden, macros, "stderr: {stderr}");
+}
+
+/// Each statement stands in two copies of the one around it.
+#[test]
+fn nested_statements_with_alternatives_keep_the_rest_of_the_file() {
+    let proj = TempProject::new("nested-alternatives");
+    let rules = write_cmd_taint_rule(&proj);
+    for (depth, is_reported) in [(3, false), (18, true)] {
+        let mut code = String::from("work();");
+        for _ in 0..depth {
+            code = format!("OUT = run([&] {{ {code} }});");
+        }
+        proj.write(
+            "app.cpp",
+            &format!(
+                "#ifdef A\n#define OUT out[0]\n#else\n#define OUT out[1]\n#endif\nvoid all(int *out) {{ {code} }}\nint main() {{ system(getenv(\"A\")); }}\n"
+            ),
+        );
+        let (_, json, stderr) = scan_json(proj.path(), &rules, &[]);
+        assert_eq!(finding_files_and_lines(&json).len(), 1, "stderr: {stderr}");
+        let over_budget = json["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PREPROC_BUDGET_EXCEEDED");
+        assert_eq!(over_budget, is_reported, "depth {depth}");
+    }
+}

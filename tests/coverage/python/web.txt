@@ -1,0 +1,860 @@
+Web handlers as projects write them, with rules for injection that use the real names of the libraries.
+
+=== web-flask-search-builds-sql
+--- rule
+mode: taint
+pattern-sources:
+  - pattern-either:
+      - pattern: request.args.get(...)
+      - pattern: request.args[...]
+      - pattern: request.form.get(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $CURSOR.execute($QUERY, ...)
+      - focus-metavariable: $QUERY
+--- a.py
+import sqlite3
+
+from flask import Flask, g, jsonify, request
+
+app = Flask(__name__)
+PAGE_SIZE = 20
+
+
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect("shop.db")
+    return g.db
+
+
+def rows_to_json(rows):
+    return jsonify([{"id": row[0], "name": row[1]} for row in rows])
+
+
+@app.route("/products")
+def search_products():
+    term = request.args.get("q", "").strip()
+    if not term:
+        return jsonify([])
+    query = f"SELECT id, name FROM products WHERE name LIKE '%{term}%' LIMIT {PAGE_SIZE}"
+    cursor = get_db().cursor()
+    cursor.execute(query) #~ report
+    return rows_to_json(cursor.fetchall())
+
+
+@app.route("/customers")
+def search_customers():
+    term = request.args.get("q", "").strip()
+    if not term:
+        return jsonify([])
+    query = "SELECT id, name FROM customers WHERE name LIKE ? LIMIT ?"
+    cursor = get_db().cursor()
+    cursor.execute(query, (f"%{term}%", PAGE_SIZE))
+    return rows_to_json(cursor.fetchall())
+
+=== web-sort-column-from-allow-list
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.args.get(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $DB.execute($QUERY, ...)
+      - focus-metavariable: $QUERY
+--- a.py
+import sqlite3
+
+from flask import Blueprint, abort, request
+
+orders = Blueprint("orders", __name__)
+SORT_COLUMNS = {"date": "created_at", "total": "total_cents"}
+DIRECTIONS = ("ASC", "DESC")
+
+
+def connect():
+    return sqlite3.connect("orders.db")
+
+
+@orders.route("/orders")
+def list_orders():
+    column = SORT_COLUMNS.get(request.args.get("sort"), "id")
+    direction = "DESC" if request.args.get("order") == "desc" else "ASC"
+    db = connect()
+    return db.execute(f"SELECT * FROM orders ORDER BY {column} {direction}").fetchall() #~ clean, gap no-issue: a key given to `get` taints the value
+
+
+@orders.route("/orders/export")
+def export_orders():
+    column = request.args.get("sort") or SORT_COLUMNS["date"]
+    direction = "DESC" if request.args.get("order") == "desc" else "ASC"
+    if direction not in DIRECTIONS:
+        abort(400)
+    db = connect()
+    return db.execute(f"SELECT * FROM orders ORDER BY {column} {direction}").fetchall() #~ report
+
+=== web-numbers-are-sanitized
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.args.get(...)
+pattern-sanitizers:
+  - pattern: int(...)
+pattern-sinks:
+  - pattern: db.session.execute(...)
+--- a.py
+from flask import Flask, request
+from flask_sqlalchemy import SQLAlchemy
+
+app = Flask(__name__)
+db = SQLAlchemy(app)
+
+
+def positive(text, default):
+    try:
+        number = int(text)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def or_default(text, default):
+    return text if text else default
+
+
+@app.route("/log")
+def show_log():
+    page = positive(request.args.get("page"), 1)
+    offset = (page - 1) * 50
+    return str(db.session.execute(f"SELECT line FROM log LIMIT 50 OFFSET {offset}"))
+
+
+@app.route("/audit")
+def show_audit():
+    page = or_default(request.args.get("page"), 1)
+    return str(db.session.execute(f"SELECT line FROM audit LIMIT 50 OFFSET {page}")) #~ report
+
+=== web-class-based-view
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.GET.get(...)
+  - pattern: request.POST[...]
+pattern-sinks:
+  - patterns:
+      - pattern: $MODEL.objects.raw($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.py
+from django.http import JsonResponse
+from django.views import View
+
+from models import Invoice
+
+
+class InvoiceView(View):
+    page_size = 25
+
+    def get(self, request):
+        customer = request.GET.get("customer", "")
+        invoices = self.find(customer)
+        return JsonResponse({"invoices": [invoice.number for invoice in invoices]})
+
+    def post(self, request):
+        number = request.POST["number"]
+        invoices = self.find_safely(number)
+        return JsonResponse({"found": len(list(invoices))})
+
+    def find(self, customer):
+        sql = "SELECT * FROM invoice WHERE customer = '%s' LIMIT %d" % (customer, self.page_size)
+        return Invoice.objects.raw(sql) #~ report
+
+    def find_safely(self, number):
+        sql = "SELECT * FROM invoice WHERE number = %s LIMIT 25"
+        return Invoice.objects.raw(sql, [number])
+
+=== web-upload-file-name
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $FILE.filename
+pattern-sanitizers:
+  - pattern: secure_filename(...)
+pattern-sinks:
+  - pattern: $FILE.save(...)
+--- a.py
+import os
+
+from flask import Flask, abort, request
+from werkzeug.utils import secure_filename
+
+app = Flask(__name__)
+UPLOADS = "/srv/uploads"
+ALLOWED = {".png", ".jpg"}
+
+
+def extension(name):
+    return os.path.splitext(name)[1].lower()
+
+
+def target_path(name):
+    return os.path.join(UPLOADS, name)
+
+
+@app.route("/avatar", methods=["POST"])
+def upload_avatar():
+    upload = request.files["avatar"]
+    if extension(upload.filename) not in ALLOWED:
+        abort(415)
+    upload.save(target_path(upload.filename)) #~ report
+    return "stored"
+
+
+@app.route("/photo", methods=["POST"])
+def upload_photo():
+    upload = request.files["photo"]
+    if extension(upload.filename) not in ALLOWED:
+        abort(415)
+    name = secure_filename(upload.filename)
+    upload.save(target_path(name))
+    return "stored"
+
+=== web-download-stays-in-folder
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.args.get(...)
+pattern-sanitizers:
+  - pattern: os.path.basename(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: open($PATH, ...)
+          - pattern: send_file($PATH, ...)
+      - focus-metavariable: $PATH
+--- a.py
+import os
+
+from flask import Flask, request, send_file
+
+app = Flask(__name__)
+REPORTS = "/srv/reports"
+
+
+@app.route("/report")
+def report():
+    name = request.args.get("name")
+    path = os.path.join(REPORTS, name + ".pdf")
+    if not os.path.exists(path):
+        return "no such report", 404
+    return send_file(path, as_attachment=True) #~ report
+
+
+@app.route("/summary")
+def summary():
+    name = request.args.get("name")
+    name = os.path.basename(name)
+    path = os.path.join(REPORTS, name + ".txt")
+    with open(path, encoding="utf-8") as file:
+        return file.read()
+
+
+@app.route("/raw")
+def raw():
+    name = request.args.get("name")
+    with open(os.path.join(REPORTS, name), "rb") as file: #~ report
+        return file.read()
+
+=== web-server-side-request
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.json[...]
+  - pattern: request.get_json(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: requests.get($URL, ...)
+          - pattern: requests.post($URL, ...)
+          - pattern: requests.request($METHOD, $URL, ...)
+      - focus-metavariable: $URL
+--- a.py
+import requests
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+RATES = "https://rates.example.com/v1/latest"
+TIMEOUT = 5
+
+
+def fetch(url, **options):
+    options.setdefault("timeout", TIMEOUT)
+    return requests.get(url, **options) #~ report
+
+
+@app.route("/preview", methods=["POST"])
+def preview():
+    url = request.json["url"]
+    if not url.startswith("http"):
+        url = "http://" + url
+    page = fetch(url, allow_redirects=False)
+    return jsonify(status=page.status_code)
+
+
+@app.route("/rates", methods=["POST"])
+def rates():
+    currency = request.json["currency"]
+    answer = requests.get(RATES, params={"base": currency}, timeout=TIMEOUT)
+    return jsonify(answer.json())
+
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    body = request.get_json()
+    requests.post(RATES, json=body, timeout=TIMEOUT)
+    answer = requests.request("POST", body["callback"], json={"ok": True}) #~ report
+    return jsonify(status=answer.status_code)
+
+=== web-template-from-string
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: flask.request.$ANY
+pattern-sinks:
+  - patterns:
+      - pattern: flask.render_template_string($TEMPLATE, ...)
+      - focus-metavariable: $TEMPLATE
+--- a.py
+import flask
+
+app = flask.Flask(__name__)
+GREETING = "<h1>Hello {{ name }}</h1>"
+
+
+@app.errorhandler(404)
+def not_found(error):
+    page = "<h1>Not found</h1><p>" + flask.request.path + "</p>"
+    return flask.render_template_string(page), 404 #~ report
+
+
+@app.route("/hello")
+def hello():
+    name = flask.request.args["name"]
+    return flask.render_template_string(GREETING, name=name)
+
+=== web-redirect-after-login
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.values.get(...)
+pattern-sinks:
+  - pattern: redirect(...)
+--- a.py
+from flask import Flask, redirect, request, session, url_for
+
+app = Flask(__name__)
+START_PAGES = ["/", "/account", "/orders"]
+
+
+def check_password(name, password):
+    return bool(name and password)
+
+
+@app.route("/login", methods=["POST"])
+def login():
+    name = request.values.get("name")
+    if not check_password(name, request.values.get("password")):
+        return redirect(url_for("login_form"))
+    session["user"] = name
+    target = request.values.get("next")
+    if target:
+        return redirect(target) #~ report
+    return redirect("/")
+
+
+@app.route("/login/quick", methods=["POST"])
+def quick_login():
+    session["user"] = request.values.get("name")
+    wanted = request.values.get("next")
+    target = "/"
+    for page in START_PAGES:
+        if page == wanted:
+            target = page
+    return redirect(target)
+
+=== web-validated-in-other-layer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.form[...]
+pattern-sinks:
+  - patterns:
+      - pattern: $CONNECTION.execute($SQL, ...)
+      - focus-metavariable: $SQL
+--- app/__init__.py
+--- app/views.py
+from flask import Blueprint, request
+
+from .services import AccountService
+
+accounts = Blueprint("accounts", __name__)
+
+
+@accounts.route("/rename", methods=["POST"])
+def rename():
+    service = AccountService()
+    service.rename(request.form["id"], request.form["name"])
+    return "renamed"
+
+
+@accounts.route("/close", methods=["POST"])
+def close():
+    service = AccountService()
+    service.close(request.form["id"])
+    return "closed"
+--- app/services.py
+from . import storage
+
+
+class AccountService:
+    def rename(self, account_id, name):
+        name = name.strip()
+        if len(name) > 80:
+            raise ValueError("name is too long")
+        storage.update_name(account_id, name)
+
+    def close(self, account_id):
+        storage.delete(account_id)
+--- app/storage.py
+import sqlite3
+
+connection = sqlite3.connect("accounts.db")
+
+
+def update_name(account_id, name):
+    sql = "UPDATE account SET name = '" + name + "' WHERE id = ?"
+    connection.execute(sql, (account_id,)) #~ report
+    connection.commit()
+
+
+def delete(account_id):
+    connection.execute("DELETE FROM account WHERE id = ?", (account_id,))
+    connection.commit()
+
+=== web-form-object-from-request
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.form.get(...)
+pattern-sinks:
+  - pattern: os.system(...)
+--- a.py
+import os
+from dataclasses import dataclass
+
+from flask import Flask, request
+
+app = Flask(__name__)
+
+
+@dataclass
+class PrintJob:
+    path: str
+    printer: str
+    copies: int = 1
+
+    @classmethod
+    def from_request(cls, form):
+        return cls(path=form.get("path"), printer="office")
+
+
+def read_job():
+    return PrintJob(path=request.form.get("path"), printer="office")
+
+
+@app.route("/print", methods=["POST"])
+def print_document():
+    job = read_job()
+    os.system("lpq -P " + job.printer) #~ clean, gap no-issue: one tainted argument taints every field of the new object
+    os.system("lp -n " + str(job.copies)) #~ clean, gap no-issue: one tainted argument taints every field of the new object
+    os.system("lp " + job.path) #~ report
+    return "printing"
+
+
+@app.route("/reprint", methods=["POST"])
+def reprint_document():
+    job = PrintJob(path=request.form.get("path"), printer="office")
+    job.path = "/srv/last.pdf"
+    os.system("lp " + job.path)
+    return "printing"
+
+=== web-decorated-handlers
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.args.get(...)
+pattern-sinks:
+  - pattern: subprocess.check_output(...)
+--- a.py
+import functools
+import subprocess
+
+from flask import Flask, abort, request, session
+
+app = Flask(__name__)
+
+
+def login_required(view):
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        if "user" not in session:
+            abort(401)
+        return view(*args, **kwargs)
+    return wrapper
+
+
+def role(name):
+    def decorate(view):
+        @functools.wraps(view)
+        def wrapper(*args, **kwargs):
+            if session.get("role") != name:
+                abort(403)
+            return view(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+@app.route("/ping")
+@login_required
+@role("admin")
+def ping():
+    host = request.args.get("host")
+    return subprocess.check_output(f"ping -c 1 {host}", shell=True) #~ report
+
+
+@app.route("/uptime")
+@login_required
+def uptime():
+    unit = request.args.get("unit")
+    text = subprocess.check_output(["uptime"], text=True)
+    return text + (unit or "")
+
+=== web-async-handler-parameters
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-either:
+          - pattern-inside: |
+              @app.get(...)
+              async def $HANDLER(..., $PARAMETER: str, ...):
+                  ...
+          - pattern-inside: |
+              @app.post(...)
+              async def $HANDLER(..., $PARAMETER: str, ...):
+                  ...
+      - pattern: $PARAMETER
+pattern-sinks:
+  - patterns:
+      - pattern: $CLIENT.get($URL, ...)
+      - focus-metavariable: $URL
+--- a.py
+import httpx
+from fastapi import FastAPI
+
+app = FastAPI()
+STATUS_PAGE = "https://status.example.com/"
+
+
+async def fetch_title(url):
+    async with httpx.AsyncClient() as client:
+        answer = await client.get(url) #~ report, gap #41
+    return answer.text.partition("<title>")[2]
+
+
+@app.get("/title")
+async def title(url: str, limit: int = 80):
+    text = await fetch_title(url)
+    return {"title": text[:limit]}
+
+
+@app.get("/status")
+async def status(service: str):
+    async with httpx.AsyncClient() as client:
+        answer = await client.get(STATUS_PAGE, params={"service": service})
+    return {"status": answer.text}
+
+=== web-json-body-items
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.get_json(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute($SQL, ...)
+          - pattern: $CURSOR.executemany($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.py
+import sqlite3
+
+from flask import Flask, request
+
+app = Flask(__name__)
+FIELDS = ["name", "city"]
+
+
+@app.route("/contacts/<int:contact_id>", methods=["PATCH"])
+def update_contact(contact_id):
+    changes = request.get_json()
+    assignments = []
+    values = []
+    for field, value in changes.items():
+        assignments.append(f"{field} = ?")
+        values.append(value)
+    with sqlite3.connect("contacts.db") as db:
+        cursor = db.cursor()
+        cursor.execute(f"UPDATE contact SET {', '.join(assignments)} WHERE id = ?", (*values, contact_id)) #~ report
+    return "updated"
+
+
+@app.route("/contacts", methods=["POST"])
+def add_contacts():
+    contacts = request.get_json()["contacts"]
+    rows = [tuple(contact.get(field) for field in FIELDS) for contact in contacts]
+    columns = ", ".join(FIELDS)
+    with sqlite3.connect("contacts.db") as db:
+        cursor = db.cursor()
+        cursor.executemany(f"INSERT INTO contact ({columns}) VALUES (?, ?)", rows)
+    return "added"
+
+=== web-escaped-page
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.args[...]
+pattern-sanitizers:
+  - pattern: markupsafe.escape(...)
+  - pattern: html.escape(...)
+pattern-sinks:
+  - pattern: make_response(...)
+--- a.py
+import html
+
+import markupsafe
+from flask import Flask, make_response, request
+
+app = Flask(__name__)
+LAYOUT = "<html><title>{title}</title><body>{body}</body></html>"
+
+
+def paragraph(text):
+    return "<p>" + html.escape(text) + "</p>"
+
+
+def raw_paragraph(text):
+    return "<p>" + text + "</p>"
+
+
+@app.route("/comment")
+def comment():
+    text = request.args["text"]
+    return make_response(LAYOUT.format(title="Comment", body=paragraph(text)))
+
+
+@app.route("/preview")
+def preview():
+    text = request.args["text"]
+    return make_response(LAYOUT.format(title="Preview", body=raw_paragraph(text))) #~ report
+
+
+@app.route("/title")
+def title():
+    text = markupsafe.escape(request.args["text"])
+    return make_response(LAYOUT.format(title=text, body=""))
+
+
+@app.route("/both")
+def both():
+    text = request.args["text"]
+    shown = html.escape(text)
+    return make_response(LAYOUT.format(title=text, body=shown)) #~ report
+
+=== web-method-decides
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.form.get(...)
+pattern-sinks:
+  - pattern: eval(...)
+--- a.py
+from flask import Flask, render_template, request
+
+app = Flask(__name__)
+
+
+@app.route("/calculator", methods=["GET", "POST"])
+def calculator():
+    result = None
+    formula = "1 + 1"
+    if request.method == "POST":
+        formula = request.form.get("formula")
+        try:
+            result = eval(formula) #~ report
+        except SyntaxError as error:
+            result = f"line {error.lineno}"
+    else:
+        result = eval(formula)
+    return render_template("calculator.html", formula=formula, result=result)
+
+=== web-middleware-object
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: environ["QUERY_STRING"]
+pattern-sinks:
+  - patterns:
+      - pattern: $LOG.write($LINE)
+      - focus-metavariable: $LINE
+--- a.py
+from urllib.parse import parse_qs
+
+
+class RequestLog:
+    def __init__(self, application, log):
+        self.application = application
+        self.log = log
+
+    def __call__(self, environ, start_response):
+        fields = parse_qs(environ["QUERY_STRING"])
+        user = fields.get("user", ["nobody"])[0]
+        self.log.write("user=" + user + "\n") #~ report
+        self.log.write("method=" + environ["REQUEST_METHOD"] + "\n")
+        self.log.write("known=" + ("yes" if user == "admin" else "no") + "\n")
+        return self.application(environ, start_response)
+
+=== web-query-builder-chain
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.args.get(...)
+pattern-sinks:
+  - patterns:
+      - pattern: db.execute($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.py
+from flask import Flask, request
+
+from database import db
+
+app = Flask(__name__)
+
+
+class Query:
+    def __init__(self, table):
+        self.table = table
+        self.conditions = []
+        self.values = []
+
+    def where(self, condition):
+        self.conditions.append(condition)
+        return self
+
+    def where_equals(self, column, value):
+        self.conditions.append(column + " = ?")
+        self.values.append(value)
+        return self
+
+    def sql(self):
+        return f"SELECT * FROM {self.table} WHERE " + " AND ".join(self.conditions)
+
+
+@app.route("/tickets")
+def tickets():
+    status = request.args.get("status")
+    query = Query("ticket").where("open = 1").where(f"status = '{status}'")
+    return db.execute(query.sql()).fetchall() #~ report
+
+
+@app.route("/messages")
+def messages():
+    status = request.args.get("status")
+    query = Query("message").where("open = 1").where_equals("status", status)
+    return db.execute(query.sql(), query.values).fetchall() #~ clean, gap no-issue: a method that returns `self` taints the whole object
+
+=== web-async-handler-one-parameter
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: |
+          @$ROUTER.get(...)
+          async def $HANDLER(..., $PARAMETER: str, ...):
+              ...
+      - pattern: $PARAMETER
+pattern-sinks:
+  - patterns:
+      - pattern: $SESSION.execute(text($SQL), ...)
+      - focus-metavariable: $SQL
+--- a.py
+from fastapi import APIRouter, Depends
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_session
+
+router = APIRouter(prefix="/films")
+
+
+def like(column, value):
+    return f"{column} LIKE '%{value}%'"
+
+
+@router.get("/search")
+async def search(title: str, session: AsyncSession = Depends(get_session)):
+    condition = like("title", title)
+    rows = await session.execute(text("SELECT * FROM film WHERE " + condition)) #~ report
+    return rows.all()
+
+
+@router.get("/by-year")
+async def by_year(year: str, session: AsyncSession = Depends(get_session)):
+    condition = like("title", "the")
+    rows = await session.execute(text("SELECT * FROM film WHERE year = :year AND " + condition), {"year": year})
+    return rows.all()
+
+=== web-current-user-in-request-context
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: request.headers.get(...)
+pattern-sinks:
+  - patterns:
+      - pattern: ldap_connection.search_s($BASE, $SCOPE, $FILTER, ...)
+      - focus-metavariable: $FILTER
+--- a.py
+import ldap
+from flask import Flask, g, jsonify, request
+from ldap.filter import escape_filter_chars
+
+app = Flask(__name__)
+ldap_connection = ldap.initialize("ldap://directory.example.com")
+PEOPLE = "ou=people,dc=example,dc=com"
+
+
+def filter_for(name):
+    return "(&(objectClass=person)(uid=" + name + "))"
+
+
+@app.route("/me")
+def me():
+    name = request.headers.get("X-User")
+    g.audit = name
+    found = ldap_connection.search_s(PEOPLE, ldap.SCOPE_ONELEVEL, filter_for(name)) #~ report
+    return jsonify(len(found))
+
+
+@app.route("/staff")
+def staff():
+    name = request.headers.get("X-User")
+    app.logger.info("staff list for %s", name)
+    found = ldap_connection.search_s(PEOPLE, ldap.SCOPE_ONELEVEL, filter_for("*"), [name])
+    return jsonify(len(found))

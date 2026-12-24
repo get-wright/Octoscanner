@@ -45,14 +45,14 @@ pub enum CallResolution {
     /// Targets found through an `#include` that was not found, by a guess of which scanned file it
     /// means, or through a variable that may hold something else. Unless the guess is `certain`,
     /// the call may also go to code outside the project, and then behaves like an unresolved one
-    /// as well.
+    /// as well. Without targets, it may mean a function of the project, but none that is known fits.
     Guessed { targets: Vec<FuncId>, certain: bool },
     /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
     Unresolved(IncompleteCode),
 }
 
 impl CallResolution {
-    /// Whether the call may go to code outside the project although it has targets.
+    /// Whether the call may go to code outside the project as well as to the project.
     pub fn may_be_external(&self) -> bool {
         matches!(self, Self::Guessed { certain: false, .. })
     }

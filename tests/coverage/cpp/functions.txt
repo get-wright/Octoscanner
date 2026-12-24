@@ -158,12 +158,12 @@ int main() {
 
 === extern-c-block
 extern "C" {
-    void h(const char *s) { sink(s); } //~ report, gap #26
+    void h(const char *s) { sink(s); } //~ report
     char *g(void) { return src(); }
 }
 int main() {
     h(src());
-    sink(g()); //~ report, gap #26
+    sink(g()); //~ report
 }
 
 === extern-c-single-definition
@@ -179,7 +179,7 @@ int main() {
 #include "u.h"
 int main() {
     h(src());
-    sink(g()); //~ report, gap #26
+    sink(g()); //~ report
 }
 --- u.h
 #pragma once
@@ -196,7 +196,7 @@ extern "C" {
 #ifdef __cplusplus
 extern "C" {
 #endif
-    void h(const char *s) { sink(s); } //~ report, gap #26
+    void h(const char *s) { sink(s); } //~ report
     char *g(void) { return src(); }
 #ifdef __cplusplus
 }
@@ -550,4 +550,106 @@ int main() {
     sink(g(src())); //~ report
     sink(g("a", "b", src())); //~ report
     sink(g("a", "b"));
+}
+
+=== c-function-with-its-namespace
+#include <cstdio>
+#include <cstring>
+int main() {
+    char a[64], b[64], c[64], d[64], e[64], f[64] = "";
+    std::strcpy(a, src());
+    sink(a); //~ report
+    ::strcpy(b, src());
+    sink(b); //~ report
+    ::std::memcpy(c, src(), 9);
+    sink(c); //~ report
+    std::snprintf(d, sizeof d, "%s", src());
+    sink(d); //~ report
+    std::strncpy(e, src(), sizeof e);
+    sink(e); //~ report
+    std::strcat(f, src());
+    sink(f); //~ report
+    std::strcpy(a, "ok");
+    sink(a);
+    ::snprintf(b, sizeof b, "%d", 1);
+    sink(b);
+}
+
+=== c-function-name-of-something-else
+struct Copier { void strcpy(char *to, const char *from) { to[0] = 'k'; } };
+struct Log { void (*strcpy)(char *, const char *); };
+static void drop(char *, const char *) {}
+namespace mine { void strcpy(char *to, const char *from) { to[0] = 'k'; } }
+int main() {
+    char a[64] = "ok", b[64] = "ok", c[64] = "ok";
+    Copier copier;
+    copier.strcpy(a, src());
+    sink(a);
+    mine::strcpy(b, src());
+    sink(b);
+    Log log = {drop};
+    log.strcpy(c, src());
+    sink(c);
+}
+
+=== project-function-with-a-c-name
+#include <string>
+void write(const std::string &to, const std::string &text) { sink(text); } //~ report, gap #32
+void read(const std::string &from, const std::string &text) { sink(text); }
+int main() {
+    std::string text = src();
+    write("log", text);
+    read("log", "ok");
+
+=== extern-c-nested
+extern "C" {
+    using std::string;
+    char *g;
+    extern "C++" {
+        struct K {
+            string v;
+            ~K() { sink(v); } //~ report
+        };
+    }
+    extern "C" void h(const char *s) { sink(s); } //~ report
+    static void k(const char *s) { sink(s); }
+}
+namespace n {
+    extern "C" { char *q(void) { return src(); } }
+}
+string id(const string &s) { return s; }
+int main() {
+    h(src());
+    k("x");
+    { K k{src()}; }
+    g = src();
+    sink(g); //~ report
+    sink(n::q()); //~ report
+    sink(id("x"));
+}
+
+=== no-parameters-written-as-void
+struct A {
+    std::string v;
+    std::string get(void) const { return v; }
+};
+static char *f(void) { return src(); }
+static const char *h(void) { return "x"; }
+int main() {
+    A a;
+    a.v = src();
+    sink(a.get()); //~ report
+    sink(f()); //~ report
+    sink(h());
+}
+
+=== argument-behind-pointer-to-pointer
+void show(char *s) { sink(s); } //~ report
+void show(const char *s, int) { sink(s); }
+int main() {
+    char *s = src();
+    char **p = &s;
+    show(*p);
+    int n = nsrc(), *q = &n;
+    show("x", *q);
 }

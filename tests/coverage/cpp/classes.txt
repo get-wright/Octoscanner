@@ -67,7 +67,7 @@ int main() {
 struct S {
     std::string a, b;
     void set(std::string x) { b = x; }
-    void run() { sink(b); } //~ report, gap #33
+    void run() { sink(b); } //~ report
 };
 int main() {
     S s;
@@ -632,7 +632,7 @@ int main() {
 === receiver-range-for-variable
 #include <vector>
 struct I {
-    void run(const std::string &s) { sink(s); } //~ report, gap #26 #38
+    void run(const std::string &s) { sink(s); } //~ report
 };
 int main() {
     std::vector<I> a(2);
@@ -732,7 +732,7 @@ int main() {
 === own-method-returning-pointer
 struct S { char *get(); void run(); void out(const char *p); };
 char *S::get() { return src(); }
-void S::run() { sink(get()); } //~ report, gap no-issue: methods that return a pointer or reference
+void S::run() { sink(get()); } //~ report
 int main() {
     S s;
     s.run();
@@ -813,7 +813,7 @@ class API S {
     std::string v;
 public:
     void set(std::string x) { v = x; }
-    void run() { sink(v); } //~ report, gap #34
+    void run() { sink(v); } //~ report
 };
 API std::string g() { return src(); }
 int main() {
@@ -822,6 +822,166 @@ int main() {
     s.set(t);
     s.run();
     sink(g()); //~ report
+}
+
+=== class-with-export-macro-and-base
+#ifdef FOO
+#define API __attribute__((visibility("default")))
+#define OLD(why) __attribute__((deprecated(why)))
+#define QUICK noexcept
+#define NO_COPY(T) T(const T &) = delete;
+#else
+#define API __attribute__((visibility("hidden")))
+#define OLD(why)
+#define QUICK throw()
+#define NO_COPY(T) T(const T &) = delete; T &operator=(const T &) = delete;
+#endif
+class API Base { public: int k; };
+class API S final : public Base {
+    std::string v, w;
+public:
+    S() {}
+    NO_COPY(S)
+    void set(std::string x) QUICK { v = x; w = "x"; }
+    void run() const QUICK { sink(v); //~ report
+        sink(w); }
+};
+class OLD("no") Other { public: void run(std::string x) { sink(x); } }; //~ report
+int main() {
+    S s;
+    s.set(src(0));
+    s.run();
+    Other().run(src(0));
+}
+
+=== ifdef-in-derived-class
+class Base { public: int k; };
+class S : public Base {
+    std::string v, w;
+#ifdef FOO
+    int extra;
+#endif
+public:
+#ifndef FOO
+    void set(std::string x) { v = x; w = "x"; }
+#endif
+    void run() { sink(v); //~ report
+        sink(w); }
+};
+int main() {
+    S s;
+    s.set(src(0));
+    s.run();
+}
+
+=== macro-type-per-branch
+#ifdef FOO
+#define TEXT const std::string
+#define SPACE one
+#else
+#define TEXT std::string
+#define SPACE two
+#endif
+namespace SPACE { static void out(TEXT &s) { sink(s); } } //~ report
+static void other(const std::string &a, TEXT b) { sink(a); //~ report
+    sink(b); }
+int main() {
+    TEXT t = src(0);
+    TEXT c("x");
+    SPACE::out(t);
+    other(t, c);
+    sink(c);
+}
+
+=== macro-renames-class-in-one-branch
+#ifdef FOO
+#define Event WideEvent
+#define Show ShowA
+#endif
+struct Event {
+    std::string v, w;
+    Event() : w("w") {}
+    void Show(std::string x) const { sink(x); //~ report
+        sink(w); }
+    void run() { sink(v); } //~ report
+};
+int main() {
+    Event e, *p = &e;
+    e.v = src(0);
+    e.run();
+    p->Show(src(0));
+}
+
+=== macro-names-other-variable
+namespace lib { void fill(std::string &p) { p = src(0); } }
+struct Pair { std::string text, more; };
+int main() {
+    std::string one = "x", two = "x", first = "x", second = src(0), clean = "x";
+    Pair pair;
+    pair.more = src(0);
+#ifndef FOO
+#define one two
+#define first second
+#define text more
+#endif
+    lib::fill(one);
+    sink(one); //~ report
+    sink(first); //~ report
+    sink(pair.text); //~ report
+    std::string &alias = first;
+    sink(alias); //~ report
+    ::std::string copy = first;
+    sink(copy); //~ report
+    decltype(two) other = first;
+    sink(other); //~ report
+    auto show = [&](std::string x) { sink(x + first); }; //~ report
+    show(clean);
+    sink(clean);
+}
+
+=== macro-type-in-heads
+#ifdef FOO
+#define T text
+#else
+#define T words
+#endif
+typedef std::string text, words;
+using Global = T;
+int main() {
+    std::string s = src(0), k = "k";
+    auto show = [](T &x, T &y) { sink(x); //~ report
+        sink(y); };
+    show(s, k);
+    using W = T;
+    W w = s;
+    sink(w); //~ report
+    Global g = s;
+    sink(g); //~ report
+    sink(static_cast<T &>(s)); //~ report
+    try {
+        throw k;
+    } catch (T &e) {
+        sink(e);
+    }
+}
+
+=== macro-type-and-value
+#ifdef FOO
+#define PTR char *
+#else
+#define PTR const char *
+#endif
+#ifdef BAR
+#define NAME one
+#else
+#define NAME two
+#endif
+int main() {
+    std::string text = src(0);
+    char *one = &text[0], *two = one;
+    PTR p = NAME;
+    sink(p); //~ report
+    for (PTR q = NAME; q; q = nullptr) sink(q); //~ report
 }
 
 === constructor-list-per-branch
@@ -833,7 +993,7 @@ b_("z")
 b_(x)
 #endif
 { }
-void S::run() { sink(b_); } //~ report, gap no-issue: `#ifdef` inside a constructor initializer list
+void S::run() { sink(b_); } //~ report
 int main() {
     std::string t = src();
     S s(t);
@@ -864,4 +1024,314 @@ int main() {
     S s;
     s.set(t);
     s.run();
+}
+
+=== receiver-range-for-of-each-type
+#include <vector>
+struct I {
+    std::string v;
+    void set(const std::string &s) { v = s; }
+    void run(const std::string &s) { sink(s); } //~ report
+};
+struct J {
+    void run(const std::string &s) { sink(s); }
+};
+struct K {
+    void run(const std::string &s) { sink(s); } //~ report
+};
+int main() {
+    std::vector<I> a(2);
+    std::vector<J> b(2);
+    I c[2];
+    std::vector<K *> d = {new K};
+    for (auto &x : a) x.set(src());
+    sink(a[0].v); //~ report
+    for (const I &x : a) const_cast<I &>(x).run("x");
+    for (auto &x : c) [&] { x.run(src()); }();
+    for (auto *x : d) x->run(src());
+    for (auto &x : b) x.run("x");
+}
+
+=== receiver-made-with-template-arguments
+template <class T> struct W {
+    std::string v;
+    W(const std::string &s) : v(s) {}
+    void run() { sink(v); } //~ report
+};
+int main() {
+    std::string s = src();
+    W<int> w(s);
+    w.run();
+}
+
+=== receiver-from-structured-binding
+#include <vector>
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap no-issue: the type of a structured binding
+};
+struct P {
+    I a;
+    int b;
+    void run(const std::string &s) { sink(s); }
+};
+int main() {
+    P().run("x");
+    std::vector<P> v(1);
+    for (auto &[a, b] : v) a.run(src());
+}
+
+=== receiver-range-for-type-named-like-auto
+#include <vector>
+struct automaton {
+    void run(const std::string &s) { sink(s); } //~ report
+};
+struct other {
+    void run(const std::string &s) { sink(s); }
+};
+int main() {
+    automaton a[1];
+    for (automaton &x : a) x.run(src());
+    std::vector<other> o(1);
+    for (auto &x : o) x.run("x");
+}
+
+=== receiver-range-for-over-a-view
+#include <ranges>
+#include <vector>
+struct Row {
+    void run(const std::string &s) { sink(s); } //~ report, gap no-issue: what a loop over a range that is a class goes through
+};
+struct Rows {
+    Row rows[2];
+    Row *begin();
+    Row *end();
+};
+struct Bag : Rows {
+    void run(const std::string &s) { sink(s); }
+};
+Row *Rows::begin() { return rows; }
+Row *Rows::end() { return rows + 2; }
+int main() {
+    Bag bag;
+    bag.run("x");
+    std::ranges::ref_view<Bag> view(bag);
+    for (auto &row : view) row.run(src());
+}
+
+=== receiver-range-for-with-a-field-named-begin
+#include <vector>
+struct Part {
+    int begin, end;
+    void run(const std::string &s) { sink(s); } //~ report
+};
+int main() {
+    std::vector<Part> parts(1);
+    for (auto &part : parts) part.run(src());
+}
+
+=== fields-and-methods-in-one-declaration
+static char *made() { return strdup("k"); }
+class A {
+    char *a, *get_a();
+    char *get_b(), *b;
+    char *other, *c;
+    char *d = made(), *e;
+    long mask = ~0, last;
+    void (*call)(char *), (*spare)(char *);
+
+  public:
+    void set(char *p) {
+        a = b = c = d = e = p;
+        mask = last = nsrc();
+        other = strdup("k");
+    }
+    void read() {
+        sink(a); //~ report
+        sink(b); //~ report
+        sink(c); //~ report
+        sink(d); //~ report
+        sink(e); //~ report
+        sink(mask); //~ report
+        sink(last); //~ report
+        sink(other);
+        sink(get_a()); //~ report
+        sink(get_b()); //~ report
+    }
+};
+char *A::get_a() { return a; }
+char *A::get_b() { return b; }
+int main() {
+    A x;
+    x.set(src());
+    x.read();
+}
+
+=== function-pointer-field
+static void show(const char *s) { sink(s); } //~ report, gap no-issue: a function called through a field
+static void hidden(const char *s) { sink(s); }
+static const char *hidden_too(const char *s) {
+    sink(s);
+    return s;
+}
+static void quiet(const char *) {}
+static const char *same(const char *s) { return s; }
+struct A {
+    void (*call)(const char *) = show;
+    void (*hidden)(const char *) = quiet;
+    const char *(*hidden_too)(const char *) = same;
+    void run(const char *s) {
+        call(s);
+        hidden(s);
+        hidden_too(s);
+    }
+};
+int main() {
+    hidden("x");
+    hidden_too("x");
+    A a;
+    a.run(src());
+}
+
+=== callable-field-is-not-a-virtual-method
+#include <functional>
+static char *pass(char *p) { return p; }
+struct Base {
+    using F = char *(*)(char *);
+    char *(*a)(char *) = pass;
+    F b = pass;
+    std::function<char *(char *)> c = pass;
+    char *(*d[1])(char *) = {pass};
+    void run(char *p) {
+        sink(a(p)); //~ report
+        sink(b(p)); //~ report
+        sink(c(p)); //~ report
+        sink(d[0](p)); //~ report
+        sink(this->a(p)); //~ report
+        sink(this->b(p)); //~ report
+        sink(this->c(p)); //~ report
+        sink(this->d[0](p)); //~ report
+    }
+};
+struct Derived : Base {
+    virtual char *a(char *p) { sink(p); return p; }
+    virtual char *b(char *p) { sink(p); return p; }
+    virtual char *c(char *p) { sink(p); return p; }
+    virtual char *d(char *p) { sink(p); return p; }
+};
+int main() {
+    Derived x;
+    char k[] = "k";
+    x.a(k), x.b(k), x.c(k), x.d(k);
+    x.run(src());
+    Base y, *z = &y;
+    sink(y.a(src())); //~ report
+    sink(z->b(src())); //~ report
+    sink(z->c(src())); //~ report
+}
+
+=== method-hides-callable-field-of-base
+static char *drop(char *) { return strdup("k"); }
+struct Base {
+    char *(*call)(char *) = drop;
+    virtual char *other(char *p) { return p; }
+};
+struct Derived : Base {
+    char *call(char *p) { sink(p); return p; } //~ report
+    char *(*other)(char *) = drop;
+    void run(char *p) { call(p); }
+};
+struct Last : Derived {
+    char *other(char *p) { return p; }
+};
+int main() {
+    Derived x;
+    x.run(src());
+    Base *y = &x;
+    char *s = y->other(src());
+    sink(s); //~ report
+}
+
+=== callable-field-in-a-base-with-template-arguments
+static char *call(char *p) { sink(p); return p; } //~ report
+static char *pass(char *p) { return p; }
+template <class T> struct Base { char *(*call)(char *) = pass; };
+template <class T> struct Derived : Base<T> {
+    void bare(char *p) { call(p); }
+    void through_this(char *p) { sink(this->call(p)); } //~ report
+};
+int main() {
+    Derived<int> x;
+    x.bare(src());
+    x.through_this(src());
+}
+
+=== callable-field-in-another-class-of-the-same-name
+static char *pass(char *p) { return p; }
+struct Worker { char *(*send)(char *) = pass; };
+namespace app {
+struct Base { char *send(char *p) { sink(p); return p; } }; //~ report
+struct Worker : Base {};
+void run() { Worker w; w.send(src()); }
+}
+int main() {
+    Worker a;
+    char k[] = "k";
+    a.send(k);
+    app::run();
+}
+
+=== method-hides-callable-field-of-virtual-base
+static void drop(char *) {}
+struct Root { void (*send)(char *) = drop; };
+struct Method : virtual Root {
+    void send(char *p) { sink(p); } //~ report
+};
+struct Middle : Method {};
+struct Derived : virtual Root, Middle {
+    void run() { send(src()); }
+};
+int main() {
+    Derived d;
+    d.run();
+    static_cast<Root &>(d).send(src());
+}
+
+=== using-declaration-in-a-block-hides-callable-field
+static void drop(char *) {}
+namespace helpers {
+void pick(char *p) { sink(p); } //~ report
+}
+struct S {
+    void (*pick)(char *) = drop;
+    void run() {
+        using helpers::pick;
+        pick(src());
+    }
+    void other() { pick(src()); }
+};
+int main() {
+    S s;
+    s.run();
+    s.other();
+}
+
+=== callable-field-in-a-base-that-may-depend-on-a-parameter
+static void drop(char *) {}
+void pick(char *p) { sink(p); } //~ report
+void take(char *p) { sink(p); }
+template <class T> struct Base { void (*take)(char *) = drop; };
+struct Concrete : Base<int> {
+    void run() { take(src()); }
+};
+struct T { void (*pick)(char *) = drop; };
+template <class T> struct Parameter : T {
+    void run() { pick(src()); }
+};
+int main() {
+    Concrete c;
+    c.run();
+    Parameter<T> p;
+    p.run();
+    char k[] = "k";
+    take(k);
 }

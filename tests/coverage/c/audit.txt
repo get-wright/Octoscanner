@@ -1,0 +1,202 @@
+Rules that look for dangerous calls without following taint, in the style of public rule sets.
+
+=== audit-unbounded-functions
+--- rule
+pattern-either:
+  - pattern: gets(...)
+  - pattern: strcpy(...)
+  - pattern: strcat(...)
+  - pattern: sprintf(...)
+  - pattern: scanf("%s", ...)
+--- a.c
+#include <stdio.h>
+#include <string.h>
+
+#define COPY(to, from) strcpy(to, from)
+
+static char *(*copier)(char *, const char *) = strcpy;
+
+int read_name(char *name, size_t size) {
+    char line[64];
+    if (gets(line) == NULL) //~ report
+        return -1;
+    strncpy(name, line, size);
+    strcat(name, "."); //~ report
+    scanf("%s", line); //~ report
+    scanf("%63s", line);
+    snprintf(name, size, "%s", line);
+    (void)sprintf(name, "%s", line); //~ report
+    copier(name, line);
+    return strlen(name) > 0 ? 0 : -1;
+}
+
+=== audit-format-is-not-a-constant
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: printf($FORMAT, ...)
+      - pattern: fprintf($FILE, $FORMAT, ...)
+      - pattern: syslog($LEVEL, $FORMAT, ...)
+  - pattern-not: printf("...", ...)
+  - pattern-not: fprintf($FILE, "...", ...)
+  - pattern-not: syslog($LEVEL, "...", ...)
+--- a.c
+#include <stdio.h>
+#include <syslog.h>
+
+void show(FILE *file, const char *message, int count) {
+    printf(message); //~ report
+    printf("%s\n", message);
+    printf("%d of "
+           "%d\n", count, count);
+    fprintf(file, message, count); //~ report
+    fprintf(stderr, "done\n");
+    syslog(LOG_ERR, count > 1 ? message : "one"); //~ report
+    syslog(LOG_ERR | LOG_USER, "%s", message);
+}
+
+=== audit-result-of-allocation-not-checked
+--- rule
+patterns:
+  - pattern: |
+      $P = malloc($SIZE);
+      ...
+      $P->$FIELD = $VALUE;
+  - pattern-not: |
+      $P = malloc($SIZE);
+      ...
+      if ($P == NULL) { ... }
+      ...
+      $P->$FIELD = $VALUE;
+--- a.c
+#include <stdlib.h>
+
+struct item {
+    int size;
+    struct item *next;
+};
+
+struct item *new_item(int size) {
+    struct item *item;
+    item = malloc(sizeof *item); //~ report
+    item->size = size;
+    return item;
+}
+
+struct item *new_item_checked(int size) {
+    struct item *item;
+    item = malloc(sizeof *item);
+    if (item == NULL) {
+        return NULL;
+    }
+    item->size = size;
+    return item;
+}
+
+=== audit-used-after-free
+--- rule
+patterns:
+  - pattern: |
+      free($P);
+      ...
+      $USE(..., $P, ...);
+  - pattern-not: |
+      free($P);
+      ...
+      $P = $VALUE;
+      ...
+      $USE(..., $P, ...);
+--- a.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void rename_file(char *old, const char *new) {
+    free(old); //~ report
+    printf("renamed to %s\n", new);
+    puts(old);
+}
+
+void replace(char *old, const char *new) {
+    free(old);
+    old = strdup(new);
+    puts(old);
+}
+
+void drop(char *old, char *kept) {
+    free(old);
+    puts(kept);
+}
+
+=== audit-temporary-file-names
+--- rule
+pattern-either:
+  - pattern: mktemp(...)
+  - pattern: tmpnam(...)
+  - pattern: tempnam(...)
+  - pattern: open($PATH, $FLAGS, 0777)
+  - pattern: umask(0)
+--- a.c
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
+int make_file(void) {
+    char name[] = "/tmp/toolXXXXXX";
+    char *path = tmpnam(NULL); //~ report
+    int first = open(path, O_CREAT | O_WRONLY, 0777); //~ report
+    int second = open(path, O_CREAT | O_WRONLY, 0600);
+    mode_t old = umask(0); //~ report
+    umask(old);
+    return first + second + mkstemp(name);
+}
+
+=== audit-weak-random-numbers
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: rand()
+      - pattern: srand(time(...))
+      - pattern: random()
+  - pattern-inside: |
+      $TYPE $FUNCTION(...) {
+          ...
+      }
+--- a.c
+#include <stdlib.h>
+#include <time.h>
+
+void make_token(char *token, int length) {
+    srand(time(NULL)); //~ report
+    for (int i = 0; i < length; i++)
+        token[i] = 'a' + rand() % 26; //~ report
+    token[length] = '\0';
+}
+
+int roll(void) {
+    unsigned int seed = 42;
+    return rand_r(&seed) % 6 + 1;
+}
+
+=== audit-size-of-a-pointer
+--- rule
+pattern-either:
+  - pattern: memset($P, $VALUE, sizeof($P))
+  - pattern: strncpy($TO, $FROM, strlen($FROM))
+  - pattern: strncat($TO, $FROM, sizeof($TO))
+--- a.c
+#include <string.h>
+
+struct key {
+    char data[32];
+};
+
+void clear(struct key *key, char *name, const char *from) {
+    memset(key, 0, sizeof(key)); //~ report
+    memset(key, 0, sizeof(*key));
+    memset(key, 0, sizeof key); //~ report
+    strncpy(name, from, strlen(from)); //~ report
+    strncpy(name, from, 31);
+    strncat(key->data, from, sizeof(key->data)); //~ report
+}

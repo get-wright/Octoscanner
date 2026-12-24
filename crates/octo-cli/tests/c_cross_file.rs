@@ -1382,6 +1382,196 @@ fn a_database_that_matches_no_scanned_file_is_reported() {
     assert_eq!(codes(&json), [""; 0]);
 }
 
+/// How many meanings of a macro are followed is bounded, and what is left out is reported.
+#[test]
+fn too_many_alternatives_of_a_macro_are_reported() {
+    let dir = make_temp_dir("macro_alternatives");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let one_of = |count: usize| {
+        let mut code = String::from("#if 0\n");
+        for i in 1..count {
+            code += &format!("#elif defined(PLATFORM_{i})\n#define RUN(x) run_{i}(x)\n");
+        }
+        code + "#else\n#define RUN(x) system(x)\n#endif\n"
+    };
+    let nested = |depth: usize| {
+        let call = "RUN(".repeat(depth) + "getenv(\"A\")" + &")".repeat(depth);
+        format!("{}void f(void) {{\n    {call};\n}}\n", one_of(2))
+    };
+    let flat = |count: usize| {
+        format!(
+            "{}void f(void) {{\n    RUN(getenv(\"A\"));\n}}\n",
+            one_of(count)
+        )
+    };
+    for (name, code, reported) in [
+        ("64 definitions", flat(64), false),
+        ("65 definitions", flat(65), true),
+        ("four calls", nested(4), false),
+        ("forty calls", nested(40), true),
+    ] {
+        fs::write(proj.join("app.c"), code).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+        let has = |code: &str| diagnostics.iter().any(|d| d["code"] == code);
+        assert_eq!(
+            has("PREPROC_BUDGET_EXCEEDED"),
+            reported,
+            "{name}: {diagnostics:?} {stderr}"
+        );
+        assert!(has("AMBIGUOUS_PREPROCESSOR_BRANCH"), "{name}");
+        if !reported {
+            assert!(!json["findings"].as_array().unwrap().is_empty(), "{name}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A macro that is `static` only in some builds does not hide the functions from other files.
+#[test]
+fn a_macro_that_may_be_static_keeps_functions_visible_to_other_files() {
+    let dir = make_temp_dir("macro_static");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let header = "#ifdef ONE_FILE\n#define FUNC static\n#else\n#define FUNC extern\n#endif\nFUNC void run(char *cmd);\n";
+    fs::write(proj.join("run.h"), header).unwrap();
+    fs::write(
+        proj.join("run.c"),
+        "#include \"run.h\"\nvoid run(char *cmd) {\n    system(cmd);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.c"),
+        "#include \"run.h\"\nint main(void) {\n    run(getenv(\"A\"));\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?} {stderr}");
+    assert_eq!(findings[0]["file"], "run.c");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `#x` in a macro turns an argument over two lines into one string.
+#[test]
+fn a_macro_that_quotes_an_argument_over_two_lines_leaves_valid_code() {
+    let dir = make_temp_dir("macro_quotes");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("app.c"),
+        "#define CHECK(x) ((x) ? 0 : failed(#x))\nvoid f(int c) {\n    CHECK(c == 1 ||\n          c == 2);\n    system(getenv(\"A\"));\n    system(\"ls\");\n}\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?} {stderr}");
+    assert_eq!(findings[0]["start_line"], 5);
+    let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| d["code"] != "SYNTAX_PARSE_ERROR"),
+        "{diagnostics:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Inside `#ifndef MODE`, a header that is not found may still define `MODE`.
+#[test]
+fn a_missing_header_may_define_what_the_condition_says_is_undefined() {
+    let dir = make_temp_dir("missing_header_defines");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let app = |include: &str| {
+        format!(
+            "#ifndef MODE\n{include}\n#ifdef MODE\nvoid run(char *p) {{ system(p); }}\n#else\nvoid run(char *p) {{ (void)p; }}\n#endif\n#endif\nint main(void) {{ run(getenv(\"A\")); return 0; }}\n"
+        )
+    };
+    let rules = write_cmdi_rule(&dir);
+    for (include, findings) in [("#include \"config.h\"", 1), ("", 0)] {
+        fs::write(proj.join("app.c"), app(include)).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        let found = json["findings"].as_array().unwrap();
+        assert_eq!(found.len(), findings, "{include}: {found:?} {stderr}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `#include CONFIG` where the macro has another value, or none, in each unknown branch.
+#[test]
+fn a_header_named_by_a_macro_of_an_unknown_branch_is_read() {
+    let dir = make_temp_dir("include_macro_per_branch");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("one.h"),
+        "#define NAME one\nstatic void one(char *p) { system(p); }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("two.h"),
+        "#define NAME two\nstatic void two(char *p) { system(p); }\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let main = "int main(void) { NAME(getenv(\"A\")); return 0; }\n";
+    let guarded = "#ifdef A\n#define CONFIG \"one.h\"\n#endif\n#ifdef A\n#include CONFIG\n#endif\n";
+    let either = "#ifdef A\n#define CONFIG \"one.h\"\n#else\n#define CONFIG \"two.h\"\n#endif\n#include CONFIG\n";
+    let missing = "#ifdef A\n#define CONFIG \"no.h\"\n#endif\n#include CONFIG\n";
+    for (include, headers) in [
+        (guarded, &["one.h"][..]),
+        (either, &["one.h", "two.h"]),
+        (missing, &[]),
+    ] {
+        fs::write(proj.join("app.c"), format!("{include}{main}")).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        let mut found: Vec<&str> = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["file"].as_str().unwrap().rsplit('/').next().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found, headers, "{include} {stderr}");
+        let is_reported = json["completeness"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "MISSING_HEADER");
+        assert_eq!(is_reported, headers.is_empty(), "{include}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// With FOO and BAR, an `#undef` between the groups makes the code `two = one`: the same condition, but
+/// not the same answer. A `#define` before both changes nothing.
+#[test]
+fn macros_choose_together_until_their_condition_changes() {
+    let dir = make_temp_dir("undef_between_groups");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let define = "#ifdef BAR\n#define FOO\n#endif\n";
+    let undef = "#ifdef BAR\n#undef FOO\n#endif\n";
+    for (before, between, count) in [("", "", 0), ("", undef, 1), (define, "", 0)] {
+        let group =
+            |name| format!("#ifdef FOO\n#define {name} two\n#else\n#define {name} one\n#endif\n");
+        let main =
+            "int main(void) { char *one = getenv(\"A\"), *two = \"x\"; TO = FROM; system(two); }\n";
+        let code = [before, &group("TO"), between, &group("FROM"), main].concat();
+        fs::write(proj.join("app.c"), code).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        let findings = json["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), count, "{before}{between} {stderr}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Scans `files` with a database that has an entry `(file, options)` for each build, and checks that
 /// the order of the entries does not matter. Returns the places of the findings and the gaps.
 fn scan_with_entries(
