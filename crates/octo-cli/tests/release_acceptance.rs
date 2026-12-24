@@ -1702,3 +1702,22 @@ rules:
         "found leftover atomic temp files: {leftovers:?}"
     );
 }
+
+/// Without these settings, watch keeps hundreds of MiB of free memory after each report.
+#[cfg(unix)]
+#[test]
+fn the_allocator_reads_its_settings() {
+    let out = Command::new(bin())
+        .arg("--version")
+        // Makes the allocator tell which settings it has read.
+        .env("_RJEM_MALLOC_CONF", "confirm_conf:true")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for setting in ["narenas:4", "dirty_decay_ms:1000"] {
+        assert!(
+            stderr.contains(&format!("Set conf value: {setting}\n")),
+            "{stderr}"
+        );
+    }
+}
