@@ -1,0 +1,272 @@
+Rules that look for a dangerous call or setting without following taint, in the style of public rule
+sets, on code that uses it in several forms.
+
+=== audit-certificate-check-off
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: requests.request(..., verify=False, ...)
+  - pattern-not: requests.packages(...)
+--- a.py
+import requests
+import requests as http
+from requests import get
+
+OPTIONS = {"timeout": 5}
+
+
+def load(url):
+    requests.get(url, verify=False) #~ report
+    requests.post(url, data={"a": 1}, verify=False, **OPTIONS) #~ report
+    requests.get(url, verify=True)
+    requests.get(url, verify="/etc/ssl/ca.pem")
+    requests.get(url)
+    http.get(url, verify=False) #~ report, gap #28
+    get(url, verify=False) #~ report, gap #28
+    return requests.get( #~ report
+        url,
+        verify=False,
+    ).json()
+
+=== audit-weak-hash
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+      - pattern: hashlib.new("md5", ...)
+  - pattern-not: hashlib.$HASH(..., usedforsecurity=False, ...)
+--- a.py
+import hashlib
+from hashlib import md5, sha256
+
+
+def cache_key(text):
+    return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
+
+
+def password_hash(password, salt):
+    digest = hashlib.sha1() #~ report
+    digest.update(salt + password.encode())
+    return digest.hexdigest()
+
+
+def checksums(data):
+    return {
+        "md5": md5(data).hexdigest(), #~ report, gap #28
+        "named": hashlib.new("md5", data).hexdigest(), #~ report
+        "sha256": sha256(data).hexdigest(),
+        "named-sha256": hashlib.new("sha256", data).hexdigest(),
+    }
+
+=== audit-query-from-pieces
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: $DB.execute($A + $B, ...)
+      - pattern: $DB.execute("..." % $VALUES, ...)
+      - pattern: $DB.execute("...".format(...), ...)
+      - pattern: $DB.execute(f"...", ...)
+  - pattern-not: $DB.execute("..." + "...", ...)
+--- a.py
+import sqlite3
+
+
+def report(year, table):
+    db = sqlite3.connect("sales.db")
+    db.execute("SELECT * FROM sale WHERE year = " + year) #~ report
+    db.execute("SELECT * FROM sale WHERE year = %s" % year) #~ report
+    db.execute("SELECT * FROM {}".format(table)) #~ report
+    db.execute(f"SELECT * FROM {table}") #~ report
+    db.execute("SELECT * FROM sale " + "WHERE year = 2020")
+    db.execute("SELECT * FROM sale WHERE year = ?", (year,))
+    db.execute(
+        "SELECT * FROM sale "
+        "WHERE year = ?",
+        (year,),
+    )
+    return db
+
+=== audit-open-without-with
+--- rule
+patterns:
+  - pattern: $FILE = open(...)
+  - pattern-inside: |
+      def $FUNCTION(...):
+          ...
+  - pattern-not: $FILE = open(..., "x")
+--- a.py
+import os
+
+log = open(os.devnull, "a")
+
+
+def count_lines(path):
+    file = open(path, encoding="utf-8") #~ report
+    count = len(file.readlines())
+    file.close()
+    return count
+
+
+def count_lines_safely(path):
+    with open(path, encoding="utf-8") as file:
+        return len(file.readlines())
+
+
+def claim(path):
+    file = open(path, "x")
+    return file
+
+=== audit-shell-with-variable
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: subprocess.$FUNCTION($COMMAND, ..., shell=True, ...)
+      - pattern: os.system($COMMAND)
+  - pattern-not: subprocess.$FUNCTION("...", ..., shell=True, ...)
+  - pattern-not: os.system("...")
+--- a.py
+import os
+import subprocess
+
+
+class Service:
+    name = "web"
+
+    def restart(self):
+        subprocess.check_call("systemctl restart " + self.name, shell=True) #~ report
+        subprocess.check_call(["systemctl", "restart", self.name])
+        subprocess.call("sync", shell=True)
+        subprocess.call("sync", timeout=5, shell=True)
+        os.system("sync")
+
+    def logs(self, count):
+        command = f"journalctl -n {count} -u {self.name}"
+        if os.system(command) != 0: #~ report
+            raise RuntimeError(command)
+        return subprocess.run(command, shell=True, check=True).stdout #~ report
+
+=== audit-secret-in-code
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: $NAME = "..."
+      - pattern: "$OBJECT.$NAME = \"...\""
+  - metavariable-regex:
+      metavariable: $NAME
+      regex: (?i).*(password|secret|api_key)$
+--- a.py
+import os
+
+DB_PASSWORD = "hunter2" #~ report, gap #42
+API_KEY = os.environ["API_KEY"]
+PASSWORD_LENGTH = "12"
+
+
+class Settings:
+    client_secret = "abc123" #~ report, gap #42
+    title = "shop"
+
+    def __init__(self):
+        self.password = "swordfish" #~ report, gap #42
+        self.user = "admin"
+
+=== audit-token-without-check
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: |
+          jwt.decode(..., options={..., "verify_signature": False, ...}, ...)
+      - pattern: jwt.decode(..., algorithms=[..., "none", ...], ...)
+--- a.py
+import jwt
+
+
+def read_claims(token, key):
+    unchecked = jwt.decode(token, options={"verify_signature": False}) #~ report
+    options = {"verify_signature": True, "require": ["exp"]}
+    checked = jwt.decode(token, key, algorithms=["HS256"], options=options)
+    weak = jwt.decode(token, key, algorithms=["HS256", "none"]) #~ report
+    late = jwt.decode(token, key, options={"verify_exp": True, "verify_signature": False}, algorithms=["HS256"]) #~ report
+    return unchecked, checked, weak, late
+
+=== audit-debug-server
+--- rule
+patterns:
+  - pattern-inside: |
+      from flask import Flask
+      ...
+      $APP = Flask(...)
+      ...
+  - pattern: $APP.run(..., debug=True, ...)
+--- a.py
+from flask import Flask
+
+app = Flask(__name__)
+app.config["JSON_SORT_KEYS"] = False
+
+
+@app.route("/")
+def index():
+    return "ok"
+
+
+class Tool:
+    def run(self, debug):
+        return debug
+
+
+if __name__ == "__main__":
+    Tool().run(debug=True)
+    app.run(host="0.0.0.0", debug=True) #~ report
+
+=== audit-errors-are-hidden
+--- rule
+pattern-either:
+  - pattern: |
+      try:
+          ...
+      except $ERROR:
+          pass
+  - pattern: |
+      try:
+          ...
+      except:
+          ...
+--- a.py
+def remove(files):
+    for file in files:
+        try: #~ report
+            file.unlink()
+        except FileNotFoundError:
+            pass
+        try: #~ report
+            file.parent.rmdir()
+        except:
+            print("not empty")
+        try:
+            file.touch()
+        except OSError as error:
+            print(error)
+            raise
+
+=== audit-comparison-of-secrets
+--- rule
+pattern-either:
+  - pattern: hmac.new(...).hexdigest() == $VALUE
+  - pattern: $VALUE == hmac.new(...).hexdigest()
+--- a.py
+import hashlib
+import hmac
+
+
+def is_signed(key, body, signature):
+    if hmac.new(key, body, hashlib.sha256).hexdigest() == signature: #~ report
+        return True
+    return signature == hmac.new(key, body, hashlib.sha1).hexdigest() #~ report
+
+
+def is_signed_safely(key, body, signature):
+    expected = hmac.new(key, body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)

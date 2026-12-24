@@ -1,0 +1,747 @@
+Services as projects write them: interfaces with several implementations, workers, caches, options,
+errors, and packages that call each other.
+
+=== service-with-repository-interface
+package m
+
+import (
+	"errors"
+	"fmt"
+)
+
+type User struct {
+	ID   int
+	Name string
+	City string
+}
+
+type Repository interface {
+	Save(user *User) error
+	Find(id int) (*User, error)
+}
+
+var ErrNotFound = errors.New("no such user")
+
+type memoryRepository struct {
+	users map[int]*User
+}
+
+func newMemoryRepository() *memoryRepository {
+	return &memoryRepository{users: make(map[int]*User)}
+}
+
+func (m *memoryRepository) Save(user *User) error {
+	sink("INSERT " + user.Name) //~ report
+	m.users[user.ID] = user
+	return nil
+}
+
+func (m *memoryRepository) Find(id int) (*User, error) {
+	user, ok := m.users[id]
+	if !ok {
+		return nil, fmt.Errorf("find %d: %w", id, ErrNotFound)
+	}
+	return user, nil
+}
+
+type Service struct {
+	repository Repository
+}
+
+func NewService(repository Repository) *Service {
+	return &Service{repository: repository}
+}
+
+func (s *Service) Register(id int, name string) (*User, error) {
+	if name == "" {
+		return nil, errors.New("no name")
+	}
+	user := &User{ID: id, Name: name}
+	user.City = "Hanoi"
+	if err := s.repository.Save(user); err != nil {
+		return nil, fmt.Errorf("register: %w", err)
+	}
+	return user, nil
+}
+
+func f() {
+	service := NewService(newMemoryRepository())
+	user, err := service.Register(1, src())
+	if err != nil {
+		return
+	}
+	sink(user.Name) //~ report
+	sink(user.City) //~ clean, gap no-issue: one tainted value taints the whole initializer
+	if _, err := service.repository.Find(2); err != nil {
+		sink(err.Error())
+	}
+}
+
+=== service-worker-pool
+package m
+
+import (
+	"fmt"
+	"sync"
+)
+
+type job struct {
+	id      int
+	command string
+}
+
+type result struct {
+	id     int
+	output string
+}
+
+func worker(jobs <-chan job, results chan<- result, group *sync.WaitGroup) {
+	defer group.Done()
+	for j := range jobs {
+		results <- result{id: j.id, output: "ran " + j.command}
+	}
+}
+
+func f() {
+	jobs := make(chan job)
+	results := make(chan result, 4)
+	var group sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		group.Add(1)
+		go worker(jobs, results, &group)
+	}
+	jobs <- job{id: 1, command: src()}
+	close(jobs)
+	group.Wait()
+	close(results)
+	for r := range results {
+		sink(r.output) //~ report, gap not-planned: Go channels
+		sink(fmt.Sprint(r.id))
+	}
+}
+
+=== service-results-by-index
+package m
+
+import "sync"
+
+func fetch(address string) string {
+	return "page of " + address
+}
+
+func fetchAll(addresses []string) []string {
+	pages := make([]string, len(addresses))
+	var group sync.WaitGroup
+	for i, address := range addresses {
+		group.Add(1)
+		go func(i int, address string) {
+			defer group.Done()
+			pages[i] = fetch(address)
+		}(i, address)
+	}
+	group.Wait()
+	return pages
+}
+
+func f() {
+	for _, page := range fetchAll([]string{src()}) {
+		sink(page) //~ report
+	}
+	for _, page := range fetchAll([]string{"ok"}) {
+		sink(page)
+	}
+}
+
+=== service-cache-with-lock
+package m
+
+import "sync"
+
+type Cache struct {
+	mu      sync.RWMutex
+	entries map[string]string
+	misses  int
+}
+
+func NewCache() *Cache {
+	return &Cache{entries: map[string]string{}}
+}
+
+func (c *Cache) Set(key, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries[key] = value
+}
+
+func (c *Cache) Get(key string) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	value, ok := c.entries[key]
+	return value, ok
+}
+
+func (c *Cache) GetOrLoad(key string, load func(string) string) string {
+	if value, ok := c.Get(key); ok {
+		return value
+	}
+	c.misses++
+	value := load(key)
+	c.Set(key, value)
+	return value
+}
+
+func f() {
+	pages := NewCache()
+	pages.Set("home", src())
+	if page, ok := pages.Get("home"); ok {
+		sink(page) //~ report
+	}
+	titles := NewCache()
+	titles.Set("home", "ok")
+	if title, ok := titles.Get("home"); ok {
+		sink(title)
+	}
+	loaded := NewCache()
+	sink(loaded.GetOrLoad("about", func(key string) string { return key + src() })) //~ report
+	sink(loaded.misses)
+}
+
+=== service-options-for-a-client
+package m
+
+import "time"
+
+type Client struct {
+	base    string
+	agent   string
+	timeout time.Duration
+}
+
+type Option func(*Client)
+
+func WithAgent(agent string) Option {
+	return func(c *Client) { c.agent = agent }
+}
+
+func WithTimeout(timeout time.Duration) Option {
+	return func(c *Client) { c.timeout = timeout }
+}
+
+func NewClient(base string, options ...Option) *Client {
+	c := &Client{base: base, agent: "tool/1.0", timeout: time.Second}
+	for _, option := range options {
+		option(c)
+	}
+	return c
+}
+
+func (c *Client) header() string { return "User-Agent: " + c.agent }
+
+func f() {
+	named := NewClient("http://localhost", WithAgent(src()), WithTimeout(time.Minute))
+	sink(named.header()) //~ report, gap not-planned: functions kept in tables, fields or parameters
+	sink(named.base)
+	plain := NewClient("http://localhost", WithTimeout(time.Minute))
+	sink(plain.header())
+}
+
+=== service-error-with-details
+package m
+
+import (
+	"errors"
+	"fmt"
+)
+
+type QueryError struct {
+	Query string
+	Code  int
+	Err   error
+}
+
+func (e *QueryError) Error() string { return fmt.Sprintf("query %q: %v", e.Query, e.Err) }
+
+func (e *QueryError) Unwrap() error { return e.Err }
+
+var errSyntax = errors.New("syntax error")
+
+func query(text string) error {
+	if len(text) < 100 {
+		return &QueryError{Query: text, Code: 7, Err: errSyntax}
+	}
+	return nil
+}
+
+func f() {
+	err := query(src())
+	if err != nil {
+		sink(err.Error()) //~ report
+	}
+	var failed *QueryError
+	if errors.As(err, &failed) {
+		sink(failed.Code)
+	}
+	if errors.Is(err, errSyntax) {
+		sink(errSyntax.Error())
+	}
+	joined := errors.Join(errSyntax, err)
+	sink(joined.Error()) //~ report
+}
+
+=== service-event-bus
+package m
+
+type Event struct {
+	Name string
+	Data string
+}
+
+type Handler func(Event)
+
+type Bus struct {
+	handlers map[string][]Handler
+}
+
+func (b *Bus) On(name string, handler Handler) {
+	if b.handlers == nil {
+		b.handlers = make(map[string][]Handler)
+	}
+	b.handlers[name] = append(b.handlers[name], handler)
+}
+
+func (b *Bus) Emit(event Event) {
+	for _, handler := range b.handlers[event.Name] {
+		handler(event)
+	}
+}
+
+func f() {
+	var bus Bus
+	bus.On("created", func(e Event) {
+		sink(e.Data) //~ report, gap not-planned: functions kept in tables, fields or parameters
+	})
+	bus.On("removed", func(e Event) {
+		sink(e.Name)
+	})
+	bus.Emit(Event{Name: "created", Data: src()})
+	bus.Emit(Event{Name: "removed", Data: src()})
+}
+
+=== service-pipeline-of-channels
+package m
+
+import "strings"
+
+func generate(values ...string) <-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for _, value := range values {
+			out <- value
+		}
+	}()
+	return out
+}
+
+func upper(in <-chan string) <-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for value := range in {
+			out <- strings.TrimSpace(value)
+		}
+	}()
+	return out
+}
+
+func f() {
+	for value := range upper(generate(src(), "ok")) {
+		sink(value) //~ report, gap not-planned: Go channels
+	}
+	for value := range upper(generate("ok")) {
+		sink(value)
+	}
+}
+
+=== service-stops-with-its-context
+package m
+
+import (
+	"context"
+	"time"
+)
+
+type Poller struct {
+	address string
+	last    string
+}
+
+func (p *Poller) poll(ctx context.Context) error {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			sink(p.last) //~ report, gap #23
+			return ctx.Err()
+		case <-ticker.C:
+			p.last = "answer of " + p.address
+			sink(p.last) //~ report, gap #23
+		}
+	}
+}
+
+func f() {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	poller := &Poller{address: src()}
+	if err := poller.poll(ctx); err != nil {
+		sink(err.Error())
+	}
+}
+
+=== service-state-machine-of-functions
+package m
+
+import "strings"
+
+type lexer struct {
+	input string
+	words []string
+}
+
+type state func(*lexer) state
+
+func start(l *lexer) state {
+	l.input = strings.TrimLeft(l.input, " ")
+	if l.input == "" {
+		return nil
+	}
+	return word
+}
+
+func word(l *lexer) state {
+	end := strings.IndexByte(l.input, ' ')
+	if end < 0 {
+		end = len(l.input)
+	}
+	l.words = append(l.words, l.input[:end])
+	l.input = l.input[end:]
+	return start
+}
+
+func split(input string) []string {
+	l := &lexer{input: input}
+	for next := start; next != nil; {
+		next = next(l)
+	}
+	return l.words
+}
+
+func f() {
+	for _, w := range split(src()) {
+		sink(w) //~ report
+	}
+	for _, w := range split("all fine") {
+		sink(w)
+	}
+}
+
+=== service-decorated-by-logging
+package m
+
+import "strings"
+
+type Store interface {
+	Put(key, value string)
+}
+
+type disk struct{ folder string }
+
+func (d disk) Put(key, value string) {
+	sink(d.folder + key)
+	sink(value) //~ report
+}
+
+type logged struct {
+	Store
+	lines *[]string
+}
+
+func (l logged) Put(key, value string) {
+	*l.lines = append(*l.lines, "put "+key)
+	l.Store.Put(key, value)
+}
+
+type limited struct {
+	next Store
+	size int
+}
+
+func (l limited) Put(key, value string) {
+	if len(value) > l.size {
+		value = value[:l.size]
+	}
+	l.next.Put(strings.ToLower(key), value)
+}
+
+func f() {
+	var lines []string
+	var store Store = disk{folder: "/data/"}
+	store = logged{Store: store, lines: &lines}
+	store = limited{next: store, size: 100}
+	store.Put("Name", src())
+	sink(strings.Join(lines, "\n"))
+}
+
+=== service-over-four-packages
+--- go.mod
+module example.com/shop
+
+go 1.22
+--- main.go
+package main
+
+import (
+	"example.com/shop/internal/handler"
+	"example.com/shop/internal/storage"
+)
+
+func main() {
+	h := handler.New(storage.Open("shop"))
+	h.Create(src(), "9.99")
+	h.Show("ok")
+}
+--- internal/model/product.go
+package model
+
+type Product struct {
+	Name  string
+	Price string
+}
+
+func (p Product) Title() string { return "Product " + p.Name }
+--- internal/storage/storage.go
+package storage
+
+import "example.com/shop/internal/model"
+
+type DB struct {
+	name  string
+	items []model.Product
+}
+
+func Open(name string) *DB { return &DB{name: name} }
+
+func (db *DB) Insert(p model.Product) {
+	sink("INSERT INTO " + db.name + " VALUES " + p.Title()) //~ report
+	sink(p.Price)
+	db.items = append(db.items, p)
+}
+
+func (db *DB) Select(name string) *model.Product {
+	sink("SELECT FROM " + db.name + " " + name)
+	return nil
+}
+--- internal/handler/handler.go
+package handler
+
+import "example.com/shop/internal/model"
+
+type Storage interface {
+	Insert(model.Product)
+	Select(name string) *model.Product
+}
+
+type Handler struct{ storage Storage }
+
+func New(storage Storage) *Handler { return &Handler{storage} }
+
+func (h *Handler) Create(name, price string) {
+	p := model.Product{Name: name}
+	p.Price = price
+	h.storage.Insert(p)
+}
+
+func (h *Handler) Show(name string) {
+	h.storage.Select(name)
+}
+
+=== service-registry-filled-in-init
+--- go.mod
+module example.com/convert
+
+go 1.22
+--- main.go
+package main
+
+import (
+	"example.com/convert/formats"
+)
+
+func main() {
+	formats.Write("text", src())
+	formats.Write("size", src())
+}
+--- formats/registry.go
+package formats
+
+type Writer interface {
+	Write(value string)
+}
+
+var writers = map[string]Writer{}
+
+func Register(name string, w Writer) { writers[name] = w }
+
+func Write(name, value string) {
+	if w, ok := writers[name]; ok {
+		w.Write(value)
+	}
+}
+--- formats/text.go
+package formats
+
+type text struct{}
+
+func init() { Register("text", text{}) }
+
+func (text) Write(value string) {
+	sink(value) //~ report, gap #35
+}
+--- formats/size.go
+package formats
+
+type size struct{}
+
+func init() { Register("size", size{}) }
+
+func (size) Write(value string) {
+	kind := "short"
+	if len(value) > 80 {
+		kind = "long"
+	}
+	sink(kind)
+}
+
+=== service-once-and-shared-instance
+package m
+
+import "sync"
+
+type settings struct {
+	address string
+	retries int
+}
+
+var (
+	once   sync.Once
+	shared *settings
+)
+
+func current() *settings {
+	once.Do(func() {
+		shared = &settings{retries: 3}
+		shared.address = src()
+	})
+	return shared
+}
+
+func f() {
+	sink(current().address) //~ report, gap #18 #48
+	sink(current().retries)
+}
+
+=== service-retries-until-it-works
+package m
+
+import (
+	"errors"
+	"fmt"
+)
+
+var errBusy = errors.New("busy")
+
+func retry(limit int, action func(attempt int) (string, error)) (string, error) {
+	var last error
+	for attempt := 1; attempt <= limit; attempt++ {
+		answer, err := action(attempt)
+		if err == nil {
+			return answer, nil
+		}
+		if !errors.Is(err, errBusy) {
+			return "", err
+		}
+		last = err
+	}
+	return "", fmt.Errorf("after %d attempts: %w", limit, last)
+}
+
+func f() {
+	address := src()
+	answer, err := retry(3, func(attempt int) (string, error) {
+		if attempt < 2 {
+			return "", errBusy
+		}
+		return "answer of " + address, nil
+	})
+	sink(answer) //~ report
+	sink(err) //~ clean, gap no-issue: all results of a call that is not followed take its taint
+	answer, _ = retry(3, func(int) (string, error) { return "ok", nil })
+	sink(answer)
+}
+
+=== service-tree-with-methods
+package m
+
+type node struct {
+	key, value  string
+	left, right *node
+}
+
+type tree struct {
+	root *node
+	size int
+}
+
+func (t *tree) put(key, value string) {
+	place := &t.root
+	for *place != nil {
+		switch {
+		case key < (*place).key:
+			place = &(*place).left
+		case key > (*place).key:
+			place = &(*place).right
+		default:
+			(*place).value = value
+			return
+		}
+	}
+	*place = &node{key: key, value: value}
+	t.size++
+}
+
+func (t *tree) get(key string) string {
+	n := t.root
+	for n != nil && n.key != key {
+		if key < n.key {
+			n = n.left
+		} else {
+			n = n.right
+		}
+	}
+	if n == nil {
+		return ""
+	}
+	return n.value
+}
+
+func f() {
+	var names, cities tree
+	names.put("m", "ok")
+	names.put("a", src())
+	cities.put("m", "ok")
+	sink(names.get("a")) //~ report, gap not-planned: a second name for the same data
+	sink(cities.get("m"))
+	sink(names.size)
+}

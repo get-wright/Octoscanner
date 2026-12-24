@@ -1,0 +1,548 @@
+Command line tools and daemons, with rules for command injection, format strings, unsafe copies, paths
+and SQL that use the real names of the C library.
+
+=== cli-command-from-options
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: optarg
+  - pattern: getenv(...)
+pattern-sinks:
+  - pattern: system(...)
+  - patterns:
+      - pattern: popen($COMMAND, ...)
+      - focus-metavariable: $COMMAND
+--- a.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+static int make_archive(const char *folder, int level) {
+    char command[512];
+    int length = snprintf(command, sizeof command, "tar c %s | gzip -%d > backup.tgz", folder, level);
+    if (length < 0 || (size_t)length >= sizeof command) {
+        fprintf(stderr, "folder name is too long\n");
+        return -1;
+    }
+    return system(command); //~ report
+}
+
+static int make_archive_directly(const char *folder) {
+    int status;
+    pid_t child = fork();
+    if (child == 0) {
+        execlp("tar", "tar", "czf", "backup.tgz", "--", folder, (char *)NULL);
+        _exit(127);
+    }
+    waitpid(child, &status, 0);
+    return status;
+}
+
+int main(int argc, char **argv) {
+    const char *folder = ".";
+    int level = 6, direct = 0, option;
+    while ((option = getopt(argc, argv, "df:l:")) != -1) {
+        switch (option) {
+        case 'f':
+            folder = optarg;
+            break;
+        case 'l':
+            level = 9;
+            break;
+        case 'd':
+            direct = 1;
+            break;
+        default:
+            fprintf(stderr, "usage: %s [-d] [-f folder] [-l level]\n", argv[0]);
+            return 2;
+        }
+    }
+    system("sync");
+    return direct ? make_archive_directly(folder) : make_archive(folder, level);
+}
+
+=== cli-pager-from-environment
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern: popen($COMMAND, ...)
+      - focus-metavariable: $COMMAND
+--- a.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static FILE *open_pager(void) {
+    const char *pager = getenv("PAGER");
+    if (pager == NULL || *pager == '\0')
+        pager = "less";
+    if (strcmp(pager, "cat") == 0)
+        return stdout;
+    return popen(pager, "w"); //~ report
+}
+
+static FILE *open_known_pager(void) {
+    const char *wanted = getenv("PAGER");
+    const char *pager = "less";
+    if (wanted != NULL && strcmp(wanted, "more") == 0)
+        pager = "more";
+    return popen(pager, "w");
+}
+
+int main(int argc, char **argv) {
+    FILE *out = argc > 1 ? open_known_pager() : open_pager();
+    if (out == NULL) {
+        perror("pager");
+        return 1;
+    }
+    fprintf(out, "%d arguments for %s\n", argc, argv[0]);
+    return pclose(out);
+}
+
+=== cli-message-as-format
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: printf($FORMAT, ...)
+          - pattern: fprintf($STREAM, $FORMAT, ...)
+          - pattern: snprintf($TO, $SIZE, $FORMAT, ...)
+          - pattern: syslog($LEVEL, $FORMAT, ...)
+      - focus-metavariable: $FORMAT
+--- a.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <syslog.h>
+
+static void report(int level, const char *message) {
+    if (level > LOG_WARNING) {
+        syslog(level, "%s", message);
+        return;
+    }
+    syslog(level, message); //~ report
+}
+
+static void greet(const char *user) {
+    char line[64];
+    snprintf(line, sizeof line, "hello %s\n", user);
+    printf("%s", line);
+    printf(line); //~ report
+}
+
+int main(void) {
+    const char *user = getenv("USER");
+    if (user == NULL) {
+        fprintf(stderr, "who are you?\n");
+        return 1;
+    }
+    greet(user);
+    report(LOG_ERR, user);
+    report(LOG_INFO, "started");
+    fprintf(stderr, user); //~ report
+    fprintf(stderr, "%s\n", user);
+    return 0;
+}
+
+=== cli-copy-into-fixed-buffer
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $ARGUMENTS[$I]
+      - pattern-inside: |
+          int main(int $COUNT, char **$ARGUMENTS) {
+              ...
+          }
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: strcpy($TO, $FROM)
+          - pattern: strcat($TO, $FROM)
+          - pattern: sprintf($TO, $FORMAT, ..., $FROM, ...)
+      - focus-metavariable: $FROM
+--- a.c
+#include <stdio.h>
+#include <string.h>
+
+struct target {
+    char name[32];
+    char kind[8];
+};
+
+static void set_name(struct target *target, const char *name) {
+    strcpy(target->name, name); //~ report
+    strcpy(target->kind, "file");
+}
+
+static void set_name_safely(struct target *target, const char *name) {
+    strncpy(target->name, name, sizeof target->name - 1);
+    target->name[sizeof target->name - 1] = '\0';
+    strcpy(target->kind, "file");
+}
+
+int main(int argc, char **argv) {
+    struct target first = {"", ""}, second = {"", ""};
+    char title[64] = "copy of ";
+    if (argc < 3)
+        return 2;
+    set_name(&first, argv[1]);
+    set_name_safely(&second, argv[2]);
+    strcat(title, "a file");
+    strcat(title, argv[1]); //~ report
+    sprintf(title, "%d %s", argc, argv[2]); //~ report
+    puts(title);
+    return 0;
+}
+
+=== cli-path-outside-the-folder
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv("PATH_INFO")
+pattern-sanitizers:
+  - pattern: basename(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: fopen($PATH, ...)
+          - pattern: open($PATH, ...)
+      - focus-metavariable: $PATH
+--- a.c
+#include <fcntl.h>
+#include <libgen.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ROOT "/srv/www"
+
+static int send_file(FILE *file) {
+    char block[512];
+    size_t count;
+    while ((count = fread(block, 1, sizeof block, file)) > 0)
+        fwrite(block, 1, count, stdout);
+    return fclose(file);
+}
+
+static int serve(const char *wanted) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s", ROOT, wanted);
+    FILE *file = fopen(path, "rb"); //~ report
+    return file ? send_file(file) : -1;
+}
+
+static int serve_name(const char *wanted) {
+    char path[256];
+    char *copy = strdup(wanted);
+    snprintf(path, sizeof path, "%s/%s", ROOT, basename(copy));
+    int descriptor = open(path, O_RDONLY);
+    free(copy);
+    return descriptor < 0 ? -1 : send_file(fdopen(descriptor, "rb"));
+}
+
+int main(void) {
+    const char *wanted = getenv("PATH_INFO");
+    if (wanted == NULL)
+        return 1;
+    puts("Content-Type: application/octet-stream\n");
+    return serve_name(wanted) == 0 ? 0 : serve(wanted);
+}
+
+=== cli-query-from-pieces
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: sqlite3_exec($DB, $SQL, ...)
+          - pattern: sqlite3_prepare_v2($DB, $SQL, ...)
+      - focus-metavariable: $SQL
+--- a.c
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int remove_user(sqlite3 *db, const char *name) {
+    char sql[256];
+    char *error = NULL;
+    snprintf(sql, sizeof sql, "DELETE FROM user WHERE name = '%s'", name);
+    if (sqlite3_exec(db, sql, NULL, NULL, &error) != SQLITE_OK) { //~ report
+        fprintf(stderr, "%s\n", error);
+        sqlite3_free(error);
+        return -1;
+    }
+    return 0;
+}
+
+static int remove_group(sqlite3 *db, const char *name) {
+    sqlite3_stmt *statement;
+    const char *sql = "DELETE FROM team WHERE name = ?";
+    if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(statement, 1, name, -1, SQLITE_STATIC);
+    int status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    return status == SQLITE_DONE ? 0 : -1;
+}
+
+int main(void) {
+    sqlite3 *db;
+    const char *name = getenv("NAME");
+    if (name == NULL || sqlite3_open("user.db", &db) != SQLITE_OK)
+        return 1;
+    int status = remove_group(db, name) | remove_user(db, name);
+    sqlite3_close(db);
+    return status;
+}
+
+=== cli-size-from-outside
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: atoi(...)
+  - pattern: strtoul(...)
+pattern-sinks:
+  - patterns:
+      - pattern: malloc($COUNT * $SIZE)
+      - focus-metavariable: $COUNT
+  - patterns:
+      - pattern: memcpy($TO, $FROM, $LENGTH)
+      - focus-metavariable: $LENGTH
+--- a.c
+#include <stdlib.h>
+#include <string.h>
+
+struct point {
+    int x, y;
+};
+
+static struct point *new_points(size_t count) {
+    struct point *points = malloc(count * sizeof *points); //~ report
+    return points;
+}
+
+static struct point *new_points_safely(size_t count) {
+    return calloc(count, sizeof(struct point));
+}
+
+static void copy_head(char *to, const char *from, size_t length) {
+    size_t limit = 16;
+    if (length > limit)
+        memcpy(to, from, limit);
+    else
+        memcpy(to, from, length); //~ report
+}
+
+int main(int argc, char **argv) {
+    char head[16];
+    if (argc < 3)
+        return 2;
+    struct point *points = new_points(atoi(argv[1]));
+    struct point *others = new_points_safely(atoi(argv[1]));
+    copy_head(head, argv[2], strtoul(argv[1], NULL, 10));
+    free(points);
+    free(others);
+    return 0;
+}
+
+=== cli-plugin-from-environment
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+  - pattern: secure_getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: dlopen($PATH, ...)
+          - pattern: execl("/bin/sh", $NAME, "-c", $PATH, ...)
+          - pattern: execv($PATH, ...)
+      - focus-metavariable: $PATH
+--- a.c
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef int (*plugin_main)(void);
+
+static int run_plugin(const char *folder, const char *name) {
+    size_t size = strlen(folder) + strlen(name) + sizeof "/.so";
+    char *path = malloc(size);
+    snprintf(path, size, "%s/%s.so", folder, name);
+    void *plugin = dlopen(path, RTLD_NOW); //~ report
+    free(path);
+    if (plugin == NULL) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 1;
+    }
+    plugin_main start = (plugin_main)dlsym(plugin, name);
+    return start ? start() : 1;
+}
+
+static void run_hook(void) {
+    char *hook = getenv("HOOK");
+    if (hook != NULL)
+        execl("/bin/sh", "sh", "-c", hook, (char *)NULL); //~ report
+}
+
+static void run_editor(void) {
+    char *file = getenv("FILE");
+    char *arguments[] = {"/usr/bin/vi", file, NULL};
+    execv(arguments[0], arguments); //~ clean, gap no-issue: one tainted value taints the whole initializer
+}
+
+int main(void) {
+    const char *folder = getenv("PLUGINS");
+    void *own = dlopen("/usr/lib/tool/base.so", RTLD_LAZY);
+    if (own == NULL)
+        run_hook();
+    run_editor();
+    return run_plugin(folder ? folder : "/usr/lib/tool", "extra");
+}
+
+=== cli-line-from-the-network
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-either:
+          - pattern: recv($SOCKET, $BUFFER, ...)
+          - pattern: read($SOCKET, $BUFFER, ...)
+      - focus-metavariable: $BUFFER
+    by-side-effect: true
+pattern-sinks:
+  - pattern: system(...)
+--- a.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static ssize_t read_line(int client, char *line, size_t size) {
+    ssize_t count = recv(client, line, size - 1, 0);
+    if (count < 0)
+        return -1;
+    line[count] = '\0';
+    line[strcspn(line, "\r\n")] = '\0';
+    return count;
+}
+
+static void handle(int client) {
+    char line[128], command[160];
+    if (read_line(client, line, sizeof line) <= 0)
+        return;
+    if (strncmp(line, "PING ", 5) == 0) {
+        snprintf(command, sizeof command, "ping -c1 %s", line + 5);
+        system(command); //~ report, gap #44
+    } else if (strcmp(line, "SYNC") == 0) {
+        snprintf(command, sizeof command, "sync -f %s", "/srv");
+        system(command);
+    }
+    close(client);
+}
+
+int main(void) {
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    listen(server, 8);
+    for (;;)
+        handle(accept(server, NULL, NULL));
+}
+
+=== cli-first-line-of-a-program
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: fgets(...)
+  - pattern: fgetc(...)
+pattern-sinks:
+  - patterns:
+      - pattern: unlink($PATH)
+      - focus-metavariable: $PATH
+--- a.c
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static char *first_line(const char *command, char *line, int size) {
+    FILE *out = popen(command, "r");
+    if (out == NULL)
+        return NULL;
+    char *read = fgets(line, size, out);
+    pclose(out);
+    if (read != NULL)
+        read[strcspn(read, "\n")] = '\0';
+    return read;
+}
+
+static int count_lines(FILE *file) {
+    int c, count = 0;
+    while ((c = fgetc(file)) != EOF)
+        if (c == '\n')
+            count++;
+    return count;
+}
+
+int main(void) {
+    char line[256], name[64];
+    char *oldest = first_line("ls -tr /srv/cache", line, sizeof line);
+    if (oldest != NULL)
+        unlink(oldest); //~ report
+    snprintf(name, sizeof name, "/srv/cache/%s", "index");
+    unlink(name);
+    printf("%d lines\n", count_lines(stdin));
+    return 0;
+}
+
+=== cli-hidden-password
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getpass(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: fprintf($FILE, $FORMAT, ..., $VALUE, ...)
+          - pattern: syslog($LEVEL, $FORMAT, ..., $VALUE, ...)
+      - focus-metavariable: $VALUE
+--- a.c
+#include <stdio.h>
+#include <string.h>
+#include <syslog.h>
+#include <unistd.h>
+
+struct login {
+    const char *user;
+    const char *password;
+    int attempts;
+};
+
+static int check(const struct login *login) {
+    return strlen(login->password) > 8;
+}
+
+static void write_log(const struct login *login) {
+    syslog(LOG_INFO, "login of %s", login->user);
+    syslog(LOG_DEBUG, "password %s", login->password); //~ report
+    fprintf(stderr, "attempt %d\n", login->attempts);
+}
+
+int main(int argc, char **argv) {
+    struct login login;
+    login.user = argc > 1 ? argv[1] : "root";
+    login.password = getpass("Password: ");
+    login.attempts = 1;
+    write_log(&login);
+    return check(&login) ? 0 : 1;
+}

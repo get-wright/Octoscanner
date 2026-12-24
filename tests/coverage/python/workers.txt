@@ -1,0 +1,444 @@
+Background work: queues, threads, asyncio, retries, pipelines and state machines, each with a value
+that arrives and one next to it that does not.
+
+=== worker-thread-with-queue
+import queue
+import threading
+
+
+class Worker(threading.Thread):
+    def __init__(self, jobs):
+        super().__init__(daemon=True)
+        self.jobs = jobs
+        self.done = 0
+
+    def run(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                break
+            self.handle(job)
+            self.done += 1
+
+    def handle(self, job):
+        sink(job["command"]) #~ report, gap #18
+        sink(self.done)
+
+
+def main():
+    jobs = queue.Queue()
+    worker = Worker(jobs)
+    worker.start()
+    jobs.put({"command": src()})
+    jobs.put(None)
+    worker.join()
+
+=== worker-queue-in-one-function
+import queue
+
+
+def drain(jobs):
+    found = []
+    while not jobs.empty():
+        found.append(jobs.get_nowait())
+    return found
+
+
+def main():
+    urgent = queue.Queue()
+    normal = queue.Queue()
+    urgent.put(src())
+    normal.put("ok")
+    for job in drain(urgent):
+        sink(job) #~ report, gap #18
+    for job in drain(normal):
+        sink(job)
+
+=== worker-asyncio-queue
+import asyncio
+
+
+async def produce(jobs, values):
+    for value in values:
+        await jobs.put(value)
+    await jobs.put(None)
+
+
+async def consume(jobs):
+    while True:
+        value = await jobs.get()
+        if value is None:
+            return
+        sink(value) #~ report, gap #18
+
+
+async def main():
+    jobs = asyncio.Queue(maxsize=2)
+    consumer = asyncio.create_task(consume(jobs))
+    await produce(jobs, ["ok", src()])
+    await consumer
+
+=== worker-task-group
+import asyncio
+
+
+async def load(name, delay):
+    await asyncio.sleep(delay)
+    return f"content of {name}"
+
+
+async def main():
+    async with asyncio.TaskGroup() as group:
+        first = group.create_task(load(src(), 0))
+        second = group.create_task(load("ok", 0))
+    sink(first.result()) #~ report
+    sink(second.result())
+
+=== worker-retry-loop
+import time
+
+
+class TemporaryError(Exception):
+    pass
+
+
+attempts = []
+
+
+def request(address):
+    attempts.append(address)
+    if len(attempts) < 3:
+        raise TemporaryError("try again")
+    return "answer from " + address
+
+
+def with_retries(address, limit=5):
+    answer = None
+    for attempt in range(limit):
+        try:
+            answer = request(address)
+        except TemporaryError as error:
+            time.sleep(0)
+            sink(attempt)
+            continue
+        else:
+            break
+    return answer
+
+
+def main():
+    sink(with_retries(src())) #~ report
+
+=== worker-retry-decorator
+import functools
+
+
+def retry(times):
+    def decorate(function):
+        @functools.wraps(function)
+        def wrapper(*args, **kwargs):
+            for attempt in range(times):
+                try:
+                    return function(*args, **kwargs)
+                except OSError:
+                    if attempt == times - 1:
+                        raise
+        return wrapper
+    return decorate
+
+
+@retry(times=3)
+def download(address, folder="/tmp"):
+    sink(address) #~ report
+    sink(folder)
+    return "saved " + address
+
+
+def main():
+    sink(download(src())) #~ report
+
+=== worker-pipeline-of-generators
+def read_lines():
+    for line in [src(), "# comment", "ok"]:
+        yield line
+
+
+def without_comments(lines):
+    for line in lines:
+        if not line.startswith("#"):
+            yield line
+
+
+def in_batches(lines, size):
+    batch = []
+    for line in lines:
+        batch.append(line)
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def main():
+    for batch in in_batches(without_comments(read_lines()), 2):
+        sink(" ".join(batch)) #~ report, gap #31
+    for batch in in_batches(without_comments(["ok", "ok"]), 2):
+        sink(" ".join(batch))
+
+=== worker-event-handlers
+class Events:
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, name):
+        def register(handler):
+            self.handlers.setdefault(name, []).append(handler)
+            return handler
+        return register
+
+    def emit(self, name, **details):
+        for handler in self.handlers.get(name, []):
+            handler(**details)
+
+
+events = Events()
+
+
+@events.on("created")
+def write_log(path, size):
+    sink(path) #~ report, gap not-planned: functions kept in tables, fields or parameters
+    sink(size)
+
+
+def main():
+    events.emit("created", path=src(), size=3)
+
+=== worker-state-machine
+class Parser:
+    def __init__(self):
+        self.state = self.in_header
+        self.header = ""
+        self.body = ""
+
+    def feed(self, lines):
+        for line in lines:
+            self.state = self.state(line)
+
+    def in_header(self, line):
+        if not line:
+            return self.in_body
+        self.header = line
+        return self.in_header
+
+    def in_body(self, line):
+        self.body += line
+        return self.in_body
+
+
+def main():
+    parser = Parser()
+    parser.feed(["ok", "", src()])
+    sink(parser.body) #~ report, gap not-planned: functions kept in tables, fields or parameters
+
+=== worker-state-machine-by-name
+class Parser:
+    def __init__(self):
+        self.state = "header"
+        self.header = ""
+        self.body = ""
+
+    def feed(self, line):
+        if self.state == "header":
+            if line:
+                self.header = line
+            else:
+                self.state = "body"
+        elif self.state == "body":
+            self.body += line
+
+
+def main():
+    parser = Parser()
+    parser.feed(src())
+    sink(parser.header) #~ report
+    sink(parser.state)
+
+=== worker-pool-of-connections
+import contextlib
+
+
+class Connection:
+    def __init__(self, address):
+        self.address = address
+        self.sent = []
+
+    def send(self, text):
+        self.sent.append(text)
+        sink(text) #~ report, gap #31 #36
+
+
+class Pool:
+    def __init__(self, address, size):
+        self.free = [Connection(address) for _ in range(size)]
+
+    @contextlib.contextmanager
+    def connection(self):
+        connection = self.free.pop()
+        try:
+            yield connection
+        finally:
+            self.free.append(connection)
+
+
+def main():
+    pool = Pool("ok", 2)
+    with pool.connection() as connection:
+        connection.send(src())
+        sink(connection.address)
+
+=== worker-lock-and-shared-results
+import threading
+
+
+class Results:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.values = []
+        self.errors = []
+
+    def add(self, value):
+        with self.lock:
+            self.values.append(value)
+
+    def fail(self, message):
+        with self.lock:
+            self.errors.append(message)
+
+
+def work(name, results):
+    if name:
+        results.add("done " + name)
+    else:
+        results.fail("no name")
+
+
+def main():
+    results = Results()
+    threads = [threading.Thread(target=work, args=(name, results)) for name in [src(), ""]]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    sink(results.values[0]) #~ report, gap #18
+    sink(results.errors[0])
+
+=== worker-callback-with-result
+class Client:
+    def __init__(self, base):
+        self.base = base
+
+    def fetch(self, path, on_success, on_error):
+        if path.startswith("/missing"):
+            on_error("no such path")
+        else:
+            on_success(self.base + path)
+
+
+class Page:
+    def __init__(self):
+        self.title = ""
+        self.problem = ""
+
+    def loaded(self, text):
+        self.title = text
+
+    def failed(self, reason):
+        self.problem = reason
+
+
+def main():
+    page = Page()
+    client = Client("ok")
+    client.fetch(src(), page.loaded, page.failed)
+    client.fetch("/missing", page.loaded, page.failed)
+    sink(page.title) #~ report, gap not-planned: functions kept in tables, fields or parameters
+    sink(page.problem)
+
+=== worker-schedule-by-priority
+import heapq
+import itertools
+
+
+class Schedule:
+    def __init__(self):
+        self.heap = []
+        self.counter = itertools.count()
+
+    def add(self, priority, job):
+        heapq.heappush(self.heap, (priority, next(self.counter), job))
+
+    def next_job(self):
+        priority, _, job = heapq.heappop(self.heap)
+        return job
+
+
+def main():
+    schedule = Schedule()
+    schedule.add(2, src())
+    sink(schedule.next_job()) #~ report, gap #18
+
+=== worker-timeout-gives-fallback
+import asyncio
+
+
+async def slow_answer(question):
+    await asyncio.sleep(0)
+    return "answer to " + question
+
+
+async def ask(question, fallback):
+    try:
+        return await asyncio.wait_for(slow_answer(question), timeout=5)
+    except asyncio.TimeoutError:
+        return fallback
+
+
+async def ask_fallback(question, fallback):
+    try:
+        await asyncio.wait_for(asyncio.sleep(1), timeout=0.001)
+    except asyncio.TimeoutError:
+        return fallback
+    return "too fast"
+
+
+async def main():
+    sink(await ask(src(), "ok")) #~ report
+    sink(await ask_fallback(src(), "ok"))
+
+=== worker-async-iterator-class
+import asyncio
+
+
+class Lines:
+    def __init__(self, lines):
+        self.lines = list(lines)
+        self.position = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.position == len(self.lines):
+            raise StopAsyncIteration
+        line = self.lines[self.position]
+        self.position += 1
+        await asyncio.sleep(0)
+        return line
+
+
+async def main():
+    async for line in Lines([src()]):
+        sink(line) #~ report
+    async for line in Lines(["ok"]):
+        sink(line)

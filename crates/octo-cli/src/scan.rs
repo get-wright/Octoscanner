@@ -1,6 +1,7 @@
 use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
+use crate::ignore_files::IgnoreRules;
 use clap::ValueEnum;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -27,7 +28,7 @@ use octo_taint::{
     BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
     TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
     compute_lost_scope, compute_relevant_funcs, solve_taint_flows, solve_taint_rule,
-    solve_taint_rule_with_bound_specs,
+    solve_taint_rule_with_bound_specs, unanalyzed_matches,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -93,6 +94,8 @@ pub(crate) struct TargetFile {
 pub(crate) struct DiscoveryOutput {
     pub(crate) targets: Vec<TargetFile>,
     pub(crate) skipped_paths: Vec<String>,
+    /// With the reason. What such a file would leave out is scanned.
+    pub(crate) unused_ignore_files: BTreeSet<String>,
     pub(crate) probe_root: PathBuf,
     header_base_dir: Option<PathBuf>,
 }
@@ -325,7 +328,7 @@ struct CTaintFileData {
     file_id: FileId,
     cfgs: FileCfgs,
     summary: CFileIndexSummary,
-    bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    bound_specs: TuSpecs,
     rule_ids: BTreeSet<RuleId>,
     local_header_rels: FxHashMap<FileId, String>,
 }
@@ -334,7 +337,7 @@ struct CppTaintFileData {
     file_id: FileId,
     cfgs: FileCfgs,
     summary: CppFileIndexSummary,
-    bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    bound_specs: TuSpecs,
     rule_ids: BTreeSet<RuleId>,
     local_header_rels: FxHashMap<FileId, String>,
 }
@@ -567,16 +570,20 @@ pub(crate) fn is_active_target_language(lang: LanguageId, active_langs: &[Langua
     active_langs.contains(&lang)
 }
 
+/// The rule matches of one C or C++ translation unit.
+#[derive(Clone, Default)]
+pub(crate) struct TuSpecs {
+    pub(crate) bound: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    pub(crate) unanalyzed: Vec<IncompleteSiteKey>,
+}
+
 pub(crate) fn bind_tu_taint_specs(
     file_cfgs: &FileCfgs,
     ast: &NormalizedAst,
     raw_taint_specs: &[RawSpecMatch],
     indirect_sink_hints: &[IndirectSinkHint],
     matched_indirect_sites: &mut FxHashSet<(CallableId, IlNodeId)>,
-) -> (
-    BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
-    BTreeSet<RuleId>,
-) {
+) -> (TuSpecs, BTreeSet<RuleId>) {
     let mut rule_ids: BTreeSet<RuleId> = BTreeSet::new();
     for spec in raw_taint_specs {
         rule_ids.insert(spec.rule_id);
@@ -603,14 +610,38 @@ pub(crate) fn bind_tu_taint_specs(
             }
         }
     }
-    (bound_specs, rule_ids)
+    let specs = TuSpecs {
+        bound: bound_specs,
+        unanalyzed: unanalyzed_matches(file_cfgs, ast, raw_taint_specs),
+    };
+    (specs, rule_ids)
+}
+
+/// The matches that no translation unit takes up. A header is analyzed once for each file that
+/// includes it, and can hold code that makes sense in only some of them.
+pub(crate) fn unanalyzed_in_all<'a>(
+    units: impl Iterator<Item = &'a TuSpecs> + Clone,
+) -> impl Iterator<Item = IncompleteSiteKey> {
+    let mut lost: FxHashSet<IncompleteSiteKey> = units
+        .clone()
+        .flat_map(|unit| unit.unanalyzed.iter().copied())
+        .collect();
+    if !lost.is_empty() {
+        for (&(_, rule), bound) in units.flat_map(|unit| &unit.bound) {
+            for (file, span) in bound.places() {
+                let code = IncompleteCode::UnsupportedLanguageConstruct;
+                lost.remove(&IncompleteSiteKey::new(file, span, code, Some(rule)));
+            }
+        }
+    }
+    lost.into_iter()
 }
 
 pub(crate) fn remap_tu_headers(
     local_header_rels: &FxHashMap<FileId, String>,
     cfgs: &mut FileCfgs,
     remap_summary: impl FnOnce(&dyn Fn(FileId) -> FileId),
-    bound_specs: &mut BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    specs: &mut TuSpecs,
     resolve_fid: &dyn Fn(&str, FileId) -> FileId,
 ) {
     if local_header_rels.is_empty() {
@@ -626,17 +657,15 @@ pub(crate) fn remap_tu_headers(
         cfg.remap_origin_files(map_file);
     }
     remap_summary(&map_file);
-    for bound in bound_specs.values_mut() {
+    for bound in specs.bound.values_mut() {
         bound.remap_files(map_file);
+    }
+    for site in &mut specs.unanalyzed {
+        site.file = map_file(site.file);
     }
 }
 
-type PreboundFileRef<'a> = (
-    FileId,
-    &'a FileCfgs,
-    &'a BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
-    &'a BTreeSet<RuleId>,
-);
+type PreboundFileRef<'a> = (FileId, &'a FileCfgs, &'a TuSpecs, &'a BTreeSet<RuleId>);
 
 #[allow(clippy::too_many_arguments)]
 fn solve_and_materialize_prebound(
@@ -656,20 +685,25 @@ fn solve_and_materialize_prebound(
         program_model.incomplete.clone(),
         false,
     );
+    record_incomplete(
+        interproc_acc.all_incomplete,
+        unanalyzed_in_all(files.iter().map(|&(_, _, specs, _)| specs)),
+        false,
+    );
 
     let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
     let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
     let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
     let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> = BTreeMap::new();
 
-    for &(file_id, cfgs, bound_specs, rids) in files {
+    for &(file_id, cfgs, specs, rids) in files {
         for &rid in rids {
             rule_ids_set.insert(rid);
         }
         for cfg in &cfgs.cfgs {
             if let Some(fid) = program_model.func_id(file_id, cfg.callable) {
                 cfg_map.insert(fid, cfg);
-                for (&(cid, rid), bs) in bound_specs {
+                for (&(cid, rid), bs) in &specs.bound {
                     if cid == cfg.callable {
                         bound_by_rule.entry(rid).or_default().insert(fid, bs);
                     }
@@ -973,6 +1007,7 @@ pub fn run_scan_with_cfg_threshold(
                 DiscoveryOutput {
                     targets: Vec::new(),
                     skipped_paths: Vec::new(),
+                    unused_ignore_files: BTreeSet::new(),
                     probe_root: PathBuf::from("."),
                     header_base_dir: None,
                 },
@@ -988,6 +1023,7 @@ pub fn run_scan_with_cfg_threshold(
         eprintln!("cancelled: scan interrupted by signal");
         return ExitCode::from(130);
     }
+    warn_of_unused_ignore_files(&discovery.unused_ignore_files);
     if discovery.targets.is_empty() && !discovery_timed_out {
         eprintln!(
             "warning: no file was scanned: none fits the paths, the filters and the languages of the rules"
@@ -1463,6 +1499,12 @@ pub fn run_scan_with_cfg_threshold(
 
                     if has_taint_rules {
                         let mut file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                        let lost = unanalyzed_matches(
+                            &file_cfgs,
+                            &lowered.ast,
+                            &match_out.raw_taint_specs,
+                        );
+                        record_incomplete(&mut acc.incomplete, lost, false);
                         if target.language == LanguageId::Python {
                             let summary = extract_file_index_summary(
                                 target.file_id,
@@ -2142,6 +2184,12 @@ pub(crate) fn discover_targets(
     walk_roots(resolve_roots(roots, opts.cancel)?, active_langs, opts)
 }
 
+pub(crate) fn warn_of_unused_ignore_files(files: &BTreeSet<String>) {
+    for file in files {
+        eprintln!("warning: ignore file not used, so more files may be scanned: {file}");
+    }
+}
+
 fn resolve_roots(roots: &[PathBuf], cancel: &AtomicBool) -> Result<ResolvedRoots, DiscoveryError> {
     // Validate & canonicalize all roots up front to compute a collision-free common ancestor for multi-root scans.
     let mut resolved_roots: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(roots.len());
@@ -2228,8 +2276,20 @@ fn walk_roots(
     };
 
     let single_mode = resolved_roots.len() == 1;
+    let mut unused_ignore_files = BTreeSet::new();
+
+    let check_may_go_on = || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DiscoveryError::Cancelled);
+        }
+        if scan_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(DiscoveryError::ScanTimedOut);
+        }
+        Ok(())
+    };
 
     for (root, canon_root, is_dir) in &resolved_roots {
+        check_may_go_on()?;
         let single_root = if single_mode {
             Some(root.as_path())
         } else {
@@ -2242,43 +2302,45 @@ fn walk_roots(
         }
 
         let mut builder = WalkBuilder::new(root);
-        builder
-            .standard_filters(false)
-            .hidden(false)
-            .ignore(false)
-            .parents(true)
-            .add_custom_ignore_filename(".octoscannerignore")
-            .git_ignore(!no_gitignore)
-            .git_global(!no_gitignore)
-            .git_exclude(!no_gitignore)
-            .require_git(false);
+        builder.standard_filters(false);
 
+        let ignore_rules = Arc::new(Mutex::new(IgnoreRules::new(canon_root, no_gitignore)));
+        let ignore_rules_cb = Arc::clone(&ignore_rules);
+        let canon_root = canon_root.clone();
         let root_clone = root.clone();
         let skipped_dirs: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let skipped_dirs_cb = Arc::clone(&skipped_dirs);
         builder.filter_entry(move |entry| {
             let path = entry.path();
-            if path == root_clone {
+            let Ok(below_root) = path.strip_prefix(&root_clone) else {
+                return true;
+            };
+            if below_root.as_os_str().is_empty() {
                 return true;
             }
-            if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && let Some(is_git) = classify_excluded_dir(path, include_tests)
-            {
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            let canon = canon_root.join(below_root);
+            let Ok(mut ignore_rules) = ignore_rules_cb.lock() else {
+                return true;
+            };
+            if ignore_rules.is_ignored(&canon, is_dir) {
+                return false;
+            }
+            if !is_dir {
+                return true;
+            }
+            if let Some(is_git) = classify_excluded_dir(path, include_tests) {
                 if !is_git && let Ok(mut guard) = skipped_dirs_cb.lock() {
                     guard.push(path.to_path_buf());
                 }
                 return false;
             }
+            ignore_rules.add_folder(&canon);
             true
         });
 
         for entry_res in builder.build() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(DiscoveryError::Cancelled);
-            }
-            if scan_deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(DiscoveryError::ScanTimedOut);
-            }
+            check_may_go_on()?;
             let entry = entry_res.map_err(|err| {
                 format!(
                     "failed to traverse target directory `{}`: {err}",
@@ -2306,6 +2368,9 @@ fn walk_roots(
             for dir in guard.iter() {
                 registry.record_skipped(dir, single_root);
             }
+        }
+        if let Ok(mut rules) = ignore_rules.lock() {
+            unused_ignore_files.extend(rules.take_unused());
         }
     }
 
@@ -2340,6 +2405,7 @@ fn walk_roots(
     Ok(DiscoveryOutput {
         targets,
         skipped_paths: registry.skipped.into_iter().collect(),
+        unused_ignore_files,
         probe_root,
         header_base_dir,
     })

@@ -849,8 +849,17 @@ fn a_wrong_input_is_an_error_even_if_the_time_is_up() {
     }
     dir.write("notes.txt", "x\n");
     let short = ["--timeout", "0.000001"];
-    let (code, _, stderr) = run_in(&dir, "scan", &[&["p"][..], &short].concat());
-    assert_eq!(code, Some(3), "{stderr}");
+    // A named file that a filter leaves out does not hide that the time is up.
+    let left_out = ["p/d0/a.py", "--exclude", "*.py"];
+    for right in [&["p"][..], &left_out] {
+        let (code, stdout, stderr) = run_in(&dir, "scan", &[right, &short].concat());
+        assert_eq!(code, Some(3), "{right:?}: {stderr}");
+        assert!(stdout.contains("SCAN_TIMEOUT"), "{right:?}: {stdout}");
+        assert!(
+            !stderr.contains("no file was scanned"),
+            "{right:?}: {stderr}"
+        );
+    }
     for wrong in [
         &["p", "--python-root", "no/such"][..],
         &["p", "-I", "no/such"],
