@@ -607,9 +607,13 @@ func Run(s string) {
 --- lib/l_test.go
 package lib_test
 
-import "ex.com/app/lib"
+import (
+	"testing"
 
-func TestRun() { lib.Run(src()) }
+	"ex.com/app/lib"
+)
+
+func TestRun(t *testing.T) { lib.Run(src()) }
 
 === several-programs
 --- go.mod

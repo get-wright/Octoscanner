@@ -121,7 +121,7 @@ type T struct{ m map[string]string }
 func (t *T) Add(s string) { t.m["a"] = s }
 
 func f() {
-	t := &T{}
+	t := &T{m: map[string]string{}}
 	t.Add(src())
 	sink(t.m["a"]) //~ report
 }
@@ -300,7 +300,7 @@ func f() {
 package m
 
 func f() {
-	a := make([]byte, 3)
+	a := make([]byte, 9)
 	copy(a, src())
 	sink(a) //~ report, gap #22
 }
@@ -310,7 +310,7 @@ package m
 
 func f() {
 	a := make([]byte, 3)
-	b := src()
+	b := []byte(src())
 	copy(b, a)
 	sink(a)
 }
@@ -432,6 +432,6 @@ func (w *W) Write(p []byte) (int, error) { w.b = append(w.b, p...); return len(p
 
 func f() {
 	w := &W{}
-	w.Write(src())
+	w.Write([]byte(src()))
 	sink(w.b) //~ report
 }

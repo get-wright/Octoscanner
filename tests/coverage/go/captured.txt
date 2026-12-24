@@ -44,11 +44,12 @@ func f() {
 === captured-by-literal-given-to-unknown-function
 package m
 
-import "ex.com/lib"
+import "sync"
 
 func f() {
 	x := src()
-	lib.Run(func() {
+	var once sync.Once
+	once.Do(func() {
 		sink(x) //~ report, gap #19
 	})
 }

@@ -148,6 +148,8 @@ func (a A) Run(s string) { sink(s) } //~ report, gap #35
 
 func G[T R](x T) { x.Run(src()) }
 
+func h() { G(A{}) }
+
 === variadic-first
 package m
 
@@ -291,9 +293,14 @@ package m
 
 func run(s string) error { return sink(s) } //~ report, gap #19
 
-var rootCmd = &cobra.Command{
+type Command struct {
+	Use  string
+	RunE func(cmd *Command, args []string) error
+}
+
+var rootCmd = &Command{
 	Use: "a",
-	RunE: func(cmd *cobra.Command, args []string) error { return run(src()) },
+	RunE: func(cmd *Command, args []string) error { return run(src()) },
 }
 
 === literal-in-package-map
@@ -393,4 +400,5 @@ var c = &C{Run: g, Log: l}
 
 func f() {
 	c.Log(src())
+	c.Run("ok")
 }

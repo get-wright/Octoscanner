@@ -228,7 +228,18 @@ type A struct{}
 
 func (a A) Run(s string) { sink(s) } //~ report
 
-var a *A
+var a A
+
+func g() { a.Run(src()) }
+
+=== package-variable-typed-with-value
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+var a *A = &A{}
 
 func g() { a.Run(src()) }
 
@@ -333,6 +344,8 @@ func (t *T) Do(s string) { sink(s) }
 type S struct{}
 
 func (s *S) Do(x string) {}
+
+func g(t *T) { t.Do("ok") }
 
 func f(ts []*S) {
 	for _, t := range ts {

@@ -105,8 +105,8 @@ func f() {
 package m
 
 func f() {
-	q := 1
-	q |= src()
+	q := 0
+	q |= nsrc()
 	sink(q) //~ report, gap #22
 }
 
@@ -236,9 +236,7 @@ func f() {
 === select-body
 package m
 
-var c chan int
-
-func f() {
+func f(c chan int) {
 	select {
 	case <-c:
 		d := src()
@@ -249,9 +247,7 @@ func f() {
 === select-body-uses-earlier-value
 package m
 
-var c, e chan int
-
-func f() {
+func f(c, e chan int) {
 	d := src()
 	select {
 	case <-c:
@@ -264,9 +260,7 @@ func f() {
 === select-default
 package m
 
-var c chan int
-
-func f() {
+func f(c chan int) {
 	d := src()
 	select {
 	case <-c:
@@ -278,9 +272,7 @@ func f() {
 === select-assigns
 package m
 
-var c, e chan int
-
-func f() {
+func f(c, e chan int) {
 	d := ""
 	select {
 	case <-c:
@@ -293,9 +285,7 @@ func f() {
 === select-every-case-cleans
 package m
 
-var c, e chan int
-
-func f() {
+func f(c, e chan int) {
 	d := src()
 	select {
 	case <-c:
@@ -329,8 +319,8 @@ func g(c chan int) string {
 	return ""
 }
 
-func f() {
-	sink(g(nil)) //~ report, gap #23
+func f(c chan int) {
+	sink(g(c)) //~ report, gap #23
 }
 
 === select-body-function-literal

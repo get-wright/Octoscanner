@@ -9,7 +9,7 @@ type T struct{ V string }
 
 func f() {
 	var v T
-	json.Unmarshal(src(), &v)
+	json.Unmarshal([]byte(`{"V": "`+src()+`"}`), &v)
 	sink(v.V) //~ report, gap #18
 }
 
@@ -39,9 +39,11 @@ func f() {
 === read-into-buffer
 package m
 
+import "strings"
+
 func f() {
 	b := make([]byte, 9)
-	r := src()
+	r := strings.NewReader(src())
 	n, _ := r.Read(b)
 	sink(b[:n]) //~ report, gap #18
 }
@@ -49,10 +51,13 @@ func f() {
 === read-all
 package m
 
-import "io"
+import (
+	"io"
+	"strings"
+)
 
 func f() {
-	b, err := io.ReadAll(io.LimitReader(src(), 9))
+	b, err := io.ReadAll(io.LimitReader(strings.NewReader(src()), 9))
 	_ = err
 	sink(string(b)) //~ report
 }
@@ -71,10 +76,13 @@ func f() {
 === scanner
 package m
 
-import "bufio"
+import (
+	"bufio"
+	"strings"
+)
 
 func f() {
-	s := bufio.NewScanner(src())
+	s := bufio.NewScanner(strings.NewReader(src()))
 	for s.Scan() {
 		sink(s.Text()) //~ report
 	}
@@ -142,13 +150,18 @@ func f() {
 === handler-literal
 package m
 
-import "net/http"
+import (
+	"net/http"
+	"net/http/httptest"
+)
 
 func f() {
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		d := src(r)
 		sink(d) //~ report
 	})
+	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 }
 
 === errors-as
@@ -160,8 +173,10 @@ type E struct{ m string }
 
 func (e *E) Error() string { return e.m }
 
+func g() error { return &E{m: src()} }
+
 func f() {
-	err := src()
+	err := g()
 	var e *E
 	if errors.As(err, &e) {
 		sink(e.m) //~ report, gap #18
