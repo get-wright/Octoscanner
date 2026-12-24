@@ -1592,6 +1592,25 @@ pub(crate) fn is_cyclic(model: &ProgramModel, scc: &[FuncId]) -> bool {
             .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid))
 }
 
+/// The functions of `scc` so that a fact gets as far up the calls in one round as it can. The order
+/// depends on nothing outside the component, or a watch could see another one than a scan.
+fn callees_first(model: &ProgramModel, scc: &[FuncId]) -> Vec<FuncId> {
+    fn visit(model: &ProgramModel, fid: FuncId, left: &mut BTreeSet<FuncId>, to: &mut Vec<FuncId>) {
+        if left.remove(&fid) {
+            for &callee in model.call_graph.callees_of(fid) {
+                visit(model, callee, left, to);
+            }
+            to.push(fid);
+        }
+    }
+    let mut left = scc.iter().copied().collect();
+    let mut order = Vec::with_capacity(scc.len());
+    for &fid in scc {
+        visit(model, fid, &mut left, &mut order);
+    }
+    order
+}
+
 /// What solving one strongly connected component found, besides the summaries.
 #[derive(Default)]
 struct SolvedComponent {
@@ -1629,9 +1648,10 @@ fn solve_component<'b>(
     } else {
         1
     };
+    let order = callees_first(model, scc);
     for _round in 0..round_cap {
         let mut changed = false;
-        for &fid in scc {
+        for &fid in &order {
             let Some(&cfg) = cfgs.get(&fid) else {
                 continue;
             };

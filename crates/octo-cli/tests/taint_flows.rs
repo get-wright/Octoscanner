@@ -1486,6 +1486,22 @@ fn a_loop_over_many_cases_converges_within_the_iteration_budget() {
     );
 }
 
+/// Seven functions that call each other in a ring, one of which puts the result into a list: every
+/// time around adds a level. The callers stand before the functions that they call.
+#[test]
+fn a_ring_of_calls_that_nests_its_result_settles() {
+    let mut code: String = (0..6)
+        .map(|i| format!("def f{i}(p):\n    return f{}(p)\n", i + 1))
+        .collect();
+    code += "def f6(p):\n    if p.stop:\n        return p\n    l = [0]\n    l[0] = f0(p)\n    return l\n";
+    code += "def main():\n    r = f0(src())\n    sink(r[0][0])\n    sink(1)\n";
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let out = scan(&rules, &[("a.py", &code)], &[]);
+    let last = code.lines().count() as u64;
+    assert_eq!(out.findings(), lines("a.py", &[last - 1]));
+    assert_eq!(out.gap_count("SCC_FIXPOINT_BUDGET_EXCEEDED"), 0);
+}
+
 /// A loop or a recursion that can step to twelve fields finds twelve walks at once. Together they
 /// must stay one walk over twelve fields, not overflow into "anything below the parameter".
 #[test]
