@@ -797,3 +797,27 @@ fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
         "auto q = [](std::string s) { std::vector<std::string> v; v.push_back(s); return v; };\nsink(q(src())); // reached",
     );
 }
+
+#[test]
+fn python_and_cpp_functions_kept_outside_functions_are_called_by_name() {
+    for body in [
+        "g = lambda: src()\nsink(g()) # reached",
+        "g = lambda: src()\ndef f():\n    sink(g()) # reached",
+        "g = lambda x: x\nsink(g(\"a\"))",
+        "g = lambda: clean(src())\nsink(g())",
+        "g = lambda: src()\ndef f():\n    g = lambda: \"a\"\n    sink(g())",
+    ] {
+        check("python", body);
+    }
+    for body in [
+        "auto g = [] { return src(); };\nvoid f() { sink(g()); } // reached",
+        "auto g = [] { return \"a\"; };\nvoid f() { sink(g()); }",
+        "auto g = [y = src()] { sink(y); }; // reached",
+        "auto g = [y = src()] { sink(\"a\"); };",
+        "void f(F g = [] { return src(); }) { sink(g()); } // reached",
+        "void f(F g = [] { return \"a\"; }) { sink(g()); }",
+        "void f() { auto h = [](F g = [] { return src(); }) { sink(g()); }; h(); } // reached",
+    ] {
+        check("cpp", body);
+    }
+}

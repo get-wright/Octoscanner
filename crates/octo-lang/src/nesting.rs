@@ -530,7 +530,11 @@ fn called_var(call: &CallInstr, symbols: &FileSymbols) -> Option<VarBase> {
     match &call.callee {
         CallTarget::Dynamic(callee) => plain_var(callee),
         CallTarget::Direct { origin_ast, .. } => {
-            symbols.symbol_for_node((*origin_ast)?).map(VarBase::Local)
+            let symbol = symbols.symbol_for_node((*origin_ast)?)?;
+            Some(match symbols.symbol(symbol).is_global {
+                true => VarBase::Global(symbol),
+                false => VarBase::Local(symbol),
+            })
         }
         CallTarget::Inner { .. } => None,
     }

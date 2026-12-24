@@ -499,7 +499,6 @@ fn lower_scope_items<'a>(
 
     for kid in kids {
         let node = ast.node(kid);
-        lower_outer_lambdas(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
         match node.kind {
             AstNodeKind::Import => {
                 record_using_declaration(ast, kid, &mut ctx.using_namespaces, &mut ctx.using_decls);
@@ -558,6 +557,7 @@ fn lower_scope_items<'a>(
             }
             _ => {}
         }
+        lower_outer_lambdas(ast, kid, file_id, parent_scope, known_types, resolver, ctx);
     }
 
     ctx.using_namespaces.truncate(saved_ns_len);
@@ -589,7 +589,8 @@ fn lower_class<'a>(
 }
 
 /// Lowers the lambdas of `item`, which is not in a function: those in the value of a variable or
-/// member, and in the default value of a parameter.
+/// member, and in the default value of a parameter that belongs to no body. They are put in a
+/// function of their own, which nothing calls.
 fn lower_outer_lambdas<'a>(
     ast: &'a NormalizedAst,
     item: AstNodeId,
@@ -601,7 +602,8 @@ fn lower_outer_lambdas<'a>(
 ) {
     let node = ast.node(item);
     let holds_values = match node.kind {
-        AstNodeKind::Declaration | AstNodeKind::FunctionDef => true,
+        AstNodeKind::Declaration => true,
+        AstNodeKind::FunctionDef => has_no_body(ast, item),
         _ => node.detail == AstNodeDetail::Container(ContainerKind::StructField),
     };
     let lambdas = if holds_values {
@@ -612,7 +614,8 @@ fn lower_outer_lambdas<'a>(
     if lambdas.is_empty() {
         return;
     }
-    let scope = resolver.push_scope(Some(parent_scope), false, None);
+    let callable = resolver.next_callable();
+    let scope = resolver.push_scope(Some(parent_scope), false, Some(callable));
     let class_name = ctx.class_name.clone();
     let mut var_types = FxHashMap::default();
     let this_sym = class_name.as_ref().map(|class| {
@@ -621,12 +624,11 @@ fn lower_outer_lambdas<'a>(
         this
     });
     let class = class_name.as_deref().unwrap_or_default();
-    // Nothing runs this function: it only gives the lambdas a place.
     let mut builder = CppCfgBuilder::new(
         CppCfgInit {
             ast,
             file_id,
-            callable: CallableId(u32::MAX),
+            callable,
             name: None,
             origin: ast.origin_span(item),
             origin_ast: None,
@@ -635,7 +637,7 @@ fn lower_outer_lambdas<'a>(
             this_sym,
             class_fields: known_types.fields_of(class).cloned().unwrap_or_default(),
             class_methods: known_types.methods_in_hierarchy(class),
-            class_name,
+            class_name: class_name.clone(),
             ns_stack: &ctx.ns_stack,
             base_using_ns: &ctx.using_namespaces,
             var_types,
@@ -647,15 +649,34 @@ fn lower_outer_lambdas<'a>(
         &mut ctx.incomplete,
     );
     for lambda in lambdas {
-        builder.lower_lambda(lambda);
+        let value = builder.lower_lambda(lambda);
+        // `auto f = [] { ... };`
+        let parent = ast.node(lambda).parent.map(|parent| ast.child_ids(parent));
+        if let Some(&[declarator, _]) = parent
+            && let Some(name) = extract_declarator_ident(ast, declarator, false)
+            && let Some(variable) = builder.resolver.symbols.symbol_for_node(name)
+        {
+            let mut dst = Lval::local(variable, Some(name), value.origin);
+            dst.base = VarBase::Global(variable);
+            let origin = value.origin;
+            let kind = IlInstrKind::Assign { dst, src: value };
+            builder.push_instr_flags(None, origin, false, true, kind);
+        }
     }
-    let CppCfgBuilder {
-        lambdas,
-        local_classes,
-        ..
-    } = builder;
-    ctx.add_lambdas(lambdas);
-    for class in local_classes {
+    let built = builder.finish();
+    ctx.metas.push(CppCallableMeta {
+        namespace: ctx.ns_stack.join("::"),
+        class_name,
+        using_namespaces: ctx.using_namespaces.clone(),
+        using_decls: ctx.using_decls.clone(),
+        call_arg_types: built.call_arg_types,
+        call_receiver_types: built.call_receiver_types,
+        call_kind: built.call_kind,
+        ..CppCallableMeta::default()
+    });
+    ctx.cfgs.push(built.cfg);
+    ctx.add_lambdas(built.lambdas);
+    for class in built.local_classes {
         lower_class(
             ast,
             class,
@@ -866,6 +887,9 @@ fn lower_cpp_function<'a>(
         builder.lower_member_initializers(ilist);
     }
 
+    if let Some(params) = params_node {
+        builder.assign_default_lambdas(params);
+    }
     if let Some(body) = body_node {
         builder.lower_block_stmts(ast.child_ids(body), true);
     }
@@ -1198,6 +1222,35 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
     }
 
+    /// Gives a parameter that may be left out of a call its default value, if that has a lambda.
+    fn assign_default_lambdas(&mut self, params: AstNodeId) {
+        let ast = self.ast;
+        for &param in ast.child_ids(params) {
+            let (Some(name), Some(&default)) = (
+                extract_declarator_ident(ast, param, true),
+                ast.child_ids(param).last(),
+            ) else {
+                continue;
+            };
+            if outermost_lambdas(ast, default).is_empty() {
+                continue;
+            }
+            let origin = ast.origin_span(param);
+            let assign = self.new_block();
+            let rest = self.new_block();
+            let is_left_out = Rval::new(None, origin, RvalKind::Literal);
+            self.emit_branch(is_left_out, assign, rest);
+            self.cur_bb = assign;
+            let src = self.lower_expr(default);
+            if let Some(dst) = self.lower_lval(name) {
+                let kind = IlInstrKind::Assign { dst, src };
+                self.push_instr_flags(None, origin, false, true, kind);
+            }
+            self.emit_jump(rest, EdgeKind::Normal);
+            self.cur_bb = rest;
+        }
+    }
+
     /// Lowers a lambda and its creation, and returns its value.
     fn lower_lambda(&mut self, id: AstNodeId) -> Rval {
         let ast = self.ast;
@@ -1223,9 +1276,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             let mut parts = ast.child_ids(declarator).iter().copied();
             parts.find(|&part| ast.node(part).kind == AstNodeKind::Parameters)
         });
-        for lambda in params.map_or(Vec::new(), |params| outermost_lambdas(ast, params)) {
-            self.lower_lambda(lambda);
-        }
+        let list = params;
         let params = params.map(|params| self.resolver.define_params(scope, params));
         let params = params.unwrap_or_default();
         let mut reference_params = std::collections::BTreeSet::new();
@@ -1261,6 +1312,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             self.incomplete,
         );
         builder.unfollowed = captured.unfollowed;
+        if let Some(list) = list {
+            builder.assign_default_lambdas(list);
+        }
         builder.lower_block_stmts(ast.child_ids(body), true);
         let built = builder.finish();
         let meta = CppCallableMeta {
