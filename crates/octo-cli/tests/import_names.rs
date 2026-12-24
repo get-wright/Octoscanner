@@ -239,6 +239,11 @@ fn a_name_bound_to_something_else_is_not_the_import() {
         ("from a import f\nf(1)\nclass f: pass\nf(2)\n", &[2]),
         // An import inside a function is the function's. The references report line 4 as well.
         ("def g():\n    from a import f\n    f(1)\nf(2)\n", &[3]),
+        // A loop may go on to its `else`.
+        (
+            "for x in y:\n    from a import f\n    if x:\n        continue\n    f = None\nelse:\n    f(1)\n",
+            &[7],
+        ),
         // A class body is not a scope for its methods.
         (
             "from a import f\nclass A:\n    f(1)\n    def f(self):\n        f(2)\n    f(3)\n",

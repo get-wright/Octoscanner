@@ -949,3 +949,18 @@ def main():
     sink(m.text) #~ report
 --- m.py
 text = "ok"
+
+=== import-in-loop-that-goes-on-to-its-else
+--- a.py
+def main():
+    show = None
+    for i in [1, 2]:
+        from m import show
+        if i:
+            continue
+        show = str
+    else:
+        show(src())
+--- m.py
+def show(x):
+    sink(x) #~ report

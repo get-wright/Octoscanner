@@ -1215,10 +1215,6 @@ impl<'a> Resolver<'a> {
 
     /// A body that may run any number of times: its start may follow its end.
     fn walk_loop(&mut self, id: AstNodeId, children: &[AstNodeId]) {
-        let mut names = Vec::new();
-        for &child in children {
-            self.bindings(child, &mut names);
-        }
         let (target, rest) = match children {
             [target, iterable, rest @ ..] if self.is_for(id) => {
                 self.walk(*iterable);
@@ -1231,15 +1227,18 @@ impl<'a> Resolver<'a> {
         {
             self.assign(target);
         }
-        let before = self.scope().now.clone();
+        // `break` and `continue` leave with whatever the body has bound so far.
+        let mut names = Vec::new();
+        self.bindings(id, &mut names);
         self.may_bind_now(&names);
+        let left = self.scope().now.clone();
         if let Some(target) = target {
             self.assign(target);
         }
         for &part in rest {
             if self.ast.node(part).kind == AstNodeKind::Else {
-                // It may run without the body.
-                self.join(&before);
+                // It may also run without the body.
+                self.join(&left);
             }
             if target.is_none() && Some(&part) == children.first() {
                 // The body runs if the condition of a `while` is true.
@@ -1248,11 +1247,6 @@ impl<'a> Resolver<'a> {
                 self.walk(part);
             }
         }
-        // `break` leaves with whatever the body has bound so far.
-        let mut names = Vec::new();
-        self.bindings(id, &mut names);
-        let mut left = before;
-        self.may_bind(&mut left, &names);
         self.join(&left);
     }
 
