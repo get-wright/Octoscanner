@@ -110,6 +110,8 @@ A search for `html.escape(...)` reports `escape(x)`, because it may be that. But
 
 Two alternative imports are both sure in this sense: the name is one library function or the other. In C++, a name after `using namespace std;` that nothing in the text declares is only possible, because a header that was not found may declare it.
 
+This also counts `except ImportError: escape = None`, although a call would then fail and nothing could pass. Such code is common but rarely matters: rules that hide the functions of 35 library modules, one module each, report nothing more on Django for it, and 2 places more on nine other packages, out of 1.1 million. Both are of this form.
+
 ## Decisions
 
 - **Two packages with one name.** In Go, `http.Get(...)` means a package *named* `http`, whichever path it has. A rule has no way to say which one it means, and both reference tools read it this way.
