@@ -108,7 +108,7 @@ fn python_two_pass_matches_single_pass_byte_for_byte() {
     write_file(
         &dir,
         "pkg/only_source.py",
-        "def make_src(req):\n    return only_src(req)\n",
+        "def make_src(req):\n    return only_src(req)\nclass A:\n    x = only_src(1)\n",
     );
     let rules = r#"
 rules:
@@ -137,6 +137,8 @@ rules:
     let (c_two_j4, j_two_j4) = run_json(&dir, rules, 0, 4);
 
     assert_eq!(c_single, ExitCode::from(1));
+    // The match in the class body, which no function takes up.
+    assert!(j_single.contains("\"rule\": \"py-source-only\""));
     assert_eq!(c_two_j1, c_single);
     assert_eq!(c_two_j4, c_single);
     assert_eq!(

@@ -262,6 +262,9 @@ pub struct FunctionCfg {
     /// Variables of this callable that another callable in the file reads without defining
     /// (closures, module globals), with the span of one such read.
     pub captured: BTreeMap<VarBase, ByteSpan>,
+    /// Statements left out because control never reaches them, such as those after a `return`.
+    /// The spans are those of the AST nodes.
+    pub unreached: Vec<ByteSpan>,
 }
 
 impl FunctionCfg {
@@ -461,6 +464,11 @@ impl FileCfgs {
             );
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
             bytes = bytes.saturating_add(cfg.captured.len().saturating_mul(32));
+            bytes = bytes.saturating_add(
+                cfg.unreached
+                    .capacity()
+                    .saturating_mul(size_of::<ByteSpan>()),
+            );
             // BTreeMap node overhead approximation (~64 B per entry plus key/value Vec).
             for targets in cfg.indirect_call_targets.values() {
                 bytes = bytes

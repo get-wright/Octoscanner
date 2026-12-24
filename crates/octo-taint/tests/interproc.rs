@@ -81,6 +81,7 @@ fn mk_cfg(
         whole_args: Default::default(),
         written_through: Default::default(),
         captured: Default::default(),
+        unreached: Vec::new(),
         origin_ast: None,
     }
 }
@@ -1495,6 +1496,7 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         whole_args: Default::default(),
         written_through: Default::default(),
         captured: Default::default(),
+        unreached: Vec::new(),
         origin_ast: None,
     };
     let mut cg = CallGraph::new();

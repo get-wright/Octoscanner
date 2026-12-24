@@ -15,11 +15,11 @@
 use crate::c_lower::type_property_inputs;
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
-    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
-    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
-    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
-    SymbolInfo, TempId, Terminator,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
+    CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
+    LoopKind, Lval, LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
+    SymbolId, SymbolInfo, TempId, Terminator,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -936,6 +936,7 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
     written_through: std::collections::BTreeSet<SymbolId>,
+    unreached: Vec<ByteSpan>,
 }
 
 impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
@@ -986,6 +987,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_ns: Vec::new(),
             local_using_decls: Vec::new(),
             written_through: init.reference_params,
+            unreached: Vec::new(),
         }
     }
 
@@ -1155,6 +1157,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 // Still allow labeled statements inside dead code to become reachable via goto.
                 if self.ast.node(stmt).kind == AstNodeKind::Label {
                     self.lower_stmt(stmt);
+                } else if !crate::c_cfg::contains_label(self.ast, stmt) {
+                    self.unreached.push(self.ast.node(stmt).span);
                 }
                 continue;
             }
@@ -2398,6 +2402,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             whole_args: Default::default(),
             written_through: self.written_through,
             captured: Default::default(),
+            unreached: self.unreached,
         };
         BuiltCppCfg {
             cfg,
