@@ -448,7 +448,7 @@ N = 0
 def f(x):
     global N
     N += 1
-    sink(x) #~ report, gap #24
+    sink(x) #~ report
 def g(x):
     global N
     N += 1
@@ -456,6 +456,45 @@ def g(x):
 def main():
     f(src())
     sink(g(src())) #~ report
+
+=== function-with-global-statement-keeps-what-it-is-given
+S = []
+def ext(x):
+    import json
+    return json.dumps(x)
+def f(x):
+    global S
+    S = [x]
+    return ext(x)
+def g(x):
+    global S
+    S = "ok"
+    return "ok"
+def main():
+    sink(f(src())) #~ report
+    sink(g(src()))
+
+=== method-with-global-statement
+N = 0
+class A:
+    def __init__(self, v):
+        global N
+        N += 1
+        self.v = v
+        self.w = "ok"
+    def get(self):
+        global N
+        N += 1
+        return self.v
+    @staticmethod
+    def show(x):
+        global N
+        N += 1
+        sink(x) #~ report
+def main():
+    a = A(src())
+    sink(a.get()) #~ report
+    A.show(src())
 
 === method-on-result-named-like-function
 def ext():
@@ -465,7 +504,7 @@ def get(q):
     return "fixed"
 def main():
     r = ext().get(src())
-    sink(r) #~ report, gap #24
+    sink(r) #~ report
 
 === method-on-result-named-like-sinking-function
 class E:
@@ -474,9 +513,36 @@ class E:
 def mk():
     return E()
 def run(q):
-    sink(q) #~ clean, gap #24
+    sink(q) 
 def main():
     mk().run(src())
+    run("ok")
+
+=== method-on-any-expression-named-like-function
+def upper(q):
+    return "fixed"
+def strip(q):
+    sink(q)
+def main():
+    s = src()
+    sink("a".join([s]).upper()) #~ report
+    sink((s + "a").upper()) #~ report
+    sink([s][0].upper()) #~ report
+    sink(f"{s}".upper()) #~ report
+    sink((s if s else "a").upper()) #~ report
+    (s + "a").strip()
+    f"{s}".strip()
+    strip("ok")
+
+=== method-on-new-object-named-like-function
+class E:
+    def run(self, x):
+        sink(x) #~ report
+        return "ok"
+def run(q):
+    sink(q)
+def main():
+    sink(E().run(src()))
     run("ok")
 
 === join-named-like-imported-function
@@ -485,8 +551,8 @@ import os.path as osp
 from b import join
 def main():
     r = ",".join([src()])
-    sink(r) #~ report, gap #24
-    sink("".strip().join([src()])) #~ report, gap #24
+    sink(r) #~ report
+    sink("".strip().join([src()])) #~ report
 --- b.py
 def join(x):
     return "a"
@@ -496,7 +562,116 @@ def handler(q):
     return "x"
 def main():
     handler = str
-    sink(handler(src())) #~ report, gap #24
+    sink(handler(src())) #~ report
+
+=== every-kind-of-local-hides-module-function
+class CM:
+    def __enter__(self): return str
+    def __exit__(self, *e): pass
+def handler(q):
+    sink(q)
+    return "x"
+def by_parameter(handler, x):
+    return handler(x)
+def by_loop(x):
+    for handler in [str]:
+        return handler(x)
+def by_with(x):
+    with CM() as handler:
+        return handler(x)
+def by_walrus(x):
+    if (handler := str):
+        return handler(x)
+def by_star(x):
+    a, *handler = 1, str
+    handler, = handler
+    return handler(x)
+def by_comprehension(x):
+    return [handler(x) for handler in [str]][0]
+def by_later_assignment(x):
+    try:
+        return handler(x)
+    except UnboundLocalError:
+        return "ok"
+    handler = str
+def by_enclosing(x):
+    handler = str
+    def inner():
+        return handler(x)
+    return inner()
+def main():
+    sink(by_parameter(str, src())) #~ report
+    sink(by_loop(src())) #~ report
+    sink(by_with(src())) #~ report
+    sink(by_walrus(src())) #~ report
+    sink(by_star(src())) #~ report
+    sink(by_comprehension(src())) #~ report
+    sink(by_later_assignment("ok"))
+    sink(by_enclosing(src())) #~ report
+    handler("ok")
+
+=== local-does-not-hide-module-function-elsewhere
+def handler(q):
+    return "x"
+def show(q):
+    sink(q) #~ report
+class A:
+    show = str
+    def run(self, x):
+        show(x)
+def f():
+    global handler
+    return handler(src())
+def main():
+    def other():
+        handler = str
+        return handler("a")
+    other()
+    sink(handler(src()))
+    A().run(src())
+    sink(f())
+
+=== local-hides-class
+class A:
+    def __init__(self, x): self.x = "ok"
+    def get(self): return "ok"
+def other(x):
+    import types
+    return types.SimpleNamespace(x=x, get=lambda: x)
+def main():
+    A = other
+    a = A(src())
+    sink(a.x) #~ report
+    sink(a.get()) #~ report
+    sink(A(src()).get()) #~ report
+def clean():
+    a = A(src())
+    sink(a.x)
+    sink(a.get())
+    sink(A(src()).get())
+clean()
+
+=== local-class-hides-module-function
+def handler(q):
+    sink(q)
+def main():
+    class handler:
+        def __init__(self, q): self.q = q
+    handler(src())
+def other():
+    handler("ok")
+main()
+other()
+
+=== annotation-does-not-hide-class
+class A:
+    def run(self, x):
+        sink(x) #~ report
+def main():
+    a: A = A()
+    a.run(src())
+    b: A
+    A().run("ok")
 
 === method-named-like-inner-function
 def main():

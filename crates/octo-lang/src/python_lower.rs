@@ -287,8 +287,8 @@ impl<'h, 'l> Lowerer<'h, 'l> {
 
         let kind_str = node.kind();
 
-        // Skip comments and unnamed punctuation tokens.
-        if kind_str == "comment" || !node.is_named() {
+        // Skip comments, continued lines and unnamed punctuation tokens.
+        if matches!(kind_str, "comment" | "line_continuation") || !node.is_named() {
             return;
         }
 

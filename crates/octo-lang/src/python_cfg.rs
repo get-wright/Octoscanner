@@ -456,19 +456,17 @@ impl<'a> SymbolResolver<'a> {
         let node = self.ast.node(id);
         match node.kind {
             // Do not descend into nested scopes.
-            AstNodeKind::FunctionDef => {
-                if let Some(name) = self.inner_function_name(scope, id) {
+            AstNodeKind::FunctionDef | AstNodeKind::ClassDef => {
+                if let Some(name) = self.inner_name(scope, id) {
                     self.collect_target_idents(scope, name);
                 }
             }
             AstNodeKind::Decorated => {
-                for &c in self.ast.child_ids(id) {
-                    if self.ast.node(c).kind == AstNodeKind::FunctionDef {
-                        self.collect_decls_recursive(scope, c);
-                    }
+                if let Some(&definition) = self.ast.child_ids(id).last() {
+                    self.collect_decls_recursive(scope, definition);
                 }
             }
-            AstNodeKind::ClassDef | AstNodeKind::Lambda | AstNodeKind::Comprehension => {}
+            AstNodeKind::Lambda | AstNodeKind::Comprehension => {}
             AstNodeKind::ControlJump => {
                 if node.detail == AstNodeDetail::Jump(JumpKind::Global) {
                     for &c in self.ast.child_ids(id) {
@@ -487,12 +485,12 @@ impl<'a> SymbolResolver<'a> {
                 }
             }
             AstNodeKind::Assign => {
-                let kids = self.ast.child_ids(id);
-                if kids.len() >= 2 {
-                    for &target in &kids[..kids.len() - 1] {
-                        self.collect_target_idents(scope, target);
-                    }
-                    self.collect_decls_recursive(scope, kids[kids.len() - 1]);
+                let (targets, value) = assignment_parts(self.ast, id);
+                for (_, target) in targets {
+                    self.collect_target_idents(scope, target);
+                }
+                if let Some(value) = value {
+                    self.collect_decls_recursive(scope, value);
                 }
             }
             AstNodeKind::AugAssign => {
@@ -550,9 +548,9 @@ impl<'a> SymbolResolver<'a> {
         }
     }
 
-    /// The name of `function`, unless it is a function of the module.
-    fn inner_function_name(&self, scope: ScopeId, function: AstNodeId) -> Option<AstNodeId> {
-        let mut kids = self.ast.child_ids(function).iter().copied();
+    /// The name of the function or class `definition`, unless it is one of the module.
+    fn inner_name(&self, scope: ScopeId, definition: AstNodeId) -> Option<AstNodeId> {
+        let mut kids = self.ast.child_ids(definition).iter().copied();
         let name = kids.find(|&kid| self.ast.node(kid).kind == AstNodeKind::Identifier)?;
         (!self.symbols.scopes[scope.0 as usize].is_module).then_some(name)
     }
@@ -568,7 +566,8 @@ impl<'a> SymbolResolver<'a> {
                     self.define_local(scope, target);
                 }
             }
-            AstNodeKind::Container => {
+            // `Parameter` is `*rest`.
+            AstNodeKind::Container | AstNodeKind::Parameter => {
                 let kids = self.ast.child_ids(target).to_vec();
                 for k in kids {
                     self.collect_target_idents(scope, k);
@@ -583,13 +582,24 @@ impl<'a> SymbolResolver<'a> {
 struct LoopTargets {
     continue_bb: BasicBlockId,
     break_bb: BasicBlockId,
+    /// The number of `try` bodies around the loop.
+    tries: usize,
 }
 
+/// The body of a `try`, or a handler or `else` of one that has a `finally`.
 #[derive(Clone)]
-struct TryTargets {
-    except_bb: Option<BasicBlockId>,
+struct Guarded {
+    /// Where an exception in it goes: to the handlers, or to the `finally`.
+    exception_bb: BasicBlockId,
+    has_handlers: bool,
     finally_node: Option<AstNodeId>,
+    /// The number of loops around it.
+    loops: usize,
 }
+
+/// How deep `finally` clauses can be inside each other and still be lowered once for each way to
+/// leave their `try`. The number of copies doubles with every level.
+const MAX_FINALLY_DEPTH: u32 = 3;
 
 struct FnHeader {
     callable: CallableId,
@@ -621,7 +631,11 @@ struct CfgBuilder<'a, 'r> {
     next_instr_id: u32,
     next_temp_id: u32,
     loop_stack: Vec<LoopTargets>,
-    try_stack: Vec<TryTargets>,
+    try_stack: Vec<Guarded>,
+    /// Whether a variable may have changed since the last place where an exception was expected.
+    is_changed: bool,
+    /// The number of `finally` clauses around the current code.
+    finally_depth: u32,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -663,6 +677,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             next_temp_id: 0,
             loop_stack: Vec::new(),
             try_stack: Vec::new(),
+            is_changed: false,
+            finally_depth: 0,
         }
     }
 
@@ -679,9 +695,38 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn switch_to(&mut self, bb: BasicBlockId) {
         self.current_bb = bb;
         self.terminated = false;
+        self.is_changed = true;
+    }
+
+    /// Where an exception at this place goes, unless it ends the function.
+    fn exception_bb(&self) -> Option<BasicBlockId> {
+        self.try_stack.last().map(|guarded| guarded.exception_bb)
+    }
+
+    /// Expects an exception at this place, so that a handler sees what the variables hold here.
+    fn may_raise(&mut self) {
+        if self.terminated || !self.is_changed {
+            return;
+        }
+        let Some(handler) = self.exception_bb() else {
+            return;
+        };
+        let next = self.new_block();
+        self.edges
+            .push((self.current_bb, handler, EdgeKind::Exception));
+        self.terminate(Terminator::Goto(next));
+        self.switch_to(next);
+        self.is_changed = false;
     }
 
     fn terminate(&mut self, term: Terminator) {
+        if let Terminator::Branch { cond: value, .. }
+        | Terminator::Return(Some(value))
+        | Terminator::Throw(Some(value)) = &term
+            && can_raise(value)
+        {
+            self.may_raise();
+        }
         if self.terminated {
             return;
         }
@@ -696,11 +741,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
             Terminator::Return(_) => self.edges.push((from, self.exit_bb, EdgeKind::Normal)),
             Terminator::Throw(_) => {
-                if let Some(exc_bb) = self.try_stack.iter().rev().find_map(|t| t.except_bb) {
-                    self.edges.push((from, exc_bb, EdgeKind::Exception));
-                } else {
-                    self.edges.push((from, self.exit_bb, EdgeKind::Exception));
-                }
+                let to = self.exception_bb().unwrap_or(self.exit_bb);
+                self.edges.push((from, to, EdgeKind::Exception));
             }
             Terminator::Unreachable => {}
         }
@@ -732,6 +774,22 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         is_synthetic: bool,
         kind: IlInstrKind,
     ) -> IlNodeId {
+        let (raises, changes) = match &kind {
+            IlInstrKind::Assign { dst, src } => (
+                !dst.offsets.is_empty() || can_raise(src),
+                !matches!(dst.base, VarBase::Temp(_)) || !dst.offsets.is_empty(),
+            ),
+            // It only creates an inner function.
+            IlInstrKind::Call(call) if matches!(call.callee, CallTarget::Inner { .. }) => {
+                (false, true)
+            }
+            IlInstrKind::Call(_) => (true, true),
+            IlInstrKind::Opaque { .. } => (true, false),
+        };
+        let runs_code = raises && matches!(kind, IlInstrKind::Call(_));
+        if raises {
+            self.may_raise();
+        }
         let id = IlNodeId(self.next_instr_id);
         self.next_instr_id += 1;
         self.blocks[self.current_bb.0 as usize]
@@ -744,16 +802,32 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 is_synthetic,
                 kind,
             });
+        self.is_changed |= changes;
+        // A call can change something and raise after that.
+        if runs_code {
+            self.may_raise();
+        }
         id
+    }
+
+    /// Keeps `value` in a temporary, so that later assignments do not change it.
+    fn keep(&mut self, value: Rval, node: AstNodeId) -> Rval {
+        let origin = self.ast.origin_span(node);
+        let kept = Lval::temp(self.fresh_temp(), Some(node), origin);
+        let kind = IlInstrKind::Assign {
+            dst: kept.clone(),
+            src: value,
+        };
+        self.push_instr(Some(node), origin, false, true, kind);
+        Rval::new(Some(node), origin, RvalKind::Var(kept))
     }
 
     /// See [`Nesting::returns_unfollowed`](octo_core::Nesting::returns_unfollowed).
     fn returns_unfollowed(&self) -> bool {
         let is_lambda = |id| self.ast.node(id).kind == AstNodeKind::Lambda;
+        let frame = &self.resolver.frames[self.scope.0 as usize];
         self.origin_ast.is_some_and(is_lambda)
-            || !self.resolver.frames[self.scope.0 as usize]
-                .nonlocals
-                .is_empty()
+            || !(frame.nonlocals.is_empty() && frame.globals.is_empty())
     }
 
     fn finish(mut self) -> FunctionCfg {
@@ -887,7 +961,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     }
 
     fn assign_inner_function(&mut self, function: AstNodeId, value: Rval) {
-        if let Some(name) = self.resolver.inner_function_name(self.scope, function) {
+        if let Some(name) = self.resolver.inner_name(self.scope, function) {
             let origin = self.ast.origin_span(name);
             let (sym, base) = self.resolver.bind_target(self.scope, name);
             let mut dst = Lval::local(sym, Some(name), origin);
@@ -942,17 +1016,25 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             {
                 self.define_inner(id);
             }
-            AstNodeKind::FunctionDef
-            | AstNodeKind::ClassDef
-            | AstNodeKind::Decorated
-            | AstNodeKind::Import => {}
+            AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Decorated => {}
+            AstNodeKind::Import => self.may_raise(),
             AstNodeKind::Assign => {
-                let kids = self.ast.child_ids(id).to_vec();
-                if kids.len() >= 2 {
-                    let rhs = self.lower_expr(kids[kids.len() - 1], false);
-                    for &target in &kids[..kids.len() - 1] {
-                        self.assign_target(target, rhs.clone(), id, origin);
-                    }
+                let (targets, Some(value)) = assignment_parts(self.ast, id) else {
+                    return;
+                };
+                let mut rhs = self.lower_expr(value, false);
+                let is_list = |target| self.ast.node(target).kind == AstNodeKind::Container;
+                let is_single = matches!(targets[..], [(_, target)] if !is_list(target));
+                let is_kept = match &rhs.kind {
+                    RvalKind::Literal => true,
+                    RvalKind::Var(lval) => lval.offsets.is_empty(),
+                    _ => false,
+                };
+                if !is_single && !is_kept {
+                    rhs = self.keep(rhs, value);
+                }
+                for (stmt, target) in targets {
+                    self.assign_target(target, rhs.clone(), stmt, self.ast.origin_span(stmt));
                 }
             }
             AstNodeKind::AugAssign => {
@@ -980,88 +1062,47 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 let kids = self.ast.child_ids(id).to_vec();
                 for (i, &k) in kids.iter().enumerate() {
                     let is_last = i + 1 == kids.len();
-                    let _ = self.lower_expr(k, is_last);
+                    if can_raise(&self.lower_expr(k, is_last)) {
+                        self.may_raise();
+                    }
                 }
             }
             AstNodeKind::Return | AstNodeKind::Raise => {
                 let is_return = node.kind == AstNodeKind::Return;
                 let kids = self.ast.child_ids(id).to_vec();
-                let rv = kids.first().map(|&k| self.lower_expr(k, false));
-                // Execute any enclosing `finally` cleanup bodies once before returning or
-                // raising so `try: return x finally: sink(x)` and `try: raise E finally: sink(x)`
-                // both reach `sink(x)`.
-                let fin_nodes: Vec<AstNodeId> = self
-                    .try_stack
-                    .iter()
-                    .rev()
-                    .filter_map(|t| t.finally_node)
-                    .collect();
-                if !fin_nodes.is_empty() {
-                    let saved_try = self.try_stack.clone();
-                    self.try_stack.clear();
-                    let saved_rv = rv.as_ref().map(|r| {
-                        let t = self.fresh_temp();
-                        self.push_instr(
-                            Some(id),
-                            origin,
-                            false,
-                            true,
-                            IlInstrKind::Assign {
-                                dst: Lval::temp(t, Some(id), origin),
-                                src: r.clone(),
-                            },
-                        );
-                        Rval::new(
-                            Some(id),
-                            origin,
-                            RvalKind::Var(Lval::temp(t, Some(id), origin)),
-                        )
-                    });
-                    for fin in fin_nodes {
-                        if let Some(fin_block) = find_last_block(self.ast, fin) {
-                            let fin_stmts = self.ast.child_ids(fin_block).to_vec();
-                            self.lower_block_stmts(&fin_stmts);
-                        }
-                    }
-                    self.try_stack = saved_try;
-                    if !self.terminated {
-                        let term = if is_return {
-                            Terminator::Return(saved_rv.map(Box::new))
-                        } else {
-                            Terminator::Throw(saved_rv.map(Box::new))
-                        };
-                        self.terminate(term);
-                    }
-                } else {
-                    let term = if is_return {
-                        Terminator::Return(rv.map(Box::new))
-                    } else {
-                        Terminator::Throw(rv.map(Box::new))
-                    };
-                    self.terminate(term);
+                let mut rv = kids.first().map(|&k| self.lower_expr(k, false));
+                let term = match is_return {
+                    true => Terminator::Return,
+                    false => Terminator::Throw,
+                };
+                // A handler or a `finally` of this function goes on with the exception.
+                if !is_return && self.try_stack.iter().any(|guarded| guarded.has_handlers) {
+                    self.terminate(term(rv.map(Box::new)));
+                    return;
                 }
+                if self.try_stack.iter().any(|g| g.finally_node.is_some()) {
+                    rv = rv.map(|value| self.keep(value, id));
+                }
+                self.leave_tries(0, |b| b.terminate(term(rv.map(Box::new))));
             }
-            AstNodeKind::Assert => {
+            AstNodeKind::Assert | AstNodeKind::Delete => {
                 let kids = self.ast.child_ids(id).to_vec();
                 for k in kids {
                     let _ = self.lower_expr(k, false);
                 }
-            }
-            AstNodeKind::Delete => {
-                let kids = self.ast.child_ids(id).to_vec();
-                for k in kids {
-                    let _ = self.lower_expr(k, false);
-                }
+                self.may_raise();
             }
             AstNodeKind::ControlJump => match node.detail {
                 AstNodeDetail::Jump(JumpKind::Break) => {
                     if let Some(targets) = self.loop_stack.last().copied() {
-                        self.terminate(Terminator::Goto(targets.break_bb));
+                        self.leave_tries(targets.tries, |b| {
+                            b.terminate(Terminator::Goto(targets.break_bb));
+                        });
                     }
                 }
                 AstNodeDetail::Jump(JumpKind::Continue) => {
                     if let Some(targets) = self.loop_stack.last().copied() {
-                        self.emit_back_edge(targets.continue_bb);
+                        self.leave_tries(targets.tries, |b| b.emit_back_edge(targets.continue_bb));
                     }
                 }
                 _ => {}
@@ -1164,6 +1205,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let iter_rv = self.lower_expr(iterable, false);
         let origin = self.ast.origin_span(for_id);
         self.lower_loop_common(for_id, body, else_clause, |b| {
+            b.may_raise();
             b.assign_target(target, iter_rv.clone(), for_id, origin);
             Rval::new(Some(for_id), origin, RvalKind::Literal)
         });
@@ -1208,6 +1250,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.loop_stack.push(LoopTargets {
             continue_bb: header_bb,
             break_bb: after_bb,
+            tries: self.try_stack.len(),
         });
         self.switch_to(body_bb);
         self.lower_stmt(body);
@@ -1248,114 +1291,158 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         let after_bb = self.new_block();
-        let finally_bb = finally_clause.map(|_| self.new_block());
-        let normal_post_bb = finally_bb.unwrap_or(after_bb);
-        let exc_entry_bb = if !excepts.is_empty() {
-            Some(self.new_block())
-        } else {
-            None
+        // The `finally` is lowered once for when nothing was raised or a handler ran, and once for
+        // an exception that goes on after it. One that is deep inside others is lowered once.
+        let raised_bb = finally_clause.map(|_| self.new_block());
+        let is_deep = self.finally_depth >= MAX_FINALLY_DEPTH;
+        let end_bb = match raised_bb {
+            Some(raised_bb) if is_deep => raised_bb,
+            Some(_) => self.new_block(),
+            None => after_bb,
         };
+        let handlers_bb = (!excepts.is_empty()).then(|| self.new_block());
 
-        let try_entry_bb = self.new_block();
-        self.terminate(Terminator::Goto(try_entry_bb));
-
-        // Conservative exception edge from try entry to except handlers.
-        if let Some(ebb) = exc_entry_bb {
-            self.edges.push((try_entry_bb, ebb, EdgeKind::Exception));
-        } else if let Some(fbb) = finally_bb {
-            self.edges.push((try_entry_bb, fbb, EdgeKind::Exception));
+        let in_finally = raised_bb.map(|bb| self.guarded(bb, false, finally_clause));
+        let in_try = handlers_bb.map(|bb| self.guarded(bb, true, finally_clause));
+        self.lower_guarded(in_try.or(in_finally.clone()), |b| b.lower_stmt(try_body));
+        if let Some(clause) = else_clause.filter(|_| !self.terminated) {
+            let stmts = self.ast.child_ids(clause).to_vec();
+            self.lower_guarded(in_finally.clone(), |b| b.lower_block_stmts(&stmts));
         }
+        self.terminate(Terminator::Goto(end_bb));
 
-        self.try_stack.push(TryTargets {
-            except_bb: exc_entry_bb,
-            finally_node: finally_clause,
-        });
-        self.switch_to(try_entry_bb);
-        self.lower_stmt(try_body);
-
-        // Remember normal end of try body for optional `else` clause.
-        let try_fell_through = !self.terminated;
-        let try_end_bb = self.current_bb;
-
-        self.try_stack.pop();
-
-        // Also allow early-exception path from mid-try into except/finally conservatively.
-        if let Some(ebb) = exc_entry_bb {
-            self.edges.push((try_end_bb, ebb, EdgeKind::Exception));
-        } else if let Some(fbb) = finally_bb {
-            self.edges.push((try_end_bb, fbb, EdgeKind::Exception));
-        }
-
-        if try_fell_through {
-            if let Some(ec) = else_clause {
-                let else_bb = self.new_block();
-                self.terminate(Terminator::Goto(else_bb));
-                self.switch_to(else_bb);
-                let ekids = self.ast.child_ids(ec).to_vec();
-                self.lower_block_stmts(&ekids);
-                if !self.terminated {
-                    self.terminate(Terminator::Goto(normal_post_bb));
-                }
-            } else {
-                self.terminate(Terminator::Goto(normal_post_bb));
+        if let Some(handlers_bb) = handlers_bb {
+            let handlers: Vec<_> = excepts.iter().map(|&e| (e, self.new_block())).collect();
+            self.switch_to(handlers_bb);
+            for &(_, handler_bb) in &handlers[1..] {
+                self.edges
+                    .push((handlers_bb, handler_bb, EdgeKind::Exception));
+            }
+            // An exception of another type goes on, unless there is an `except:`.
+            let is_bare = |&clause: &AstNodeId| self.ast.child_ids(clause).len() == 1;
+            if !excepts.iter().any(is_bare)
+                && let Some(outer) = raised_bb.or(self.exception_bb())
+            {
+                self.edges.push((handlers_bb, outer, EdgeKind::Exception));
+            }
+            self.terminate(Terminator::Goto(handlers[0].1));
+            for (clause, handler_bb) in handlers {
+                self.switch_to(handler_bb);
+                self.lower_guarded(in_finally.clone(), |b| b.lower_handler(clause));
+                self.terminate(Terminator::Goto(end_bb));
             }
         }
 
-        if let Some(ebb) = exc_entry_bb {
-            self.switch_to(ebb);
-            let mut handler_bbs = Vec::with_capacity(excepts.len());
-            for &exc in &excepts {
-                let hbb = self.new_block();
-                handler_bbs.push((exc, hbb));
-                self.edges.push((ebb, hbb, EdgeKind::Exception));
+        if let (Some(clause), Some(raised_bb)) = (finally_clause, raised_bb) {
+            if !is_deep {
+                self.switch_to(raised_bb);
+                self.lower_finally(clause);
+                // What the function did before an exception ends it is not followed.
+                self.terminate(match self.try_stack.is_empty() {
+                    true => Terminator::Unreachable,
+                    false => Terminator::Throw(None),
+                });
             }
-            if let Some((_, first_hbb)) = handler_bbs.first() {
-                self.terminate(Terminator::Goto(*first_hbb));
-            }
-            for (i, (exc, hbb)) in handler_bbs.iter().copied().enumerate() {
-                self.switch_to(hbb);
-                if let Some(&(_, next_hbb)) = handler_bbs.get(i + 1) {
-                    self.edges.push((hbb, next_hbb, EdgeKind::Exception));
-                }
-                let ekids = self.ast.child_ids(exc).to_vec();
-                if let Some(block_pos) = ekids
-                    .iter()
-                    .rposition(|&c| self.ast.node(c).kind == AstNodeKind::Block)
-                {
-                    // `except E as e:` -> bind `e` as a fresh local symbol (killing any outer `e`).
-                    // tree-sitter-python 0.25 wraps `E as e` in `as_pattern` -> `[E, as_pattern_target(e)]`.
-                    let origin = self.ast.origin_span(exc);
-                    let src = Rval::new(Some(exc), origin, RvalKind::Literal);
-                    if block_pos >= 1 {
-                        let before = ekids[block_pos - 1];
-                        if let Some((_val, target)) = self.unwrap_as_pattern(before) {
-                            self.assign_target(target, src, exc, origin);
-                        } else if block_pos >= 2
-                            && self.ast.node(before).kind == AstNodeKind::Identifier
-                        {
-                            self.assign_target(before, src, exc, origin);
-                        }
-                    }
-                    self.lower_stmt(ekids[block_pos]);
-                }
-                if !self.terminated {
-                    self.terminate(Terminator::Goto(normal_post_bb));
-                }
-            }
-        }
-
-        if let (Some(fin), Some(fbb)) = (finally_clause, finally_bb) {
-            self.switch_to(fbb);
-            if let Some(fin_block) = find_last_block(self.ast, fin) {
-                let fin_stmts = self.ast.child_ids(fin_block).to_vec();
-                self.lower_block_stmts(&fin_stmts);
-            }
-            if !self.terminated {
-                self.terminate(Terminator::Goto(after_bb));
-            }
+            self.switch_to(end_bb);
+            self.lower_finally(clause);
+            self.terminate(Terminator::Goto(after_bb));
         }
 
         self.switch_to(after_bb);
+    }
+
+    /// Lowers what an `except` clause does with the exception, and its body.
+    fn lower_handler(&mut self, clause: AstNodeId) {
+        let kids = self.ast.child_ids(clause).to_vec();
+        let is_block = |&kid: &AstNodeId| self.ast.node(kid).kind == AstNodeKind::Block;
+        let Some(block_pos) = kids.iter().rposition(is_block) else {
+            return;
+        };
+        // `except E as e:` -> bind `e` as a fresh local symbol (killing any outer `e`).
+        // tree-sitter-python 0.25 wraps `E as e` in `as_pattern` -> `[E, as_pattern_target(e)]`.
+        let origin = self.ast.origin_span(clause);
+        let src = Rval::new(Some(clause), origin, RvalKind::Literal);
+        if block_pos >= 1 {
+            let before = kids[block_pos - 1];
+            if let Some((_val, target)) = self.unwrap_as_pattern(before) {
+                self.assign_target(target, src, clause, origin);
+            } else if block_pos >= 2 && self.ast.node(before).kind == AstNodeKind::Identifier {
+                self.assign_target(before, src, clause, origin);
+            }
+        }
+        self.lower_stmt(kids[block_pos]);
+    }
+
+    fn guarded(
+        &self,
+        exception_bb: BasicBlockId,
+        has_handlers: bool,
+        finally_node: Option<AstNodeId>,
+    ) -> Guarded {
+        Guarded {
+            exception_bb,
+            has_handlers,
+            finally_node,
+            loops: self.loop_stack.len(),
+        }
+    }
+
+    /// Lowers code whose exceptions go where `guarded` says, or where they go around it.
+    fn lower_guarded(&mut self, guarded: Option<Guarded>, lower: impl FnOnce(&mut Self)) {
+        let Some(guarded) = guarded else {
+            return lower(self);
+        };
+        let (start, known) = (self.current_bb, self.edges.len());
+        let exception_bb = guarded.exception_bb;
+        self.is_changed = true;
+        self.try_stack.push(guarded);
+        lower(self);
+        self.try_stack.pop();
+        self.is_changed = true;
+        // What handles the exceptions is analyzed even if none is expected.
+        if !self.edges[known..]
+            .iter()
+            .any(|edge| edge.1 == exception_bb)
+        {
+            self.edges.push((start, exception_bb, EdgeKind::Exception));
+        }
+    }
+
+    fn lower_finally(&mut self, clause: AstNodeId) {
+        if let Some(block) = find_last_block(self.ast, clause) {
+            let stmts = self.ast.child_ids(block).to_vec();
+            self.finally_depth += 1;
+            self.lower_block_stmts(&stmts);
+            self.finally_depth -= 1;
+        }
+    }
+
+    /// Runs the `finally` clauses of all but the `keep` outermost `try` statements around this
+    /// place, and then the `jump` that leaves them.
+    fn leave_tries(&mut self, keep: usize, jump: impl FnOnce(&mut Self)) {
+        let around = (self.try_stack.clone(), self.loop_stack.clone());
+        while self.try_stack.len() > keep
+            && !self.terminated
+            && let Some(left) = self.try_stack.pop()
+        {
+            self.loop_stack.truncate(left.loops);
+            let Some(clause) = left.finally_node else {
+                continue;
+            };
+            if self.finally_depth < MAX_FINALLY_DEPTH {
+                self.is_changed = true;
+                self.lower_finally(clause);
+            } else {
+                self.incomplete.push(IncompleteSiteKey::new(
+                    self.file_id,
+                    self.ast.origin_span(clause).range,
+                    IncompleteCode::UnsupportedLanguageConstruct,
+                    None,
+                ));
+            }
+        }
+        jump(self);
+        (self.try_stack, self.loop_stack) = around;
     }
 
     fn lower_with(&mut self, with_id: AstNodeId) {
@@ -1373,6 +1460,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     let _ = self.lower_expr(kid, false);
                 }
             }
+            // Entering or leaving it.
+            self.may_raise();
         }
     }
 
@@ -1425,12 +1514,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         stmt_origin: OriginSpan,
     ) {
         let tnode = self.ast.node(target);
-        if tnode.kind == AstNodeKind::Container
-            && matches!(
-                tnode.detail,
-                AstNodeDetail::Container(ContainerKind::Tuple | ContainerKind::List)
-            )
+        // Elements of a list or tuple are not told apart, so `*rest` is like the others.
+        let is_star = tnode.kind == AstNodeKind::Parameter;
+        if is_star
+            || tnode.kind == AstNodeKind::Container
+                && matches!(
+                    tnode.detail,
+                    AstNodeDetail::Container(ContainerKind::Tuple | ContainerKind::List)
+                )
         {
+            self.may_raise();
             let elems = self.ast.child_ids(target).to_vec();
             for elem in elems {
                 self.assign_target(elem, rhs.clone(), stmt_id, stmt_origin);
@@ -2065,6 +2158,36 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             origin,
             RvalKind::Var(Lval::temp(t, Some(call_id), origin)),
         )
+    }
+}
+
+/// The targets of an assignment from left to right, each with the assignment it is in, and the
+/// value. `a = b = x` is an assignment of `b = x`, and `a: int` has no value.
+pub(crate) fn assignment_parts(
+    ast: &NormalizedAst,
+    mut stmt: AstNodeId,
+) -> (Vec<(AstNodeId, AstNodeId)>, Option<AstNodeId>) {
+    let is_type = |id| ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other);
+    let mut targets = Vec::new();
+    loop {
+        let &[target, .., last] = ast.child_ids(stmt) else {
+            return (targets, None);
+        };
+        targets.push((stmt, target));
+        if ast.node(last).kind != AstNodeKind::Assign {
+            return (targets, (!is_type(last)).then_some(last));
+        }
+        stmt = last;
+    }
+}
+
+/// Whether an exception is expected from working out `value`.
+fn can_raise(value: &Rval) -> bool {
+    match &value.kind {
+        RvalKind::Literal => false,
+        RvalKind::Var(lval) => !lval.offsets.is_empty(),
+        RvalKind::Container(parts) => parts.iter().any(can_raise),
+        RvalKind::Unary(_) | RvalKind::Binary(..) | RvalKind::Format(_) => true,
     }
 }
 

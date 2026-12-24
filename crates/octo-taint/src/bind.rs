@@ -194,6 +194,7 @@ pub(crate) fn ast_span_of(
 }
 
 struct InstrSite {
+    block: BasicBlockId,
     id: IlNodeId,
     origin_ast: Option<AstNodeId>,
     span: ByteSpan,
@@ -330,6 +331,7 @@ fn bind_taint_specs_inner(
         for instr in &bb.instrs {
             if !instr.is_synthetic {
                 sites.push(InstrSite {
+                    block: bb.id,
                     id: instr.id,
                     origin_ast: instr.origin_ast,
                     span: ast_span_of(ast, instr.origin_ast, instr.origin.range),
@@ -410,12 +412,15 @@ fn bind_taint_specs_inner(
                 let (src_file, src_span) = resolve_span(target_span);
                 bound.source_matches.insert((src_file, src_span));
                 if spec.exact {
-                    if let Some(il_id) = select_exact_instr(&sites, target_ast, target_span) {
+                    let instrs = select_exact_instrs(&sites, target_ast, target_span);
+                    for &il_id in &instrs {
                         bound.sources.entry(il_id).or_default().push(BoundSource {
                             file: src_file,
                             span: src_span,
                         });
-                    } else if let Some(rs) = select_exact_rval(&rval_sites, target_ast, target_span)
+                    }
+                    if instrs.is_empty()
+                        && let Some(rs) = select_exact_rval(&rval_sites, target_ast, target_span)
                     {
                         let rval_span = if resolve_origins {
                             rs.origin_range
@@ -470,9 +475,10 @@ fn bind_taint_specs_inner(
                     None => (spec.ast_node, spec.match_span),
                 };
                 if spec.exact {
-                    if let Some(il_id) = select_exact_instr(&sites, target_ast, target_span) {
-                        bound.sanitizers.insert(il_id);
-                    } else if let Some(rs) = select_exact_rval(&rval_sites, target_ast, target_span)
+                    let instrs = select_exact_instrs(&sites, target_ast, target_span);
+                    bound.sanitizers.extend(&instrs);
+                    if instrs.is_empty()
+                        && let Some(rs) = select_exact_rval(&rval_sites, target_ast, target_span)
                     {
                         let rval_span = if resolve_origins {
                             rs.origin_range
@@ -520,18 +526,26 @@ fn bind_taint_specs_inner(
                     report_span,
                 };
                 if spec.exact {
-                    if let Some(il_id) = select_exact_instr(&sites, spec.ast_node, spec.match_span)
-                    {
-                        bound.sinks.entry(il_id).or_default().push(entry);
+                    let instrs = select_exact_instrs(&sites, spec.ast_node, spec.match_span);
+                    if !instrs.is_empty() {
+                        for il_id in instrs {
+                            bound.sinks.entry(il_id).or_default().push(entry);
+                        }
                     } else if let Some(rs) =
                         select_exact_rval(&rval_sites, spec.ast_node, spec.match_span)
                     {
-                        match rs.owner {
-                            RvalOwner::Instr(il_id) => {
-                                bound.sinks.entry(il_id).or_default().push(entry);
-                            }
-                            RvalOwner::Terminator(bb_id) => {
-                                bound.term_sinks.entry(bb_id).or_default().push(entry);
+                        let is_same = |s: &&RvalSite| {
+                            std::ptr::eq(*s, rs)
+                                || (s.origin_ast.is_some() && s.origin_ast == rs.origin_ast)
+                        };
+                        for site in rval_sites.iter().filter(is_same) {
+                            match site.owner {
+                                RvalOwner::Instr(il_id) => {
+                                    bound.sinks.entry(il_id).or_default().push(entry);
+                                }
+                                RvalOwner::Terminator(bb_id) => {
+                                    bound.term_sinks.entry(bb_id).or_default().push(entry);
+                                }
                             }
                         }
                     } else {
@@ -731,19 +745,29 @@ fn bind_chain_bases(
 /// Selects the matching non-synthetic instruction for an `exact: true` spec:
 /// 1. Prefer exact `AstNodeId` correspondence (`origin_ast == Some(target_ast)`).
 /// 2. Fall back to the largest non-synthetic `IlNodeId` strictly contained in `target_span`.
-fn select_exact_instr(
+///
+/// Code that is reached in several ways, such as a `finally`, is in several blocks, and then the
+/// instruction is selected in each of them.
+fn select_exact_instrs(
     sites: &[InstrSite],
     target_ast: AstNodeId,
     target_span: ByteSpan,
-) -> Option<IlNodeId> {
-    if let Some(site) = sites.iter().find(|s| s.origin_ast == Some(target_ast)) {
-        return Some(site.id);
-    }
-    sites
-        .iter()
-        .filter(|s| span_contains(target_span, s.span))
-        .max_by_key(|s| (s.span.len(), s.id.0))
+) -> Vec<IlNodeId> {
+    let same_node = sites.iter().find(|s| s.origin_ast == Some(target_ast));
+    let selected = same_node.or_else(|| {
+        let inside = sites.iter().filter(|s| span_contains(target_span, s.span));
+        inside.max_by_key(|s| (s.span.len(), s.id.0))
+    });
+    let Some(selected) = selected else {
+        return Vec::new();
+    };
+    let copies = sites.iter().filter(|s| {
+        s.block != selected.block && s.origin_ast.is_some() && s.origin_ast == selected.origin_ast
+    });
+    std::iter::once(selected)
+        .chain(copies)
         .map(|s| s.id)
+        .collect()
 }
 
 /// Selects the matching non-synthetic `Rval` site for an `exact: true` non-call spec.

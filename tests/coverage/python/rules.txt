@@ -262,9 +262,56 @@ load( #~ report
 --- rule
 pattern: $X = $A + $B
 --- a.py
-x = a + \ #~ report, gap #24
+x = a + \ #~ report
     b
 y = a + b #~ report
+
+=== rule-line-continued-in-every-position
+--- rule
+pattern-either:
+  - pattern: load($A, $B)
+  - pattern: $X.save("ab c")
+  - pattern: $A is not $B
+  - pattern: from m import n
+  - pattern: assert $A, $B
+--- a.py
+load( \ #~ report
+    1, \
+    2)
+load \ #~ report
+    (1, 2) # a comment
+db \ #~ report
+    .save("ab c")
+db.save("ab \ #~ report
+c")
+db.save("ab \
+    c")
+if a is \ #~ report
+        not b: pass
+if a is\ #~ report
+  not b: pass
+if a is \
+        b: pass
+from m \ #~ report
+    import n
+from m \
+    import o
+assert x, \ #~ report
+    y
+load(1, \
+    2, \
+    3)
+
+=== rule-with-line-continued-with-backslash
+--- rule
+pattern: |
+  $X = \
+    load($Y)
+--- a.py
+a = load(1) #~ report
+b = \ #~ report
+    load(1)
+c = store(1)
 
 === rule-either
 --- rule

@@ -261,13 +261,49 @@ class Repo:
 import db
 class C:
     def q(self, x):
-        sink(x) #~ report, gap #24
+        sink(x) #~ report
 def main():
     db = C()
     db.q(src())
 --- db.py
 def q(x):
     pass
+
+=== local-hides-imported-module-as-parameter
+--- a.py
+import db
+class C:
+    def q(self, x):
+        return x
+def f(db):
+    return db.q(src())
+def main():
+    sink(f(C())) #~ report
+    sink(db.q(src()))
+--- db.py
+def q(x):
+    return "ok"
+
+=== import-in-function-that-may-fail
+--- a.py
+def f(x):
+    try:
+        from b import show
+    except ImportError:
+        show = None
+    show(x)
+def g(x):
+    try:
+        import b as m
+    except ImportError:
+        m = None
+    m.show(x)
+def main():
+    f(src())
+    g(src())
+--- b.py
+def show(x):
+    sink(x) #~ report
 
 === module-level-calls
 def f(x):

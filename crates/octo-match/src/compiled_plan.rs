@@ -311,7 +311,13 @@ pub(crate) const fn ast_kind_bit(kind: AstNodeKind) -> u64 {
 
 #[inline]
 pub(crate) fn normalize_op_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    op_words(text).collect::<Vec<_>>().join(" ")
+}
+
+/// The words of an operator such as `is not`, which can be on lines joined by a backslash.
+pub(crate) fn op_words(text: &str) -> impl Iterator<Item = &str> {
+    let words = text.split(|c: char| c.is_whitespace() || c == '\\');
+    words.filter(|word| !word.is_empty())
 }
 
 struct PlanBuilder {

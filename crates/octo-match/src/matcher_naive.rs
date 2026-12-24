@@ -1,3 +1,4 @@
+use crate::compiled_plan::op_words;
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::semantics::{
@@ -870,7 +871,7 @@ impl<'a> RuleMatcher<'a> {
 }
 
 fn operators_equal(a: &str, b: &str) -> bool {
-    a.split_whitespace().eq(b.split_whitespace())
+    op_words(a).eq(op_words(b))
 }
 
 fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
