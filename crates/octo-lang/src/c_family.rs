@@ -4,8 +4,8 @@
 use crate::chain::subtree;
 use crate::cpp_index::is_number_type_word;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, Lval, LvalOffset, NormalizedAst, Rval,
-    RvalKind, SymbolId, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, IncompleteCode, Lval, LvalOffset,
+    NormalizedAst, Rval, RvalKind, SymbolId, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
@@ -152,8 +152,7 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
             AstNodeDetail::Container(ContainerKind::DeclParen) => {}
             _ if node.kind == AstNodeKind::Assign => {}
             _ if is_declaration(ast, around) => {
-                let mut kids = ast.child_ids(around).iter();
-                let &ty = kids.find(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)?;
+                let ty = declaration_parts(ast, around).next()?;
                 let is_name = ast.node(ty).kind == AstNodeKind::Identifier;
                 return Some(Declared {
                     ty: is_name.then(|| ast.node_text(ty)),
@@ -385,6 +384,70 @@ fn is_character_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
         && text
             .trim_start_matches(['L', 'u', 'U', '8'])
             .starts_with('\'')
+}
+
+/// The type and the declarators of a declaration, without qualifiers, attributes and syntax errors.
+pub(crate) fn declaration_parts(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> impl Iterator<Item = AstNodeId> {
+    let kids = ast.child_ids(id).iter().copied();
+    kids.filter(|&kid| {
+        !matches!(
+            ast.node(kid).kind,
+            AstNodeKind::Operator | AstNodeKind::Opaque(IncompleteCode::SyntaxParseError)
+        ) && !is_attribute(ast, kid)
+    })
+}
+
+/// Whether `id` is `__attribute__((x))`, `__declspec(x)` or `[[x]]`.
+pub(crate) fn is_attribute(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let text = ast.node_text(id);
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && ["__attribute", "__declspec", "[["]
+            .iter()
+            .any(|start| text.starts_with(start))
+}
+
+/// The parameters in the list `list`, each at the place that its argument has in a call. `None` stands
+/// for one that was not understood.
+pub(crate) fn declared_params(ast: &NormalizedAst, list: AstNodeId) -> Vec<Option<AstNodeId>> {
+    let span = ast.node(list).span;
+    let between = |start: u32, end: u32| ast.text.get(start as usize..end as usize).unwrap_or("");
+    let mut places = vec![None];
+    let mut rest = span.start + 1;
+    for &kid in ast.child_ids(list) {
+        let node = ast.node(kid);
+        // An old-style definition only lists names.
+        if matches!(node.kind, AstNodeKind::Parameter | AstNodeKind::Identifier) {
+            let commas = outer_commas(between(rest, node.span.start));
+            places.resize(places.len() + commas, None);
+            places.pop();
+            places.push(Some(kid));
+            rest = node.span.end;
+        }
+    }
+    let after = between(rest, span.end);
+    places.resize(places.len() + outer_commas(after), None);
+    // `f()`, `f(void)` and `f(int n, ...)`.
+    let last = match places.last() {
+        Some(&Some(param)) => ast.node_text(param),
+        _ => after.trim_matches(|c: char| c.is_whitespace() || ",)".contains(c)),
+    };
+    if matches!(last.trim(), "" | "void" | "...") {
+        places.pop();
+    }
+    places
+}
+
+/// How many commas in `text` are not in parentheses.
+fn outer_commas(text: &str) -> usize {
+    let mut depth = 0i32;
+    let is_outer = |c: &char| {
+        depth += i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'));
+        *c == ',' && depth == 0
+    };
+    text.chars().filter(is_outer).count()
 }
 
 /// The declarations in `scope`. Those in an `extern "C"` count as part of it, as it opens no scope.

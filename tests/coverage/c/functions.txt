@@ -16,7 +16,7 @@ int main() {
 === old-style-definition-reordered
 void out(n, s) int n;
 char *s;
-{ sink(s); } //~ report, gap no-issue: old-style definitions with reordered parameters
+{ sink(s); } //~ report
 int main() {
     out(1, src());
 }
@@ -285,4 +285,74 @@ static struct Ops ops = { .run = go, .log = lg };
 int main() {
     ops.log(src());
     ops.run("x");
+}
+
+=== parameters-without-a-name
+void first(int, char *s, char *t) { sink(s); } //~ report
+void after(char *, int [], void (*)(int), char *s) { sink(s); } //~ report
+void clean(char *, char *s) { sink(s); }
+char *same(int, char *s) { return s; }
+void copy(int, char *d, const char *s) { strcpy(d, s); }
+int main() {
+    char b[9] = "", c[9] = "";
+    int n[2] = {0};
+    first(1, src(), "x");
+    first(1, "x", src());
+    after("x", n, 0, src());
+    clean(src(), "x");
+    sink(same(1, src())); //~ report
+    copy(1, b, src());
+    sink(b); //~ report
+    sink(c);
+}
+
+=== parameters-with-attributes
+void after(char *a __attribute__((unused)), char *s __attribute__((nonnull))) { sink(s); } //~ report
+void before(__attribute__((unused)) int n, int __attribute__((unused)) m, char *s) { sink(s); } //~ report
+void brackets([[maybe_unused]] int n, int m [[maybe_unused]], char *s [[maybe_unused]]) { sink(s); } //~ report
+void array(char d[] __attribute__((nonnull)), const char *s) { strcpy(d, s); }
+void clean(char *a __attribute__((unused)), char *s __attribute__((unused))) { sink(s); }
+int main() {
+    char b[9] = "";
+    after("x", src());
+    before(1, 2, src());
+    brackets(1, 2, src());
+    clean(src(), "x");
+    array(b, src());
+    sink(b); //~ report
+}
+
+=== parameter-lists-that-are-short
+char *none(void) { return src(); }
+char *any() { return src(); }
+void more(int, char *s, ...) { sink(s); } //~ report
+int main() {
+    sink(none()); //~ report
+    sink(any()); //~ report
+    more(1, src(), 2, 3);
+    more(1, "x", src());
+}
+
+=== old-style-definition-with-several-names
+void out(n, s, t) char *t, *s;
+int n;
+{ sink(s); } //~ report
+void copy(n, d, s) int n; char *d, *s;
+{ strcpy(d, s); }
+int main() {
+    char b[9] = "";
+    out(1, src(), "x");
+    out(1, "x", src());
+    copy(1, b, src());
+    sink(b); //~ report
+}
+
+=== parameters-with-computed-types
+void first(__typeof__(char *) s, int n) { sink(s); } //~ report
+void second(int, __typeof__(char *) s) { sink(s); } //~ report
+void clean(__typeof__(char *) a, char *s) { sink(s); }
+int main() {
+    first(src(), 1);
+    second(1, src());
+    clean(src(), "x");
 }
