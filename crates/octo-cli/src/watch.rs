@@ -7,9 +7,9 @@ use crate::engine::{
 };
 use crate::scan::{
     DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, ScanConfig,
-    ValidatedScanConfig, check_go_metadata, discover_targets, install_cancel_handler,
-    language_for_path, normalize_slashes, read_bounded_utf8, resolve_explicit_python_roots,
-    validate_scan_config, write_output_atomic,
+    ValidatedScanConfig, check_go_metadata, discover_checked_targets, discover_targets,
+    install_cancel_handler, language_for_path, normalize_slashes, read_bounded_utf8,
+    resolve_explicit_python_roots, validate_scan_config, write_output_atomic,
 };
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
 use globset::GlobSet;
@@ -19,7 +19,9 @@ use octo_core::{
     LanguageId, ScanReport, render_human, render_json, render_json_compact, render_sarif,
     render_sarif_compact,
 };
-use octo_lang::{FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag};
+use octo_lang::{
+    FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag, resolve_include_dir,
+};
 use octo_match::RuleSource;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -528,12 +530,7 @@ impl WatchClassifier {
             .include_dirs
             .iter()
             .filter_map(|inc| {
-                let resolved = if inc.is_absolute() {
-                    inc.clone()
-                } else {
-                    let rc = probe_root.join(inc);
-                    if rc.exists() { rc } else { inc.clone() }
-                };
+                let resolved = resolve_include_dir(inc, probe_root);
                 let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
                 if canon.starts_with(probe_root) {
                     None
@@ -648,19 +645,7 @@ fn collect_watch_roots(config: &WatchConfig, probe_root: &Path) -> Vec<PathBuf> 
         roots.insert(cc.clone());
     }
     for inc in &config.scan.include_dirs {
-        let resolved = if inc.is_absolute() {
-            inc.clone()
-        } else {
-            let root_candidate = probe_root.join(inc);
-            if root_candidate.exists() {
-                root_candidate
-            } else {
-                inc.clone()
-            }
-        };
-        if resolved.exists() {
-            roots.insert(resolved);
-        }
+        roots.insert(resolve_include_dir(inc, probe_root));
     }
     // Watch any ancestor `.gitignore`/`.octoscannerignore` files discovered via `parents(true)`.
     for anc in probe_root.ancestors() {
@@ -1142,7 +1127,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         cancel: cancel.as_ref(),
     };
     let initial_discovery =
-        match discover_targets(&config.scan.paths, &ALL_LANGUAGES, &initial_opts) {
+        match discover_checked_targets(&config.scan, &ALL_LANGUAGES, &initial_opts) {
             Ok(d) => d,
             Err(DiscoveryError::Cancelled) => {
                 eprintln!("cancelled: watch interrupted by signal");
