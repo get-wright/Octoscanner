@@ -11,7 +11,7 @@ use crate::names::{Import, ImportTargets, Meaning, UsedImports, name_hash};
 use crate::python_index::{PyImport, import_statement};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName, ImportedNames,
-    ImportedNamesBuilder, InternedName, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
+    ImportedNamesBuilder, JumpKind, LiteralKind, NameUse, NormalizedAst, string_literal_parts,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
@@ -184,7 +184,7 @@ struct Resolver<'a> {
     interrupted: bool,
 }
 
-type FoundNames = (Meaning, Vec<InternedName>);
+type FoundNames = (Meaning, Vec<NameUse>);
 
 /// What [`resolve`] found out.
 pub(crate) struct Resolved {
@@ -672,7 +672,6 @@ impl<'a> Resolver<'a> {
             AstNodeKind::Import => {
                 if let Some(bindings) = self.statements.get(&id).cloned() {
                     self.bind_all(&bindings, true);
-                    self.use_modules(id);
                 }
             }
             AstNodeKind::ControlJump | AstNodeKind::Return | AstNodeKind::Raise => {
@@ -1039,32 +1038,6 @@ impl<'a> Resolver<'a> {
         self.uses.add(meaning, &attributes);
     }
 
-    /// The modules an import statement names.
-    fn use_modules(&mut self, statement: AstNodeId) {
-        let ast = self.ast;
-        let modules: Vec<_> = match ast.node_text(statement).starts_with("from") {
-            true => ast.child_ids(statement).iter().take(1).collect(),
-            false => ast.child_ids(statement).iter().collect(),
-        };
-        let imports = import_statement(ast, statement);
-        for (&&node, import) in modules.iter().zip(&imports) {
-            let (level, module) = match import {
-                PyImport::Module { module, .. } => (0, module.as_str()),
-                PyImport::From { level, module, .. } => (*level, module.as_deref().unwrap_or("")),
-            };
-            let module = Arc::from(".".repeat(level) + module);
-            let import = Import::module(module);
-            let meaning = Meaning::of(import.clone());
-            for name in meaning.names("", self.targets, name_alone) {
-                let name = self.names.intern(&name);
-                for node in written_module(ast, node) {
-                    self.names.insert_in_import(node, name);
-                }
-            }
-            self.uses.modules.insert(import);
-        }
-    }
-
     fn meaning(&self, at: usize, values: Values) -> Meaning {
         let imports = self.tracked[at].imports.iter().enumerate();
         Meaning {
@@ -1133,22 +1106,6 @@ impl<'a> Resolver<'a> {
             };
         }
     }
-}
-
-/// The module in `from m import x`, or in one entry of `import a, b as c`. A metavariable binds
-/// the whole of a dotted name, and what is inside if that is a single part.
-fn written_module(ast: &NormalizedAst, mut id: AstNodeId) -> impl Iterator<Item = AstNodeId> {
-    if let [name, alias] = *ast.child_ids(id)
-        && ast.node(name).kind == AstNodeKind::Import
-        && ast.node(alias).kind == AstNodeKind::Identifier
-    {
-        id = name;
-    }
-    let only = match *ast.child_ids(id) {
-        [only] => Some(only),
-        _ => None,
-    };
-    [id].into_iter().chain(only)
 }
 
 /// The strings of a list or tuple that holds nothing else.

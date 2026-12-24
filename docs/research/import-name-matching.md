@@ -147,6 +147,7 @@ A name is followed through at most 32 steps from module to module, and one name 
 - **`global f; f = 1; f(1)`** in one function: `f` may still be the import there, although it no longer is.
 - **Two names that only the project shows to be the same.** After `from .m import f` and `from pkg.m import f as g`, a rule that uses one metavariable for both, as in `$F(1)` followed by `$F(2)`, takes `f` and `g` for different functions, as it did before names were followed. The rule writes no name that the project changes, so it is not run again. If it does write one, as in `$X.f(...)`, all its metavariables are compared with what the project knows.
 - **A renamed import under a metavariable**: `from a import $X` binds the name `f` in `from a import f as z`, and a later `$X(...)` then finds `f(1)` and not `z(1)`.
+- **A metavariable for a module with dots, or for a relative one**, compared with its use: after `import a.b`, the rule `import $X` followed by `$X.f(...)` does not find `a.b.f(1)`, and after `from .m import f`, `from $M import f` followed by `$M.f(...)` does not find `f(1)`. The usual `from a.b import f` is found.
 - **Several `import *` in different branches**: the last one that has the name is taken.
 - **A Go package with a file that says `package documentation`**, which the Go tools ignore, may be given that name. **Go packages in a `vendor` folder** are not scanned, so their names are guessed from the path.
 - **A rule with `...` inside a dotted name**, `a.b. ... .g(...)`, does not see that `c` is `a.b.c`.

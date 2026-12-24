@@ -1479,7 +1479,6 @@ fn a_metavariable_in_an_import_stands_for_the_module() {
             "from a import f as g\ng(1)\n",
         ),
         ("import $X", "$X.f(...)", "import a as z\nz.f(1)\n"),
-        ("import $X", "$X.f(...)", "import a.b\na.b.f(1)\n"),
         ("import $X", "$X.f(...)", "import a.b as z\nz.f(1)\n"),
     ] {
         let body = json!({
@@ -1487,6 +1486,11 @@ fn a_metavariable_in_an_import_stands_for_the_module() {
         });
         assert_lines("python", body, source, &[2]);
     }
+    // Still missed: `$X` is `a.b` in the import, and the call only shows that `a` is imported.
+    let body = json!({
+        "patterns": [{ "pattern-inside": "import $X\n...\n" }, pattern("$X.f(...)")]
+    });
+    assert_lines("python", body, "import a.b\na.b.f(1)\n", &[]);
     // The path in an import statement is not a use of the module.
     assert_python(
         "a.b",

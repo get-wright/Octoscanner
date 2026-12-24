@@ -124,8 +124,6 @@ impl Meaning {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct UsedImports {
     names: BTreeMap<Meaning, BTreeSet<Box<str>>>,
-    /// The modules that import statements name.
-    pub(crate) modules: BTreeSet<Import>,
 }
 
 impl UsedImports {
@@ -472,9 +470,6 @@ impl PythonProject<'_> {
                     attributes = attributes.rfind('.').map_or("", |dot| &attributes[..dot]);
                 }
             }
-        }
-        for module in &imports.uses.modules {
-            self.follow_name(file, &Meaning::of(module.clone()), "", &mut found);
         }
         found
     }

@@ -10,7 +10,6 @@ pub struct NameId(u32);
 /// One name a node stands for.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct NameUse {
-    node: AstNodeId,
     pub name: NameId,
     /// See [`FullName::certain`].
     pub certain: bool,
@@ -61,9 +60,7 @@ pub struct ImportedNames {
     /// The same names by the name before them and their last part.
     index: FxHashMap<Option<NameId>, FxHashMap<Box<str>, NameId>>,
     /// Sorted by node.
-    uses: Vec<NameUse>,
-    /// The modules written in import statements, sorted by node.
-    in_imports: Vec<NameUse>,
+    uses: Vec<(AstNodeId, NameUse)>,
     /// A bit for each node that has a name, as matching asks this of most nodes.
     named: Vec<u64>,
 }
@@ -72,27 +69,8 @@ pub struct ImportedNames {
 #[derive(Debug, Default)]
 pub struct ImportedNamesBuilder(ImportedNames);
 
-/// A [`FullName`] in the table that is being built.
-#[derive(Copy, Clone, Debug)]
-pub struct InternedName {
-    name: NameId,
-    certain: bool,
-    or_own: bool,
-}
-
-impl InternedName {
-    fn at(self, node: AstNodeId) -> NameUse {
-        NameUse {
-            node,
-            name: self.name,
-            certain: self.certain,
-            or_own: self.or_own,
-        }
-    }
-}
-
 impl ImportedNamesBuilder {
-    pub fn intern(&mut self, name: &FullName) -> InternedName {
+    pub fn intern(&mut self, name: &FullName) -> NameUse {
         let table = &mut self.0;
         let mut id = None;
         for part in name.text.split('.') {
@@ -104,7 +82,7 @@ impl ImportedNamesBuilder {
             });
             id = Some(next);
         }
-        InternedName {
+        NameUse {
             name: id.expect("splitting gives at least one part"),
             certain: name.certain,
             or_own: name.or_own,
@@ -112,26 +90,19 @@ impl ImportedNamesBuilder {
     }
 
     /// Records that `node` may be `name`.
-    pub fn insert(&mut self, node: AstNodeId, name: InternedName) {
-        self.0.uses.push(name.at(node));
-    }
-
-    /// Records that `node`, inside an import statement, names a module.
-    pub fn insert_in_import(&mut self, node: AstNodeId, name: InternedName) {
-        self.0.in_imports.push(name.at(node));
+    pub fn insert(&mut self, node: AstNodeId, name: NameUse) {
+        self.0.uses.push((node, name));
     }
 
     pub fn finish(self) -> ImportedNames {
         let mut table = self.0;
-        for uses in [&mut table.uses, &mut table.in_imports] {
-            uses.sort_unstable();
-            uses.dedup();
-            uses.shrink_to_fit();
-        }
-        let nodes = table.uses.last().map_or(0, |last| last.node.0 as usize + 1);
+        table.uses.sort_unstable();
+        table.uses.dedup();
+        table.uses.shrink_to_fit();
+        let nodes = table.uses.last().map_or(0, |(last, _)| last.0 as usize + 1);
         table.named = vec![0; nodes.div_ceil(64)];
-        for found in &table.uses {
-            table.named[found.node.0 as usize / 64] |= 1 << (found.node.0 % 64);
+        for (node, _) in &table.uses {
+            table.named[node.0 as usize / 64] |= 1 << (node.0 % 64);
         }
         table
     }
@@ -148,19 +119,11 @@ impl ImportedNames {
     /// The names of `node`.
     pub fn of(&self, node: AstNodeId) -> impl Iterator<Item = NameUse> + Clone + '_ {
         let uses = match self.has(node) {
-            true => &self.uses[self.uses.partition_point(|found| found.node < node)..],
+            true => &self.uses[self.uses.partition_point(|(at, _)| *at < node)..],
             false => &[],
         };
-        uses.iter()
-            .take_while(move |found| found.node == node)
-            .copied()
-    }
-
-    /// The module that `node` names in an import statement.
-    pub fn in_import(&self, node: AstNodeId) -> impl Iterator<Item = NameUse> + '_ {
-        let first = self.in_imports.partition_point(|found| found.node < node);
-        let found = self.in_imports[first..].iter();
-        found.take_while(move |found| found.node == node).copied()
+        let uses = uses.iter().take_while(move |(at, _)| *at == node);
+        uses.map(|&(_, found)| found)
     }
 
     /// The last part of a name.
@@ -171,6 +134,12 @@ impl ImportedNames {
     /// The name without its last part.
     pub fn parent(&self, name: NameId) -> Option<NameId> {
         self.names[name.0 as usize].0
+    }
+
+    /// The name that is written like this, if the table has it.
+    pub fn find(&self, text: &str) -> Option<NameId> {
+        let mut parts = text.split('.');
+        parts.try_fold(None, |name, part| Some(Some(self.child(name, part)?)))?
     }
 
     /// `parent.part`, if the table has it.
@@ -184,6 +153,6 @@ impl ImportedNames {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.uses.is_empty() && self.in_imports.is_empty()
+        self.uses.is_empty()
     }
 }

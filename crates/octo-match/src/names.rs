@@ -109,8 +109,11 @@ fn written_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
 /// The imported names a node stands for, including attributes read from one, or the module it
 /// names in an import statement.
 fn meant_names(ast: &NormalizedAst, id: AstNodeId) -> Vec<NameId> {
-    let found = ast.names.of(id).chain(ast.names.in_import(id));
-    let mut names: Vec<NameId> = found.map(|found| found.name).collect();
+    let mut names: Vec<NameId> = ast.names.of(id).map(|found| found.name).collect();
+    let is_import = |id: AstNodeId| ast.node(id).kind == AstNodeKind::Import;
+    if is_import(id) || ast.node(id).parent.is_some_and(is_import) {
+        names.extend(ast.names.find(ast.node_text(id)));
+    }
     if let Some((base, last)) = qualified(ast, id) {
         for parent in meant_names(ast, base) {
             names.extend(ast.names.child(Some(parent), ast.node_text(last)));
