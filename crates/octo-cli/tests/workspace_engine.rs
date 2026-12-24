@@ -2714,6 +2714,8 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
     for i in 0..129 {
         code += &format!("    forward(p.f{i})\n");
     }
+    // Only one of the fields leads to this sink, and only that one is reported.
+    code += "    sink(p.f3)\n";
     let mut adapter = InMemoryWatchAdapter::from_files([
         ("helper.py", code.as_str()),
         ("main.py", "from helper import helper\n"),
@@ -2724,9 +2726,10 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
     }];
     let mut engine =
         WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
-    for (label, body) in [
-        ("first caller", "p.f7 = src()"),
-        ("edited caller", "p.f8 = src()"),
+    for (label, body, findings) in [
+        ("first caller", "p.f7 = src()", 1),
+        ("edited caller", "p.f8 = src()", 1),
+        ("both sinks", "p.f3 = src()", 2),
     ] {
         adapter.write(
             "main.py",
@@ -2741,7 +2744,7 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
             SRC_SINK_RULES,
             &[],
         );
-        assert_eq!(result.report.findings.len(), 1, "[{label}]");
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
         assert_eq!(
             report_to_json(&result.report)["completeness"]["summary"]["degradation"],
             serde_json::json!({ "SHAPE_DEPTH_BUDGET_EXCEEDED": 1 }),
@@ -3190,6 +3193,42 @@ fn assert_edits_match_cold(language: &str, file: &str, user: (&str, &str), edits
         );
         assert_eq!(result.report.findings.len(), findings, "[{label}]");
     }
+}
+
+/// The callers of a function hold the sinks it leads to, grouped by path. Each has to come and go on
+/// its own, whether other sinks share its path or not.
+#[test]
+fn sinks_that_share_a_path_match_cold_scan_across_edits() {
+    let edits: Edits = &[
+        ("one", "def f(p):\n    sink(p.a)\n", 1),
+        (
+            "two of one path",
+            "def f(p):\n    sink(p.a)\n    sink(p.a)\n",
+            2,
+        ),
+        (
+            "and one of another path",
+            "def f(p):\n    sink(p.a)\n    sink(p.b)\n    sink(p.a)\n",
+            3,
+        ),
+        (
+            "moved",
+            "# note\ndef f(p):\n    sink(p.a)\n    sink(p.b)\n    sink(p.a)\n",
+            3,
+        ),
+        (
+            "only the first gone",
+            "# note\ndef f(p):\n    x = 1\n    sink(p.b)\n    sink(p.a)\n",
+            2,
+        ),
+        ("a path gone", "def f(p):\n    sink(p.b)\n", 1),
+        ("none", "def f(p):\n    p.a\n", 0),
+    ];
+    let user = (
+        "user.py",
+        "from helper import f\ndef g(q):\n    f(q)\ndef start():\n    g(src())\n",
+    );
+    assert_edits_match_cold("python", "helper.py", user, edits);
 }
 
 /// Captured variables tie an inner function to the one around it, so an edit to one of them
