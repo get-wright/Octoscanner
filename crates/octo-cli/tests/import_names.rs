@@ -356,6 +356,24 @@ fn a_name_that_depends_on_a_branch_may_be_the_import() {
             "from a import f\ntry:\n    g()\nfinally:\n    del f\nf(1)\n",
             &[],
         ),
+        // It also runs when a handler or an `else` fails.
+        (
+            "try:\n    g()\nexcept E:\n    from a import f\n    raise\nfinally:\n    f(1)\n",
+            &[7],
+        ),
+        (
+            "try:\n    g()\nexcept E:\n    pass\nelse:\n    from a import f\n    g()\n    f = 1\nfinally:\n    f(1)\n",
+            &[10],
+        ),
+        // An import that failed has bound nothing.
+        (
+            "from b import f\ntry:\n    from a import f\nexcept ImportError:\n    f(1)\nf(2)\n",
+            &[6],
+        ),
+        (
+            "from b import f\ntry:\n    from a import f, h\nexcept ImportError:\n    f(1)\n",
+            &[5],
+        ),
         // After the block, the import on line 3 has not failed.
         (
             "from a import f\ntry:\n    from b import f\nfinally:\n    f(1)\n    if x:\n        f = 1\nf(2)\n",

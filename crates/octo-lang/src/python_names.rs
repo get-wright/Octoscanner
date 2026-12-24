@@ -1038,17 +1038,15 @@ impl<'a> Resolver<'a> {
         let mut failed = self.scope().now.clone();
         self.walk(body);
         let mut done = self.scope().now.clone();
+        // An import that fails binds nothing, and after the last one nothing is left to fail.
+        let imports_one = |id| self.statements.get(id).is_some_and(|b| b.len() == 1);
+        let before_failing = match ast.child_ids(body) {
+            [before @ .., last] if imports_one(last) => before,
+            all => all,
+        };
         let mut names = Vec::new();
-        for (at, &statement) in ast.child_ids(body).iter().enumerate() {
-            // Nothing fails after the last statement, and an import that fails binds nothing.
-            let is_last = at + 1 == ast.child_ids(body).len();
-            let is_import = self
-                .statements
-                .get(&statement)
-                .is_some_and(|b| b.len() == 1);
-            if !(is_last && is_import) {
-                self.bindings(statement, &mut names);
-            }
+        for &statement in before_failing {
+            self.bindings(statement, &mut names);
         }
         self.may_bind(&mut failed, &names);
         let mut handled = State::default();
@@ -1071,8 +1069,13 @@ impl<'a> Resolver<'a> {
         self.scope().now = done;
         self.join(&handled);
         if let Some(last) = last {
-            // It also runs when the body fails, but then nothing after it does.
+            // It also runs when the body or a clause fails, but then nothing after it does.
             let mut after = self.scope().now.clone();
+            let mut names = Vec::new();
+            for &clause in clauses.iter().filter(|&&clause| clause != last) {
+                self.bindings(clause, &mut names);
+            }
+            self.may_bind(&mut failed, &names);
             self.join(&failed);
             self.walk_all(ast.child_ids(last));
             let mut names = Vec::new();
