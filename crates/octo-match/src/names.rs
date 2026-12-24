@@ -203,6 +203,7 @@ impl RuleNames {
         patterns: impl IntoIterator<Item = &'a ParsedPattern>,
     ) {
         for ParsedPattern { ast, .. } in patterns {
+            // `a.b.c` holds the name `a.b` as well.
             for at in 0..ast.nodes.len() {
                 let mut parts = name_parts(ast, AstNodeId(at as u32))
                     .into_iter()
@@ -223,9 +224,8 @@ impl RuleNames {
         let mut rules = BTreeSet::new();
         let mut add = |first: RulePart, rest: &[&str]| {
             for (wanted, rule) in self.0.get(&(language, first)).into_iter().flatten() {
-                // What the rule has more is written in the code.
                 let mut parts = rest.iter().zip(wanted);
-                if rest.len() <= wanted.len()
+                if rest.len() == wanted.len()
                     && parts.all(|(part, wanted)| wanted.as_ref().is_none_or(|w| **w == **part))
                 {
                     rules.insert(*rule);
