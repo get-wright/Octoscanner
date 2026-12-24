@@ -133,36 +133,23 @@ pub(crate) struct LibraryCalls<'a> {
 }
 
 impl LibraryCalls<'_> {
-    /// Where the call `instr`, which has the name of a library function, may go. One to a function
-    /// of the project that is not known goes to the library as far as can be told.
-    fn reach(&self, instr: IlNodeId) -> Reach {
+    /// Whether the call `instr` may go to a known function of the project. If it may mean one, but
+    /// none that fits, it counts as a call to the library function.
+    fn may_go_to_project(&self, instr: IlNodeId) -> bool {
         let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
-        match self.call_graph.site(&key).map(|site| &site.resolution) {
-            Some(resolution) if !resolution.targets().is_empty() => {
-                if resolution.may_be_external() {
-                    Reach::Both
-                } else {
-                    Reach::Project
-                }
-            }
-            _ => Reach::Library,
-        }
+        let site = self.call_graph.site(&key);
+        site.is_some_and(|site| !site.resolution.targets().is_empty())
     }
 
-    /// The model of the library function that `call`, the instruction `instr`, may go to.
+    /// The model of the library function that `call`, the instruction `instr`, names. A function of
+    /// the project that may be called instead can leave what the buffer held, or write to it.
     pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<LibraryCallModel> {
         // A variable that has the name of a library function is not that function.
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
         }
         let mut model = self.models.model_for(call)?;
-        match self.reach(instr) {
-            Reach::Library => {}
-            // A function of the project may be called instead, and leave what the buffer held or
-            // write something else to it.
-            Reach::Both => model.replaces_buffer = false,
-            Reach::Project => return None,
-        }
+        model.replaces_buffer &= !self.may_go_to_project(instr);
         Some(model)
     }
 
@@ -195,18 +182,11 @@ impl LibraryCalls<'_> {
         let is_variable = self.cfg.nesting.called.contains_key(&instr);
         let model = self.models.function_named(call).filter(|_| !is_variable);
         model.into_iter().flat_map(move |mut model| {
-            model.replaces_buffer &= self.reach(instr) == Reach::Library;
+            model.replaces_buffer &= !self.may_go_to_project(instr);
             let filled = model.source_out_args.select(&call.args).iter();
             filled.filter_map(move |arg| self.written_buffer(model, arg))
         })
     }
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum Reach {
-    Library,
-    Project,
-    Both,
 }
 
 /// The variable a passed value names, directly or behind `&`.

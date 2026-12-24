@@ -133,8 +133,7 @@ fn whole_args(
             }
             (AstNodeKind::Call, &[callee, ref args @ ..]) => {
                 let callee = ast.node_text(callee);
-                // `::strlen` may be a function of the project, which can take a reference.
-                if callee.starts_with("::") || !is_known_c_stdlib_fn(callee) {
+                if !is_known_c_stdlib_fn(callee) {
                     args.iter().copied().for_each(moves);
                 }
             }

@@ -2177,63 +2177,39 @@ void library(char *t) { char *s = src(); std::puts(s); strcpy(s, \"x\"); USE(s);
     );
 }
 
-/// So can a function of the project that has the name of a library function. A call written with a
-/// leading `::` may mean one, wherever it is defined.
-#[test]
-fn a_function_with_the_name_of_a_library_function_can_move_a_pointer() {
-    let main = "\
-void after(void) { char *s = src(); ::strcpy(s); sprintf(s, \"x\"); sink(s - 3); }
-void before(void) { char *s = src(); sprintf(s, \"x\"); ::strcpy(s); sink(s - 3); }
-void in_loop(int n) { char *s = src(); do { sprintf(s, \"x\"); ::strcpy(s); } while (n--); sink(s - 3); }
-void jumps(int n) { char *s = src(); again: sprintf(s, \"x\"); ::strcpy(s); if (n--) goto again; sink(s - 3); }
-void array(void) { char s[9]; s[0] = src(); ::strcpy(s); sprintf(s, \"x\"); sink(s); }
-void other(char *t) { char *s = src(); ::strcpy(t); sprintf(s, \"x\"); sink(s); }
-void more(int n) { char *s = src(); ::strlen(s, n); sprintf(s, \"x\"); sink(s - 3); }
-void library(void) { char *s = src(); std::puts(s); sprintf(s, \"x\"); sink(s); }
-";
-    let own = "void strcpy(char *&p) { p += 3; }\nvoid strlen(char *&p, long n) { p += n; }\n";
-    let rules = taint_rule("cpp", &["src()"], &[], false);
-    let same_file = format!("{main}{own}");
-    for files in [
-        [("a.cpp", main), ("b.cpp", own)],
-        [("a.cpp", same_file.as_str()), ("b.cpp", "")],
-    ] {
-        let found = scan(&rules, &files, &[]).findings();
-        assert_eq!(found, lines("a.cpp", &[1, 3, 4, 7]), "{files:?}");
-    }
-}
-
-/// Otherwise the name stands for what the library function does, which takes the value of a
-/// pointer. A function of the project that does the same changes nothing.
+/// The name of a library function stands for what that function does, which takes the value of a
+/// pointer, in every spelling. A function of the project that does the same changes nothing.
 #[test]
 fn a_call_named_like_a_library_function_leaves_the_pointer() {
     let main = "\
-void plain(void) { char *s = src(); puts(s); sprintf(s, \"x\"); USE(s); }
-void copy(void) { char *s = src(); puts(s); strcpy(s, \"x\"); USE(s); }
-void index(char *q) { char *s = src(); *(q + strlen(s)) = 0; sprintf(s, \"x\"); USE(s); }
-void size(void) { char *s = src(); char d[strlen(s) + 1]; sprintf(s, \"x\"); USE(s); }
-void inner(void) { char *s = src(); auto n = [=] { return strlen(s); }(); sprintf(s, \"x\"); USE(s); }
+void plain(void) { char *s = src(); ::puts(s); ::sprintf(s, \"x\"); USE(s); }
+void copy(void) { char *s = src(); ::puts(s); ::strcpy(s, \"x\"); USE(s); }
+void twice(char *b) { ::sprintf(b, \"%s\", src()); ::sprintf(b, \"x\"); USE(b); }
+void index(char *q) { char *s = src(); *(q + ::strlen(s)) = 0; ::sprintf(s, \"x\"); USE(s); }
+void size(void) { char *s = src(); char d[::strlen(s) + 1]; ::sprintf(s, \"x\"); USE(s); }
+void inner(void) { char *s = src(); auto n = [=] { return ::strlen(s); }(); ::sprintf(s, \"x\"); USE(s); }
 void g(void) { sink(1); }
 ";
     let own = "int puts(char *text) { return 0; }\n";
+    let stub = "int puts(const char *text) { return 0; }\n";
     let rules = taint_rule("cpp", &["src()"], &[], false);
-    for (main, stub) in [
-        (main.to_string(), ""),
-        (
-            main.to_string(),
-            "int puts(const char *text) { return 0; }\n",
-        ),
-        (format!("{own}{main}"), ""),
-        (format!("namespace n {{\n{own}{main}}}\n"), ""),
-    ] {
-        let found = main.replace("USE", "sink");
-        let files = [("a.cpp", found.as_str()), ("stub.cpp", stub)];
-        let found = scan(&rules, &files, &[]).findings();
-        assert_eq!(found, BTreeSet::new(), "{main}{stub}");
-        let files = [("a.cpp", main.as_str()), ("stub.cpp", stub)];
-        let mut lost = scan(&rules, &files, &[REPORT]).gaps(&files);
-        lost.retain(|(_, code)| code.starts_with("USE"));
-        assert_eq!(lost, gap_sites("a.cpp", &[]), "{main}{stub}");
+    for spelling in ["", "::", "std::", "::std::"] {
+        let main = main.replace("::", spelling);
+        for (main, stub) in [
+            (main.clone(), ""),
+            (main.clone(), stub),
+            (format!("{own}{main}"), ""),
+            (format!("namespace n {{\n{own}{main}}}\n"), ""),
+        ] {
+            let found = main.replace("USE", "sink");
+            let files = [("a.cpp", found.as_str()), ("stub.cpp", stub)];
+            let found = scan(&rules, &files, &[]).findings();
+            assert_eq!(found, BTreeSet::new(), "{main}{stub}");
+            let files = [("a.cpp", main.as_str()), ("stub.cpp", stub)];
+            let mut lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+            lost.retain(|(_, code)| code.starts_with("USE"));
+            assert_eq!(lost, gap_sites("a.cpp", &[]), "{main}{stub}");
+        }
     }
 }
 
