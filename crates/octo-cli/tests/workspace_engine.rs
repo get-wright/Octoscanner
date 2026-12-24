@@ -2714,6 +2714,8 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
     for i in 0..129 {
         code += &format!("    forward(p.f{i})\n");
     }
+    // Only one of the fields leads to this sink, and only that one is reported.
+    code += "    sink(p.f3)\n";
     let mut adapter = InMemoryWatchAdapter::from_files([
         ("helper.py", code.as_str()),
         ("main.py", "from helper import helper\n"),
@@ -2724,9 +2726,10 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
     }];
     let mut engine =
         WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
-    for (label, body) in [
-        ("first caller", "p.f7 = src()"),
-        ("edited caller", "p.f8 = src()"),
+    for (label, body, findings) in [
+        ("first caller", "p.f7 = src()", 1),
+        ("edited caller", "p.f8 = src()", 1),
+        ("both sinks", "p.f3 = src()", 2),
     ] {
         adapter.write(
             "main.py",
@@ -2741,7 +2744,7 @@ fn a_shortened_summary_is_reported_like_a_cold_scan() {
             SRC_SINK_RULES,
             &[],
         );
-        assert_eq!(result.report.findings.len(), 1, "[{label}]");
+        assert_eq!(result.report.findings.len(), findings, "[{label}]");
         assert_eq!(
             report_to_json(&result.report)["completeness"]["summary"]["degradation"],
             serde_json::json!({ "SHAPE_DEPTH_BUDGET_EXCEEDED": 1 }),
@@ -2821,6 +2824,49 @@ fn an_edited_buffer_write_matches_cold_scan() {
     }
 }
 
+/// Edits that decide whether `strcpy` is the library function or one of the project.
+#[test]
+fn an_edited_function_with_a_library_name_matches_cold_scan() {
+    let main = "void f() {\n    char b[9];\n    strcpy(b, src());\n    sink(b);\n}\n";
+    let own = "char *strcpy(char *a, char *b) { return a; }";
+    let hidden = "static char *strcpy(char *a, char *b) { return a; }";
+    let unfit = "void strcpy(const std::string &a, const std::string &b) {}";
+    let edits = [(own, 0, 0), (hidden, 1, 0), (unfit, 1, 1), ("", 1, 0)];
+    for (language, ext, edits) in [("c", "c", &edits[..2]), ("cpp", "cpp", &edits[..])] {
+        let rules_yaml = SRC_SINK_RULES.replace("python", language);
+        let (own_file, main_file) = (format!("own.{ext}"), format!("main.{ext}"));
+        let main = main.replace("strcpy", if ext == "c" { "strcpy" } else { "::strcpy" });
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            (own_file.as_str(), ""),
+            (main_file.as_str(), main.as_str()),
+        ]);
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: &rules_yaml,
+        }];
+        let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+        assert_eq!(engine.last_result().report.findings.len(), 1);
+
+        for &(own, findings, gaps) in edits {
+            adapter.write(&own_file, own);
+            let result = engine.poll_and_apply(&mut adapter);
+            assert_eq!(result.report.findings.len(), findings, "{language}: {own}");
+            let json = report_to_json(&result.report);
+            let summary = &json["completeness"]["summary"]["precision_gap"];
+            let found = summary["UNSUPPORTED_LANGUAGE_CONSTRUCT"].as_u64();
+            assert_eq!(found.unwrap_or(0), gaps, "{language}: {own}");
+            assert_matches_cold(
+                own,
+                &result.report,
+                result.exit_code,
+                &adapter,
+                &rules_yaml,
+                &["--report-lost-taint"],
+            );
+        }
+    }
+}
+
 /// Edits of an `#ifdef` that decide whether the code after it can be reached.
 #[test]
 fn an_edited_ifdef_around_an_else_matches_cold_scan() {
@@ -2858,6 +2904,54 @@ fn an_edited_ifdef_around_an_else_matches_cold_scan() {
         assert_eq!(result.report.findings.len(), findings, "{group}");
         assert_matches_cold(
             group,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
+/// Edits of a header whose macros differ per branch, in the places of a type and of a call.
+#[test]
+fn edited_macros_per_branch_match_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let header = |body: &str| format!("#ifndef M_H\n#define M_H\n{body}\n#endif\n");
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("m.h", header("").as_str()),
+        (
+            "use.c",
+            "#include \"m.h\"\nvoid use(char *p, size n) {\n    out(p);\n}\n",
+        ),
+        (
+            "main.c",
+            "#include \"m.h\"\nvoid use(char *p, size n);\nvoid f(void) {\n    use(src(), 1);\n}\n",
+        ),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert!(engine.last_result().report.findings.is_empty());
+
+    let size = "#ifdef A\n#define size long\n#else\n#define size int\n#endif\n";
+    let out = |a: &str, b: &str| {
+        format!("{size}#ifdef A\n#define out(x) {a}\n#else\n#define out(x) {b}\n#endif")
+    };
+    for (body, findings) in [
+        (out("sink(x)", "(void)(x)"), 1),
+        (out("(void)(x)", "do { } while (0)"), 0),
+        (out("(void)(x)", "do { sink(x); } while (0)"), 1),
+        (format!("{size}#ifdef A\n#define out sink\n#endif"), 1),
+        (size.to_string(), 0),
+    ] {
+        adapter.write("m.h", header(&body));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{body}");
+        assert_matches_cold(
+            &body,
             &result.report,
             result.exit_code,
             &adapter,
@@ -3322,6 +3416,42 @@ fn assert_edits_match_cold(language: &str, file: &str, user: (&str, &str), edits
         );
         assert_eq!(result.report.findings.len(), findings, "[{label}]");
     }
+}
+
+/// The callers of a function hold the sinks it leads to, grouped by path. Each has to come and go on
+/// its own, whether other sinks share its path or not.
+#[test]
+fn sinks_that_share_a_path_match_cold_scan_across_edits() {
+    let edits: Edits = &[
+        ("one", "def f(p):\n    sink(p.a)\n", 1),
+        (
+            "two of one path",
+            "def f(p):\n    sink(p.a)\n    sink(p.a)\n",
+            2,
+        ),
+        (
+            "and one of another path",
+            "def f(p):\n    sink(p.a)\n    sink(p.b)\n    sink(p.a)\n",
+            3,
+        ),
+        (
+            "moved",
+            "# note\ndef f(p):\n    sink(p.a)\n    sink(p.b)\n    sink(p.a)\n",
+            3,
+        ),
+        (
+            "only the first gone",
+            "# note\ndef f(p):\n    x = 1\n    sink(p.b)\n    sink(p.a)\n",
+            2,
+        ),
+        ("a path gone", "def f(p):\n    sink(p.b)\n", 1),
+        ("none", "def f(p):\n    p.a\n", 0),
+    ];
+    let user = (
+        "user.py",
+        "from helper import f\ndef g(q):\n    f(q)\ndef start():\n    g(src())\n",
+    );
+    assert_edits_match_cold("python", "helper.py", user, edits);
 }
 
 /// Captured variables tie an inner function to the one around it, so an edit to one of them

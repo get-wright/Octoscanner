@@ -113,7 +113,7 @@ int main() {
 #ifdef _WIN32
 #define snk(a) not_on_windows
 #endif
-static void snk(char *p) { sink(p); } //~ report, gap #34
+static void snk(char *p) { sink(p); } //~ report
 int main() {
     snk(src());
 }
@@ -124,7 +124,7 @@ int main() {
 #endif
 static char *getit(void) { return src(); }
 int main() {
-    sink(getit()); //~ report, gap #34
+    sink(getit()); //~ report
 }
 
 === macro-is-sink-in-one-branch
@@ -146,13 +146,403 @@ int main() {
     snk(src());
 }
 
+=== macro-renames-variable-in-one-branch
+#ifdef FOO
+#define cur other
+#endif
+int main() {
+    char *cur = src(), *b = "x";
+    sink(cur); //~ report
+    cur = "x";
+    sink(cur);
+    for (char *cur = src(); cur; cur = 0) sink(cur); //~ report
+    while ((cur = src())) {
+        sink(cur); //~ report
+        break;
+    }
+    sink(b);
+}
+
+=== macro-renames-buffer-in-one-branch
+#ifdef FOO
+#define buf other
+#define text words
+#endif
+struct S { char *text, *more; };
+static void fill(char *p) { strcpy(p, src()); }
+int main() {
+    char buf[9], clean[9] = "x";
+    struct S s = {"x", "x"}, *p = &s;
+    fill(buf);
+    p->text = src();
+    sink(buf); //~ report
+    sink(p->text); //~ report
+    sink(s.more);
+    sink(clean);
+}
+
+=== macro-names-other-variable
+static char *g1 = "x", *g2 = "x";
+static void fill(char *p) { strcpy(p, src()); }
+static int check(char *p) { strcpy(p, src()); return 1; }
+struct S { char *text, *more, *k; };
+int main() {
+    char *first = "ok", *second = src(), *third = "ok";
+    char one[9] = "x", two[9] = "x", a[9] = "x", b[9] = "x";
+    struct S s = {"x", "x", "x"};
+    s.more = src();
+#ifndef FOO
+#define first second
+#define one two
+#define a b
+#define g1 g2
+#define text more
+#endif
+    sink(first); //~ report
+    sink(third);
+    char *copy = first;
+    sink(copy); //~ report
+    first = "x";
+    sink(first); //~ clean, gap not-planned: a write through a macro that may name another variable
+    fill(one);
+    if (check(a)) sink(a); //~ report
+    g1 = src();
+    sink(s.text); //~ report
+    sink(two); //~ report
+    sink(b); //~ report
+    sink(g2); //~ report
+    sink(s.k);
+}
+
+=== macro-names-other-variable-if-defined
+static char *g1 = "x", *g2 = "x";
+static void fill(char *p) { strcpy(p, src()); }
+int main() {
+    char one[9] = "x", two[9] = "x";
+#ifdef FOO
+#define one two
+#define g1 g2
+#endif
+    fill(one);
+    g1 = src();
+#undef one
+#undef g1
+    sink(one); //~ report
+    sink(g1); //~ report
+}
+
+=== macro-renames-variable-of-this-function
+static void show(void) {
+    char *other = "x";
+    sink(other);
+}
+#ifdef FOO
+#define name other
+#endif
+int main() {
+    show();
+    char *name = src();
+    sink(name); //~ report
+    name = "x";
+    sink(name);
+}
+
+=== macro-cleans-one-of-two-variables
+int main() {
+    char *one = "x", *two = src(), *clean = src();
+#ifdef FOO
+#define one two
+#endif
+    one = "x";
+    clean = "x";
+    for (one = "x"; !one;) {}
+#undef one
+    sink(two); //~ report
+    sink(clean);
+}
+
+=== macro-names-other-variable-over-lines
+struct S { char *text, *more; };
+static int fill(int n, char *p) { strcpy(p, src()); return 1; }
+static int show(char *p) { sink(p); return 1; } //~ report
+int main(int argc, char **v) {
+    char one[9] = "x", two[9] = "x", clean[9] = "x";
+    struct S s = {"x", "x"};
+    s.more = src();
+#ifndef FOO
+#define one two
+#define text more
+#endif
+    show(
+        s.text);
+    if (argc &&
+        fill(2, one))
+        sink(clean);
+    sink(two); //~ report
+    strcpy(two, "x");
+    char *k = argc
+        ? s.text
+        : "k";
+    sink(k); //~ report
+    char *list[2] = { "k",
+        s.text };
+    sink(list[1]); //~ report
+    fill(1,
+         one);
+    sink(two); //~ report
+    __typeof__(list[1]) copy = one;
+    sink(copy); //~ report
+    char *p1 = "x", *p2 = src();
+#undef one
+#define one p1
+#ifndef FOO
+#undef one
+#define one p2
+#endif
+    __typeof__(one) other = one;
+    sink(other); //~ report
+}
+
+=== macro-names-other-variable-in-branches
+#ifndef FOO
+#define SAY(x) sink(x)
+#else
+#define SAY(x) (void)(x)
+#endif
+static void fill(char *p) { strcpy(p, src()); }
+int main(int argc, char **v) {
+    char one[9] = "x", two[9] = "x", clean[9] = "x";
+#ifndef FOO
+#define one two
+#endif
+    if (argc > 1) SAY(clean); else SAY(one);
+    if (argc > 1) { fill(one); } else fill(one);
+    if (argc > 1) SAY(clean); else SAY(one); //~ report
+    switch (argc) {
+    case 1: sink(one); break; //~ report
+    }
+    do sink(one); while (argc > 9); //~ report
+    goto out;
+out: sink(one); //~ report
+    { sink(clean); }
+}
+
+=== macros-with-independent-names
+#ifndef FOO
+#define DST two
+#else
+#define DST one
+#endif
+#ifndef BAR
+#define SRC one
+#else
+#define SRC two
+#endif
+#ifdef BAR
+#define TEXT two
+#else
+#define TEXT one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two); //~ report
+    two = "x";
+    DST = TEXT;
+    sink(two); //~ report
+}
+
+=== macros-with-names-of-one-condition
+#ifdef FOO
+#define DST two
+#else
+#define DST one
+#endif
+#ifdef FOO
+#define SRC two
+#else
+#define SRC one
+#endif
+#if defined(FOO)
+#define TEXT two
+#else
+#define TEXT one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    DST = TEXT;
+    sink(two);
+    sink(one); //~ report
+}
+
+=== macros-with-names-of-one-group
+#ifdef FOO
+#define VERSION 1
+#else
+#define VERSION 2
+#endif
+#if VERSION == 1
+#define DST two
+#define SRC two
+#else
+#define DST one
+#define SRC one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two);
+    sink(one); //~ report
+}
+
+=== macro-of-unknown-condition-in-string
+#if defined(FOO)
+#define VERSION 1
+#else
+#define VERSION 2
+#endif
+#define TEXT(x) #x
+#define STRING(x) TEXT(x)
+int main() {
+    char *s = "x";
+    if (strcmp(s, STRING(VERSION))) s = src();
+    sink(s); //~ report
+}
+
+=== macro-names-with-equal-branches
+#if FOO == 2
+#define DST two
+#elif FOO == 1
+#define DST one
+#else
+#define DST two
+#endif
+#if FOO == 2
+#define SRC two
+#elif FOO == 1
+#define SRC one
+#else
+#define SRC one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two); //~ report
+}
+
+=== macro-name-before-comma-in-conditional
+#ifdef FOO
+#define NAME first
+#else
+#define NAME second
+#endif
+int main(int argc, char **v) {
+    char *first = "x", *second = "x", *third = src();
+    char *a = argc ? NAME, third : 0, *b = "x";
+    char *c = argc ? argc ? NAME : 0, NAME : 0, *d = NAME;
+    sink(a); //~ report
+    sink(b);
+    sink(c);
+    sink(d);
+}
+
+=== macro-name-written-in-loop-head
+#ifndef FOO
+#define NAME first
+#else
+#define NAME second
+#endif
+int main(int argc, char **v) {
+    char *first = "x", *second = "x", *third = "x";
+    int i;
+    for (NAME = src(), i = 0; i < 2; i++) sink(third);
+    sink(first); //~ report
+    first = "x";
+    switch (argc) {
+    default: for (NAME = src(); i; i = 0) sink(NAME); //~ report
+    }
+    sink(first); //~ report
+    for (char *k = NAME; k; k = 0) sink(k); //~ report
+    if (argc) for (i = 0; i < 2; i++) sink(NAME); else sink(third); //~ report
+#undef NAME
+#ifdef FOO
+#define NAME first
+#else
+#define NAME third
+#endif
+    for (NAME = src(); i; i = 0) {}
+    sink(third); //~ report
+}
+
+=== macro-names-other-function
+static void f(char *x) { sink("f"); }
+static void g(char *x) { sink(x); } //~ report
+#ifndef FOO
+#define f g
+#endif
+int main() {
+    void (*run)(char *) = f;
+    run(src());
+#undef f
+    f("x");
+}
+
+=== macro-redeclares-names
+static char *second = "x";
+#ifndef FOO
+#define first second
+#endif
+static void show(char *first, char *k) {
+    sink(first); //~ report
+    sink(k);
+}
+int main() {
+    char *a = "x", *first = src();
+    sink(first); //~ report
+    show(first, a);
+    for (char *first = src(); first; first = 0) sink(first); //~ report
+}
+
+=== macro-names-variable-per-branch
+#ifdef FOO
+#define BUF one
+#else
+#define BUF two
+#endif
+char *one, *two;
+int main() {
+    BUF = src();
+    sink(BUF); //~ report
+    BUF = "x";
+    sink(BUF); //~ clean, gap not-planned: a write through a macro that may name another variable
+    if ((BUF = src())) sink(BUF); //~ report
+}
+
+=== macro-renames-call-over-lines
+#ifdef FOO
+#define emit xemit
+#endif
+static void emit(char *p, char *q) { sink(p); //~ report
+    sink(q); }
+int main() {
+    emit
+    (src(),
+#ifdef FOO
+    "x"
+#else
+    "y"
+#endif
+    );
+}
+
 === macro-type-per-branch
 #ifdef _WIN32
 #define fd_type unsigned long
 #else
 #define fd_type int
 #endif
-static void rd(char *b, fd_type n) { sink(b); } //~ report, gap #34
+static void rd(char *b, fd_type n) { sink(b); } //~ report
 int main() {
     rd(src(), 1);
 }
@@ -178,6 +568,247 @@ int main() {
     struct S s;
     s.v = src();
     sink(s.v); //~ report
+}
+
+=== macro-type-in-every-place
+typedef char *text; typedef const char *ctext;
+#ifdef FOO
+#define T text
+#define N unsigned long
+#else
+#define T ctext
+#define N int
+#endif
+struct S { T f; N k; };
+static T same(T a) { return a; }
+static N keep(struct S *s, N k, char *v) { s->f = v; return k; }
+int main() {
+    struct S s;
+    T v = (T)src(), clean = (T)"ok";
+    N k = keep(&s, (N)1, src());
+    sink(s.f); //~ report
+    T w = same(v);
+    sink(w); //~ report
+    T *q = &w;
+    sink((T)(*q)); //~ report
+    sink(clean);
+    sink(k);
+}
+
+=== macro-attribute-per-branch
+#ifdef FOO
+#define NOINLINE __attribute__((noinline))
+#define PRINTS(a, b) __attribute__((format(printf, a, b)))
+#define CALL __attribute__((ms_abi))
+#else
+#define NOINLINE __attribute__((unused))
+#define PRINTS(a, b)
+#define CALL __attribute__((sysv_abi))
+#endif
+NOINLINE static char *get(void) { return src(); }
+static NOINLINE void out(char *p) { sink(p); } //~ report
+static void lg(const char *f, const char *x) PRINTS(1, 0);
+static void lg(const char *f, const char *x) { sink(x); } //~ report
+static void CALL conv(char *p, char *q) { sink(p); //~ report
+    sink(q); }
+int main() {
+    out(get());
+    lg("a", src());
+    conv(src(), "x");
+}
+
+=== macro-parameters-per-branch
+#ifdef FOO
+#define ARGS (char *p, long n)
+#define PLACE long place,
+#define HERE __LINE__,
+#else
+#define ARGS (char *p, int n)
+#define PLACE
+#define HERE
+#endif
+static void out ARGS { sink(p); } //~ report
+static void at(PLACE char *p, char *q) { sink(p); //~ report
+    sink(q); }
+int main() {
+    out(src(), 1);
+    at(HERE src(), "x");
+}
+
+=== macro-fields-per-branch
+#ifdef FOO
+#define COMMON int size; char *data;
+#else
+#define COMMON char *data; int used;
+#endif
+struct S { int id; COMMON };
+int main() {
+    struct S s;
+    s.data = src();
+    s.used = 1;
+    sink(s.data); //~ report
+    sink(s.used);
+}
+
+=== macro-defines-function-per-branch
+#ifdef FOO
+#define HANDLER(name) static int name(char *p)
+#define PRINTER(name) static void name(char *p) { (void)p; }
+#else
+#define HANDLER(name) int name(char *p)
+#define PRINTER(name) static void name(char *p) { printer(p); }
+#endif
+static void printer(char *p) { sink(p); } //~ report
+HANDLER(one) { sink(p); return 1; } //~ report
+PRINTER(two)
+HANDLER(clean) { sink(p); return 1; }
+int main() {
+    one(src());
+    two(src());
+    clean("x");
+}
+
+=== macro-statement-per-branch
+#ifdef FOO
+#define RETURN(x) return "x"
+#define SET(d, s) do { d = "x"; } while (0)
+#define CLEAR(p) (void)(p)
+#define EACH(i) for (int i = 2; i; i--)
+#else
+#define RETURN(x) return x
+#define SET(d, s) d = s
+#define CLEAR(p) p = "x"
+#define EACH(i) for (int i = 0; i < 2; i++)
+#endif
+static char *get(void) { RETURN(src()); }
+int main(int argc, char **argv) {
+    char *a = "x", *b = "x", *c = "x";
+    if (argc) SET(a, get());
+    else SET(b, "x");
+    sink(a); //~ report
+    sink(b);
+    EACH(i) {
+        sink(c); //~ report
+        c = src();
+    }
+    if (argc) CLEAR(a);
+    sink("ok");
+}
+
+=== macro-cleans-in-every-branch
+#ifdef FOO
+#define CLEAR(p) p = "x"
+#else
+#define CLEAR(p) do { p = "y"; } while (0)
+#endif
+int main(int argc, char **argv) {
+    char *a = src(), *b = src();
+    CLEAR(a);
+    sink(a);
+    sink(b); //~ report
+    if (argc) CLEAR(b);
+    else CLEAR(b);
+    sink(b);
+}
+
+=== macro-with-or-without-parameters
+static void out(char *p) { sink(p); } //~ report
+static char *get(void) { return src(); }
+static char *safe(void) { return "x"; }
+#ifdef FOO
+#define OUT(p) (void)(p)
+#define GET safe
+#define SAFE() "x"
+#else
+#define OUT out
+#define GET() get()
+#define SAFE safe
+#endif
+int main() {
+    OUT(GET());
+    OUT(SAFE());
+    sink(GET()); //~ report
+    sink(SAFE());
+}
+
+=== macro-in-one-branch-as-argument
+static void tell(char *x) { (void)x; }
+#ifndef FOO
+#define tell(x) sink(x)
+#endif
+#define CALL(f) f(src())
+#define SAFE(f) f("x")
+int main() {
+    CALL(tell); //~ report
+    SAFE(tell);
+}
+
+=== macro-inside-macro-per-branch
+#ifdef FOO
+#define SIZE unsigned long
+#define SAY(x) (void)(x)
+#else
+#define SIZE int
+#define SAY(x) sink(x)
+#endif
+#define DEFINE(name) static void name(char *p, SIZE n)
+#define TWICE(x) do { SAY("x"); SAY(x); } while (0)
+DEFINE(out) { sink(p); } //~ report
+int main() {
+    out(src(), 1);
+    TWICE(src()); //~ report
+    TWICE("x");
+}
+
+=== macro-defined-if-nothing-did
+#ifdef FOO
+#define API __attribute__((noinline))
+#define pick(a, b) b
+#endif
+#ifndef API
+#define API
+#endif
+#ifndef pick
+#define pick(a, b) a
+#endif
+API static char *get(void) { return src(); }
+static API void out(char *p) { sink(p); } //~ report
+int main() {
+    out(get());
+    sink(pick(src(), "x")); //~ report
+    sink(pick("x", "y"));
+}
+
+=== macro-value-in-condition
+#ifndef FOO
+#define LEVEL 2
+#else
+#define LEVEL 0
+#endif
+int main() {
+    char *p = src(), *q = "x";
+#if LEVEL
+    sink(p); //~ report
+#endif
+#if LEVEL > 1
+    sink(p); //~ report
+    sink(q);
+#endif
+}
+
+=== macro-many-definitions
+#if defined(FOO)
+#define SAY(x) (void)(x)
+#elif defined(BAR)
+#define SAY(x) do { } while (0)
+#elif defined(BAZ)
+#define SAY(x) puts(x)
+#else
+#define SAY(x) sink(x)
+#endif
+int main() {
+    SAY(src()); //~ report
+    SAY("x");
 }
 
 === macro-in-format-string

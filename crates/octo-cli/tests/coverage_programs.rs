@@ -286,6 +286,42 @@ fn check(language: &str) {
     );
 }
 
+/// A limit cuts the syntax tree off somewhere, and every place in the scanner has to cope with what is
+/// left.
+#[test]
+fn no_syntax_limit_breaks_a_scan() {
+    let name = format!("octoscanner_coverage_limits_{}", std::process::id());
+    let temp = TempDir(std::env::temp_dir().join(name));
+    let rules = temp.0.join("rules.yaml");
+    for (index, program) in programs("c").iter().chain(&programs("cpp")).enumerate() {
+        for (name, content) in &program.files {
+            let path = temp.0.join("source").join(index.to_string()).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+    }
+    let rule: String = TAINT_RULE
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
+    let head = "rules:\n  - id: coverage\n    message: found\n    severity: ERROR\n";
+    fs::write(&rules, format!("{head}    languages: [c, cpp]\n{rule}")).unwrap();
+    for depth in 1..=10 {
+        let output = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+            .args(["scan", "--max-syntax-depth", &depth.to_string(), "--rules"])
+            .arg(&rules)
+            .arg(temp.0.join("source"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1 | 3)) && !stderr.contains("panicked"),
+            "depth {depth}: {}: {stderr}",
+            output.status
+        );
+    }
+}
+
 #[test]
 fn python() {
     check("python");

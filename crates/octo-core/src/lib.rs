@@ -28,7 +28,7 @@ pub use ir::{
     BasicBlock, CallInstr, CallTarget, CapturedVar, DirectCallPatternSpec, EdgeKind, FileCfgs,
     FileSymbols, FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint,
     IndirectSinkHint, Lval, LvalOffset, Nesting, ParamRef, RawSpecMatch, Rval, RvalKind, ScopeInfo,
-    SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, without_std_prefix,
 };
 pub use names::{FullName, ImportedNames, ImportedNamesBuilder, NameId, NameUse};
 pub use pattern::{

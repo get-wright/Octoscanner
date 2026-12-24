@@ -2440,9 +2440,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let raw_type = self.ast.node_text(type_node).trim();
         let norm_owned = normalize_cpp_type(raw_type);
         let norm_type = strip_template_args(&norm_owned);
-        let declarator = match self.ast.node(decl_node).kind {
-            AstNodeKind::Assign => self.ast.child_ids(decl_node)[0],
-            _ => decl_node,
+        let Some(declarator) = without_value(self.ast, decl_node) else {
+            return;
         };
         let var_type = full_decl_type(&norm_owned, self.ast, declarator);
 
@@ -3924,6 +3923,14 @@ pub(crate) fn is_fn_proto(ast: &NormalizedAst, id: AstNodeId) -> bool {
         return ast.child_ids(id).iter().any(|&c| is_fn_proto(ast, c));
     }
     false
+}
+
+/// The declarator `x` of `x` or `x = 1`. `None` if a limit cut it off.
+pub(crate) fn without_value(ast: &NormalizedAst, declarator: AstNodeId) -> Option<AstNodeId> {
+    match ast.node(declarator).kind {
+        AstNodeKind::Assign => ast.child_ids(declarator).first().copied(),
+        _ => Some(declarator),
+    }
 }
 
 pub(crate) fn extract_declarator_ident(

@@ -216,7 +216,20 @@ static char *a(void) { return src(); }
 static char *b(void) { return "x"; }
 int main(int argc,char**v) {
     char *(*f)(void) = argc ? a : b;
-    sink(f()); //~ report, gap no-issue: functions and methods called through a variable
+    sink(f()); //~ report
+}
+
+=== function-pointer-conditional-or-none
+static void a(char *p) { sink(p); } //~ report
+static void b(char *p) { sink(p); } //~ report
+int main(int argc,char**v) {
+    void (*f)(char *) = argc ? a : 0;
+    if (f) f(src());
+    f = a;
+    f = argc ? b : f;
+    f(src());
+    f = argc > 1 ? b : a;
+    f("x");
 }
 
 === function-pointer-set-per-branch
