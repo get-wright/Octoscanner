@@ -724,6 +724,18 @@ fn names_that_may_be_the_same_hide_no_finding() {
         let expected: &[u64] = if found { &[line] } else { &[] };
         assert_lines("python", body.clone(), &source, expected);
     }
+    // A doubt about one name says nothing about another one.
+    let source = "from lib import f as a, f as b\nfrom html import escape\nif x:\n    a = own\n    escape = own\ng(a, b, escape)\nescape(b)\n";
+    for (matches, except, lines) in [
+        ("g($X, $X, $Y)", "g($A, $B, html.escape)", &[6][..]),
+        ("g($X, $X, html.escape)", "g($A, $B, html.escape)", &[]),
+        ("g($X, $X, $Y)", "g($X, $X, $Y)", &[]),
+        ("html.escape($X)", "html.escape(lib.f)", &[]),
+        ("$F(lib.f)", "html.escape($X)", &[7]),
+    ] {
+        let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
+        assert_lines("python", body, source, lines);
+    }
     // The module in `$X.clean` comes from the name of the function.
     let source = "import lib as a\nfrom lib import clean\nsink(clean(a, src()))\n";
     assert_lines("python", method.clone(), source, &[]);

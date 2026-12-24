@@ -61,6 +61,10 @@ impl From<bool> for Same {
     }
 }
 
+/// What a match takes for granted: that these two parts of the code are the same or, if it is one
+/// part, that a name there is the import it may be.
+pub(crate) type Doubt = (AstNodeId, AstNodeId);
+
 /// Compares two bindings of one metavariable; `None` when both are whole nodes, whose structure
 /// decides. Rules that use one name for a string's content and for code are rejected.
 pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Option<Same> {

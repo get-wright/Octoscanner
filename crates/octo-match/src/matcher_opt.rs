@@ -5,7 +5,7 @@ use crate::compiled_plan::{
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
-use crate::names::{Binding, Same, bindings_equal, imported_matches, same_import};
+use crate::names::{Binding, Doubt, Same, bindings_equal, imported_matches, same_import};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
     is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
@@ -30,9 +30,8 @@ type Slots = Box<[Option<Binding>]>;
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct SlotEnv {
     slots: Slots,
-    /// It takes a name for an import that may be the file's own instead, or two names for the
-    /// same that may not be.
-    or_own: bool,
+    /// Sorted. None if the match is sure.
+    doubts: Box<[Doubt]>,
 }
 
 #[derive(Clone, Debug)]
@@ -54,8 +53,8 @@ struct MatchHit {
 struct SlotScratch {
     slots: Vec<Option<Binding>>,
     rollback: Vec<u16>,
-    /// How many of the names matched so far may be something else. See [`SlotEnv::or_own`].
-    or_own: u32,
+    /// Those of what is matched so far.
+    doubts: Vec<Doubt>,
 }
 
 impl SlotScratch {
@@ -63,7 +62,7 @@ impl SlotScratch {
         Self {
             slots: Vec::new(),
             rollback: Vec::new(),
-            or_own: 0,
+            doubts: Vec::new(),
         }
     }
 
@@ -71,7 +70,7 @@ impl SlotScratch {
         self.slots.clear();
         self.slots.resize(slot_count, None);
         self.rollback.clear();
-        self.or_own = 0;
+        self.doubts.clear();
     }
 
     #[inline]
@@ -91,7 +90,7 @@ impl SlotScratch {
     fn snapshot(&self) -> SlotEnv {
         SlotEnv {
             slots: self.slots.as_slice().into(),
-            or_own: self.or_own > 0,
+            doubts: sorted(self.doubts.clone()),
         }
     }
 }
@@ -421,7 +420,7 @@ impl<'a> OptRuleMatcher<'a> {
                     return Vec::new();
                 };
                 let mut hits = self.eval_pattern_ref(pref, *slot_count as usize);
-                hits.retain(|hit| !(surely && hit.env.or_own));
+                hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                 hits
             }
             CompiledFormulaPlan::Either {
@@ -530,7 +529,7 @@ impl<'a> OptRuleMatcher<'a> {
                         return Vec::new();
                     };
                     let mut inside_hits = self.eval_pattern_ref(iref, sc);
-                    inside_hits.retain(|hit| !(surely && hit.env.or_own));
+                    inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -584,7 +583,7 @@ impl<'a> OptRuleMatcher<'a> {
                 }
 
                 // Two patterns can each be sure of their match, but not that a name is the same.
-                matches.retain(|hit| !(surely && hit.env.or_own));
+                matches.retain(|hit| !surely || hit.env.doubts.is_empty());
 
                 // 3. `pattern-not` exact-range exclusions via sorted binary-search join.
                 for not_refs in nots {
@@ -614,10 +613,13 @@ impl<'a> OptRuleMatcher<'a> {
                             if !self.tick() {
                                 return Vec::new();
                             }
-                            // What only may be excluded stays, unless it only may match itself.
-                            let same = same_slots(self.ast, &m.env.slots, &neg.env.slots);
-                            let is_sure = same == Same::Yes && !neg.env.or_own;
-                            if same != Same::No && (is_sure || m.env.or_own || surely) {
+                            // What only may be excluded stays, unless the match itself takes the
+                            // same for granted.
+                            let mut doubts = neg.env.doubts.to_vec();
+                            let is_known = |doubt: &Doubt| m.env.doubts.contains(doubt);
+                            if slots_agree(self.ast, &m.env.slots, &neg.env.slots, &mut doubts)
+                                && (surely || doubts.iter().all(is_known))
+                            {
                                 excluded = true;
                                 break;
                             }
@@ -951,9 +953,12 @@ impl<'a> OptRuleMatcher<'a> {
         }
 
         for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
-            self.scratch.or_own += u32::from(filled.or_own);
+            let before = self.scratch.doubts.len();
+            self.scratch
+                .doubts
+                .extend(filled.or_own.then_some((src_id, src_id)));
             self.bind_filled(pat, &filled.holes, cont);
-            self.scratch.or_own -= u32::from(filled.or_own);
+            self.scratch.doubts.truncate(before);
         }
         self.match_plain(pat, pat_id, src_id, cont)
     }
@@ -1276,13 +1281,11 @@ impl<'a> OptRuleMatcher<'a> {
     /// Runs `cont` with `slot` bound to `bound`, if that agrees with any earlier binding.
     fn bind_slot(&mut self, slot: u16, bound: Binding, cont: &mut dyn FnMut(&mut Self)) {
         if let Some(existing) = self.scratch.slots[slot as usize] {
-            let same = same_value(self.ast, existing, bound);
-            if same != Same::No {
-                let unsure = u32::from(same == Same::Perhaps);
-                self.scratch.or_own += unsure;
+            let before = self.scratch.doubts.len();
+            if agree(self.ast, existing, bound, &mut self.scratch.doubts) {
                 cont(self);
-                self.scratch.or_own -= unsure;
             }
+            self.scratch.doubts.truncate(before);
         } else {
             let mark = self.scratch.mark();
             self.scratch.slots[slot as usize] = Some(bound);
@@ -1638,58 +1641,41 @@ fn remap_env(env: &SlotEnv, remap: &[u16], target_slots: usize) -> SlotEnv {
     }
     SlotEnv {
         slots: slots.into_boxed_slice(),
-        or_own: env.or_own,
+        doubts: env.doubts.clone(),
     }
 }
 
+fn sorted(mut doubts: Vec<Doubt>) -> Box<[Doubt]> {
+    doubts.sort_unstable();
+    doubts.dedup();
+    doubts.into()
+}
+
 #[inline]
-fn merge_slots(
-    ast: &NormalizedAst,
-    SlotEnv { slots: a, or_own }: &SlotEnv,
-    SlotEnv {
-        slots: b,
-        or_own: other,
-    }: &SlotEnv,
-) -> Option<SlotEnv> {
-    let len = a.len().max(b.len());
-    let mut or_own = *or_own || *other;
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let av = a.get(i).copied().flatten();
-        let bv = b.get(i).copied().flatten();
-        match (av, bv) {
-            (Some(x), Some(y)) => {
-                match same_value(ast, x, y) {
-                    Same::No => return None,
-                    Same::Perhaps => or_own = true,
-                    Same::Yes => {}
-                }
-                out.push(Some(x));
-            }
-            (Some(x), None) => out.push(Some(x)),
-            (None, Some(y)) => out.push(Some(y)),
-            (None, None) => out.push(None),
-        }
+fn merge_slots(ast: &NormalizedAst, a: &SlotEnv, b: &SlotEnv) -> Option<SlotEnv> {
+    let mut doubts = [&*a.doubts, &*b.doubts].concat();
+    if !slots_agree(ast, &a.slots, &b.slots, &mut doubts) {
+        return None;
     }
+    let len = a.slots.len().max(b.slots.len());
+    let slot = |env: &SlotEnv, at: usize| env.slots.get(at).copied().flatten();
     Some(SlotEnv {
-        slots: out.into_boxed_slice(),
-        or_own,
+        slots: (0..len).map(|at| slot(a, at).or(slot(b, at))).collect(),
+        doubts: sorted(doubts),
     })
 }
 
-#[inline]
-fn same_slots(ast: &NormalizedAst, a: &[Option<Binding>], b: &[Option<Binding>]) -> Same {
-    let len = a.len().min(b.len());
-    let mut same = Same::Yes;
-    for i in 0..len {
-        if let (Some(x), Some(y)) = (a[i], b[i]) {
-            same = same.min(same_value(ast, x, y));
-        }
-        if same == Same::No {
-            break;
-        }
-    }
-    same
+/// Whether the slots that both have agree, perhaps with more `doubts`.
+fn slots_agree(
+    ast: &NormalizedAst,
+    a: &[Option<Binding>],
+    b: &[Option<Binding>],
+    doubts: &mut Vec<Doubt>,
+) -> bool {
+    a.iter().zip(b).all(|slots| match slots {
+        (Some(a), Some(b)) => agree(ast, *a, *b, doubts),
+        _ => true,
+    })
 }
 
 #[inline]
@@ -1712,9 +1698,13 @@ fn children_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
     same
 }
 
-/// Whether two bindings of one metavariable agree.
-fn same_value(ast: &NormalizedAst, a: Binding, b: Binding) -> Same {
-    bindings_equal(ast, a, b).unwrap_or_else(|| nodes_equal(ast, a.node, b.node))
+/// Whether two bindings of one metavariable agree, perhaps with one more of `doubts`.
+fn agree(ast: &NormalizedAst, a: Binding, b: Binding, doubts: &mut Vec<Doubt>) -> bool {
+    let same = bindings_equal(ast, a, b).unwrap_or_else(|| nodes_equal(ast, a.node, b.node));
+    if same == Same::Perhaps {
+        doubts.push((a.node.min(b.node), a.node.max(b.node)));
+    }
+    same != Same::No
 }
 
 /// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.

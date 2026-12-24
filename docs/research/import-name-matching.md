@@ -104,7 +104,7 @@ except ImportError:
 A search for `html.escape(...)` reports `escape(x)`, because it may be that. But a sanitizer or a `pattern-not` hides something, and hiding is only right if the name surely is the import. So:
 
 - a sanitizer matches only through names that cannot be the project's own;
-- a `pattern-not` excludes a match only through such names, unless the match itself rests on a possible name;
+- a `pattern-not` excludes a match only through such names, unless the match itself rests on the same possible names;
 - a `pattern-not` inside a sanitizer excludes already if the name is possible, since that too makes the sanitizer match less;
 - two names under one metavariable, as in `clean($X, $X)`, are surely the same only if both are surely imports, and of the same names. If they only may be the same, the match counts as resting on a possible name.
 
@@ -141,7 +141,7 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 
 ## Limits
 
-A name is followed through at most 32 steps from module to module, and one name keeps at most 62 different imports in a file. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
+A name is followed through at most 32 steps from module to module, and one name keeps at most 62 different imports in a file, where every `import *` counts. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
 
 ## What is still missed
 
