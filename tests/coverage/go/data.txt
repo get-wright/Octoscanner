@@ -639,6 +639,102 @@ func f() {
 	sink(x.v) //~ report
 }
 
+=== pointer-to-pointer-replaced-by-function
+package m
+
+type T struct{ v string }
+
+func replace(q **T) { *q = &T{v: src()} }
+
+func f() {
+	x := T{}
+	p := &x
+	q := &p
+	replace(q)
+	sink(x.v)
+	sink(p.v) //~ report
+	sink((*q).v) //~ report
+}
+
+func direct() {
+	x := T{}
+	p := &x
+	replace(&p)
+	sink(x.v)
+	sink(p.v) //~ report
+}
+
+=== pointer-to-pointer-replaced-in-literal
+package m
+
+func f() {
+	x := "ok"
+	p := &x
+	q := &p
+	func() {
+		s := src()
+		*q = &s
+	}()
+	sink(x)
+	sink(*p) //~ report
+}
+
+=== pointer-to-pointer-read-by-function
+package m
+
+func show(q **string) {
+	sink(**q) //~ report
+}
+
+func before() {
+	x := "ok"
+	p := &x
+	q := &p
+	x = src()
+	show(q)
+}
+
+func after() {
+	x := "ok"
+	p := &x
+	show(&p)
+	*p = src()
+	sink(x) //~ report
+	sink(*p) //~ report
+}
+
+func afterVariable() {
+	x := "ok"
+	p := &x
+	show(&p)
+	x = src()
+	sink(*p) //~ report
+}
+
+func afterMoved() {
+	x, y := "ok", "ok"
+	p := &x
+	show(&p)
+	p = &y
+	*p = src()
+	sink(x)
+	sink(y) //~ report
+}
+
+=== pointer-to-pointer-written-by-function
+package m
+
+func fill(q **string) { **q = src() }
+
+func f() {
+	x := "ok"
+	p := &x
+	q := &p
+	fill(q)
+	sink(x) //~ report, gap no-issue: a function that writes through a pointer to a pointer
+	sink(*p) //~ report
+}
+
 === out-parameter
 package m
 

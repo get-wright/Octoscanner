@@ -20,6 +20,8 @@ pub(crate) struct Pointee {
 pub(crate) struct Pointers {
     /// All that is done through one of these is done to the variable.
     known: BTreeMap<SymbolId, Pointee>,
+    /// Pointers whose address other code has. They may still point to the variable, or not.
+    possible: BTreeMap<SymbolId, VarBase>,
 }
 
 impl Pointers {
@@ -36,11 +38,32 @@ impl Pointers {
     /// Follows that `pointer` was assigned, with `pointee` if it is known what it points to.
     pub(crate) fn assign(&mut self, pointer: SymbolId, pointee: Option<Pointee>) {
         self.known.remove(&pointer);
+        self.possible.remove(&pointer);
         self.known.extend(pointee.map(|pointee| (pointer, pointee)));
+    }
+
+    /// Follows that other code can assign `pointer`. Gives what it points to so far.
+    pub(crate) fn hand_out(&mut self, pointer: SymbolId) -> Option<Pointee> {
+        let pointee = self.known.remove(&pointer)?;
+        self.possible.insert(pointer, pointee.var);
+        Some(pointee)
     }
 
     pub(crate) fn clear(&mut self) {
         self.known.clear();
+        self.possible.clear();
+    }
+
+    /// The variables that may be the same as `var` under another name, if `var` is a variable, or
+    /// what the pointer `var` points to.
+    pub(crate) fn other_names(&self, var: VarBase) -> Vec<VarBase> {
+        let pairs = self.possible.iter().map(|(&p, &x)| (VarBase::Local(p), x));
+        let others = pairs.filter_map(|(pointer, pointee)| match var {
+            _ if var == pointer => Some(pointee),
+            _ if var == pointee => Some(pointer),
+            _ => None,
+        });
+        others.collect()
     }
 
     /// `var`, what it points to, what that points to, and so on.

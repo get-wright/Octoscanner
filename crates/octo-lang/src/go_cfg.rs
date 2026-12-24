@@ -748,7 +748,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let id = self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
         for pointer in shared {
             let pointer = VarBase::Local(pointer);
-            self.add_silently(self.last_pointed(pointer), pointer);
+            self.add_silently(self.last_pointed(pointer), pointer, &[]);
         }
         id
     }
@@ -781,13 +781,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.pointers.note_write(|var| written.contains(&var));
     }
 
-    /// Adds what is in `from` to `to`.
-    fn add_silently(&mut self, to: VarBase, from: VarBase) {
+    /// Adds what is in the part `offsets` of `from` to the same part of `to`.
+    fn add_silently(&mut self, to: VarBase, from: VarBase, offsets: &[LvalOffset]) {
         let nowhere = self.outside_of_rules();
-        let place = |var| whole_var(var, None, nowhere);
-        let read = |var| Box::new(Rval::new(None, nowhere, RvalKind::Var(place(var))));
+        let part = |var| Lval {
+            offsets: offsets.to_vec(),
+            ..whole_var(var, None, nowhere)
+        };
+        let read = |var| Box::new(Rval::new(None, nowhere, RvalKind::Var(part(var))));
         let both = RvalKind::Binary(read(to), read(from));
-        self.assign_silently(place(to), Rval::new(None, nowhere, both));
+        self.assign_silently(part(to), Rval::new(None, nowhere, both));
     }
 
     /// Adds an assignment that is not in the source code.
@@ -1221,8 +1224,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.pointers.assign(symbol, pointee);
             }
         }
+        let (base, offsets) = (dst.base, dst.offsets.clone());
         let kind = IlInstrKind::Assign { dst, src };
         self.emit(Some(id), origin, true, false, kind);
+        for other in self.pointers.other_names(base) {
+            self.add_silently(other, base, &offsets);
+        }
     }
 
     /// The `p` of `*p`.
@@ -1278,6 +1285,22 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             origin(address),
             RvalKind::Unary(Box::new(var)),
         )
+    }
+
+    /// Follows that the code at `origin` gets the address of `var`. If that is a pointer itself, it
+    /// may point to something else afterwards, or not: what is written through it may be lost.
+    fn hand_out(&mut self, var: VarBase, origin: OriginSpan) {
+        let exposed: Vec<VarBase> = self.pointers.chain(var).collect();
+        for var in exposed.into_iter().rev() {
+            let VarBase::Local(pointer) = var else {
+                continue;
+            };
+            self.update_pointers(&[pointer]);
+            if let Some(pointee) = self.pointers.hand_out(pointer) {
+                self.unfollowed.insert(var, origin.range);
+                self.unfollowed.insert(pointee.var, origin.range);
+            }
+        }
     }
 
     /// The variable at the end of `var`, `*var`, `**var` and so on.
@@ -2026,6 +2049,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let node = self.ast.node(id);
         let origin = self.ast.origin_span(id);
         if let Some(var) = self.pointed_var(id) {
+            self.hand_out(var, origin);
             return self.address_of(var, Some(id), origin);
         }
         match node.kind {
@@ -2101,10 +2125,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     let var = whole_var(var, Some(id), origin);
                     return Rval::new(Some(id), origin, RvalKind::Var(var));
                 }
-                // Whoever gets `&p` may change where `p` points to.
-                if let Some(VarBase::Local(pointer)) = self.addressed_var(id) {
-                    self.update_pointers(&[pointer]);
-                    self.pointers.assign(pointer, None);
+                if let Some(var) = self.addressed_var(id) {
+                    self.hand_out(var, origin);
+                    return self.lower_address(id, var);
                 }
                 let inner = self.lower_expr(operand, false);
                 Rval::new(Some(id), origin, RvalKind::Unary(Box::new(inner)))
@@ -2190,6 +2213,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         self.unfollowed
                             .insert(VarBase::Local(pointer), origin.range);
                         self.unfollowed.insert(pointee.var, origin.range);
+                        self.hand_out(pointee.var, origin);
                     }
                 }
                 self.captured.extend(captured);
