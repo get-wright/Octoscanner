@@ -33,8 +33,8 @@ struct S { char *_a; };
 int main() {
     struct S s;
     a_of(&s) = src();
-    sink(a_of(&s)); //~ report, gap #26
-    sink(s._a); //~ report, gap #26
+    sink(a_of(&s)); //~ report
+    sink(s._a); //~ report
 }
 
 === macro-is-a-loop

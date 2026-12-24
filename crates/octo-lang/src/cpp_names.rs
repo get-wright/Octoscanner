@@ -12,7 +12,8 @@
 //! `typedef`, which name a type without importing it.
 
 use crate::ParseLimits;
-use crate::cpp_cfg::{is_linkage_spec, is_template_decl, strip_template_args};
+use crate::c_family::is_linkage_spec;
+use crate::cpp_cfg::{is_template_decl, strip_template_args};
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNames,
@@ -74,6 +75,17 @@ struct Resolver<'a> {
     names: ImportedNamesBuilder,
 }
 
+/// Adds what another `using` brings to the names of something. The arguments choose between two
+/// functions.
+fn add_overloads(known: &mut Vec<FullName>, mut more: Vec<FullName>) {
+    more.retain(|name| known.iter().all(|known| known.text != name.text));
+    let is_another = !known.is_empty() && more.iter().any(|name| !name.passed_on);
+    known.extend(more);
+    if is_another {
+        known.iter_mut().for_each(|name| name.or_own = true);
+    }
+}
+
 /// How many names something can have on its way through namespaces that pass it on.
 const MAX_NAMES: usize = 32;
 
@@ -86,7 +98,10 @@ impl Scope<'_> {
         if !is_declared && passed_on.is_none() {
             return None;
         }
-        let own = (!self.path.is_empty()).then(|| FullName::sure(format!("{}.{name}", self.path)));
+        let own = (!self.path.is_empty()).then(|| FullName {
+            passed_on: !is_declared,
+            ..FullName::sure(format!("{}.{name}", self.path))
+        });
         let passed_on = passed_on.into_iter().flatten().map(|from| FullName {
             // It may be the overload declared here.
             or_own: from.or_own || is_declared,
@@ -123,13 +138,14 @@ impl<'a> Resolver<'a> {
         if let Some(names) = self.around().find_map(|scope| scope.names(name)) {
             return names;
         }
-        let mut guesses = Vec::new();
+        let (mut known, mut guesses) = (Vec::new(), Vec::new());
         for directive in self.around().flat_map(|scope| &scope.directives) {
             if let Some(names) = self
                 .namespace(directive)
                 .and_then(|space| space.names(name))
             {
-                return names;
+                add_overloads(&mut known, names);
+                continue;
             }
             // `std` in `std::string` is `std` itself.
             if directive.split('.').next() == Some(name) {
@@ -141,7 +157,7 @@ impl<'a> Resolver<'a> {
                 ..guess
             });
         }
-        guesses
+        if known.is_empty() { guesses } else { known }
     }
 
     fn namespace(&self, path: &str) -> Option<&Scope<'a>> {
@@ -157,9 +173,9 @@ impl<'a> Resolver<'a> {
             for member in known.unwrap_or_else(written) {
                 if names.iter().all(|known| known.text != member.text) {
                     names.push(FullName {
-                        text: member.text,
                         certain: member.certain && space.certain,
                         or_own: member.or_own || space.or_own,
+                        ..member
                     });
                 }
             }
@@ -305,7 +321,7 @@ impl<'a> Resolver<'a> {
                 self.walk_all(rest);
                 self.around.pop();
             }
-            AstNodeDetail::Container(ContainerKind::Other) if is_linkage_spec(ast, id) => {
+            _ if is_linkage_spec(ast, id) => {
                 for &child in children {
                     match ast.node(child).kind {
                         AstNodeKind::Block => self.walk_all(ast.child_ids(child)),
@@ -336,7 +352,8 @@ impl<'a> Resolver<'a> {
             let name = name.strip_prefix("typename ").unwrap_or(name);
             if let Some((_, short)) = name.rsplit_once("::") {
                 let full = self.full_names(name);
-                self.scope().aliases.insert(short.trim(), full);
+                let known = self.scope().aliases.entry(short.trim()).or_default();
+                add_overloads(known, full);
             }
         }
     }

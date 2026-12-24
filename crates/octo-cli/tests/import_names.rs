@@ -289,6 +289,19 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             &[],
         ),
         ("def g(f=f):\n    f(1)\nfrom a import f\n", &[]),
+        // A type says nothing about the value.
+        ("from a import f\ndef g(f: f):\n    f(1)\n", &[]),
+        ("from a import f\ndef g(*, f: f):\n    f(1)\n", &[]),
+        ("from a import f\ndef g(f: f = None):\n    f(1)\n", &[]),
+        ("from a import f\ndef g(f: f = f):\n    f(1)\n", &[3]),
+        (
+            "from a import f\ndef g(x: f, f: T = (f)):\n    f(1)\n",
+            &[3],
+        ),
+        (
+            "from a import f\ndef g(f: T = (  # a name\n        f)):\n    f(1)\n",
+            &[4],
+        ),
         (
             "from a import f\ng = lambda f=f: f(1)\nfrom b import f\n",
             &[2],
@@ -355,6 +368,28 @@ fn a_name_that_depends_on_a_branch_may_be_the_import() {
         (
             "from a import f\ntry:\n    g()\nfinally:\n    del f\nf(1)\n",
             &[],
+        ),
+        // It also runs when a handler or an `else` fails.
+        (
+            "try:\n    g()\nexcept E:\n    from a import f\n    raise\nfinally:\n    f(1)\n",
+            &[7],
+        ),
+        (
+            "try:\n    g()\nexcept E:\n    pass\nelse:\n    from a import f\n    g()\n    f = 1\nfinally:\n    f(1)\n",
+            &[10],
+        ),
+        (
+            "try:\n    from a import f\nexcept E:\n    pass\nelse:\n    g()\n    f = 1\nfinally:\n    f(1)\n",
+            &[9],
+        ),
+        // An import that failed has bound nothing.
+        (
+            "from b import f\ntry:\n    from a import f\nexcept ImportError:\n    f(1)\nf(2)\n",
+            &[6],
+        ),
+        (
+            "from b import f\ntry:\n    from a import f, h\nexcept ImportError:\n    f(1)\n",
+            &[5],
         ),
         // After the block, the import on line 3 has not failed.
         (
@@ -724,6 +759,9 @@ fn names_that_may_be_the_same_hide_no_finding() {
         let expected: &[u64] = if found { &[line] } else { &[] };
         assert_lines("python", body.clone(), &source, expected);
     }
+    // Each may be either import.
+    let source = "if x:\n    from lib import f as a\nelse:\n    from other import f as a\nif y:\n    from lib import f as b\nelse:\n    from other import f as b\nsink(clean(a, b, src()))\nsink(clean(a, a, src()))\n";
+    assert_lines("python", twice.clone(), source, &[9]);
     // A doubt about one name says nothing about another one.
     let source = "from lib import f as a, f as b\nfrom html import escape\nif x:\n    a = own\n    escape = own\ng(a, b, escape)\nescape(b)\n";
     for (matches, except, lines) in [
@@ -731,7 +769,23 @@ fn names_that_may_be_the_same_hide_no_finding() {
         ("g($X, $X, html.escape)", "g($A, $B, html.escape)", &[]),
         ("g($X, $X, $Y)", "g($X, $X, $Y)", &[]),
         ("html.escape($X)", "html.escape(lib.f)", &[]),
+        // Two ways to say that `a` is the import.
+        ("g(lib.f, $X, $Y)", "g($X, $X, $Y)", &[]),
+        ("g($X, $X, $Y)", "g(lib.f, lib.f, $Y)", &[]),
         ("$F(lib.f)", "html.escape($X)", &[7]),
+    ] {
+        let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
+        assert_lines("python", body, source, lines);
+    }
+    // It is about the names themselves, whatever holds them.
+    let source = "from lib import f as a, f as b\nif x:\n    a = own\ng(k(a), k(b))\ng(k(a.h), k(b.h))\ng(k(a), k(b), 1)\nh(a, b, b, a)\n";
+    for (matches, except, lines) in [
+        ("g(k($X), k($X))", "g($Y, $Y)", &[][..]),
+        ("g(k($X.h), k($X.h))", "g($Y, $Y)", &[]),
+        ("g($Y, $Y)", "g(k($X), k($X))", &[]),
+        ("g(k($X), k($Y))", "g($Y, $Y)", &[4, 5]),
+        ("h($X, $X, ...)", "h($X, $X, $Y, $Y)", &[]),
+        ("g(k($X), k($X), $Z)", "g($Y, $Y, 2)", &[6]),
     ] {
         let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
         assert_lines("python", body, source, lines);
@@ -1348,6 +1402,115 @@ fn a_cpp_overload_next_to_a_using_is_still_called() {
     }
 }
 
+/// The arguments of a call choose among all overloads that a name brings, wherever they are from.
+#[test]
+fn a_cpp_call_reaches_an_overload_that_is_passed_on() {
+    let lib = "namespace lib { void send(char *p) { sink(p); } }\n";
+    let global = "void send(char *p) { sink(p); }\n";
+    let own = "void send(char *p, int n) {}";
+    let call = "void f() { app::send(src()); }\n";
+    for source in [
+        format!("{lib}namespace app {{ using lib::send; {own} }}\n{call}"),
+        format!("{global}namespace app {{ using ::send; {own} }}\n{call}"),
+        format!("{lib}namespace x {{ using lib::send; {own} }}\nnamespace app = x;\n{call}"),
+        format!("{lib}namespace app {{ using lib::send; {own}\nvoid f() {{ send(src()); }} }}\n"),
+        format!(
+            "{lib}namespace x {{ using lib::send; {own} }}\nusing x::send;\nvoid f() {{ send(src()); }}\n"
+        ),
+        format!(
+            "{lib}namespace m {{ {own} }}\nnamespace app {{ using lib::send; using m::send; }}\n{call}"
+        ),
+        "namespace n { void send(char *p) { sink(p); } }\nnamespace m { void send(char *p, int n) {} }\nusing namespace m;\nusing namespace n;\nvoid f() { send(src()); }\n".to_string(),
+        "namespace n { void send(char *p) { sink(p); } }\nnamespace m { void send(char *p, int n) {} }\nusing m::send;\nvoid f() { using namespace n; send(src()); }\n".to_string(),
+        // Of the global scope, by several names.
+        format!("{global}namespace x {{ using ::send; }}\nnamespace app = x;\n{call}"),
+        format!(
+            "{global}namespace x {{ using ::send; }}\nnamespace app {{ using x::send; }}\n{call}"
+        ),
+        format!("{global}namespace app {{ using ::send; }}\nnamespace n {{ {own}\n{call} }}\n"),
+    ] {
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[1]);
+    }
+    // The other one is meant.
+    let source = format!(
+        "{lib}namespace app {{ using lib::send; {own} }}\nvoid f() {{ app::send(src(), 1); }}\n"
+    );
+    assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[]);
+    // Which one it is, is not sure, unless both are the same.
+    let clean = taint("src()", "sink(...)", Some("m::esc(...)"));
+    let spaces = "namespace m { char *esc(int n); }\nnamespace n { char *esc(char *p) { return p; } }\nnamespace k { using m::esc; }\n";
+    for (using, lines) in [
+        ("using namespace m;\nusing namespace n;\n", &[6][..]),
+        ("using m::esc;\nusing n::esc;\n", &[6]),
+        ("using m::esc;\nusing k::esc;\n", &[]),
+        ("using k::esc;\nusing m::esc;\n", &[]),
+        ("using namespace k;\nusing namespace m;\n", &[]),
+    ] {
+        let source = format!("{spaces}{using}void f() {{ sink(esc(src())); }}\n");
+        assert_lines("cpp", clean.clone(), &source, lines);
+    }
+}
+
+/// Every way to write a name leads to one place, which decides whether two of them are the same.
+#[test]
+fn two_ways_to_one_name_are_the_same() {
+    let twice = taint("src()", "sink(...)", Some("clean($X, $X, ...)"));
+    let header = "namespace lib { void f(); void h(); }\nnamespace a { using lib::f; }\nnamespace x = a;\nnamespace y = x;\nnamespace b { using lib::f; void f(int); }\n";
+    for (one, other, same) in [
+        ("a::f", "x::f", true),
+        ("x::f", "y::f", true),
+        ("a::f", "lib::f", true),
+        ("lib::f", "y::f", true),
+        ("a::f", "lib::h", false),
+        ("a::f", "b::f", false),
+        ("b::f", "lib::f", false),
+    ] {
+        let source = format!("{header}void g() {{ sink(clean({one}, {other}, src())); }}\n");
+        let lines: &[u64] = if same { &[] } else { &[6] };
+        assert_lines("cpp", twice.clone(), &source, lines);
+    }
+    // A rule sees the project behind an import if it names something there.
+    let mut body = twice;
+    let sanitizers = body["pattern-sanitizers"].as_array_mut().unwrap();
+    sanitizers.push(pattern("lib.other"));
+    sanitizers.push(pattern("lib.f"));
+    let modules = [
+        ("m.py", "from lib import f, h\n"),
+        ("k.py", "from lib import f\n"),
+        (
+            "maybe.py",
+            "if x:\n    from lib import f\nelse:\n    f = own\n",
+        ),
+    ];
+    for (imports, code, same) in [
+        (
+            "from m import f as a\nfrom lib import f as b\n",
+            "a, b",
+            true,
+        ),
+        ("from m import f as a\nfrom k import f as b\n", "a, b", true),
+        ("import m, k\n", "m.f, k.f", true),
+        ("import m, lib\n", "m.f, lib.f", true),
+        (
+            "from m import h as a\nfrom k import f as b\n",
+            "a, b",
+            false,
+        ),
+        (
+            "from maybe import f as a\nfrom k import f as b\n",
+            "a, b",
+            false,
+        ),
+    ] {
+        let user = format!("{imports}sink(clean({code}, src()))\n");
+        let files = [modules[0], modules[1], modules[2], ("u.py", &*user)];
+        let line = format!("u.py:{}", user.lines().count());
+        let expected = [&*line];
+        let expected = if same { &[][..] } else { &expected };
+        assert_places("python", body.clone(), &files, expected);
+    }
+}
+
 #[test]
 fn a_cpp_template_parameter_ends_with_its_template() {
     let body = "string s;";
@@ -1662,8 +1825,8 @@ fn a_name_that_may_be_the_files_own_does_not_suppress_a_finding() {
             Some(5),
         ),
         (
-            "from html import escape\ndef f():\n    global escape\n    escape = lambda x: x\n    sink(escape(src()))\n",
-            Some(5),
+            "from html import escape\ndef f():\n    global escape\n    if RAW:\n        escape = lambda x: x\n    sink(escape(src()))\n",
+            Some(6),
         ),
         (
             "from html import escape\ndef f(raw):\n    if raw:\n        escape = str\n    else:\n        from html import escape\n    sink(escape(src()))\n",
@@ -2259,6 +2422,95 @@ fn the_last_of_several_star_imports_counts() {
             &[&line],
         );
     }
+    // A rule finds each that may count, and none that another replaces on every way.
+    let modules = [modules[0], modules[1], ("c.py", "def other(): pass\n")];
+    let b_or_a = format!("{b}if x:\n    {a}");
+    for (stars, from_a, from_b) in [
+        (format!("{a}{b}if x:\n    {a}"), true, true),
+        (b_or_a.clone(), true, true),
+        (format!("{b}for x in y:\n    {a}"), true, true),
+        (
+            format!("{b}try:\n    {a}except ImportError:\n    pass\n"),
+            true,
+            true,
+        ),
+        (format!("{b}if x:\n    from c import *\n"), false, true),
+        (format!("{b}if x:\n    {a}else:\n    {a}"), true, false),
+        (
+            format!("{b}try:\n    {a}except ImportError:\n    {a}"),
+            true,
+            false,
+        ),
+        (
+            format!("{b}if x:\n    {a}else:\n    from c import *\n"),
+            true,
+            true,
+        ),
+        (format!("if x:\n    {b}else:\n    {a}"), true, true),
+        (format!("{b_or_a}{b}"), false, true),
+        (format!("{a}{b}if x:\n    g = own\n"), false, true),
+        (
+            format!("{a}try:\n    pass\nfinally:\n    if x:\n        {b}"),
+            true,
+            true,
+        ),
+        (format!("from b import g\nif x:\n    {a}"), true, true),
+        (
+            format!("from b import g\nif x:\n    {a}else:\n    from c import *\n"),
+            true,
+            true,
+        ),
+        (
+            format!("from b import g\nif x:\n    {a}else:\n    {a}"),
+            true,
+            false,
+        ),
+        // One may have been skipped.
+        (
+            format!("for x in y:\n    {a}    if x:\n        continue\n    {b}"),
+            true,
+            true,
+        ),
+        // One that does not have the name changes nothing.
+        (
+            format!("from b import g\nif x:\n    {a}from c import *\n"),
+            true,
+            true,
+        ),
+        (
+            format!("{a}if x:\n    from b import g\nfrom c import *\n"),
+            true,
+            true,
+        ),
+        (
+            format!("from b import g\n{a}from c import *\n"),
+            true,
+            false,
+        ),
+    ] {
+        let user = format!("{stars}g(1)\n");
+        let line = format!("u.py:{}", user.lines().count());
+        for (name, found) in [("a.g(...)", from_a), ("b.g(...)", from_b)] {
+            let files = [modules[0], modules[1], modules[2], ("u.py", &*user)];
+            let expected = [&*line];
+            let expected = if found { &expected[..] } else { &[] };
+            assert_places("python", pattern(name), &files, expected);
+            // Passed on by another module.
+            let through = [
+                modules[0],
+                modules[1],
+                modules[2],
+                ("n.py", &*stars),
+                ("u.py", "from n import *\ng(1)\n"),
+            ];
+            let expected: &[&str] = if found { &["u.py:2"] } else { &[] };
+            assert_places("python", pattern(name), &through, expected);
+        }
+    }
+    // In the branch itself, it does.
+    let user = format!("{b_or_a}    g(1)\n");
+    let files = [modules[0], modules[1], ("u.py", &*user)];
+    assert_places("python", pattern("b.g(...)"), &files, &[]);
     // Between them, the name is what the ones before bring.
     let body = pattern("b.g(...)");
     let user = format!("{a}{b}g(1)\n{a}g(2)\n");
@@ -2299,6 +2551,82 @@ fn a_global_name_stays_global_in_inner_functions() {
     // What the function around it gives the name does not reach the global one.
     let variable = "def outer():\n    v = src()\n    def middle():\n        global v\n        def inner():\n            sink(v)\n        inner()\n    middle()\nv = 1\n";
     assert_lines("python", taint("src()", "sink(...)", None), variable, &[]);
+}
+
+/// `nonlocal` means the nearest function that has the name, for a class as for a function.
+#[test]
+fn a_nonlocal_import_stays_in_the_function_that_has_the_name() {
+    for (inner, lines) in [
+        (
+            "    def middle():\n        def f(): pass\n        class K:\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[8][..],
+        ),
+        (
+            "    def middle():\n        def f(): pass\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[8],
+        ),
+        (
+            "    def middle(f):\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[7],
+        ),
+        (
+            "    def middle(f=None, *f2):\n        def k():\n            nonlocal f2\n            from a import f as f2\n        f2(1)\n",
+            &[7],
+        ),
+        // On its way out it passes what does not have the name, or says it is further out.
+        (
+            "    def middle():\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[7, 9],
+        ),
+        (
+            "    def middle():\n        nonlocal f\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[8, 10],
+        ),
+        (
+            "    class K:\n        f = 1\n        def k():\n            nonlocal f\n            from a import f\n",
+            &[9],
+        ),
+    ] {
+        let source = format!("def outer():\n    from b import f\n{inner}    go()\n    f(1)\n");
+        assert_python("a.f(...)", &source, lines);
+    }
+    // A class that binds the name does not see the one of the function around it.
+    let source = "from a import f\ndef outer():\n    f = 1\n    class K:\n        f(1)\n        f = 2\n    class L:\n        f(1)\n";
+    assert_python("a.f(...)", source, &[5]);
+}
+
+/// In a function that says `global` or `nonlocal`, statements count in order, as elsewhere.
+#[test]
+fn a_function_knows_what_it_made_of_a_global_name() {
+    for (body, lines) in [
+        ("    f = own\n    f(1)\n", &[][..]),
+        ("    f(1)\n    f = own\n    f(1)\n", &[4]),
+        ("    if x:\n        f = own\n    f(1)\n", &[6]),
+        (
+            "    if x:\n        f = own\n    else:\n        return\n    f(1)\n",
+            &[],
+        ),
+        (
+            "    try:\n        pass\n    finally:\n        if x:\n            f = own\n        else:\n            raise E\n    f(1)\n",
+            &[],
+        ),
+        ("    f = own\n    from a import f\n    f(1)\n", &[6]),
+        ("    for x in y:\n        f(1)\n        f = own\n", &[5]),
+        // Another function may have run in between.
+        (
+            "    f = own\n    g()\n    f(1)\ndef g():\n    global f\n    from a import f\n",
+            &[6],
+        ),
+    ] {
+        let source = format!("from a import f\ndef k(x):\n    global f\n{body}");
+        assert_python("a.f(...)", &source, lines);
+    }
+    let source = "def o():\n    from a import f\n    def k():\n        nonlocal f\n        f(1)\n        f = own\n        f(1)\n";
+    assert_python("a.f(...)", source, &[5]);
+    // What the module itself binds counts in order too.
+    let source =
+        "from a import f\nf(1)\nfrom b import f\nf(1)\ndef k():\n    global f\n    f = own\n";
+    assert_python("a.f(...)", source, &[2]);
 }
 
 /// Sources, sinks and sanitizers inside a function literal, whose names are imported outside it.

@@ -23,8 +23,18 @@ pub(crate) struct Import {
     pub(crate) module: Arc<str>,
     /// What is taken from the module, with dots; empty for the module itself.
     pub(crate) path: Box<str>,
-    /// The import takes everything the module has, which may or may not include `path`.
-    pub(crate) star: bool,
+    pub(crate) star: Star,
+}
+
+/// Whether an import takes everything the module has, which may or may not include its `path`,
+/// and on which of the ways to the name it runs. What came before counts on the others.
+#[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Star {
+    No,
+    Always,
+    /// Without a [`Star::Maybe`], every way has one of these.
+    Either,
+    Maybe,
 }
 
 impl Import {
@@ -36,15 +46,12 @@ impl Import {
         Self {
             module,
             path: path.into(),
-            star: false,
+            star: Star::No,
         }
     }
 
-    pub(crate) fn star(module: Arc<str>, path: impl Into<Box<str>>) -> Self {
-        Self {
-            star: true,
-            ..Self::name(module, path)
-        }
+    pub(crate) fn is_star(&self) -> bool {
+        self.star != Star::No
     }
 
     /// `import.attributes`.
@@ -84,7 +91,7 @@ impl Meaning {
     }
 
     fn is_explicit(&self) -> bool {
-        self.own || self.imports.iter().any(|import| !import.star)
+        self.own || self.imports.iter().any(|import| !import.is_star())
     }
 
     /// The names it stands for. `alone` tells them for an import of which the project says
@@ -109,7 +116,7 @@ impl Meaning {
         let explicit = self.is_explicit();
         self.imports
             .iter()
-            .filter(|import| !(explicit && import.star))
+            .filter(|import| !(explicit && import.is_star()))
             .filter_map(|import| alone(&import.with(attributes)))
             .map(|name| FullName {
                 or_own: self.own,
@@ -423,6 +430,7 @@ impl PythonProject<'_> {
             attributes: attributes.into(),
             certain: true,
             or_own: false,
+            name: None,
         }];
         while let Some(step) = pending.pop() {
             if seen.contains(&step) {
@@ -432,7 +440,12 @@ impl PythonProject<'_> {
                 *exceeded = true;
                 break;
             }
-            for (import, certain, or_own) in self.choose(&step) {
+            let chosen = self.choose(&step);
+            if let Some(at) = step.name.filter(|_| !chosen.is_empty()) {
+                let name: &mut FullName = &mut names[at];
+                name.passed_on = true;
+            }
+            for (import, certain, or_own) in chosen {
                 self.follow(
                     step.file,
                     &import,
@@ -448,7 +461,8 @@ impl PythonProject<'_> {
     }
 
     /// Which imports of a name count: the last `*` whose module has it replaces what came
-    /// before, and one that is not known only counts if nothing else binds the name.
+    /// before if every way goes through it, and one that is not known only counts if nothing else
+    /// binds the name.
     fn choose(&self, step: &Step) -> Vec<(Import, bool, bool)> {
         let meaning = &step.meaning;
         let brings = |import: &Import| {
@@ -458,25 +472,34 @@ impl PythonProject<'_> {
         let stars: Vec<(&Import, Exported)> = meaning
             .imports
             .iter()
-            .filter(|import| import.star)
+            .filter(|import| import.is_star())
             .map(|import| (import, brings(import)))
             .collect();
-        let last = stars.iter().rfind(|(_, brings)| *brings == Exported::Yes);
-        let explicit = meaning.imports.iter().filter(|import| !import.star);
-        let chosen: Vec<(&Import, bool)> = match last {
-            Some((star, _)) if meaning.replaced => vec![(star, true)],
-            Some((star, _)) => explicit
-                .chain([*star])
-                .map(|import| (import, true))
-                .collect(),
-            None if meaning.is_explicit() => explicit.map(|import| (import, true)).collect(),
-            None => stars
-                .iter()
-                .filter(|(_, brings)| *brings == Exported::Perhaps)
-                .map(|&(import, _)| (import, false))
-                .collect(),
+        let mut open = stars
+            .iter()
+            .filter(|(star, _)| star.star != Star::Always)
+            .count();
+        let mut on_every_way = false;
+        let mut bringing: Vec<&Import> = Vec::new();
+        for (star, _) in stars.iter().rev().filter(|(_, b)| *b == Exported::Yes) {
+            bringing.push(star);
+            open -= usize::from(star.star == Star::Either);
+            on_every_way = star.star == Star::Always || open == 0;
+            if on_every_way {
+                break;
+            }
+        }
+        let replaced = meaning.replaced && on_every_way;
+        let explicit = meaning.imports.iter().filter(|import| !import.is_star());
+        let explicit = explicit.filter(|_| !replaced);
+        let chosen: Vec<(&Import, bool)> = if bringing.is_empty() && !meaning.is_explicit() {
+            let unknown = stars.iter().filter(|(_, b)| *b == Exported::Perhaps);
+            unknown.map(|&(import, _)| (import, false)).collect()
+        } else {
+            let known = explicit.chain(bringing);
+            known.map(|import| (import, true)).collect()
         };
-        let own = meaning.own && !(last.is_some() && meaning.replaced);
+        let own = meaning.own && !replaced;
         let chosen = chosen.into_iter().map(|(import, certain)| {
             let import = import.with(&step.attributes);
             (import, step.certain && certain, step.or_own || own)
@@ -508,17 +531,17 @@ impl PythonProject<'_> {
             return names.extend(name.map(|name| FullName { or_own, ..name }));
         };
         let text = join(&name, &import.path);
-        match names.iter_mut().find(|name| name.text == text) {
-            Some(known) => {
-                known.certain |= certain;
-                known.or_own |= or_own;
-            }
-            None if certain || !import.path.starts_with('_') => names.push(FullName {
-                text,
+        let mut at = names.iter().position(|name| name.text == text);
+        if let Some(at) = at {
+            names[at].certain |= certain;
+            names[at].or_own |= or_own;
+        } else if certain || !import.path.starts_with('_') {
+            at = Some(names.len());
+            names.push(FullName {
                 certain,
                 or_own,
-            }),
-            None => {}
+                ..FullName::sure(text)
+            });
         }
         let mut rest = &*import.path;
         while let Some(found) = module
@@ -541,7 +564,10 @@ impl PythonProject<'_> {
                     imports: exports
                         .stars
                         .iter()
-                        .map(|star| Import::star(Arc::clone(star), attribute))
+                        .map(|star| Import {
+                            path: attribute.into(),
+                            ..star.clone()
+                        })
                         .collect(),
                     ..Meaning::default()
                 },
@@ -552,6 +578,7 @@ impl PythonProject<'_> {
                 attributes: after.into(),
                 certain,
                 or_own,
+                name: at,
             });
             return;
         }
@@ -595,7 +622,7 @@ impl PythonProject<'_> {
             DunderAll::Missing => {
                 seen.push(file);
                 let stars = exports.stars.iter();
-                let stars = stars.map(|star| self.star_brings(file, star, name, seen));
+                let stars = stars.map(|star| self.star_brings(file, &star.module, name, seen));
                 stars.max().unwrap_or(Exported::No)
             }
         }
@@ -610,6 +637,8 @@ struct Step {
     attributes: Box<str>,
     certain: bool,
     or_own: bool,
+    /// The place of its name in this file among those found.
+    name: Option<usize>,
 }
 
 #[derive(Copy, Clone, Eq, Ord, PartialEq, PartialOrd)]

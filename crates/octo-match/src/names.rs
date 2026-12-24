@@ -12,7 +12,7 @@ use octo_core::{
     NormalizedAst, ParsedPattern, RuleId, string_literal_parts,
 };
 use rustc_hash::FxHashMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a metavariable stands for.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -65,6 +65,33 @@ impl From<bool> for Same {
 /// part, that a name there is the import it may be.
 pub(crate) type Doubt = (AstNodeId, AstNodeId);
 
+/// What is taken for granted where two parts of the code that may be the same count as that: each
+/// is the import it may be.
+pub(crate) fn doubts_between(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Vec<Doubt> {
+    let meant = [a, b].map(|id| (id, meant_names(ast, id)));
+    let one_import = meant.iter().all(|(_, meant)| meant.origins().count() == 1);
+    let unsure = meant
+        .iter()
+        .filter(|(_, meant)| one_import && !meant.surely);
+    let doubts: Vec<Doubt> = unsure.map(|&(id, _)| (id, id)).collect();
+    if doubts.is_empty() {
+        // Which of its imports a name is depends on the other one.
+        return vec![(a, b)];
+    }
+    doubts
+}
+
+/// Whether a match with these `doubts` also takes `doubt` for granted, there or at another use of
+/// the same names.
+pub(crate) fn is_doubted(ast: &NormalizedAst, doubts: &[Doubt], doubt: Doubt) -> bool {
+    let same = |a: AstNodeId, b: AstNodeId| {
+        a == b || (ast.node_text(a) == ast.node_text(b) && ast.names.of(a).eq(ast.names.of(b)))
+    };
+    let (a, b) = doubt;
+    let mut known = doubts.iter();
+    known.any(|&(c, d)| (same(a, c) && same(b, d)) || (same(a, d) && same(b, c)))
+}
+
 /// Compares two bindings of one metavariable; `None` when both are whole nodes, whose structure
 /// decides. Rules that use one name for a string's content and for code are rejected.
 pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Option<Same> {
@@ -83,8 +110,8 @@ pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Opt
                 _ => written_name(ast, binding.node),
             };
             let meant = |binding: Binding| match binding.what {
-                Bound::Name(name) => Meant::surely(vec![name]),
-                Bound::LastPart(_) => Meant::surely(Vec::new()),
+                Bound::Name(name) => Meant::surely(Some(name)),
+                Bound::LastPart(_) => Meant::surely(None),
                 _ => meant_names(ast, binding.node),
             };
             // In Python every imported name is recorded, and what is only written like one is
@@ -111,21 +138,32 @@ pub(crate) fn same_import(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Sa
 
 /// The imported names that something in the code may stand for.
 struct Meant {
-    names: BTreeSet<NameId>,
+    /// Whether each is only passed on by what has this name.
+    names: BTreeMap<NameId, bool>,
     /// It stands for nothing else, such as a variable of the file.
     surely: bool,
 }
 
 impl Meant {
-    fn surely(names: Vec<NameId>) -> Self {
-        let (names, surely) = (names.into_iter().collect(), true);
+    fn surely(name: Option<NameId>) -> Self {
+        let (names, surely) = (name.map(|name| (name, false)).into_iter().collect(), true);
         Self { names, surely }
     }
 
+    /// Where it comes from, whichever way it came.
+    fn origins(&self) -> impl Iterator<Item = NameId> + '_ {
+        let origins = self.names.iter().filter(|(_, passed_on)| !**passed_on);
+        origins.map(|(&name, _)| name)
+    }
+
     fn same(&self, other: &Self) -> Same {
-        if self.names.is_disjoint(&other.names) {
+        if !self.names.keys().any(|name| other.names.contains_key(name)) {
             Same::No
-        } else if self.surely && other.surely && self.names == other.names {
+        } else if self.surely
+            && other.surely
+            && self.origins().count() == 1
+            && self.origins().eq(other.origins())
+        {
             Same::Yes
         } else {
             // One may also be another import, as after `try` and `except ImportError`.
@@ -148,16 +186,27 @@ fn written_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
 fn meant_names(ast: &NormalizedAst, id: AstNodeId) -> Meant {
     let found = ast.names.of(id);
     let mut surely = found.clone().all(|name| name.certain && !name.or_own);
-    let mut names: BTreeSet<NameId> = found.map(|name| name.name).collect();
+    let mut names: BTreeMap<_, _> = found.map(|name| (name.name, name.passed_on)).collect();
     let is_import = |id: AstNodeId| ast.node(id).kind == AstNodeKind::Import;
     if is_import(id) || ast.node(id).parent.is_some_and(is_import) {
-        names.extend(ast.names.find(ast.node_text(id)));
+        let written = ast.names.find(ast.node_text(id));
+        names.extend(written.map(|name| (name, false)));
     }
     if let Some((base, last)) = qualified(ast, id) {
         let base = meant_names(ast, base);
         surely &= base.surely;
-        let child = |parent| ast.names.child(Some(parent), ast.node_text(last));
-        names.extend(base.names.into_iter().filter_map(child));
+        for (base, passed_on) in base.names {
+            if let Some(name) = ast.names.child(Some(base), ast.node_text(last)) {
+                names.entry(name).or_insert(passed_on);
+            }
+        }
+        // Nothing is recorded for a C++ name that is where it says.
+        if ast.language == LanguageId::Cpp
+            && names.is_empty()
+            && let Some(written) = written_name(ast, id).and_then(|name| ast.names.find(&name))
+        {
+            names.insert(written, false);
+        }
     }
     Meant { names, surely }
 }
@@ -321,7 +370,7 @@ pub(crate) fn imported_matches(
         match &written {
             Some((bases, base, last)) => !names.parent(name).is_some_and(|parent| {
                 *last == names.last_part(name)
-                    && (bases.contains(&parent) || *base == Some(names.text(parent)))
+                    && (bases.contains_key(&parent) || *base == Some(names.text(parent)))
             }),
             None => parts.len() > 1 || names.last_part(name) != source.node_text(src_id),
         }

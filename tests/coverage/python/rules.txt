@@ -873,3 +873,52 @@ x = src()
 sink(x) #~ report, gap #44
 check(x)
 sink(x)
+
+=== rule-taint-focus-in-nested-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.run(quote($V), $W)
+      - focus-metavariable: $V
+--- a.py
+def f(a):
+    x = read()
+    db.run(quote(x), a) #~ report
+    db.run(quote(a), x)
+    db.run(quote(read()), a) #~ report
+    db.run(quote(a), read())
+
+=== rule-taint-focus-on-base-of-field
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.run($V.text, $W)
+      - focus-metavariable: $V
+--- a.py
+def f(a):
+    x = read()
+    db.run(x.text, a) #~ report
+    db.run(a.text, x)
+    a.title = x
+    db.run(a.text, 1)
+
+=== rule-taint-focus-on-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: read()
+pattern-sinks:
+  - patterns:
+      - pattern: db.run($T[$V])
+      - focus-metavariable: $V
+--- a.py
+def f(a, b):
+    x = read()
+    db.run(a[x]) #~ report, gap #27
+    db.run(b[1])

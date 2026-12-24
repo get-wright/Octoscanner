@@ -854,6 +854,7 @@ fn names_that_may_be_the_same_have_parity() {
         "patterns:\n- pattern: g($X, $Y)\n- pattern: g($Y, $X)\n- pattern-not: g($X, $X)",
         "patterns:\n- pattern: g($X, $X)\n- pattern-not: g(lib.f, lib.f)",
         "patterns:\n- pattern: g(lib.f, $X)\n- pattern-not: g($X, $X)",
+        "patterns:\n- pattern: g(k($X), k($X))\n- pattern-not: g($Y, $Y)",
         "mode: taint\npattern-sources: [{pattern: 'g($X, $X)'}]\npattern-sinks: [{pattern: '$X.clean($X, ...)'}]\npattern-sanitizers: [{pattern: 'g($X, $X)'}, {pattern: '$X.clean($X, ...)'}]",
     ] {
         let body: String = body.lines().map(|line| format!("    {line}\n")).collect();

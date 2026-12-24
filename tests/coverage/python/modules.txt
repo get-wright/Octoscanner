@@ -769,7 +769,7 @@ def by_nonlocal():
     def inner():
         nonlocal text
         from m import text
-        sink(text)
+        sink(text) #~ clean, gap no-issue: an earlier call may have imported it, which keeps the value
     inner()
 def by_own():
     text = src()

@@ -22,7 +22,7 @@ use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
-    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan,
+    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NameUse, NormalizedAst, OriginSpan,
     ProgramModel,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -135,16 +135,25 @@ pub fn lower_cpp_file_and_extract_summary(
     (lowered.file_cfgs, summary)
 }
 
-/// What `ns::f` stands for if `ns` is another name for a namespace, or passes `f` on.
-fn full_paths(ast: &NormalizedAst, callee: AstNodeId) -> Vec<String> {
-    if ast.node(callee).kind != AstNodeKind::Attribute {
-        return Vec::new();
+/// The names of a function called as `written`: also those it is passed on from by a `using` or
+/// another name of a namespace.
+fn callee_names(ast: &NormalizedAst, callee: Option<AstNodeId>, written: &str) -> Vec<String> {
+    let recorded = callee.into_iter().flat_map(|callee| ast.names.of(callee));
+    let found: Vec<NameUse> = recorded.filter(|name| name.certain).collect();
+    let full = found.iter().map(|found| {
+        let name = ast.names.text(found.name).replace('.', "::");
+        match name.contains("::") {
+            true => name,
+            false => format!("::{name}"),
+        }
+    });
+    let mut names: Vec<String> = full.collect();
+    // No name is recorded for a function of the file's own global scope, nor for one that a
+    // `using namespace` brings from another file.
+    if !written.contains("::") || found.iter().all(|name| name.or_own) {
+        names.push(written.to_string());
     }
-    let names = ast.names.of(callee);
-    let names = names.filter(|name| name.certain && !name.or_own);
     names
-        .map(|found| ast.names.text(found.name).replace('.', "::"))
-        .collect()
 }
 
 fn extract_summary_from_lowered(
@@ -191,14 +200,7 @@ fn extract_summary_from_lowered(
                 let callee_names = match &call.callee {
                     CallTarget::Direct {
                         name, origin_ast, ..
-                    } => {
-                        let mut names =
-                            origin_ast.map_or_else(Vec::new, |callee| full_paths(ast, callee));
-                        if names.is_empty() {
-                            names.push(name.clone());
-                        }
-                        names
-                    }
+                    } => callee_names(ast, *origin_ast, name),
                     CallTarget::Dynamic(_) => Vec::new(),
                     CallTarget::Inner { .. } => continue,
                 };
@@ -821,6 +823,92 @@ pub fn build_cpp_program_model_from_summaries(
         (targets, tied)
     };
 
+    // Helper: the functions that `name` may mean in `f`: `ns::g`, `::g`, `Widget::helper` or `g`.
+    let functions_named = |callee_clean: &str, f: &CppFuncSummary| -> Vec<usize> {
+        let mut candidate_idxs: Vec<usize> = Vec::new();
+        if let Some((scope, short)) = callee_clean.rsplit_once("::") {
+            let scope = scope.trim_start_matches("::");
+            if scope.is_empty() {
+                // Global scope `::f`.
+                if let Some(list) = free_by_ns_name.get(&(String::new(), short.to_string())) {
+                    candidate_idxs.extend_from_slice(list);
+                }
+            } else if let Some(list) = free_by_ns_name.get(&(scope.to_string(), short.to_string()))
+            {
+                candidate_idxs.extend_from_slice(list);
+            } else {
+                // Nested namespace relative to caller (`a::b::f` from inside `a`).
+                if !f.namespace.is_empty() {
+                    let nested = format!("{}::{scope}", f.namespace);
+                    if let Some(list) = free_by_ns_name.get(&(nested, short.to_string())) {
+                        candidate_idxs.extend_from_slice(list);
+                    }
+                }
+                // Static class method call (`Widget::helper(...)`).
+                if candidate_idxs.is_empty()
+                    && let Some(list) =
+                        methods_by_class_name.get(&(scope.to_string(), short.to_string()))
+                {
+                    for &idx in list {
+                        if !indexed_funcs[idx].f.is_method {
+                            candidate_idxs.push(idx);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Unqualified call precedence (ADR 0002):
+            // 1. Explicit `using ns::f;` declarations at the current scope (so global
+            //    functions never shadow `using ns::f;`).
+            for ud in &f.using_decls {
+                if let Some((ns, short)) = ud.rsplit_once("::")
+                    && short == callee_clean
+                    && let Some(list) = free_by_ns_name.get(&(ns.to_string(), short.to_string()))
+                {
+                    candidate_idxs.extend_from_slice(list);
+                }
+            }
+            // 2. Inside a class method, same-class static helpers.
+            if candidate_idxs.is_empty()
+                && let Some(ref cls) = f.class_name
+                && let Some(list) =
+                    methods_by_class_name.get(&(cls.clone(), callee_clean.to_string()))
+            {
+                for &idx in list {
+                    if !indexed_funcs[idx].f.is_method {
+                        candidate_idxs.push(idx);
+                    }
+                }
+            }
+            // 3. Enclosing namespaces from innermost to outermost (before global `""`).
+            if candidate_idxs.is_empty() {
+                let mut ns = f.namespace.as_str();
+                while !ns.is_empty() {
+                    if let Some(list) =
+                        free_by_ns_name.get(&(ns.to_string(), callee_clean.to_string()))
+                    {
+                        candidate_idxs.extend_from_slice(list);
+                        break;
+                    }
+                    ns = ns.rsplit_once("::").map_or("", |(parent, _)| parent);
+                }
+            }
+            // 4. `using namespace ns;` directives.
+            for un in &f.using_namespaces {
+                if let Some(list) = free_by_ns_name.get(&(un.clone(), callee_clean.to_string())) {
+                    candidate_idxs.extend_from_slice(list);
+                }
+            }
+            // 5. Global namespace fallback.
+            if candidate_idxs.is_empty()
+                && let Some(list) = free_by_ns_name.get(&(String::new(), callee_clean.to_string()))
+            {
+                candidate_idxs.extend_from_slice(list);
+            }
+        }
+        candidate_idxs
+    };
+
     let max_poly = config.max_polymorphic_targets.max(1) as usize;
     let mut call_graph = CallGraph::new();
 
@@ -863,17 +951,7 @@ pub fn build_cpp_program_model_from_summaries(
             }
             for call in &f.calls {
                 let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
-                let is_defined = |name: &&String| {
-                    strip_template_args(name)
-                        .rsplit_once("::")
-                        .is_some_and(|(scope, short)| {
-                            let key = (scope.to_string(), short.to_string());
-                            free_by_ns_name.contains_key(&key)
-                                || methods_by_class_name.contains_key(&key)
-                        })
-                };
-                let names = &call.callee_names;
-                let Some(raw_callee) = names.iter().find(is_defined).or(names.first()) else {
+                let Some(raw_callee) = call.callee_names.first() else {
                     // Dynamic / indirect call (function pointer, member pointer, callable expr):
                     // never silently skip (ADR 0002).
                     if !summary
@@ -1211,92 +1289,10 @@ pub fn build_cpp_program_model_from_summaries(
                 }
 
                 // Case D: Qualified (`ns::f`, `::f`, `Widget::helper`) or unqualified free call (`f`).
+                // Of the overloads that several namespaces bring, the arguments choose.
                 let mut candidate_idxs: Vec<usize> = Vec::new();
-                if let Some((scope, short)) = callee_clean.rsplit_once("::") {
-                    let scope = scope.trim_start_matches("::");
-                    if scope.is_empty() {
-                        // Global scope `::f`.
-                        if let Some(list) = free_by_ns_name.get(&(String::new(), short.to_string()))
-                        {
-                            candidate_idxs.extend_from_slice(list);
-                        }
-                    } else if let Some(list) =
-                        free_by_ns_name.get(&(scope.to_string(), short.to_string()))
-                    {
-                        candidate_idxs.extend_from_slice(list);
-                    } else {
-                        // Nested namespace relative to caller (`a::b::f` from inside `a`).
-                        if !f.namespace.is_empty() {
-                            let nested = format!("{}::{scope}", f.namespace);
-                            if let Some(list) = free_by_ns_name.get(&(nested, short.to_string())) {
-                                candidate_idxs.extend_from_slice(list);
-                            }
-                        }
-                        // Static class method call (`Widget::helper(...)`).
-                        if candidate_idxs.is_empty()
-                            && let Some(list) =
-                                methods_by_class_name.get(&(scope.to_string(), short.to_string()))
-                        {
-                            for &idx in list {
-                                if !indexed_funcs[idx].f.is_method {
-                                    candidate_idxs.push(idx);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // Unqualified call precedence (ADR 0002):
-                    // 1. Explicit `using ns::f;` declarations at the current scope (so global
-                    //    functions never shadow `using ns::f;`).
-                    for ud in &f.using_decls {
-                        if let Some((ns, short)) = ud.rsplit_once("::")
-                            && short == callee_clean
-                            && let Some(list) =
-                                free_by_ns_name.get(&(ns.to_string(), short.to_string()))
-                        {
-                            candidate_idxs.extend_from_slice(list);
-                        }
-                    }
-                    // 2. Inside a class method, same-class static helpers.
-                    if candidate_idxs.is_empty()
-                        && let Some(ref cls) = f.class_name
-                        && let Some(list) =
-                            methods_by_class_name.get(&(cls.clone(), callee_clean.to_string()))
-                    {
-                        for &idx in list {
-                            if !indexed_funcs[idx].f.is_method {
-                                candidate_idxs.push(idx);
-                            }
-                        }
-                    }
-                    // 3. Enclosing namespaces from innermost to outermost (before global `""`).
-                    if candidate_idxs.is_empty() {
-                        let mut ns = f.namespace.as_str();
-                        while !ns.is_empty() {
-                            if let Some(list) =
-                                free_by_ns_name.get(&(ns.to_string(), callee_clean.to_string()))
-                            {
-                                candidate_idxs.extend_from_slice(list);
-                                break;
-                            }
-                            ns = ns.rsplit_once("::").map_or("", |(parent, _)| parent);
-                        }
-                    }
-                    // 4. `using namespace ns;` directives.
-                    for un in &f.using_namespaces {
-                        if let Some(list) =
-                            free_by_ns_name.get(&(un.clone(), callee_clean.to_string()))
-                        {
-                            candidate_idxs.extend_from_slice(list);
-                        }
-                    }
-                    // 5. Global namespace fallback.
-                    if candidate_idxs.is_empty()
-                        && let Some(list) =
-                            free_by_ns_name.get(&(String::new(), callee_clean.to_string()))
-                    {
-                        candidate_idxs.extend_from_slice(list);
-                    }
+                for name in &call.callee_names {
+                    candidate_idxs.extend(functions_named(strip_template_args(name), f));
                 }
 
                 if !candidate_idxs.is_empty() {
@@ -1463,6 +1459,16 @@ pub(crate) fn is_builtin_type_word(word: &str) -> bool {
             | "float"
             | "double"
     )
+}
+
+/// Whether `word` is part of the name of a type of numbers that are no addresses.
+pub(crate) fn is_number_type_word(word: &str) -> bool {
+    let word = word.strip_prefix("std::").unwrap_or(word);
+    let is_exact = |digits: &str| matches!(digits, "8_t" | "16_t" | "32_t" | "64_t");
+    let sized = word.trim_start_matches('u').strip_prefix("int");
+    is_builtin_type_word(word)
+        || matches!(word, "size_t" | "ssize_t" | "ptrdiff_t")
+        || sized.is_some_and(is_exact)
 }
 
 /// Whether an unresolved call is a C or C++ library function whose effect is known: it only
