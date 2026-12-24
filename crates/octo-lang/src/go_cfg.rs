@@ -362,7 +362,7 @@ struct SymbolResolver<'a> {
     pkg_scope: ScopeId,
     /// The path of each imported package, by the name the file uses for it.
     imports: FxHashMap<String, String>,
-    /// Names that stand for variables of a function literal whose scopes do not exist yet.
+    /// Names that stand for variables of a function literal or a loop whose scopes do not exist yet.
     hidden: FxHashSet<AstNodeId>,
 }
 
@@ -713,10 +713,64 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.pointers = self.pointers_at.remove(&bb).unwrap_or_default();
     }
 
-    /// Starts lowering `bb`, a loop or a label, which later code may jump back to.
-    fn switch_to_jump_target(&mut self, bb: BasicBlockId) {
+    /// Starts lowering `bb`, a label, which later code may jump back to.
+    fn switch_to_label(&mut self, bb: BasicBlockId) {
         self.switch_to(bb);
         self.pointers = std::mem::take(&mut self.pointers).doubted();
+    }
+
+    /// Starts lowering `bb`, the start of a loop that consists of `nodes`.
+    fn switch_to_loop(&mut self, bb: BasicBlockId, nodes: &[AstNodeId]) {
+        self.switch_to(bb);
+        let mut moved = self.moved_in(nodes);
+        let targets = self.pointers.all_targets();
+        for pointer in self.pointers.known() {
+            let var = VarBase::Local(pointer);
+            if self.is_shared(var) || targets.contains(&var) {
+                moved.insert(pointer);
+            }
+        }
+        let assigned: Vec<_> = nodes
+            .iter()
+            .flat_map(|&node| self.pointers_assigned_by(node))
+            .collect();
+        self.pointers = std::mem::take(&mut self.pointers).doubted_of(&moved);
+        for (pointer, vars) in assigned {
+            self.pointers.set_possible(pointer, vars);
+        }
+    }
+
+    /// The variables that `nodes` may assign directly, or whose address they take.
+    fn moved_in(&self, nodes: &[AstNodeId]) -> BTreeSet<SymbolId> {
+        let mut named = Vec::new();
+        for &id in nodes {
+            let node = self.ast.node(id);
+            let kids = self.ast.child_ids(id);
+            match node.kind {
+                AstNodeKind::Assign => named.extend(self.list_items(kids[0])),
+                AstNodeKind::UnaryOp if self.ast.op_text(id) == "&" => named.extend(kids),
+                AstNodeKind::Opaque(_) => named.extend(kids),
+                _ if node.detail == AstNodeDetail::Clause(ClauseKind::Range) => {
+                    named.extend(self.list_items(kids[0]));
+                }
+                _ => {}
+            }
+        }
+        self.local_vars(&named)
+    }
+
+    /// Follows that the reads of pointers in the loop of `nodes`, which started with the
+    /// instruction `first`, also see what a later part of the loop writes.
+    fn leave_loop(&mut self, first: IlNodeId, nodes: &[AstNodeId]) {
+        for &id in nodes {
+            if self.addresses.contains_key(&id)
+                && let Some(pointer) = self.known_pointer(id)
+                && let Some(pointee) = self.pointers.get(pointer)
+                && self.is_changed_since(first, pointee.var)
+            {
+                self.changed_since_address.insert(id);
+            }
+        }
     }
 
     fn label_block(&mut self, name: &str) -> BasicBlockId {
@@ -1242,7 +1296,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     if !self.terminated {
                         self.terminate_goto(lbl_bb, EdgeKind::Normal);
                     }
-                    self.switch_to_jump_target(lbl_bb);
+                    self.switch_to_label(lbl_bb);
                 }
                 if let Some(inner) = target_stmt {
                     self.lower_stmt(inner, lbl);
@@ -1750,7 +1804,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn capture(&mut self, id: AstNodeId) {
         let origin = self.ast.origin_span(id);
         let nodes = subtree(self.ast, id);
-        self.resolver.hidden = own_names(self.ast, id);
+        self.resolver.hidden = own_names(self.ast, &[id]);
         let mut captured = self.local_vars(&nodes);
         self.pointers.add_pointees(&mut captured);
         // In the literal, a pointer from outside and what it points to are two names.
@@ -1764,7 +1818,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         self.captured.extend(&captured);
         for node in nodes {
-            self.note_pointers_assigned_in_literal(node);
+            for (pointer, vars) in self.pointers_assigned_by(node) {
+                self.doubt(pointer);
+                self.pointers.set_possible(pointer, vars.clone());
+                let assigned = self.assigned_in_literals.entry(pointer).or_default();
+                assigned.extend(vars);
+            }
         }
         self.resolver.hidden.clear();
         self.nested_lambdas.push(NestedLiteral {
@@ -1774,17 +1833,19 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         });
     }
 
-    /// Follows that `node`, a part of a function literal, may run at any time from here on.
-    fn note_pointers_assigned_in_literal(&mut self, node: AstNodeId) {
+    /// The pointers that `node` gives a new value if it is an assignment, each with what it then may
+    /// point to. A `:=` declares others.
+    fn pointers_assigned_by(&self, node: AstNodeId) -> Vec<(SymbolId, BTreeSet<VarBase>)> {
         let ast = self.ast;
         let is_assignment = ast.node(node).kind == AstNodeKind::Assign
             && ast.node(node).detail != AstNodeDetail::VarDecl
             && ast.op_text(node) != ":=";
+        let mut found = Vec::new();
         let &[targets, values, ..] = ast.child_ids(node) else {
-            return;
+            return found;
         };
         if !is_assignment {
-            return;
+            return found;
         }
         let mut values = self.list_items(values).into_iter();
         for target in self.list_items(targets) {
@@ -1795,21 +1856,18 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
             let pointers = match self.deref_operand(target) {
                 Some(pointer) => self.possible_targets(pointer),
-                None => self
-                    .local_vars(&[target])
-                    .into_iter()
-                    .map(VarBase::Local)
-                    .collect(),
+                None => {
+                    let named = self.local_vars(&[target]).into_iter();
+                    named.map(VarBase::Local).collect()
+                }
             };
             for pointer in pointers {
                 if let VarBase::Local(pointer) = pointer {
-                    self.doubt(pointer);
-                    self.pointers.set_possible(pointer, vars.clone());
-                    let assigned = self.assigned_in_literals.entry(pointer).or_default();
-                    assigned.extend(&vars);
+                    found.push((pointer, vars.clone()));
                 }
             }
         }
+        found
     }
 
     /// The variables of functions that the names among `nodes` stand for at the current place.
@@ -2238,7 +2296,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         self.terminate_goto(header_bb, EdgeKind::Normal);
-        self.switch_to_jump_target(header_bb);
+        let nodes = subtree(self.ast, id);
+        // The variables of `for i := 0; ...` exist already, others do not.
+        let is_range = range_info.is_some();
+        self.resolver.hidden = own_names(self.ast, &kids[if is_range { 0 } else { body_pos }..]);
+        self.switch_to_loop(header_bb, &nodes);
+        self.resolver.hidden.clear();
+        let first = IlNodeId(self.next_instr);
 
         if let Some(cn) = cond_node {
             let cond_rv = self.lower_expr(cn, false);
@@ -2294,13 +2358,14 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         self.break_targets.pop();
+        self.leave_loop(first, &nodes);
         self.resolver.pop_scope();
 
         let has_exit_pred = self.edges.iter().any(|&(_, to, _)| to == exit_bb);
         if has_exit_pred {
             // The loop may also end after its body has run.
             if let Some(pointers) = self.pointers_at.remove(&header_bb) {
-                self.leave_pointers(exit_bb, pointers.doubted());
+                self.leave_pointers(exit_bb, pointers);
             }
             self.switch_to(exit_bb);
         } else {
@@ -2740,10 +2805,13 @@ fn add_pointers_to(first: VarBase, same: &mut BTreeSet<VarBase>, pointers_to: &S
     same.remove(&first);
 }
 
-/// The names in the function literal `id` that stand for variables that it declares itself.
-fn own_names(ast: &NormalizedAst, id: AstNodeId) -> FxHashSet<AstNodeId> {
+/// The names in `nodes`, which follow each other, that stand for variables declared there.
+fn own_names(ast: &NormalizedAst, nodes: &[AstNodeId]) -> FxHashSet<AstNodeId> {
     let mut own = FxHashSet::default();
-    add_own_names(ast, id, &mut Vec::new(), &mut own);
+    let mut declared = Vec::new();
+    for &id in nodes {
+        add_own_names(ast, id, &mut declared, &mut own);
+    }
     own
 }
 

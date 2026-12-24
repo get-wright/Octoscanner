@@ -97,11 +97,27 @@ impl Pointers {
     }
 
     /// The same, but nothing is known for sure.
-    pub(crate) fn doubted(mut self) -> Self {
-        for (pointer, pointee) in std::mem::take(&mut self.known) {
-            self.set_possible(pointer, [pointee.var].into());
+    pub(crate) fn doubted(self) -> Self {
+        let all = self.known().collect();
+        self.doubted_of(&all)
+    }
+
+    /// The same, but what `pointers` point to is not known for sure.
+    pub(crate) fn doubted_of(mut self, pointers: &BTreeSet<SymbolId>) -> Self {
+        for &pointer in pointers {
+            if let Some(pointee) = self.get(pointer) {
+                self.set_possible(pointer, [pointee.var].into());
+            }
         }
         self
+    }
+
+    /// The variables that some pointer points to, for sure or possibly.
+    pub(crate) fn all_targets(&self) -> BTreeSet<VarBase> {
+        let known = self.known.values().map(|pointee| pointee.var);
+        known
+            .chain(self.possible.values().flatten().copied())
+            .collect()
     }
 
     /// What holds where a way with `self` and a way with `other` meet. A pointer is still known if

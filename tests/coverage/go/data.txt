@@ -1009,7 +1009,7 @@ func usedBefore() {
 		p = &x
 	}
 	sink(y) //~ report
-	sink(x) //~ report, gap no-issue: a pointer that the end of a loop moves for the next turn
+	sink(x) //~ report
 }
 
 === pointer-assigned-through-pointer-after-branch
@@ -1445,6 +1445,56 @@ func f(isOn bool) {
 	sink(string(x)) //~ report
 	sink(string(y)) //~ report
 	sink(string(z))
+}
+
+
+=== pointer-kept-in-loop
+package m
+
+func f(xs []string) {
+	last := "ok"
+	p := &last
+	for i := range xs {
+		*p = "ok"
+		if i == 1 {
+			*p = src()
+			continue
+		}
+		sink(last)
+	}
+	sink(last) //~ report
+}
+
+func afterLoop(xs []string) {
+	x := src()
+	p := &x
+	for range xs {
+		p := new(string)
+		_ = p
+	}
+	*p = "ok"
+	sink(x)
+}
+
+func moved(xs []string) {
+	x, y, z := "ok", "ok", "ok"
+	p := &x
+	for range xs {
+		p, *p = &y, src()
+	}
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(z)
+}
+
+func inHeader(isOn bool) {
+	x, y, count := "ok", "ok", 0
+	for p := &x; count < 2; p = &y {
+		*p = src()
+		count++
+	}
+	sink(x) //~ report
+	sink(y) //~ report
 }
 
 
