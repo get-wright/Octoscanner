@@ -15,6 +15,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[derive(Parser, Debug)]
 #[command(
     name = "octoscanner",
+    version = env!("OCTOSCANNER_VERSION"),
     about = "Offline structural and interprocedural taint SAST scanner"
 )]
 struct Cli {
@@ -80,7 +81,10 @@ struct ScanArgs {
     /// Print full site-deduplicated incomplete-analysis details in text and SARIF output.
     #[arg(long = "verbose-incomplete")]
     verbose_incomplete: bool,
-    /// Exit with code 3 on any incomplete-analysis event (including routine precision-tier gaps).
+    /// Exit with code 3 if there are no findings and the analysis is incomplete in any way, even
+    /// through routine precision-tier gaps. With findings the exit code is still 1; the report says
+    /// whether it is complete. `watch` keeps running and says so in each report. Implies
+    /// `--report-lost-taint`.
     #[arg(long = "strict-complete")]
     strict_complete: bool,
     /// Also report where tainted data leaves the analyzed code (unresolved calls and unmodeled
