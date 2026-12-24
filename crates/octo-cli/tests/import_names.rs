@@ -751,6 +751,9 @@ fn names_that_may_be_the_same_hide_no_finding() {
         let expected: &[u64] = if found { &[line] } else { &[] };
         assert_lines("python", body.clone(), &source, expected);
     }
+    // Each may be either import.
+    let source = "if x:\n    from lib import f as a\nelse:\n    from other import f as a\nif y:\n    from lib import f as b\nelse:\n    from other import f as b\nsink(clean(a, b, src()))\nsink(clean(a, a, src()))\n";
+    assert_lines("python", twice.clone(), source, &[9]);
     // A doubt about one name says nothing about another one.
     let source = "from lib import f as a, f as b\nfrom html import escape\nif x:\n    a = own\n    escape = own\ng(a, b, escape)\nescape(b)\n";
     for (matches, except, lines) in [

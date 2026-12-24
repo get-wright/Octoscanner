@@ -159,7 +159,11 @@ impl Meant {
     fn same(&self, other: &Self) -> Same {
         if !self.names.keys().any(|name| other.names.contains_key(name)) {
             Same::No
-        } else if self.surely && other.surely && self.origins().eq(other.origins()) {
+        } else if self.surely
+            && other.surely
+            && self.origins().count() == 1
+            && self.origins().eq(other.origins())
+        {
             Same::Yes
         } else {
             // One may also be another import, as after `try` and `except ImportError`.
