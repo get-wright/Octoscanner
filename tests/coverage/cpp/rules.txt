@@ -358,6 +358,19 @@ void global(int n) {
     ::strcpy(q, n);
     sink(q - n); //~ report, gap #147
 }
+void parameter(void (*printf)(char *&)) {
+    char *p = src();
+    printf(p);
+    std::sprintf(p, "x");
+    sink(p - 3); //~ report, gap #147
+}
+void variable() {
+    void (*printf)(char *&) = advance;
+    char *p = src();
+    printf(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report, gap #147
+}
 
 === rule-taint-source-fills-its-argument
 --- rule
