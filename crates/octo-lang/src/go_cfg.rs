@@ -30,7 +30,7 @@ struct LoweringCtx<'a> {
 /// Lowers a Go file's declarations, functions, methods, and `func` literals into
 /// immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
-    let mut resolver = SymbolResolver::new(file_id, ast);
+    let mut resolver = SymbolResolver::new(ast);
     let pkg_scope = resolver.push_scope(None, true, None);
     let root_children = ast.child_ids(ast.root).to_vec();
 
@@ -96,7 +96,6 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
 
     crate::chain::record_cfg_facts(&mut ctx.cfgs, ast, &resolver.symbols);
     FileCfgs {
-        file: file_id,
         symbols: resolver.symbols,
         cfgs: ctx.cfgs,
         incomplete: ctx.incomplete,
@@ -312,7 +311,7 @@ fn collect_go_params(
                         out.push(resolver.define_anonymous_param(scope, name_node));
                     }
                 } else {
-                    let sym = resolver.define_local(scope, name_node, true);
+                    let sym = resolver.define_local(scope, name_node);
                     out.push(sym);
                 }
             }
@@ -346,13 +345,10 @@ struct SymbolResolver<'a> {
 }
 
 impl<'a> SymbolResolver<'a> {
-    fn new(file_id: FileId, ast: &'a NormalizedAst) -> Self {
+    fn new(ast: &'a NormalizedAst) -> Self {
         Self {
             ast,
-            symbols: FileSymbols {
-                file: file_id,
-                ..FileSymbols::default()
-            },
+            symbols: FileSymbols::default(),
             frames: Vec::new(),
             pkg_scope: ScopeId(0),
             imports: crate::go_index::named_imports(ast),
@@ -367,7 +363,6 @@ impl<'a> SymbolResolver<'a> {
     ) -> ScopeId {
         let id = ScopeId(self.symbols.scopes.len() as u32);
         self.symbols.scopes.push(ScopeInfo {
-            id,
             parent,
             is_module,
             callable,
@@ -392,7 +387,7 @@ impl<'a> SymbolResolver<'a> {
         self.frames.last().map_or(self.pkg_scope, |f| f.scope_id)
     }
 
-    fn define_local(&mut self, scope: ScopeId, node: AstNodeId, is_param: bool) -> SymbolId {
+    fn define_local(&mut self, scope: ScopeId, node: AstNodeId) -> SymbolId {
         let name = self.ast.node_text(node).to_string();
         if let Some(frame) = self.frames.iter().rev().find(|f| f.scope_id == scope)
             && let Some(&existing) = frame.locals.get(&name)
@@ -403,10 +398,8 @@ impl<'a> SymbolResolver<'a> {
         let is_global = scope == self.pkg_scope;
         let id = SymbolId(self.symbols.symbols.len() as u32);
         self.symbols.symbols.push(SymbolInfo {
-            id,
             name: name.clone(),
             scope,
-            is_param,
             is_global,
             def_span: self.ast.node(node).span,
         });
@@ -420,10 +413,8 @@ impl<'a> SymbolResolver<'a> {
     fn define_anonymous_param(&mut self, scope: ScopeId, node: AstNodeId) -> SymbolId {
         let id = SymbolId(self.symbols.symbols.len() as u32);
         self.symbols.symbols.push(SymbolInfo {
-            id,
             name: "_".to_string(),
             scope,
-            is_param: true,
             is_global: false,
             def_span: self.ast.node(node).span,
         });
@@ -450,7 +441,7 @@ impl<'a> SymbolResolver<'a> {
             return Some(found);
         }
         let scope = self.current_scope();
-        let sym = self.define_local(scope, node, false);
+        let sym = self.define_local(scope, node);
         let is_global = scope == self.pkg_scope;
         Some((sym, is_global))
     }
@@ -482,7 +473,7 @@ impl<'a> SymbolResolver<'a> {
                 AstNodeKind::Identifier => {
                     let name = self.ast.node_text(id);
                     if name != "_" {
-                        self.define_local(pkg_scope, id, false);
+                        self.define_local(pkg_scope, id);
                     }
                 }
                 _ => {}
@@ -494,7 +485,7 @@ impl<'a> SymbolResolver<'a> {
         match self.ast.node(lhs).kind {
             AstNodeKind::Identifier => {
                 if self.ast.node_text(lhs) != "_" {
-                    self.define_local(scope, lhs, false);
+                    self.define_local(scope, lhs);
                 }
             }
             AstNodeKind::Container => {
@@ -503,7 +494,7 @@ impl<'a> SymbolResolver<'a> {
                     if self.ast.node(k).kind == AstNodeKind::Identifier
                         && self.ast.node_text(k) != "_"
                     {
-                        self.define_local(scope, k, false);
+                        self.define_local(scope, k);
                     }
                 }
             }
@@ -729,7 +720,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             exit: self.exit_bb,
             blocks: self.blocks,
             edges: self.edges,
-            temp_count: self.next_temp,
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
@@ -853,7 +843,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                                     if self.ast.node(name_node).kind == AstNodeKind::Identifier
                                         && self.ast.node_text(name_node) != "_"
                                     {
-                                        self.resolver.define_local(scope, name_node, false);
+                                        self.resolver.define_local(scope, name_node);
                                     }
                                 }
                             }
@@ -1670,7 +1660,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 }
                 let (sym, is_global) = if is_short_decl {
                     let scope = self.resolver.current_scope();
-                    let sym = self.resolver.define_local(scope, id, false);
+                    let sym = self.resolver.define_local(scope, id);
                     let is_global = scope == self.resolver.pkg_scope;
                     (sym, is_global)
                 } else {

@@ -5,8 +5,7 @@ use crate::pattern_rewrite::{
 };
 use crate::python_lower::lower_python_pattern_tree;
 use octo_core::{
-    ByteSpan, LanguageId, ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind,
-    PatternParseError,
+    ByteSpan, LanguageId, ParsedPattern, PatternHole, PatternHoleKind, PatternParseError,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -78,7 +77,6 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
         ));
     }
 
-    let fragment = classify_fragment(root);
     let ast = lower_python_pattern_tree(
         Arc::from(rewritten_out.rewritten.as_str()),
         root,
@@ -93,8 +91,6 @@ pub fn parse_python_pattern(source: &str) -> Result<ParsedPattern, PatternParseE
 
     Ok(ParsedPattern {
         language: LanguageId::Python,
-        fragment,
-        source: source.to_string(),
         ast,
         holes: rewritten_out.holes,
         bound_metavars: bound_set.into_iter().collect(),
@@ -115,33 +111,6 @@ fn has_non_comment_child(root: Node<'_>) -> bool {
         }
     }
     false
-}
-
-fn classify_fragment(root: Node<'_>) -> PatternFragmentKind {
-    let mut non_comment_count = 0usize;
-    let mut first_kind = None;
-    let mut cursor = root.walk();
-    if cursor.goto_first_child() {
-        loop {
-            let child = cursor.node();
-            if child.is_named() && child.kind() != "comment" {
-                non_comment_count += 1;
-                if first_kind.is_none() {
-                    first_kind = Some(child.kind());
-                }
-            }
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-    if non_comment_count == 1 && first_kind == Some("expression_statement") {
-        return PatternFragmentKind::Expression;
-    }
-    if non_comment_count == 1 {
-        return PatternFragmentKind::Statement;
-    }
-    PatternFragmentKind::Module
 }
 
 fn node_byte_span(node: Node<'_>) -> ByteSpan {
@@ -397,7 +366,6 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             holes.push(PatternHole {
                 id,
                 kind: PatternHoleKind::Metavariable { name },
-                original_span: ByteSpan::new(start as u32, end as u32),
                 rewritten_span: ByteSpan::new(rs, re),
             });
             i = end;
@@ -459,7 +427,6 @@ fn rewrite_python_pattern(source: &str) -> Result<RewriteOutput, PatternParseErr
             holes.push(PatternHole {
                 id,
                 kind,
-                original_span: ByteSpan::new(i as u32, (i + 3) as u32),
                 rewritten_span: ByteSpan::new(rs, re),
             });
             i += 3;

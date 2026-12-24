@@ -1,10 +1,10 @@
 use crate::span::YamlLocation;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fmt;
 use thiserror::Error;
 
 /// Documented rule severity spellings from the compatibility contract.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Severity {
     Info,
@@ -59,10 +59,7 @@ impl fmt::Display for Severity {
 }
 
 /// Supported rule execution modes.
-#[derive(
-    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum RuleMode {
     #[default]
     Search,
@@ -93,8 +90,7 @@ impl fmt::Display for RuleMode {
 }
 
 /// Taint clause category for exactness normalization.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum TaintClauseKind {
     Source,
     Sanitizer,
@@ -121,19 +117,13 @@ impl ExactnessDefaults {
 }
 
 /// Canonical fail-closed rule configuration diagnostic codes.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum RuleConfigErrorCode {
-    #[serde(rename = "E_UNSUPPORTED_OPERATOR")]
     UnsupportedOperator,
-    #[serde(rename = "E_UNSUPPORTED_OPTION")]
     UnsupportedOption,
-    #[serde(rename = "E_FOCUS_UNBOUND")]
     FocusUnbound,
-    #[serde(rename = "E_PATTERN_PARSE")]
     PatternParse,
-    #[serde(rename = "E_RULE_SHAPE")]
     RuleShape,
-    #[serde(rename = "E_DUPLICATE_RULE_ID")]
     DuplicateRuleId,
 }
 
@@ -157,7 +147,7 @@ impl fmt::Display for RuleConfigErrorCode {
 }
 
 /// Structured diagnostic emitted during fail-closed rule compilation.
-#[derive(Clone, Debug, Eq, PartialEq, Error, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub struct RuleConfigError {
     pub code: RuleConfigErrorCode,
     pub rule_id: Option<String>,

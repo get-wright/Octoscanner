@@ -16,8 +16,8 @@ use crate::pattern_rewrite::{
     next_non_ws_byte, parse_metavar,
 };
 use octo_core::{
-    AstNodeDetail, AstNodeKind, ByteSpan, ContainerKind, LanguageId, ParsedPattern,
-    PatternFragmentKind, PatternHole, PatternHoleKind, PatternParseError,
+    AstNodeDetail, AstNodeKind, ByteSpan, ContainerKind, LanguageId, ParsedPattern, PatternHole,
+    PatternHoleKind, PatternParseError,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -110,8 +110,6 @@ pub fn parse_c_family_pattern(
 
     Ok(ParsedPattern {
         language,
-        fragment: parsed.fragment,
-        source: source.to_string(),
         ast: parsed.ast,
         holes: parsed.holes,
         bound_metavars: bound_set.into_iter().collect(),
@@ -121,7 +119,6 @@ pub fn parse_c_family_pattern(
 struct ParsedCandidate {
     ast: octo_core::NormalizedAst,
     holes: Vec<PatternHole>,
-    fragment: PatternFragmentKind,
     empty_non_comment: bool,
 }
 
@@ -183,11 +180,6 @@ fn try_parse_top_level(language: LanguageId, rewritten: &RewriteOutput) -> Optio
         return None;
     }
     let count = count_non_comment_children(root);
-    let fragment = if count == 1 {
-        PatternFragmentKind::Statement
-    } else {
-        PatternFragmentKind::Module
-    };
     let ast = lower_pattern_tree(
         language,
         Arc::from(text.as_str()),
@@ -198,7 +190,6 @@ fn try_parse_top_level(language: LanguageId, rewritten: &RewriteOutput) -> Optio
     Some(ParsedCandidate {
         ast,
         holes: rewritten.holes.clone(),
-        fragment,
         empty_non_comment: count == 0,
     })
 }
@@ -247,16 +238,6 @@ fn try_parse_wrapped(
     }
     let body = fn_node.child_by_field_name("body")?;
     let count = count_non_comment_children(body);
-    let fragment = if count == 1 {
-        let first_kind = first_non_comment_child_kind(body);
-        if first_kind == Some("expression_statement") && add_semi {
-            PatternFragmentKind::Expression
-        } else {
-            PatternFragmentKind::Statement
-        }
-    } else {
-        PatternFragmentKind::Module
-    };
     let shifted_holes = rewritten.shift_spans(WRAP_PREFIX.len() as u32);
     let ast = lower_pattern_tree(
         language,
@@ -268,7 +249,6 @@ fn try_parse_wrapped(
     Some(ParsedCandidate {
         ast,
         holes: shifted_holes,
-        fragment,
         empty_non_comment: count == 0,
     })
 }
@@ -336,22 +316,6 @@ fn count_non_comment_children(node: Node<'_>) -> usize {
         }
     }
     count
-}
-
-fn first_non_comment_child_kind(node: Node<'_>) -> Option<&str> {
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            let child = cursor.node();
-            if child.is_named() && child.kind() != "comment" {
-                return Some(child.kind());
-            }
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-    None
 }
 
 fn has_missing(root: Node<'_>) -> bool {
@@ -594,7 +558,6 @@ fn rewrite_c_family_pattern(
             holes.push(PatternHole {
                 id,
                 kind: PatternHoleKind::Metavariable { name },
-                original_span: ByteSpan::new(start as u32, end as u32),
                 rewritten_span: ByteSpan::new(rs, re),
             });
             i = end;
@@ -672,7 +635,6 @@ fn rewrite_c_family_pattern(
             holes.push(PatternHole {
                 id,
                 kind,
-                original_span: ByteSpan::new(i as u32, (i + 3) as u32),
                 rewritten_span: ByteSpan::new(rs, re),
             });
             i += 3;

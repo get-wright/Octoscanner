@@ -13,7 +13,6 @@ use crate::cpp_cfg::{
 use crate::header_lookup::{
     Fitting, Guess, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude,
 };
-use crate::python_index::IndexedFileInput;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
@@ -39,7 +38,6 @@ pub struct CFlagSet {
 /// One parsed entry from a Clang JSON Compilation Database (`compile_commands.json`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompileCommandEntry {
-    pub directory: PathBuf,
     pub file: PathBuf,
     pub flags: CFlagSet,
 }
@@ -432,11 +430,7 @@ pub fn parse_compile_commands_json(content: &str) -> Result<Vec<CompileCommandEn
         };
         let file = resolve_against(&dir, &raw.file);
         let flags = parse_c_compiler_flags(&args, &dir);
-        out.push(CompileCommandEntry {
-            directory: dir,
-            file,
-            flags,
-        });
+        out.push(CompileCommandEntry { file, flags });
     }
     Ok(out)
 }
@@ -631,23 +625,8 @@ fn normalize_path_key(path: &Path) -> String {
 }
 
 // =============================================================================
-// C FileIndexSummary, Zero-Offset CFileExportSummary (ADR 0005), and Indexing
+// C FileIndexSummary and Indexing
 // =============================================================================
-
-/// Zero-offset semantic export summary for a C translation unit (ADR 0005 Early Cutoff #1).
-///
-/// In-body edits that do not change function names, `static` vs external linkage,
-/// parameter counts, or external declarations compare equal and skip `ProgramIndex` rebuilds.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CFileExportSummary {
-    pub rel_path: String,
-    /// Sorted external (non-`static`) function definitions: `(name, param_count)`.
-    pub external_funcs: Vec<(String, usize)>,
-    /// Sorted internal (`static`) function definitions: `(name, param_count)`.
-    pub static_funcs: Vec<(String, usize)>,
-    /// Sorted external prototype declarations visible in this TU.
-    pub extern_decls: Vec<String>,
-}
 
 /// Lightweight per-call hint extracted from a C `FunctionCfg`.
 #[derive(Clone, Debug)]
@@ -701,31 +680,6 @@ pub struct CFileIndexSummary {
 }
 
 impl CFileIndexSummary {
-    /// Extracts the zero-offset [`CFileExportSummary`] for ADR 0005 Early Cutoff #1.
-    pub fn export_summary(&self) -> CFileExportSummary {
-        let mut external_funcs: Vec<(String, usize)> = Vec::new();
-        let mut static_funcs: Vec<(String, usize)> = Vec::new();
-        for f in &self.funcs {
-            let Some(name) = &f.name else { continue };
-            if f.is_static {
-                static_funcs.push((name.clone(), f.param_count));
-            } else {
-                external_funcs.push((name.clone(), f.param_count));
-            }
-        }
-        external_funcs.sort();
-        static_funcs.sort();
-        let mut extern_decls = self.extern_decls.clone();
-        extern_decls.sort();
-        extern_decls.dedup();
-        CFileExportSummary {
-            rel_path: self.rel_path.clone(),
-            external_funcs,
-            static_funcs,
-            extern_decls,
-        }
-    }
-
     /// Remaps embedded header [`FileId`]s in `OriginSpan`s and incomplete diagnostics
     /// to canonical project-wide [`FileId`]s while keeping `self.file_id` as the TU ID.
     pub fn remap_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
@@ -1069,9 +1023,6 @@ pub struct CIndexConfig {
     pub max_polymorphic_targets: u32,
     /// True when `compile_commands.json` / `compile_flags.txt` or CLI `-I`/`-D` were supplied.
     pub has_build_metadata_or_overrides: bool,
-    /// When true and `!has_build_metadata_or_overrides`, probe default metadata filenames via
-    /// [`PathExistenceProbe`] to populate `probed_missing_paths`.
-    pub probe_build_metadata: bool,
     /// Pre-recorded missing metadata paths (e.g. from `load_c_build_metadata`).
     pub probed_missing_paths: BTreeSet<String>,
 }
@@ -1081,26 +1032,9 @@ impl Default for CIndexConfig {
         Self {
             max_polymorphic_targets: octo_core::limits::MAX_POLYMORPHIC_TARGETS,
             has_build_metadata_or_overrides: false,
-            probe_build_metadata: true,
             probed_missing_paths: BTreeSet::new(),
         }
     }
-}
-
-/// Convenience helper extracting C file summaries and building a [`ProgramModel`].
-pub fn build_c_program_model(
-    inputs: &[IndexedFileInput<'_>],
-    config: &CIndexConfig,
-    probe: &mut dyn PathExistenceProbe,
-) -> ProgramModel {
-    let summaries: Vec<CFileIndexSummary> = inputs
-        .iter()
-        .map(|inp| {
-            let includes = IncludeFacts::default();
-            extract_c_file_index_summary(inp.file_id, inp.rel_path, inp.ast, inp.cfgs, &includes)
-        })
-        .collect();
-    build_c_program_model_from_summaries(&summaries, config, probe)
 }
 
 /// Builds an immutable cross-file C [`ProgramModel`] honoring C linkage rules:
@@ -1119,29 +1053,16 @@ pub fn build_c_program_model(
 pub fn build_c_program_model_from_summaries(
     summaries: &[CFileIndexSummary],
     config: &CIndexConfig,
-    probe: &mut dyn PathExistenceProbe,
 ) -> ProgramModel {
     let mut sorted: Vec<&CFileIndexSummary> = summaries.iter().collect();
     sorted.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let mut probed_missing_paths = config.probed_missing_paths.clone();
+    let probed_missing_paths = config.probed_missing_paths.clone();
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
 
-    let mut has_metadata = config.has_build_metadata_or_overrides;
-    if !has_metadata && config.probe_build_metadata {
-        for cand in [
-            "compile_commands.json",
-            "build/compile_commands.json",
-            "compile_flags.txt",
-        ] {
-            if probe.exists(cand) {
-                has_metadata = true;
-                break;
-            }
-            probed_missing_paths.insert(cand.to_string());
-        }
-    }
-    if !has_metadata && let Some(first) = sorted.first() {
+    if !config.has_build_metadata_or_overrides
+        && let Some(first) = sorted.first()
+    {
         incomplete_set.insert(IncompleteSiteKey::new(
             first.file_id,
             ByteSpan::new(0, 0),
@@ -1177,7 +1098,6 @@ pub fn build_c_program_model_from_summaries(
                 callable: f.callable,
                 name: f.name.clone(),
                 qualified_name: qualified,
-                class_name: None,
                 param_count: f.param_count,
                 param_names: f.param_names.clone(),
                 is_method: false,
@@ -1413,7 +1333,6 @@ pub fn build_c_program_model_from_summaries(
                                 caller: caller_fid,
                                 resolution,
                                 receiver_binds_self: false,
-                                origin: call.origin,
                             },
                         );
                     } else if !summary.matched_indirect_sites.contains(&call.instr)
@@ -1437,7 +1356,6 @@ pub fn build_c_program_model_from_summaries(
                                     IncompleteCode::DynamicDispatchOrReflection,
                                 ),
                                 receiver_binds_self: false,
-                                origin: call.origin,
                             },
                         );
                     }
@@ -1460,7 +1378,6 @@ pub fn build_c_program_model_from_summaries(
                                 IncompleteCode::DynamicDispatchOrReflection,
                             ),
                             receiver_binds_self: false,
-                            origin: call.origin,
                         },
                     );
                     continue;
@@ -1493,7 +1410,6 @@ pub fn build_c_program_model_from_summaries(
                             caller: caller_fid,
                             resolution,
                             receiver_binds_self: false,
-                            origin: call.origin,
                         },
                     );
                 }
@@ -1526,7 +1442,6 @@ pub fn build_c_program_model_from_summaries(
                         caller,
                         resolution: unknown_callee_resolution(is_stdlib),
                         receiver_binds_self: false,
-                        origin: call.origin,
                     },
                 );
             }

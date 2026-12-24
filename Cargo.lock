@@ -447,7 +447,6 @@ dependencies = [
  "rustc-hash",
  "saphyr",
  "saphyr-parser",
- "serde",
  "serde_json",
 ]
 

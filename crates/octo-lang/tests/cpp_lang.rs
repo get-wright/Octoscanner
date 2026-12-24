@@ -236,7 +236,6 @@ void caller(Base *b, const char *tainted) {
 
     let index = ProgramIndex::cpp_only(CppIndexConfig {
         has_build_metadata_or_overrides: true,
-        probe_build_metadata: false,
         ..CppIndexConfig::default()
     });
     let mut probe = EmptyProbe;

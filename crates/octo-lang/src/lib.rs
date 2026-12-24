@@ -47,35 +47,34 @@ pub struct LoweredFile {
 }
 
 pub use c_index::{
-    CBuildMetadata, CCallHint, CFileExportSummary, CFileIndexSummary, CFlagSet, CFuncSummary,
-    CIndexConfig, CompileCommandEntry, build_c_program_model, build_c_program_model_from_summaries,
-    extract_c_file_index_summary, load_c_build_metadata, parse_c_compiler_flags,
-    parse_compile_commands_json, parse_compile_flags_txt, parse_define_flag, split_shell_command,
+    CBuildMetadata, CCallHint, CFileIndexSummary, CFlagSet, CFuncSummary, CIndexConfig,
+    CompileCommandEntry, build_c_program_model_from_summaries, extract_c_file_index_summary,
+    load_c_build_metadata, parse_c_compiler_flags, parse_compile_commands_json,
+    parse_compile_flags_txt, parse_define_flag, split_shell_command,
 };
 pub use c_preproc::{IncludedHeader, PreprocConfig};
 pub use cpp_cfg::{CppProjectTypes, extract_cpp_known_types};
 pub use cpp_index::{
-    CppCallHint, CppClassSummary, CppFileExportSummary, CppFileIndexSummary, CppFuncSummary,
-    CppIndexConfig, build_cpp_program_model_from_summaries, lower_cpp_file_and_extract_summary,
+    CppCallHint, CppClassSummary, CppFileIndexSummary, CppFuncSummary, CppIndexConfig,
+    build_cpp_program_model_from_summaries, lower_cpp_file_and_extract_summary,
 };
 pub use go_index::{
-    GoBindingFact, GoBuildEval, GoCallHint, GoFileExportSummary, GoFileIndexSummary, GoFuncSummary,
-    GoImport, GoImportAlias, GoIndexConfig, GoModule, GoReplace, GoTargetConfig, GoTypeKindSummary,
-    GoTypeRef, GoTypeSummary, GoWorkspace, GoWorkspaceMetadata, build_go_program_model,
+    GoBindingFact, GoBuildEval, GoCallHint, GoFileIndexSummary, GoFuncSummary, GoImport,
+    GoImportAlias, GoIndexConfig, GoModule, GoReplace, GoTargetConfig, GoTypeKindSummary,
+    GoTypeRef, GoTypeSummary, GoWorkspace, GoWorkspaceMetadata,
     build_go_program_model_from_summaries, eval_go_build_expr, eval_go_file_build_constraint,
     eval_plus_build_line, extract_go_file_summary, matches_go_filename_constraints, parse_go_mod,
     parse_go_work,
 };
 pub use header_lookup::{HeaderPaths, IncludeFacts, UnresolvedInclude, collapse_path, file_name};
 pub use index::{
-    CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageFileSummary,
-    LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
+    CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageIndexAdapter,
+    ProgramIndex, PythonIndexAdapter,
 };
 pub use python_index::{
-    FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
-    PythonIndexState, build_program_model, build_program_model_from_summaries,
-    build_program_model_with_state, build_program_model_with_state_ext, extract_file_index_summary,
-    normalize_rel_path,
+    FileExportSummary, FileIndexSummary, FsPathProbe, PythonIndexConfig, PythonIndexState,
+    build_program_model_from_summaries, build_program_model_with_state,
+    build_program_model_with_state_ext, extract_file_index_summary, normalize_rel_path,
 };
 
 /// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
@@ -127,7 +126,7 @@ fn preprocess_and_lower_c_like(
 }
 
 /// Runs the bounded C/C++ preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
-/// the expanded buffer into a C++ [`NormalizedAst`] with `SpanMap` + `ExpansionTable` provenance.
+/// the expanded buffer into a C++ [`NormalizedAst`] with `SpanMap` provenance.
 ///
 /// Any `.h` header included by a C++ translation unit is expanded inside the C++ buffer and
 /// parsed as C++ (ADR 0002 & ADR 0004).
@@ -142,7 +141,7 @@ pub fn preprocess_and_lower_cpp_file(
 }
 
 /// Runs the bounded C preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
-/// the expanded buffer into a [`NormalizedAst`] with `SpanMap` + `ExpansionTable` provenance.
+/// the expanded buffer into a [`NormalizedAst`] with `SpanMap` provenance.
 ///
 /// The `tree_sitter::Tree` is dropped before returning. Downstream taint analysis resolves every
 /// finding, trace step, and incomplete diagnostic back to original UTF-8 `OriginSpan`s.
@@ -248,13 +247,6 @@ impl LanguageRegistry {
 }
 
 impl PatternLanguageHost for LanguageRegistry {
-    fn supports_language(&self, language: LanguageId) -> bool {
-        matches!(
-            language,
-            LanguageId::Python | LanguageId::Go | LanguageId::C | LanguageId::Cpp
-        )
-    }
-
     fn parse_pattern(
         &self,
         language: LanguageId,

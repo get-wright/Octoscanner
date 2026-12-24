@@ -12,10 +12,10 @@
 //!    determinism, ADR 0003 exit codes `0`/`1`/`2`/`3` + `--strict-complete`, and graceful
 //!    `SIGTERM` cancellation without truncated JSON/SARIF output.
 
-use octo_cli::engine::{
-    CacheConfig, EngineConfig, FileWatchAdapter, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine,
-    WorkspaceSource,
-};
+mod memory_workspace;
+
+use memory_workspace::{InMemoryWatchAdapter, PollAndApply};
+use octo_cli::engine::{CacheConfig, EngineConfig, WatchEvent, WorkspaceEngine, WorkspaceSource};
 use octo_core::{ExitCode, ScanReport, render_json};
 use octo_match::RuleSource;
 use serde_json::Value;
@@ -134,12 +134,8 @@ impl WorkspaceSource for DiskSource {
         self.root.join(rel_path).exists()
     }
 
-    fn root_dir(&self) -> Option<&Path> {
-        Some(&self.root)
-    }
-
-    fn abs_path(&self, rel_path: &str) -> Option<PathBuf> {
-        Some(self.root.join(rel_path))
+    fn root_dir(&self) -> &Path {
+        &self.root
     }
 }
 

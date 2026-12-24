@@ -2,8 +2,8 @@
 
 use octo_core::{CallResolution, FileId, IncompleteCode, LanguageId, PathExistenceProbe};
 use octo_lang::{
-    IndexedFileInput, PythonIndexConfig, build_program_model, lower_file_to_cfgs,
-    parse_and_lower_file,
+    PythonIndexConfig, build_program_model_from_summaries, extract_file_index_summary,
+    lower_file_to_cfgs, parse_and_lower_file,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -45,23 +45,12 @@ fn records_probed_missing_paths_and_heuristic_src_root() {
     let c1 = lower_file_to_cfgs(&l1.ast, FileId(1));
 
     let inputs = vec![
-        IndexedFileInput {
-            file_id: FileId(0),
-            rel_path: "src/app/main.py",
-            language: LanguageId::Python,
-            ast: &l0.ast,
-            cfgs: &c0,
-        },
-        IndexedFileInput {
-            file_id: FileId(1),
-            rel_path: "src/app/util.py",
-            language: LanguageId::Python,
-            ast: &l1.ast,
-            cfgs: &c1,
-        },
+        extract_file_index_summary(FileId(0), "src/app/main.py", &l0.ast, &c0),
+        extract_file_index_summary(FileId(1), "src/app/util.py", &l1.ast, &c1),
     ];
     let mut probe = RecordingProbe::new(["pyproject.toml", "src"]);
-    let model = build_program_model(&inputs, &PythonIndexConfig::default(), &mut probe);
+    let model =
+        build_program_model_from_summaries(&inputs, &PythonIndexConfig::default(), &mut probe);
 
     assert_eq!(model.resolved_roots, vec!["src", ""]);
     assert!(model.probed_missing_paths.contains("src/missing_pkg.py"));
@@ -124,30 +113,13 @@ dynmod.magic()
     let c2 = lower_file_to_cfgs(&l2.ast, FileId(2));
 
     let inputs = vec![
-        IndexedFileInput {
-            file_id: FileId(0),
-            rel_path: "views.py",
-            language: LanguageId::Python,
-            ast: &l0.ast,
-            cfgs: &c0,
-        },
-        IndexedFileInput {
-            file_id: FileId(1),
-            rel_path: "dynmod.py",
-            language: LanguageId::Python,
-            ast: &l1.ast,
-            cfgs: &c1,
-        },
-        IndexedFileInput {
-            file_id: FileId(2),
-            rel_path: "caller.py",
-            language: LanguageId::Python,
-            ast: &l2.ast,
-            cfgs: &c2,
-        },
+        extract_file_index_summary(FileId(0), "views.py", &l0.ast, &c0),
+        extract_file_index_summary(FileId(1), "dynmod.py", &l1.ast, &c1),
+        extract_file_index_summary(FileId(2), "caller.py", &l2.ast, &c2),
     ];
     let mut probe = RecordingProbe::new([]);
-    let model = build_program_model(&inputs, &PythonIndexConfig::default(), &mut probe);
+    let model =
+        build_program_model_from_summaries(&inputs, &PythonIndexConfig::default(), &mut probe);
 
     let codes: BTreeSet<IncompleteCode> = model.incomplete.iter().map(|i| i.code).collect();
     assert!(codes.contains(&IncompleteCode::DecoratorIndirection));
@@ -212,23 +184,12 @@ def use_mut():
     let c0 = lower_file_to_cfgs(&l0.ast, FileId(0));
     let c1 = lower_file_to_cfgs(&l1.ast, FileId(1));
     let inputs = vec![
-        IndexedFileInput {
-            file_id: FileId(0),
-            rel_path: "missing.py",
-            language: LanguageId::Python,
-            ast: &l0.ast,
-            cfgs: &c0,
-        },
-        IndexedFileInput {
-            file_id: FileId(1),
-            rel_path: "mut_method.py",
-            language: LanguageId::Python,
-            ast: &l1.ast,
-            cfgs: &c1,
-        },
+        extract_file_index_summary(FileId(0), "missing.py", &l0.ast, &c0),
+        extract_file_index_summary(FileId(1), "mut_method.py", &l1.ast, &c1),
     ];
     let mut probe = RecordingProbe::new([]);
-    let model = build_program_model(&inputs, &PythonIndexConfig::default(), &mut probe);
+    let model =
+        build_program_model_from_summaries(&inputs, &PythonIndexConfig::default(), &mut probe);
 
     // `missing_fn(x)` must emit UnsupportedLanguageConstruct.
     assert!(

@@ -5,17 +5,16 @@
 //! revisions while preserving exact equivalence with cold `octoscanner scan`.
 //!
 //! Uses zero `salsa` and zero OS-watcher dependencies (ADR 0004, ADR 0005); OS filesystem
-//! watching plugs in behind [`FileWatchAdapter`] (Ticket 08 / `#9`).
+//! watching lives in [`crate::watcher`].
 
 use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
 use crate::scan::{
-    GoMetadataLoad, TWO_PASS_CFG_THRESHOLD, bind_tu_taint_specs, build_glob_set,
-    classify_excluded_dir, compute_header_rel_path, discover_go_metadata,
-    filter_spec_covered_incomplete, hydrate_trace_snippets, is_active_target_language,
-    is_default_excluded_file, language_for_path, normalize_slashes, raw_taint_finding,
-    record_incomplete, remap_tu_headers, visit_lost_batch,
+    TWO_PASS_CFG_THRESHOLD, bind_tu_taint_specs, build_glob_set, classify_excluded_dir,
+    compute_header_rel_path, discover_go_metadata, filter_spec_covered_incomplete,
+    hydrate_trace_snippets, is_active_target_language, is_default_excluded_file, language_for_path,
+    normalize_slashes, raw_taint_finding, record_incomplete, remap_tu_headers, visit_lost_batch,
 };
 use octo_core::{
     ByteSpan, CallableId, ExitCode, FileCfgs, FileId, FuncId, FunctionCfg, IncompleteCode,
@@ -46,18 +45,12 @@ use octo_taint::{
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-// =============================================================================
-// File-watch adapter seam (Ticket 08 plugs OS watcher behind this trait)
-// =============================================================================
-
-/// Normalized filesystem change event delivered by a [`FileWatchAdapter`].
+/// Normalized filesystem change event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WatchEvent {
     Modified(String),
@@ -72,101 +65,7 @@ pub enum WatchEvent {
     Overflow,
 }
 
-/// Narrow seam decoupling [`WorkspaceEngine`] from OS-specific filesystem watchers.
-pub trait FileWatchAdapter {
-    /// Drains all pending watch events queued since the previous poll.
-    fn drain_events(&mut self) -> Vec<WatchEvent>;
-}
-
-/// Deterministic in-memory [`FileWatchAdapter`] and source store used by tests and harnesses.
-#[derive(Clone, Debug, Default)]
-pub struct InMemoryWatchAdapter {
-    files: BTreeMap<String, Arc<str>>,
-    queue: VecDeque<WatchEvent>,
-}
-
-impl InMemoryWatchAdapter {
-    /// Creates an empty in-memory watch adapter.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates an adapter seeded with initial `(rel_path, content)` files without emitting events.
-    pub fn from_files(
-        initial: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
-    ) -> Self {
-        let mut files = BTreeMap::new();
-        for (path, content) in initial {
-            files.insert(normalize_rel_path(&path.into()), Arc::from(content.into()));
-        }
-        Self {
-            files,
-            queue: VecDeque::new(),
-        }
-    }
-
-    /// Sets or updates a file and queues `Created` or `Modified`.
-    pub fn write(&mut self, path: impl Into<String>, content: impl Into<String>) {
-        let norm = normalize_rel_path(&path.into());
-        let existed = self
-            .files
-            .insert(norm.clone(), Arc::from(content.into()))
-            .is_some();
-        self.queue.push_back(if existed {
-            WatchEvent::Modified(norm)
-        } else {
-            WatchEvent::Created(norm)
-        });
-    }
-
-    /// Deletes a file and queues `Deleted`.
-    pub fn delete(&mut self, path: impl Into<String>) {
-        let norm = normalize_rel_path(&path.into());
-        self.files.remove(&norm);
-        self.queue.push_back(WatchEvent::Deleted(norm));
-    }
-
-    /// Atomically renames `from` to `to` and queues `Renamed { from, to }`.
-    pub fn rename(&mut self, from: impl Into<String>, to: impl Into<String>) {
-        let from_norm = normalize_rel_path(&from.into());
-        let to_norm = normalize_rel_path(&to.into());
-        if let Some(content) = self.files.remove(&from_norm) {
-            self.files.insert(to_norm.clone(), content);
-        }
-        self.queue.push_back(WatchEvent::Renamed {
-            from: from_norm,
-            to: to_norm,
-        });
-    }
-
-    /// Queues an `Overflow` event to force full reconciliation.
-    pub fn push_overflow(&mut self) {
-        self.queue.push_back(WatchEvent::Overflow);
-    }
-
-    /// Reads the current in-memory contents of `rel_path`.
-    pub fn read(&self, rel_path: &str) -> Option<Arc<str>> {
-        self.files.get(&normalize_rel_path(rel_path)).cloned()
-    }
-
-    /// Lists all normalized paths currently present in the store.
-    pub fn all_paths(&self) -> Vec<String> {
-        self.files.keys().cloned().collect()
-    }
-
-    /// Borrows the current map of all files.
-    pub fn files(&self) -> &BTreeMap<String, Arc<str>> {
-        &self.files
-    }
-}
-
-impl FileWatchAdapter for InMemoryWatchAdapter {
-    fn drain_events(&mut self) -> Vec<WatchEvent> {
-        self.queue.drain(..).collect()
-    }
-}
-
-/// Source-reading callback abstraction allowing both in-memory and filesystem-backed engines.
+/// The files a [`WorkspaceEngine`] analyzes, below [`Self::root_dir`].
 pub trait WorkspaceSource {
     /// Reads the UTF-8 contents of `rel_path`, bounded by `max_bytes`.
     /// Returns `Ok(None)` if the file exceeds `max_bytes`, `Err(msg)` on read/missing error.
@@ -193,145 +92,12 @@ pub trait WorkspaceSource {
         true
     }
 
-    /// Returns the backing workspace directory on disk when this source is filesystem-backed.
-    ///
-    /// Pure in-memory sources return `None`, allowing `WorkspaceEngine` to mirror only
-    /// C/C++ preprocessing and build metadata files when needed.
-    fn root_dir(&self) -> Option<&Path> {
-        None
-    }
+    /// Returns the workspace directory on disk.
+    fn root_dir(&self) -> &Path;
 
-    /// Resolves a normalized relative path to its on-disk location for filesystem-backed sources.
-    fn abs_path(&self, rel_path: &str) -> Option<PathBuf> {
-        self.root_dir()
-            .map(|d| d.join(normalize_rel_path(rel_path)))
-    }
-}
-
-static SHADOW_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-/// Private scratch directory used only when an in-memory `WorkspaceSource` needs disk-backed
-/// C/C++ `#include` preprocessing or `compile_commands.json` / `compile_flags.txt` loading.
-struct ShadowWorkspaceDir {
-    root: PathBuf,
-    digests: BTreeMap<String, ContentDigest>,
-}
-
-fn is_safe_relative_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.contains('\0') || Path::new(rel).is_absolute() {
-        return false;
-    }
-    Path::new(rel).components().all(|c| {
-        !matches!(
-            c,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        )
-    })
-}
-
-impl ShadowWorkspaceDir {
-    fn new() -> Result<Self, String> {
-        let root = loop {
-            let seq = SHADOW_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate =
-                std::env::temp_dir().join(format!("octo_ws_shadow_{}_{seq}", std::process::id()));
-            match fs::create_dir(&candidate) {
-                Ok(()) => break candidate,
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(format!("failed to create shadow workspace dir: {err}"));
-                }
-            }
-        };
-        let canon = fs::canonicalize(&root).unwrap_or(root);
-        Ok(Self {
-            root: canon,
-            digests: BTreeMap::new(),
-        })
-    }
-
-    fn sync_from(&mut self, source: &dyn WorkspaceSource, max_file_bytes: u64) {
-        let Ok(listed) = source.list_files() else {
-            return;
-        };
-        let current: BTreeSet<String> = listed
-            .into_iter()
-            .map(|p| normalize_rel_path(&p))
-            .filter(|rel| is_safe_relative_path(rel))
-            .collect();
-        let removed: Vec<String> = self
-            .digests
-            .keys()
-            .filter(|k| !current.contains(*k))
-            .cloned()
-            .collect();
-        for rel in removed {
-            self.digests.remove(&rel);
-            let _ = fs::remove_file(self.root.join(&rel));
-        }
-        let read_cap = max_file_bytes.max(16 * 1024 * 1024);
-        for rel in current {
-            let dest = self.root.join(&rel);
-            let content = match source.read_file(&rel, read_cap) {
-                Ok(Some(content)) => content,
-                _ => {
-                    // Unlink stale file on read failure or size-limit skip.
-                    if self.digests.remove(&rel).is_some() {
-                        let _ = fs::remove_file(&dest);
-                    }
-                    continue;
-                }
-            };
-            let digest = ContentDigest::of_bytes(content.as_bytes());
-            if self.digests.get(&rel) == Some(&digest) {
-                continue;
-            }
-            if let Some(parent) = dest.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::write(&dest, content.as_bytes()).is_ok() {
-                self.digests.insert(rel, digest);
-            }
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl Drop for ShadowWorkspaceDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-impl WorkspaceSource for InMemoryWatchAdapter {
-    fn read_file(&self, rel_path: &str, max_bytes: u64) -> Result<Option<Arc<str>>, String> {
-        let norm = normalize_rel_path(rel_path);
-        let Some(text) = self.files.get(&norm) else {
-            return Err(format!("file not found: {norm}"));
-        };
-        if text.len() as u64 > max_bytes {
-            return Ok(None);
-        }
-        Ok(Some(Arc::clone(text)))
-    }
-
-    fn list_files(&self) -> Result<Vec<String>, String> {
-        Ok(self.all_paths())
-    }
-
-    fn path_exists(&self, rel_path: &str) -> bool {
-        let norm = normalize_rel_path(rel_path);
-        if norm.is_empty() {
-            return true;
-        }
-        if self.files.contains_key(&norm) {
-            return true;
-        }
-        let prefix = format!("{norm}/");
-        self.files.keys().any(|k| k.starts_with(&prefix))
+    /// Resolves a normalized relative path to its on-disk location.
+    fn abs_path(&self, rel_path: &str) -> PathBuf {
+        self.root_dir().join(normalize_rel_path(rel_path))
     }
 }
 
@@ -709,7 +475,6 @@ pub struct EngineStats {
     pub presentation_only_updates: usize,
     pub rules_recompiled: usize,
     pub invalid_rule_rejections: usize,
-    pub invalid_metadata_rejections: usize,
 }
 
 /// Result of an initial cold load or incremental revision applied to [`WorkspaceEngine`].
@@ -816,74 +581,6 @@ fn build_go_target(config: &EngineConfig) -> GoTargetConfig {
     }
     target.include_tests = config.include_tests;
     target
-}
-
-fn discover_go_metadata_from_source(
-    source: &dyn WorkspaceSource,
-    include_tests: bool,
-) -> GoMetadataLoad {
-    if let Some(root) = source.root_dir() {
-        return discover_go_metadata(root, include_tests);
-    }
-    let mut load = GoMetadataLoad::default();
-    let listed = match source.list_files() {
-        Ok(listed) => listed,
-        Err(err) => {
-            load.errors.push((PathBuf::from("go.mod"), err));
-            return load;
-        }
-    };
-    let mut found: Vec<String> = listed
-        .into_iter()
-        .map(|p| normalize_rel_path(&p))
-        .filter(|rel| {
-            let p = Path::new(rel);
-            if let Some(parent) = p.parent() {
-                for anc in parent.ancestors() {
-                    if !anc.as_os_str().is_empty()
-                        && classify_excluded_dir(anc, include_tests).is_some()
-                    {
-                        return false;
-                    }
-                }
-            }
-            is_go_metadata_rel(rel)
-        })
-        .collect();
-    found.sort();
-    let add = |load: &mut GoMetadataLoad, rel: &str, rel_dir: &str| {
-        let content = match source.read_file(rel, 16 * 1024 * 1024) {
-            Ok(Some(content)) => Ok(content),
-            Ok(None) => Err("file is too large".to_string()),
-            Err(err) => Err(err),
-        };
-        load.add(
-            PathBuf::from(rel),
-            rel_dir,
-            content.as_deref().map_err(String::clone),
-        );
-    };
-    for rel in found {
-        let rel_dir = Path::new(&rel)
-            .parent()
-            .map(|p| normalize_rel_path(&normalize_slashes(p)))
-            .unwrap_or_default();
-        add(&mut load, &rel, &rel_dir);
-    }
-    // Load member module `go.mod` files referenced by `go.work` `use` directives (matches `scan.rs`).
-    for use_dir in load.unloaded_members() {
-        let mod_rel = if use_dir.is_empty() {
-            "go.mod".to_string()
-        } else {
-            format!("{use_dir}/go.mod")
-        };
-        if load.errors.iter().any(|(p, _)| p == Path::new(&mod_rel)) {
-            continue;
-        }
-        add(&mut load, &mod_rel, &use_dir);
-    }
-    load.errors.sort();
-    load
 }
 
 struct HeaderIncompleteRecord {
@@ -1032,7 +729,6 @@ pub struct WorkspaceEngine {
     files: BTreeMap<FileId, FileRecord>,
     skipped_paths: BTreeSet<String>,
     artifacts: ByteLruCache<ArtifactKey, CachedArtifact>,
-    shadow_dir: Option<ShadowWorkspaceDir>,
     program_model: ProgramModel,
     python_index_state: Option<PythonIndexState>,
     go_metadata: GoWorkspaceMetadata,
@@ -1121,7 +817,6 @@ impl WorkspaceEngine {
             files: BTreeMap::new(),
             skipped_paths: BTreeSet::new(),
             artifacts: ByteLruCache::new(cache_cap),
-            shadow_dir: None,
             program_model: ProgramModel::default(),
             python_index_state: None,
             go_metadata: GoWorkspaceMetadata::default(),
@@ -1172,18 +867,6 @@ impl WorkspaceEngine {
         }
         engine.refresh_header_languages(&dirty_files, source);
 
-        let need_shadow = source.root_dir().is_none()
-            && (engine.config.compile_commands.is_some()
-                || engine.compiled.rules().iter().any(|r| {
-                    r.mode == RuleMode::Taint
-                        && (r.languages.contains(&LanguageId::C)
-                            || r.languages.contains(&LanguageId::Cpp))
-                }));
-        if need_shadow {
-            engine.shadow_dir =
-                Some(ShadowWorkspaceDir::new().map_err(EngineUpdateError::InvalidMetadata)?);
-        }
-
         let res = engine
             .run_revision(dirty_files, None, true, source, &mut stats)
             .ok_or(EngineUpdateError::Cancelled)?;
@@ -1231,20 +914,6 @@ impl WorkspaceEngine {
     /// Returns the current resident [`ProgramModel`].
     pub fn program_model(&self) -> &ProgramModel {
         &self.program_model
-    }
-
-    /// Returns the current active [`CompiledRuleSet`].
-    pub fn compiled_rules(&self) -> &CompiledRuleSet {
-        &self.compiled
-    }
-
-    /// Drains events from `adapter` and applies them as a single atomic revision.
-    pub fn poll_and_apply<A: FileWatchAdapter + WorkspaceSource>(
-        &mut self,
-        adapter: &mut A,
-    ) -> RevisionResult {
-        let events = adapter.drain_events();
-        self.apply_events(&events, adapter)
     }
 
     /// Applies a batch of [`WatchEvent`]s atomically as a single revision.
@@ -1866,40 +1535,6 @@ impl WorkspaceEngine {
         }
     }
 
-    /// Atomically updates language/indexing metadata (e.g. Python import roots) and re-indexes.
-    ///
-    /// Rejects invalid metadata (e.g. empty/nul root path or invalid glob) without corrupting
-    /// resident state.
-    pub fn apply_metadata_update(
-        &mut self,
-        python_roots: Vec<String>,
-        source: &dyn WorkspaceSource,
-    ) -> Result<RevisionResult, EngineUpdateError> {
-        for root in &python_roots {
-            if root.contains('\0') || root.split('/').any(|s| s == "..") {
-                if let Some(last) = self.last_result.as_mut() {
-                    last.stats.invalid_metadata_rejections += 1;
-                }
-                return Err(EngineUpdateError::InvalidMetadata(format!(
-                    "invalid --python-root value `{root}`"
-                )));
-            }
-        }
-        let normalized: Vec<String> = python_roots
-            .into_iter()
-            .map(|r| normalize_rel_path(&r))
-            .collect();
-        if normalized == self.config.python_roots {
-            let mut unchanged = self.last_result().clone();
-            unchanged.stats = EngineStats::default();
-            return Ok(unchanged);
-        }
-        self.config.python_roots = normalized;
-        let mut stats = EngineStats::default();
-        let outcome = self.run_revision(BTreeSet::new(), None, true, source, &mut stats);
-        Ok(self.complete(outcome))
-    }
-
     /// Forces re-analysis of all files belonging to `langs` (e.g., after a valid language
     /// metadata edit to `go.mod`, `go.work`, `compile_commands.json`, or `compile_flags.txt`)
     /// so files are not skipped by unchanged source content digests.
@@ -2174,7 +1809,7 @@ impl WorkspaceEngine {
 
         let go_target = build_go_target(&self.config);
         if has_go_rules && self.go_metadata_dirty {
-            let load = discover_go_metadata_from_source(source, self.config.include_tests);
+            let load = discover_go_metadata(source.root_dir(), self.config.include_tests);
             self.go_metadata = load.metadata;
             self.go_metadata_errors = load.errors;
             self.go_metadata_dirty = false;
@@ -2191,60 +1826,17 @@ impl WorkspaceEngine {
             || (has_c_taint_rules && has_c_targets)
             || (has_cpp_taint_rules && has_cpp_targets);
 
-        let need_shadow = source.root_dir().is_none()
-            && (self.config.compile_commands.is_some()
-                || (has_c_taint_rules && has_c_targets)
-                || (has_cpp_taint_rules && has_cpp_targets));
-        if need_shadow {
-            if self.shadow_dir.is_none() {
-                match ShadowWorkspaceDir::new() {
-                    Ok(shadow) => self.shadow_dir = Some(shadow),
-                    Err(err) => {
-                        let mut meta = CBuildMetadata::fallback(PathBuf::from("."));
-                        let err_path = self
-                            .config
-                            .compile_commands
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from("compile_commands.json"));
-                        meta.metadata_errors.push((err_path, err));
-                        self.c_build_metadata = Some(meta);
-                        self.c_metadata_dirty = false;
-                    }
-                }
-            }
-            if let Some(shadow) = self.shadow_dir.as_mut() {
-                shadow.sync_from(source, self.config.max_file_bytes);
-            }
-        }
-        let disk_root: Option<PathBuf> = source
-            .root_dir()
-            .map(Path::to_path_buf)
-            .or_else(|| self.shadow_dir.as_ref().map(|s| s.path().to_path_buf()));
+        let disk_root: &Path = source.root_dir();
 
         if need_c_metadata && (self.c_metadata_dirty || self.c_build_metadata.is_none()) {
-            if let Some(ref root) = disk_root {
-                let mut meta_probe = FsPathProbe::new(root.clone());
-                self.c_build_metadata = Some(load_c_build_metadata(
-                    root,
-                    self.config.compile_commands.as_deref(),
-                    &self.config.include_dirs,
-                    &self.parsed_c_defines,
-                    &mut meta_probe,
-                ));
-            } else if self.config.compile_commands.is_some() {
-                let mut meta = CBuildMetadata::fallback(PathBuf::from("."));
-                let cc = self.config.compile_commands.clone().expect("checked");
-                meta.metadata_errors.push((
-                    cc.clone(),
-                    format!(
-                        "cannot load `--compile-commands` `{}` without a backing workspace directory",
-                        cc.display()
-                    ),
-                ));
-                self.c_build_metadata = Some(meta);
-            } else {
-                self.c_build_metadata = Some(CBuildMetadata::fallback(PathBuf::from(".")));
-            }
+            let mut meta_probe = FsPathProbe::new(disk_root.to_path_buf());
+            self.c_build_metadata = Some(load_c_build_metadata(
+                disk_root,
+                self.config.compile_commands.as_deref(),
+                &self.config.include_dirs,
+                &self.parsed_c_defines,
+                &mut meta_probe,
+            ));
             self.c_metadata_dirty = false;
             self.c_dirty = true;
             self.cpp_dirty = true;
@@ -2263,8 +1855,6 @@ impl WorkspaceEngine {
 
         // Stage 1-2: Re-parse, re-match, re-lower CFG, extract FileIndexSummary for changed files.
         // Always compare content digest (NEVER rely on empty tree-sitter `changed_ranges`).
-        let is_in_memory = source.root_dir().is_none();
-        let disk_root_ref = disk_root.as_deref();
         let mut files_to_process: Vec<FileToProcess> = Vec::new();
         for fid in candidate_dirty_files {
             let Some(rec) = self.files.get(&fid) else {
@@ -2288,13 +1878,7 @@ impl WorkspaceEngine {
                         continue;
                     }
                     let tu_abs = if matches!(language, LanguageId::C | LanguageId::Cpp) {
-                        if is_in_memory {
-                            disk_root_ref.map(|d| d.join(&rel_path))
-                        } else {
-                            source
-                                .abs_path(&rel_path)
-                                .or_else(|| disk_root_ref.map(|d| d.join(&rel_path)))
-                        }
+                        Some(source.abs_path(&rel_path))
                     } else {
                         None
                     };
@@ -2546,7 +2130,7 @@ impl WorkspaceEngine {
                         .map(|include| file_name(&include.path).to_string())
                         .collect();
                     for hdr in lowered_exp.included_headers {
-                        let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
+                        let hrel = compute_header_rel_path(&hdr.path, Some(disk_root), tu_parent);
                         included_headers.insert(hrel.clone());
                         header_abs_paths.push((hrel.clone(), hdr.path));
                         local_header_rels.insert(hdr.file_id, hrel);
@@ -3621,7 +3205,6 @@ impl WorkspaceEngine {
                     })
                     .collect();
                 let go_config = GoIndexConfig {
-                    target: go_target.clone(),
                     metadata: self.go_metadata.clone(),
                     max_polymorphic_targets: self.config.max_polymorphic_targets,
                 };
@@ -3734,8 +3317,7 @@ impl WorkspaceEngine {
                 &fresh_cfgs,
                 &fresh_bound_specs,
                 &solve_extra_ids,
-                disk_root_ref,
-                is_in_memory,
+                disk_root,
                 &taint_limits,
                 &match_limits,
                 source,
@@ -3756,8 +3338,7 @@ impl WorkspaceEngine {
                 &fresh_cfgs,
                 &fresh_bound_specs,
                 &solve_extra_ids,
-                disk_root_ref,
-                is_in_memory,
+                disk_root,
                 &taint_limits,
                 &match_limits,
                 source,
@@ -3996,8 +3577,7 @@ impl WorkspaceEngine {
         fresh_cfgs: &FxHashMap<FileId, Arc<FileCfgs>>,
         fresh_bound_specs: &FxHashMap<FileId, Arc<BoundSpecsMap>>,
         solve_extra_ids: &FxHashMap<String, FileId>,
-        disk_root_ref: Option<&Path>,
-        is_in_memory: bool,
+        disk_root: &Path,
         taint_limits: &TaintLimits<'_>,
         match_limits: &MatchLimits,
         source: &dyn WorkspaceSource,
@@ -4080,18 +3660,12 @@ impl WorkspaceEngine {
             if (cfgs_opt.is_none() || bound_opt.is_none())
                 && let Some(text) = self.load_text_cached(fid, &rel_path, source, max_file_bytes)
             {
-                let tu_abs = if is_in_memory {
-                    disk_root_ref.map(|d| d.join(&rel_path))
-                } else {
-                    source
-                        .abs_path(&rel_path)
-                        .or_else(|| disk_root_ref.map(|d| d.join(&rel_path)))
-                };
-                let tu_preproc_cfg = match (self.c_build_metadata.as_ref(), tu_abs.as_deref()) {
-                    (Some(meta), Some(abs)) => meta.preproc_config_for(abs),
-                    (Some(meta), None) => meta.preproc_config_for(Path::new(&rel_path)),
-                    _ => octo_lang::PreprocConfig::default(),
-                };
+                let tu_abs = source.abs_path(&rel_path);
+                let tu_preproc_cfg = self
+                    .c_build_metadata
+                    .as_ref()
+                    .map(|meta| meta.preproc_config_for(&tu_abs))
+                    .unwrap_or_default();
                 let own_limits = ParseLimits {
                     max_syntax_depth: self.config.max_syntax_depth,
                     max_syntax_nodes: self.config.max_syntax_nodes,
@@ -4101,7 +3675,7 @@ impl WorkspaceEngine {
                 let lowered_exp = if is_cpp {
                     preprocess_and_lower_cpp_file(
                         fid,
-                        tu_abs.as_deref(),
+                        Some(&tu_abs),
                         Arc::clone(&text),
                         &tu_preproc_cfg,
                         &own_limits,
@@ -4109,7 +3683,7 @@ impl WorkspaceEngine {
                 } else {
                     preprocess_and_lower_c_file(
                         fid,
-                        tu_abs.as_deref(),
+                        Some(&tu_abs),
                         Arc::clone(&text),
                         &tu_preproc_cfg,
                         &own_limits,
@@ -4125,10 +3699,10 @@ impl WorkspaceEngine {
                         });
                     }
                 } else {
-                    let tu_parent = tu_abs.as_deref().and_then(Path::parent);
+                    let tu_parent = tu_abs.parent();
                     local_header_rels.clear();
                     for hdr in lowered_exp.included_headers {
-                        let hrel = compute_header_rel_path(&hdr.path, disk_root_ref, tu_parent);
+                        let hrel = compute_header_rel_path(&hdr.path, Some(disk_root), tu_parent);
                         local_header_rels.insert(hdr.file_id, hrel);
                     }
                     let exp_match = match_file_with_mode(
@@ -4242,7 +3816,6 @@ impl WorkspaceEngine {
             let cfg = CppIndexConfig {
                 max_polymorphic_targets: self.config.max_polymorphic_targets,
                 has_build_metadata_or_overrides: has_meta,
-                probe_build_metadata: false,
                 probed_missing_paths: probed_missing,
             };
             ProgramIndex::cpp_only(cfg).build_program_model(
@@ -4254,7 +3827,6 @@ impl WorkspaceEngine {
             let cfg = CIndexConfig {
                 max_polymorphic_targets: self.config.max_polymorphic_targets,
                 has_build_metadata_or_overrides: has_meta,
-                probe_build_metadata: false,
                 probed_missing_paths: probed_missing,
             };
             ProgramIndex::c_only(cfg).build_program_model(
@@ -4386,9 +3958,7 @@ impl WorkspaceEngine {
         // Assign canonical FileIds for any `#include`d headers or build metadata error files
         // not already tracked as target files (matches `scan.rs`).
         let mut extra_paths: BTreeSet<String> = BTreeSet::new();
-        let disk_root = source
-            .root_dir()
-            .or_else(|| self.shadow_dir.as_ref().map(ShadowWorkspaceDir::path));
+        let disk_root = Some(source.root_dir());
         for rec in self.files.values() {
             for rel in rec.local_header_rels.values() {
                 if !self.path_to_id.contains_key(rel) {

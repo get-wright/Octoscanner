@@ -1,19 +1,10 @@
 use crate::ast::{HoleKind, NormalizedAst};
 use crate::ids::LanguageId;
 use crate::span::ByteSpan;
-use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Syntactic fragment kind produced when validating a rule pattern.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum PatternFragmentKind {
-    Module,
-    Statement,
-    Expression,
-}
-
 /// Placeholder classification inside a rewritten pattern.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum PatternHoleKind {
     Metavariable { name: String },
     Ellipsis,
@@ -36,11 +27,10 @@ impl PatternHoleKind {
 }
 
 /// Mapping between an original pattern placeholder and its rewritten token span.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct PatternHole {
     pub id: u32,
     pub kind: PatternHoleKind,
-    pub original_span: ByteSpan,
     pub rewritten_span: ByteSpan,
 }
 
@@ -52,15 +42,13 @@ pub struct PatternHole {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedPattern {
     pub language: LanguageId,
-    pub fragment: PatternFragmentKind,
-    pub source: String,
     pub ast: NormalizedAst,
     pub holes: Vec<PatternHole>,
     pub bound_metavars: Vec<String>,
 }
 
 /// Error returned when pattern lowering or parsing fails.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PatternParseError {
     pub message: String,
     pub span: ByteSpan,
@@ -89,9 +77,6 @@ impl std::error::Error for PatternParseError {}
 
 /// Language seam allowing `octo-match` to compile patterns without linking `tree-sitter`.
 pub trait PatternLanguageHost: Send + Sync {
-    /// Returns whether pattern parsing for `language` is currently implemented.
-    fn supports_language(&self, language: LanguageId) -> bool;
-
     /// Parses and validates a single pattern string for `language`, failing closed on syntax errors.
     fn parse_pattern(
         &self,

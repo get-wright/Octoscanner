@@ -33,10 +33,8 @@ fn ir_types_stay_compacted() {
 fn drop_symbols_frees_overlay_and_reduces_estimate() {
     let mut cfgs = FileCfgs::default();
     cfgs.symbols.symbols.push(SymbolInfo {
-        id: SymbolId(0),
         name: "request_payload_buffer".to_string(),
         scope: ScopeId(0),
-        is_param: false,
         is_global: false,
         def_span: ByteSpan::new(0, 22),
     });

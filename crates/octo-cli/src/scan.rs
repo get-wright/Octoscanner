@@ -1764,7 +1764,6 @@ pub fn run_scan_with_cfg_threshold(
             .map(|f| IndexedFileSummary::Go(f.summary.clone()))
             .collect();
         let go_config = GoIndexConfig {
-            target: go_target,
             metadata: go_metadata,
             max_polymorphic_targets: config.max_polymorphic_targets,
         };
@@ -1850,7 +1849,6 @@ pub fn run_scan_with_cfg_threshold(
         let c_index_config = CIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
             has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
-            probe_build_metadata: false,
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut c_probe = FsPathProbe::new(probe_root.clone());
@@ -1898,7 +1896,6 @@ pub fn run_scan_with_cfg_threshold(
         let cpp_index_config = CppIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
             has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
-            probe_build_metadata: false,
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut cpp_probe = FsPathProbe::new(probe_root);

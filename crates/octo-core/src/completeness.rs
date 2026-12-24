@@ -1,14 +1,14 @@
 use crate::ids::{FileId, RuleId};
 use crate::span::ByteSpan;
 use rustc_hash::FxHashSet;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fmt;
 
 /// Completeness severity tier per ADR 0003 and `GLOSSARY.md`.
 ///
 /// **Incomplete analysis** comprises `AnalysisDegradation` and `PrecisionTierGap`.
 /// `SkippedScope` records files intentionally excluded by ignore rules or defaults.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IncompleteClass {
     /// Hard abnormal failure (syntax error, budget exhaustion, read error). Triggers exit `3` when zero findings.
@@ -36,7 +36,7 @@ impl fmt::Display for IncompleteClass {
 }
 
 /// Closed set of active incomplete-analysis diagnostic codes.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IncompleteCode {
     SourceReadError,
@@ -177,7 +177,7 @@ impl fmt::Display for IncompleteCode {
 }
 
 /// Compact `Copy` site-deduplication key for O(1) completeness tracking.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct IncompleteSiteKey {
     pub file: FileId,
     pub span: ByteSpan,
@@ -218,11 +218,6 @@ impl IncompleteCollector {
         self.sites.insert(key)
     }
 
-    /// Records all site keys from an iterator.
-    pub fn extend(&mut self, keys: impl IntoIterator<Item = IncompleteSiteKey>) {
-        self.sites.extend(keys);
-    }
-
     /// Merges another worker's collector into `self`.
     pub fn merge(&mut self, other: IncompleteCollector) {
         self.sites.extend(other.sites);
@@ -241,12 +236,5 @@ impl IncompleteCollector {
     /// Iterates over unique recorded sites in arbitrary order.
     pub fn iter(&self) -> impl Iterator<Item = &IncompleteSiteKey> {
         self.sites.iter()
-    }
-
-    /// Consumes the collector into a canonically sorted vector of unique site keys.
-    pub fn into_sorted_vec(self) -> Vec<IncompleteSiteKey> {
-        let mut out: Vec<IncompleteSiteKey> = self.sites.into_iter().collect();
-        out.sort_unstable();
-        out
     }
 }
