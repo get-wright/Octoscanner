@@ -813,7 +813,7 @@ class API S {
     std::string v;
 public:
     void set(std::string x) { v = x; }
-    void run() { sink(v); } //~ report, gap #34
+    void run() { sink(v); } //~ report
 };
 API std::string g() { return src(); }
 int main() {
@@ -822,6 +822,75 @@ int main() {
     s.set(t);
     s.run();
     sink(g()); //~ report
+}
+
+=== class-with-export-macro-and-base
+#ifdef FOO
+#define API __attribute__((visibility("default")))
+#define OLD(why) __attribute__((deprecated(why)))
+#define QUICK noexcept
+#define NO_COPY(T) T(const T &) = delete;
+#else
+#define API __attribute__((visibility("hidden")))
+#define OLD(why)
+#define QUICK throw()
+#define NO_COPY(T) T(const T &) = delete; T &operator=(const T &) = delete;
+#endif
+class API Base { public: int k; };
+class API S final : public Base {
+    std::string v, w;
+public:
+    S() {}
+    NO_COPY(S)
+    void set(std::string x) QUICK { v = x; w = "x"; }
+    void run() const QUICK { sink(v); //~ report
+        sink(w); }
+};
+class OLD("no") Other { public: void run(std::string x) { sink(x); } }; //~ report
+int main() {
+    S s;
+    s.set(src(0));
+    s.run();
+    Other().run(src(0));
+}
+
+=== ifdef-in-derived-class
+class Base { public: int k; };
+class S : public Base {
+    std::string v, w;
+#ifdef FOO
+    int extra;
+#endif
+public:
+#ifndef FOO
+    void set(std::string x) { v = x; w = "x"; }
+#endif
+    void run() { sink(v); //~ report
+        sink(w); }
+};
+int main() {
+    S s;
+    s.set(src(0));
+    s.run();
+}
+
+=== macro-type-per-branch
+#ifdef FOO
+#define TEXT const std::string
+#define SPACE one
+#else
+#define TEXT std::string
+#define SPACE two
+#endif
+namespace SPACE { static void out(TEXT &s) { sink(s); } } //~ report
+static void other(const std::string &a, TEXT b) { sink(a); //~ report
+    sink(b); }
+int main() {
+    TEXT t = src(0);
+    TEXT c("x");
+    SPACE::out(t);
+    other(t, c);
+    sink(c);
 }
 
 === constructor-list-per-branch

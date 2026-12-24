@@ -2442,6 +2442,54 @@ fn an_edited_ifdef_around_an_else_matches_cold_scan() {
     }
 }
 
+/// Edits of a header whose macros differ per branch, in the places of a type and of a call.
+#[test]
+fn edited_macros_per_branch_match_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let header = |body: &str| format!("#ifndef M_H\n#define M_H\n{body}\n#endif\n");
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("m.h", header("").as_str()),
+        (
+            "use.c",
+            "#include \"m.h\"\nvoid use(char *p, size n) {\n    out(p);\n}\n",
+        ),
+        (
+            "main.c",
+            "#include \"m.h\"\nvoid use(char *p, size n);\nvoid f(void) {\n    use(src(), 1);\n}\n",
+        ),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert!(engine.last_result().report.findings.is_empty());
+
+    let size = "#ifdef A\n#define size long\n#else\n#define size int\n#endif\n";
+    let out = |a: &str, b: &str| {
+        format!("{size}#ifdef A\n#define out(x) {a}\n#else\n#define out(x) {b}\n#endif")
+    };
+    for (body, findings) in [
+        (out("sink(x)", "(void)(x)"), 1),
+        (out("(void)(x)", "do { } while (0)"), 0),
+        (out("(void)(x)", "do { sink(x); } while (0)"), 1),
+        (format!("{size}#ifdef A\n#define out sink\n#endif"), 1),
+        (size.to_string(), 0),
+    ] {
+        adapter.write("m.h", header(&body));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{body}");
+        assert_matches_cold(
+            &body,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
 /// Edits of whether a helper returns its argument or only the size of its type.
 #[test]
 fn an_edited_type_property_matches_cold_scan() {

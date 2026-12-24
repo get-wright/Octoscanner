@@ -1381,3 +1381,102 @@ fn a_database_that_matches_no_scanned_file_is_reported() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(codes(&json), [""; 0]);
 }
+
+/// How many meanings of a macro are followed is bounded, and what is left out is reported.
+#[test]
+fn too_many_alternatives_of_a_macro_are_reported() {
+    let dir = make_temp_dir("macro_alternatives");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let one_of = |count: usize| {
+        let mut code = String::from("#if 0\n");
+        for i in 1..count {
+            code += &format!("#elif defined(PLATFORM_{i})\n#define RUN(x) run_{i}(x)\n");
+        }
+        code + "#else\n#define RUN(x) system(x)\n#endif\n"
+    };
+    let nested = |depth: usize| {
+        let call = "RUN(".repeat(depth) + "getenv(\"A\")" + &")".repeat(depth);
+        format!("{}void f(void) {{\n    {call};\n}}\n", one_of(2))
+    };
+    let flat = |count: usize| {
+        format!(
+            "{}void f(void) {{\n    RUN(getenv(\"A\"));\n}}\n",
+            one_of(count)
+        )
+    };
+    for (name, code, reported) in [
+        ("64 definitions", flat(64), false),
+        ("65 definitions", flat(65), true),
+        ("four calls", nested(4), false),
+        ("forty calls", nested(40), true),
+    ] {
+        fs::write(proj.join("app.c"), code).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+        let has = |code: &str| diagnostics.iter().any(|d| d["code"] == code);
+        assert_eq!(
+            has("PREPROC_BUDGET_EXCEEDED"),
+            reported,
+            "{name}: {diagnostics:?} {stderr}"
+        );
+        assert!(has("AMBIGUOUS_PREPROCESSOR_BRANCH"), "{name}");
+        if !reported {
+            assert!(!json["findings"].as_array().unwrap().is_empty(), "{name}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A macro that is `static` only in some builds does not hide the functions from other files.
+#[test]
+fn a_macro_that_may_be_static_keeps_functions_visible_to_other_files() {
+    let dir = make_temp_dir("macro_static");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let header = "#ifdef ONE_FILE\n#define FUNC static\n#else\n#define FUNC extern\n#endif\nFUNC void run(char *cmd);\n";
+    fs::write(proj.join("run.h"), header).unwrap();
+    fs::write(
+        proj.join("run.c"),
+        "#include \"run.h\"\nvoid run(char *cmd) {\n    system(cmd);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.c"),
+        "#include \"run.h\"\nint main(void) {\n    run(getenv(\"A\"));\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?} {stderr}");
+    assert_eq!(findings[0]["file"], "run.c");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `#x` in a macro turns an argument over two lines into one string.
+#[test]
+fn a_macro_that_quotes_an_argument_over_two_lines_leaves_valid_code() {
+    let dir = make_temp_dir("macro_quotes");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("app.c"),
+        "#define CHECK(x) ((x) ? 0 : failed(#x))\nvoid f(int c) {\n    CHECK(c == 1 ||\n          c == 2);\n    system(getenv(\"A\"));\n    system(\"ls\");\n}\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?} {stderr}");
+    assert_eq!(findings[0]["start_line"], 5);
+    let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| d["code"] != "SYNTAX_PARSE_ERROR"),
+        "{diagnostics:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
