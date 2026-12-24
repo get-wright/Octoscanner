@@ -60,6 +60,8 @@ impl LibraryCallModel {
 #[derive(Clone, Debug)]
 pub struct LibraryModelCatalog {
     methods: BTreeMap<String, LibraryCallModel>,
+    /// Functions that are only called by their bare name, unlike a method with the same name.
+    functions: BTreeMap<String, LibraryCallModel>,
 }
 
 impl LibraryModelCatalog {
@@ -67,6 +69,7 @@ impl LibraryModelCatalog {
     pub fn empty() -> Self {
         Self {
             methods: BTreeMap::new(),
+            functions: BTreeMap::new(),
         }
     }
 
@@ -177,6 +180,9 @@ impl LibraryModelCatalog {
     /// `"net/http".Get`, whatever the file calls the package. No other call is spelled like that,
     /// so a method with the same name is not mistaken for it. A dot import (`import . "unsafe"`)
     /// leaves the bare name, which is not looked up here.
+    ///
+    /// The predeclared `copy(dst, src)` writes elements of `dst` and keeps the others. A function of
+    /// that name in the package is what is called instead, and needs no model.
     pub fn default_go() -> Self {
         let mut catalog = Self::empty();
         for name in ["Sizeof", "Alignof", "Offsetof"] {
@@ -185,6 +191,12 @@ impl LibraryModelCatalog {
                 LibraryCallModel::UNTAINTED_RESULT,
             );
         }
+        let copy = LibraryCallModel {
+            mutates_arg0_from_rest: true,
+            return_propagates: true,
+            ..LibraryCallModel::UNTAINTED_RESULT
+        };
+        catalog.functions.insert("copy".to_string(), copy);
         catalog
     }
 
@@ -195,7 +207,8 @@ impl LibraryModelCatalog {
 
     /// Looks up a model by exact `callee_name` first, then by its trailing `.method` segment.
     pub fn model_for(&self, callee_name: &str) -> Option<LibraryCallModel> {
-        if let Some(&model) = self.methods.get(callee_name) {
+        let exact = self.methods.get(callee_name);
+        if let Some(&model) = exact.or_else(|| self.functions.get(callee_name)) {
             return Some(model);
         }
         let method = callee_name.rsplit('.').next()?;

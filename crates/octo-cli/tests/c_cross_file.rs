@@ -399,6 +399,89 @@ int main(int argc, char **argv) {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Every sink is reached in one way of defining the macros. `safe` stands for the paired calls that
+/// no way reaches with the input.
+#[test]
+fn branches_that_go_on_with_an_if_from_before_are_all_analyzed() {
+    let dir = make_temp_dir("joined_ifdef");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("main.c"),
+        r#"int main(int argc, char **argv) {
+    char *safe = argv[1];
+    if (argc == 2) {
+        return 1;
+#if defined(A)
+    } else if (argc == 3) {
+        system(argv[1]);
+        return 2;
+#elif defined(B)
+    } else {
+        safe = "x";
+        system(argv[1]);
+        system(safe);
+        return 3;
+#else
+    } else {
+        safe = "y";
+        system(argv[1]);
+        system(safe);
+        return 4;
+#endif
+    }
+    int most;
+#ifdef A
+    most = limit(argc,
+#else
+    most = limit(9,
+#endif
+        8);
+    if (argc < most)
+        system(argv[1]);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let lines = |json: &Value| -> Vec<u64> {
+        let findings = json["findings"].as_array().unwrap();
+        findings
+            .iter()
+            .map(|f| f["start_line"].as_u64().unwrap())
+            .collect()
+    };
+
+    let (_, json, _) = run_scan_json(&rules, &proj, &[]);
+    assert_eq!(lines(&json), [7, 12, 18, 31]);
+    // The conditions are unknown, and of the split call only the last form is analyzed.
+    assert_eq!(
+        json["completeness"]["summary"],
+        serde_json::json!({
+            "degradation": {},
+            "precision_gap": {
+                "AMBIGUOUS_PREPROCESSOR_BRANCH": 3,
+                "MISSING_BUILD_METADATA": 1,
+                "UNSUPPORTED_LANGUAGE_CONSTRUCT": 1
+            }
+        })
+    );
+
+    // With the macros known, only the lines of that way are left.
+    for (flags, expected) in [
+        ("-DA", &[7, 31][..]),
+        ("-UA\n-DB", &[12]),
+        ("-UA\n-UB", &[18]),
+    ] {
+        fs::write(proj.join("compile_flags.txt"), flags).unwrap();
+        let (_, json, _) = run_scan_json(&rules, &proj, &[]);
+        assert_eq!(lines(&json), expected, "{flags}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn direct_and_struct_field_function_pointers_resolve_cross_file_and_local_sinks() {
     let dir = make_temp_dir("fn_ptr_cross_file");
@@ -1039,6 +1122,150 @@ int main(int argc, char **argv) {
     assert_eq!(json["completeness"]["complete"], true);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Reading the options must not take longer for each header the more entries there are.
+#[test]
+fn many_headers_and_entries_do_not_slow_the_scan_down() {
+    let dir = make_temp_dir("many_headers_db");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("inc")).unwrap();
+    for i in 0..60 {
+        fs::write(proj.join(format!("inc/h{i}.h")), format!("int x{i};\n")).unwrap();
+    }
+    fs::write(
+        proj.join("a.c"),
+        "int main(int argc, char **argv) { return RUN(argv[1]); }\n",
+    )
+    .unwrap();
+    let root = proj.to_string_lossy().replace('\\', "/");
+    let entries: Vec<Value> = (0..400)
+        .map(|i| {
+            let mut args = vec!["cc".to_string(), "-DRUN=system".to_string()];
+            args.extend((0..20).map(|d| format!("-I{root}/d{}", (i * 7 + d) % 200)));
+            let file = if i == 0 {
+                "a.c".into()
+            } else {
+                format!("gone/{i}.c")
+            };
+            serde_json::json!({"directory": root, "file": file, "arguments": args})
+        })
+        .collect();
+    fs::write(
+        proj.join("compile_commands.json"),
+        serde_json::to_string(&entries).unwrap(),
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let start = std::time::Instant::now();
+    let (code, _, stderr) = run_scan_raw(&rules, &proj, "json", &[]);
+    assert_eq!(code, 1, "{stderr}");
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
+}
+
+/// `-include` and `-imacros` name files that count as included before the first line.
+#[test]
+fn files_included_by_build_options_are_used() {
+    let dir = make_temp_dir("forced_includes");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::create_dir_all(proj.join("inc")).unwrap();
+    let main = |body: &str| format!("int main(int argc, char **argv) {{ {body} }}\n");
+    fs::write(proj.join("src/a.c"), main("return RUN(argv[1]);")).unwrap();
+    // The folder of the build comes before the include folders, and that of the file does not count.
+    fs::write(proj.join("conf.h"), "#define RUN(x) system(x)\n").unwrap();
+    fs::write(proj.join("inc/conf.h"), "#define RUN(x) puts(x)\n").unwrap();
+    fs::write(proj.join("src/conf.h"), "#define RUN(x) puts(x)\n").unwrap();
+    fs::write(proj.join("inc/far.h"), "#define RUN(x) system(x)\n").unwrap();
+    // Only its macros count with `-imacros`. As text, it would end the function that follows.
+    fs::write(
+        proj.join("text.inc"),
+        "#define RUN2(x) system(x)\nint broken(void) { return 0;\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("uses.h"),
+        "#ifdef RUN2\n#define RUN(x) RUN2(x)\n#endif\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("defs.h"),
+        "#ifdef ON\n#define RUN(x) system(x)\n#else\n#define RUN(x) puts(x)\n#endif\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    for (options, finds) in [
+        (&["-include", "conf.h", "-Iinc"][..], true),
+        (&["-include", "far.h", "-Iinc"], true),
+        (&["-Xclang", "-include", "-Xclang", "conf.h"], true),
+        (&["-imacros", "conf.h"], true),
+        // `-imacros` files come first, wherever they are written.
+        (&["-include", "uses.h", "-imacros", "text.inc"], true),
+        // All `-D` and `-U` count before.
+        (&["-include", "defs.h", "-DON"], true),
+        (&["-DON", "-include", "defs.h", "-UON"], false),
+        (&["-include-pch", "conf.h"], false),
+    ] {
+        let mut arguments = vec!["cc"];
+        arguments.extend(options);
+        arguments.extend(["-c", "src/a.c"]);
+        let db = serde_json::json!([{
+            "directory": proj.to_string_lossy(), "file": "src/a.c", "arguments": arguments
+        }]);
+        fs::write(proj.join("compile_commands.json"), db.to_string()).unwrap();
+        let (code, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        assert_eq!(code, i32::from(finds), "{options:?}: {stderr}\n{json}");
+    }
+
+    // Also from `compile_flags.txt`, and a file that is not there is reported.
+    fs::remove_file(proj.join("compile_commands.json")).unwrap();
+    fs::write(proj.join("compile_flags.txt"), "-include\nconf.h\n").unwrap();
+    let (code, _, stderr) = run_scan_json(&rules, &proj, &[]);
+    assert_eq!(code, 1, "{stderr}");
+    fs::write(proj.join("compile_flags.txt"), "-include\nnowhere.h\n").unwrap();
+    let (_, json, _) = run_scan_json(&rules, &proj.join("."), &[]);
+    let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "MISSING_HEADER"),
+        "{json}"
+    );
+}
+
+/// A header is also analyzed on its own, with the options that it borrows. It can be the file
+/// that they include, or be included by it.
+#[test]
+fn a_header_that_a_build_option_includes_is_analyzed_once() {
+    let dir = make_temp_dir("forced_include_of_itself");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("pch.h"),
+        "#include \"part.h\"\n#define RUN(x) system(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("part.h"),
+        "static int part(void) { return system(getenv(\"X\")); }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("a.c"),
+        "int a(void) { return RUN(getenv(\"Y\")); }\n",
+    )
+    .unwrap();
+    let db = serde_json::json!([{
+        "directory": proj.to_string_lossy(), "file": "a.c",
+        "arguments": ["cc", "-include", "pch.h", "-c", "a.c"]
+    }]);
+    fs::write(proj.join("compile_commands.json"), db.to_string()).unwrap();
+    let (code, json, stderr) = run_scan_json(&write_cmdi_rule(&dir), &proj, &[]);
+    assert_eq!(code, 1, "{stderr}");
+    let places: Vec<&str> = (json["findings"].as_array().unwrap().iter())
+        .map(|f| f["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(places, ["a.c", "part.h"], "{json}");
+    assert_eq!(json["completeness"]["complete"], true, "{json}");
 }
 
 /// The scanned project decides what is found under the name of a build file.

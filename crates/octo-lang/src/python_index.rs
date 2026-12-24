@@ -5,6 +5,7 @@
 //! `from m import *` honoring static `__all__`, direct calls, and methods on locally known
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
+use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind, IlNodeId,
@@ -94,7 +95,7 @@ pub struct FileExportSummary {
     pub module_aliases: BTreeMap<String, String>,
     /// `(class_name, base_exprs, sorted_method_names, is_decorated)`
     pub classes: Vec<(String, Vec<String>, Vec<String>, bool)>,
-    /// `top_func_name -> (param_names, is_decorated, has_closure_mutation)`
+    /// `top_func_name -> (param_names, is_decorated, writes_global)`
     pub top_funcs: BTreeMap<String, (Vec<String>, bool, bool)>,
 }
 
@@ -119,6 +120,9 @@ pub struct FileIndexSummary {
     pub top_classes: BTreeMap<String, usize>,
     /// Top-level function name -> `CallableId`.
     pub top_funcs: BTreeMap<String, CallableId>,
+    /// Module variable that is assigned a lambda -> the last one, and whether it is assigned
+    /// nothing else.
+    pub top_lambdas: BTreeMap<String, (CallableId, bool)>,
     /// All callables (module top-level, functions, methods, nested functions) in this file.
     pub funcs: Vec<PyFuncSummary>,
     /// Site-deduplicated completeness diagnostics discovered during extraction.
@@ -170,11 +174,7 @@ impl FileIndexSummary {
                 let f = func_by_cid.get(cid)?;
                 Some((
                     name.clone(),
-                    (
-                        f.param_names.clone(),
-                        f.is_decorated,
-                        f.has_closure_mutation,
-                    ),
+                    (f.param_names.clone(), f.is_decorated, f.writes_global),
                 ))
             })
             .collect();
@@ -202,6 +202,7 @@ impl FileIndexSummary {
             || self.classes.len() != other.classes.len()
             || self.top_classes != other.top_classes
             || self.top_funcs != other.top_funcs
+            || self.top_lambdas != other.top_lambdas
             || self.funcs.len() != other.funcs.len()
         {
             return false;
@@ -225,7 +226,7 @@ impl FileIndexSummary {
                 || a.is_method != b.is_method
                 || a.is_decorated != b.is_decorated
                 || a.is_module != b.is_module
-                || a.has_closure_mutation != b.has_closure_mutation
+                || a.writes_global != b.writes_global
                 || a.nested_funcs != b.nested_funcs
             {
                 return false;
@@ -255,7 +256,7 @@ pub struct PyFuncSummary {
     pub is_method: bool,
     pub is_decorated: bool,
     pub is_module: bool,
-    pub has_closure_mutation: bool,
+    pub writes_global: bool,
     pub origin: OriginSpan,
     /// Local imports declared inside this function body.
     pub local_imports: Vec<PyImport>,
@@ -265,6 +266,9 @@ pub struct PyFuncSummary {
     pub local_bindings: Vec<LocalBindingFact>,
     /// Call instructions present in this callable's CFG.
     pub calls: Vec<PyCallHint>,
+    pub inner_calls: Vec<InnerCall>,
+    /// The variables it captures from the functions around it.
+    pub captures: Vec<SymbolId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -335,6 +339,7 @@ pub fn extract_file_index_summary(
         classes: Vec::new(),
         top_classes: BTreeMap::new(),
         top_funcs: BTreeMap::new(),
+        top_lambdas: BTreeMap::new(),
         funcs: Vec::new(),
         incomplete: cfgs.incomplete.clone(),
     };
@@ -356,12 +361,14 @@ pub fn extract_file_index_summary(
             is_method: false,
             is_decorated: false,
             is_module: true,
-            has_closure_mutation: false,
+            writes_global: false,
             origin: mod_cfg.origin,
             local_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
+            inner_calls: inner_calls(mod_cfg, ast),
+            captures: Vec::new(),
         });
     }
 
@@ -372,6 +379,7 @@ pub fn extract_file_index_summary(
         cfg_by_span: &cfg_by_span,
         cfg_by_id: &cfg_by_id,
         seen_funcs: &mut seen_funcs,
+        assigned: FxHashSet::default(),
         summary: &mut summary,
     };
     extractor.walk_block(&root_children, true, None, None, false);
@@ -394,19 +402,25 @@ pub fn extract_file_index_summary(
                     .collect(),
                 is_method: false,
                 is_decorated: false,
-                is_module: cfg.name.is_none(),
-                has_closure_mutation: false,
+                is_module: false,
+                writes_global: false,
                 origin: cfg.origin,
                 local_imports: Vec::new(),
                 nested_funcs: BTreeMap::new(),
                 local_bindings,
                 calls,
+                inner_calls: inner_calls(cfg, ast),
+                captures: captured_symbols(cfg),
             });
         }
     }
 
     summary.funcs.sort_unstable_by_key(|f| f.callable);
     summary
+}
+
+fn captured_symbols(cfg: &octo_core::FunctionCfg) -> Vec<SymbolId> {
+    cfg.nesting.captures.iter().map(|var| var.symbol).collect()
 }
 
 struct SummaryExtractor<'a> {
@@ -416,6 +430,8 @@ struct SummaryExtractor<'a> {
     cfg_by_span: &'a FxHashMap<ByteSpan, CallableId>,
     cfg_by_id: &'a FxHashMap<CallableId, &'a octo_core::FunctionCfg>,
     seen_funcs: &'a mut FxHashSet<CallableId>,
+    /// The module variables assigned so far.
+    assigned: FxHashSet<&'a str>,
     summary: &'a mut FileIndexSummary,
 }
 
@@ -530,6 +546,16 @@ impl<'a> SummaryExtractor<'a> {
         if let Some(dotted) = dotted_expr_name(self.ast, rhs) {
             self.summary.module_aliases.insert(name.to_string(), dotted);
         }
+        let is_first = self.assigned.insert(name);
+        let rhs = self.ast.node(rhs);
+        if rhs.kind == AstNodeKind::Lambda
+            && let Some(&lambda) = self.cfg_by_span.get(&rhs.span)
+        {
+            let lambdas = &mut self.summary.top_lambdas;
+            lambdas.insert(name.to_string(), (lambda, is_first));
+        } else if let Some((_, is_only)) = self.summary.top_lambdas.get_mut(name) {
+            *is_only = false;
+        }
     }
 
     fn handle_class_def(&mut self, class_id: AstNodeId, is_module_level: bool, is_decorated: bool) {
@@ -609,13 +635,13 @@ impl<'a> SummaryExtractor<'a> {
             .map(|pn| extract_param_type_hints(self.ast, pn))
             .unwrap_or_default();
 
-        // Check for `nonlocal`/`global` statements inside this function body (without descending into nested defs).
-        let mut closure_mutation_spans = Vec::new();
+        // Check for `global` statements inside this function body (without descending into nested defs).
+        let mut global_statements = Vec::new();
         if let Some(b) = body_node {
-            collect_closure_mutations(self.ast, b, &mut closure_mutation_spans);
+            collect_global_statements(self.ast, b, &mut global_statements);
         }
-        let has_closure_mutation = !closure_mutation_spans.is_empty();
-        for sp in closure_mutation_spans {
+        let writes_global = !global_statements.is_empty();
+        for sp in global_statements {
             self.summary.incomplete.push(IncompleteSiteKey::new(
                 self.file_id,
                 sp,
@@ -658,12 +684,14 @@ impl<'a> SummaryExtractor<'a> {
             is_method,
             is_decorated,
             is_module: false,
-            has_closure_mutation,
+            writes_global,
             origin: self.ast.origin_span(fn_id),
             local_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
+            inner_calls: cfg.map(|c| inner_calls(c, self.ast)).unwrap_or_default(),
+            captures: cfg.map(captured_symbols).unwrap_or_default(),
         });
 
         if let Some(name) = fn_name {
@@ -685,21 +713,18 @@ impl<'a> SummaryExtractor<'a> {
     }
 }
 
-fn collect_closure_mutations(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<ByteSpan>) {
+fn collect_global_statements(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<ByteSpan>) {
     let node = ast.node(node_id);
     match node.kind {
         AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Lambda => {}
         AstNodeKind::ControlJump
-            if matches!(
-                node.detail,
-                AstNodeDetail::Jump(JumpKind::Global | JumpKind::Nonlocal)
-            ) =>
+            if matches!(node.detail, AstNodeDetail::Jump(JumpKind::Global)) =>
         {
             out.push(node.span);
         }
         _ => {
             for &kid in ast.child_ids(node_id) {
-                collect_closure_mutations(ast, kid, out);
+                collect_global_statements(ast, kid, out);
             }
         }
     }
@@ -823,6 +848,7 @@ fn extract_cfg_facts(
     for bb in &cfg.blocks {
         for instr in &bb.instrs {
             match &instr.kind {
+                IlInstrKind::Call(_) if cfg.nesting.runs.contains_key(&instr.id) => {}
                 IlInstrKind::Call(call) => {
                     let dst = &call.dst;
                     let callee = &call.callee;
@@ -857,6 +883,7 @@ fn extract_cfg_facts(
                             )
                         }
                         CallTarget::Dynamic(_) => (None, true, None, None, None, false, None),
+                        CallTarget::Inner { .. } => continue,
                     };
 
                     if let (Some(d), Some(cname)) = (dst, &callee_name) {
@@ -1100,6 +1127,8 @@ struct GlobalClassInfo {
 #[derive(Clone, Debug)]
 enum ResolvedEntity {
     Func(FuncId),
+    /// A variable that holds a lambda, and whether it can hold nothing else.
+    Lambda(FuncId, bool),
     Class(ClassId),
     Module(FileId),
     /// Dynamic attribute on a module with PEP 562 `__getattr__`.
@@ -1121,6 +1150,7 @@ enum ModuleBinding {
 #[derive(Clone, Debug)]
 struct PyFileExportTable {
     module_aliases: BTreeMap<String, String>,
+    lambdas: BTreeMap<String, (FuncId, bool)>,
     all_exports: Option<Vec<String>>,
     has_module_getattr: bool,
 }
@@ -1142,7 +1172,7 @@ pub struct PythonIndexState {
     file_class_ids: FxHashMap<FileId, Vec<ClassId>>,
     mro_memo: FxHashMap<ClassId, Option<Vec<ClassId>>>,
     project_method_names: FxHashSet<String>,
-    func_has_closure_mutation: FxHashSet<FuncId>,
+    func_writes_global: FxHashSet<FuncId>,
     file_func_class: FxHashMap<FuncId, ClassId>,
     file_func_nested: FxHashMap<FuncId, BTreeMap<String, FuncId>>,
     max_poly: usize,
@@ -1180,7 +1210,7 @@ impl PythonIndexState {
             &self.classes,
             &self.mro_memo,
             &self.project_method_names,
-            &self.func_has_closure_mutation,
+            &self.func_writes_global,
             &self.file_func_class,
             &self.file_func_nested,
             self.max_poly,
@@ -1225,7 +1255,7 @@ impl PythonIndexState {
                 &self.classes,
                 &self.mro_memo,
                 &self.project_method_names,
-                &self.func_has_closure_mutation,
+                &self.func_writes_global,
                 &self.file_func_class,
                 &self.file_func_nested,
                 self.max_poly,
@@ -1254,7 +1284,7 @@ fn resolve_file_calls_with_resolver(
     classes: &[GlobalClassInfo],
     mro_memo: &FxHashMap<ClassId, Option<Vec<ClassId>>>,
     project_method_names: &FxHashSet<String>,
-    func_has_closure_mutation: &FxHashSet<FuncId>,
+    func_writes_global: &FxHashSet<FuncId>,
     file_func_class: &FxHashMap<FuncId, ClassId>,
     file_func_nested: &FxHashMap<FuncId, BTreeMap<String, FuncId>>,
     max_poly: usize,
@@ -1263,6 +1293,8 @@ fn resolve_file_calls_with_resolver(
     resolver: &mut PyResolver<'_>,
     out_sites: &mut Vec<(CallSiteKey, CallSiteMeta)>,
 ) {
+    // A function comes before the ones inside it, which see its variables.
+    let mut classes_in_file: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
     for f in &s.funcs {
         let Some(&caller_fid) = local_to_func.get(&(s.file_id, f.callable)) else {
             continue;
@@ -1272,7 +1304,10 @@ fn resolve_file_calls_with_resolver(
         let nested_map = file_func_nested.get(&caller_fid);
 
         // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
-        let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
+        let captured = f.captures.iter();
+        let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = captured
+            .filter_map(|&var| Some((var, classes_in_file.get(&var)?.clone())))
+            .collect();
         for b in &f.local_bindings {
             match b {
                 LocalBindingFact::IsSelf { var } => {
@@ -1339,9 +1374,14 @@ fn resolve_file_calls_with_resolver(
             classes,
             mro_memo,
             project_method_names,
-            closure_mutating: func_has_closure_mutation,
+            writes_global: func_writes_global,
             max_poly,
         };
+        out_sites.extend(inner_call_sites(
+            local_to_func,
+            (s.file_id, f.callable),
+            &f.inner_calls,
+        ));
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let (resolution, receiver_binds_self) = resolve_call_site(&call_ctx, call, resolver);
@@ -1354,6 +1394,7 @@ fn resolve_file_calls_with_resolver(
                 },
             ));
         }
+        classes_in_file.extend(var_classes);
     }
 }
 
@@ -1486,6 +1527,7 @@ fn build_program_model_with_state_inner(
             s.file_id,
             PyFileExportTable {
                 module_aliases: s.module_aliases.clone(),
+                lambdas: BTreeMap::new(),
                 all_exports: s.all_exports.clone(),
                 has_module_getattr: s.has_module_getattr,
             },
@@ -1565,7 +1607,7 @@ fn build_program_model_with_state_inner(
     let mut file_class_map: FxHashMap<(FileId, usize), ClassId> = FxHashMap::default();
     let mut file_top_classes: FxHashMap<FileId, BTreeMap<String, ClassId>> = FxHashMap::default();
     let mut file_top_funcs: FxHashMap<FileId, BTreeMap<String, FuncId>> = FxHashMap::default();
-    let mut func_has_closure_mutation: FxHashSet<FuncId> = FxHashSet::default();
+    let mut func_writes_global: FxHashSet<FuncId> = FxHashSet::default();
     let mut file_func_nested: FxHashMap<FuncId, BTreeMap<String, FuncId>> = FxHashMap::default();
     let mut file_func_class: FxHashMap<FuncId, ClassId> = FxHashMap::default();
 
@@ -1609,8 +1651,8 @@ fn build_program_model_with_state_inner(
                 (None, Some(n)) => Some(n.clone()),
                 _ => (!mod_name.is_empty()).then(|| mod_name.to_string()),
             };
-            if f.has_closure_mutation {
-                func_has_closure_mutation.insert(fid);
+            if f.writes_global {
+                func_writes_global.insert(fid);
             }
             if let Some(local_ci) = f.class_idx
                 && let Some(&gid) = file_class_map.get(&(s.file_id, local_ci))
@@ -1640,6 +1682,13 @@ fn build_program_model_with_state_inner(
             }
         }
         file_top_funcs.insert(s.file_id, top_f);
+        if let Some(exports) = file_exports.get_mut(&s.file_id) {
+            for (name, &(callable, is_only)) in &s.top_lambdas {
+                if let Some(&fid) = model.local_to_func.get(&(s.file_id, callable)) {
+                    exports.lambdas.insert(name.clone(), (fid, is_only));
+                }
+            }
+        }
 
         for (local_ci, cls) in s.classes.iter().enumerate() {
             if let Some(&gid) = file_class_map.get(&(s.file_id, local_ci)) {
@@ -1787,7 +1836,7 @@ fn build_program_model_with_state_inner(
         file_class_ids,
         mro_memo,
         project_method_names,
-        func_has_closure_mutation,
+        func_writes_global,
         file_func_class,
         file_func_nested,
         max_poly,
@@ -1890,7 +1939,7 @@ struct CallResolveCtx<'a> {
     classes: &'a [GlobalClassInfo],
     mro_memo: &'a FxHashMap<ClassId, Option<Vec<ClassId>>>,
     project_method_names: &'a FxHashSet<String>,
-    closure_mutating: &'a FxHashSet<FuncId>,
+    writes_global: &'a FxHashSet<FuncId>,
     max_poly: usize,
 }
 
@@ -1970,7 +2019,7 @@ fn checked_method_resolution(
     receiver_binds_self: bool,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
-    if ctx.closure_mutating.contains(&mfid) {
+    if ctx.writes_global.contains(&mfid) {
         resolver.incomplete.insert(IncompleteSiteKey::new(
             ctx.file,
             call_span,
@@ -1999,7 +2048,7 @@ fn resolve_call_site(
     let classes = ctx.classes;
     let mro_memo = ctx.mro_memo;
     let project_method_names = ctx.project_method_names;
-    let closure_mutating = ctx.closure_mutating;
+    let writes_global = ctx.writes_global;
     let max_poly = ctx.max_poly;
 
     if call.is_dynamic {
@@ -2182,7 +2231,7 @@ fn resolve_call_site(
             let mut saw_closure_mut = false;
             for &cid in cids {
                 if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
-                    if closure_mutating.contains(&mfid) {
+                    if writes_global.contains(&mfid) {
                         saw_closure_mut = true;
                     } else if !targets.contains(&mfid) {
                         targets.push(mfid);
@@ -2254,6 +2303,12 @@ fn entity_to_call_resolution(
     match entity {
         ResolvedEntity::Func(fid) => {
             checked_method_resolution(ctx, call_span, fid, receiver_binds_self, resolver)
+        }
+        ResolvedEntity::Lambda(fid, true) => (CallResolution::Resolved(vec![fid]), false),
+        ResolvedEntity::Lambda(fid, false) => {
+            let targets = vec![fid];
+            let certain = false;
+            (CallResolution::Guessed { targets, certain }, false)
         }
         ResolvedEntity::Class(cid) => {
             if let Some(init_fid) = lookup_method_mro(cid, "__init__", ctx.classes, ctx.mro_memo) {
@@ -2607,6 +2662,13 @@ impl<'a> PyResolver<'a> {
 
         // Not in direct imports — resolve the first segment as local def/alias/wildcard export.
         let head = self.resolve_attr_in_file(file, parts[0], depth + 1)?;
+        // Within the file, `nesting` knows better which variable is meant and what it may hold.
+        if let ResolvedEntity::Lambda(..) = head
+            && depth == 0
+            && self.file_exports[&file].lambdas.contains_key(parts[0])
+        {
+            return None;
+        }
         self.follow_tail(head, &parts[1..], depth + 1)
     }
 
@@ -2648,7 +2710,7 @@ impl<'a> PyResolver<'a> {
                     return Some(ResolvedEntity::DynamicReflection);
                 }
                 ResolvedEntity::ModuleGetAttr => return Some(ResolvedEntity::ModuleGetAttr),
-                ResolvedEntity::Func(_) => return None,
+                ResolvedEntity::Func(_) | ResolvedEntity::Lambda(..) => return None,
             }
         }
         Some(cur)
@@ -2671,6 +2733,9 @@ impl<'a> PyResolver<'a> {
         }
 
         let exports = self.file_exports.get(&file)?;
+        if let Some(&(fid, is_only)) = exports.lambdas.get(name) {
+            return Some(ResolvedEntity::Lambda(fid, is_only));
+        }
         // Module-level alias `x = y`.
         if let Some(alias_target) = exports.module_aliases.get(name).cloned()
             && alias_target != name

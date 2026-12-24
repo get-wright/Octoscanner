@@ -584,7 +584,7 @@ def wrong_context_html_escape():
 }
 
 #[test]
-fn emits_precision_tier_gap_for_lambda_and_dynamic_call_instead_of_silent_fallback() {
+fn emits_precision_tier_gap_for_dynamic_call_instead_of_silent_fallback() {
     let dir = TempDir::new("dynamic_gap");
     let rules = dir.write("rules.yaml", BASIC_TAINT_RULES);
     let target = dir.write(
@@ -600,10 +600,9 @@ def dyn_case(handlers):
     let (code, val) = scan_json(&rules, &target, &[]);
     assert_eq!(code, Some(0));
     assert_eq!(val["completeness"]["has_degradation"], false);
-    assert!(
-        val["completeness"]["summary"]["precision_gap"]["DYNAMIC_DISPATCH_OR_REFLECTION"]
-            .as_u64()
-            .unwrap()
-            >= 2
+    // The lambda is analyzed like any other function.
+    assert_eq!(
+        val["completeness"]["summary"]["precision_gap"]["DYNAMIC_DISPATCH_OR_REFLECTION"],
+        1
     );
 }

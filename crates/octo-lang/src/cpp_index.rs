@@ -18,6 +18,7 @@ use crate::cpp_cfg::{
     strip_template_args,
 };
 use crate::header_lookup::{Fitting, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude};
+use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
@@ -79,6 +80,7 @@ pub struct CppFuncSummary {
     pub using_decls: Vec<String>,
     pub origin: OriginSpan,
     pub calls: Vec<CppCallHint>,
+    pub inner_calls: Vec<InnerCall>,
 }
 
 /// Lightweight per-file C++ export & call-hint summary.
@@ -94,7 +96,7 @@ pub struct CppFileIndexSummary {
     /// in it.
     pub other_names: Vec<String>,
     /// Call instruction sites already matched locally by a rule source/sink/sanitizer.
-    pub matched_indirect_sites: FxHashSet<IlNodeId>,
+    pub matched_indirect_sites: FxHashSet<(CallableId, IlNodeId)>,
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
@@ -105,6 +107,9 @@ impl CppFileIndexSummary {
         for f in &mut self.funcs {
             f.origin.file = map_file(f.origin.file);
             for c in &mut f.calls {
+                c.origin.file = map_file(c.origin.file);
+            }
+            for c in &mut f.inner_calls {
                 c.origin.file = map_file(c.origin.file);
             }
         }
@@ -166,9 +171,13 @@ fn extract_summary_from_lowered(
                 let IlInstrKind::Call(call) = &instr.kind else {
                     continue;
                 };
+                if cfg.nesting.runs.contains_key(&instr.id) {
+                    continue;
+                }
                 let callee_name = match &call.callee {
                     CallTarget::Direct { name, .. } => Some(name.clone()),
                     CallTarget::Dynamic(_) => None,
+                    CallTarget::Inner { .. } => continue,
                 };
                 let kind = meta
                     .call_kind
@@ -220,6 +229,7 @@ fn extract_summary_from_lowered(
             using_decls: meta.using_decls.clone(),
             origin: cfg.origin,
             calls,
+            inner_calls: inner_calls(cfg, ast),
         });
     }
 
@@ -824,12 +834,19 @@ pub fn build_cpp_program_model_from_summaries(
             let Some(&caller_fid) = local_to_func.get(&(summary.file_id, f.callable)) else {
                 continue;
             };
+            let caller = (summary.file_id, f.callable);
+            for (key, site) in inner_call_sites(&local_to_func, caller, &f.inner_calls) {
+                call_graph.insert_site(key, site);
+            }
             for call in &f.calls {
                 let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
                 let Some(ref raw_callee) = call.callee_name else {
                     // Dynamic / indirect call (function pointer, member pointer, callable expr):
                     // never silently skip (ADR 0002).
-                    if !summary.matched_indirect_sites.contains(&call.instr) {
+                    if !summary
+                        .matched_indirect_sites
+                        .contains(&(f.callable, call.instr))
+                    {
                         incomplete_set.insert(IncompleteSiteKey::new(
                             call.origin.file,
                             call.origin.range,
@@ -1016,7 +1033,10 @@ pub fn build_cpp_program_model_from_summaries(
                     let method_short = short_cpp_name(callee_clean).to_string();
                     let Some(ref recv_ty) = call.receiver_type else {
                         // Method call on an unknown receiver type: never silently skip (ADR 0002).
-                        if !summary.matched_indirect_sites.contains(&call.instr) {
+                        if !summary
+                            .matched_indirect_sites
+                            .contains(&(f.callable, call.instr))
+                        {
                             incomplete_set.insert(IncompleteSiteKey::new(
                                 call.origin.file,
                                 call.origin.range,

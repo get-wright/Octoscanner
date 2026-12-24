@@ -4,14 +4,14 @@ Variables that an inner function or lambda takes from the function around it.
 def f():
     x = src()
     def g():
-        sink(x) #~ report, gap #19
+        sink(x) #~ report
     g()
 f()
 
 === captured-by-lambda
 def f():
     x = src()
-    g = lambda: sink(x) #~ report, gap #19
+    g = lambda: sink(x) #~ report
     g()
 f()
 
@@ -21,20 +21,20 @@ def run(fn):
 def f():
     x = src()
     def g():
-        sink(x) #~ report, gap #19
+        sink(x) #~ report
     run(g)
 f()
 
 === captured-by-lambda-given-away
 def f():
     x = src()
-    list(map(lambda i: sink(x + str(i)), [1, 2])) #~ report, gap #19
+    list(map(lambda i: sink(x + str(i)), [1, 2])) #~ report
 f()
 
 === captured-parameter
 def f(x):
     def g():
-        sink(x) #~ report, gap #19
+        sink(x) #~ report
     g()
 f(src())
 
@@ -44,7 +44,7 @@ class A:
         self.v = v
     def go(self):
         def g():
-            sink(self.v) #~ report, gap #19
+            sink(self.v) #~ report
         g()
 A(src()).go()
 
@@ -53,7 +53,7 @@ def f():
     x = src()
     def g():
         def h():
-            sink(x) #~ report, gap #19
+            sink(x) #~ report
         h()
     g()
 f()
@@ -61,7 +61,7 @@ f()
 === captured-by-returned-function
 def make(x):
     def g():
-        sink(x) #~ report, gap #19
+        sink(x) #~ report
     return g
 make(src())()
 
@@ -78,7 +78,7 @@ h(src())
 === captured-set-after-definition
 def f():
     x = "ok"
-    g = lambda: sink(x) #~ report, gap #19
+    g = lambda: sink(x) #~ report
     x = src()
     g()
 f()
@@ -90,7 +90,7 @@ def f():
         nonlocal x
         x = src()
     g()
-    sink(x) #~ report, gap #19
+    sink(x) #~ report
 f()
 
 === captured-list-filled-inside
@@ -99,7 +99,7 @@ def f():
     def g():
         out.append(src())
     g()
-    sink(out) #~ report, gap #19
+    sink(out) #~ report
 f()
 
 === captured-by-two-functions
@@ -108,7 +108,7 @@ def f():
     def w():
         x.append(src())
     def r():
-        sink(x) #~ report, gap #19
+        sink(x) #~ report
     w()
     r()
 f()

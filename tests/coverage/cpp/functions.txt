@@ -375,7 +375,7 @@ struct Q {
 int main() {
     Q q;
     q << "a" << src();
-    sink(q.s); //~ report, gap no-issue: overloaded operators
+    sink(q.s); //~ report
 }
 
 === operator-index-returns-source
@@ -428,9 +428,9 @@ int main() {
 
 === lambda-called-in-place
 int main() {
-    [](const char *s) { sink(s); }(src()); //~ report, gap #19
+    [](const char *s) { sink(s); }(src()); //~ report
     auto s = [] { return src(); }();
-    sink(s); //~ report, gap #19
+    sink(s); //~ report
 }
 
 === lambda-passed-to-template
@@ -443,21 +443,21 @@ int main() {
 int main() {
     auto f = [] {
         char *p = src();
-        sink(p); //~ report, gap #19
+        sink(p); //~ report
     };
     f();
 }
 
 === lambda-parameter
 int main() {
-    auto f = [](const char *p) { sink(p); }; //~ report, gap #19
+    auto f = [](const char *p) { sink(p); }; //~ report
     f(src());
 }
 
 === lambda-returns-source
 int main() {
     auto f = [](int n) { return src(); };
-    sink(f(0)); //~ report, gap #19
+    sink(f(0)); //~ report
 }
 
 === lambda-returns-argument
@@ -470,7 +470,7 @@ int main() {
 struct S {
     std::string v;
     void run() {
-        auto f = [this] { sink(v); }; //~ report, gap #19
+        auto f = [this] { sink(v); }; //~ report
         f();
     }
 };
@@ -514,4 +514,40 @@ int main() {
     A a;
     void (A::*m)(const std::string &) = &A::run;
     (a.*m)(src());
+}
+
+=== lambda-argument-constructs-object
+#include <string_view>
+int main() {
+    auto g = [](std::string s) {
+        std::string_view t(s);
+        return std::string(t);
+    };
+    sink(g(src())); //~ report
+    sink(g("ok"));
+}
+
+=== lambda-argument-is-key
+#include <map>
+int main() {
+    auto g = [](std::string s) {
+        std::map<std::string, int> m;
+        m[s] = 1;
+        return m.begin()->first;
+    };
+    sink(g(src())); //~ report
+    sink(g("ok"));
+}
+
+=== lambda-parameter-pack
+template <class... A> std::string cat(A... a) {
+    std::string r;
+    ((r += a), ...);
+    return r;
+}
+int main() {
+    auto g = [](auto... a) { return cat(a...); };
+    sink(g(src())); //~ report
+    sink(g("a", "b", src())); //~ report
+    sink(g("a", "b"));
 }
