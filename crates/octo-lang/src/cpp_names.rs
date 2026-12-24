@@ -56,6 +56,9 @@ struct Scope<'a> {
     aliases: FxHashMap<&'a str, String>,
     /// The namespaces of `using namespace`.
     directives: Vec<String>,
+    /// It holds the parameters of a template and nothing else: the template itself is declared in
+    /// the scope around.
+    is_template: bool,
 }
 
 struct Resolver<'a> {
@@ -81,8 +84,11 @@ enum Found {
 }
 
 impl<'a> Resolver<'a> {
+    /// The scope that declarations go to.
     fn scope(&mut self) -> &mut Scope<'a> {
-        &mut self.scopes[self.around[self.around.len() - 1]]
+        let holds_more = |at: &&usize| !self.scopes[**at].is_template;
+        let at = self.around.iter().rev().find(holds_more);
+        &mut self.scopes[at.copied().unwrap_or(0)]
     }
 
     /// The scopes around the current node, innermost first.
@@ -268,6 +274,7 @@ impl<'a> Resolver<'a> {
                 let [parameters, rest @ ..] = children else {
                     return;
                 };
+                self.open(FxHashSet::default());
                 for &parameter in ast.child_ids(*parameters) {
                     let parts = ast.child_ids(parameter);
                     match (ast.node(parameter).kind, parts.split_first()) {
@@ -278,7 +285,9 @@ impl<'a> Resolver<'a> {
                         _ => self.walk(parameter),
                     }
                 }
+                self.scope().is_template = true;
                 self.walk_all(rest);
+                self.around.pop();
             }
             AstNodeDetail::Container(ContainerKind::Other) if is_linkage_spec(ast, id) => {
                 for &child in children {

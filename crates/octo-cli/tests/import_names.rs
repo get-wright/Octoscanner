@@ -1193,6 +1193,45 @@ fn a_cpp_name_is_found_through_using_and_aliases() {
 }
 
 #[test]
+fn a_cpp_template_parameter_ends_with_its_template() {
+    let body = "string s;";
+    for (template, inside) in [
+        ("template<class string> struct H { string a; };", false),
+        (
+            "template<class string = int> void h(string a) { string b; }",
+            false,
+        ),
+        ("template<int string> struct H {};", false),
+        ("template<class string> using V = K<string>;", false),
+        (
+            "template<class T> template<class string> void H<T>::h() { string b; }",
+            false,
+        ),
+        (
+            "struct K { template<class string> void h() { string b; } };",
+            false,
+        ),
+        ("template<class T> void h(T a) { string b; }", true),
+    ] {
+        for header in ["using namespace std;", "using std::string;"] {
+            let source = format!("{header}\n{template}\nvoid f() {{\n  {body}\n}}\n");
+            let lines: &[u64] = if inside { &[2, 4] } else { &[4] };
+            assert_cpp("std::string $X;", &source, lines);
+        }
+    }
+    // What the template declares is known after it.
+    for (template, lines) in [
+        ("template<class T> struct string {};", &[][..]),
+        ("template<class T> T string(T a) { return a; }", &[]),
+    ] {
+        let source = format!("using namespace std;\n{template}\nvoid f() {{\n  {body}\n}}\n");
+        assert_cpp("std::string $X;", &source, lines);
+    }
+    let own = "namespace n {\ntemplate<class T> T h(T x) {\n  return h(x);\n}\n}\nvoid f() {\n  n::h(1);\n}\n";
+    assert_cpp("n::h(...)", own, &[3, 7]);
+}
+
+#[test]
 fn a_cpp_name_declared_nearer_is_not_the_library_s() {
     for (body, lines) in [
         ("char *getenv(int);\nvoid f() { getenv(1); }", &[][..]),
