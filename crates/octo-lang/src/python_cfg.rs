@@ -745,11 +745,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.edges.push((from, to, EdgeKind::Exception));
     }
 
-    /// Whether a handler of this function may take an exception that is raised here.
-    fn is_handled(&self) -> bool {
-        self.try_stack.iter().any(|guarded| guarded.has_handlers)
-    }
-
     /// Expects an exception at this place, so that a handler sees what the variables hold here.
     fn may_raise(&mut self) {
         let handler = self.exception_bb();
@@ -1139,23 +1134,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 }
             }
             AstNodeKind::Return | AstNodeKind::Raise => {
-                let is_return = node.kind == AstNodeKind::Return;
-                let kids = self.ast.child_ids(id).to_vec();
-                let mut rv = kids.first().map(|&k| self.lower_expr(k, false));
-                let term = if is_return {
-                    Terminator::Return
-                } else {
-                    Terminator::Throw
-                };
-                // A handler or a `finally` of this function goes on with the exception.
-                if !is_return && self.is_handled() {
-                    self.terminate(term(rv.map(Box::new)));
-                    return;
+                let value = self.ast.child_ids(id).first().copied();
+                let value = value.map(|value| self.lower_expr(value, false));
+                match node.kind {
+                    AstNodeKind::Return => self.leave_function(id, value, Terminator::Return),
+                    _ => self.raise(id, value),
                 }
-                if self.try_stack.iter().any(|g| g.finally_node.is_some()) {
-                    rv = rv.map(|value| self.keep(value, id));
-                }
-                self.leave_tries(0, |b| b.terminate(term(rv.map(Box::new))));
             }
             AstNodeKind::Assert if assigns(self.ast, id) => {
                 let kids = self.ast.child_ids(id).to_vec();
@@ -1165,11 +1149,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 for &message in &kids[1..] {
                     self.lower_expr(message, false);
                 }
-                if self.is_handled() {
-                    self.terminate(Terminator::Throw(None));
-                } else {
-                    self.leave_tries(0, |b| b.terminate(Terminator::Throw(None)));
-                }
+                self.raise(id, None);
                 self.switch_to(holds);
             }
             AstNodeKind::Assert | AstNodeKind::Delete => {
@@ -1519,6 +1499,29 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             self.lower_block_stmts(&stmts);
             self.finally_depth -= 1;
         }
+    }
+
+    /// Raises an exception with `value` at the statement `id`.
+    fn raise(&mut self, id: AstNodeId, value: Option<Rval>) {
+        // A handler or a `finally` of this function goes on with the exception.
+        if self.try_stack.iter().any(|guarded| guarded.has_handlers) {
+            self.terminate(Terminator::Throw(value.map(Box::new)));
+        } else {
+            self.leave_function(id, value, Terminator::Throw);
+        }
+    }
+
+    /// Leaves the function with `value` at the statement `id`.
+    fn leave_function(
+        &mut self,
+        id: AstNodeId,
+        mut value: Option<Rval>,
+        end: fn(Option<Box<Rval>>) -> Terminator,
+    ) {
+        if self.try_stack.iter().any(|g| g.finally_node.is_some()) {
+            value = value.map(|value| self.keep(value, id));
+        }
+        self.leave_tries(0, |b| b.terminate(end(value.map(Box::new))));
     }
 
     /// Runs the `finally` clauses of all but the `keep` outermost `try` statements around this

@@ -141,7 +141,7 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 
 ## Limits
 
-A name is followed through at most 32 steps from module to module, and one name keeps at most 62 different imports in a file. A file has at most 64 `import *`. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
+A name is followed through at most 32 steps from module to module, and one name keeps at most 61 different imports in a file. A file has at most 64 `import *`. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
 
 ## What is still missed
 

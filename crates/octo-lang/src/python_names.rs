@@ -6,7 +6,8 @@
 //! it sees the module as it is in the end, and every value the functions around it ever give a
 //! name.
 //!
-//! The same walk finds where a parameter may still have the default value it is defined with.
+//! The same walk finds where a parameter may still have the default value it is defined with. An
+//! inner function cannot find that where it was replaced before the function was created.
 
 use crate::ParseLimits;
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames, Star};
@@ -54,7 +55,7 @@ pub(crate) enum DunderAll {
 /// What a name may be at one place. No bits: not bound.
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 struct Values {
-    /// [`OTHER`], [`LAST`], and bit `n + 1` for import number `n` of the name.
+    /// [`OTHER`], [`LAST`], [`DEFAULT`], and bit `n + 1` for import number `n` of the name.
     named: u64,
     /// Bit `n` for `import *` number `n`, which may bring the name.
     stars: u64,

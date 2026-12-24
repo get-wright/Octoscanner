@@ -263,7 +263,7 @@ pub struct PyFuncSummary {
     pub is_decorated: bool,
     pub is_module: bool,
     pub origin: OriginSpan,
-    /// The imports inside this function body, after those of the functions around it.
+    /// The imports inside this function body.
     pub local_imports: Vec<PyImport>,
     /// What the functions around it import.
     pub outer_imports: Vec<PyImport>,
