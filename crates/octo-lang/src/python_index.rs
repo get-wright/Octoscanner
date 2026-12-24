@@ -10,10 +10,11 @@ use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_
 use crate::python_modules::{PythonModule, PythonModules, PythonRoot, RootKind};
 use crate::python_names::string_list;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
-    CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstrKind, IlNodeId,
-    IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, Lval, NormalizedAst, OriginSpan,
-    PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SymbolId, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlockId, ByteSpan, CallResolution, CallSiteKey,
+    CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstr,
+    IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, Lval,
+    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SymbolId,
+    VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -85,6 +86,21 @@ pub enum PyImport {
 impl PyImport {
     fn is_star(&self) -> bool {
         matches!(self, Self::From { name, .. } if name == "*")
+    }
+
+    /// The name it gets in the file, which is not known for `*`.
+    pub(crate) fn bound_name(&self) -> Option<&str> {
+        match self {
+            Self::From { name, .. } if name == "*" => None,
+            Self::Module {
+                alias: Some(name), ..
+            }
+            | Self::From {
+                alias: Some(name), ..
+            } => Some(name),
+            Self::Module { module, .. } => module.split('.').next(),
+            Self::From { name, .. } => Some(name),
+        }
     }
 }
 
@@ -280,20 +296,45 @@ pub struct PyFuncSummary {
 pub struct CalleeName {
     pub text: String,
     pub start: NameStart,
+    /// The same with the default value of the parameter that the name starts with, if the parameter
+    /// may still have it. The caller may have passed another.
+    pub default: Option<String>,
 }
 
 impl CalleeName {
+    /// What may be called: what the name is bound to, and the default value.
+    fn meanings(&self) -> impl Iterator<Item = CalleeMeaning<'_>> {
+        let is_default = self.default.is_some();
+        // Nothing else is known of a parameter.
+        let written = (self.start != NameStart::Local || !is_default).then_some(CalleeMeaning {
+            text: &self.text,
+            start: self.start,
+        });
+        let default = self.default.as_deref().map(|text| CalleeMeaning {
+            text,
+            start: NameStart::Default,
+        });
+        written.into_iter().chain(default)
+    }
+}
+
+/// One thing that a [`CalleeName`] may stand for.
+#[derive(Copy, Clone)]
+struct CalleeMeaning<'a> {
+    text: &'a str,
+    start: NameStart,
+}
+
+impl<'a> CalleeMeaning<'a> {
     /// The object and the method of `a.b.method`.
-    fn method(&self) -> Option<(CalleeName, &str)> {
-        let (object, method) = self.text.rsplit_once('.')?;
-        let (text, start) = (object.to_string(), self.start);
-        Some((CalleeName { text, start }, method))
+    fn method(self) -> Option<(Self, &'a str)> {
+        let (text, method) = self.text.rsplit_once('.')?;
+        Some((Self { text, ..self }, method))
     }
 
     /// The name, unless it means nothing outside the function.
-    fn outside(&self) -> Option<&str> {
-        let is_visible = matches!(self.start, NameStart::Outer | NameStart::Default);
-        is_visible.then_some(self.text.as_str())
+    fn outside(self) -> Option<&'a str> {
+        matches!(self.start, NameStart::Outer | NameStart::Default).then_some(self.text)
     }
 }
 
@@ -304,7 +345,7 @@ pub enum NameStart {
     Outer,
     /// A variable of a function, which hides a name of the module.
     Local,
-    /// A parameter. The name has its default value instead, which the caller may replace.
+    /// The default value of a parameter, which the name has instead.
     Default,
     /// A value without a name, whose method the module knows nothing about.
     Value,
@@ -866,17 +907,6 @@ impl<'a> CalleeNames<'a> {
                 names.defaults.insert(symbol, value_name);
             }
         }
-        // A function that assigns the parameter calls something else.
-        let instrs = cfgs.cfgs.iter().flat_map(|cfg| &cfg.blocks);
-        for instr in instrs.flat_map(|block| &block.instrs) {
-            if let Some(Lval { base, offsets, .. }) = instr.dst()
-                && let VarBase::Local(symbol) = base
-                && offsets.is_empty()
-                && !instr.is_synthetic
-            {
-                names.defaults.remove(symbol);
-            }
-        }
         names
     }
 
@@ -909,17 +939,71 @@ impl<'a> CalleeNames<'a> {
         }
     }
 
-    fn name(&self, text: &str, callee: Option<AstNodeId>) -> CalleeName {
+    /// `replaced` are the parameters that surely have another value than their default here.
+    fn name(
+        &self,
+        text: &str,
+        callee: Option<AstNodeId>,
+        replaced: &FxHashSet<SymbolId>,
+    ) -> CalleeName {
         let (start, symbol) = callee.map_or((NameStart::Value, None), |callee| self.start(callee));
-        let Some(default) = symbol.and_then(|symbol| self.defaults.get(&symbol)) else {
-            let text = text.to_string();
-            return CalleeName { text, start };
-        };
+        let param = symbol.filter(|symbol| !replaced.contains(symbol));
+        let default = param.and_then(|param| self.defaults.get(&param));
         let rest = text.find('.').map_or("", |dot| &text[dot..]);
         CalleeName {
-            text: format!("{default}{rest}"),
-            start: NameStart::Default,
+            text: text.to_string(),
+            start,
+            default: default.map(|default| format!("{default}{rest}")),
         }
+    }
+
+    /// For the parameters that `cfg` gives another value: the blocks at whose start they may still
+    /// have their default value.
+    fn default_reaches(
+        &self,
+        cfg: &octo_core::FunctionCfg,
+    ) -> FxHashMap<SymbolId, FxHashSet<BasicBlockId>> {
+        let writes: FxHashSet<(BasicBlockId, SymbolId)> = (cfg.blocks.iter())
+            .flat_map(|block| {
+                let variables = block.instrs.iter().filter_map(replaced_variable);
+                variables.map(|variable| (block.id, variable))
+            })
+            .filter(|(_, variable)| {
+                cfg.params.contains(variable) && self.defaults.contains_key(variable)
+            })
+            .collect();
+        if writes.is_empty() {
+            return FxHashMap::default();
+        }
+        let mut next: FxHashMap<BasicBlockId, Vec<BasicBlockId>> = FxHashMap::default();
+        for &(from, to, _) in &cfg.edges {
+            next.entry(from).or_default().push(to);
+        }
+        let blocks_of = |param| {
+            let mut reached = FxHashSet::from_iter([cfg.entry]);
+            let mut pending = vec![cfg.entry];
+            while let Some(block) = pending.pop() {
+                if !writes.contains(&(block, param)) {
+                    let after = next.get(&block).into_iter().flatten();
+                    pending.extend(after.filter(|&&to| reached.insert(to)));
+                }
+            }
+            reached
+        };
+        let params = writes.iter().map(|&(_, param)| param);
+        params.map(|param| (param, blocks_of(param))).collect()
+    }
+}
+
+/// The variable that `instr` gives another value. A synthetic one gives a parameter its default.
+fn replaced_variable(instr: &IlInstr) -> Option<SymbolId> {
+    match instr.dst()? {
+        Lval {
+            base: VarBase::Local(symbol),
+            offsets,
+            ..
+        } if offsets.is_empty() && !instr.is_synthetic => Some(*symbol),
+        _ => None,
     }
 }
 
@@ -948,7 +1032,12 @@ fn extract_cfg_facts(
         }
     }
 
+    let default_reaches = names.default_reaches(cfg);
     for bb in &cfg.blocks {
+        let mut replaced: FxHashSet<SymbolId> = (default_reaches.iter())
+            .filter(|(_, blocks)| !blocks.contains(&bb.id))
+            .map(|(&param, _)| param)
+            .collect();
         for instr in &bb.instrs {
             match &instr.kind {
                 IlInstrKind::Call(_) if cfg.nesting.runs.contains_key(&instr.id) => {}
@@ -978,7 +1067,7 @@ fn extract_cfg_facts(
                                     (None, false, None, None, None)
                                 };
                             (
-                                Some(names.name(name, *origin_ast)),
+                                Some(names.name(name, *origin_ast, &replaced)),
                                 false,
                                 rv_dotted,
                                 mname,
@@ -1076,6 +1165,7 @@ fn extract_cfg_facts(
                 }
                 IlInstrKind::Opaque { .. } => {}
             }
+            replaced.extend(replaced_variable(instr));
         }
     }
 
@@ -1341,6 +1431,8 @@ fn resolve_file_calls_with_resolver(
 ) {
     // A function comes before the ones inside it, which see its variables.
     let mut classes_in_file: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
+    // Those whose class is only what a parameter has by default.
+    let mut guessed_vars: FxHashSet<SymbolId> = FxHashSet::default();
     for f in &s.funcs {
         let Some(&caller_fid) = local_to_func.get(&(s.file_id, f.callable)) else {
             continue;
@@ -1354,8 +1446,6 @@ fn resolve_file_calls_with_resolver(
         let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = captured
             .filter_map(|&var| Some((var, classes_in_file.get(&var)?.clone())))
             .collect();
-        // Those whose class is only what a parameter has by default.
-        let mut guessed_vars: FxHashSet<SymbolId> = FxHashSet::default();
         for b in &f.local_bindings {
             match b {
                 LocalBindingFact::IsSelf { var } => {
@@ -1378,13 +1468,14 @@ fn resolve_file_calls_with_resolver(
                     callee_name,
                     is_super,
                 } => {
-                    if !*is_super
-                        && let Some(ResolvedEntity::Class(cid)) =
-                            resolver.resolve_callee(s.file_id, callee_name, &local_imports_map)
-                    {
-                        var_classes.entry(*var).or_default().insert(cid);
-                        if callee_name.start == NameStart::Default {
-                            guessed_vars.insert(*var);
+                    for meaning in callee_name.meanings().filter(|_| !*is_super) {
+                        if let Some(ResolvedEntity::Class(cid)) =
+                            resolver.resolve_callee(s.file_id, meaning, &local_imports_map)
+                        {
+                            var_classes.entry(*var).or_default().insert(cid);
+                            if callee_name.default.is_some() {
+                                guessed_vars.insert(*var);
+                            }
                         }
                     }
                 }
@@ -1431,19 +1522,9 @@ fn resolve_file_calls_with_resolver(
         ));
         for call in &f.calls {
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
-            let (mut resolution, receiver_binds_self) =
-                resolve_call_site(&call_ctx, call, resolver);
-            let mut names = call.callee_name.iter().chain(&call.receiver_dotted);
-            if let CallResolution::Resolved(targets) = &mut resolution
-                && !targets.is_empty()
-                && (names.any(|name| name.start == NameStart::Default)
-                    || (call.receiver_var).is_some_and(|var| guessed_vars.contains(&var)))
-            {
-                resolution = CallResolution::Guessed {
-                    targets: std::mem::take(targets),
-                    certain: false,
-                };
-            }
+            let is_guess = (call.receiver_var).is_some_and(|var| guessed_vars.contains(&var));
+            let (resolution, receiver_binds_self) =
+                resolve_call(&call_ctx, call, is_guess, resolver);
             out_sites.push((
                 site_key,
                 CallSiteMeta {
@@ -2005,9 +2086,51 @@ fn is_python_builtin(name: &str) -> bool {
     )
 }
 
+/// Finds what a call may run. If that rests on the default value of a parameter, or on the class
+/// of an object that does (`is_guess`), it may run something else as well.
+fn resolve_call(
+    ctx: &CallResolveCtx<'_>,
+    call: &PyCallHint,
+    is_guess: bool,
+    resolver: &mut PyResolver<'_>,
+) -> (CallResolution, bool) {
+    let names = [&call.callee_name, &call.receiver_dotted];
+    let [callees, created] = names.map(|name| match name {
+        Some(name) => name.meanings().map(Some).collect(),
+        None => vec![None],
+    });
+    let mut found = Vec::new();
+    for &callee in &callees {
+        for &created in &created {
+            found.push(resolve_call_site(ctx, call, callee, created, resolver));
+        }
+    }
+    let has_default = |name: &CalleeName| name.default.is_some();
+    if !is_guess && !names.into_iter().flatten().any(has_default) {
+        return found.swap_remove(0);
+    }
+    let has_targets = |found: &&(CallResolution, bool)| !found.0.targets().is_empty();
+    let binds_self = found.iter().find(has_targets).is_some_and(|found| found.1);
+    let targets: BTreeSet<FuncId> = (found.iter())
+        .filter(|found| found.1 == binds_self)
+        .flat_map(|(resolution, _)| resolution.targets().iter().copied())
+        .collect();
+    let resolution = if targets.is_empty() {
+        CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct)
+    } else {
+        CallResolution::Guessed {
+            targets: targets.into_iter().collect(),
+            certain: false,
+        }
+    };
+    (resolution, binds_self)
+}
+
 fn resolve_call_site(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
+    callee: Option<CalleeMeaning<'_>>,
+    created: Option<CalleeMeaning<'_>>,
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
     let file = ctx.file;
@@ -2033,7 +2156,7 @@ fn resolve_call_site(
         );
     }
 
-    let Some(callee) = &call.callee_name else {
+    let Some(callee) = callee else {
         resolver.incomplete.insert(IncompleteSiteKey::new(
             file,
             call.origin.range,
@@ -2065,11 +2188,11 @@ fn resolve_call_site(
     // 1. Direct call with no receiver (e.g., `helper(x)`, `alias_fn(x)`).
     if call.receiver_var.is_none()
         && !call.receiver_is_super
-        && call.receiver_dotted.is_none()
+        && created.is_none()
         && call.method_name.is_none()
     {
         if callee.start != NameStart::Default
-            && let Some(&nfid) = nested_map.and_then(|nested| nested.get(&callee.text))
+            && let Some(&nfid) = nested_map.and_then(|nested| nested.get(callee.text))
         {
             return (CallResolution::Resolved(vec![nfid]), false);
         }
@@ -2119,8 +2242,7 @@ fn resolve_call_site(
     }
 
     // 2. `super().method(...)` -> next class in C3 MRO after current class.
-    let receiver = call.receiver_dotted.as_ref();
-    if (call.receiver_is_super || receiver.is_some_and(|name| name.text == "super"))
+    if (call.receiver_is_super || created.is_some_and(|name| name.text == "super"))
         && let Some(mname) = call.method_name.as_deref()
         && let Some(cur_cid) = current_class
         && let Some(Some(mro)) = mro_memo.get(&cur_cid)
@@ -2154,7 +2276,7 @@ fn resolve_call_site(
     // Check `ClassName.method(...)` (direct class attribute call; does NOT bind `self`).
     if let Some((object, mname)) = callee.method()
         && let Some(ResolvedEntity::Class(cid)) =
-            resolver.resolve_callee(file, &object, local_imports)
+            resolver.resolve_callee(file, object, local_imports)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
             return (CallResolution::Resolved(vec![mfid]), false);
@@ -2172,7 +2294,7 @@ fn resolve_call_site(
     }
 
     // Check `MyClass().method(...)` (temporary constructor receiver).
-    if let (Some(created), Some(mname)) = (receiver, &call.method_name)
+    if let (Some(created), Some(mname)) = (created, &call.method_name)
         && let Some(ResolvedEntity::Class(cid)) =
             resolver.resolve_callee(file, created, local_imports)
     {
@@ -2450,7 +2572,7 @@ impl<'a> PyResolver<'a> {
     fn resolve_callee(
         &mut self,
         file: FileId,
-        callee: &CalleeName,
+        callee: CalleeMeaning<'_>,
         local_imports: &BTreeMap<String, ModuleBinding>,
     ) -> Option<ResolvedEntity> {
         self.resolve_dotted_in_file(file, callee.outside()?, Some(local_imports), 0)

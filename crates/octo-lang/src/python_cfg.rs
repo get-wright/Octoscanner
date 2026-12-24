@@ -2,6 +2,7 @@
 //! (Public IR Seam #2 per ADR 0004).
 
 use crate::chain::{names_in, unfollowed_index};
+use crate::python_index::import_statement;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
@@ -1036,7 +1037,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.define_inner(id);
             }
             AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Decorated => {}
-            AstNodeKind::Import => self.may_raise(),
+            AstNodeKind::Import => {
+                self.may_raise();
+                self.replace_imported(id);
+            }
             AstNodeKind::Assign => {
                 let (targets, Some(value)) = assignment_parts(self.ast, id) else {
                     return;
@@ -1536,6 +1540,31 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             target_wrap
         };
         Some((akids[0], target))
+    }
+
+    /// Gives the variables that an import binds as well a value that is not followed.
+    fn replace_imported(&mut self, import: AstNodeId) {
+        let origin = self.ast.origin_span(import);
+        for name in import_statement(self.ast, import) {
+            let variables = &self.resolver.frames[self.scope.0 as usize].locals;
+            let Some(&symbol) = name.bound_name().and_then(|name| variables.get(name)) else {
+                continue;
+            };
+            let base = if self.scope == self.resolver.module_scope {
+                VarBase::Global(symbol)
+            } else {
+                VarBase::Local(symbol)
+            };
+            let dst = Lval {
+                base,
+                offsets: Vec::new(),
+                origin_ast: None,
+                origin,
+            };
+            let src = Rval::new(None, origin, RvalKind::Literal);
+            let kind = IlInstrKind::Assign { dst, src };
+            self.push_instr(Some(import), origin, true, false, kind);
+        }
     }
 
     fn assign_target(

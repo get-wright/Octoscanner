@@ -801,3 +801,90 @@ def f(t):
     sink(keep(src())) #~ report
     sink(keep("ok"))
 f(Same())
+
+=== object-of-default-class-in-inner-function
+class Default:
+    def convert(self, x):
+        return "ok"
+class Override:
+    def convert(self, x):
+        return x
+def run(factory=Default):
+    obj = factory()
+    def inner():
+        sink(obj.convert(src())) #~ report
+    inner()
+def main():
+    run()
+    run(Override)
+
+=== default-value-until-it-is-replaced
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def before(x, call=show):
+    call(x)
+    call = quiet
+def main():
+    before(src())
+    quiet("ok")
+
+=== default-value-after-it-is-replaced
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def after(x, call=show):
+    call("ok")
+    call = quiet
+    call(x)
+def both(x, flag, call=show):
+    if flag:
+        call = quiet
+    else:
+        call = quiet
+    call(x)
+def main():
+    after(src())
+    both(src(), True)
+    both(src(), False)
+
+=== default-value-replaced-on-one-path
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, flag, call=show):
+    if flag:
+        call = quiet
+    call(x)
+def main():
+    run(src(), False)
+    run(src(), True)
+
+=== default-value-replaced-at-end-of-loop
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    for _ in range(2):
+        call(x)
+        call = quiet
+def main():
+    run(src())
+
+=== default-value-called-by-inner-function
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    def inner():
+        call(x)
+    inner()
+    call = quiet
+    inner()
+def main():
+    run(src())

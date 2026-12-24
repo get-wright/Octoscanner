@@ -670,3 +670,42 @@ def main():
 --- m.py
 def show(x):
     sink(x) #~ clean, gap no-issue: a default value is looked up inside the function
+
+=== import-replaces-default-value
+--- a.py
+def show(x):
+    sink(x)
+def run(x, call=show):
+    from m import emit as call
+    call(x)
+def main():
+    run(src())
+    show("ok")
+--- m.py
+def emit(x):
+    sink(x) #~ report
+
+=== import-replaces-default-value-on-one-path
+--- a.py
+def show(x):
+    sink(x) #~ report
+def run(x, flag, call=show):
+    if flag:
+        from m import emit as call
+    call(x)
+def main():
+    run(src(), True)
+    run(src(), False)
+--- m.py
+def emit(x):
+    sink(x) #~ report
+
+=== import-replaces-variable
+--- a.py
+def main():
+    text = src()
+    sink(text) #~ report
+    from m import text
+    sink(text)
+--- m.py
+text = "ok"
