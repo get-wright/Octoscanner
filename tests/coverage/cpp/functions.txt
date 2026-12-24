@@ -596,8 +596,11 @@ int main() {
 
 === argument-behind-pointer-to-pointer
 void show(char *s) { sink(s); } //~ report
+void show(const char *s, int) { sink(s); }
 int main() {
     char *s = src();
     char **p = &s;
     show(*p);
+    int n = nsrc(), *q = &n;
+    show("x", *q);
 }

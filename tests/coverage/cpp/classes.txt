@@ -876,11 +876,14 @@ struct I {
 struct J {
     void run(const std::string &s) { sink(s); }
 };
+struct K {
+    void run(const std::string &s) { sink(s); } //~ report
+};
 int main() {
     std::vector<I> a(2);
     std::vector<J> b(2);
     I c[2];
-    std::vector<I *> d = {&c[0]};
+    std::vector<K *> d = {new K};
     for (auto &x : a) x.set(src());
     sink(a[0].v); //~ report
     for (const I &x : a) const_cast<I &>(x).run("x");
@@ -899,4 +902,35 @@ int main() {
     std::string s = src();
     W<int> w(s);
     w.run();
+}
+
+=== receiver-from-structured-binding
+#include <vector>
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap no-issue: the type of a structured binding
+};
+struct P {
+    I a;
+    int b;
+    void run(const std::string &s) { sink(s); }
+};
+int main() {
+    P().run("x");
+    std::vector<P> v(1);
+    for (auto &[a, b] : v) a.run(src());
+}
+
+=== receiver-range-for-type-named-like-auto
+#include <vector>
+struct automaton {
+    void run(const std::string &s) { sink(s); } //~ report
+};
+struct other {
+    void run(const std::string &s) { sink(s); }
+};
+int main() {
+    automaton a[1];
+    for (automaton &x : a) x.run(src());
+    std::vector<other> o(1);
+    for (auto &x : o) x.run("x");
 }

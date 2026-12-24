@@ -367,3 +367,107 @@ int main() {
     v++;
     sink(v); //~ report
 }
+
+=== written-through-address-of-something-else
+struct H {
+    char tag;
+    char name[63];
+};
+int main() {
+    struct H h = {0}, k = {0}, empty = {0};
+    strcpy(h.name, src());
+    char *p = (char *)&h;
+    *p = 1;
+    *p++ = 1;
+    sink(h.name); //~ report
+    strcpy(k.name, src());
+    struct H *q = &k;
+    *q = empty;
+    sink(k.name);
+    int n = nsrc();
+    p = (char *)&n;
+    *(p + 3) = 0;
+    sink(n); //~ report
+}
+
+=== pointer-replaced-through-its-address
+int main() {
+    int n = nsrc(), *p = &n;
+    *(void **)&p = calloc(4, 1);
+    sink(n); //~ report
+    sink(*p);
+    char *s = src();
+    *&s = "x";
+    sink(s);
+}
+
+=== value-of-character-write
+int main() {
+    char t[64] = "-";
+    strcpy(t + 1, src());
+    char c = (*t = 'x');
+    sink(c);
+    sink(t); //~ report
+    int n, *p = &n, m = (*p = nsrc());
+    sink(m); //~ report
+    int numbers[1] = {nsrc()};
+    int k = (*numbers |= 0);
+    sink(k); //~ report
+}
+
+=== index-before-pointer
+struct B { char *cur; };
+int main() {
+    char m[64] = {0}, *s = src();
+    struct B b = {m};
+    int i = 0;
+    for (; i < 6; i++) *(i + b.cur) = s[i];
+    sink(i);
+    sink(b.cur); //~ report
+}
+
+=== character-type-with-other-name
+typedef unsigned char byte;
+int main() {
+    byte *b = calloc(64, 1);
+    strcpy((char *)b + 1, src());
+    *b = 'x';
+    sink((char *)b); //~ report
+    b = (byte *)"x";
+    sink((char *)b);
+}
+
+=== character-behind-two-pointers
+static void change(char **p) {
+    *p = calloc(64, 1);
+    strcpy(*p + 1, src());
+    **p = 'x';
+    sink(*p); //~ report
+    *p = "x";
+    sink(*p);
+}
+int main() {
+    char *s;
+    change(&s);
+}
+
+=== first-element-of-allocated-array
+int main() {
+    int *a = calloc(4, sizeof *a);
+    a[2] = nsrc();
+    *a = 0;
+    sink(a[2]); //~ report, gap no-issue: `*p = v` for a pointer to numbers that is an array
+}
+
+=== character-written-to-number-of-named-type
+typedef int number;
+int main() {
+    number n = nsrc(), *p = malloc(sizeof *p);
+    *p = n;
+    sink(*p); //~ report
+    *p = 1;
+    sink(*p);
+    *p = n;
+    *p = 'x';
+    sink(*p); //~ clean, gap no-issue: `*p = 'x'` for a type that is not known to be a number
+}

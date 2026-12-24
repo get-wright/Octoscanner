@@ -6,8 +6,11 @@
 //! array subscripts, casts, address-of/dereference (`&x`, `*p`), and local
 //! direct/struct-field function-pointer bindings.
 
+use crate::c_family::{
+    Pointees, is_cast_to_characters, is_unary, joined, partly_written, without_casts,
+};
 use crate::c_lower::type_property_inputs;
-use crate::chain::{Pointees, joined, not_followed, partly_written, scope_items, written_through};
+use crate::chain::{not_followed, written_through};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
@@ -23,7 +26,7 @@ use std::collections::BTreeMap;
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     let mut resolver = CSymbolResolver::new(ast);
     let mod_scope = resolver.push_scope(None, true, None);
-    let root_children = scope_items(ast, ast.root);
+    let root_children = ast.child_ids(ast.root).to_vec();
 
     // Collect top-level global variable declarations (and file-scope function-pointer initializers).
     let mut global_fn_ptrs: FxHashMap<FnPtrKey, Vec<String>> = FxHashMap::default();
@@ -452,6 +455,14 @@ struct LoopTargets {
     break_bb: BasicBlockId,
 }
 
+/// What `p` stands for after `p = &x`.
+#[derive(Clone)]
+struct Alias {
+    place: Lval,
+    /// Whether it was `p = (char *)&x`, so that `*p` is only a part of `x`.
+    is_cast: bool,
+}
+
 struct CCfgBuilder<'a, 'r> {
     ast: &'a NormalizedAst,
     file_id: FileId,
@@ -477,7 +488,7 @@ struct CCfgBuilder<'a, 'r> {
     /// Declared file-scope global variables (including unbound global function-pointer vars).
     global_vars: &'r FxHashSet<String>,
     /// Local address-of aliases (`p = &x`).
-    addr_of: FxHashMap<VarBase, Lval>,
+    addr_of: FxHashMap<VarBase, Alias>,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
     written_through: std::collections::BTreeSet<SymbolId>,
 }
@@ -718,41 +729,21 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             AstNodeKind::Assign => {
                 let _ = self.lower_assign_expr(id, false);
             }
-            AstNodeKind::AugAssign => {
-                let kids = self.ast.child_ids(id).to_vec();
-                if kids.len() == 2 {
-                    let rhs = self.lower_expr(kids[1]);
-                    if let Some((dst, _)) = self.lower_target(kids[0], kids[1]) {
-                        self.written_through
-                            .extend(written_through(self.ast, kids[0], &dst));
-                        let combined = joined(self.ast, id, &dst, rhs);
-                        self.push_instr(
-                            Some(id),
-                            origin,
-                            true,
-                            false,
-                            IlInstrKind::Assign { dst, src: combined },
-                        );
-                    }
-                } else if kids.len() == 1
-                    && let Some(dst) = self.lower_lval(kids[0])
-                {
-                    let cur = Rval::new(Some(kids[0]), dst.origin, RvalKind::Var(dst.clone()));
-                    let one = Rval::new(None, origin, RvalKind::Literal);
-                    let combined = Rval::new(
-                        Some(id),
-                        origin,
-                        RvalKind::Binary(Box::new(cur), Box::new(one)),
-                    );
-                    self.push_instr(
-                        Some(id),
-                        origin,
-                        false,
-                        false,
-                        IlInstrKind::Assign { dst, src: combined },
-                    );
+            AstNodeKind::AugAssign => match *self.ast.child_ids(id) {
+                [_, _] => {
+                    let _ = self.lower_assign_expr(id, false);
                 }
-            }
+                // `x++`
+                [place] => {
+                    if let Some(dst) = self.lower_lval(place) {
+                        let one = Rval::new(None, origin, RvalKind::Literal);
+                        let src = joined(self.ast, id, &dst, one);
+                        let step = IlInstrKind::Assign { dst, src };
+                        self.push_instr(Some(id), origin, false, false, step);
+                    }
+                }
+                _ => {}
+            },
             AstNodeKind::ExprStmt => {
                 let kids = self.ast.child_ids(id).to_vec();
                 for k in kids {
@@ -889,30 +880,32 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
         let origin = self.node_origin(id);
         let rhs_node = kids[1];
-        let mut rhs_val = self.lower_expr(rhs_node);
-        if let Some((dst, is_part)) = self.lower_target(kids[0], rhs_node) {
-            self.written_through
-                .extend(written_through(self.ast, kids[0], &dst));
+        let rhs_val = self.lower_expr(rhs_node);
+        let Some((dst, is_part)) = self.lower_target(kids[0], rhs_node) else {
+            let lost = not_followed(rhs_val.clone());
+            self.push_instr(None, origin, false, true, lost);
+            return Some(rhs_val);
+        };
+        self.written_through
+            .extend(written_through(self.ast, kids[0], &dst));
+        let is_plain = self.ast.node(id).kind == AstNodeKind::Assign;
+        if is_plain {
             self.track_assignment_side_effects(&dst, rhs_node);
-            if is_part {
-                rhs_val = joined(self.ast, id, &dst, rhs_val);
-            }
-            let dst_ret = if need_val { Some(dst.clone()) } else { None };
-            self.push_instr(
-                Some(id),
-                origin,
-                true,
-                false,
-                IlInstrKind::Assign {
-                    dst,
-                    src: rhs_val.clone(),
-                },
-            );
-            return dst_ret.map(|d| Rval::new(Some(id), origin, RvalKind::Var(d)));
         }
-        let lost = not_followed(rhs_val.clone());
-        self.push_instr(None, origin, false, true, lost);
-        Some(rhs_val)
+        let src = if is_part || !is_plain {
+            joined(self.ast, id, &dst, rhs_val.clone())
+        } else {
+            rhs_val.clone()
+        };
+        // The value of `*p = v` is `v`, which is only a part of what is now in `dst`.
+        let val = match need_val {
+            true if is_part && is_plain => Some(rhs_val),
+            true => Some(Rval::new(Some(id), origin, RvalKind::Var(dst.clone()))),
+            false => None,
+        };
+        let write = IlInstrKind::Assign { dst, src };
+        self.push_instr(Some(id), origin, true, false, write);
+        val
     }
 
     /// The place that an assignment of `value` to `target` writes to, and whether what was there
@@ -926,18 +919,28 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let Some(pointer) = partly_written(ast, target, value, pointee_of) else {
             return Some((self.lower_lval(target)?, false));
         };
-        let pointer = self.lower_lval(pointer)?;
-        let base = pointer.base;
-        let place = self.pointed_to(pointer);
-        let is_part = place.base == base;
-        Some((place, is_part))
+        // With `char c, *p = &c;`, `*p = v` replaces all of `c`.
+        let is_all = ast.node(pointer).parent == Some(target)
+            && self.alias_of(pointer).is_some_and(|alias| !alias.is_cast);
+        Some((self.pointed_to(pointer)?, !is_all))
     }
 
-    /// What `*pointer` is: `x` if `pointer` was bound to it by `p = &x`.
-    fn pointed_to(&self, pointer: Lval) -> Lval {
-        match self.addr_of.get(&pointer.base) {
-            Some(target) if pointer.offsets.is_empty() => target.clone(),
-            _ => pointer,
+    /// What the variable `pointer` was bound to by `p = &x`.
+    fn alias_of(&mut self, pointer: AstNodeId) -> Option<Alias> {
+        let pointer = without_casts(self.ast, pointer);
+        let place = self.lower_lval(pointer)?;
+        let is_variable = place.offsets.is_empty() && !is_unary(self.ast, pointer, "&");
+        self.addr_of
+            .get(&place.base)
+            .filter(|_| is_variable)
+            .cloned()
+    }
+
+    /// The place `*pointer`: `x` for `&x` and for a variable that was bound to it by `p = &x`.
+    fn pointed_to(&mut self, pointer: AstNodeId) -> Option<Lval> {
+        match self.alias_of(pointer) {
+            Some(alias) => Some(alias.place),
+            None => self.lower_lval(pointer),
         }
     }
 
@@ -980,7 +983,11 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     if let Some(target_lval) = self.lower_lval(inner)
                         && dst.offsets.is_empty()
                     {
-                        self.addr_of.insert(dst.base, target_lval);
+                        let alias = Alias {
+                            place: target_lval,
+                            is_cast: false,
+                        };
+                        self.addr_of.insert(dst.base, alias);
                     }
                     if self.ast.node(inner).kind == AstNodeKind::Identifier {
                         let name = self.ast.node_text(inner).to_string();
@@ -997,6 +1004,11 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 // `(fn_t)sink` or `(void (*)(char *))sink`
                 if let Some(&val) = self.ast.child_ids(rhs_node).last() {
                     self.track_assignment_side_effects(dst, val);
+                    if is_cast_to_characters(self.ast, rhs_node)
+                        && let Some(alias) = self.addr_of.get_mut(&dst.base)
+                    {
+                        alias.is_cast = true;
+                    }
                 }
             }
             _ => {
@@ -1316,14 +1328,10 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 Some(base_lval)
             }
             AstNodeKind::UnaryOp if self.ast.op_text(id) == "*" => {
-                let &inner = self.ast.child_ids(id).first()?;
-                let pointer = self.lower_lval(inner)?;
-                // `*&p` is `p` itself.
-                if self.ast.op_text(inner) == "&" {
-                    return Some(pointer);
-                }
-                Some(self.pointed_to(pointer))
+                let &pointer = self.ast.child_ids(id).first()?;
+                self.pointed_to(pointer)
             }
+            // `(&s)->f` is `s.f`.
             AstNodeKind::UnaryOp if self.ast.op_text(id) == "&" => {
                 let &inner = self.ast.child_ids(id).first()?;
                 self.lower_lval(inner)
@@ -1438,36 +1446,13 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 }
                 Rval::new(Some(id), origin, RvalKind::Literal)
             }
-            AstNodeKind::Assign => self
+            // `x++` leaves the taint of `x` as it is.
+            AstNodeKind::AugAssign if let &[place] = self.ast.child_ids(id) => {
+                self.lower_expr(place)
+            }
+            AstNodeKind::Assign | AstNodeKind::AugAssign => self
                 .lower_assign_expr(id, true)
                 .unwrap_or_else(|| Rval::new(Some(id), origin, RvalKind::Literal)),
-            AstNodeKind::AugAssign => {
-                let kids = self.ast.child_ids(id).to_vec();
-                if kids.len() == 2 {
-                    let rhs = self.lower_expr(kids[1]);
-                    if let Some((dst, _)) = self.lower_target(kids[0], kids[1]) {
-                        self.written_through
-                            .extend(written_through(self.ast, kids[0], &dst));
-                        let combined = joined(self.ast, id, &dst, rhs);
-                        self.push_instr(
-                            Some(id),
-                            origin,
-                            false,
-                            false,
-                            IlInstrKind::Assign {
-                                dst: dst.clone(),
-                                src: combined,
-                            },
-                        );
-                        return Rval::new(Some(id), origin, RvalKind::Var(dst));
-                    }
-                    return rhs;
-                }
-                if let Some(&arg) = kids.first() {
-                    return self.lower_expr(arg);
-                }
-                Rval::new(Some(id), origin, RvalKind::Literal)
-            }
             AstNodeKind::Call => self.lower_call(id),
             AstNodeKind::Container => {
                 let kids = self.ast.child_ids(id).to_vec();

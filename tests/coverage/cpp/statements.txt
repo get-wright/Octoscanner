@@ -425,3 +425,50 @@ int main() {
     for (char *s : v) sink(s); //~ report
     sink(s);
 }
+
+=== pointer-replaced-through-its-address
+int main() {
+    int n = nsrc(), *p = &n;
+    *&p = new int(1);
+    sink(n); //~ report
+    sink(*p);
+    char *s = src();
+    *&s = (char *)"x";
+    sink(s);
+    *&n = 'x';
+    sink(n);
+}
+
+=== value-of-character-write
+int main() {
+    char t[64] = "-";
+    strcpy(t + 1, src());
+    char c = (*t = 'x');
+    sink(c);
+    sink(t); //~ report
+    int n, *p = &n, m = (*p = nsrc());
+    sink(m); //~ report
+    int numbers[1] = {nsrc()};
+    int k = (*numbers |= 0);
+    sink(k); //~ report
+}
+
+=== character-type-with-other-name
+typedef unsigned char byte_t;
+int main() {
+    byte_t *b = (byte_t *)calloc(64, 1);
+    strcpy((char *)b + 1, src());
+    *b = 'x';
+    sink((char *)b); //~ report
+    b = (byte_t *)strdup("x");
+    sink((char *)b);
+}
+
+=== pointer-of-deduced-type-cut
+int main() {
+    char b[64] = "k=";
+    strcpy(b + 2, src());
+    auto p = strchr(b, '=');
+    *p = 0;
+    sink(p + 1); //~ report, gap no-issue: `*p = 0` when the type of `p` is deduced
+}

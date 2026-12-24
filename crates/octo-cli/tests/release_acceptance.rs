@@ -861,6 +861,13 @@ rules:
     dir.write("run_c.c", run);
     let in_block = format!("extern \"C\" {{\n{run}}}\n");
     dir.write("run_cc.cc", &in_block);
+    let row = |body: &str| format!("struct Row {{ void run(char *s) {{ {body}; }} }};\n");
+    dir.write("row.h", &row("(void)s"));
+    dir.write(
+        "loop.cc",
+        "#include \"row.h\"\nvoid go(void) {\n  Row rows[2];\n  \
+         for (auto &r : rows) r.run(getenv(\"B\"));\n}\n",
+    );
 
     let disk = DiskSource::new(dir.path());
     let mut engine = WorkspaceEngine::initialize(EngineConfig::default(), &sources, &disk).unwrap();
@@ -881,6 +888,8 @@ rules:
         ("one character", "cmd.h", header("*s++ = 0;"), 2),
         ("callee is clean", "run_cc.cc", clean, 1),
         ("callee is back", "run_cc.cc", in_block.clone(), 2),
+        ("method of a loop variable", "row.h", row("system(s)"), 3),
+        ("method is clean", "row.h", row("s = 0"), 2),
     ] {
         dir.write(file, &content);
         let result = engine.apply_events(&[WatchEvent::Modified(file.to_string())], &disk);

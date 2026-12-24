@@ -12,10 +12,10 @@
 //! - Templates (one generic callable summary per template definition)
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
+use crate::c_family::{Pointees, joined, partly_written, scope_items};
 use crate::c_lower::type_property_inputs;
 use crate::chain::{
-    Pointees, declared_name, joined, names_in, not_followed, partly_written, scope_items, subtree,
-    unfollowed_index, written_through,
+    declared_name, names_in, not_followed, subtree, unfollowed_index, written_through,
 };
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
@@ -1535,15 +1535,17 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     /// Whether a copy of a `ty` is another object. A copy of a pointer is not. `None` if the type
     /// is not known.
     fn is_value_type(&self, ty: &str) -> Option<bool> {
-        let using = [self.base_using_ns, &self.local_using_ns].concat();
         if ty.ends_with('*') {
             return Some(false);
         }
-        let is_known = |ty| {
-            self.known_types
-                .is_known_class_in_scope(ty, self.ns_stack, &using)
-        };
-        (is_scalar_type(ty) || is_known(ty)).then_some(true)
+        (is_scalar_type(ty) || self.is_class_in_scope(ty)).then_some(true)
+    }
+
+    /// Whether `ty`, or what it points to, is a class of the project.
+    fn is_class_in_scope(&self, ty: &str) -> bool {
+        let using = [self.base_using_ns, &self.local_using_ns].concat();
+        self.known_types
+            .is_known_class_in_scope(ty, self.ns_stack, &using)
     }
 
     fn copy_capture(
@@ -2275,8 +2277,16 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 }
                 let element_type = normalize_cpp_type(self.ast.node_text(type_id));
                 let element_type = full_decl_type(&element_type, self.ast, decl_id);
+                let names = declared_idents(self.ast, decl_id);
+                let receiver_type = match strip_ptr(&element_type) {
+                    // The names of `auto &[a, b]` have other types.
+                    _ if names.len() != 1 => None,
+                    "auto" => self.element_type_of(right_id),
+                    _ => Some(element_type.clone()),
+                };
+                let receiver_type = receiver_type.filter(|ty| self.is_class_in_scope(ty));
                 let mut written = Vec::new();
-                for ident in declared_idents(self.ast, decl_id) {
+                for ident in names {
                     let sym = self.resolver.define_local(self.cur_scope, ident);
                     let elem_lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
                     let name = self.ast.node_text(ident);
@@ -2290,12 +2300,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     } else if self.is_value_type(&element_type) != Some(true) {
                         self.parted.insert(sym, elem_lv.origin.range);
                     }
-                    let ty = if element_type.starts_with("auto") {
-                        self.element_type_of(right_id)
-                    } else {
-                        Some(element_type.clone())
-                    };
-                    self.resolver.element_types.extend(ty.map(|ty| (sym, ty)));
+                    if let Some(ty) = &receiver_type {
+                        self.resolver.element_types.insert(sym, ty.clone());
+                    }
                     self.push_instr(
                         Some(loop_id),
                         self.ast.origin_span(loop_id),
@@ -2591,7 +2598,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 None => Rval::new(Some(id), origin, RvalKind::Literal),
             };
         }
-        let mut rhs_rv = self.lower_expr(kids[1]);
+        let rhs_rv = self.lower_expr(kids[1]);
         if let (AstNodeKind::Subscript, &[_, index, ..]) =
             (self.ast.node(kids[0]).kind, self.ast.child_ids(kids[0]))
         {
@@ -2603,24 +2610,25 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             self.resolver.pointees.of(&pointer)
         };
         let part = partly_written(ast, kids[0], kids[1], pointee_of);
-        if let Some(dst_lv) = self.lower_lval(part.unwrap_or(kids[0])) {
-            if self.ast.node(id).kind == AstNodeKind::AugAssign || part.is_some() {
-                rhs_rv = joined(ast, id, &dst_lv, rhs_rv);
-            }
-            self.written_through
-                .extend(written_through(self.ast, kids[0], &dst_lv));
-            self.push_instr(
-                Some(id),
-                origin,
-                IlInstrKind::Assign {
-                    dst: dst_lv.clone(),
-                    src: rhs_rv.clone(),
-                },
-            );
-            return Rval::new(Some(id), origin, RvalKind::Var(dst_lv));
-        }
-        self.push_instr_flags(None, origin, false, true, not_followed(rhs_rv.clone()));
-        rhs_rv
+        let Some(dst) = self.lower_lval(part.unwrap_or(kids[0])) else {
+            self.push_instr_flags(None, origin, false, true, not_followed(rhs_rv.clone()));
+            return rhs_rv;
+        };
+        self.written_through
+            .extend(written_through(ast, kids[0], &dst));
+        let is_plain = ast.node(id).kind == AstNodeKind::Assign;
+        let src = if part.is_some() || !is_plain {
+            joined(ast, id, &dst, rhs_rv.clone())
+        } else {
+            rhs_rv.clone()
+        };
+        // The value of `*p = v` is `v`, which is only a part of what is now in `dst`.
+        let val = match part {
+            Some(_) if is_plain => rhs_rv,
+            _ => Rval::new(Some(id), origin, RvalKind::Var(dst.clone())),
+        };
+        self.push_instr(Some(id), origin, IlInstrKind::Assign { dst, src });
+        val
     }
 
     fn is_lambda(&self) -> bool {
