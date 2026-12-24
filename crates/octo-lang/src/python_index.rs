@@ -7,7 +7,7 @@
 
 use crate::LoweredFile;
 use crate::names::{ImportFacts, Meanings};
-use crate::nesting::{InnerCall, enclosing_functions, inner_call_sites, inner_calls};
+use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_defaults};
 use crate::python_modules::{PythonModules, PythonRoot, RootKind};
 use crate::python_names::{PythonExports, string_list};
@@ -173,7 +173,7 @@ impl FileIndexSummary {
 
     /// Returns `true` when two summaries of the same file have identical exported interface
     /// and callable/class table structure ignoring source byte offsets, call-site `IlNodeId`s,
-    /// in-body calls, local bindings, local imports, and incomplete spans.
+    /// in-body calls, local bindings, and incomplete spans.
     ///
     /// When `true` on a modified file, other files' imports and call resolutions are unaffected
     /// (ADR 0005 Early Cutoff #1), so [`PythonIndexState::patch_file_in_model`] can patch only
@@ -237,10 +237,6 @@ pub struct PyFuncSummary {
     pub is_decorated: bool,
     pub is_module: bool,
     pub origin: OriginSpan,
-    /// The imports inside this function body.
-    pub local_imports: Vec<PyImport>,
-    /// What the functions around it import.
-    pub outer_imports: Vec<PyImport>,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
     pub nested_funcs: BTreeMap<String, CallableId>,
     /// Simple local class-constructor bindings and variable copies inside this CFG.
@@ -361,8 +357,6 @@ pub fn extract_file_index_summary(
             is_decorated: false,
             is_module: true,
             origin: mod_cfg.origin,
-            local_imports: Vec::new(),
-            outer_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
@@ -404,8 +398,6 @@ pub fn extract_file_index_summary(
                 is_decorated: false,
                 is_module: false,
                 origin: cfg.origin,
-                local_imports: Vec::new(),
-                outer_imports: Vec::new(),
                 nested_funcs: BTreeMap::new(),
                 local_bindings,
                 calls,
@@ -416,25 +408,7 @@ pub fn extract_file_index_summary(
     }
 
     summary.funcs.sort_unstable_by_key(|f| f.callable);
-    link_local_imports(&mut summary.funcs, &cfgs.symbols);
     summary
-}
-
-/// Lets inner functions see what the functions around them import.
-fn link_local_imports(funcs: &mut [PyFuncSummary], symbols: &FileSymbols) {
-    let importing = (funcs.iter()).filter(|f| !f.is_module && !f.local_imports.is_empty());
-    let imports: BTreeMap<CallableId, Vec<PyImport>> = importing
-        .map(|f| (f.callable, f.local_imports.clone()))
-        .collect();
-    if imports.is_empty() {
-        return;
-    }
-    let around = enclosing_functions(symbols);
-    for func in funcs {
-        let around = around.get(&func.callable).into_iter().flatten();
-        let outer = around.filter_map(|outer| imports.get(outer)).flatten();
-        func.outer_imports = outer.cloned().collect();
-    }
 }
 
 fn captured_symbols(cfg: &FunctionCfg) -> Vec<SymbolId> {
@@ -466,12 +440,6 @@ impl<'a> SummaryExtractor<'a> {
         for &id in stmts {
             let node = self.ast.node(id);
             match node.kind {
-                AstNodeKind::Import => {
-                    let parsed = import_statement(self.ast, id);
-                    if let Some(fidx) = enclosing_func_idx {
-                        self.summary.funcs[fidx].local_imports.extend(parsed);
-                    }
-                }
                 AstNodeKind::Assign => {
                     if is_module_level {
                         self.handle_module_assign(id);
@@ -702,8 +670,6 @@ impl<'a> SummaryExtractor<'a> {
             is_decorated,
             is_module: false,
             origin: self.ast.origin_span(fn_id),
-            local_imports: Vec::new(),
-            outer_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
