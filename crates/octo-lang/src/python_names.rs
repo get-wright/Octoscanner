@@ -546,24 +546,48 @@ impl<'a> Resolver<'a> {
     fn outer_bindings(&self, id: AstNodeId, jump: JumpKind, out: &mut Vec<Binding<'a>>) {
         let ast = self.ast;
         let children = ast.child_ids(id);
-        if matches!(
-            ast.node(id).kind,
-            AstNodeKind::FunctionDef | AstNodeKind::ClassDef
-        ) && let Some(&body) = children.last()
+        let mut inner = Vec::new();
+        for &child in children {
+            self.outer_bindings(child, jump, &mut inner);
+        }
+        let kind = ast.node(id).kind;
+        if matches!(kind, AstNodeKind::FunctionDef | AstNodeKind::ClassDef)
+            && let Some((&body, signature)) = children.split_last()
         {
             let declared = self.declared(body, jump);
-            if !declared.is_empty() {
+            let is_declared =
+                |binding: &Binding| binding.name().is_some_and(|name| declared.contains(name));
+            let is_owner = jump == JumpKind::Nonlocal && kind == AstNodeKind::FunctionDef;
+            if !declared.is_empty() || (is_owner && !inner.is_empty()) {
                 let mut own = Vec::new();
                 self.bindings(body, &mut own);
-                out.extend(
-                    own.into_iter().filter(|binding| {
-                        binding.name().is_some_and(|name| declared.contains(name))
-                    }),
-                );
+                if is_owner {
+                    // The nearest function that has the name is the one that is meant.
+                    let mut names = own.clone();
+                    signature
+                        .iter()
+                        .for_each(|&part| self.parameter_names(part, &mut names));
+                    names.retain(|name| !is_declared(name));
+                    inner.retain(|binding| names.iter().all(|name| name.name() != binding.name()));
+                }
+                out.extend(own.into_iter().filter(is_declared));
             }
         }
-        for &child in children {
-            self.outer_bindings(child, jump, out);
+        out.append(&mut inner);
+    }
+
+    /// The names of a parameter list; none for another part of a signature.
+    fn parameter_names(&self, list: AstNodeId, out: &mut Vec<Binding<'a>>) {
+        let ast = self.ast;
+        if ast.node(list).kind != AstNodeKind::Parameters {
+            return;
+        }
+        for &parameter in ast.child_ids(list) {
+            let name = match ast.node(parameter).kind {
+                AstNodeKind::Parameter => ast.child_ids(parameter).first().copied(),
+                _ => Some(parameter),
+            };
+            self.targets(name, out);
         }
     }
 

@@ -2467,6 +2467,45 @@ fn a_global_name_stays_global_in_inner_functions() {
     assert_lines("python", taint("src()", "sink(...)", None), variable, &[]);
 }
 
+/// `nonlocal` means the nearest function that has the name, for a class as for a function.
+#[test]
+fn a_nonlocal_import_stays_in_the_function_that_has_the_name() {
+    for (inner, lines) in [
+        (
+            "    def middle():\n        def f(): pass\n        class K:\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[8][..],
+        ),
+        (
+            "    def middle():\n        def f(): pass\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[8],
+        ),
+        (
+            "    def middle(f):\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[7],
+        ),
+        (
+            "    def middle(f=None, *f2):\n        def k():\n            nonlocal f2\n            from a import f as f2\n        f2(1)\n",
+            &[7],
+        ),
+        // On its way out it passes what does not have the name, or says it is further out.
+        (
+            "    def middle():\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[7, 9],
+        ),
+        (
+            "    def middle():\n        nonlocal f\n        def k():\n            nonlocal f\n            from a import f\n        f(1)\n",
+            &[8, 10],
+        ),
+        (
+            "    class K:\n        f = 1\n        def k():\n            nonlocal f\n            from a import f\n",
+            &[9],
+        ),
+    ] {
+        let source = format!("def outer():\n    from b import f\n{inner}    go()\n    f(1)\n");
+        assert_python("a.f(...)", &source, lines);
+    }
+}
+
 /// Sources, sinks and sanitizers inside a function literal, whose names are imported outside it.
 #[test]
 fn names_are_followed_into_function_literals() {
