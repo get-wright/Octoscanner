@@ -24,29 +24,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub(crate) fn resolve(ast: &NormalizedAst, limits: &ParseLimits<'_>) -> Option<ImportedNames> {
     let mut resolver = Resolver {
         ast,
-        spaces: vec![Scope::default()],
+        scopes: vec![Scope::default()],
+        around: vec![0],
         by_path: FxHashMap::default(),
         members: FxHashMap::default(),
-        scopes: Vec::new(),
         names: ImportedNamesBuilder::default(),
     };
-    let names_others = ast.nodes.iter().any(|node| {
-        let text = ast.slice(node.span);
-        match node.kind {
-            AstNodeKind::Import => text.starts_with("using"),
-            AstNodeKind::Container => is_namespace(text),
-            _ => false,
+    resolver.by_path.insert(String::new(), 0);
+    for &id in ast.child_ids(ast.root) {
+        if limits.interrupted() {
+            return None;
         }
-    });
-    if names_others {
-        resolver.by_path.insert(String::new(), 0);
-        resolver.scopes.push(Place::Space(0));
-        for &id in ast.child_ids(ast.root) {
-            if limits.interrupted() {
-                return None;
-            }
-            resolver.walk(id);
-        }
+        resolver.walk(id);
     }
     Some(resolver.names.finish())
 }
@@ -57,9 +46,10 @@ fn is_namespace(text: &str) -> bool {
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
+/// A namespace, a class, a function or a block.
 #[derive(Default)]
 struct Scope<'a> {
-    /// The namespace, with dots; empty for the global one.
+    /// The full name of a namespace, with dots; empty for anything else.
     path: String,
     declared: FxHashSet<&'a str>,
     /// Names that stand for another: by `using a::b` and `namespace x = a::b`.
@@ -68,21 +58,16 @@ struct Scope<'a> {
     directives: Vec<String>,
 }
 
-enum Place<'a> {
-    /// A namespace, which can be opened again.
-    Space(usize),
-    /// A class, a function or a block.
-    Local(Scope<'a>),
-}
-
 struct Resolver<'a> {
     ast: &'a NormalizedAst,
-    spaces: Vec<Scope<'a>>,
+    /// All scopes so far. The first is the global one.
+    scopes: Vec<Scope<'a>>,
+    /// Those around the current node, innermost last.
+    around: Vec<usize>,
+    /// The namespaces, which can be opened again.
     by_path: FxHashMap<String, usize>,
     /// The members of each class, for functions defined outside it.
     members: FxHashMap<&'a str, FxHashSet<&'a str>>,
-    /// Innermost last.
-    scopes: Vec<Place<'a>>,
     names: ImportedNamesBuilder,
 }
 
@@ -97,19 +82,21 @@ enum Found {
 
 impl<'a> Resolver<'a> {
     fn scope(&mut self) -> &mut Scope<'a> {
-        match self.scopes.last_mut() {
-            Some(Place::Local(scope)) => scope,
-            Some(Place::Space(at)) => &mut self.spaces[*at],
-            None => &mut self.spaces[0],
-        }
+        &mut self.scopes[self.around[self.around.len() - 1]]
     }
 
     /// The scopes around the current node, innermost first.
     fn around(&self) -> impl Iterator<Item = &Scope<'a>> {
-        self.scopes.iter().rev().map(|place| match place {
-            Place::Local(scope) => scope,
-            Place::Space(at) => &self.spaces[*at],
-        })
+        self.around.iter().rev().map(|&at| &self.scopes[at])
+    }
+
+    /// Opens a class, a function or a block that declares these names.
+    fn open(&mut self, declared: FxHashSet<&'a str>) {
+        self.around.push(self.scopes.len());
+        self.scopes.push(Scope {
+            declared,
+            ..Scope::default()
+        });
     }
 
     fn lookup(&self, name: &str) -> Found {
@@ -144,7 +131,7 @@ impl<'a> Resolver<'a> {
 
     /// What `name` is in a namespace, as far as the file shows.
     fn member(&self, path: &str, name: &str) -> Option<String> {
-        let space = &self.spaces[*self.by_path.get(path)?];
+        let space = &self.scopes[*self.by_path.get(path)?];
         match space.aliases.get(name) {
             Some(target) => Some(target.clone()),
             None => space
@@ -184,9 +171,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn walk_block(&mut self, ids: &[AstNodeId]) {
-        self.scopes.push(Place::Local(Scope::default()));
+        self.open(FxHashSet::default());
         self.walk_all(ids);
-        self.scopes.pop();
+        self.around.pop();
     }
 
     fn walk(&mut self, id: AstNodeId) {
@@ -204,7 +191,7 @@ impl<'a> Resolver<'a> {
                 let text = ast.node_text(id);
                 if text.starts_with("#define") {
                     if let Some(&name) = children.first() {
-                        self.spaces[0].declared.insert(ast.node_text(name));
+                        self.scopes[0].declared.insert(ast.node_text(name));
                     }
                 } else {
                     self.walk_all(children);
@@ -220,7 +207,7 @@ impl<'a> Resolver<'a> {
             }
             AstNodeKind::Loop => self.walk_loop(id, children),
             AstNodeKind::Lambda => {
-                self.scopes.push(Place::Local(Scope::default()));
+                self.open(FxHashSet::default());
                 for &part in children {
                     match ast.node(part).kind {
                         // `[x, y = f()](int z) { ... }`
@@ -239,7 +226,7 @@ impl<'a> Resolver<'a> {
                         _ => self.walk(part),
                     }
                 }
-                self.scopes.pop();
+                self.around.pop();
             }
             AstNodeKind::Container => self.walk_container(id, children),
             _ => self.walk_all(children),
@@ -340,34 +327,31 @@ impl<'a> Resolver<'a> {
             }
             return;
         };
-        let mut at = match self.scopes.last() {
-            Some(&Place::Space(at)) => at,
-            _ => 0,
-        };
+        let mut at = self.around[self.around.len() - 1];
         // What an inline or unnamed namespace holds is also in the one around it.
         if let Some(name) = name.filter(|_| !text.starts_with("inline")) {
             for part in name.split("::").map(str::trim) {
-                self.spaces[at].declared.insert(part);
-                let path = match self.spaces[at].path.as_str() {
+                self.scopes[at].declared.insert(part);
+                let path = match self.scopes[at].path.as_str() {
                     "" => part.to_string(),
                     outer => format!("{outer}.{part}"),
                 };
                 at = match self.by_path.get(&path) {
                     Some(&known) => known,
                     None => {
-                        self.by_path.insert(path.clone(), self.spaces.len());
-                        self.spaces.push(Scope {
+                        self.by_path.insert(path.clone(), self.scopes.len());
+                        self.scopes.push(Scope {
                             path,
                             ..Scope::default()
                         });
-                        self.spaces.len() - 1
+                        self.scopes.len() - 1
                     }
                 };
             }
         }
-        self.scopes.push(Place::Space(at));
+        self.around.push(at);
         self.walk_all(ast.child_ids(block));
-        self.scopes.pop();
+        self.around.pop();
     }
 
     fn walk_class(&mut self, children: &[AstNodeId]) {
@@ -385,12 +369,9 @@ impl<'a> Resolver<'a> {
                         self.member_names(member, &mut declared);
                     }
                     self.members.insert(name, declared.clone());
-                    self.scopes.push(Place::Local(Scope {
-                        declared: std::mem::take(&mut declared),
-                        ..Scope::default()
-                    }));
+                    self.open(std::mem::take(&mut declared));
                     self.walk_all(ast.child_ids(child));
-                    self.scopes.pop();
+                    self.around.pop();
                 }
                 _ => {
                     self.inherited(child, &mut declared);
@@ -566,7 +547,7 @@ impl<'a> Resolver<'a> {
                         self.declare(name);
                     }
                 }
-                self.scopes.push(Place::Local(Scope::default()));
+                self.open(FxHashSet::default());
                 opened += 1;
                 self.walk_all(parts);
             } else if node.kind == AstNodeKind::Block {
@@ -580,7 +561,7 @@ impl<'a> Resolver<'a> {
                 self.walk(child);
             }
         }
-        self.scopes.truncate(self.scopes.len() - opened);
+        self.around.truncate(self.around.len() - opened);
     }
 
     /// Opens the namespaces and the class that `a::B::f` names, as its body sees them.
@@ -598,14 +579,10 @@ impl<'a> Resolver<'a> {
             }
             path.push_str(part);
             if let Some(&at) = self.by_path.get(&path) {
-                self.scopes.push(Place::Space(at));
+                self.around.push(at);
                 opened += 1;
             } else if let Some(members) = self.members.get(part) {
-                let declared = members.clone();
-                self.scopes.push(Place::Local(Scope {
-                    declared,
-                    ..Scope::default()
-                }));
+                self.open(members.clone());
                 opened += 1;
             }
         }
@@ -613,7 +590,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn walk_loop(&mut self, id: AstNodeId, children: &[AstNodeId]) {
-        self.scopes.push(Place::Local(Scope::default()));
+        self.open(FxHashSet::default());
         // `for (type name : range)`
         let colon = (self.ast.node(id).detail == AstNodeDetail::Loop(LoopKind::For))
             .then(|| {
@@ -631,7 +608,7 @@ impl<'a> Resolver<'a> {
             None => children,
         };
         self.walk_all(rest);
-        self.scopes.pop();
+        self.around.pop();
     }
 
     fn use_name(&mut self, id: AstNodeId) {
