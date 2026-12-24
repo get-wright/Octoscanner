@@ -29,6 +29,8 @@ pub(crate) struct Pointee {
 pub(crate) struct PointsTo {
     pub(crate) known: Option<Pointee>,
     pub(crate) possible: BTreeSet<VarBase>,
+    /// Whether it surely is the address of an object without a name, as in `&T{}`.
+    pub(crate) is_new: bool,
 }
 
 impl PointsTo {
@@ -44,6 +46,8 @@ pub(crate) struct Pointers {
     possible: BTreeMap<SymbolId, BTreeSet<VarBase>>,
     /// Those of `possible` that surely point to one of their variables.
     surely_one: BTreeSet<SymbolId>,
+    /// The pointers that surely point to an object that this function made and that has no name.
+    new: BTreeSet<SymbolId>,
 }
 
 impl Pointers {
@@ -55,9 +59,11 @@ impl Pointers {
         self.known.keys().copied()
     }
 
-    /// The pointers that surely point to one of the variables they may point to.
+    /// The pointers of which it is known for sure what they point to, or that it is one of the
+    /// variables they may point to.
     pub(crate) fn certain(&self) -> impl Iterator<Item = SymbolId> {
-        self.known().chain(self.surely_one.iter().copied())
+        let others = self.surely_one.iter().chain(&self.new);
+        self.known().chain(others.copied())
     }
 
     fn is_certain(&self, pointer: SymbolId) -> bool {
@@ -77,6 +83,17 @@ impl Pointers {
     /// Follows that `pointer` may point to something else as well.
     pub(crate) fn set_uncertain(&mut self, pointer: SymbolId) {
         self.surely_one.remove(&pointer);
+        self.new.remove(&pointer);
+    }
+
+    /// Follows that `pointer` was assigned the address of an object without a name.
+    pub(crate) fn set_new(&mut self, pointer: SymbolId) {
+        self.new.insert(pointer);
+    }
+
+    /// Whether `pointer` surely points to something that this function made.
+    pub(crate) fn is_to_own(&self, pointer: SymbolId) -> bool {
+        self.known.contains_key(&pointer) || self.new.contains(&pointer)
     }
 
     /// Each pointer that possibly points to a variable, with the variable.
@@ -156,13 +173,17 @@ impl Pointers {
                 agreed.push((pointer, same));
             }
         }
-        let surely_one = self.certain().filter(|&pointer| other.is_certain(pointer));
+        let surely_one = self
+            .certain()
+            .filter(|&pointer| self.is_certain(pointer) && other.is_certain(pointer));
         let surely_one = surely_one.collect();
+        let new = self.new.intersection(&other.new).copied().collect();
         let mut both = self.doubted();
         for (pointer, vars) in other.doubted().possible {
             both.set_possible(pointer, vars);
         }
         both.surely_one = surely_one;
+        both.new = new;
         for (pointer, pointee) in agreed {
             both.set_known(pointer, pointee);
         }

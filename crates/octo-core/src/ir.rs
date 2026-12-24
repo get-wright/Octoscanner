@@ -342,8 +342,8 @@ pub struct FunctionCfg {
     /// For a call, the other names of the places that it may write to, such as a pointer to `x` for
     /// `x`: what the call writes to a variable, it also writes to these.
     pub second_names: FxHashMap<IlNodeId, SecondNames>,
-    /// Call arguments of Go written as an address, `&x`, or as a pointer that is known to point to a
-    /// variable. A call that cannot be followed may write there.
+    /// Call arguments of Go that are an address, `&x`, or a pointer that surely has the address of
+    /// something that this callable made. A call that cannot be followed may write there.
     pub address_args: FxHashSet<AstNodeId>,
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).

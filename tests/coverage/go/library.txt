@@ -174,6 +174,59 @@ func returned() {
 	sink(other.Top)
 }
 
+=== new-object-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type config struct{ Name string }
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func load(name string) (*config, error) {
+	c := new(config)
+	if err := json.Unmarshal(text(name), c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func returned() {
+	c, _ := load(src())
+	sink(c.Name) //~ report
+	other, _ := load("ok")
+	sink(other.Name)
+}
+
+func inBranches(isFirst bool) {
+	var c *config
+	if isFirst {
+		c = &config{Name: "default"}
+	} else {
+		c = new(config)
+	}
+	other := &config{}
+	json.Unmarshal(text(src()), c)
+	sink(c.Name) //~ report
+	sink(other.Name)
+}
+
+func inLoop() {
+	for range 2 {
+		c := &config{}
+		sink(c.Name)
+		json.Unmarshal(text(src()), c)
+		sink(c.Name) //~ report
+	}
+}
+
+func replaced() {
+	c := &config{}
+	json.Unmarshal(text(src()), c)
+	c = &config{}
+	sink(c.Name)
+}
+
 === sanitizer-that-fills-a-variable
 --- rule
 mode: taint
@@ -225,9 +278,6 @@ func f() {
 	var o options
 	fill(src(), &o)
 	sink(o.Name) //~ report, gap no-issue: unknown code fills what a parameter points to
-	created := &options{}
-	json.Unmarshal(text(src()), created)
-	sink(created.Name) //~ report, gap no-issue: unknown code fills an object without a variable
 }
 
 func either(isFirst bool) {
