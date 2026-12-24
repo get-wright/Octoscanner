@@ -2290,6 +2290,36 @@ fn a_name_with_too_many_meanings_is_reported() {
     assert!(codes(&files).contains(&limit("main.py")));
 }
 
+/// `del` takes a name from the module again, so an `import *` does not bring it.
+#[test]
+fn a_deleted_name_is_not_passed_on() {
+    let main = "from lib import f\nfrom helper import *\nf(1)\n";
+    for (helper, found) in [
+        ("def f(x): pass\ndel f\n", true),
+        ("for f in y: pass\ndel f\n", true),
+        ("import os\nf = g = os\ndel (f, g)\n", true),
+        // Whatever brought it.
+        ("from other import *\ndel f\n", true),
+        ("from other import *\ndel g\n", false),
+        ("from other import *\ndel f\nfrom other import *\n", false),
+        ("from other import *\nif x:\n    del f\n", false),
+        ("def f(x): pass\n", false),
+        ("def f(x): pass\ndel f\nf = 1\n", false),
+        ("f = {}\ndel f[1], f.a\n", false),
+        ("f = 1\nif x:\n    del f\n", false),
+        ("f = 1\ndef g():\n    del f\n", false),
+        (
+            "def f(x): pass\ndel f\ndef g():\n    global f\n    f = 1\n",
+            false,
+        ),
+    ] {
+        let other = ("other.py", "def f(x): pass\n");
+        let files = [("helper.py", helper), other, ("main.py", main)];
+        let expected: &[&str] = if found { &["main.py:3"] } else { &[] };
+        assert_places("python", pattern("lib.f(...)"), &files, expected);
+    }
+}
+
 /// However many modules take everything from each other, a scan ends and says what it left out.
 #[test]
 fn many_modules_that_import_everything_are_followed() {

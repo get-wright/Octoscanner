@@ -35,6 +35,8 @@ pub(crate) struct PythonExports {
     pub(crate) stars: Vec<Import>,
     /// The names bound in another way.
     pub(crate) defined: BTreeSet<Box<str>>,
+    /// Those that a `del` took away again after an `import *`.
+    pub(crate) deleted: BTreeSet<Box<str>>,
     pub(crate) all: DunderAll,
 }
 
@@ -1264,7 +1266,11 @@ impl<'a> Resolver<'a> {
     fn export(&self, exports: &mut PythonExports) {
         exports.stars = self.star_imports(self.scopes[0].now.others, "");
         for (at, tracked) in self.tracked.iter().enumerate() {
-            let meaning = self.meaning(at, self.lookup(at));
+            let values = self.lookup(at);
+            if !values.is_bound() && !exports.stars.is_empty() {
+                exports.deleted.insert(tracked.name.clone());
+            }
+            let meaning = self.meaning(at, values);
             // What only a `*` may bring is asked for when it is needed.
             if meaning.imports.iter().any(|import| !import.is_star())
                 || (meaning.own && !meaning.imports.is_empty())
@@ -1278,15 +1284,27 @@ impl<'a> Resolver<'a> {
     fn define(&self, body: &[AstNodeId], exports: &mut PythonExports) {
         let ast = self.ast;
         let (mut bindings, mut outer) = (Vec::new(), Vec::new());
+        // How many bindings came before the last `del` of a name.
+        let mut gone: FxHashMap<String, usize> = FxHashMap::default();
         for &id in body {
             self.bindings(id, &mut bindings);
+            if ast.node(id).kind == AstNodeKind::Delete {
+                let mut names = Vec::new();
+                self.targets(Some(id), &mut names);
+                let names = names.iter().filter_map(Binding::name);
+                gone.extend(names.map(|name| (name.to_string(), bindings.len())));
+            }
             if self.declares_outer {
                 self.outer_bindings(id, JumpKind::Global, &mut outer);
             }
         }
         bindings.extend(outer.into_iter().map(|(_, binding)| binding));
         let mut lists = 0;
-        for binding in bindings {
+        for (at, binding) in bindings.into_iter().enumerate() {
+            let deleted = binding.name().and_then(|name| gone.get(name));
+            if deleted.is_some_and(|&before| at < before) {
+                continue;
+            }
             match binding {
                 Binding::Other("__all__") => lists += 1,
                 Binding::Other(name) | Binding::Default(name, _) => {

@@ -637,7 +637,9 @@ impl PythonExports {
                 false => Exported::No,
             }),
             DunderAll::Unknown => Some(Exported::Perhaps),
-            DunderAll::Missing if name.starts_with('_') => Some(Exported::No),
+            DunderAll::Missing if name.starts_with('_') || self.deleted.contains(name) => {
+                Some(Exported::No)
+            }
             DunderAll::Missing => is_bound().then_some(Exported::Yes),
         }
     }
