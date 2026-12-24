@@ -12,7 +12,7 @@ use octo_core::{
     FileId, FullName, ImportedNames, LanguageId, NormalizedAst, PathExistenceProbe, RuleId,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -381,6 +381,9 @@ struct PythonProject<'a> {
 /// How many steps one name is followed.
 const MAX_STEPS: usize = 32;
 
+/// How many `import *` are looked at on these steps to see whether they bring the name.
+const MAX_ASKED: usize = 32 * MAX_STEPS;
+
 impl PythonProject<'_> {
     fn follow_file(&self, file: FileId, imports: &PythonImports) -> Following {
         let mut found = Following::default();
@@ -424,6 +427,7 @@ impl PythonProject<'_> {
     ) -> Vec<FullName> {
         let mut names = Vec::new();
         let mut seen: Vec<Step> = Vec::new();
+        let mut asked = 0;
         let mut pending = vec![Step {
             file,
             meaning: meaning.clone(),
@@ -440,7 +444,7 @@ impl PythonProject<'_> {
                 *exceeded = true;
                 break;
             }
-            let chosen = self.choose(&step);
+            let chosen = self.choose(&step, &mut asked);
             if let Some(at) = step.name.filter(|_| !chosen.is_empty()) {
                 let name: &mut FullName = &mut names[at];
                 name.passed_on = true;
@@ -457,17 +461,18 @@ impl PythonProject<'_> {
             }
             seen.push(step);
         }
+        *exceeded |= asked > MAX_ASKED;
         names
     }
 
     /// Which imports of a name count: the last `*` whose module has it replaces what came
     /// before if every way goes through it, and one that is not known only counts if nothing else
     /// binds the name.
-    fn choose(&self, step: &Step) -> Vec<(Import, bool, bool)> {
+    fn choose(&self, step: &Step, asked: &mut usize) -> Vec<(Import, bool, bool)> {
         let meaning = &step.meaning;
-        let brings = |import: &Import| {
+        let mut brings = |import: &Import| {
             let name = import.path.split('.').next().unwrap_or("");
-            self.star_brings(step.file, &import.module, name, &mut Vec::new())
+            self.star_brings(step.file, &import.module, name, asked)
         };
         let stars: Vec<(&Import, Exported)> = meaning
             .imports
@@ -584,47 +589,56 @@ impl PythonProject<'_> {
         }
     }
 
-    /// Whether `from module import *` in `file` brings `name`.
-    fn star_brings(
-        &self,
-        file: FileId,
-        module: &str,
-        name: &str,
-        seen: &mut Vec<FileId>,
-    ) -> Exported {
-        let found = self.module(file, module).and_then(|(_, found)| found);
-        // Modules that a folder without an `__init__.py` holds are not taken from it, but it may
-        // stand for a package elsewhere.
+    /// Whether `from module import *` in `file` brings `name`. `asked` counts the `import *`
+    /// that are looked at.
+    fn star_brings(&self, file: FileId, module: &str, name: &str, asked: &mut usize) -> Exported {
+        let mut found = Exported::No;
+        let mut seen = FxHashSet::default();
+        let mut pending = vec![(file, module)];
+        while let Some((file, module)) = pending.pop() {
+            *asked += 1;
+            if *asked > MAX_ASKED {
+                return Exported::Perhaps;
+            }
+            let module = self.module(file, module).and_then(|(_, found)| found);
+            // Modules that a folder without an `__init__.py` holds are not taken from it, but it
+            // may stand for a package elsewhere.
+            let Some(source) = module.and_then(|module| module.file) else {
+                found = Exported::Perhaps;
+                continue;
+            };
+            let exports = self.exports[&source];
+            match exports.has(name) {
+                Some(Exported::Yes) => return Exported::Yes,
+                Some(known) => found = found.max(known),
+                // Modules that import `*` from each other add nothing the second time.
+                None if seen.insert(source) => {
+                    let stars = exports.stars.iter();
+                    pending.extend(stars.map(|star| (source, &*star.module)));
+                }
+                None => {}
+            }
+        }
         found
-            .and_then(|module| module.file)
-            .map_or(Exported::Perhaps, |source| {
-                self.exported(source, name, seen)
-            })
     }
+}
 
-    /// Whether `from m import *` takes `name` from the module in `file`.
-    fn exported(&self, file: FileId, name: &str, seen: &mut Vec<FileId>) -> Exported {
-        let exports = self.exports[&file];
-        let has = exports.imported.get(name).is_some_and(|meaning| {
-            // What only a `*` may bring to the module is asked for below.
-            meaning.is_explicit()
-        }) || exports.defined.contains(name);
-        match &exports.all {
-            DunderAll::Listed(names) if names.iter().any(|listed| **listed == *name) => {
-                Exported::Yes
-            }
-            DunderAll::Listed(_) => Exported::No,
-            DunderAll::Unknown => Exported::Perhaps,
-            DunderAll::Missing if name.starts_with('_') => Exported::No,
-            DunderAll::Missing if has => Exported::Yes,
-            // Modules that import `*` from each other add nothing the second time.
-            DunderAll::Missing if seen.contains(&file) => Exported::No,
-            DunderAll::Missing => {
-                seen.push(file);
-                let stars = exports.stars.iter();
-                let stars = stars.map(|star| self.star_brings(file, &star.module, name, seen));
-                stars.max().unwrap_or(Exported::No)
-            }
+impl PythonExports {
+    /// Whether `from m import *` takes `name` from this module. `None` if that depends on what the
+    /// module takes that way itself.
+    fn has(&self, name: &str) -> Option<Exported> {
+        let is_bound = || {
+            let imported = self.imported.get(name);
+            imported.is_some_and(Meaning::is_explicit) || self.defined.contains(name)
+        };
+        match &self.all {
+            DunderAll::Listed(names) => Some(match names.iter().any(|listed| **listed == *name) {
+                true => Exported::Yes,
+                false => Exported::No,
+            }),
+            DunderAll::Unknown => Some(Exported::Perhaps),
+            DunderAll::Missing if name.starts_with('_') => Some(Exported::No),
+            DunderAll::Missing => is_bound().then_some(Exported::Yes),
         }
     }
 }

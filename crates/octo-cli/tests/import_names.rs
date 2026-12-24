@@ -2200,6 +2200,40 @@ fn a_name_with_too_many_meanings_is_reported() {
     assert!(codes(&files).contains(&limit("main.py")));
 }
 
+/// However many modules take everything from each other, a scan ends and says what it left out.
+#[test]
+fn many_modules_that_import_everything_are_followed() {
+    let codes_and_places = |modules: Vec<(String, String)>| {
+        let mut files: Vec<(&str, &str)> = modules.iter().map(|(p, t)| (&**p, &**t)).collect();
+        files.push(("main.py", "from m0 import *\nf(1)\n"));
+        let report = scan(&files, &rule("python", pattern("lib.f(...)")), &[]);
+        let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+        let codes = diagnostics.iter().map(|d| d["code"].as_str().unwrap());
+        let exceeded = codes.filter(|code| *code == "IMPORTED_NAME_BUDGET_EXCEEDED");
+        (places(&report), exceeded.count() > 0)
+    };
+    let last = |at: usize| (format!("m{at}.py"), "from lib import f\n".to_string());
+    // One after the other.
+    for (length, found) in [(20, true), (6000, false)] {
+        let next = |at: usize| (format!("m{at}.py"), format!("from m{} import *\n", at + 1));
+        let modules = (0..length).map(next).chain([last(length)]).collect();
+        let (places, exceeded) = codes_and_places(modules);
+        assert_eq!(places, if found { &["main.py:2"][..] } else { &[] });
+        assert_eq!(exceeded, !found);
+    }
+    // One that takes everything from many, which share a base.
+    let all: String = (1..=50)
+        .map(|at| format!("from m{at} import *\n"))
+        .collect();
+    let part = |at: usize| (format!("m{at}.py"), "from m51 import *\n".to_string());
+    let modules = [("m0.py".to_string(), all)].into_iter();
+    let modules = modules.chain((1..=50).map(part)).chain([last(51)]);
+    assert_eq!(
+        codes_and_places(modules.collect()),
+        (vec!["main.py:2".to_string()], false)
+    );
+}
+
 /// Taint rules read a C++ file with its headers filled in.
 #[test]
 fn watch_follows_a_using_in_a_cpp_header() {
