@@ -69,13 +69,14 @@ impl<'a> Binding<'a> {
         copied: &'a BTreeMap<SymbolId, Lval>,
     ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
-        let constructs = self_arg == SelfArg::Bound && call.receiver.is_none();
-        if self_arg == SelfArg::Bound {
-            params.push(if constructs {
-                Vec::new()
-            } else {
-                vec![Input::Receiver]
-            });
+        let mut constructs = false;
+        match self_arg {
+            SelfArg::None => {}
+            SelfArg::Bound if call.receiver.is_some() => params.push(vec![Input::Receiver]),
+            SelfArg::Bound | SelfArg::Created => {
+                constructs = true;
+                params.push(Vec::new());
+            }
         }
         params.extend((0..call.args.len()).map(|i| vec![Input::Arg(i)]));
         let mut unmatched = Vec::new();

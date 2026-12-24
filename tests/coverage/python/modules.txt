@@ -1658,3 +1658,31 @@ def show(x):
 --- pkg/inner/deep.py
 def show(x):
     sink(x) #~ report
+
+=== object-of-a-class-in-a-module
+--- a.py
+import m as lib
+import pkg.sub
+made = lib.Make(src())
+sink(made.text) #~ report
+sink(lib.text)
+sink(lib)
+other = pkg.sub.Make("ok")
+sink(other.text)
+if isinstance(made, lib.Make):
+    import m as either
+else:
+    import n as either
+again = either.Make(src())
+sink(again.text) #~ report
+--- m.py
+text = "ok"
+class Make:
+    def __init__(self, x):
+        self.text = x
+--- n.py
+def Make(x):
+    return "ok"
+--- pkg/__init__.py
+--- pkg/sub.py
+from m import Make

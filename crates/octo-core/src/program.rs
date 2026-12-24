@@ -86,6 +86,8 @@ pub enum SelfArg {
     None,
     /// The receiver of the call, or the object that a call without one creates.
     Bound,
+    /// The object that the call creates, also if it has a receiver: `module.Class()`.
+    Created,
 }
 
 impl SelfArg {

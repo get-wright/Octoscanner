@@ -2146,7 +2146,11 @@ fn entity_to_call_resolution(
         }
         ResolvedEntity::Class(class) => {
             let constructors = ctx.methods(*class, "__init__", 0);
-            (CallResolution::Resolved(constructors), SelfArg::Bound)
+            let self_arg = match constructors[..] {
+                [] => SelfArg::None,
+                _ => SelfArg::Created,
+            };
+            (CallResolution::Resolved(constructors), self_arg)
         }
         // A direct class attribute call does NOT bind `self`.
         ResolvedEntity::ClassAttribute(class, name) => {
