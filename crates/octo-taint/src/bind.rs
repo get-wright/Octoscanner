@@ -225,13 +225,18 @@ fn collect_rval_sites(
     rv: &Rval,
     out: &mut Vec<RvalSite>,
 ) {
-    out.push(RvalSite {
-        owner,
-        origin_ast: rv.origin_ast,
-        span: ast_span_of(ast, rv.origin_ast, rv.origin.range),
-        origin_range: rv.origin.range,
-        is_var: matches!(rv.kind, RvalKind::Var(_)),
-    });
+    // Without a node only the place in the file is known, and matches are places in the
+    // preprocessed text.
+    let is_comparable = rv.origin_ast.is_some() || ast.is_none_or(|ast| ast.span_map.is_none());
+    if is_comparable {
+        out.push(RvalSite {
+            owner,
+            origin_ast: rv.origin_ast,
+            span: ast_span_of(ast, rv.origin_ast, rv.origin.range),
+            origin_range: rv.origin.range,
+            is_var: matches!(rv.kind, RvalKind::Var(_)),
+        });
+    }
     match &rv.kind {
         RvalKind::Var(_) | RvalKind::Literal => {}
         RvalKind::Unary(inner) => collect_rval_sites(ast, owner, inner, out),
