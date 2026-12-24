@@ -1774,6 +1774,10 @@ fn a_python_call_and_a_rule_agree_on_what_a_name_means() {
             assert_agree("python", "m.g", &[("m.py", module)], ("a.py", user), lines);
         }
     }
+    // The same for a function of the file itself.
+    let own =
+        "def g(): return src()\ndef f(g):\n    sink(g())\ndef h(g=g):\n    sink(g())\nsink(g())\n";
+    assert_lines("python", taint("src()", "sink(...)", None), own, &[5, 6]);
 }
 
 #[test]

@@ -984,12 +984,20 @@ fn is_own_variable(ast: &NormalizedAst, symbols: &FileSymbols, callee: &CallTarg
         AstNodeKind::Attribute => ast.child_ids(id).first().copied(),
         _ => None,
     };
-    std::iter::successors(*origin_ast, base)
-        .last()
-        .is_some_and(|name| {
-            let symbol = symbols.symbol_for_node(name);
-            symbol.is_some_and(|symbol| !symbols.symbol(symbol).is_global) && !ast.names.has(name)
-        })
+    let Some(name) = std::iter::successors(*origin_ast, base).last() else {
+        return false;
+    };
+    let Some(symbol) = symbols.symbol_for_node(name).map(|id| symbols.symbol(id)) else {
+        return false;
+    };
+    // `def f(run=run)` makes a global name a local one.
+    let after = ast.text[symbol.def_span.end as usize..].trim_start();
+    let default = after.strip_prefix('=').unwrap_or("").trim_start();
+    let is_same = default
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        == Some(&symbol.name);
+    !symbol.is_global && !ast.names.has(name) && !is_same
 }
 
 fn inspect_receiver(
