@@ -733,6 +733,7 @@ pub struct WorkspaceEngine {
     cached_go_incomplete: Vec<IncompleteSiteKey>,
     c_build_metadata: Option<CBuildMetadata>,
     c_metadata_dirty: bool,
+    is_database_unmatched: bool,
     c_program_model: ProgramModel,
     c_dirty: bool,
     cached_c_findings: Vec<RawFinding>,
@@ -821,6 +822,7 @@ impl WorkspaceEngine {
             cached_go_incomplete: Vec::new(),
             c_build_metadata: None,
             c_metadata_dirty: true,
+            is_database_unmatched: false,
             c_program_model: ProgramModel::default(),
             c_dirty: true,
             cached_c_findings: Vec::new(),
@@ -3303,6 +3305,19 @@ impl WorkspaceEngine {
             solve_extra_ids.insert(rel.clone(), FileId(solve_extra_base + idx as u32));
         }
 
+        // Files come and go, so this can change without a change of the database.
+        let scanned: Vec<PathBuf> = (self.files.values())
+            .filter(|rec| self.c_build_metadata.is_some() && is_c_family(rec.language))
+            .map(|rec| source.abs_path(&rec.rel_path))
+            .collect();
+        let is_database_unmatched = (self.c_build_metadata.as_ref())
+            .is_some_and(|m| m.is_database_unmatched(scanned.iter().map(PathBuf::as_path)));
+        if self.is_database_unmatched != is_database_unmatched {
+            self.is_database_unmatched = is_database_unmatched;
+            self.c_dirty = true;
+            self.cpp_dirty = true;
+        }
+
         if has_c_taint_rules && self.c_dirty {
             self.c_dirty = false;
             self.solve_c_family_taint(
@@ -3802,7 +3817,10 @@ impl WorkspaceEngine {
         let (has_meta, probed_missing) = self
             .c_build_metadata
             .as_ref()
-            .map(|m| (m.has_metadata_or_overrides, m.probed_missing_paths.clone()))
+            .map(|m| {
+                let has_options = m.has_options(self.is_database_unmatched);
+                (has_options, m.probed_missing_paths.clone())
+            })
             .unwrap_or((false, BTreeSet::new()));
         let mut probe = SourceProbe { source };
         let model = if is_cpp {
@@ -3969,7 +3987,12 @@ impl WorkspaceEngine {
             .c_build_metadata
             .iter()
             .flat_map(|meta| &meta.metadata_errors);
-        for (err_path, _err_msg) in c_errors.chain(&self.go_metadata_errors) {
+        let unmatched_error = (self.c_build_metadata.as_ref())
+            .and_then(|meta| meta.unmatched_error(self.is_database_unmatched));
+        for (err_path, _err_msg) in c_errors
+            .chain(&unmatched_error)
+            .chain(&self.go_metadata_errors)
+        {
             let rel = compute_header_rel_path(err_path, disk_root, disk_root);
             if !self.path_to_id.contains_key(&rel) {
                 extra_paths.insert(rel.clone());
