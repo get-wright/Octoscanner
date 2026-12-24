@@ -760,6 +760,23 @@ int main() {
     sink(p);
 }
 
+=== macro-from-an-elif-before-else
+#ifdef FOO
+#define OUT(p) puts(p)
+#define SAFE
+#elif 1
+#define OUT(p) sink(p)
+#else
+#error "no OUT"
+#endif
+int main() {
+    char *p = src();
+    OUT(p); //~ report
+#ifndef SAFE
+    sink(p); //~ report
+#endif
+}
+
 === macro-with-part-of-a-header-name
 --- a.c
 #ifndef FOO

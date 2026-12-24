@@ -753,6 +753,7 @@ impl<'c> Preprocessor<'c> {
                                 self.record(dir_origin, IncompleteCode::SyntaxParseError);
                             }
                             if !frame.parent_active || frame.definitely_taken {
+                                self.leave_branch(&mut frame);
                                 frame.branch_active = false;
                             } else {
                                 self.leave_branch(&mut frame);
@@ -822,6 +823,7 @@ impl<'c> Preprocessor<'c> {
                             }
                             frame.seen_else = true;
                             if !frame.parent_active || frame.definitely_taken {
+                                self.leave_branch(&mut frame);
                                 frame.branch_active = false;
                             } else if frame.ambiguous {
                                 self.leave_branch(&mut frame);
