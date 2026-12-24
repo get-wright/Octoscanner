@@ -3,6 +3,7 @@
 //!
 //! All `tree-sitter` types and grammar node kinds stay strictly private here (ADR 0004).
 
+use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
@@ -77,6 +78,7 @@ pub(crate) fn parse_and_lower_go(
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
                 imports: None,
+                meanings: Meanings::default(),
                 cancelled,
                 timed_out,
             }
@@ -1109,6 +1111,7 @@ fn lower_go_tree(
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
         imports: None,
+        meanings: Meanings::default(),
         cancelled,
         timed_out,
     }

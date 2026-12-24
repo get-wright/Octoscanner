@@ -15,6 +15,7 @@ use crate::LoweredFile;
 use crate::ParseLimits;
 use crate::c_context::hide_class_macros;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
+use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
@@ -157,6 +158,7 @@ fn parse_and_lower_buffer(
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
                 imports: None,
+                meanings: Meanings::default(),
                 cancelled,
                 timed_out,
             }
@@ -1200,6 +1202,7 @@ fn lower_tree(
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
         imports: None,
+        meanings: Meanings::default(),
         cancelled,
         timed_out,
     }

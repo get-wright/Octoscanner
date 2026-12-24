@@ -10,7 +10,7 @@
 //! inner function cannot find that where it was replaced before the function was created.
 
 use crate::ParseLimits;
-use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames, Star};
+use crate::names::{Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star};
 use crate::python_cfg::{assigns, is_filled_literal};
 use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
 use octo_core::{
@@ -26,8 +26,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PythonImports {
     /// What the names in it were found to mean, each with the attributes read from it.
-    pub(crate) uses: BTreeMap<Meaning, BTreeSet<Box<str>>>,
-    pub(crate) exports: PythonExports,
+    pub(crate) uses: BTreeMap<Arc<Meaning>, BTreeSet<Box<str>>>,
+    pub(crate) exports: Arc<PythonExports>,
 }
 
 /// The names a module has at its top level.
@@ -288,7 +288,8 @@ struct Resolver<'a> {
     /// Functions to follow when the module's own statements are done.
     later: Vec<Later<'a>>,
     names: ImportedNamesBuilder,
-    uses: BTreeMap<Meaning, BTreeSet<Box<str>>>,
+    uses: BTreeMap<Arc<Meaning>, BTreeSet<Box<str>>>,
+    meanings: Meanings,
     /// Whether the file has a `global` or `nonlocal` statement at all.
     declares_outer: bool,
     /// A name has more imports than fit in [`Values`].
@@ -315,6 +316,7 @@ pub(crate) fn resolve(
         later: Vec::new(),
         names: ImportedNamesBuilder::default(),
         uses: BTreeMap::new(),
+        meanings: Meanings::default(),
         declares_outer: false,
         exceeded: false,
         steps: 0,
@@ -338,9 +340,11 @@ pub(crate) fn resolve(
         return None;
     }
     let uses = std::mem::take(&mut resolver.uses);
+    let exports = Arc::new(exports);
     Some(ResolvedNames {
         names: resolver.names.finish(),
         facts: Some(ImportFacts::Python(PythonImports { uses, exports })),
+        meanings: resolver.meanings,
         exceeded: resolver.exceeded,
     })
 }
@@ -1318,10 +1322,13 @@ impl<'a> Resolver<'a> {
         if values.named & DEFAULT != 0 {
             self.names.insert_default(id);
         }
-        let meaning = &self.meaning(at, values);
+        let meaning = self.meaning(at, values);
         if meaning.imports.is_empty() {
             return;
         }
+        let known = self.uses.get_key_value(&meaning);
+        let meaning = &known.map_or_else(|| Arc::new(meaning), |(known, _)| Arc::clone(known));
+        self.meanings.0.insert(id, Arc::clone(meaning));
         for name in meaning.names(self.targets, name_alone) {
             let name = self.names.intern(&name);
             self.names.insert(id, name);
@@ -1345,7 +1352,7 @@ impl<'a> Resolver<'a> {
             inner = outer;
         }
         if !self.uses.contains_key(meaning) {
-            self.uses.insert(meaning.clone(), BTreeSet::new());
+            self.uses.insert(Arc::clone(meaning), BTreeSet::new());
         }
         if let Some(known) = self.uses.get_mut(meaning)
             && !known.contains(&*attributes)
@@ -1481,4 +1488,47 @@ pub(crate) fn string_list(ast: &NormalizedAst, id: AstNodeId) -> Option<Vec<Box<
             Some(parts.iter().map(|part| part.body.as_ref()).collect())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use octo_core::{AstNodeId, FileId, LanguageId};
+
+    /// What each use of `f` in `source` may be, in order.
+    fn meanings_of_f(source: &str) -> Vec<String> {
+        let file = crate::parse_and_lower_file(FileId(0), LanguageId::Python, source.into());
+        let ids = (0..file.ast.nodes.len()).map(|at| AstNodeId(at as u32));
+        let uses = ids.filter(|&id| file.ast.node_text(id) == "f");
+        let meanings = uses.filter_map(|id| file.meanings.0.get(&id));
+        let text = |meaning: &std::sync::Arc<super::Meaning>| {
+            let imports = meaning.imports.iter().map(|import| {
+                let star = if import.is_star() { "*" } else { "" };
+                format!("{}:{}{star}", import.module, import.path)
+            });
+            let own = meaning.own.then(|| "own".to_string());
+            imports.chain(own).collect::<Vec<_>>().join(" ")
+        };
+        meanings.map(text).collect()
+    }
+
+    #[test]
+    fn a_name_keeps_the_imports_that_are_valid_at_its_place() {
+        for (source, expected) in [
+            (
+                "import a.b as f\nuse(f)\nfrom a import b as f\nuse(f)\n",
+                vec!["a.b:", "a:b"],
+            ),
+            ("from a import *\nuse(f)\n", vec!["a:f*"]),
+            (
+                "if c:\n    from . import f\nelse:\n    def f(): pass\nuse(f)\n",
+                vec![".:f own"],
+            ),
+            (
+                "from a import f\nif c:\n    from b import *\nuse(f)\n",
+                vec!["a:f b:f*"],
+            ),
+        ] {
+            assert_eq!(meanings_of_f(source), expected, "{source}");
+        }
+    }
 }

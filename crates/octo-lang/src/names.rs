@@ -9,7 +9,8 @@ use crate::python_index::{PythonIndexConfig, resolve_python_roots};
 use crate::python_modules::{PythonModule, PythonModules};
 use crate::python_names::{self, DunderAll, PythonExports, PythonImports};
 use octo_core::{
-    FileId, FullName, ImportedNames, LanguageId, NormalizedAst, PathExistenceProbe, RuleId,
+    AstNodeId, FileId, FullName, ImportedNames, LanguageId, NormalizedAst, PathExistenceProbe,
+    RuleId,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -55,7 +56,7 @@ impl Import {
     }
 
     /// `import.attributes`.
-    fn with(&self, attributes: &str) -> Self {
+    pub(crate) fn with(&self, attributes: &str) -> Self {
         let path = join(&self.path, attributes).into();
         Self {
             path,
@@ -69,6 +70,25 @@ fn join(base: &str, attributes: &str) -> String {
         ("", only) | (only, "") => only.to_string(),
         _ => format!("{base}.{attributes}"),
     }
+}
+
+/// Asks imports that take everything whether they bring a name, the last one first, until every
+/// way to the name has one that does. Returns whether it came to that.
+pub(crate) fn stars_that_count<'a>(
+    stars: impl DoubleEndedIterator<Item = &'a Import> + Clone,
+    mut brings: impl FnMut(&'a Import) -> bool,
+) -> bool {
+    let not_always = stars.clone().filter(|star| star.star != Star::Always);
+    let mut open = not_always.count();
+    for star in stars.rev() {
+        if brings(star) {
+            open -= usize::from(star.star == Star::Either);
+            if star.star == Star::Always || open == 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Everything a name may be at one place.
@@ -159,11 +179,16 @@ impl ImportTargets {
     }
 }
 
+/// What the identifiers of a file that may be imported mean at their place, by the file alone.
+#[derive(Clone, Debug, Default)]
+pub struct Meanings(pub(crate) FxHashMap<AstNodeId, Arc<Meaning>>);
+
 /// What the names of one file mean.
 #[derive(Default)]
 pub(crate) struct ResolvedNames {
     pub(crate) names: ImportedNames,
     pub(crate) facts: Option<ImportFacts>,
+    pub(crate) meanings: Meanings,
     /// Some names have more meanings than were followed.
     pub(crate) exceeded: bool,
 }
@@ -356,7 +381,7 @@ fn follow_python(
         modules: PythonModules::new(places, roots),
         exports: files
             .iter()
-            .map(|&(_, file, imports)| (file, &imports.exports))
+            .map(|&(_, file, imports)| (file, &*imports.exports))
             .collect(),
     };
     let follow = |&(_, file, imports): &(&str, FileId, &PythonImports)| {
@@ -470,32 +495,23 @@ impl PythonProject<'_> {
             let name = import.path.split('.').next().unwrap_or("");
             self.star_brings(step.file, &import.module, name, asked)
         };
-        let stars: Vec<(&Import, Exported)> = meaning
-            .imports
-            .iter()
-            .filter(|import| import.is_star())
-            .map(|import| (import, brings(import)))
-            .collect();
-        let mut open = stars
-            .iter()
-            .filter(|(star, _)| star.star != Star::Always)
-            .count();
-        let mut on_every_way = false;
-        let mut bringing: Vec<&Import> = Vec::new();
-        for (star, _) in stars.iter().rev().filter(|(_, b)| *b == Exported::Yes) {
-            bringing.push(star);
-            open -= usize::from(star.star == Star::Either);
-            on_every_way = star.star == Star::Always || open == 0;
-            if on_every_way {
-                break;
+        let stars = meaning.imports.iter().filter(|import| import.is_star());
+        let (mut bringing, mut unknown): (Vec<&Import>, Vec<&Import>) = Default::default();
+        let on_every_way = stars_that_count(stars, |star| {
+            let answer = brings(star);
+            match answer {
+                Exported::Yes => bringing.push(star),
+                Exported::Perhaps => unknown.push(star),
+                Exported::No => {}
             }
-        }
+            answer == Exported::Yes
+        });
         let replaced = meaning.replaced && on_every_way;
         let explicit = meaning.imports.iter().filter(|import| !import.is_star());
         let explicit = explicit.filter(|_| !replaced);
         let chosen: Vec<(&Import, bool)> = if bringing.is_empty() && !meaning.is_explicit() {
-            let unknown = stars.iter().filter(|(_, b)| *b == Exported::Perhaps);
-            unknown.map(|&(import, _)| (import, false)).collect()
+            let unknown = unknown.into_iter().rev();
+            unknown.map(|import| (import, false)).collect()
         } else {
             let known = explicit.chain(bringing);
             known.map(|import| (import, true)).collect()
@@ -622,7 +638,7 @@ impl PythonProject<'_> {
 impl PythonExports {
     /// Whether `from m import *` takes `name` from this module. `None` if that depends on what the
     /// module takes that way itself.
-    fn has(&self, name: &str) -> Option<Exported> {
+    pub(crate) fn has(&self, name: &str) -> Option<Exported> {
         let is_bound = || {
             let imported = self.imported.get(name);
             imported.is_some_and(Meaning::is_explicit) || self.defined.contains(name)
@@ -653,8 +669,9 @@ struct Step {
     name: Option<usize>,
 }
 
+/// Whether a module has a name that `import *` takes.
 #[derive(Copy, Clone, Eq, Ord, PartialEq, PartialOrd)]
-enum Exported {
+pub(crate) enum Exported {
     No,
     Perhaps,
     Yes,

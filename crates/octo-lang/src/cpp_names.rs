@@ -15,7 +15,7 @@ use crate::ParseLimits;
 use crate::c_family::is_linkage_spec;
 use crate::cpp_cfg::{is_template_decl, strip_template_args};
 use crate::cpp_index::is_builtin_type_word;
-use crate::names::ResolvedNames;
+use crate::names::{Meanings, ResolvedNames};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNamesBuilder, LoopKind,
     NormalizedAst,
@@ -42,6 +42,7 @@ pub(crate) fn resolve(ast: &NormalizedAst, limits: &ParseLimits<'_>) -> Option<R
         resolver.walk(id);
     }
     Some(ResolvedNames {
+        meanings: Meanings::default(),
         exceeded: resolver.is_full(),
         names: resolver.names.finish(),
         facts: None,
