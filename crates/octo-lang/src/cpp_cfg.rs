@@ -19,7 +19,7 @@ use octo_core::{
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
     LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
-    SymbolInfo, TempId, Terminator,
+    SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -191,6 +191,7 @@ struct BuiltCppCfg {
     call_kind: FxHashMap<IlNodeId, CppCallKind>,
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
+    lambdas: Vec<(FunctionCfg, CppCallableMeta)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -430,7 +431,6 @@ pub(crate) fn lower_cpp_file_with_types(
         global_var_types: FxHashMap::default(),
         class_name: None,
         is_template: false,
-        next_callable: 0,
         cfgs: Vec::new(),
         metas: Vec::new(),
         incomplete: Vec::new(),
@@ -466,10 +466,20 @@ struct WalkCtx {
     global_var_types: FxHashMap<String, String>,
     class_name: Option<String>,
     is_template: bool,
-    next_callable: u32,
     cfgs: Vec<FunctionCfg>,
     metas: Vec<CppCallableMeta>,
     incomplete: Vec<IncompleteSiteKey>,
+}
+
+impl WalkCtx {
+    fn add_lambdas(&mut self, lambdas: Vec<(FunctionCfg, CppCallableMeta)>) {
+        for (cfg, mut meta) in lambdas {
+            meta.in_anon_namespace = self.in_anon_ns;
+            meta.using_decls.extend(self.using_decls.iter().cloned());
+            self.cfgs.push(cfg);
+            self.metas.push(meta);
+        }
+    }
 }
 
 fn lower_scope_items<'a>(
@@ -580,9 +590,7 @@ fn lower_cpp_function<'a>(
     resolver: &mut CppSymbolResolver<'a>,
     ctx: &mut WalkCtx,
 ) {
-    let callable = CallableId(ctx.next_callable);
-    ctx.next_callable += 1;
-
+    let callable = resolver.next_callable();
     let fn_scope = resolver.push_scope(Some(mod_scope), false, Some(callable));
     let kids = ast.child_ids(fn_id);
 
@@ -695,23 +703,15 @@ fn lower_cpp_function<'a>(
     }
 
     if let Some(pnode) = params_node {
-        for &p in ast.child_ids(pnode) {
-            if ast.node(p).kind == AstNodeKind::Parameter {
-                let p_ty = extract_param_type(ast, p);
-                let sym = if let Some(ident) = extract_declarator_ident(ast, p, true) {
-                    resolver.define_local(fn_scope, ident, true)
-                } else {
-                    resolver.define_synthetic(fn_scope, "_arg", true)
-                };
-                if let Some(ref ty) = p_ty {
-                    var_types.insert(sym, ty.clone());
-                }
-                if is_reference_param(ast, p) {
-                    reference_params.insert(sym);
-                }
-                param_types.push(p_ty.unwrap_or_default());
-                param_syms.push(sym);
+        for (sym, p_ty, is_reference) in resolver.define_params(fn_scope, pnode) {
+            if let Some(ref ty) = p_ty {
+                var_types.insert(sym, ty.clone());
             }
+            if is_reference {
+                reference_params.insert(sym);
+            }
+            param_types.push(p_ty.unwrap_or_default());
+            param_syms.push(sym);
         }
     }
 
@@ -786,6 +786,7 @@ fn lower_cpp_function<'a>(
         call_kind: built.call_kind,
     });
     ctx.cfgs.push(built.cfg);
+    ctx.add_lambdas(built.lambdas);
 }
 
 // =============================================================================
@@ -797,6 +798,7 @@ struct CppSymbolResolver<'a> {
     symbols: FileSymbols,
     scope_bindings: Vec<FxHashMap<String, SymbolId>>,
     next_sym: u32,
+    next_callable: u32,
 }
 
 impl<'a> CppSymbolResolver<'a> {
@@ -809,7 +811,14 @@ impl<'a> CppSymbolResolver<'a> {
             },
             scope_bindings: Vec::new(),
             next_sym: 0,
+            next_callable: 0,
         }
+    }
+
+    fn next_callable(&mut self) -> CallableId {
+        let id = CallableId(self.next_callable);
+        self.next_callable += 1;
+        id
     }
 
     fn push_scope(
@@ -863,6 +872,28 @@ impl<'a> CppSymbolResolver<'a> {
         sym
     }
 
+    /// Defines the parameters listed in `params`: each with its type, and whether it is a
+    /// reference.
+    fn define_params(
+        &mut self,
+        scope: ScopeId,
+        params: AstNodeId,
+    ) -> Vec<(SymbolId, Option<String>, bool)> {
+        let ast = self.ast;
+        let params = ast.child_ids(params).iter().copied();
+        params
+            .filter(|&p| ast.node(p).kind == AstNodeKind::Parameter)
+            .map(|p| {
+                let sym = if let Some(ident) = extract_declarator_ident(ast, p, true) {
+                    self.define_local(scope, ident, true)
+                } else {
+                    self.define_synthetic(scope, "_arg", true)
+                };
+                (sym, extract_param_type(ast, p), is_reference_param(ast, p))
+            })
+            .collect()
+    }
+
     fn lookup(&self, start_scope: ScopeId, name: &str) -> Option<SymbolId> {
         let mut cur = Some(start_scope);
         while let Some(s) = cur {
@@ -872,6 +903,11 @@ impl<'a> CppSymbolResolver<'a> {
             cur = self.symbols.scopes[s.0 as usize].parent;
         }
         None
+    }
+
+    /// Lets `name` mean `sym` in `scope`.
+    fn bind(&mut self, scope: ScopeId, name: &str, sym: SymbolId) {
+        self.scope_bindings[scope.0 as usize].insert(name.to_string(), sym);
     }
 
     fn resolve_use(&mut self, scope: ScopeId, ident_node: AstNodeId) -> Option<SymbolId> {
@@ -961,6 +997,8 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
     written_through: std::collections::BTreeSet<SymbolId>,
+    /// The lambdas in the function, each after the one it is in.
+    lambdas: Vec<(FunctionCfg, CppCallableMeta)>,
 }
 
 impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
@@ -1011,7 +1049,201 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_ns: Vec::new(),
             local_using_decls: Vec::new(),
             written_through: init.reference_params,
+            lambdas: Vec::new(),
         }
+    }
+
+    /// Lowers a lambda and its creation, and returns its value.
+    fn lower_lambda(&mut self, id: AstNodeId) -> Rval {
+        let ast = self.ast;
+        let origin = ast.origin_span(id);
+        let kids = ast.child_ids(id);
+        let &[list, .., body] = kids else {
+            return Rval::new(Some(id), origin, RvalKind::Literal);
+        };
+        // The lambda sees its copies before the variables around it. They belong to this
+        // function, which sets them when it creates the lambda.
+        let copies = self.resolver.push_scope(Some(self.cur_scope), false, None);
+        let mut types = self.var_types.clone();
+        let this_sym = self.capture(list, body, copies, &mut types);
+
+        let callable = self.resolver.next_callable();
+        let scope = self
+            .resolver
+            .push_scope(Some(copies), false, Some(callable));
+        let declarator = kids
+            .iter()
+            .find(|&&kid| ast.node(kid).detail == AstNodeDetail::Container(ContainerKind::DeclFn));
+        let params = declarator.and_then(|&declarator| {
+            let mut parts = ast.child_ids(declarator).iter().copied();
+            parts.find(|&part| ast.node(part).kind == AstNodeKind::Parameters)
+        });
+        let params = params.map(|params| self.resolver.define_params(scope, params));
+        let params = params.unwrap_or_default();
+        let mut reference_params = std::collections::BTreeSet::new();
+        for (sym, ty, is_reference) in &params {
+            types.extend(ty.clone().map(|ty| (*sym, ty)));
+            if *is_reference {
+                reference_params.insert(*sym);
+            }
+        }
+        let using_namespaces = [self.base_using_ns, &self.local_using_ns].concat();
+        let mut builder = CppCfgBuilder::new(
+            CppCfgInit {
+                ast,
+                file_id: self.file_id,
+                callable,
+                name: None,
+                origin,
+                origin_ast: Some(id),
+                params: params.iter().map(|&(sym, ..)| sym).collect(),
+                cur_scope: scope,
+                this_sym,
+                class_name: self.class_name.clone(),
+                class_fields: self.class_fields.clone(),
+                class_methods: self.class_methods.clone(),
+                ns_stack: self.ns_stack,
+                base_using_ns: &using_namespaces,
+                var_types: types,
+                global_var_types: self.global_var_types,
+                known_types: self.known_types,
+                reference_params,
+            },
+            self.resolver,
+            self.incomplete,
+        );
+        builder.lower_block_stmts(ast.child_ids(body), true);
+        let built = builder.finish();
+        let meta = CppCallableMeta {
+            namespace: self.ns_stack.join("::"),
+            class_name: self.class_name.clone(),
+            param_types: params
+                .into_iter()
+                .map(|(_, ty, _)| ty.unwrap_or_default())
+                .collect(),
+            using_namespaces: [using_namespaces, built.local_using_ns].concat(),
+            using_decls: [self.local_using_decls.clone(), built.local_using_decls].concat(),
+            call_arg_types: built.call_arg_types,
+            call_receiver_types: built.call_receiver_types,
+            call_kind: built.call_kind,
+            ..CppCallableMeta::default()
+        };
+        self.lambdas.push((built.cfg, meta));
+        self.lambdas.extend(built.lambdas);
+
+        let dst = Lval::temp(self.fresh_temp(), Some(id), origin);
+        let kind = IlInstrKind::inner_function(dst.clone(), id, false);
+        self.push_instr_flags(Some(id), origin, false, true, kind);
+        Rval::new(Some(id), origin, RvalKind::Var(dst))
+    }
+
+    /// Lowers the capture list of a lambda: gives what it captures by value a copy in the scope
+    /// `copies`. Returns the `this` of the lambda.
+    fn capture(
+        &mut self,
+        list: AstNodeId,
+        body: AstNodeId,
+        copies: ScopeId,
+        types: &mut FxHashMap<SymbolId, String>,
+    ) -> Option<SymbolId> {
+        let ast = self.ast;
+        let mut this_sym = self.this_sym;
+        let mut by_value = false;
+        for &item in ast.child_ids(list) {
+            let origin = ast.origin_span(item);
+            let start = ast.node(item).span.start as usize;
+            let mark = ast.text[..start].trim_end().chars().next_back();
+            let text = ast.node_text(item).trim();
+            match (ast.node(item).kind, ast.child_ids(item)) {
+                (AstNodeKind::Identifier, _) if text == "this" => {
+                    if let (Some('*'), Some(this)) = (mark, this_sym) {
+                        let value =
+                            Rval::new(None, origin, RvalKind::Var(Lval::local(this, None, origin)));
+                        this_sym = Some(self.copy_capture(copies, text, value, types));
+                    }
+                }
+                (AstNodeKind::Identifier, _) => {
+                    let sym = self.resolver.lookup(self.cur_scope, text);
+                    match sym.filter(|&sym| !self.resolver.symbols.symbol(sym).is_global) {
+                        Some(sym) if mark == Some('&') => {
+                            self.resolver.bind(copies, text, sym);
+                        }
+                        Some(_) => {
+                            let value = self.lower_expr(item);
+                            self.copy_capture(copies, text, value, types);
+                        }
+                        None => {}
+                    }
+                }
+                // `[y = value]`
+                (_, &[name, value]) => {
+                    let ty = self.infer_expr_type(value);
+                    let value = self.lower_expr(value);
+                    let name = ast.node_text(name).trim();
+                    let sym = match &value.kind {
+                        RvalKind::Var(Lval {
+                            base: VarBase::Local(sym),
+                            offsets,
+                            ..
+                        }) if text.starts_with('&') && offsets.is_empty() => {
+                            self.resolver.bind(copies, name, *sym);
+                            *sym
+                        }
+                        _ => self.copy_capture(copies, name, value, types),
+                    };
+                    types.extend(ty.map(|ty| (sym, ty)));
+                }
+                _ => by_value |= text == "=",
+            }
+        }
+        if by_value {
+            let mut pending = vec![body];
+            while let Some(node) = pending.pop() {
+                pending.extend(ast.child_ids(node).iter().rev());
+                let name = ast.node_text(node).trim();
+                if ast.node(node).kind == AstNodeKind::Identifier
+                    && !self.resolver.scope_bindings[copies.0 as usize].contains_key(name)
+                    && let Some(sym) = self.resolver.lookup(self.cur_scope, name)
+                    && !self.resolver.symbols.symbol(sym).is_global
+                {
+                    let origin = ast.origin_span(list);
+                    let value =
+                        Rval::new(None, origin, RvalKind::Var(Lval::local(sym, None, origin)));
+                    self.copy_capture(copies, name, value, types);
+                }
+            }
+        }
+        this_sym
+    }
+
+    fn copy_capture(
+        &mut self,
+        copies: ScopeId,
+        name: &str,
+        value: Rval,
+        types: &mut FxHashMap<SymbolId, String>,
+    ) -> SymbolId {
+        let copy = self.resolver.define_synthetic(copies, name, false);
+        if let RvalKind::Var(Lval {
+            base: VarBase::Local(sym),
+            offsets,
+            ..
+        }) = &value.kind
+            && offsets.is_empty()
+            && let Some(ty) = types.get(sym).cloned()
+        {
+            types.insert(copy, ty);
+        }
+        let origin = value.origin;
+        let dst = Lval::local(copy, None, origin);
+        self.push_instr_flags(
+            None,
+            origin,
+            false,
+            true,
+            IlInstrKind::Assign { dst, src: value },
+        );
+        copy
     }
 
     fn new_block(&mut self) -> BasicBlockId {
@@ -1348,21 +1580,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 );
             }
             AstNodeKind::Lambda => {
-                self.incomplete.push(IncompleteSiteKey::new(
-                    origin.file,
-                    origin.range,
-                    IncompleteCode::UnsupportedLanguageConstruct,
-                    None,
-                ));
-                self.push_instr(
-                    Some(id),
-                    origin,
-                    IlInstrKind::Opaque {
-                        code: IncompleteCode::UnsupportedLanguageConstruct,
-                        inputs: Vec::new(),
-                        dst: None,
-                    },
-                );
+                self.lower_lambda(id);
             }
             AstNodeKind::Import => {
                 record_using_declaration(
@@ -2121,24 +2339,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 }
                 Rval::new(Some(id), origin, RvalKind::Container(elems))
             }
-            AstNodeKind::Lambda => {
-                self.incomplete.push(IncompleteSiteKey::new(
-                    origin.file,
-                    origin.range,
-                    IncompleteCode::UnsupportedLanguageConstruct,
-                    None,
-                ));
-                self.push_instr(
-                    Some(id),
-                    origin,
-                    IlInstrKind::Opaque {
-                        code: IncompleteCode::UnsupportedLanguageConstruct,
-                        inputs: Vec::new(),
-                        dst: None,
-                    },
-                );
-                Rval::new(Some(id), origin, RvalKind::Literal)
-            }
+            AstNodeKind::Lambda => self.lower_lambda(id),
             AstNodeKind::Opaque(code) => {
                 self.incomplete.push(IncompleteSiteKey::new(
                     origin.file,
@@ -2448,6 +2649,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             call_kind: self.call_kind,
             local_using_ns: self.local_using_ns,
             local_using_decls: self.local_using_decls,
+            lambdas: self.lambdas,
         }
     }
 }

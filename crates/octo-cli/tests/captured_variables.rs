@@ -455,6 +455,85 @@ fn a_trace_shows_where_the_variable_is_captured() {
     }
 }
 
+/// [`check`] for the body of a C++ function.
+fn check_cpp(body: &str) -> Value {
+    check("cpp", &format!("void f() {{\n{body}\n}}\n"))
+}
+
+#[test]
+fn a_cpp_lambda_sees_a_captured_variable_however_it_is_captured() {
+    for body in [
+        "auto d = src();\nrun([&]{ sink(d); }); // reached",
+        "auto d = src();\nrun([&d]{ sink(d); }); // reached",
+        "auto d = src();\nrun([=]{ sink(d); }); // reached",
+        "auto d = src();\nrun([d]{ sink(d); }); // reached",
+        "auto d = src();\nrun([e = d]{ sink(e); }); // reached",
+        "auto d = src();\nrun([e = std::move(d)]() mutable { sink(e); }); // reached",
+        "auto d = src();\nrun([&e = d]{ sink(e); }); // reached",
+        "auto d = src();\nauto g = [&](auto x) -> int { sink(d); return 1; }; // reached\ng(1);",
+        "auto d = src();\n[&]{ sink(d); }(); // reached",
+        "auto d = src();\nstd::thread t([&]{ sink(d); }); // reached",
+        "auto d = src();\nstd::function<void()> g = [&]{ sink(d); }; // reached",
+        "auto d = src();\nreturn [=]{ sink(d); }; // reached",
+        "auto d = src();\nhandlers.push_back([=]{ sink(d); }); // reached",
+        "auto d = src();\nrun([&]{ run([&]{ sink(d); }); }); // reached",
+        "auto d = src();\nrun([=]{ run([=]{ sink(d); }); }); // reached",
+    ] {
+        check_cpp(body);
+        check_cpp(
+            &body
+                .replace("src()", "clean(src())")
+                .replace("// reached", ""),
+        );
+    }
+}
+
+#[test]
+fn a_cpp_capture_by_value_is_a_copy() {
+    for body in [
+        "const char *d = \"\";\nrun([&]{ sink(d); }); // reached\nd = src();",
+        "const char *d = \"\";\nrun([=]{ sink(d); });\nd = src();",
+        "const char *d = \"\";\nrun([d]{ sink(d); });\nd = src();",
+        "const char *d = \"\", *e = \"\";\nrun([=, &e]{ sink(d); sink(e); }); // reached\ne = src();",
+        "const char *d = \"\", *e = \"\";\nrun([&, e]{ sink(e); });\ne = src();",
+        "const char *x = \"\";\nrun([&]{ x = src(); });\nsink(x); // reached",
+        "const char *x = \"\";\nrun([=]() mutable { x = src(); });\nsink(x);",
+        "const char *x = \"\";\nauto g = [x]() mutable {\nsink(x); // reached\nx = src();\n};\ng();\ng();\nsink(x);",
+        "char b[9];\nrun([&]{ strcpy(b, src()); });\nsink(b); // reached",
+        "S s;\nrun([&]{ s.a = src(); });\nsink(s.a); // reached\nsink(s.b);",
+        "auto get = [d = src()]{ return d; };\nsink(get()); // reached",
+        "auto set = [&](auto v) { sink(v); }; // reached\nset(src());",
+        "auto set = [&](auto v) { sink(v); };\nset(1);\nuse(src());",
+        "auto d = src();\nrun([&](const char *d) { sink(d); });",
+        "auto d = src();\nrun([&]{ const char *d = \"\"; sink(d); });",
+        "const char *d = \"\";\nauto g = [&]{ sink(d); };\ng();\nd = src();",
+        "const char *d = \"\";\n{\nrun([&]{ sink(d); });\nauto d = src();\nuse(d);\n}",
+    ] {
+        check_cpp(body);
+    }
+}
+
+#[test]
+fn a_cpp_lambda_captures_this() {
+    for list in ["this", "&", "=", "*this"] {
+        for value in ["src()", "\"\""] {
+            let reached = if value == "src()" { "// reached" } else { "" };
+            check(
+                "cpp",
+                &format!(
+                    "struct S {{\nconst char *a, *b;\nvoid show() {{ sink(a); }} {reached}\nvoid f() {{\na = {value};\n\
+                     run([{list}]{{ sink(this->a); }}); {reached}\nrun([{list}]{{ sink(a); }}); {reached}\n\
+                     run([{list}]{{ sink(b); }});\nrun([{list}]{{ show(); }});\n}}\n}};\n"
+                ),
+            );
+        }
+    }
+    check(
+        "cpp",
+        "struct S {\nconst char *a, *b;\nvoid f() {\nrun([this]{ a = src(); });\nsink(a); // reached\nsink(b);\n}\n};\n",
+    );
+}
+
 #[test]
 fn a_go_literal_knows_the_types_of_its_variables() {
     check(
@@ -469,6 +548,13 @@ fn a_go_literal_knows_the_types_of_its_variables() {
          type Q struct{}\nfunc (q *Q) Do(v string) { sink(v) }\n\
          func f(r *R, q *Q) {\n\treg(func() { r.Do(src()); q.Do(\"\") })\n}\n",
     );
+}
+
+#[test]
+fn a_cpp_lambda_without_a_capture_is_analyzed() {
+    check_cpp("auto g = []{ sink(src()); }; // reached\ng();");
+    check_cpp("auto g = []{ sink(clean(src())); };\ng();");
+    check_cpp("auto g = []{ src(); sink(\"\"); };\ng();");
 }
 
 #[test]
@@ -504,6 +590,13 @@ fn a_captured_parameter_that_is_replaced_does_not_change_the_argument() {
             "package m\nfunc g(c string) {\n\tfunc() { func() { c = src() }() }()\n\tsink(c) // reached\n}\n\
              func m(c *T) { func() { c.v = src() }() }\n\
              func f(y *T) {\n\tx := \"\"\n\tg(x)\n\tsink(x)\n\tm(y)\n\tsink(y.v) // reached\n}\n",
+        ),
+        (
+            "cpp",
+            "void g(std::string c) { [&]{ c = src(); }(); }\nvoid r(std::string &c) { [&]{ c = src(); }(); }\n\
+             void b(char *c) { [&]{ [&]{ strcpy(c, src()); }(); }(); }\nvoid d(char *c) { [&]{ c = src(); }(); }\n\
+             void f(char *p, char *q) {\nstd::string x, y;\ng(x);\nsink(x);\nr(y);\nsink(y); // reached\n\
+             b(p);\nsink(p); // reached\nd(q);\nsink(q);\n}\n",
         ),
     ] {
         check(language, code);

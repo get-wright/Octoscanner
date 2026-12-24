@@ -2570,3 +2570,182 @@ fn a_file_included_through_a_macro_is_noticed_when_it_appears() {
         &["--report-lost-taint"],
     );
 }
+
+/// Captured variables tie an inner function to the one around it, so an edit to one of them
+/// changes what is found in the other, and in the files that call them.
+#[test]
+fn captured_variables_match_cold_scan_across_edits() {
+    // Each language: the file with the inner function, a file that uses it, and the edits.
+    type Edits<'a> = &'a [(&'a str, &'a str, usize)];
+    let python: Edits = &[
+        ("capture", "def f(d):\n    run(lambda: sink(d))\n", 1),
+        (
+            "the inner function moves",
+            "\n\ndef f(d):\n    run(lambda: sink(d))\n",
+            1,
+        ),
+        (
+            "the outer variable is cleaned",
+            "def f(d):\n    d = ''\n    run(lambda: sink(d))\n",
+            0,
+        ),
+        (
+            "it is a parameter instead",
+            "def f(d):\n    run(lambda d: sink(d))\n",
+            0,
+        ),
+        ("no capture", "def f(d):\n    run(lambda: sink(1))\n", 0),
+        (
+            "the inner function loses the value",
+            "def f(d):\n    run(lambda: mystery(d))\n",
+            0,
+        ),
+        (
+            "an inner definition",
+            "def f(d):\n    def g():\n        sink(d)\n    g()\n",
+            1,
+        ),
+        (
+            "its variable is its own",
+            "def f(d):\n    def g():\n        d = ''\n        sink(d)\n    g()\n",
+            0,
+        ),
+        (
+            "it writes",
+            "def f(d):\n    x = ''\n    def g():\n        nonlocal x\n        x = d\n    g()\n    sink(x)\n",
+            1,
+        ),
+        (
+            "it writes to its own",
+            "def f(d):\n    x = ''\n    def g():\n        x = d\n    g()\n    sink(x)\n",
+            0,
+        ),
+        ("no inner function", "def f(d):\n    sink(d)\n", 1),
+        (
+            "a second one before it",
+            "def f(d):\n    run(lambda: 1)\n    run(lambda: sink(d))\n",
+            1,
+        ),
+    ];
+    let go: Edits = &[
+        (
+            "capture",
+            "package m\nfunc f(d string) {\n\trun(func() { sink(d) })\n}\n",
+            1,
+        ),
+        (
+            "the outer variable is cleaned",
+            "package m\nfunc f(d string) {\n\td = \"\"\n\trun(func() { sink(d) })\n}\n",
+            0,
+        ),
+        (
+            "the inner one hides it",
+            "package m\nfunc f(d string) {\n\trun(func() { d := \"\"; sink(d) })\n}\n",
+            0,
+        ),
+        (
+            "the outer one is hidden",
+            "package m\nfunc f(d string) {\n\t{\n\t\td := \"\"\n\t\trun(func() { sink(d) })\n\t}\n}\n",
+            0,
+        ),
+        (
+            "it loses the value",
+            "package m\nfunc f(d string) {\n\trun(func() { mystery(d) })\n}\n",
+            0,
+        ),
+        (
+            "it writes",
+            "package m\nfunc f(d string) {\n\tx := \"\"\n\tfunc() { x = d }()\n\tsink(x)\n}\n",
+            1,
+        ),
+        (
+            "no inner function",
+            "package m\nfunc f(d string) {\n\tsink(1)\n}\n",
+            0,
+        ),
+        (
+            "captured again",
+            "package m\nfunc f(d string) {\n\tg := func() { sink(d) }\n\tg()\n}\n",
+            1,
+        ),
+    ];
+    let cpp: Edits = &[
+        (
+            "capture",
+            "void f(const char *d) {\n\trun([&]{ sink(d); });\n}\n",
+            1,
+        ),
+        (
+            "cleaned before",
+            "void f(const char *d) {\n\td = \"\";\n\trun([&]{ sink(d); });\n}\n",
+            0,
+        ),
+        (
+            "tainted after a copy",
+            "void f(const char *d) {\n\tconst char *x = \"\";\n\trun([=]{ sink(x); });\n\tx = d;\n}\n",
+            0,
+        ),
+        (
+            "tainted after a reference",
+            "void f(const char *d) {\n\tconst char *x = \"\";\n\trun([&]{ sink(x); });\n\tx = d;\n}\n",
+            1,
+        ),
+        (
+            "a new variable",
+            "void f(const char *d) {\n\trun([d = \"\"]{ sink(d); });\n}\n",
+            0,
+        ),
+        (
+            "it loses the value",
+            "void f(const char *d) {\n\trun([=]{ mystery(d); });\n}\n",
+            0,
+        ),
+        ("no lambda", "void f(const char *d) {\n\tsink(d);\n}\n", 1),
+    ];
+    for (language, file, user, edits) in [
+        (
+            "python",
+            "inner.py",
+            ("user.py", "from inner import f\n\ndef k():\n    f(src())\n"),
+            python,
+        ),
+        (
+            "go",
+            "inner.go",
+            ("user.go", "package m\nfunc k() { f(src()) }\n"),
+            go,
+        ),
+        (
+            "cpp",
+            "inner.cpp",
+            (
+                "user.cpp",
+                "void f(const char *d);\nvoid k() { f(src()); }\n",
+            ),
+            cpp,
+        ),
+    ] {
+        let rules_yaml = GAP_RULES.replace("[python, c]", &format!("[{language}]"));
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: &rules_yaml,
+        }];
+        let mut adapter = InMemoryWatchAdapter::from_files([(file, edits[0].1), user]);
+        let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+        // The last edit goes back to the first text.
+        for &(label, content, findings) in edits.iter().skip(1).chain(&edits[..1]) {
+            adapter.write(file, content);
+            let result = engine.poll_and_apply(&mut adapter);
+            let label = format!("{language}: {label}");
+            assert_matches_cold(
+                &label,
+                &result.report,
+                result.exit_code,
+                &adapter,
+                &rules_yaml,
+                &["--report-lost-taint"],
+            );
+            assert_eq!(result.report.findings.len(), findings, "[{label}]");
+        }
+    }
+}

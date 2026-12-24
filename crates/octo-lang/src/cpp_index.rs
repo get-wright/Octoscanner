@@ -19,6 +19,7 @@ use crate::cpp_cfg::{
     strip_template_args,
 };
 use crate::header_lookup::{Fitting, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude};
+use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
@@ -98,6 +99,7 @@ pub struct CppFuncSummary {
     pub using_decls: Vec<String>,
     pub origin: OriginSpan,
     pub calls: Vec<CppCallHint>,
+    pub inner_calls: Vec<InnerCall>,
 }
 
 /// Lightweight per-file C++ export & call-hint summary.
@@ -159,6 +161,9 @@ impl CppFileIndexSummary {
         for f in &mut self.funcs {
             f.origin.file = map_file(f.origin.file);
             for c in &mut f.calls {
+                c.origin.file = map_file(c.origin.file);
+            }
+            for c in &mut f.inner_calls {
                 c.origin.file = map_file(c.origin.file);
             }
         }
@@ -279,6 +284,7 @@ fn extract_summary_from_lowered(
             using_decls: meta.using_decls.clone(),
             origin: cfg.origin,
             calls,
+            inner_calls: inner_calls(cfg, ast),
         });
     }
 
@@ -911,8 +917,15 @@ pub fn build_cpp_program_model_from_summaries(
             let Some(&caller_fid) = local_to_func.get(&(summary.file_id, f.callable)) else {
                 continue;
             };
+            let caller = (summary.file_id, f.callable);
+            for (key, site) in inner_call_sites(&local_to_func, caller, &f.inner_calls) {
+                call_graph.insert_site(key, site);
+            }
             for call in &f.calls {
                 let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
+                if call_graph.site(&site_key).is_some() {
+                    continue;
+                }
                 let Some(ref raw_callee) = call.callee_name else {
                     // Dynamic / indirect call (function pointer, member pointer, callable expr):
                     // never silently skip (ADR 0002).
