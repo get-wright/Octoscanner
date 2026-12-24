@@ -317,6 +317,9 @@ pub struct Nesting {
     /// They act as further parameters passed by reference ([`ParamRef::Captured`]), and go by the
     /// same [`SymbolId`] in every function of the file.
     pub captures: Vec<CapturedVar>,
+    /// Those of `captures` that an inner function created elsewhere, which may run at any time,
+    /// uses as well. It may see a value that is replaced before this function ends.
+    pub shared: BTreeSet<SymbolId>,
     /// The inner functions of the file that a call may run.
     pub runs: BTreeMap<IlNodeId, Vec<CallableId>>,
     /// The variable a call by name goes through, if it is not known what that holds, or if the

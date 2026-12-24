@@ -866,3 +866,19 @@ fn an_inner_function_that_would_run_too_often_is_reported() {
     let many = check("python", &format!("{}\n", program(30)));
     assert_eq!(many["completeness"]["summary"]["degradation"][code], 1);
 }
+
+#[test]
+fn a_value_that_another_function_may_see_before_it_is_replaced_is_reported() {
+    let program = |body: &str| {
+        let code = format!(
+            "def f(reg, mid):\n    d = \"\"\n    def r():\n        sink(d)\n    reg(r)\n    \
+             def w():\n        nonlocal d\n        {}\n    w()\n",
+            body.replace('\n', "\n        ")
+        );
+        let report = check("python", &code);
+        report["completeness"]["complete"].as_bool().unwrap()
+    };
+    assert!(!program("d = src()\nmid()\nd = \"\""));
+    assert!(program("d = \"a\"\nmid()\nd = \"\""));
+    assert!(program("e = src()\ne = \"\""));
+}

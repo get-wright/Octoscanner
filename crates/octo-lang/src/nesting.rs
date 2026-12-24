@@ -185,6 +185,25 @@ pub(crate) fn link_inner_functions(
         pending.push(func);
     }
 
+    let mut seen_by: BTreeMap<SymbolId, BTreeSet<usize>> = BTreeMap::new();
+    for &func in &escaped {
+        for var in &cfgs[func].nesting.captures {
+            seen_by.entry(var.symbol).or_default().insert(func);
+        }
+    }
+    for &func in &inner {
+        let is_other = |other: &usize| {
+            let mut own = created.iter().filter(|(creator, ..)| *creator == func);
+            *other != func && own.all(|(_, _, created)| created != other)
+        };
+        let vars = cfgs[func].nesting.captures.iter().map(|var| var.symbol);
+        let shared = vars.filter(|var| {
+            let others = seen_by.get(var).into_iter().flatten();
+            others.into_iter().any(is_other)
+        });
+        cfgs[func].nesting.shared = shared.collect();
+    }
+
     for &(creator, instr, func) in &created {
         if escaped.contains(&func) {
             let callable = cfgs[func].callable;

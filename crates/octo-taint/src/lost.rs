@@ -19,7 +19,7 @@ use crate::solver::TaintLimits;
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
-    ParamRef, ProgramModel, Rval, RvalKind, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    ParamRef, ProgramModel, Rval, RvalKind, SymbolId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -683,11 +683,31 @@ impl Function<'_> {
         origins | if is_source { SOURCE } else { 0 }
     }
 
+    /// The origins that captured variable `symbol` has when the function is called.
+    fn own_bits(&self, symbol: SymbolId) -> Origins {
+        let params = self.cfg.all_params();
+        params
+            .filter(|&(_, param)| param == symbol)
+            .fold(0, |acc, (param, _)| acc | param_bit(param))
+    }
+
     /// Sets `dst` to a value with `origins`.
     fn assign(&mut self, instr: &IlInstr, dst: &Lval, origins: Origins, env: &mut Env) {
         if !dst.offsets.is_empty() {
             self.store(instr, dst.base, origins, env);
             return;
+        }
+        if let VarBase::Local(symbol) = dst.base
+            && self.cfg.nesting.shared.contains(&symbol)
+        {
+            // What this function put there is replaced, but another may have run in between.
+            let replaced = env.get(&dst.base).copied().unwrap_or(0);
+            let own = self.own_bits(symbol);
+            self.unsupported(
+                dst.origin.file,
+                dst.origin.range,
+                replaced & !origins & !own,
+            );
         }
         if origins == 0 {
             env.remove(&dst.base);
