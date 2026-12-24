@@ -13,7 +13,10 @@
 use crate::IncludeFacts;
 use crate::LoweredFile;
 use crate::ParseLimits;
-use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
+use crate::c_preproc::{
+    PreprocConfig, identifier_len, is_declaration_or_statement_word, preprocess_c,
+    scan_cpp_raw_string_end,
+};
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
@@ -21,7 +24,7 @@ use octo_core::{
     NormalizedAst, PatternHole, SpanMap,
 };
 use rustc_hash::FxHashMap;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -82,7 +85,8 @@ fn parse_and_lower_buffer(
 ) -> LoweredFile {
     let mut cancelled = false;
     let mut timed_out = false;
-    let bytes = text.as_bytes();
+    let without_macros = hide_class_macros(&text);
+    let bytes = without_macros.as_deref().unwrap_or(text.as_bytes());
     let deadline = limits.deadline;
     let cancel = limits.cancel;
 
@@ -144,6 +148,84 @@ fn parse_and_lower_buffer(
             }
         }
     }
+}
+
+/// The text with spaces in place of macros that nothing defines before the name of a class, as `API` in
+/// `class API S { ... }`. Two names there are no valid code, so all but the last are macros. `None` if
+/// there are none.
+fn hide_class_macros(text: &str) -> Option<Vec<u8>> {
+    let mut hidden: Option<Vec<u8>> = None;
+    for key in ["class", "struct", "union"] {
+        for (at, _) in text.match_indices(key) {
+            let is_word = !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let after = at + key.len();
+            if !is_word || !text[after..].starts_with(|c: char| c.is_ascii_whitespace()) {
+                continue;
+            }
+            for macro_span in class_macros(text, after, key) {
+                let bytes = hidden.get_or_insert_with(|| text.as_bytes().to_vec());
+                for byte in &mut bytes[macro_span] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+            }
+        }
+    }
+    hidden
+}
+
+/// The macros between the keyword `key`, which ends at `at`, and the name of the class it defines.
+fn class_macros(text: &str, mut at: usize, key: &str) -> Vec<Range<usize>> {
+    let blanks = |at: usize| text[at..].len() - text[at..].trim_start().len();
+    let mut names: Vec<Range<usize>> = Vec::new();
+    loop {
+        at += blanks(at);
+        let end = at + identifier_len(&text[at..]);
+        if end == at || &text[at..end] == "final" {
+            break;
+        }
+        names.push(at..end);
+        at = end;
+        // `API(1) S`. Later parentheses can be those of a function.
+        let open = at + blanks(at);
+        if names.len() == 1 && text[open..].starts_with('(') {
+            let Some(len) = closing_len(&text[open..], '(', ')') else {
+                return Vec::new();
+            };
+            at = open + len;
+            names[0].end = at;
+        }
+    }
+    if names.pop().is_none() || names.is_empty() {
+        return names;
+    }
+    let rest = &text[at..];
+    let head = rest.find(['{', '}', ';', '(', ')', '=']);
+    let body = head.map_or("", |brace| &rest[brace..]);
+    // `struct stat st{};` is a variable.
+    let defines_class = body.starts_with('{')
+        && match rest.chars().next() {
+            Some('{') if key != "class" => {
+                closing_len(body, '{', '}').is_some_and(|len| body[..len].contains(';'))
+            }
+            next => next.is_some_and(|c| "{:<f".contains(c)),
+        };
+    names.retain(|name| {
+        let word = &text[name.start..name.start + identifier_len(&text[name.start..])];
+        defines_class && !is_declaration_or_statement_word(word)
+    });
+    names
+}
+
+/// Length of the part of `text`, which starts with `open`, up to and with the `close` that ends it.
+fn closing_len(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0i32;
+    let end = text.find(|c| {
+        depth += i32::from(c == open) - i32::from(c == close);
+        depth == 0
+    })?;
+    Some(end + close.len_utf8())
 }
 
 /// Lowers an already-parsed C or C++ pattern CST into `NormalizedAst`.

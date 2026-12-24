@@ -1044,3 +1044,61 @@ rules:
         "expected cross-file constructor->implicit destructor finding at mod_impl.cpp:13: {hits:?}"
     );
 }
+
+/// `class API S { ... }` when nothing says what `API` is, because its header was not found.
+#[test]
+fn a_class_with_an_unknown_macro_before_its_name_is_analyzed() {
+    let proj = TempProject::new("class-macro");
+    proj.write(
+        "app.cpp",
+        r#"#include "generated/export.h"
+class API Command {
+    std::string text, other;
+public:
+    Command() : other("ls") {}
+    void set(std::string x) { text = x; }
+    void run() { system(text); }
+    void safe() { system(other); }
+};
+class API(1) OLD Worker final : public Command {
+    std::string text;
+public:
+    Worker() : text("ls") {}
+    void set(std::string x);
+    void run() { system(text); }
+};
+void Worker::set(std::string x) { text = x; }
+struct API Box { std::string text; };
+int main() {
+    struct stat info{};
+    Command c;
+    c.set(getenv("A"));
+    c.run();
+    c.safe();
+    Worker w;
+    w.set(getenv("B"));
+    w.run();
+    Box b;
+    b.text = getenv("C");
+    system(b.text);
+    system(info.name);
+}
+"#,
+    );
+    let taint = write_cmd_taint_rule(&proj);
+    let (code, json, stderr) = scan_json(proj.path(), &taint, &[]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let lines: Vec<u64> = finding_files_and_lines(&json)
+        .iter()
+        .map(|(_, _, line)| *line)
+        .collect();
+    assert_eq!(lines, [7, 15, 30]);
+    let codes: Vec<&str> = json["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"MISSING_HEADER"), "{codes:?}");
+    assert!(!codes.contains(&"SYNTAX_PARSE_ERROR"), "{codes:?}");
+}
