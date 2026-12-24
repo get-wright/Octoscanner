@@ -147,13 +147,11 @@ pub(crate) fn widen<'a>(
     seen: impl Iterator<Item = &'a [LvalOffset]> + Clone,
     max_depth: usize,
 ) -> Option<Vec<LvalOffset>> {
-    if new.iter().any(is_any_depth) {
-        return None;
-    }
+    let is_open = |path: &[LvalOffset]| path.last().is_some_and(is_any_depth);
     // The longest recorded path gives the smallest repeated part; its value breaks ties.
     let (old, prefix) = seen
         .clone()
-        .filter(|old| old.len() < new.len() && !old.iter().any(is_any_depth))
+        .filter(|old| old.len() < new.len() && is_open(old) == is_open(new))
         .filter_map(|old| {
             let common = old.iter().zip(new).take_while(|(a, b)| a == b).count();
             let prefix = (0..=common).rev().find(|&u| new.ends_with(&old[u..]))?;

@@ -1502,6 +1502,27 @@ fn a_ring_of_calls_that_nests_its_result_settles() {
     assert_eq!(out.gap_count("SCC_FIXPOINT_BUDGET_EXCEEDED"), 0);
 }
 
+/// `g` reads too many fields to tell them apart, so the sink gets "anything below" `n.p`. The
+/// recursion walks to it over any number of `e`, which must become one path.
+#[test]
+fn a_recursion_to_anything_below_a_field_settles_at_once() {
+    let mut code = String::from("def g(n):\n    x = 1\n");
+    for i in 0..20 {
+        code += &format!("    if n.k == {i}:\n        x = n.g{i}\n");
+    }
+    code += "    sink(x)\ndef f(n):\n    g(n.p)\n    f(n.e)\n";
+    code += "def main(n):\n    n.e.e.p.g1 = src()\n    f(n)\n";
+    let sink = 2 + 2 * 20 + 1;
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let rounds = ["--max-scc-rounds", "5"];
+    let out = scan(&rules, &[("a.py", &code)], &rounds);
+    assert_eq!(out.findings(), lines("a.py", &[sink]));
+    assert_eq!(out.gap_count("SCC_FIXPOINT_BUDGET_EXCEEDED"), 0);
+    let beside = code.replace("n.e.e.p.g1", "n.e.e.q.g1");
+    let out = scan(&rules, &[("a.py", &beside)], &rounds);
+    assert_eq!(out.findings(), BTreeSet::new());
+}
+
 /// A loop or a recursion that can step to twelve fields finds twelve walks at once. Together they
 /// must stay one walk over twelve fields, not overflow into "anything below the parameter".
 #[test]
