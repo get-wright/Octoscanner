@@ -1087,6 +1087,26 @@ func afterCall(isOn bool) {
 }
 
 
+=== source-is-var-with-address
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: var $P = $X
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	x := "ok"
+	var p = &x
+	q := &x
+	sink(p) //~ report
+	sink(q)
+}
+
+
 === source-is-address-in-one-branch
 --- rule
 mode: taint

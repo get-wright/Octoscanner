@@ -1588,23 +1588,40 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         // Like any other read, this notes which variable the name stands for.
         self.resolver.resolve_read(name);
-        let at = |id| (id, self.ast.node(id).span);
+        let assignment = pointee.assignment.map(|id| self.with_declaration(id));
+        let assignment = assignment.unwrap_or_default();
         let mut route = vec![id];
         if pointee.name == pointee.address {
-            route.extend(pointee.assignment);
+            route.extend(assignment);
             route.push(pointee.address);
         } else {
             // The assignment comes last, since `p, q := &x, &y` has several addresses.
             route.extend([pointee.address, pointee.name]);
-            route.extend(pointee.assignment);
+            route.extend(assignment);
         }
-        for step in route.windows(2) {
-            self.addresses.insert(step[0], at(step[1]));
-        }
+        self.lead_back(&route);
         if self.is_changed_since(pointee.evaluated, pointee.var) {
             self.changed_since_address.insert(id);
         }
         Some(pointee.var)
+    }
+
+    /// The assignment `id`, with the `var` statement that consists of it.
+    fn with_declaration(&self, id: AstNodeId) -> Vec<AstNodeId> {
+        let parent = self.ast.node(id).parent;
+        let declaration = parent.filter(|&parent| {
+            let is_declaration = self.ast.node(parent).kind == AstNodeKind::Declaration;
+            is_declaration && self.ast.child_ids(parent).len() == 1
+        });
+        std::iter::once(id).chain(declaration).collect()
+    }
+
+    /// Gives each expression in `route` the effect of a rule that matches one of those after it.
+    fn lead_back(&mut self, route: &[AstNodeId]) {
+        for step in route.windows(2) {
+            let span = self.ast.node(step[1]).span;
+            self.addresses.insert(step[0], (step[1], span));
+        }
     }
 
     /// Whether the instruction `first` or a later one may have written to `var`, or to what it is
@@ -1694,8 +1711,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         };
         // Reads nothing, at a node that leads back to the assignment.
         let target = self.ast.child_ids(assignment)[0];
-        let span = self.ast.node(assignment).span;
-        self.addresses.insert(target, (assignment, span));
+        let mut route = vec![target];
+        route.extend(self.with_declaration(assignment));
+        self.lead_back(&route);
         let (target, target_origin) = self.position(target);
         let nothing = Lval::temp(self.fresh_temp(), target, target_origin);
         let nothing = Rval::new(target, target_origin, RvalKind::Var(nothing));
