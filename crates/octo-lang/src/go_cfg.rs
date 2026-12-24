@@ -737,15 +737,28 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         };
         self.update_pointers(&shared);
         let id = self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
+        let nowhere = self.outside_of_rules();
         for pointer in shared {
-            let dst = whole_var(self.ptr_aliases[&pointer], None, origin);
-            let read = |place: Lval| Box::new(Rval::new(None, origin, RvalKind::Var(place)));
-            let both =
-                RvalKind::Binary(read(dst.clone()), read(Lval::local(pointer, None, origin)));
-            let src = Rval::new(None, origin, both);
-            self.push_instr(None, origin, false, true, IlInstrKind::Assign { dst, src });
+            let var = whole_var(self.last_pointed(pointer), None, nowhere);
+            let pointer = Lval::local(pointer, None, nowhere);
+            let read = |place| Box::new(Rval::new(None, nowhere, RvalKind::Var(place)));
+            let both = RvalKind::Binary(read(var.clone()), read(pointer));
+            self.assign_silently(var, Rval::new(None, nowhere, both));
         }
         id
+    }
+
+    /// Adds an assignment that is not in the source code.
+    fn assign_silently(&mut self, dst: Lval, src: Rval) {
+        let kind = IlInstrKind::Assign { dst, src };
+        self.push_instr(None, self.outside_of_rules(), false, true, kind);
+    }
+
+    /// The position of an instruction that is not in the source code, which no pattern matches.
+    fn outside_of_rules(&self) -> OriginSpan {
+        let mut origin = self.ast.origin_span(self.node);
+        origin.range.start = origin.range.end;
+        origin
     }
 
     fn push_instr(
@@ -1185,24 +1198,37 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     }
 
     /// `&var`, as the value of a pointer.
-    fn address_of(&self, mut var: VarBase, id: Option<AstNodeId>, origin: OriginSpan) -> Rval {
+    fn address_of(&self, var: VarBase, id: Option<AstNodeId>, origin: OriginSpan) -> Rval {
         // What a pointer to a pointer leads to is only up to date in the last variable.
-        while let VarBase::Local(symbol) = var
-            && let Some(&next) = self.ptr_aliases.get(&symbol)
-        {
-            var = next;
-        }
+        let var = match var {
+            VarBase::Local(symbol) => self.last_pointed(symbol),
+            _ => var,
+        };
         let var = Rval::new(id, origin, RvalKind::Var(whole_var(var, id, origin)));
         Rval::new(id, origin, RvalKind::Unary(Box::new(var)))
     }
 
+    /// The variable at the end of `pointer`, `*pointer`, `**pointer` and so on.
+    fn last_pointed(&self, pointer: SymbolId) -> VarBase {
+        let mut var = VarBase::Local(pointer);
+        // Pointers may point to each other in a circle.
+        for _ in 0..self.ptr_aliases.len() {
+            match var {
+                VarBase::Local(symbol) if let Some(&next) = self.ptr_aliases.get(&symbol) => {
+                    var = next;
+                }
+                _ => break,
+            }
+        }
+        var
+    }
+
     /// Gives each of `pointers` its value: a copy of what it points to.
     fn update_pointers(&mut self, pointers: &[SymbolId]) {
-        let origin = self.ast.origin_span(self.node);
+        let nowhere = self.outside_of_rules();
         for &pointer in pointers {
-            let dst = Lval::local(pointer, None, origin);
-            let src = self.address_of(self.ptr_aliases[&pointer], None, origin);
-            self.push_instr(None, origin, false, true, IlInstrKind::Assign { dst, src });
+            let src = self.address_of(VarBase::Local(pointer), None, nowhere);
+            self.assign_silently(Lval::local(pointer, None, nowhere), src);
         }
     }
 

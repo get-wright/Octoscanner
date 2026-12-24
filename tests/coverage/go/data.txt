@@ -301,6 +301,56 @@ func f() {
 	sink(y.v)
 }
 
+=== pointer-to-itself
+package m
+
+func f() {
+	var p, q any
+	p = &p
+	sink(p)
+	p = &q
+	q = &p
+	sink(q)
+	q = src()
+	sink(q) //~ report
+}
+
+=== call-next-to-captured-pointer
+package m
+
+func use(p *string) {}
+
+func f() {
+	x, y := "", ""
+	p := &x
+	defer func() { use(p) }()
+	y = src()
+	sink(x)
+	sink(*p)
+	sink(y) //~ report
+}
+
+=== sanitizer-next-to-captured-pointer
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sanitizers: [{pattern: clean(...)}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+func use(p *string) {}
+
+func f() {
+	x := src()
+	p := &x
+	defer func() { use(p) }()
+	y := clean("a")
+	sink(y)
+	sink(x) //~ report
+	sink(*p) //~ report
+}
+
 === pointer-to-pointer
 package m
 
