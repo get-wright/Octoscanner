@@ -559,6 +559,7 @@ fn is_declaration_or_statement_word(word: &str) -> bool {
 /// other. What is inside parentheses is not looked at.
 fn is_expression(tokens: &[PpToken]) -> bool {
     let mut depth = 0i32;
+    let mut open_conditionals = 0i32;
     let mut last: Option<Piece<'_>> = None;
     for tok in tokens.iter().filter(|t| t.kind != TokKind::Newline) {
         let nesting = tok.nesting();
@@ -568,6 +569,7 @@ fn is_expression(tokens: &[PpToken]) -> bool {
             return false;
         }
         if depth == 0 && nesting >= 0 {
+            open_conditionals += conditional_nesting(tok.text);
             // After `)`, which can end a cast, another value can follow.
             let after_value = last.is_some_and(Piece::ends_value);
             let starts_value = !after_value || last.is_some_and(|t| t.text == ")");
@@ -579,19 +581,20 @@ fn is_expression(tokens: &[PpToken]) -> bool {
                 TokKind::Number | TokKind::CharLit | TokKind::AltOpen => starts_value,
                 TokKind::AltNext => false,
                 _ => match tok.text {
-                    "," | ";" => false,
+                    "," => after_value && open_conditionals > 0,
+                    ";" => false,
                     "(" | "[" | "+" | "-" | "*" | "&" | "!" | "~" | "++" | "--" | "::" => true,
                     _ => after_value,
                 },
             };
-            if !fits {
+            if !fits || open_conditionals < 0 {
                 return false;
             }
         }
         depth += nesting.max(0);
         last = Some(tok);
     }
-    depth == 0 && last.is_some_and(Piece::ends_value)
+    depth == 0 && open_conditionals == 0 && last.is_some_and(Piece::ends_value)
 }
 
 /// Whether `tokens` are only a name, so that they can be a value or a type.
@@ -743,13 +746,24 @@ fn statement_end(rest: &VecDeque<PpToken>) -> Option<usize> {
 /// template with several arguments.
 fn value_end(rest: &VecDeque<PpToken>, ends: &[&str]) -> Option<usize> {
     let mut depth = 0i32;
+    let mut open_conditionals = 0i32;
     let end = rest.iter().position(|t| {
         let is_end = depth == 0 && ends.contains(&t.text.as_str());
+        if depth == 0 {
+            open_conditionals += conditional_nesting(&t.text);
+        }
         depth += t.nesting();
-        is_end || depth < 0
+        // `a ? b, c : d`
+        is_end && (open_conditionals == 0 || t.text != ",") || depth < 0
     })?;
     let is_template = rest[end].text == "," && rest.iter().take(end).any(|t| t.text == "<");
-    (ends.contains(&rest[end].text.as_str()) && !is_template).then_some(end)
+    let is_whole = ends.contains(&rest[end].text.as_str()) && open_conditionals == 0;
+    (is_whole && !is_template).then_some(end)
+}
+
+/// Whether it opens a `a ? b : c`, or closes it as far as anything can stand in the middle.
+fn conditional_nesting(text: &str) -> i32 {
+    i32::from(text == "?") - i32::from(text == ":")
 }
 
 /// What a `{` after `head` opens.

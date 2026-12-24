@@ -327,6 +327,22 @@ out: sink(one); //~ report
     { sink(clean); }
 }
 
+=== macro-name-before-comma-in-conditional
+#ifdef FOO
+#define NAME first
+#else
+#define NAME second
+#endif
+int main(int argc, char **v) {
+    char *first = "x", *second = "x", *third = src();
+    char *a = argc ? NAME, third : 0, *b = "x";
+    char *c = argc ? argc ? NAME : 0, NAME : 0, *d = NAME;
+    sink(a); //~ report
+    sink(b);
+    sink(c);
+    sink(d);
+}
+
 === macro-names-other-function
 static void f(char *x) { sink("f"); }
 static void g(char *x) { sink(x); } //~ report
