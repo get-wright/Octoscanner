@@ -1,0 +1,110 @@
+Variables that a lambda takes from the function around it.
+
+=== captured-by-reference
+int main() {
+    std::string x = src();
+    auto g = [&] { sink(x); }; //~ report, gap #19
+    g();
+}
+
+=== captured-by-value
+int main() {
+    std::string x = src();
+    auto g = [=] { sink(x); }; //~ report, gap #19
+    g();
+}
+
+=== captured-by-value-then-cleaned-outside
+int main() {
+    std::string x = src();
+    auto g = [x] { sink(x); }; //~ report, gap #19
+    x = "ok";
+    g();
+}
+
+=== captured-by-reference-and-set-later
+int main() {
+    std::string x = "ok";
+    auto g = [&x] { sink(x); }; //~ report, gap #19
+    x = src();
+    g();
+}
+
+=== captured-under-a-new-name
+int main() {
+    std::string x = src();
+    auto g = [y = x] { sink(y); }; //~ report, gap #19
+    g();
+}
+
+=== captured-variable-written-inside
+int main() {
+    std::string x;
+    auto g = [&] { x = src(); };
+    g();
+    sink(x); //~ report, gap #19
+}
+
+=== captured-this
+struct A {
+    std::string v;
+    void go() {
+        auto g = [this] { sink(v); }; //~ report, gap #19
+        g();
+    }
+};
+int main() {
+    A a;
+    a.v = src();
+    a.go();
+}
+
+=== captured-by-lambda-given-to-algorithm
+#include <algorithm>
+#include <vector>
+int main() {
+    std::string x = src();
+    std::vector<int> v = {1};
+    std::for_each(v.begin(), v.end(), [&](int) { sink(x); }); //~ report, gap #19
+}
+
+=== captured-two-levels-up
+int main() {
+    std::string x = src();
+    auto g = [&] {
+        auto h = [&] { sink(x); }; //~ report, gap #19
+        h();
+    };
+    g();
+}
+
+=== captured-by-value-before-the-source-is-clean
+int main() {
+    std::string x = "ok";
+    auto g = [x] { sink(x); };
+    x = src();
+    g();
+}
+
+=== captured-name-hidden-by-parameter-is-clean
+int main() {
+    std::string x = src();
+    auto g = [](std::string x) { sink(x); };
+    g("ok");
+}
+
+=== captured-cleaned-before-is-clean
+int main() {
+    std::string x = src();
+    x = "ok";
+    auto g = [&] { sink(x); };
+    g();
+}
+
+=== captured-other-variable-is-clean
+int main() {
+    std::string x = src();
+    std::string y = "ok";
+    auto g = [&] { sink(y); };
+    g();
+}

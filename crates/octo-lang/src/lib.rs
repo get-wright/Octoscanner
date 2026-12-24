@@ -11,9 +11,7 @@ mod c_preproc;
 mod chain;
 mod cpp_cfg;
 mod cpp_index;
-mod cpp_lower;
 mod cpp_names;
-mod cpp_pattern;
 mod go_cfg;
 mod go_index;
 mod go_lower;
@@ -23,6 +21,7 @@ mod header_lookup;
 mod index;
 mod names;
 mod parser_pool;
+mod pattern_rewrite;
 mod python_cfg;
 mod python_index;
 mod python_lower;
@@ -55,39 +54,38 @@ pub struct LoweredFile {
 }
 
 pub use c_index::{
-    CBuildMetadata, CCallHint, CFileExportSummary, CFileIndexSummary, CFlagSet, CFuncSummary,
-    CIndexConfig, CompileCommandEntry, build_c_program_model, build_c_program_model_from_summaries,
-    extract_c_file_index_summary, load_c_build_metadata, parse_c_compiler_flags,
-    parse_compile_commands_json, parse_compile_flags_txt, parse_define_flag, split_shell_command,
+    CBuildMetadata, CCallHint, CFileIndexSummary, CFlagSet, CFuncSummary, CIndexConfig,
+    CompileCommandEntry, build_c_program_model_from_summaries, extract_c_file_index_summary,
+    load_c_build_metadata, parse_c_compiler_flags, parse_compile_commands_json,
+    parse_compile_flags_txt, parse_define_flag, split_shell_command,
 };
 pub use c_preproc::{IncludedHeader, PreprocConfig};
 pub use cpp_cfg::{CppProjectTypes, extract_cpp_known_types};
 pub use cpp_index::{
-    CppCallHint, CppClassSummary, CppFileExportSummary, CppFileIndexSummary, CppFuncSummary,
-    CppIndexConfig, build_cpp_program_model_from_summaries, lower_cpp_file_and_extract_summary,
+    CppCallHint, CppClassSummary, CppFileIndexSummary, CppFuncSummary, CppIndexConfig,
+    build_cpp_program_model_from_summaries, lower_cpp_file_and_extract_summary,
 };
 pub use go_index::{
-    GoBindingFact, GoBuildEval, GoCallHint, GoFileExportSummary, GoFileIndexSummary, GoFuncSummary,
-    GoImport, GoImportAlias, GoIndexConfig, GoModule, GoReplace, GoTargetConfig, GoTypeKindSummary,
-    GoTypeRef, GoTypeSummary, GoWorkspace, GoWorkspaceMetadata, build_go_program_model,
+    GoBindingFact, GoBuildEval, GoCallHint, GoFileIndexSummary, GoFuncSummary, GoImport,
+    GoImportAlias, GoIndexConfig, GoModule, GoReplace, GoTargetConfig, GoTypeKindSummary,
+    GoTypeRef, GoTypeSummary, GoWorkspace, GoWorkspaceMetadata,
     build_go_program_model_from_summaries, eval_go_build_expr, eval_go_file_build_constraint,
     eval_plus_build_line, extract_go_file_summary, matches_go_filename_constraints, parse_go_mod,
     parse_go_work,
 };
 pub use header_lookup::{HeaderPaths, IncludeFacts, UnresolvedInclude, collapse_path, file_name};
 pub use index::{
-    CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageFileSummary,
-    LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
+    CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageIndexAdapter,
+    ProgramIndex, PythonIndexAdapter,
 };
 pub use names::{
     FollowedFile, FollowedImports, ImportFacts, ImportTargets, ProjectFile, RulesThatTell,
     follow_imports,
 };
 pub use python_index::{
-    FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
-    PythonIndexState, build_program_model, build_program_model_from_summaries,
-    build_program_model_with_state, build_program_model_with_state_ext, extract_file_index_summary,
-    normalize_rel_path,
+    FileExportSummary, FileIndexSummary, FsPathProbe, PythonIndexConfig, PythonIndexState,
+    build_program_model_from_summaries, build_program_model_with_state,
+    build_program_model_with_state_ext, extract_file_index_summary, normalize_rel_path,
 };
 
 /// Lowers a parsed [`NormalizedAst`] into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
@@ -137,18 +135,15 @@ fn preprocess_and_lower_c_like(
             timed_out: true,
         };
     }
+    let lowered = c_lower::preprocess_and_lower(lang, file_id, file_path, &text, preproc, limits);
     match lang {
-        LanguageId::Cpp => {
-            let lowered =
-                cpp_lower::preprocess_and_lower_cpp(file_id, file_path, &text, preproc, limits);
-            with_names(lowered, &ImportTargets::default(), limits)
-        }
-        _ => c_lower::preprocess_and_lower_c(file_id, file_path, &text, preproc, limits),
+        LanguageId::Cpp => with_names(lowered, &ImportTargets::default(), limits),
+        _ => lowered,
     }
 }
 
 /// Runs the bounded C/C++ preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
-/// the expanded buffer into a C++ [`NormalizedAst`] with `SpanMap` + `ExpansionTable` provenance.
+/// the expanded buffer into a C++ [`NormalizedAst`] with `SpanMap` provenance.
 ///
 /// Any `.h` header included by a C++ translation unit is expanded inside the C++ buffer and
 /// parsed as C++ (ADR 0002 & ADR 0004).
@@ -163,7 +158,7 @@ pub fn preprocess_and_lower_cpp_file(
 }
 
 /// Runs the bounded C preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
-/// the expanded buffer into a [`NormalizedAst`] with `SpanMap` + `ExpansionTable` provenance.
+/// the expanded buffer into a [`NormalizedAst`] with `SpanMap` provenance.
 ///
 /// The `tree_sitter::Tree` is dropped before returning. Downstream taint analysis resolves every
 /// finding, trace step, and incomplete diagnostic back to original UTF-8 `OriginSpan`s.
@@ -180,9 +175,9 @@ pub fn preprocess_and_lower_c_file(
 /// Resource limits and cooperative cancellation controls for parsing and lowering.
 #[derive(Copy, Clone, Debug)]
 pub struct ParseLimits<'a> {
-    /// Maximum AST nesting depth allowed during lowering (default `256`).
+    /// Maximum AST nesting depth allowed during lowering.
     pub max_syntax_depth: u32,
-    /// Maximum lowered AST nodes allowed per file (default `250_000`).
+    /// Maximum lowered AST nodes allowed per file.
     pub max_syntax_nodes: u32,
     /// Optional soft wall-clock deadline checked during parsing and lowering.
     pub deadline: Option<Instant>,
@@ -204,8 +199,8 @@ impl ParseLimits<'_> {
 impl Default for ParseLimits<'_> {
     fn default() -> Self {
         Self {
-            max_syntax_depth: 256,
-            max_syntax_nodes: 250_000,
+            max_syntax_depth: octo_core::limits::MAX_SYNTAX_DEPTH,
+            max_syntax_nodes: octo_core::limits::MAX_SYNTAX_NODES,
             deadline: None,
             cancel: None,
         }
@@ -268,8 +263,9 @@ pub fn parse_and_lower_file_in_project(
     let lowered = match language {
         LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
         LanguageId::Go => go_lower::parse_and_lower_go(file_id, text, limits),
-        LanguageId::C => c_lower::parse_and_lower_c_original(file_id, text, limits),
-        LanguageId::Cpp => cpp_lower::parse_and_lower_cpp_original(file_id, text, limits),
+        LanguageId::C | LanguageId::Cpp => {
+            c_lower::parse_and_lower_original(language, file_id, text, limits)
+        }
     };
     with_names(lowered, targets, limits)
 }
@@ -325,13 +321,6 @@ impl LanguageRegistry {
 }
 
 impl PatternLanguageHost for LanguageRegistry {
-    fn supports_language(&self, language: LanguageId) -> bool {
-        matches!(
-            language,
-            LanguageId::Python | LanguageId::Go | LanguageId::C | LanguageId::Cpp
-        )
-    }
-
     fn parse_pattern(
         &self,
         language: LanguageId,
@@ -340,8 +329,7 @@ impl PatternLanguageHost for LanguageRegistry {
         match language {
             LanguageId::Python => python_pattern::parse_python_pattern(source),
             LanguageId::Go => go_pattern::parse_go_pattern(source),
-            LanguageId::C => c_pattern::parse_c_pattern(source),
-            LanguageId::Cpp => cpp_pattern::parse_cpp_pattern(source),
+            LanguageId::C | LanguageId::Cpp => c_pattern::parse_c_family_pattern(language, source),
         }
     }
 }

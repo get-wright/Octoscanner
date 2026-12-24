@@ -75,7 +75,6 @@ pub struct CallSiteMeta {
     pub resolution: CallResolution,
     /// When `true`, the call site's `receiver` expression binds to formal parameter `0` (`self`).
     pub receiver_binds_self: bool,
-    pub origin: OriginSpan,
 }
 
 /// Project-wide callable metadata stored inside [`ProgramModel`].
@@ -86,7 +85,6 @@ pub struct FuncMeta {
     pub callable: CallableId,
     pub name: Option<String>,
     pub qualified_name: Option<String>,
-    pub class_name: Option<String>,
     pub param_count: usize,
     /// Formal parameter names in positional order (for keyword-argument binding).
     pub param_names: Vec<String>,

@@ -1,0 +1,275 @@
+Calls, results and out-parameters, in one file and across files.
+
+=== recursion
+static char *r(char *s, int n) { return n ? r(s, n - 1) : s; }
+int main() {
+    sink(r(src(), 3)); //~ report
+}
+
+=== old-style-definition
+char *id(s) char *s;
+{ return s; }
+int main() {
+    sink(id(src())); //~ report
+}
+
+=== old-style-definition-reordered
+void out(n, s) int n;
+char *s;
+{ sink(s); } //~ report, gap no-issue: old-style definitions with reordered parameters
+int main() {
+    out(1, src());
+}
+
+=== nested-function
+int main() {
+    char *p = src();
+    void in(void) { sink(p); } //~ report
+    in();
+}
+
+=== declared-inside-function
+int main() {
+    extern char *get(void);
+    char *p = get();
+    sink(p); //~ report, gap no-issue: functions declared inside a function
+}
+char *get(void) { return src(); }
+
+=== inline-function-in-header
+--- a.c
+#include "u.h"
+int main() {
+    sink(u()); //~ report
+}
+--- u.h
+static inline char *u(void) { return src(); }
+
+=== opaque-type-across-files
+--- a.c
+struct S;
+struct S *mk(void);
+char *val(struct S *);
+int main() {
+    struct S *s = mk();
+    sink(val(s)); //~ report
+}
+--- b.c
+struct S { int n; char *v; };
+struct S *mk(void) {
+    struct S *s = malloc(sizeof *s);
+    s->v = src();
+    return s;
+}
+char *val(struct S *s) { return s->v; }
+
+=== out-parameter
+int get(char **out) {
+    *out = src();
+    return 0;
+}
+int main() {
+    char *p = 0;
+    char *q = "x";
+    get(&p);
+    sink(p); //~ report
+    sink(q);
+}
+
+=== out-parameter-copies-argument
+static int parse(const char *in, char **name) {
+    *name = strdup(in);
+    return *name ? 0 : -1;
+}
+int main() {
+    char *n;
+    if (parse(src(), &n) < 0) return 1;
+    sink(n); //~ report
+}
+
+=== out-parameters-swapped
+static void sw(char **a, char **b) {
+    char *t = *a;
+    *a = *b;
+    *b = t;
+}
+int main() {
+    char *a = src(), *b = "x";
+    sw(&a, &b);
+    sink(b); //~ report
+}
+
+=== out-parameter-two-levels
+void set(char ***o) { **o = src(); }
+int main() {
+    char *p = 0;
+    char **pp = &p;
+    set(&pp);
+    sink(p); //~ report, gap not-planned: a second name for the same data
+    sink(*pp); //~ report, gap not-planned: a second name for the same data
+}
+
+=== out-parameter-integer
+static int getn(int *n) {
+    *n = nsrc();
+    return 1;
+}
+int main() {
+    int n = 0;
+    if (getn(&n) && n > 0) sink(n); //~ report
+}
+
+=== out-parameter-reset-is-clean
+static void z(int *n) { *n = 0; }
+int main() {
+    int n = nsrc();
+    z(&n);
+    sink(n); //~ clean, gap no-issue: a helper that overwrites with a clean value
+}
+
+=== pointer-to-local-reset-is-clean
+int main() {
+    int n = nsrc();
+    int *p = &n;
+    *p = 0;
+    sink(n);
+}
+
+=== struct-filled-by-function
+struct S { char *a; char *b; };
+void init(struct S *s) {
+    s->a = src();
+    s->b = "x";
+}
+int main() {
+    struct S s;
+    init(&s);
+    sink(s.a); //~ report
+    sink(s.b);
+}
+
+=== struct-element-filled-by-function
+struct S { char *v; };
+static void f(struct S *a, int n) { a[n].v = src(); }
+int main() {
+    struct S a[3];
+    f(a, 1);
+    sink(a[1].v); //~ report
+}
+
+=== parameter-written-then-moved
+struct N { char *v; struct N *next; };
+static void g(struct N *n) {
+    n->v = src();
+    n = n->next;
+}
+int main() {
+    struct N n = {0, 0};
+    g(&n);
+    sink(n.v); //~ report, gap no-issue: a pointer parameter that is written and then moved
+}
+
+=== pointer-parameter-written-then-moved
+static void g(char **d) {
+    *d = src();
+    d++;
+}
+int main() {
+    char *a[2];
+    g(a);
+    sink(a[0]); //~ report
+}
+
+=== list-filled-through-parameter
+struct N { char *v; struct N *next; };
+static void g(struct N *n) {
+    while (n) {
+        n->v = src();
+        n = n->next;
+    }
+}
+int main() {
+    struct N n = {0, 0};
+    g(&n);
+    sink(n.v); //~ report, gap no-issue: a pointer parameter that is written and then moved
+}
+
+=== function-pointer-local
+static char *a(void) { return src(); }
+int main() {
+    char *(*f)(void) = a;
+    sink(f()); //~ report
+    sink((*f)()); //~ report
+    char *(*g)(void) = &a;
+    sink(g()); //~ report
+}
+
+=== function-pointer-called-with-taint
+static void snk(const char *p) { sink(p); } //~ report
+int main() {
+    void (*f)(const char *) = snk;
+    f(src());
+}
+
+=== function-pointer-conditional
+static char *a(void) { return src(); }
+static char *b(void) { return "x"; }
+int main(int argc,char**v) {
+    char *(*f)(void) = argc ? a : b;
+    sink(f()); //~ report, gap no-issue: functions and methods called through a variable
+}
+
+=== function-pointer-set-per-branch
+static void a(char *p) { sink(p); } //~ report
+static void b(char *p) { }
+int main(int argc, char **v) {
+    void (*f)(char *);
+    if (argc) f = a;
+    else f = b;
+    f(src());
+}
+
+=== function-pointer-returned
+static char *a(void) { return src(); }
+typedef char *(*get_t)(void);
+static get_t sel(int n) { return a; }
+int main() {
+    sink(sel(1)()); //~ report, gap no-issue: functions and methods called through a variable
+}
+
+=== function-table-initializer
+struct Ops { int n; void (*run)(char *); };
+static void doit(char *p) { sink(p); } //~ report, gap not-planned: functions kept in tables, fields or parameters
+static const struct Ops ops = { .run = doit };
+int main() {
+    ops.run(src());
+}
+
+=== function-table-in-other-file
+--- a.c
+struct Ops { void (*run)(char *); };
+extern const struct Ops ops;
+int main() {
+    ops.run(src());
+}
+--- b.c
+struct Ops { void (*run)(char *); };
+static void go(char *p) { sink(p); } //~ report, gap not-planned: functions kept in tables, fields or parameters
+const struct Ops ops = { go };
+
+=== function-passed-as-argument
+static void cb(char *p) { sink(p); } //~ report, gap not-planned: functions kept in tables, fields or parameters
+static void each(void (*f)(char *)) { f(src()); }
+int main() {
+    each(cb);
+}
+
+=== function-table-other-field-is-clean
+struct Ops { void (*run)(char *); void (*log)(char *); };
+void go(char *p) { sink(p); }
+void lg(char *p) { (void)p; }
+static struct Ops ops = { .run = go, .log = lg };
+int main() {
+    ops.log(src());
+    ops.run("x");
+}

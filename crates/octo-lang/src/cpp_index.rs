@@ -1,5 +1,4 @@
 //! Standalone C++ `ProgramIndex` / `LanguageIndexAdapter` implementing:
-//! - Zero-offset `CppFileExportSummary: Eq` (ADR 0005 Early Cutoff #1)
 //! - Declared-type & arity overload resolution in lexical, namespace, and `using` scope
 //!   (stripping cv-qualifiers/`&`/`const`; NO implicit conversions or ADL per ADR 0002;
 //!   unioning remaining ties as `PolymorphicMayTaint` + **Precision-tier gap**)
@@ -23,37 +22,23 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan,
-    PathExistenceProbe, ProgramModel,
+    ProgramModel,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Zero-offset semantic export summary for a C++ translation unit (ADR 0005 Early Cutoff #1).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CppFileExportSummary {
-    pub rel_path: String,
-    /// Sorted external functions/methods: `(qualified_or_name, param_types, is_template)`.
-    pub external_funcs: Vec<(String, Vec<String>, bool)>,
-    /// Sorted internal (`static` / anon-namespace) functions.
-    pub internal_funcs: Vec<(String, Vec<String>)>,
-    /// Sorted classes with base lists and virtual method names.
-    pub classes: Vec<(String, Vec<String>, Vec<String>)>,
-}
-
 /// Extracted class hierarchy metadata used by bounded project CHA.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CppClassSummary {
     pub qualified_name: String,
     pub short_name: String,
-    pub namespace: String,
     pub bases: Vec<String>,
     pub virtual_methods: BTreeSet<String>,
     /// Names of the fields and methods the class itself declares, and whether the class has their
     /// body, sorted. `None` if this is only a declaration of the class.
     pub members: Option<Vec<(String, bool)>>,
-    pub has_destructor: bool,
 }
 
 /// Lightweight per-call hint extracted from a C++ `FunctionCfg`.
@@ -65,7 +50,6 @@ pub struct CppCallHint {
     pub is_dtor: bool,
     pub is_method: bool,
     pub arg_types: Vec<Option<String>>,
-    pub arg_count: usize,
     pub receiver_type: Option<String>,
     pub origin: OriginSpan,
 }
@@ -75,7 +59,6 @@ pub struct CppCallHint {
 pub struct CppFuncSummary {
     pub callable: CallableId,
     pub namespace: String,
-    pub in_anon_namespace: bool,
     pub class_name: Option<String>,
     pub short_name: Option<String>,
     pub full_name: Option<String>,
@@ -86,8 +69,6 @@ pub struct CppFuncSummary {
     pub param_names: Vec<String>,
     pub param_types: Vec<String>,
     pub is_method: bool,
-    pub is_ctor: bool,
-    pub is_dtor: bool,
     pub is_virtual: bool,
     pub is_override: bool,
     pub is_template: bool,
@@ -118,41 +99,6 @@ pub struct CppFileIndexSummary {
 }
 
 impl CppFileIndexSummary {
-    /// Extracts the zero-offset [`CppFileExportSummary`] for ADR 0005 Early Cutoff #1.
-    pub fn export_summary(&self) -> CppFileExportSummary {
-        let mut external_funcs = Vec::new();
-        let mut internal_funcs = Vec::new();
-        for f in &self.funcs {
-            let Some(ref nm) = f.full_name else { continue };
-            if f.is_internal {
-                internal_funcs.push((nm.clone(), f.param_types.clone()));
-            } else {
-                external_funcs.push((nm.clone(), f.param_types.clone(), f.is_template));
-            }
-        }
-        external_funcs.sort();
-        internal_funcs.sort();
-
-        let mut classes: Vec<(String, Vec<String>, Vec<String>)> = self
-            .classes
-            .iter()
-            .map(|c| {
-                let mut bases = c.bases.clone();
-                bases.sort();
-                let vms: Vec<String> = c.virtual_methods.iter().cloned().collect();
-                (c.qualified_name.clone(), bases, vms)
-            })
-            .collect();
-        classes.sort();
-
-        CppFileExportSummary {
-            rel_path: self.rel_path.clone(),
-            external_funcs,
-            internal_funcs,
-            classes,
-        }
-    }
-
     /// Remaps embedded header [`FileId`]s in `OriginSpan`s and incomplete diagnostics
     /// to canonical project-wide [`FileId`]s.
     pub fn remap_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
@@ -231,7 +177,7 @@ fn extract_summary_from_lowered(
                     .unwrap_or(CppCallKind::FreeOrQualified);
                 let is_ctor = kind == CppCallKind::Ctor;
                 let is_dtor = kind == CppCallKind::Dtor;
-                let is_method = matches!(kind, CppCallKind::Method { .. });
+                let is_method = matches!(kind, CppCallKind::Method);
                 let arg_types = meta
                     .call_arg_types
                     .get(&instr.id)
@@ -246,7 +192,6 @@ fn extract_summary_from_lowered(
                     is_dtor,
                     is_method,
                     arg_types,
-                    arg_count: call.args.len(),
                     receiver_type,
                     origin: instr.origin,
                 });
@@ -256,7 +201,6 @@ fn extract_summary_from_lowered(
         funcs.push(CppFuncSummary {
             callable: cfg.callable,
             namespace: meta.namespace.clone(),
-            in_anon_namespace: meta.in_anon_namespace,
             class_name: meta.class_name.clone(),
             short_name: meta.short_name.clone(),
             full_name: cfg.name.clone(),
@@ -265,8 +209,6 @@ fn extract_summary_from_lowered(
             param_names,
             param_types: meta.param_types.clone(),
             is_method: meta.is_method,
-            is_ctor: meta.is_ctor,
-            is_dtor: meta.is_dtor,
             is_virtual: meta.is_virtual,
             is_override: meta.is_override,
             is_template: meta.is_template,
@@ -384,7 +326,6 @@ fn collect_class_summaries(
             }
 
             let mut virtual_methods = BTreeSet::new();
-            let mut has_destructor = false;
             if let Some(body) = find_class_body(ast, node_id) {
                 for &member in ast.child_ids(body) {
                     let mk = ast.node(member).kind;
@@ -398,9 +339,6 @@ fn collect_class_summaries(
                         });
                         if let Some((Some(nm), _, is_ovr)) = find_func_def_header(ast, member) {
                             let sn = strip_template_args(short_cpp_name(&nm));
-                            if sn.starts_with('~') {
-                                has_destructor = true;
-                            }
                             if is_v || is_ovr {
                                 virtual_methods.insert(sn.to_string());
                             }
@@ -416,10 +354,6 @@ fn collect_class_summaries(
                                     "virtual" | "override" | "final"
                                 )
                         });
-                        let text = ast.node_text(member);
-                        if text.contains('~') {
-                            has_destructor = true;
-                        }
                         if is_v && let Some((Some(nm), _, _)) = find_func_def_header(ast, member) {
                             virtual_methods
                                 .insert(strip_template_args(short_cpp_name(&nm)).to_string());
@@ -454,11 +388,9 @@ fn collect_class_summaries(
             out.push(CppClassSummary {
                 qualified_name,
                 short_name: short,
-                namespace,
                 bases,
                 virtual_methods,
                 members: find_class_body(ast, node_id).map(|body| class_members(ast, body)),
-                has_destructor,
             });
         }
         return;
@@ -472,13 +404,10 @@ fn collect_class_summaries(
 /// Configuration options controlling C++ project indexing and build-metadata diagnostics.
 #[derive(Clone, Debug)]
 pub struct CppIndexConfig {
-    /// Maximum targets retained on a `PolymorphicMayTaint` call site (default `32`).
+    /// Maximum targets retained on a `PolymorphicMayTaint` call site.
     pub max_polymorphic_targets: u32,
     /// True when `compile_commands.json` / `compile_flags.txt` or CLI `-I`/`-D` were supplied.
     pub has_build_metadata_or_overrides: bool,
-    /// When true and `!has_build_metadata_or_overrides`, probe default metadata filenames via
-    /// [`PathExistenceProbe`] to populate `probed_missing_paths`.
-    pub probe_build_metadata: bool,
     /// Pre-recorded missing metadata paths (e.g. from `load_c_build_metadata`).
     pub probed_missing_paths: BTreeSet<String>,
 }
@@ -486,9 +415,8 @@ pub struct CppIndexConfig {
 impl Default for CppIndexConfig {
     fn default() -> Self {
         Self {
-            max_polymorphic_targets: 32,
+            max_polymorphic_targets: octo_core::limits::MAX_POLYMORPHIC_TARGETS,
             has_build_metadata_or_overrides: false,
-            probe_build_metadata: true,
             probed_missing_paths: BTreeSet::new(),
         }
     }
@@ -500,29 +428,16 @@ impl Default for CppIndexConfig {
 pub fn build_cpp_program_model_from_summaries(
     summaries: &[CppFileIndexSummary],
     config: &CppIndexConfig,
-    probe: &mut dyn PathExistenceProbe,
 ) -> ProgramModel {
     let mut sorted: Vec<&CppFileIndexSummary> = summaries.iter().collect();
     sorted.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let mut probed_missing_paths = config.probed_missing_paths.clone();
+    let probed_missing_paths = config.probed_missing_paths.clone();
     let mut incomplete_set: BTreeSet<IncompleteSiteKey> = BTreeSet::new();
 
-    let mut has_metadata = config.has_build_metadata_or_overrides;
-    if !has_metadata && config.probe_build_metadata {
-        for cand in [
-            "compile_commands.json",
-            "build/compile_commands.json",
-            "compile_flags.txt",
-        ] {
-            if probe.exists(cand) {
-                has_metadata = true;
-                break;
-            }
-            probed_missing_paths.insert(cand.to_string());
-        }
-    }
-    if !has_metadata && let Some(first) = sorted.first() {
+    if !config.has_build_metadata_or_overrides
+        && let Some(first) = sorted.first()
+    {
         incomplete_set.insert(IncompleteSiteKey::new(
             first.file_id,
             ByteSpan::new(0, 0),
@@ -613,7 +528,6 @@ pub fn build_cpp_program_model_from_summaries(
                 callable: f.callable,
                 name: f.short_name.clone(),
                 qualified_name: f.full_name.clone(),
-                class_name: f.class_name.clone(),
                 param_count: f.total_param_count,
                 param_names: f.param_names.clone(),
                 is_method: f.is_method,
@@ -931,7 +845,6 @@ pub fn build_cpp_program_model_from_summaries(
                                 IncompleteCode::DynamicDispatchOrReflection,
                             ),
                             receiver_binds_self: false,
-                            origin: call.origin,
                         },
                     );
                     continue;
@@ -1051,7 +964,6 @@ pub fn build_cpp_program_model_from_summaries(
                                     caller: caller_fid,
                                     resolution,
                                     receiver_binds_self: true,
-                                    origin: call.origin,
                                 },
                             );
                         }
@@ -1092,7 +1004,6 @@ pub fn build_cpp_program_model_from_summaries(
                                     caller: caller_fid,
                                     resolution,
                                     receiver_binds_self: true,
-                                    origin: call.origin,
                                 },
                             );
                         }
@@ -1121,7 +1032,6 @@ pub fn build_cpp_program_model_from_summaries(
                                     IncompleteCode::DynamicDispatchOrReflection,
                                 ),
                                 receiver_binds_self: true,
-                                origin: call.origin,
                             },
                         );
                         continue;
@@ -1228,7 +1138,6 @@ pub fn build_cpp_program_model_from_summaries(
                                 caller: caller_fid,
                                 resolution,
                                 receiver_binds_self: true,
-                                origin: call.origin,
                             },
                         );
                     }
@@ -1243,7 +1152,6 @@ pub fn build_cpp_program_model_from_summaries(
                             caller: caller_fid,
                             resolution: CallResolution::Resolved(Vec::new()),
                             receiver_binds_self: false,
-                            origin: call.origin,
                         },
                     );
                     continue;
@@ -1388,7 +1296,6 @@ pub fn build_cpp_program_model_from_summaries(
                                 caller: caller_fid,
                                 resolution,
                                 receiver_binds_self: false,
-                                origin: call.origin,
                             },
                         );
                     }
@@ -1414,7 +1321,6 @@ pub fn build_cpp_program_model_from_summaries(
                         caller,
                         resolution: unknown_callee_resolution(is_known_library_call(call)),
                         receiver_binds_self: false,
-                        origin: call.origin,
                     },
                 );
             }

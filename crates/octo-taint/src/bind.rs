@@ -14,20 +14,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Bound sink requirement attached to one [`IlNodeId`] or [`BasicBlockId`] terminator.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct BoundSink {
-    pub rule_id: RuleId,
     pub focus: Option<FocusTarget>,
     pub report_file: FileId,
     pub report_span: ByteSpan,
-    pub exact: bool,
 }
 
 /// Bound source attached to one [`IlNodeId`] or non-call [`Rval`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct BoundSource {
-    pub rule_id: RuleId,
     pub file: FileId,
     pub span: ByteSpan,
-    pub exact: bool,
 }
 
 /// Key identifying a specific non-synthetic `Rval` expression node.
@@ -291,17 +287,7 @@ pub fn bind_taint_specs(
     specs: &[RawSpecMatch],
     rule_id: RuleId,
 ) -> BoundTaintSpecs {
-    bind_taint_specs_with_ast(cfg, None, specs, rule_id, &[])
-}
-
-/// Binds `RawSpecMatch`es plus optional indirect function-pointer sink hints for `rule_id`.
-pub fn bind_taint_specs_with_hints(
-    cfg: &FunctionCfg,
-    specs: &[RawSpecMatch],
-    rule_id: RuleId,
-    indirect_sink_hints: &[IndirectSinkHint],
-) -> BoundTaintSpecs {
-    bind_taint_specs_with_ast(cfg, None, specs, rule_id, indirect_sink_hints)
+    bind_taint_specs_inner(cfg, None, specs, rule_id, &[])
 }
 
 /// Binds `RawSpecMatch`es and indirect function-pointer sink hints against `ast`, then
@@ -315,19 +301,7 @@ pub fn bind_taint_specs_resolved(
     rule_id: RuleId,
     indirect_sink_hints: &[IndirectSinkHint],
 ) -> BoundTaintSpecs {
-    bind_taint_specs_inner(cfg, Some(ast), specs, rule_id, indirect_sink_hints, true)
-}
-
-/// Binds `RawSpecMatch`es using `ast` node spans when `cfg` carries resolved `OriginSpan`s
-/// (preprocessed C/C++ dual view).
-pub fn bind_taint_specs_with_ast(
-    cfg: &FunctionCfg,
-    ast: Option<&NormalizedAst>,
-    specs: &[RawSpecMatch],
-    rule_id: RuleId,
-    indirect_sink_hints: &[IndirectSinkHint],
-) -> BoundTaintSpecs {
-    bind_taint_specs_inner(cfg, ast, specs, rule_id, indirect_sink_hints, false)
+    bind_taint_specs_inner(cfg, Some(ast), specs, rule_id, indirect_sink_hints)
 }
 
 fn bind_taint_specs_inner(
@@ -336,12 +310,12 @@ fn bind_taint_specs_inner(
     specs: &[RawSpecMatch],
     rule_id: RuleId,
     indirect_sink_hints: &[IndirectSinkHint],
-    resolve_origins: bool,
 ) -> BoundTaintSpecs {
+    let resolve_origins = ast.is_some();
     let mut bound = BoundTaintSpecs::default();
     let cfg_span = ast_span_of(ast, cfg.origin_ast, cfg.origin.range);
     let resolve_span = |sp: ByteSpan| -> (FileId, ByteSpan) {
-        if resolve_origins && let Some(a) = ast {
+        if let Some(a) = ast {
             let orig = a.resolve_origin(sp);
             (orig.file, orig.range)
         } else {
@@ -419,12 +393,7 @@ fn bind_taint_specs_inner(
                         .param_sources
                         .entry(index)
                         .or_default()
-                        .push(BoundSource {
-                            rule_id,
-                            file,
-                            span,
-                            exact: spec.exact,
-                        });
+                        .push(BoundSource { file, span });
                 }
             }
         }
@@ -443,10 +412,8 @@ fn bind_taint_specs_inner(
                 if spec.exact {
                     if let Some(il_id) = select_exact_instr(&sites, target_ast, target_span) {
                         bound.sources.entry(il_id).or_default().push(BoundSource {
-                            rule_id,
                             file: src_file,
                             span: src_span,
-                            exact: true,
                         });
                     } else if let Some(rs) = select_exact_rval(&rval_sites, target_ast, target_span)
                     {
@@ -463,10 +430,8 @@ fn bind_taint_specs_inner(
                             })
                             .or_default()
                             .push(BoundSource {
-                                rule_id,
                                 file: src_file,
                                 span: src_span,
-                                exact: true,
                             });
                     }
                 } else {
@@ -481,10 +446,8 @@ fn bind_taint_specs_inner(
                                     })
                                     .or_default()
                                     .push(BoundSource {
-                                        rule_id,
                                         file: src_file,
                                         span: src_span,
-                                        exact: false,
                                     });
                             }
                         }
@@ -494,10 +457,8 @@ fn bind_taint_specs_inner(
                     for site in &sites {
                         if span_contains(target_span, site.span) {
                             bound.sources.entry(site.id).or_default().push(BoundSource {
-                                rule_id,
                                 file: src_file,
                                 span: src_span,
-                                exact: false,
                             });
                         }
                     }
@@ -554,11 +515,9 @@ fn bind_taint_specs_inner(
                     }
                 });
                 let entry = BoundSink {
-                    rule_id,
                     focus,
                     report_file,
                     report_span,
-                    exact: spec.exact,
                 };
                 if spec.exact {
                     if let Some(il_id) = select_exact_instr(&sites, spec.ast_node, spec.match_span)
@@ -684,11 +643,9 @@ fn bind_taint_specs_inner(
                         (None, rfile, rspan)
                     };
                     bound.sinks.entry(instr.id).or_default().push(BoundSink {
-                        rule_id,
                         focus,
                         report_file,
                         report_span,
-                        exact: hint.exact,
                     });
                 }
             }
@@ -759,14 +716,9 @@ fn bind_chain_bases(
                 bound.rval_base_cleared.insert(key);
                 break;
             }
-            for &(spec, _, target_span) in matching {
+            for &(_, _, target_span) in matching {
                 let (file, span) = resolve_span(target_span);
-                let source = BoundSource {
-                    rule_id,
-                    file,
-                    span,
-                    exact: spec.exact,
-                };
+                let source = BoundSource { file, span };
                 let sources = bound.rval_sources.entry(key).or_default();
                 if !sources.contains(&source) {
                     sources.push(source);

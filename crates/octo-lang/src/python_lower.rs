@@ -640,7 +640,6 @@ fn lower_python_tree(
             children: lowerer.children_buf,
             root: root_id,
             span_map: None,
-            expansions: None,
             names: ImportedNames::default(),
         },
         incomplete: lowerer.incomplete,
@@ -659,7 +658,6 @@ fn node_span(node: Node<'_>) -> ByteSpan {
 
 fn classify_python_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
     Some(match kind {
-        "module" => (AstNodeKind::Module, AstNodeDetail::None),
         "block" => (AstNodeKind::Block, AstNodeDetail::None),
         "function_definition" => (AstNodeKind::FunctionDef, AstNodeDetail::None),
         "parameters" => (AstNodeKind::Parameters, AstNodeDetail::None),
@@ -709,7 +707,7 @@ fn classify_python_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         "for_statement" => (AstNodeKind::Loop, AstNodeDetail::Loop(LoopKind::For)),
         "while_statement" => (AstNodeKind::Loop, AstNodeDetail::Loop(LoopKind::While)),
         "try_statement" => (AstNodeKind::Try, AstNodeDetail::None),
-        "except_clause" | "except_group_clause" => (AstNodeKind::Except, AstNodeDetail::None),
+        "except_clause" => (AstNodeKind::Except, AstNodeDetail::None),
         "finally_clause" => (AstNodeKind::Finally, AstNodeDetail::None),
         "with_statement" | "with_clause" | "with_item" => (AstNodeKind::With, AstNodeDetail::None),
         "import_statement"

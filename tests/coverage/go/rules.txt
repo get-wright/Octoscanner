@@ -1,0 +1,588 @@
+What a rule matches. Each program has its own rule, and its answers follow from what the rule says.
+
+=== rule-call
+--- rule
+pattern: load(...)
+--- a.go
+package m
+
+func f() {
+	load(1) //~ report
+	x := load(1, 2) //~ report
+	go load(3) //~ report
+	defer load(4) //~ report
+	other.load(1)
+	// load(1)
+	g("load(1)", x)
+}
+
+=== rule-call-by-package
+--- rule
+pattern: exec.Command(...)
+--- a.go
+package m
+
+import "os/exec"
+
+func f(a string) {
+	exec.Command("ls", a) //~ report
+	exec.Command("ls").Run() //~ report
+	exec.LookPath(a)
+}
+
+=== rule-argument-position
+--- rule
+pattern: load($X, 1)
+--- a.go
+package m
+
+func f(a int) {
+	load(a, 1) //~ report
+	load(1, a)
+	load(a, 1, 2)
+}
+
+=== rule-argument-anywhere
+--- rule
+pattern: exec.Command(..., "-c", ...)
+--- a.go
+package m
+
+import "os/exec"
+
+func f(a string) {
+	exec.Command("sh", "-c", a) //~ report
+	exec.Command("sh", "-c") //~ report
+	exec.Command("sh", a)
+}
+
+=== rule-metavariable-twice
+--- rule
+pattern: $X == $X
+--- a.go
+package m
+
+func f(a, b int) bool {
+	if a == b {
+		return true
+	}
+	return a == a //~ report
+}
+
+=== rule-string-any
+--- rule
+pattern: load("...")
+--- a.go
+package m
+
+func f(a string) {
+	load("a") //~ report
+	load(`a`) //~ report
+	load(a)
+}
+
+=== rule-field-in-struct-literal
+--- rule
+pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"
+--- a.go
+package m
+
+import "crypto/tls"
+
+var a = tls.Config{InsecureSkipVerify: true} //~ report
+
+var b = &tls.Config{ServerName: "a", InsecureSkipVerify: true} //~ report
+
+var c = tls.Config{InsecureSkipVerify: false}
+
+=== rule-short-assignment
+--- rule
+pattern: $X := load(...)
+--- a.go
+package m
+
+func f() {
+	a := load(1) //~ report
+	b := other(1)
+	g(a, b)
+}
+
+=== rule-short-assignment-of-two-results
+--- rule
+pattern: $X, $E := load(...)
+--- a.go
+package m
+
+func f() {
+	a, err := load(1) //~ report
+	b, err := other(1)
+	g(a, b, err)
+}
+
+=== rule-short-assignment-of-one-against-two
+--- rule
+pattern: $X := load(...)
+--- a.go
+package m
+
+func f() {
+	a, err := load(1) //~ report, gap #45
+	g(a, err)
+}
+
+=== rule-statements-in-order
+--- rule
+pattern: |
+  $F, $E := os.Open(...)
+  ...
+  $F.Close()
+--- a.go
+package m
+
+import "os"
+
+func f() {
+	a, err := os.Open("a") //~ report
+	g(err)
+	a.Close()
+}
+
+func h() {
+	a, err := os.Open("a")
+	g(a, err)
+}
+
+=== rule-if-error-ignored
+--- rule
+pattern: |
+  if $E != nil {
+      return nil
+  }
+--- a.go
+package m
+
+func f() error {
+	err := g()
+	if err != nil { //~ report
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+=== rule-function
+--- rule
+pattern: |
+  func $F(..., $P string, ...) {
+      ...
+  }
+--- a.go
+package m
+
+func f(a string) { g(a) } //~ report
+
+func h(n int, a string) { g(a) } //~ report
+
+func k(n int) { g(n) }
+
+=== rule-inside-method
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-inside: |
+      func ($R $T) ServeHTTP(...) {
+          ...
+      }
+--- a.go
+package m
+
+type T struct{}
+
+func (t *T) ServeHTTP(w W, r *R) {
+	load(1) //~ report
+}
+
+func (t *T) Other() {
+	load(1)
+}
+
+=== rule-in-function-literal
+--- rule
+pattern: load(...)
+--- a.go
+package m
+
+var h = func() { load(1) } //~ report
+
+func f() {
+	go func() {
+		load(2) //~ report
+	}()
+}
+
+=== rule-either-not
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: load($X)
+      - pattern: store($X)
+  - pattern-not: load("...")
+--- a.go
+package m
+
+func f(a string) {
+	load(a) //~ report
+	store("x") //~ report
+	load("x")
+}
+
+=== rule-focus
+--- rule
+patterns:
+  - pattern: load($A, $B)
+  - focus-metavariable: $B
+--- a.go
+package m
+
+func f(a, b int) {
+	load(
+		a,
+		b, //~ report
+	)
+}
+
+=== rule-package-renamed
+--- rule
+pattern: exec.Command(...)
+--- a.go
+package m
+
+import (
+	run "os/exec"
+)
+
+func f(a string) {
+	run.Command(a) //~ report
+	run.LookPath(a)
+}
+
+=== rule-package-by-its-path
+--- rule
+pattern: rand.Read(...)
+--- a.go
+package m
+
+import (
+	mrand "math/rand"
+	"crypto/rand"
+)
+
+func f(b []byte) {
+	rand.Read(b) //~ report
+	mrand.Read(b) //~ report
+}
+
+=== rule-local-variable-named-like-package-is-clean
+--- rule
+pattern: exec.Command(...)
+--- a.go
+package m
+
+import "os/exec"
+
+func f(a string) {
+	exec := newRunner()
+	exec.Command(a) //~ clean, gap #28
+}
+
+func g() { exec.LookPath("a") }
+
+=== rule-constant-of-package
+--- rule
+pattern: load("abc")
+--- a.go
+package m
+
+const K = "abc"
+
+const L = "abd"
+
+func f() {
+	load(K) //~ report, gap #29
+	load(L)
+}
+
+=== rule-constant-of-function
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not: load("...")
+--- a.go
+package m
+
+func f(b string) {
+	a := "x"
+	load(a) //~ clean, gap #29
+	load(b) //~ report
+	c := "x"
+	c = b
+	load(c) //~ report
+}
+
+=== rule-not-inside
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: |
+      func safe(...) {
+          ...
+      }
+--- a.go
+package m
+
+func f() {
+	load(1) //~ report, gap #41
+}
+
+func safe() {
+	load(1)
+}
+
+=== rule-metavariable-regex
+--- rule
+patterns:
+  - pattern: $X.$M(...)
+  - metavariable-regex:
+      metavariable: $M
+      regex: "^(Query|Exec)$"
+--- a.go
+package m
+
+func f(db *DB, q string) {
+	db.Query(q) //~ report, gap #42
+	db.Exec(q) //~ report, gap #42
+	db.QueryRow(q)
+}
+
+=== rule-return-with-call-inside
+--- rule
+patterns:
+  - pattern: return $X
+  - pattern: load(...)
+--- a.go
+package m
+
+func f() int {
+	return load(1) //~ report, gap #39
+}
+
+=== rule-with-fix
+--- rule
+pattern: load($X)
+fix: safeLoad($X)
+--- a.go
+package m
+
+func f() {
+	load(1) //~ report, gap #40
+}
+
+=== rule-somewhere-inside
+--- rule
+pattern: load(<... secret() ...>)
+--- a.go
+package m
+
+func f() {
+	load(secret()) //~ report, gap no-issue: `<... ...>` in a pattern
+	load("a" + secret()) //~ report, gap no-issue: `<... ...>` in a pattern
+	load("a")
+}
+
+=== rule-metavariable-with-type
+--- rule
+pattern: "($R : *http.Request).Host"
+--- a.go
+package m
+
+import "net/http"
+
+func f(r *http.Request, s *Server) {
+	g(r.Host) //~ report, gap no-issue: metavariables with a type
+	g(s.Host)
+}
+
+=== rule-taint-other-functions
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: r.FormValue(...)
+pattern-sinks:
+  - pattern: $DB.Query(...)
+pattern-sanitizers:
+  - pattern: quote(...)
+--- a.go
+package m
+
+func f(db *DB, r *R) {
+	q := r.FormValue("q")
+	db.Query(q) //~ report
+	db.Query(quote(q))
+	db.Query("a")
+	db.Close(q)
+}
+
+=== rule-taint-source-is-field
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.URL
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f(r *R) {
+	u := r.URL
+	sink(u.Path) //~ report
+	sink(r.Method)
+}
+
+=== rule-taint-source-is-parameter
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $P
+      - pattern-inside: |
+          func Handle(..., $P string, ...) {
+              ...
+          }
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func Handle(n int, a string) {
+	sink(a) //~ report
+	sink(n)
+}
+
+func other(a string) {
+	sink(a)
+}
+
+=== rule-taint-only-one-argument-is-the-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: $DB.Query($Q, ...)
+      - focus-metavariable: $Q
+--- a.go
+package m
+
+func f(db *DB) {
+	x := src()
+	db.Query(x) //~ report
+	db.Query("a", x)
+}
+
+=== rule-taint-sink-is-return
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: return $X
+--- a.go
+package m
+
+func a() string {
+	x := src()
+	return x //~ report
+}
+
+func b() string {
+	x := src()
+	return id("a") + x //~ report, gap #27
+}
+
+func c() string {
+	src()
+	return "a"
+}
+
+=== rule-taint-sink-is-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $X * $Y
+--- a.go
+package m
+
+func f(a, b int) {
+	x := src()
+	g(x * 2) //~ report
+	g(x, a*b) //~ clean, gap #27
+}
+
+=== rule-taint-sink-is-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A[$I]
+--- a.go
+package m
+
+func f(t []int) {
+	x := src()
+	g(t[x]) //~ report, gap #27
+	g(t[1])
+}
+
+=== rule-taint-sink-is-field-of-literal
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: "Cookie{..., Value: $V, ...}"
+      - focus-metavariable: $V
+--- a.go
+package m
+
+func f() {
+	x := src()
+	g(Cookie{Name: "a", Value: x}) //~ report
+	g(Cookie{Name: x, Value: "a"})
+}
+
+=== rule-taint-source-fills-its-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: receive($S, $B)
+      - focus-metavariable: $B
+    by-side-effect: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f(s int) {
+	b := make([]byte, 64)
+	sink(b)
+	receive(s, b)
+	sink(b) //~ report, gap #44
+}

@@ -277,10 +277,7 @@ impl<'a> LostTaintPass<'a> {
             for fid in &scc {
                 self.effects.remove(fid);
             }
-            let is_cyclic = scc.len() > 1
-                || scc
-                    .first()
-                    .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
+            let is_cyclic = crate::interproc::is_cyclic(model, &scc);
             loop {
                 let mut changed = false;
                 for &fid in &scc {

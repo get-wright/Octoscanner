@@ -1,14 +1,13 @@
 use crate::completeness::IncompleteCode;
 use crate::ids::{AstNodeId, FileId, LanguageId};
 use crate::names::ImportedNames;
-use crate::span::{ByteSpan, ExpansionTable, OriginSpan, SpanMap};
-use serde::{Deserialize, Serialize};
+use crate::span::{ByteSpan, OriginSpan, SpanMap};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
 /// Compact `Copy` hole classification stored directly inside `NormalizedAst` pattern nodes.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum HoleKind {
     Metavariable,
     Ellipsis,
@@ -20,7 +19,7 @@ pub enum HoleKind {
 }
 
 /// Typed literal subtype discriminator.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum LiteralKind {
     String,
     Number,
@@ -30,7 +29,7 @@ pub enum LiteralKind {
 }
 
 /// Typed container subtype discriminator so `[x]`, `(x,)`, `{x}`, and `{k: v}` never conflate.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum ContainerKind {
     List,
     Tuple,
@@ -51,7 +50,7 @@ pub enum ContainerKind {
 }
 
 /// Typed control-jump subtype discriminator so `pass`, `break`, and `continue` never conflate.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum JumpKind {
     Pass,
     Break,
@@ -63,7 +62,7 @@ pub enum JumpKind {
 }
 
 /// Typed loop subtype discriminator.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum LoopKind {
     For,
     While,
@@ -71,7 +70,7 @@ pub enum LoopKind {
 }
 
 /// Typed conditional / comprehension clause discriminator.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum ClauseKind {
     Else,
     Elif,
@@ -83,9 +82,7 @@ pub enum ClauseKind {
 }
 
 /// Compact typed subtype/role discriminator replacing raw `u16` magic constants on [`AstNode`].
-#[derive(
-    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
-)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum AstNodeDetail {
     #[default]
     None,
@@ -102,7 +99,7 @@ pub enum AstNodeDetail {
 /// Language-agnostic structural AST node kind (Public IR Seam #1 per ADR 0004).
 ///
 /// Grammar-specific tree-sitter node kinds and `u16` IDs never appear here.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum AstNodeKind {
     Module,
     Block,
@@ -236,8 +233,6 @@ pub struct NormalizedAst {
     pub root: AstNodeId,
     /// Optional binary-searchable span mapping for bounded preprocessed views (C/C++).
     pub span_map: Option<Arc<SpanMap>>,
-    /// Optional macro expansion provenance table referenced by [`OriginSpan::expansion`].
-    pub expansions: Option<Arc<ExpansionTable>>,
     /// What the names in the file mean according to its imports. Empty for a rule pattern.
     pub names: ImportedNames,
 }
@@ -255,7 +250,6 @@ impl NormalizedAst {
             children: Vec::new(),
             root: AstNodeId(0),
             span_map: None,
-            expansions: None,
             names: ImportedNames::default(),
         }
     }
@@ -312,18 +306,6 @@ impl NormalizedAst {
     #[inline]
     pub fn origin_span(&self, id: AstNodeId) -> OriginSpan {
         self.resolve_origin(self.node(id).span)
-    }
-
-    /// Returns the number of nodes in the arena.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// Returns whether the arena contains zero nodes.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 }
 

@@ -187,94 +187,6 @@ fn evaluates_go_build_expressions_legacy_plus_build_and_filename_suffixes() {
 }
 
 #[test]
-fn go_file_export_summary_is_zero_offset_for_adr_0005_early_cutoff() {
-    let target = GoTargetConfig::new("linux", "amd64");
-    let v1 = r#"package app
-
-import h "example.com/app/helpers"
-
-type Service struct {
-    Name string
-}
-
-type Other struct{}
-
-var DefaultSvc *Service
-
-func NewService() *Service {
-    return DefaultSvc
-}
-
-func (s *Service) Run(x string) {
-    h.Log(x)
-}
-"#;
-    let v2 = r#"package app
-
-// Added comment and extra blank lines shift every byte offset.
-
-
-import h "example.com/app/helpers"
-
-type Service struct {
-    Name string
-}
-
-type Other struct{}
-
-var DefaultSvc *Service
-
-func NewService() *Service {
-    return DefaultSvc
-}
-
-func (s *Service) Run(x string) {
-    other := x + "!"
-    h.Log(other)
-}
-"#;
-    let s1 = summarize(FileId(0), "app.go", v1, &target);
-    let s2 = summarize(FileId(0), "app.go", v2, &target);
-    assert_eq!(
-        s1.export_summary(),
-        s2.export_summary(),
-        "in-body and whitespace edits must not change GoFileExportSummary"
-    );
-
-    let v3 = v1.replace("Run(x string)", "Run(x string, y int)");
-    let s3 = summarize(FileId(0), "app.go", &v3, &target);
-    assert_ne!(
-        s1.export_summary(),
-        s3.export_summary(),
-        "signature change must invalidate GoFileExportSummary"
-    );
-
-    let v4 = v1.replace("func NewService() *Service", "func NewService() *Other");
-    let s4 = summarize(FileId(0), "app.go", &v4, &target);
-    assert_ne!(
-        s1.export_summary(),
-        s4.export_summary(),
-        "return-type change must invalidate GoFileExportSummary"
-    );
-
-    let v5 = v1.replace("var DefaultSvc *Service", "var DefaultSvc *Other");
-    let s5 = summarize(FileId(0), "app.go", &v5, &target);
-    assert_ne!(
-        s1.export_summary(),
-        s5.export_summary(),
-        "package global type change must invalidate GoFileExportSummary"
-    );
-
-    let v6 = v1.replace("func (s *Service) Run", "func (s Service) Run");
-    let s6 = summarize(FileId(0), "app.go", &v6, &target);
-    assert_ne!(
-        s1.export_summary(),
-        s6.export_summary(),
-        "pointer-vs-value receiver change must invalidate GoFileExportSummary"
-    );
-}
-
-#[test]
 fn reports_missing_build_metadata_and_probed_missing_paths_and_go_fire_and_forget() {
     let target = GoTargetConfig::new("linux", "amd64");
     let main_src = r#"package main
@@ -297,7 +209,6 @@ func main() {
     let s1 = summarize(FileId(1), "helper.go", helper_src, &target);
     let mut probe = RecordingProbe::new([]);
     let no_mod_model = ProgramIndex::go_only(GoIndexConfig {
-        target: target.clone(),
         metadata: GoWorkspaceMetadata::default(),
         max_polymorphic_targets: 32,
     })
@@ -336,7 +247,6 @@ func main() {
         .push(parse_go_mod("", "module example.com/app\n").unwrap());
     let mut probe2 = RecordingProbe::new([]);
     let with_mod_model = ProgramIndex::go_only(GoIndexConfig {
-        target,
         metadata,
         max_polymorphic_targets: 32,
     })
@@ -391,7 +301,6 @@ func run(s Store, e Empty) {
     let s = summarize(FileId(0), "p.go", src, &target);
     let mut probe = RecordingProbe::new([]);
     let model = ProgramIndex::go_only(GoIndexConfig {
-        target,
         metadata,
         max_polymorphic_targets: 2,
     })
@@ -454,7 +363,6 @@ func call(o *Outer) {
     let s_app = summarize(FileId(1), "app/app.go", app_src, &target);
     let mut probe = RecordingProbe::new(["internal/base", "app"]);
     let model = ProgramIndex::go_only(GoIndexConfig {
-        target,
         metadata,
         max_polymorphic_targets: 32,
     })
@@ -519,7 +427,6 @@ func UseExternal(w io.Writer, s ext.Store, a any, lw LocalWriter, data string) i
     let s = summarize(FileId(0), "ext.go", src, &target);
     let mut probe = RecordingProbe::new([]);
     let model = ProgramIndex::go_only(GoIndexConfig {
-        target,
         metadata,
         max_polymorphic_targets: 32,
     })
@@ -562,7 +469,6 @@ func run(x string) {
     let s = summarize(FileId(0), "p.go", src, &target);
     let mut probe = RecordingProbe::new([]);
     let model = ProgramIndex::go_only(GoIndexConfig {
-        target,
         metadata,
         max_polymorphic_targets: 32,
     })
@@ -634,7 +540,6 @@ func Call(x string) {
     let s_decoy = summarize(FileId(2), "decoy/run.go", decoy_src, &target);
     let mut probe = RecordingProbe::new(["app", "sibling", "decoy"]);
     let model = ProgramIndex::go_only(GoIndexConfig {
-        target,
         metadata,
         max_polymorphic_targets: 32,
     })
@@ -698,7 +603,6 @@ func Call(h *m.Holder, cmd string) {
     let s_app = summarize(FileId(2), "app/app.go", app_src, &target);
     let mut probe = RecordingProbe::new(["runner", "mid", "app"]);
     let model = ProgramIndex::go_only(GoIndexConfig {
-        target,
         metadata,
         max_polymorphic_targets: 32,
     })

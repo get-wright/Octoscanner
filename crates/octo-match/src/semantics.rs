@@ -142,7 +142,6 @@ pub(crate) fn lift_string_metavariables(pattern: &mut ParsedPattern) {
         pattern.holes.push(PatternHole {
             id: hole,
             kind: PatternHoleKind::Metavariable { name: name.clone() },
-            original_span: span,
             rewritten_span: span,
         });
         pattern.ast.nodes[index].kind = AstNodeKind::Hole {

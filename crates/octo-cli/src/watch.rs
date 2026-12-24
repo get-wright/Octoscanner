@@ -481,12 +481,12 @@ impl WorkspaceSource for FsWorkspaceSource {
         self.abs_for_rel(&norm).exists()
     }
 
-    fn root_dir(&self) -> Option<&Path> {
-        Some(&self.probe_root)
+    fn root_dir(&self) -> &Path {
+        &self.probe_root
     }
 
-    fn abs_path(&self, rel_path: &str) -> Option<PathBuf> {
-        Some(self.abs_for_rel(rel_path))
+    fn abs_path(&self, rel_path: &str) -> PathBuf {
+        self.abs_for_rel(rel_path)
     }
 
     fn is_target(&self, rel_path: &str) -> bool {
@@ -1225,14 +1225,8 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
     let force_polling = std::env::var_os("OCTOSCANNER_WATCH_POLL").is_some_and(|v| v == "1");
     let raw_watcher = open_os_watcher(&watch_roots, poll_interval, force_polling);
     let backend = raw_watcher.backend_name();
-    let mut os_adapter = OsWatchAdapter::new(
-        raw_watcher,
-        watch_roots,
-        probe_root.clone(),
-        poll_interval,
-        Duration::from_millis(200),
-        Arc::clone(&cancel),
-    );
+    let mut os_adapter =
+        OsWatchAdapter::new(raw_watcher, watch_roots, poll_interval, Arc::clone(&cancel));
     let classifier = WatchClassifier::new(&config, &probe_root);
 
     // Emit initial cycle (cycle 0).

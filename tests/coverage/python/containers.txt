@@ -1,0 +1,261 @@
+Lists, dictionaries, other containers, and library calls on them.
+
+=== dict-read-forms
+def main():
+    d = {"a": src(), "b": "ok"}
+    sink(d["a"]) #~ report
+    sink(d.get("a")) #~ report
+    sink(d.get("a", "")) #~ report
+    sink(d.pop("a")) #~ report
+    d["a"] = src()
+    for k, v in d.items():
+        sink(v) #~ report
+    for v in d.values():
+        sink(v) #~ report
+    sink(d["b"]) #~ clean, gap not-planned: keys of a dictionary are not told apart
+
+=== dict-setdefault
+def main():
+    d = {}
+    d.setdefault("a", src())
+    sink(d["a"]) #~ report
+    e = {}
+    sink(e.setdefault("a", src())) #~ report
+    f = {}
+    f.setdefault("a", []).append(src())
+    sink(f["a"][0]) #~ report, gap #18
+
+=== dict-update-and-merge
+def main():
+    d = {}
+    d.update({"a": src()})
+    sink(d["a"]) #~ report
+    e = {}
+    e.update(a=src())
+    sink(e["a"]) #~ report
+    f = {}
+    f |= {"a": src()}
+    sink(f["a"]) #~ report
+    g = {"b": 1} | {"a": src()}
+    sink(g["a"]) #~ report
+    h = {**d, "z": 1}
+    sink(h["a"]) #~ report
+    i = dict(a=src())
+    sink(i["a"]) #~ report
+    j = dict([("a", src())])
+    sink(j["a"]) #~ report
+
+=== nested-containers
+def main():
+    d = {"a": {"b": [src()]}}
+    sink(d["a"]["b"][0]) #~ report
+    x = {}
+    x["a"] = {}
+    x["a"]["b"] = src()
+    sink(x["a"]["b"]) #~ report
+    l = [[], []]
+    l[0].append(src())
+    sink(l[0][0]) #~ report
+
+=== list-operations
+def main():
+    l = []
+    l.append(src())
+    sink(l[0]) #~ report
+    m = []
+    m.extend([src()])
+    sink(m[0]) #~ report
+    n = []
+    n.insert(0, src())
+    sink(n[0]) #~ report
+    o = []
+    o += [src()]
+    sink(o[0]) #~ report
+    p = ["a"] + [src()]
+    sink(p[1]) #~ report
+    q = [*l, "z"]
+    sink(q[0]) #~ report
+    r = l[:]
+    sink(r[0]) #~ report
+    sink(l.pop()) #~ report
+    m[0:1] = [src()]
+    sink(m[0]) #~ report
+
+=== set-operations
+def main():
+    s = set()
+    s.add(src())
+    for x in s:
+        sink(x) #~ report
+    t = s | {"a"}
+    sink(list(t)) #~ report
+    u = set()
+    u.update([src()])
+    sink(list(u)) #~ report
+
+=== deque
+from collections import deque
+def main():
+    q = deque()
+    q.append(src())
+    sink(q.popleft()) #~ report
+    q.appendleft(src())
+    sink(q[0]) #~ report
+
+=== queue
+import queue
+def main():
+    q = queue.Queue()
+    q.put(src())
+    sink(q.get()) #~ report, gap #18
+
+=== zip-and-enumerate
+def main():
+    for a, b in zip([src()], ["b"]):
+        sink(a) #~ report
+    for i, a in enumerate([src()]):
+        sink(a) #~ report
+
+=== itertools-and-reduce
+import itertools, functools
+def main():
+    for x in itertools.chain([src()], ["b"]):
+        sink(x) #~ report
+    sink(functools.reduce(lambda a, b: a + b, [src(), "x"])) #~ report
+
+=== dict-dynamic-key
+def main():
+    d = {}
+    for k in ["z"]:
+        d[k] = src()
+    sink(d["z"]) #~ report
+    e = {"z": src()}
+    for k in ["z"]:
+        sink(e[k]) #~ report
+    l = [src()]
+    i = 0
+    sink(l[i]) #~ report
+    sink(l[-1]) #~ report
+
+=== dict-other-key-is-clean
+def main():
+    d = {"a": "ok"}
+    d["b"] = src()
+    sink(d["a"]) #~ clean, gap not-planned: keys of a dictionary are not told apart
+    sink(d["b"]) #~ report
+
+=== dict-key-overwritten-clean
+def main():
+    d = {"a": src()}
+    del d["b" if "b" in d else "a"]
+    d["a"] = "ok"
+    sink(d["a"]) #~ clean, gap not-planned: keys of a dictionary are not told apart
+
+=== dict-returned-other-key
+def mk(x):
+    return {"a": x, "b": "ok"}
+def main():
+    d = mk(src())
+    sink(d["a"]) #~ report
+    sink(d["b"]) #~ clean, gap not-planned: keys of a dictionary are not told apart
+
+=== tuple-other-index
+def main():
+    t = ("ok", src())
+    sink(t[1]) #~ report
+    sink(t[0]) #~ clean, gap not-planned: elements of a list or tuple are not told apart
+
+=== dict-filled-by-function
+def fill(d):
+    d["k"] = src()
+def main():
+    d = {}
+    fill(d)
+    sink(d["k"]) #~ report
+
+=== list-filled-by-function
+def fill(d):
+    d.append(src())
+def main():
+    d = []
+    fill(d)
+    sink(d[0]) #~ report
+
+=== dict-in-field
+class A:
+    def __init__(self):
+        self.d = {}
+    def put(self, k, v):
+        self.d[k] = v
+    def get(self, k):
+        return self.d.get(k)
+def main():
+    a = A()
+    a.put("x", src())
+    sink(a.get("x")) #~ report
+
+=== list-in-field
+class A:
+    def __init__(self):
+        self.d = []
+    def put(self, v):
+        self.d.append(v)
+    def out(self):
+        return " ".join(self.d)
+def main():
+    a = A()
+    a.put(src())
+    sink(a.out()) #~ report
+
+=== copies
+import copy
+def main():
+    d = {"a": src()}
+    sink(copy.copy(d)["a"]) #~ report
+    sink(copy.deepcopy(d)["a"]) #~ report
+    sink(d.copy()["a"]) #~ report
+    e = d.copy()
+    sink(e["a"]) #~ report
+
+=== json-round-trip
+import json
+def main():
+    s = json.dumps({"a": src()})
+    sink(s) #~ report
+    sink(json.loads(s)["a"]) #~ report
+    sink(json.loads('{"a": "%s"}' % src())["a"]) #~ report
+
+=== stringio-write
+import io
+def main():
+    b = io.StringIO()
+    b.write(src())
+    sink(b.getvalue()) #~ report, gap #18
+    c = io.StringIO(src())
+    sink(c.read()) #~ report
+    for l in io.StringIO(src()):
+        sink(l) #~ report
+
+=== paths-regexes-and-encodings
+import os, re, pathlib, base64, urllib.parse, textwrap, html
+def main():
+    s = src()
+    sink(os.path.join("/a", s)) #~ report
+    sink(str(pathlib.Path("/a") / s)) #~ report
+    p = pathlib.Path(s)
+    sink(str(p.parent / p.name)) #~ report
+    sink(re.sub("x", "y", s)) #~ report
+    m = re.match("(.*)", s)
+    sink(m.group(1)) #~ report
+    sink(re.search("(.*)", s)[1]) #~ report
+    sink(re.findall(".*", s)[0]) #~ report
+    sink(urllib.parse.unquote(s)) #~ report
+    sink(base64.b64decode(base64.b64encode(s.encode()))) #~ report
+    sink(html.unescape(s)) #~ report
+
+=== contextvar
+import contextvars
+V = contextvars.ContextVar("v")
+def main():
+    V.set(src())
+    sink(V.get()) #~ report, gap #18

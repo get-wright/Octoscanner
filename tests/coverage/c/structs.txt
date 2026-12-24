@@ -1,0 +1,280 @@
+Structs, unions, arrays and lists.
+
+=== struct-passed-by-value
+struct S { char *a; char *b; };
+void use(struct S s) {
+    sink(s.a); //~ report
+    sink(s.b);
+}
+int main() {
+    struct S s;
+    s.a = src();
+    s.b = "x";
+    use(s);
+}
+
+=== struct-returned
+struct S { char *a; char *b; };
+struct S mk(void) {
+    struct S s;
+    s.a = src();
+    s.b = "x";
+    return s;
+}
+int main() {
+    struct S s = mk();
+    sink(s.a); //~ report
+    sink(s.b);
+    sink(mk().a); //~ report
+}
+
+=== struct-in-struct
+struct I { char *v; char *w; };
+struct O { struct I in; int n; };
+int main() {
+    struct O o;
+    o.in.v = src();
+    o.in.w = "k";
+    struct O *p = &o;
+    sink(p->in.v); //~ report
+    sink(p->in.w);
+}
+
+=== anonymous-members
+struct O {
+    int n;
+    struct { char *v; char *w; };
+    union { char *u; int k; };
+};
+int main() {
+    struct O o;
+    o.v = src();
+    o.w = "a";
+    o.u = src();
+    sink(o.v); //~ report
+    sink(o.w);
+    sink(o.u); //~ report
+}
+
+=== struct-copied
+struct S { char *v; char *w; };
+int main() {
+    struct S a, b;
+    a.v = src();
+    a.w = "x";
+    b = a;
+    sink(b.v); //~ report
+    sink(b.w);
+    struct S *p = &a;
+    struct S c = *p;
+    sink(c.v); //~ report
+    memcpy(&b, &a, sizeof a);
+    sink(b.v); //~ report
+}
+
+=== setter-and-getter
+struct S { char *v; char *w; };
+void set(struct S *s, char *v) { s->v = v; }
+char *get(struct S *s) { return s->v; }
+char *other(struct S *s) { return s->w; }
+int main() {
+    struct S s = {0};
+    set(&s, src());
+    sink(get(&s)); //~ report
+    sink(other(&s));
+}
+
+=== setter-two-levels-deep
+struct I { char *v; char *w; };
+struct S { struct I in; struct I *p; };
+void set(struct S *s, char *v) { s->in.v = v; }
+void set2(struct S *s, char *v) { s->p->v = v; }
+void seti(struct I *i, char *v) { i->v = v; }
+int main() {
+    struct I i = {0};
+    struct S s = {{0,0}, &i};
+    set(&s, src());
+    sink(s.in.v); //~ report
+    sink(s.in.w);
+    set2(&s, src());
+    sink(s.p->v); //~ report
+    struct S t = {0};
+    seti(&t.in, src());
+    sink(t.in.v); //~ report
+    sink(t.in.w);
+}
+
+=== compound-literal-argument
+struct S { char *a; char *b; };
+void use(struct S s) {
+    sink(s.a); //~ report
+    sink(s.b); //~ clean, gap no-issue: one tainted value taints the whole initializer
+}
+void usep(struct S *s) { sink(s->a); } //~ report
+int main() {
+    use((struct S){ src(), "x" });
+    usep(&(struct S) { .a = src() });
+}
+
+=== designated-initializer
+struct S { char *a; char *b; };
+int main() {
+    struct S s = { .a = src(), .b = "x" };
+    sink(s.a); //~ report
+    sink(s.b); //~ clean, gap no-issue: one tainted value taints the whole initializer
+}
+
+=== address-of-then-arrow-write
+struct S { char *a; char *b; };
+int main() {
+    struct S s;
+    (&s)->a = src();
+    sink(s.a); //~ report, gap #26
+}
+
+=== address-of-then-arrow-read
+struct S { char *a; char *b; };
+int main() {
+    struct S s;
+    s.a = src();
+    s.b = "x";
+    sink((&s)->a); //~ report
+    sink((&s)->b); //~ clean, gap #26
+}
+
+=== union-other-member
+union U { char *s; void *v; };
+int main() {
+    union U u;
+    u.s = src();
+    sink((char*)u.v); //~ report, gap no-issue: union members share their storage
+}
+
+=== array-passed
+void run(char **av) { sink(av[1]); } //~ report
+int main() {
+    char *a[3];
+    a[0]="p";
+    a[1] = src();
+    a[2] = 0;
+    run(a);
+}
+
+=== array-elements
+int main() {
+    char *a[3];
+    a[0] = src();
+    a[1] = "x";
+    sink(a[0]); //~ report
+    int i = 0;
+    sink(a[i]); //~ report
+}
+
+=== array-of-arrays
+int main() {
+    char b[2][16];
+    strcpy(b[0], src());
+    sink(b[0]); //~ report
+    char *t[2][2];
+    t[1][1] = src();
+    sink(t[1][1]); //~ report
+}
+
+=== index-before-array
+int main() {
+    char *a[2];
+    0[a] = src();
+    sink(a[0]); //~ report, gap no-issue: the index written before the array
+}
+
+=== flexible-array-member
+struct S { int n; char d[]; };
+int main() {
+    char *s = src();
+    struct S *p = malloc(sizeof *p + 64);
+    strcpy(p->d, s);
+    sink(p->d); //~ report
+}
+
+=== list-built-in-place
+struct N { char *v; struct N *next; };
+int main() {
+    struct N *h = 0;
+    for (int i = 0; i < 2; i++) {
+        struct N *n = malloc(sizeof *n);
+        n->v = src();
+        n->next = h;
+        h = n;
+    }
+    for (struct N *c = h; c; c = c->next) sink(c->v); //~ report
+}
+
+=== list-push-through-pointer
+struct N { char *v; struct N *next; };
+static void push(struct N **h, char *v) {
+    struct N *n = malloc(sizeof *n);
+    n->v = v;
+    n->next = *h;
+    *h = n;
+}
+int main() {
+    struct N *h = 0;
+    push(&h, src());
+    for (struct N *c = h; c; c = c->next) {
+        sink(c->v); //~ report
+    }
+}
+
+=== list-append-at-tail
+struct N { char *v; struct N *next; };
+struct L { struct N *head, *tail; };
+static void push(struct L *l, char *v) {
+    struct N *n = calloc(1, sizeof *n);
+    n->v = v;
+    if (l->tail) l->tail->next = n;
+    else l->head = n;
+    l->tail = n;
+}
+int main() {
+    struct L l = {0};
+    push(&l, "x");
+    push(&l, src());
+    for (struct N *c = l.head; c; c = c->next) {
+        sink(c->v); //~ report
+    }
+}
+
+=== container-of
+#include <stddef.h>
+#define container_of(p, T, m) ((T *)((char *)(p) - offsetof(T, m)))
+struct L { int x; };
+struct S { char *a; struct L l; };
+static void f(struct L *l) {
+    struct S *s = container_of(l, struct S, l);
+    sink(s->a); //~ report, gap no-issue: pointer arithmetic from a member to its struct
+}
+int main() {
+    struct S s;
+    s.a = src();
+    f(&s.l);
+}
+
+=== pointer-to-field
+struct S { char *v; char *w; };
+int main() {
+    struct S a = {0};
+    char **pv = &a.v;
+    *pv = src();
+    sink(a.v); //~ report
+    sink(a.w);
+}
+
+=== struct-value-copy-is-apart
+struct S { char *a; };
+int main() {
+    struct S s = {"x"};
+    struct S t = s;
+    t.a = src();
+    sink(s.a);
+    sink(t.a); //~ report
+}

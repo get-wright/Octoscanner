@@ -111,8 +111,8 @@ impl FunctionSummary {
 /// Separate per-callable span/trace provenance table paired with [`FunctionSummary`].
 #[derive(Clone, Debug, Default)]
 struct SummaryTraceData {
-    source_meta: Vec<(FileId, ByteSpan, String)>,
-    sink_meta: Vec<(FileId, ByteSpan, String)>,
+    source_meta: Vec<(FileId, ByteSpan)>,
+    sink_meta: Vec<(FileId, ByteSpan)>,
     source_id_by_loc: BTreeMap<(FileId, ByteSpan), u32>,
     sink_id_by_loc: BTreeMap<(FileId, ByteSpan), u32>,
     /// `(return_offsets, src_id) -> shortest trace steps from source to return`.
@@ -126,22 +126,22 @@ struct SummaryTraceData {
 }
 
 impl SummaryTraceData {
-    fn intern_source(&mut self, file: FileId, span: ByteSpan, snippet: String) -> u32 {
+    fn intern_source(&mut self, file: FileId, span: ByteSpan) -> u32 {
         if let Some(&id) = self.source_id_by_loc.get(&(file, span)) {
             return id;
         }
         let id = self.source_meta.len() as u32;
-        self.source_meta.push((file, span, snippet));
+        self.source_meta.push((file, span));
         self.source_id_by_loc.insert((file, span), id);
         id
     }
 
-    fn intern_sink(&mut self, file: FileId, span: ByteSpan, snippet: String) -> u32 {
+    fn intern_sink(&mut self, file: FileId, span: ByteSpan) -> u32 {
         if let Some(&id) = self.sink_id_by_loc.get(&(file, span)) {
             return id;
         }
         let id = self.sink_meta.len() as u32;
-        self.sink_meta.push((file, span, snippet));
+        self.sink_meta.push((file, span));
         self.sink_id_by_loc.insert((file, span), id);
         id
     }
@@ -165,8 +165,6 @@ pub struct InterprocOutput {
     pub findings: Vec<InterprocFinding>,
     pub summaries: BTreeMap<FuncId, FunctionSummary>,
     pub incomplete: Vec<IncompleteSiteKey>,
-    /// Deterministic callees-first Tarjan SCC order executed by the solver.
-    pub scc_order: Vec<Vec<FuncId>>,
     /// Whether the lost-taint pass would have had something to do but was not asked for
     /// ([`TaintLimits::find_lost_taint`]).
     pub lost_taint_skipped: bool,
@@ -1298,16 +1296,6 @@ pub(crate) fn compute_tarjan_sccs_subset(
     sccs
 }
 
-#[inline]
-fn bound_has_source(bound: &BoundTaintSpecs) -> bool {
-    bound.has_source()
-}
-
-#[inline]
-fn bound_has_sink(bound: &BoundTaintSpecs) -> bool {
-    bound.has_sink()
-}
-
 /// Computes the functions the lost-taint pass has to visit: every one a source can reach,
 /// because taint can be lost (and must be reported) in a function that is on no flow to a sink.
 /// A program without a sink needs none, since no lost value could have produced a finding.
@@ -1420,7 +1408,6 @@ pub fn solve_taint_rule(
     model: &ProgramModel,
     cfgs: &BTreeMap<FuncId, &FunctionCfg>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
-    file_texts: &BTreeMap<FileId, &str>,
     rule_id: RuleId,
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
@@ -1430,7 +1417,6 @@ pub fn solve_taint_rule(
         cfgs,
         &BTreeMap::new(),
         raw_specs_by_file,
-        file_texts,
         rule_id,
         library_models,
         limits,
@@ -1443,7 +1429,6 @@ pub fn solve_taint_flows(
     model: &ProgramModel,
     cfgs: &BTreeMap<FuncId, &FunctionCfg>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
-    file_texts: &BTreeMap<FileId, &str>,
     rule_id: RuleId,
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
@@ -1453,7 +1438,6 @@ pub fn solve_taint_flows(
         cfgs,
         &BTreeMap::new(),
         raw_specs_by_file,
-        file_texts,
         rule_id,
         library_models,
         limits,
@@ -1469,7 +1453,6 @@ pub fn solve_taint_rule_with_bound_specs(
     cfgs: &BTreeMap<FuncId, &FunctionCfg>,
     prebound_specs: &BTreeMap<FuncId, &BoundTaintSpecs>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
-    file_texts: &BTreeMap<FileId, &str>,
     rule_id: RuleId,
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
@@ -1479,12 +1462,125 @@ pub fn solve_taint_rule_with_bound_specs(
         cfgs,
         prebound_specs,
         raw_specs_by_file,
-        file_texts,
         rule_id,
         library_models,
         limits,
         true,
     )
+}
+
+type FindingKey = (RuleId, FileId, ByteSpan, FileId, ByteSpan);
+
+pub(crate) fn is_cyclic(model: &ProgramModel, scc: &[FuncId]) -> bool {
+    scc.len() > 1
+        || scc
+            .first()
+            .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid))
+}
+
+/// What solving one strongly connected component found, besides the summaries.
+#[derive(Default)]
+struct SolvedComponent {
+    findings: BTreeMap<FuncId, BTreeMap<FindingKey, InterprocFinding>>,
+    incomplete: BTreeMap<FuncId, BTreeSet<IncompleteSiteKey>>,
+    /// Set when the component is a cycle that did not settle within `max_scc_rounds`.
+    unsettled: Vec<IncompleteSiteKey>,
+    /// The deadline or cancellation cut it short: its functions have no summary, and the rest
+    /// holds what the visits had found by then.
+    stopped: bool,
+    visits: usize,
+}
+
+/// Visits the functions of `scc` until their summaries settle, adding to `summaries` and
+/// `trace_data`, which already hold those of the callees outside it.
+fn solve_component<'b>(
+    scc: &[FuncId],
+    cfgs: &BTreeMap<FuncId, &FunctionCfg>,
+    specs_of: impl Fn(FuncId) -> Option<&'b BoundTaintSpecs>,
+    ctx: &RuleContext<'_>,
+    summaries: &mut BTreeMap<FuncId, FunctionSummary>,
+    trace_data: &mut BTreeMap<FuncId, SummaryTraceData>,
+) -> SolvedComponent {
+    let RuleContext {
+        model,
+        rule_id,
+        limits,
+        ..
+    } = *ctx;
+    let empty_bound = BoundTaintSpecs::default();
+    let mut out = SolvedComponent::default();
+    let is_cyclic = is_cyclic(model, scc);
+    let round_cap = if is_cyclic {
+        limits.max_scc_rounds.max(1)
+    } else {
+        1
+    };
+    for _round in 0..round_cap {
+        let mut changed = false;
+        for &fid in scc {
+            let Some(&cfg) = cfgs.get(&fid) else {
+                continue;
+            };
+            let visit = (!limits.should_stop()).then(|| {
+                let env = FnSolveEnv {
+                    rule: ctx,
+                    summaries,
+                    trace_data_map: trace_data,
+                };
+                analyze_function_summary(fid, cfg, specs_of(fid).unwrap_or(&empty_bound), &env)
+            });
+            let mut summary = None;
+            if let Some(visit) = visit {
+                out.visits += 1;
+                let findings = out.findings.entry(fid).or_default();
+                for finding in visit.findings {
+                    insert_shortest_interproc_finding(findings, finding);
+                }
+                let incomplete = out.incomplete.entry(fid).or_default();
+                incomplete.extend(visit.incomplete);
+                summary = visit.summary;
+            }
+            let Some((new_summary, new_traces)) = summary else {
+                // The rounds so far do not add up to a summary of the component.
+                for fid in scc {
+                    summaries.remove(fid);
+                    trace_data.remove(fid);
+                }
+                out.stopped = true;
+                return out;
+            };
+            let merged = merge_summary(
+                summaries.entry(fid).or_default(),
+                trace_data.entry(fid).or_default(),
+                new_summary,
+                new_traces,
+                is_cyclic.then_some(limits.max_shape_depth as usize),
+            );
+            changed |= merged.grew;
+            if merged.sink_paths_exceeded {
+                let site = shape_budget_site(cfg, rule_id);
+                out.incomplete.entry(fid).or_default().insert(site);
+            }
+        }
+        if !changed {
+            return out;
+        }
+    }
+    if is_cyclic {
+        out.unsettled = scc
+            .iter()
+            .map(|&fid| {
+                let origin = model.func(fid).origin;
+                IncompleteSiteKey::new(
+                    origin.file,
+                    origin.range,
+                    IncompleteCode::SccFixpointBudgetExceeded,
+                    Some(rule_id),
+                )
+            })
+            .collect();
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1493,7 +1589,6 @@ fn solve(
     cfgs: &BTreeMap<FuncId, &FunctionCfg>,
     prebound_specs: &BTreeMap<FuncId, &BoundTaintSpecs>,
     raw_specs_by_file: &BTreeMap<FileId, &[RawSpecMatch]>,
-    file_texts: &BTreeMap<FileId, &str>,
     rule_id: RuleId,
     library_models: &LibraryModelCatalog,
     limits: &TaintLimits,
@@ -1514,10 +1609,10 @@ fn solve(
         if let Some(&pre) = prebound_specs.get(&fid) {
             if !pre.is_empty() {
                 has_any_spec = true;
-                if bound_has_source(pre) {
+                if pre.has_source() {
                     src_funcs.insert(fid);
                 }
-                if bound_has_sink(pre) {
+                if pre.has_sink() {
                     sink_funcs.insert(fid);
                 }
             }
@@ -1531,10 +1626,10 @@ fn solve(
         }
         has_any_spec = true;
         let bound = bind_taint_specs(cfg, specs, rule_id);
-        if bound_has_source(&bound) {
+        if bound.has_source() {
             src_funcs.insert(fid);
         }
-        if bound_has_sink(&bound) {
+        if bound.has_sink() {
             sink_funcs.insert(fid);
         }
         owned_bound_specs.insert(fid, bound);
@@ -1566,94 +1661,34 @@ fn solve(
         compute_tarjan_sccs(model)
     };
 
-    let empty_bound = BoundTaintSpecs::default();
-    let max_scc_rounds = limits.max_scc_rounds.max(1);
-
+    let ctx = RuleContext {
+        model,
+        rule_id,
+        library_models,
+        limits,
+    };
+    let specs_of = |fid: FuncId| {
+        let prebound = prebound_specs.get(&fid).copied();
+        prebound.or_else(|| owned_bound_specs.get(&fid))
+    };
     for scc in &scc_order {
         if limits.should_stop() {
             incomplete_set.extend(stopped_site(model, scc, limits));
             break;
         }
-        let is_cyclic = scc.len() > 1
-            || scc
-                .first()
-                .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
-        let round_cap = if is_cyclic { max_scc_rounds } else { 1 };
-        let mut converged = false;
-        let mut stopped = false;
-
-        'rounds: for _round in 0..round_cap {
-            let mut scc_changed = false;
-            for &fid in scc {
-                if limits.should_stop() {
-                    stopped = true;
-                    break 'rounds;
-                }
-                let Some(&cfg) = cfgs.get(&fid) else {
-                    continue;
-                };
-                let specs = prebound_specs
-                    .get(&fid)
-                    .copied()
-                    .or_else(|| owned_bound_specs.get(&fid))
-                    .unwrap_or(&empty_bound);
-                let env = FnSolveEnv {
-                    model,
-                    summaries: &summaries,
-                    trace_data_map: &trace_data,
-                    file_texts,
-                    rule_id,
-                    library_models,
-                    limits,
-                };
-                let fn_res = analyze_function_summary(fid, cfg, specs, &env);
-                for inc in fn_res.incomplete {
-                    incomplete_set.insert(inc);
-                }
-                for finding in fn_res.findings {
-                    insert_shortest_interproc_finding(&mut findings, finding);
-                }
-                let Some((new_summary, new_traces)) = fn_res.summary else {
-                    stopped = true;
-                    break 'rounds;
-                };
-
-                let merged = merge_summary(
-                    summaries.entry(fid).or_default(),
-                    trace_data.entry(fid).or_default(),
-                    new_summary,
-                    new_traces,
-                    is_cyclic.then_some(limits.max_shape_depth as usize),
-                );
-                scc_changed |= merged.grew;
-                if merged.sink_paths_exceeded {
-                    incomplete_set.insert(shape_budget_site(cfg, rule_id));
-                }
-            }
-            if !scc_changed {
-                converged = true;
-                break;
-            }
+        let solved = solve_component(scc, cfgs, specs_of, &ctx, &mut summaries, &mut trace_data);
+        for finding in solved
+            .findings
+            .into_values()
+            .flat_map(BTreeMap::into_values)
+        {
+            insert_shortest_interproc_finding(&mut findings, finding);
         }
-
-        if stopped {
-            // The rounds so far do not add up to a summary of the component.
-            for fid in scc {
-                summaries.remove(fid);
-            }
+        incomplete_set.extend(solved.incomplete.into_values().flatten());
+        incomplete_set.extend(solved.unsettled);
+        if solved.stopped {
             incomplete_set.extend(stopped_site(model, scc, limits));
             break;
-        }
-        if is_cyclic && !converged {
-            for &fid in scc {
-                let meta = model.func(fid);
-                incomplete_set.insert(IncompleteSiteKey::new(
-                    meta.origin.file,
-                    meta.origin.range,
-                    IncompleteCode::SccFixpointBudgetExceeded,
-                    Some(rule_id),
-                ));
-            }
         }
     }
 
@@ -1661,7 +1696,6 @@ fn solve(
         findings: findings.into_values().collect(),
         summaries,
         incomplete: incomplete_set.into_iter().collect(),
-        scc_order,
         lost_taint_skipped,
     }
 }
@@ -1806,17 +1840,6 @@ impl FileSpanMap {
         }
         true
     }
-
-    /// Computes `old_span -> new_span` mappings across all structurally-matching callables
-    /// between two revisions of the same file.
-    pub fn diff_spans(&self, next: &FileSpanMap, out: &mut BTreeMap<ByteSpan, ByteSpan>) {
-        for &cid in self.callables.keys() {
-            let mut tmp = BTreeMap::new();
-            if self.diff_callable_spans(cid, next, &mut tmp) {
-                out.extend(tmp);
-            }
-        }
-    }
 }
 
 fn collect_rval_spans(rv: &Rval, out: &mut Vec<ByteSpan>) {
@@ -1874,7 +1897,6 @@ pub struct IncrementalSolveInput<'a> {
     pub model: &'a ProgramModel,
     pub cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
     pub raw_specs_by_file: &'a BTreeMap<FileId, &'a [RawSpecMatch]>,
-    pub file_texts: &'a BTreeMap<FileId, &'a str>,
     pub rule_id: RuleId,
     pub library_models: &'a LibraryModelCatalog,
     pub limits: &'a TaintLimits<'a>,
@@ -1922,19 +1944,16 @@ pub struct IncrementalRuleCache {
 }
 
 impl IncrementalRuleCache {
-    /// Creates an empty cache.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns whether the cache has been populated by at least one solve pass.
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
-
-    /// Clears all cached state so the next solve runs cold.
-    pub fn clear(&mut self) {
-        *self = Self::default();
+    /// Drops everything solved, and keeps which files and functions hold the endpoints.
+    fn forget_solve(&mut self) {
+        *self = Self {
+            initialized: true,
+            spec_files: std::mem::take(&mut self.spec_files),
+            fn_has_source: std::mem::take(&mut self.fn_has_source),
+            fn_has_sink: std::mem::take(&mut self.fn_has_sink),
+            lost: std::mem::take(&mut self.lost),
+            ..Self::default()
+        };
     }
 
     /// Pre-seeds known spec files and `(FileId, CallableId)` source/sink endpoints on cold init
@@ -2011,10 +2030,10 @@ impl IncrementalRuleCache {
                 {
                     if let Some(&cfg) = cfgs.get(&fid) {
                         let bound = bind_taint_specs(cfg, specs, rule_id);
-                        if bound_has_source(&bound) {
+                        if bound.has_source() {
                             self.fn_has_source.insert((file, cid));
                         }
-                        if bound_has_sink(&bound) {
+                        if bound.has_sink() {
                             self.fn_has_sink.insert((file, cid));
                         }
                         prebound.insert(fid, bound);
@@ -2233,12 +2252,12 @@ fn trace_data_matches_under_remaps(
     {
         return false;
     }
-    for ((of, os, _), (nf, ns, _)) in old_td.source_meta.iter().zip(new_td.source_meta.iter()) {
+    for ((of, os), (nf, ns)) in old_td.source_meta.iter().zip(new_td.source_meta.iter()) {
         if of != nf || resolve_span_with_override(*of, *os, remaps, override_file) != *ns {
             return false;
         }
     }
-    for ((of, os, _), (nf, ns, _)) in old_td.sink_meta.iter().zip(new_td.sink_meta.iter()) {
+    for ((of, os), (nf, ns)) in old_td.sink_meta.iter().zip(new_td.sink_meta.iter()) {
         if of != nf || resolve_span_with_override(*of, *os, remaps, override_file) != *ns {
             return false;
         }
@@ -2302,7 +2321,7 @@ fn apply_remaps_to_trace_data(
 ) -> usize {
     let mut updated = 0usize;
     let mut rebuild_src_idx = false;
-    for (file, span, _) in &mut td.source_meta {
+    for (file, span) in &mut td.source_meta {
         let (next, changed) = remap_span(*file, *span, remaps);
         if changed {
             *span = next;
@@ -2312,12 +2331,12 @@ fn apply_remaps_to_trace_data(
     }
     if rebuild_src_idx {
         td.source_id_by_loc.clear();
-        for (idx, &(file, span, _)) in td.source_meta.iter().enumerate() {
+        for (idx, &(file, span)) in td.source_meta.iter().enumerate() {
             td.source_id_by_loc.insert((file, span), idx as u32);
         }
     }
     let mut rebuild_sink_idx = false;
-    for (file, span, _) in &mut td.sink_meta {
+    for (file, span) in &mut td.sink_meta {
         let (next, changed) = remap_span(*file, *span, remaps);
         if changed {
             *span = next;
@@ -2327,7 +2346,7 @@ fn apply_remaps_to_trace_data(
     }
     if rebuild_sink_idx {
         td.sink_id_by_loc.clear();
-        for (idx, &(file, span, _)) in td.sink_meta.iter().enumerate() {
+        for (idx, &(file, span)) in td.sink_meta.iter().enumerate() {
             td.sink_id_by_loc.insert((file, span), idx as u32);
         }
     }
@@ -2362,7 +2381,6 @@ pub fn solve_taint_flows_incremental(
         model,
         cfgs,
         raw_specs_by_file,
-        file_texts,
         rule_id,
         library_models,
         limits,
@@ -2390,24 +2408,8 @@ pub fn solve_taint_flows_incremental(
     );
 
     let (relevant_funcs, scc_order) = if cache.spec_files.is_empty() {
-        if raw_specs_by_file.is_empty() && !cache.initialized {
-            // Synthetic zero-spec test harness mode (e.g., parser-free convergence tests).
-            let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
-            let sccs = compute_tarjan_sccs(model);
-            (all, sccs)
-        } else {
-            cache.summaries.clear();
-            cache.trace_data.clear();
-            cache.fn_findings.clear();
-            cache.fn_incomplete.clear();
-            cache.scc_incomplete.clear();
-            cache.prev_func_keys.clear();
-            cache.prev_call_targets.clear();
-            cache.prev_param_names.clear();
-            cache.prev_is_cyclic.clear();
-            cache.initialized = true;
-            return (InterprocOutput::default(), stats);
-        }
+        cache.forget_solve();
+        return (InterprocOutput::default(), stats);
     } else {
         let src_funcs: BTreeSet<FuncId> = cache
             .fn_has_source
@@ -2421,16 +2423,7 @@ pub fn solve_taint_flows_incremental(
             .collect();
         let relevant = compute_relevant_funcs(model, &src_funcs, &sink_funcs);
         if relevant.is_empty() {
-            cache.summaries.clear();
-            cache.trace_data.clear();
-            cache.fn_findings.clear();
-            cache.fn_incomplete.clear();
-            cache.scc_incomplete.clear();
-            cache.prev_func_keys.clear();
-            cache.prev_call_targets.clear();
-            cache.prev_param_names.clear();
-            cache.prev_is_cyclic.clear();
-            cache.initialized = true;
+            cache.forget_solve();
             return (InterprocOutput::default(), stats);
         }
         let sccs = compute_tarjan_sccs_subset(model, Some(&relevant));
@@ -2490,10 +2483,7 @@ pub fn solve_taint_flows_incremental(
     // Identify cyclic SCC membership and seed active summaries/trace_data in the new FuncId space.
     let mut cur_is_cyclic: BTreeMap<(FileId, CallableId), bool> = BTreeMap::new();
     for scc in &scc_order {
-        let is_cyclic = scc.len() > 1
-            || scc
-                .first()
-                .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
+        let is_cyclic = is_cyclic(model, scc);
         for &fid in scc {
             if let Some(&key) = cur_keys.get(&fid) {
                 cur_is_cyclic.insert(key, is_cyclic);
@@ -2566,23 +2556,24 @@ pub fn solve_taint_flows_incremental(
         cache.scc_incomplete.clear();
     }
 
-    let max_scc_rounds = limits.max_scc_rounds.max(1);
+    let ctx = RuleContext {
+        model,
+        rule_id,
+        library_models,
+        limits,
+    };
     let mut solved_fids: BTreeSet<FuncId> = BTreeSet::new();
     let mut file_span_remaps: BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>> = BTreeMap::new();
     let mut new_scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>> =
         BTreeMap::new();
-    let empty_bound = BoundTaintSpecs::default();
     // The first component left unsolved because the deadline passed or the solve was cancelled,
     // and what the visits of it had found by then.
     let mut stopped_at: Option<usize> = None;
-    let mut stopped_findings: BTreeMap<FuncId, Vec<InterprocFinding>> = BTreeMap::new();
+    let mut stopped_findings = BTreeMap::new();
 
     for (at, scc) in scc_order.iter().enumerate() {
         let scc_keys: Vec<(FileId, CallableId)> = scc.iter().map(|fid| cur_keys[fid]).collect();
-        let is_cyclic = scc.len() > 1
-            || scc
-                .first()
-                .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid));
+        let is_cyclic = is_cyclic(model, scc);
         let has_dirty = scc.iter().any(|fid| dirty_fids.contains(fid));
         let has_cached_scc_inc = !is_cyclic || cache.scc_incomplete.contains_key(&scc_keys);
 
@@ -2634,105 +2625,22 @@ pub fn solve_taint_flows_incremental(
             }
         }
 
-        let round_cap = if is_cyclic { max_scc_rounds } else { 1 };
-        let mut converged = false;
-        let mut scc_findings: BTreeMap<FuncId, Vec<InterprocFinding>> = BTreeMap::new();
-        let mut scc_incomplete_map: BTreeMap<FuncId, Vec<IncompleteSiteKey>> = BTreeMap::new();
-
-        'rounds: for _round in 0..round_cap {
-            let mut scc_changed = false;
-            for &fid in scc {
-                if limits.should_stop() {
-                    stopped_at = Some(at);
-                    break 'rounds;
-                }
-                let Some(&cfg) = cfgs.get(&fid) else {
-                    continue;
-                };
-                let specs = scc_bound_specs.get(&fid).unwrap_or(&empty_bound);
-                let env = FnSolveEnv {
-                    model,
-                    summaries: &summaries,
-                    trace_data_map: &trace_data,
-                    file_texts,
-                    rule_id,
-                    library_models,
-                    limits,
-                };
-                let fn_res = analyze_function_summary(fid, cfg, specs, &env);
-                stats.functions_solved += 1;
-
-                // Replace per-callable findings and incomplete diagnostics with latest round results
-                // (retaining discovered findings across rounds for cyclic SCCs).
-                let f_entry = scc_findings.entry(fid).or_default();
-                let mut merged_findings: BTreeMap<
-                    (RuleId, FileId, ByteSpan, FileId, ByteSpan),
-                    InterprocFinding,
-                > = f_entry
-                    .drain(..)
-                    .map(|f| {
-                        (
-                            (
-                                f.rule_id,
-                                f.source_file,
-                                f.source_span,
-                                f.sink_file,
-                                f.sink_span,
-                            ),
-                            f,
-                        )
-                    })
-                    .collect();
-                for finding in fn_res.findings {
-                    insert_shortest_interproc_finding(&mut merged_findings, finding);
-                }
-                *f_entry = merged_findings.into_values().collect();
-                let Some((new_summary, new_traces)) = fn_res.summary else {
-                    stopped_at = Some(at);
-                    break 'rounds;
-                };
-
-                let inc_entry = scc_incomplete_map.entry(fid).or_default();
-                let mut inc_set: BTreeSet<IncompleteSiteKey> = inc_entry.drain(..).collect();
-                inc_set.extend(fn_res.incomplete);
-
-                let merged = merge_summary(
-                    summaries.entry(fid).or_default(),
-                    trace_data.entry(fid).or_default(),
-                    new_summary,
-                    new_traces,
-                    is_cyclic.then_some(limits.max_shape_depth as usize),
-                );
-                scc_changed |= merged.grew;
-                if merged.sink_paths_exceeded {
-                    inc_set.insert(shape_budget_site(cfg, rule_id));
-                }
-                *inc_entry = inc_set.into_iter().collect();
-            }
-            if !scc_changed {
-                converged = true;
-                break;
-            }
-        }
-
-        if stopped_at.is_some() {
-            stopped_findings = scc_findings;
+        let mut solved = solve_component(
+            scc,
+            cfgs,
+            |fid| scc_bound_specs.get(&fid),
+            &ctx,
+            &mut summaries,
+            &mut trace_data,
+        );
+        stats.functions_solved += solved.visits;
+        if solved.stopped {
+            stopped_at = Some(at);
+            stopped_findings = solved.findings;
             break;
         }
         if is_cyclic {
-            let mut inc = Vec::new();
-            if !converged {
-                for &fid in scc {
-                    let meta = model.func(fid);
-                    inc.push(IncompleteSiteKey::new(
-                        meta.file,
-                        meta.origin.range,
-                        IncompleteCode::SccFixpointBudgetExceeded,
-                        Some(rule_id),
-                    ));
-                }
-            }
-            new_scc_incomplete.insert(scc_keys, inc);
+            new_scc_incomplete.insert(scc_keys, solved.unsettled);
         }
 
         // Apply Early Cutoff #2: compare new span-decoupled `FunctionSummary` against cached
@@ -2795,12 +2703,14 @@ pub fn solve_taint_flows_incremental(
 
             cache.summaries.insert(key, new_sum);
             cache.trace_data.insert(key, new_td);
+            let findings = solved.findings.remove(&fid).unwrap_or_default();
             cache
                 .fn_findings
-                .insert(key, scc_findings.remove(&fid).unwrap_or_default());
+                .insert(key, findings.into_values().collect());
+            let incomplete = solved.incomplete.remove(&fid).unwrap_or_default();
             cache
                 .fn_incomplete
-                .insert(key, scc_incomplete_map.remove(&fid).unwrap_or_default());
+                .insert(key, incomplete.into_iter().collect());
         }
     }
 
@@ -2816,7 +2726,9 @@ pub fn solve_taint_flows_incremental(
             cache.fn_incomplete.remove(&key);
         }
         for (fid, found) in stopped_findings {
-            cache.fn_findings.insert(cur_keys[&fid], found);
+            cache
+                .fn_findings
+                .insert(cur_keys[&fid], found.into_values().collect());
         }
         let scc = &scc_order[at];
         new_scc_incomplete.insert(
@@ -2903,7 +2815,6 @@ pub fn solve_taint_flows_incremental(
             findings: all_findings.into_values().collect(),
             summaries,
             incomplete: all_incomplete.into_iter().collect(),
-            scc_order,
             lost_taint_skipped: false,
         },
         stats,
@@ -3034,7 +2945,7 @@ fn merge_trace_data(dst: &mut SummaryTraceData, src: SummaryTraceData) -> Vec<u3
     let src_remap: Vec<u32> = src
         .source_meta
         .into_iter()
-        .map(|(file, span, snip)| dst.intern_source(file, span, snip))
+        .map(|(file, span)| dst.intern_source(file, span))
         .collect();
     dst.sink_meta = src.sink_meta;
     dst.sink_id_by_loc = src.sink_id_by_loc;
@@ -3152,14 +3063,19 @@ fn widen_recursive_paths(
         .retain(|_, sources| !sources.is_empty());
 }
 
-struct FnSolveEnv<'a> {
+/// What stays the same while one rule is solved.
+#[derive(Clone, Copy)]
+struct RuleContext<'a> {
     model: &'a ProgramModel,
-    summaries: &'a BTreeMap<FuncId, FunctionSummary>,
-    trace_data_map: &'a BTreeMap<FuncId, SummaryTraceData>,
-    file_texts: &'a BTreeMap<FileId, &'a str>,
     rule_id: RuleId,
     library_models: &'a LibraryModelCatalog,
     limits: &'a TaintLimits<'a>,
+}
+
+struct FnSolveEnv<'a> {
+    rule: &'a RuleContext<'a>,
+    summaries: &'a BTreeMap<FuncId, FunctionSummary>,
+    trace_data_map: &'a BTreeMap<FuncId, SummaryTraceData>,
 }
 
 struct FnSummaryResult {
@@ -3177,13 +3093,14 @@ fn analyze_function_summary(
     specs: &BoundTaintSpecs,
     solve_env: &FnSolveEnv<'_>,
 ) -> FnSummaryResult {
-    let model = solve_env.model;
+    let RuleContext {
+        model,
+        rule_id,
+        library_models,
+        limits,
+    } = *solve_env.rule;
     let summaries = solve_env.summaries;
     let trace_data_map = solve_env.trace_data_map;
-    let file_texts = solve_env.file_texts;
-    let rule_id = solve_env.rule_id;
-    let library_models = solve_env.library_models;
-    let limits = solve_env.limits;
 
     let n = cfg.blocks.len();
     let max_shape_depth = limits.max_shape_depth as usize;
@@ -3209,7 +3126,7 @@ fn analyze_function_summary(
                 kind: TraceStepKind::Source,
                 file: source.file,
                 span: source.span,
-                message: snippet_from_texts(file_texts, source.file, source.span),
+                message: String::new(),
             };
             let origin = SymOrigin::Source {
                 file: source.file,
@@ -3260,7 +3177,6 @@ fn analyze_function_summary(
         specs,
         summaries,
         trace_data_map,
-        file_texts,
         rule_id,
         library_models,
         max_shape_depth,
@@ -3389,8 +3305,7 @@ fn analyze_function_summary(
                             .or_insert_with(|| trace.to_vec());
                     }
                     SymOrigin::Source { file, span } => {
-                        let snip = snippet_from_texts(file_texts, file, span);
-                        let sid = local_td.intern_source(file, span, snip);
+                        let sid = local_td.intern_source(file, span);
                         summary
                             .internal_source_to_return
                             .insert((dst_off.clone(), sid));
@@ -3571,27 +3486,6 @@ fn join_sym_env(
     changed
 }
 
-fn snippet_from_texts(file_texts: &BTreeMap<FileId, &str>, file: FileId, span: ByteSpan) -> String {
-    let Some(&text) = file_texts.get(&file) else {
-        return String::new();
-    };
-    let s = span.start as usize;
-    let e = span.end as usize;
-    if s > e || e > text.len() {
-        return String::new();
-    }
-    let collapsed: String = text[s..e].split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() > 80 {
-        let mut end = 77;
-        while end > 0 && !collapsed.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &collapsed[..end])
-    } else {
-        collapsed
-    }
-}
-
 struct InterprocTransferCtx<'a> {
     func_id: FuncId,
     cfg: &'a FunctionCfg,
@@ -3599,7 +3493,6 @@ struct InterprocTransferCtx<'a> {
     specs: &'a BoundTaintSpecs,
     summaries: &'a BTreeMap<FuncId, FunctionSummary>,
     trace_data_map: &'a BTreeMap<FuncId, SummaryTraceData>,
-    file_texts: &'a BTreeMap<FileId, &'a str>,
     rule_id: RuleId,
     library_models: &'a LibraryModelCatalog,
     max_shape_depth: usize,
@@ -3616,10 +3509,6 @@ struct InterprocTransferCtx<'a> {
 }
 
 impl<'a> InterprocTransferCtx<'a> {
-    fn snippet(&self, file: FileId, span: ByteSpan) -> String {
-        snippet_from_texts(self.file_texts, file, span)
-    }
-
     fn make_source_shape(&self, source_file: FileId, source_span: ByteSpan) -> SymShape {
         let origin = SymOrigin::Source {
             file: source_file,
@@ -3629,7 +3518,7 @@ impl<'a> InterprocTransferCtx<'a> {
             kind: TraceStepKind::Source,
             file: source_file,
             span: source_span,
-            message: self.snippet(source_file, source_span),
+            message: String::new(),
         };
         SymShape::from_set(SymTaintSet::single(origin, Trace::new(step)))
     }
@@ -3700,8 +3589,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 .insert(src_path);
                         }
                         SymOrigin::Source { file, span } => {
-                            let snip = self.snippet(file, span);
-                            let sid = self.local_td.intern_source(file, span, snip);
+                            let sid = self.local_td.intern_source(file, span);
                             self.summary
                                 .internal_source_to_param_mutation
                                 .insert((mut_path.clone(), sid));
@@ -3801,15 +3689,12 @@ impl<'a> InterprocTransferCtx<'a> {
             return;
         }
         let sink_file = sink.report_file;
-        let sink_snip = self.snippet(sink_file, sink.report_span);
-        let sink_id = self
-            .local_td
-            .intern_sink(sink_file, sink.report_span, sink_snip.clone());
+        let sink_id = self.local_td.intern_sink(sink_file, sink.report_span);
         let sink_step = TaintTraceStep {
             kind: TraceStepKind::Sink,
             file: sink_file,
             span: sink.report_span,
-            message: sink_snip,
+            message: String::new(),
         };
 
         for (origin, trace) in taint.origins.iter() {
@@ -3889,10 +3774,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         kind: TraceStepKind::Return,
                         file: rv.origin.file,
                         span: rv.origin.range,
-                        message: format!(
-                            "return {}",
-                            self.snippet(rv.origin.file, rv.origin.range)
-                        ),
+                        message: "return ".to_string(),
                     };
                     rv_shape =
                         rv_shape.with_step(&ret_step, self.max_trace_hops, self.trace_truncated);
@@ -4072,7 +3954,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             kind: TraceStepKind::Propagation,
                             file: instr.origin.file,
                             span: instr.origin.range,
-                            message: self.snippet(instr.origin.file, instr.origin.range),
+                            message: String::new(),
                         };
                         val = val.with_step(&step, self.max_trace_hops, self.trace_truncated);
                     }
@@ -4162,7 +4044,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             kind: TraceStepKind::Call,
                             file: instr.origin.file,
                             span: instr.origin.range,
-                            message: self.snippet(instr.origin.file, instr.origin.range),
+                            message: String::new(),
                         };
 
                         let mut joined_ret = SymShape::bot();
@@ -4253,7 +4135,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 // 2. internal source -> return
                                 for (dst_off, src_id) in &tsum.internal_source_to_return {
                                     if let Some(td) = ttd
-                                        && let Some(&(sfile, sspan, ref ssnip)) =
+                                        && let Some(&(sfile, sspan)) =
                                             td.source_meta.get(*src_id as usize)
                                     {
                                         let mut steps = td
@@ -4265,7 +4147,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                                     kind: TraceStepKind::Source,
                                                     file: sfile,
                                                     span: sspan,
-                                                    message: ssnip.clone(),
+                                                    message: String::new(),
                                                 }]
                                             });
                                         push_trace_step(
@@ -4324,7 +4206,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 let sink_td = self.trace_data_map.get(sink_fid);
                                 let Some((sink_file, sink_span)) = sink_td
                                     .and_then(|td| td.sink_meta.get(*sink_id as usize))
-                                    .map(|(f, s, _)| (*f, *s))
+                                    .copied()
                                 else {
                                     continue;
                                 };
@@ -4465,7 +4347,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             for (mut_ap, src_id) in &tsum.internal_source_to_param_mutation {
                                 let is_ctor_self = binding.constructs && mut_ap.param_idx == 0;
                                 if let Some(td) = ttd
-                                    && let Some(&(sfile, sspan, ref ssnip)) =
+                                    && let Some(&(sfile, sspan)) =
                                         td.source_meta.get(*src_id as usize)
                                 {
                                     let mut steps = td
@@ -4477,7 +4359,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                                 kind: TraceStepKind::Source,
                                                 file: sfile,
                                                 span: sspan,
-                                                message: ssnip.clone(),
+                                                message: String::new(),
                                             }]
                                         });
                                     push_trace_step(

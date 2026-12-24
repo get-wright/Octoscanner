@@ -1,0 +1,517 @@
+Calls: overloads, conversions, defaults, templates, namespaces, lambdas.
+
+=== reference-out-parameter
+void get(std::string &o) { o = src(); }
+int main() {
+    std::string s;
+    get(s);
+    sink(s); //~ report
+}
+
+=== reference-to-pointer-out-parameter
+void get(char *&o) { o = src(); }
+int main() {
+    char *p = 0;
+    get(p);
+    sink(p); //~ report
+}
+
+=== deduced-and-trailing-return-types
+auto g() -> std::string { return src(); }
+auto h() { return src(); }
+int main() {
+    sink(g()); //~ report
+    sink(h()); //~ report
+}
+
+=== argument-types-match
+void f(const char *a, const char *b) { sink(b); } //~ report
+int main() {
+    f("x", src());
+}
+
+=== overload-by-first-argument
+void f(int a, const char *b) { sink(b); } //~ report
+void f(const char *a, const char *b) { sink("x"); }
+int main() {
+    f(1, src());
+    f("a", src());
+}
+
+=== overload-by-count
+void o(int n) {}
+void o(const std::string &s) { sink(s); } //~ report
+void o(const std::string &s, int n) { sink("x"); }
+int main() {
+    o(src());
+    o(src(), 1);
+}
+
+=== literal-to-string-parameter
+void f(const std::string &a, const std::string &b) { sink(b); } //~ report, gap #32
+int main() {
+    f("x", src());
+}
+
+=== integer-to-size-parameter
+void f(size_t a, const char *b) { sink(b); } //~ report, gap #32
+int main() {
+    f(1, src());
+}
+
+=== nullptr-to-pointer-parameter
+struct S;
+void f(S *a, const char *b) { sink(b); } //~ report, gap #32
+int main() {
+    f(nullptr, src());
+}
+
+=== derived-to-base-pointer
+struct B {};
+struct D : B {};
+void f(B *a, const char *b) { sink(b); } //~ report, gap #32
+int main() {
+    D d;
+    f(&d, src());
+}
+
+=== array-to-pointer-parameter
+void f(char *a, const char *b) { sink(b); } //~ report
+int main() {
+    char n[4];
+    f(n, src());
+}
+
+=== string-to-string-view
+#include <string_view>
+void f(std::string_view a) { sink(std::string(a)); } //~ report, gap #32
+int main() {
+    std::string s = src();
+    f(s);
+}
+
+=== typedef-of-parameter-type
+typedef std::string str_t;
+void f(const str_t &a) { sink(a); } //~ report, gap #32
+int main() {
+    std::string s = src();
+    f(s);
+}
+
+=== type-qualified-in-one-place
+namespace n {
+    struct T {};
+    void f(const T &t, const char *b) { sink(b); } //~ report, gap #32
+}
+int main() {
+    n::T t;
+    n::f(t, src());
+}
+
+=== braces-to-struct-parameter
+struct S { std::string v; };
+void f(S s) { sink(s.v); } //~ report
+int main() {
+    f({src()});
+    f(S{src()});
+}
+
+=== default-argument
+void f(const char *b, int n = 0) { sink(b); } //~ report, gap #32
+int main() {
+    f(src());
+}
+
+=== default-argument-in-header
+--- a.cc
+#include "f.h"
+int main() {
+    f(src());
+}
+--- f.h
+void f(const char *b, int n = 0);
+--- b.cc
+#include "f.h"
+void f(const char *b, int n) { sink(b); } //~ report, gap #32
+
+=== default-argument-of-method
+struct O {
+    void f(std::string b, int n = 0) { sink(b); } //~ report, gap #32
+};
+int main() {
+    O o;
+    o.f(src());
+}
+
+=== default-argument-is-source
+std::string g(std::string a = src()) { return a; }
+int main() {
+    sink(g()); //~ report, gap no-issue: a source in a default argument
+}
+
+=== c-variadic-declared-parameter
+#include <stdarg.h>
+void f(const char *b, ...) { sink(b); } //~ report, gap #32
+int main() {
+    f(src(), 1, 2);
+}
+
+=== extern-c-block
+extern "C" {
+    void h(const char *s) { sink(s); } //~ report, gap #26
+    char *g(void) { return src(); }
+}
+int main() {
+    h(src());
+    sink(g()); //~ report, gap #26
+}
+
+=== extern-c-single-definition
+extern "C" void h(const char *s) { sink(s); } //~ report
+extern "C" char *g() { return src(); }
+int main() {
+    h(src());
+    sink(g()); //~ report
+}
+
+=== extern-c-across-files
+--- a.cc
+#include "u.h"
+int main() {
+    h(src());
+    sink(g()); //~ report, gap #26
+}
+--- u.h
+#pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
+    void h(const char *s);
+    char *g(void);
+#ifdef __cplusplus
+}
+#endif
+--- b.cc
+#include "u.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+    void h(const char *s) { sink(s); } //~ report, gap #26
+    char *g(void) { return src(); }
+#ifdef __cplusplus
+}
+#endif
+
+=== template-returns-argument
+template <typename T> T id(T x) { return x; }
+int main() {
+    sink(id(src())); //~ report
+    sink(id<const char *>(src())); //~ report
+}
+
+=== template-sinks-argument
+template <class T> void out(const T &x) { sink(x); } //~ report
+int main() {
+    out(src());
+    out<std::string>(src());
+}
+
+=== template-forwards-arguments
+#include <utility>
+void snk(const std::string &s) { sink(s); } //~ report
+template <class F, class... A> void call(F f, A &&...a) { f(std::forward<A>(a)...); }
+template <class T> void w(T &&x) { snk(std::forward<T>(x)); }
+int main() {
+    w(src());
+    call(snk, src());
+}
+
+=== template-fold-expression
+template <class... A> void out(const A &...a) { (sink(a), ...); } //~ report, gap #30
+int main() {
+    out(src());
+}
+
+=== template-specialization-of-class
+template <typename T> struct Tr {
+    static std::string get() { return "x"; }
+};
+template <> struct Tr<int> {
+    static std::string get() { return src(); }
+};
+int main() {
+    sink(Tr<int>::get()); //~ report, gap not-planned: templates are not analysed for each type
+}
+
+=== template-specialization-of-function
+template <typename T> void out(T x) {}
+template <> void out<const char *>(const char *x) { sink(x); } //~ report
+int main() {
+    out<const char *>(src());
+}
+
+=== template-calls-static-of-parameter
+struct I {
+    static void run(const std::string &s) { sink(s); } //~ report, gap not-planned: templates are not analysed for each type
+};
+template <class T> void go() { T::run(src()); }
+int main() {
+    go<I>();
+}
+
+=== namespaces-and-aliases
+namespace a {
+    namespace b {
+        std::string g() { return src(); }
+    }
+}
+namespace c::d {
+    std::string g() { return src(); }
+}
+namespace ab = a::b;
+int main() {
+    sink(a::b::g()); //~ report
+    sink(c::d::g()); //~ report
+    sink(ab::g()); //~ report, gap #28
+    using a::b::g;
+    sink(g()); //~ report
+}
+
+=== using-namespace
+namespace a {
+    std::string g() { return src(); }
+}
+using namespace a;
+int main() {
+    sink(g()); //~ report
+}
+
+=== unnamed-namespace
+namespace {
+    std::string g() { return src(); }
+    struct A {
+        std::string h() { return src(); }
+    };
+}
+int main() {
+    sink(g()); //~ report
+    A a;
+    sink(a.h()); //~ report
+    sink(::g()); //~ report
+}
+
+=== method-in-namespace
+namespace n {
+    struct I { void run(const std::string &s); };
+}
+void n::I::run(const std::string &s) { sink(s); } //~ report
+int main() {
+    n::I i;
+    i.run(src());
+    using namespace n;
+    I j;
+    j.run(src());
+}
+
+=== operator-assign-stores
+struct S {
+    std::string v;
+    S &operator+=(const std::string &x) { v += x; return *this; }
+    S &operator=(const std::string &x) { v = x; return *this; }
+};
+int main() {
+    S s;
+    s += src();
+    sink(s.v); //~ report
+    S t;
+    t = src();
+    sink(t.v); //~ report
+}
+
+=== operator-plus-combines
+struct S { std::string v; };
+S operator+(const S &a, const S &b) {
+    S r;
+    r.v = a.v + b.v;
+    return r;
+}
+int main() {
+    S a, b;
+    a.v = src();
+    S c = a + b;
+    sink(c.v); //~ report
+}
+
+=== operator-index-reference
+struct M {
+    std::string d[2];
+    std::string &operator[](int i) { return d[i]; }
+};
+int main() {
+    M m;
+    m[0] = src();
+    sink(m[0]); //~ report
+}
+
+=== operator-conversion
+struct S {
+    std::string v;
+    operator std::string() const { return v; }
+};
+int main() {
+    S s;
+    s.v = src();
+    sink((std::string)s); //~ report
+    std::string t = s;
+    sink(t); //~ report
+    sink(s); //~ report
+}
+
+=== operator-shift-stores
+struct Q {
+    std::string s;
+    Q &operator<<(const std::string &x) { s += x; return *this; }
+};
+int main() {
+    Q q;
+    q << "a" << src();
+    sink(q.s); //~ report, gap no-issue: overloaded operators
+}
+
+=== operator-index-returns-source
+struct M {
+    std::string operator[](const char *k) { return src(); }
+};
+int main() {
+    M m;
+    sink(m["a"]); //~ report, gap no-issue: overloaded operators
+}
+
+=== operator-call-returns-source
+struct F {
+    std::string operator()() const { return src(); }
+};
+int main() {
+    F f;
+    sink(f()); //~ report, gap no-issue: overloaded operators
+    sink(F()()); //~ report, gap no-issue: overloaded operators
+}
+
+=== operator-call-sinks
+struct F {
+    void operator()(const std::string &s) const { sink(s); } //~ report, gap no-issue: overloaded operators
+};
+int main() {
+    F f;
+    f(src());
+}
+
+=== operator-plus-returns-source
+struct S { int n; };
+std::string operator+(const S &a, const S &b) { return src(); }
+int main() {
+    S a, b;
+    sink(a + b); //~ report, gap no-issue: overloaded operators
+}
+
+=== operator-assign-sinks
+struct S {
+    S &operator=(const std::string &x) {
+        sink(x); //~ report, gap no-issue: overloaded operators
+        return *this;
+    }
+};
+int main() {
+    S t;
+    t = src();
+}
+
+=== lambda-called-in-place
+int main() {
+    [](const char *s) { sink(s); }(src()); //~ report, gap #19
+    auto s = [] { return src(); }();
+    sink(s); //~ report, gap #19
+}
+
+=== lambda-passed-to-template
+template <class F> void each(F f) { f(src()); }
+int main() {
+    each([](const std::string &s) { sink(s); }); //~ report, gap not-planned: functions kept in tables, fields or parameters
+}
+
+=== lambda-body-only
+int main() {
+    auto f = [] {
+        char *p = src();
+        sink(p); //~ report, gap #19
+    };
+    f();
+}
+
+=== lambda-parameter
+int main() {
+    auto f = [](const char *p) { sink(p); }; //~ report, gap #19
+    f(src());
+}
+
+=== lambda-returns-source
+int main() {
+    auto f = [](int n) { return src(); };
+    sink(f(0)); //~ report, gap #19
+}
+
+=== lambda-returns-argument
+int main() {
+    auto f = [](const char *n) { return n; };
+    sink(f(src())); //~ report
+}
+
+=== lambda-captures-this
+struct S {
+    std::string v;
+    void run() {
+        auto f = [this] { sink(v); }; //~ report, gap #19
+        f();
+    }
+};
+int main() {
+    S s;
+    s.v = src();
+    s.run();
+}
+
+=== lambda-passed-to-algorithm
+#include <algorithm>
+#include <vector>
+int main() {
+    std::vector<std::string> a{src()};
+    std::for_each(a.begin(), a.end(), [](const std::string &s) { sink(s); }); //~ report, gap #18
+}
+
+=== function-object
+#include <functional>
+void snk(const std::string &s) { sink(s); } //~ report, gap no-issue: functions and methods called through a variable
+int main() {
+    std::function<void(const std::string &)> f = snk;
+    f(src());
+    auto g = snk;
+    g(src());
+}
+
+=== function-pointer-in-struct
+struct Ops { void (*run)(char *); };
+static void go(char *p) { sink(p); } //~ report, gap not-planned: functions kept in tables, fields or parameters
+int main() {
+    Ops o{go};
+    o.run(src());
+}
+
+=== pointer-to-method
+struct A {
+    void run(const std::string &s) { sink(s); } //~ report, gap no-issue: functions and methods called through a variable
+};
+int main() {
+    A a;
+    void (A::*m)(const std::string &) = &A::run;
+    (a.*m)(src());
+}

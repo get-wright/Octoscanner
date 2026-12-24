@@ -3,7 +3,10 @@
 //! Every expectation is written by hand from the binding rules of the language. Where Semgrep
 //! 1.190.0 and OpenGrep 2.2.0 report something else, a comment says so and why.
 
-use octo_cli::engine::{EngineConfig, FileWatchAdapter, InMemoryWatchAdapter, WorkspaceEngine};
+mod memory_workspace;
+
+use memory_workspace::{InMemoryWatchAdapter, PollAndApply};
+use octo_cli::engine::{EngineConfig, WorkspaceEngine};
 use octo_core::render_json;
 use octo_match::RuleSource;
 use serde_json::{Value, json};
@@ -654,11 +657,7 @@ struct Watched {
 
 impl Watched {
     fn new(rules: String, files: &[(&str, &str)]) -> Self {
-        let mut adapter = InMemoryWatchAdapter::new();
-        for (path, text) in files {
-            adapter.write(*path, *text);
-        }
-        adapter.drain_events();
+        let adapter = InMemoryWatchAdapter::from_files(files.iter().copied());
         let source = RuleSource {
             file: "rules.yaml",
             content: &rules,

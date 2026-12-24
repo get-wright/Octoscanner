@@ -1,0 +1,470 @@
+Assignments and control flow inside one function.
+
+=== reassigned-clean
+package m
+
+func f() {
+	d := src()
+	d = "x"
+	sink(d)
+}
+
+=== inner-block-hides-variable
+package m
+
+func f() {
+	a := "x"
+	if true {
+		a := src()
+		_ = a
+	}
+	sink(a)
+}
+
+=== redeclared-in-same-scope
+package m
+
+func f() {
+	a, e := "x", 1
+	a, b := src(), 2
+	_ = b
+	_ = e
+	sink(a) //~ report
+}
+
+=== swap-two-variables
+package m
+
+func f() {
+	a, b := src(), "x"
+	a, b = b, a
+	sink(b) //~ report
+}
+
+=== plus-assign
+package m
+
+func f() {
+	d := src()
+	q := "a"
+	q += d
+	sink(q) //~ report, gap #22
+}
+
+=== plus-assign-clean-is-clean
+package m
+
+func f() {
+	q := "a"
+	q += "b"
+	_ = src()
+	sink(q)
+}
+
+=== plus-assign-keeps-taint
+package m
+
+func f() {
+	q := src()
+	q += "b"
+	sink(q) //~ report
+}
+
+=== plus-assign-to-field
+package m
+
+type T struct{ v string }
+
+func f() {
+	t := T{}
+	t.v += src()
+	sink(t.v) //~ report, gap #22
+}
+
+=== plus-assign-to-element
+package m
+
+func f() {
+	m := map[string]string{}
+	m["a"] += src()
+	sink(m["a"]) //~ report, gap #22
+}
+
+=== plus-assign-through-pointer
+package m
+
+func g(q *string, d string) { *q += d }
+
+func f() {
+	q := ""
+	g(&q, src())
+	sink(q) //~ report, gap #22
+}
+
+=== or-assign
+package m
+
+func f() {
+	q := 0
+	q |= nsrc()
+	sink(q) //~ report, gap #22
+}
+
+=== switch
+package m
+
+func f() {
+	d := src()
+	switch k {
+	case 1:
+		sink(d) //~ report
+	default:
+	}
+}
+
+=== switch-overwrites-is-clean
+package m
+
+func f() {
+	d := src()
+	switch k {
+	case 1:
+		d = "x"
+		sink(d)
+	}
+}
+
+=== switch-fallthrough
+package m
+
+func f() {
+	d := ""
+	switch k {
+	case 1:
+		d = src()
+		fallthrough
+	case 2:
+		sink(d) //~ report
+	}
+}
+
+=== switch-does-not-fall-through
+package m
+
+func f() {
+	d := ""
+	switch k {
+	case 1:
+		d = src()
+	case 2:
+		sink(d)
+	}
+}
+
+=== labelled-break
+package m
+
+func f() {
+	d := ""
+L:
+	for {
+		for {
+			d = src()
+			break L
+		}
+	}
+	sink(d) //~ report
+}
+
+=== loop-carried
+package m
+
+func f() {
+	d := ""
+	for i := 0; i < 3; i++ {
+		sink(d) //~ report
+		d = src()
+	}
+}
+
+=== range-without-variable
+package m
+
+func f() {
+	n := 0
+	for range []int{1, 2} {
+		n++
+	}
+	sink(src()) //~ report
+	sink("ok")
+}
+
+=== range-over-number-without-variable
+package m
+
+func f() {
+	d := "ok"
+	for range 3 {
+		sink(d) //~ report
+		d = src()
+	}
+	sink(d) //~ report
+}
+
+=== range-over-channel-without-variable
+package m
+
+func f() {
+	c := make(chan int, 1)
+	c <- 1
+	close(c)
+	d := src()
+	for range c {
+		d = "x"
+	}
+	sink(d) //~ report
+}
+
+=== range-over-call-without-variable
+package m
+
+func g(s string) []string { sink(s); return nil } //~ report
+
+func f() {
+	for range g(src()) {
+	}
+	sink("ok")
+}
+
+=== endless-loop-is-not-left
+package m
+
+func f() {
+	if nsrc() == 0 {
+		return
+	}
+	d := src()
+	for {
+		if len(d) > 0 {
+			sink(d) //~ report
+			return
+		}
+	}
+}
+
+=== type-assertion
+package m
+
+func f() {
+	var x interface{} = src()
+	if s, ok := x.(string); ok {
+		sink(s) //~ report
+	}
+}
+
+=== type-switch
+package m
+
+func f() {
+	var x interface{} = src()
+	switch v := x.(type) {
+	case string:
+		sink(v) //~ report
+	case []byte:
+		g(v)
+	}
+}
+
+=== type-switch-without-variable
+package m
+
+func f() {
+	var x interface{} = src()
+	switch x.(type) {
+	case string:
+		sink(x) //~ report
+	}
+}
+
+=== named-string-type
+package m
+
+type N string
+
+func (n N) S() string { return string(n) }
+
+func f() {
+	n := N(src())
+	sink(n.S()) //~ report
+}
+
+=== select-body
+package m
+
+func f(c chan int) {
+	select {
+	case <-c:
+		d := src()
+		sink(d) //~ report, gap #23
+	}
+}
+
+=== select-body-uses-earlier-value
+package m
+
+func f(c, e chan int) {
+	d := src()
+	select {
+	case <-c:
+		sink(d) //~ report, gap #23
+	case <-e:
+		return
+	}
+}
+
+=== select-default
+package m
+
+func f(c chan int) {
+	d := src()
+	select {
+	case <-c:
+	default:
+		sink(d) //~ report, gap #23
+	}
+}
+
+=== select-assigns
+package m
+
+func f(c, e chan int) {
+	d := ""
+	select {
+	case <-c:
+		d = src()
+	case <-e:
+	}
+	sink(d) //~ report, gap #23
+}
+
+=== select-every-case-cleans
+package m
+
+func f(c, e chan int) {
+	d := src()
+	select {
+	case <-c:
+		d = "x"
+	case <-e:
+		d = "y"
+	}
+	sink(d) //~ clean, gap #23
+}
+
+=== select-body-calls-function
+package m
+
+func w(s string) { sink(s) } //~ report, gap #23
+
+func f(c chan int) {
+	select {
+	case <-c:
+		w(src())
+	}
+}
+
+=== select-body-returns
+package m
+
+func g(c chan int) string {
+	select {
+	case <-c:
+		return src()
+	}
+	return ""
+}
+
+func f(c chan int) {
+	sink(g(c)) //~ report, gap #23
+}
+
+=== select-body-function-literal
+package m
+
+func f(c chan int) {
+	select {
+	case <-c:
+		g(func() { sink(src()) }) //~ report, gap #23 #19
+	}
+}
+
+=== select-between-source-and-sink
+package m
+
+func f(c chan int) {
+	d := src()
+	select {
+	case <-c:
+	}
+	sink(d) //~ report
+}
+
+=== defer-call
+package m
+
+func w(s string) { sink(s) } //~ report
+
+func f() {
+	d := src()
+	defer w(d)
+}
+
+=== defer-evaluates-argument-early
+package m
+
+func w(s string) { sink(s) }
+
+func f() {
+	d := "x"
+	defer w(d)
+	d = src()
+	_ = d
+}
+
+=== defer-function-literal-argument
+package m
+
+func f() {
+	d := src()
+	defer func(s string) { sink(s) }(d) //~ report, gap #19
+}
+
+=== defer-function-literal
+package m
+
+func f() {
+	defer func() { d := src(); sink(d) }() //~ report
+}
+
+=== defer-changes-result
+package m
+
+func h(p *string) { *p = src() }
+
+func g() (s string) { defer h(&s); return "x" }
+
+func f() {
+	sink(g()) //~ report, gap no-issue: a deferred call that changes a named result
+}
+
+=== panic-and-recover
+package m
+
+func f() {
+	defer func() {
+		if r := recover(); r != nil {
+			sink(r) //~ report, gap no-issue: values carried by a panic
+		}
+	}()
+	panic(src())
+}

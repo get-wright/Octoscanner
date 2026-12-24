@@ -3,7 +3,7 @@ use crate::ids::{FileId, RuleId};
 use crate::rule::Severity;
 use crate::span::{ByteSpan, LineIndex};
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -21,7 +21,7 @@ pub enum ExitCode {
 }
 
 /// Executed rule metadata emitted in SARIF `runs[0].tool.driver.rules`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuleDescriptor {
     pub id: String,
     pub short_description: String,
@@ -29,7 +29,7 @@ pub struct RuleDescriptor {
 }
 
 /// Typed hop classification in a stitched **Taint trace**.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TraceStepKind {
     Source,
@@ -54,7 +54,7 @@ impl TraceStepKind {
 }
 
 /// Single step in a stitched **Taint trace** (emitted as SARIF `codeFlows` when non-empty).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TraceStep {
     pub kind: TraceStepKind,
     pub file: String,
@@ -91,7 +91,7 @@ pub struct RawTraceStep {
 }
 
 /// Canonical finding stored in [`ScanReport`] and emitted in JSON/SARIF output.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Finding {
     pub rule: String,
     pub severity: Severity,
@@ -103,12 +103,12 @@ pub struct Finding {
     pub start_col: u32,
     pub end_line: u32,
     pub end_col: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<TraceStep>,
 }
 
 /// Site-deduplicated incomplete-analysis diagnostic entry.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IncompleteDiagnostic {
     pub class: IncompleteClass,
     pub code: IncompleteCode,
@@ -120,11 +120,11 @@ pub struct IncompleteDiagnostic {
 }
 
 /// Grouped per-code counts separating hard **Analysis degradation** from routine **Precision-tier gap**s.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct CompletenessSummary {
     pub degradation: BTreeMap<String, usize>,
     pub precision_gap: BTreeMap<String, usize>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub skipped_scope: BTreeMap<String, usize>,
 }
 
@@ -146,7 +146,7 @@ impl CompletenessSummary {
 }
 
 /// Structured completeness payload included in [`ScanReport`] and JSON output.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CompletenessReport {
     pub complete: bool,
     pub has_degradation: bool,
@@ -155,12 +155,12 @@ pub struct CompletenessReport {
     /// Set when the lost-taint pass would have run but was not asked for. This is a note, not an
     /// incomplete event: `complete` then says only that the checks that ran recorded nothing, and
     /// no exit code changes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lost_taint_not_checked: Option<LostTaintNotChecked>,
 }
 
 /// Names the flag that runs the lost-taint pass a report was made without.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LostTaintNotChecked {
     pub flag: String,
 }
@@ -185,7 +185,7 @@ impl CompletenessReport {
 }
 
 /// Metadata header emitted in versioned JSON reports (with SARIF rule descriptors excluded from JSON v1.0).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ReportHeader {
     pub tool_version: String,
     pub grammar_versions: BTreeMap<String, usize>,
@@ -195,7 +195,7 @@ pub struct ReportHeader {
 }
 
 /// Deterministic, worker-count-independent scan report.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScanReport {
     pub schema_version: String,
     pub header: ReportHeader,

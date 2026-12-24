@@ -1,0 +1,139 @@
+Globals, static members and second names for the same data.
+
+=== static-member-set-and-read
+struct C {
+    static char *k;
+    static void set() { k = src(); }
+    static void use() { sink(k); } //~ report, gap #48
+};
+char *C::k = nullptr;
+int main() {
+    C::set();
+    C::use();
+}
+
+=== static-member-in-one-function
+struct A {
+    static std::string v;
+    static std::string mk() { return src(); }
+};
+std::string A::v;
+int main() {
+    sink(A::mk()); //~ report
+    A::v = src();
+    sink(A::v); //~ report
+    A a;
+    sink(a.mk()); //~ report
+}
+
+=== namespace-variable
+namespace n {
+    static std::string g;
+    void set() { g = src(); }
+}
+int main() {
+    n::set();
+    sink(n::g); //~ report, gap #48
+}
+
+=== singleton-field
+struct C {
+    std::string k;
+    static C& get() {
+        static C c;
+        return c;
+    }
+};
+void set() { C::get().k = src(); }
+void use() { sink(C::get().k); } //~ report, gap #48
+int main() {
+    set();
+    use();
+}
+
+=== second-name-by-reference
+int main() {
+    std::string s;
+    std::string &r = s;
+    r = src();
+    sink(s); //~ report, gap not-planned: a second name for the same data
+}
+
+=== second-name-by-reference-to-field
+struct S { std::string a; std::string b; };
+void fill(S &o) {
+    auto &a = o.a;
+    a = src();
+}
+int main() {
+    S s;
+    fill(s);
+    sink(s.a); //~ report, gap not-planned: a second name for the same data
+    sink(s.b);
+}
+
+=== second-name-by-range-for
+#include <vector>
+int main() {
+    std::vector<std::string> v(2);
+    for (auto &x : v) x = src();
+    sink(v[0]); //~ report, gap not-planned: a second name for the same data
+}
+
+=== second-name-for-context
+struct S { std::string v; };
+void f(void *p) {
+    S *s = static_cast<S *>(p);
+    s->v = src();
+}
+int main() {
+    S s;
+    f(&s);
+    sink(s.v); //~ report, gap not-planned: a second name for the same data
+}
+
+=== object-copied-is-apart
+struct S { std::string a; };
+int main() {
+    S s;
+    auto t = s;
+    t.a = src();
+    sink(s.a);
+    sink(t.a); //~ report
+}
+
+=== range-for-copy-is-apart
+#include <vector>
+int main() {
+    std::vector<std::string> v(2);
+    for (auto x : v) x = src();
+    sink(v[0]);
+}
+
+=== methods-called-by-two-functions
+struct C {
+    std::string q;
+    void set() { q = src(); }
+    void use() { sink(q); } //~ report
+};
+void one(C &c) { c.set(); }
+void two(C &c) { c.use(); }
+int main() {
+    C c;
+    one(c);
+    two(c);
+}
+
+=== methods-never-called-together
+struct C {
+    std::string q;
+    void set() { q = src(); }
+    void use() { sink(q); } //~ report, gap not-planned: fields shared by methods that nothing calls together
+};
+static C *g = new C;
+void one() { g->set(); }
+void two() { g->use(); }
+int main() {
+    one();
+    two();
+}

@@ -1,18 +1,24 @@
-//! Single-pass `tree-sitter-c` (0.24.2) CST lowering into `NormalizedAst` (ADR 0004).
+//! Single-pass `tree-sitter-c` (0.24.2) and `tree-sitter-cpp` (0.23.4) CST lowering into `NormalizedAst` (ADR 0004).
 //!
 //! Handles both the original unpreprocessed view (for `mode: search` rules) and the
-//! bounded preprocessed view with `SpanMap` + `ExpansionTable` provenance (for `mode: taint`
-//! specs and `FunctionCfg` lowering).
+//! bounded preprocessed view reusing `c_preproc::preprocess_c` with `SpanMap`
+//! provenance (for `mode: taint` specs and `FunctionCfg` lowering).
+//!
+//! Models C++ namespaces, classes/structs, inheritance, templates, `try`/`catch`/`throw`,
+//! `new`/`delete`, range-for, `using` declarations, `AmbiguousDeclOrCtor` nodes
+//! (`Widget w(src);`), and detects C++20 module syntax (`export module`, `module`,
+//! `import`) as explicit `IncompleteCode::UnsupportedLanguageConstruct` Precision-tier gaps
+//! (never crashing or misclassifying them as syntax errors).
 
 use crate::IncludeFacts;
 use crate::LoweredFile;
 use crate::ParseLimits;
-use crate::c_preproc::{PreprocConfig, preprocess_c};
+use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
 use crate::parser_pool::with_parser;
 use octo_core::{
-    AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind,
-    ExpansionTable, FileId, HoleKind, ImportedNames, IncompleteCode, IncompleteSiteKey, JumpKind,
-    LanguageId, LiteralKind, LoopKind, NormalizedAst, PatternHole, SpanMap,
+    AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
+    HoleKind, ImportedNames, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind,
+    LoopKind, NormalizedAst, PatternHole, SpanMap,
 };
 use rustc_hash::FxHashMap;
 use std::ops::ControlFlow;
@@ -22,54 +28,56 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tree_sitter::{Node, ParseOptions, ParseState, Point, TreeCursor};
 
-/// Parses and lowers unpreprocessed C source into `NormalizedAst` (`OriginalView`).
-pub(crate) fn parse_and_lower_c_original(
+/// Parses and lowers unpreprocessed C or C++ source into `NormalizedAst` (`OriginalView`).
+pub(crate) fn parse_and_lower_original(
+    language: LanguageId,
     file_id: FileId,
     text: Arc<str>,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    parse_and_lower_c_buffer(file_id, text, None, None, limits)
+    parse_and_lower_buffer(language, file_id, text, None, limits)
 }
 
-/// Runs bounded C preprocessing and lowers the expanded buffer into `NormalizedAst`
-/// with binary-searchable `SpanMap` and `ExpansionTable` provenance (`AnalysisView`).
+/// Runs bounded C/C++ preprocessing and lowers the expanded buffer into a `NormalizedAst`
+/// with binary-searchable `SpanMap` provenance (`AnalysisView`).
 ///
-/// The `tree_sitter::Tree` is dropped immediately before returning.
-pub(crate) fn preprocess_and_lower_c(
+/// Any header that the file includes is expanded inside this buffer and parsed in the language of
+/// the file. The `tree_sitter::Tree` is dropped immediately before returning.
+pub(crate) fn preprocess_and_lower(
+    language: LanguageId,
     file_id: FileId,
     file_path: Option<&Path>,
     text: &str,
     config: &PreprocConfig,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    let mut c_cfg = config.clone();
-    let user_set_cplusplus = c_cfg.defines.iter().any(|(k, _)| k == "__cplusplus")
-        || c_cfg.undefines.iter().any(|u| u == "__cplusplus");
+    let mut pp_cfg = config.clone();
+    let user_set_cplusplus = pp_cfg.defines.iter().any(|(k, _)| k == "__cplusplus")
+        || pp_cfg.undefines.iter().any(|u| u == "__cplusplus");
     if !user_set_cplusplus {
-        c_cfg.undefines.push("__cplusplus".to_string());
+        match language {
+            LanguageId::Cpp => pp_cfg
+                .defines
+                .push(("__cplusplus".to_string(), Some("201703L".to_string()))),
+            _ => pp_cfg.undefines.push("__cplusplus".to_string()),
+        }
     }
-    let pp = preprocess_c(file_id, file_path, text, &c_cfg);
-    let mut lowered = parse_and_lower_c_buffer(
-        file_id,
-        pp.expanded,
-        Some(pp.span_map),
-        Some(pp.expansions),
-        limits,
-    );
+    let pp = preprocess_c(file_id, file_path, text, &pp_cfg);
+    let mut lowered =
+        parse_and_lower_buffer(language, file_id, pp.expanded, Some(pp.span_map), limits);
     lowered.included_headers = pp.included_headers;
     lowered.include_facts = pp.include_facts;
-    // Combine preprocessor diagnostics (already in original UTF-8 coordinates) with parse diagnostics.
     let mut combined = pp.incomplete;
     combined.extend(lowered.incomplete);
     lowered.incomplete = combined;
     lowered
 }
 
-fn parse_and_lower_c_buffer(
+fn parse_and_lower_buffer(
+    language: LanguageId,
     file_id: FileId,
     text: Arc<str>,
     span_map: Option<Arc<SpanMap>>,
-    expansions: Option<Arc<ExpansionTable>>,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
     let mut cancelled = false;
@@ -78,7 +86,7 @@ fn parse_and_lower_c_buffer(
     let deadline = limits.deadline;
     let cancel = limits.cancel;
 
-    let parse_res = with_parser(LanguageId::C, |parser| {
+    let parse_res = with_parser(language, |parser| {
         let mut read_cb = |byte_offset: usize, _position: Point| -> &[u8] {
             bytes.get(byte_offset..).unwrap_or(&[])
         };
@@ -96,19 +104,11 @@ fn parse_and_lower_c_buffer(
         let opts = ParseOptions::new().progress_callback(&mut progress_cb);
         parser
             .parse_with_options(&mut read_cb, None, Some(opts))
-            .ok_or_else(|| "tree-sitter-c failed to produce a syntax tree".to_string())
+            .ok_or_else(|| format!("no syntax tree for {language:?}"))
     });
 
     match parse_res {
-        Ok(tree) => lower_c_tree(
-            file_id,
-            text,
-            tree.root_node(),
-            None,
-            span_map,
-            expansions,
-            limits,
-        ),
+        Ok(tree) => lower_tree(language, file_id, text, tree.root_node(), span_map, limits),
         Err(_err) => {
             let len = text.len().min(u32::MAX as usize) as u32;
             let orig = match &span_map {
@@ -132,9 +132,8 @@ fn parse_and_lower_c_buffer(
                     None,
                 )]
             };
-            let mut ast = NormalizedAst::empty(file_id, LanguageId::C, text);
+            let mut ast = NormalizedAst::empty(file_id, language, text);
             ast.span_map = span_map;
-            ast.expansions = expansions;
             LoweredFile {
                 ast,
                 incomplete,
@@ -148,9 +147,9 @@ fn parse_and_lower_c_buffer(
     }
 }
 
-/// Lowers an already-parsed C pattern CST (optionally extracting statements out of a synthetic
-/// wrapper `compound_statement`) using rewritten placeholder spans.
-pub(crate) fn lower_c_pattern_tree(
+/// Lowers an already-parsed C or C++ pattern CST into `NormalizedAst`.
+pub(crate) fn lower_pattern_tree(
+    language: LanguageId,
     rewritten_text: Arc<str>,
     target_root: Node<'_>,
     holes: &[PatternHole],
@@ -163,7 +162,14 @@ pub(crate) fn lower_c_pattern_tree(
     }
     let limits = ParseLimits::default();
     let est_nodes = target_root.descendant_count().min(4_096);
-    let mut lowerer = CLowerer::new(FileId(0), Some(&hole_map), None, &limits, est_nodes);
+    let mut lowerer = Lowerer::new(
+        FileId(0),
+        language,
+        Some(&hole_map),
+        None,
+        &limits,
+        est_nodes,
+    );
     let root_span = node_span(target_root);
     let root_id = lowerer.push_node(AstNodeKind::Module, root_span, None, AstNodeDetail::None);
 
@@ -180,24 +186,243 @@ pub(crate) fn lower_c_pattern_tree(
 
     NormalizedAst {
         file: FileId(0),
-        language: LanguageId::C,
+        language,
         text: rewritten_text,
         nodes: lowerer.nodes,
         children: lowerer.children_buf,
         root: root_id,
         span_map: None,
-        expansions: None,
         names: ImportedNames::default(),
     }
 }
 
-struct CLowerer<'h, 's, 'l> {
+/// Detects top-level C++20 module directives (`export module ...;`, `module ...;`,
+/// `export import ...;`, `import ...;`, `module :private;`) that `tree-sitter-cpp 0.23.4`
+/// lacks grammar rules for.
+///
+/// Returns byte spans of matched directives so they are recorded as explicit
+/// `UnsupportedLanguageConstruct` **Precision-tier gap**s rather than hard `SyntaxParseError`s.
+fn find_cpp20_module_directives(text: &str) -> Vec<ByteSpan> {
+    let bytes = text.as_bytes();
+    let mut directives = Vec::new();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Raw string literal.
+        if let Some(end) = scan_cpp_raw_string_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        // Regular string/char literal.
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+            let line_start = text[..i].rfind('\n').map_or(0, |p| p + 1);
+            let at_line_start = text[line_start..i].trim().is_empty();
+            if at_line_start {
+                let rest = &text[i..];
+                if let Some(dir_len) = match_module_directive_prefix(rest) {
+                    let line_end = rest
+                        .find(';')
+                        .map_or_else(|| rest.find('\n').unwrap_or(rest.len()), |semi| semi + 1);
+                    let end = (i + line_end.max(dir_len)).min(text.len());
+                    directives.push(ByteSpan::new(i as u32, end as u32));
+                    i = end;
+                    continue;
+                }
+            }
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    directives
+}
+
+fn match_module_directive_prefix(rest: &str) -> Option<usize> {
+    let first_end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    let first = &rest[..first_end];
+    match first {
+        "module" => {
+            let after = rest[first_end..].trim_start();
+            if after.starts_with(';')
+                || after.starts_with(':')
+                || after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                Some(first_end)
+            } else {
+                None
+            }
+        }
+        "import" => {
+            let after = rest[first_end..].trim_start();
+            if after.starts_with('<')
+                || after.starts_with('"')
+                || after.starts_with(':')
+                || after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                Some(first_end)
+            } else {
+                None
+            }
+        }
+        "export" => {
+            let after_ws = rest[first_end..].trim_start();
+            let ws_len = rest[first_end..].len() - after_ws.len();
+            if after_ws.starts_with("module")
+                && after_ws["module".len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_whitespace() || c == ';')
+            {
+                Some(first_end + ws_len + "module".len())
+            } else if after_ws.starts_with("import")
+                && after_ws["import".len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_whitespace() || c == '<' || c == '"' || c == ':')
+            {
+                Some(first_end + ws_len + "import".len())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// If a file contains any C++20 module directive, also collects leading `export` keyword spans
+/// at brace depth 0 (`export int add(...)`, `export class Foo { ... }`) because `tree-sitter-cpp`
+/// 0.23.4 has no `export` grammar rule and would otherwise emit bogus `SyntaxParseError`s.
+fn find_cpp20_export_prefixes(text: &str) -> Vec<ByteSpan> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 && b == b'e' {
+            let line_start = text[..i].rfind('\n').map_or(0, |p| p + 1);
+            if text[line_start..i].trim().is_empty() && text[i..].starts_with("export") {
+                let after = text[i + "export".len()..].chars().next();
+                if after.is_some_and(|c| c.is_ascii_whitespace()) {
+                    out.push(ByteSpan::new(i as u32, (i + "export".len()) as u32));
+                    i += "export".len();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn spans_overlap(a: ByteSpan, b: ByteSpan) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+struct Lowerer<'t, 'h, 's, 'l> {
+    language: LanguageId,
     file_id: FileId,
     nodes: Vec<AstNode>,
     children_buf: Vec<AstNodeId>,
     hole_map: Option<&'h FxHashMap<ByteSpan, (u32, HoleKind)>>,
     span_map: Option<&'s SpanMap>,
     limits: &'l ParseLimits<'l>,
+    module_spans: &'t [ByteSpan],
     incomplete: Vec<IncompleteSiteKey>,
     saw_syntax_error: bool,
     node_budget_exceeded: bool,
@@ -206,9 +431,10 @@ struct CLowerer<'h, 's, 'l> {
     steps: u32,
 }
 
-impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
+impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
     fn new(
         file_id: FileId,
+        language: LanguageId,
         hole_map: Option<&'h FxHashMap<ByteSpan, (u32, HoleKind)>>,
         span_map: Option<&'s SpanMap>,
         limits: &'l ParseLimits<'l>,
@@ -216,11 +442,13 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
     ) -> Self {
         Self {
             file_id,
+            language,
             nodes: Vec::with_capacity(node_cap),
             children_buf: Vec::with_capacity(node_cap),
             hole_map,
             span_map,
             limits,
+            module_spans: &[],
             incomplete: Vec::new(),
             saw_syntax_error: false,
             node_budget_exceeded: false,
@@ -233,6 +461,11 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
     #[inline]
     fn aborted(&self) -> bool {
         self.cancelled || self.timed_out || self.node_budget_exceeded
+    }
+
+    #[inline]
+    fn overlaps_module_directive(&self, span: ByteSpan) -> bool {
+        self.module_spans.iter().any(|&ms| spans_overlap(ms, span))
     }
 
     #[inline]
@@ -310,6 +543,40 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
         node.child_len = kids.len() as u32;
     }
 
+    fn is_ambiguous_decl_or_ctor(&self, node: Node<'_>) -> bool {
+        if self.language != LanguageId::Cpp || node.kind() != "declaration" {
+            return false;
+        }
+        // Only treat declarations inside a function body (`compound_statement`) as candidate ctor calls.
+        if node.parent().map(|p| p.kind()) != Some("compound_statement") {
+            return false;
+        }
+        // Only treat declarations with a non-primitive type specifier as candidate ctor calls.
+        let Some(ty) = node.child_by_field_name("type") else {
+            return false;
+        };
+        if !matches!(
+            ty.kind(),
+            "type_identifier" | "qualified_identifier" | "template_type"
+        ) {
+            return false;
+        }
+        let Some(decl) = node.child_by_field_name("declarator") else {
+            return false;
+        };
+        // `Widget w(tainted);` (most vexing parse -> `function_declarator`) or
+        // `Widget w(arg);` / `Widget w{arg};` (`init_declarator` with `argument_list`/`initializer_list`).
+        if decl.kind() == "function_declarator" {
+            return true;
+        }
+        if decl.kind() == "init_declarator"
+            && let Some(val) = decl.child_by_field_name("value")
+        {
+            return matches!(val.kind(), "argument_list" | "initializer_list");
+        }
+        false
+    }
+
     fn lower_current(
         &mut self,
         cursor: &mut TreeCursor<'_>,
@@ -332,10 +599,15 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             if !self.has_node_budget(span) {
                 return;
             }
-            self.saw_syntax_error = true;
-            self.record_site(span, IncompleteCode::SyntaxParseError);
+            let code = if self.overlaps_module_directive(span) {
+                IncompleteCode::UnsupportedLanguageConstruct
+            } else {
+                self.saw_syntax_error = true;
+                IncompleteCode::SyntaxParseError
+            };
+            self.record_site(span, code);
             let id = self.push_node(
-                AstNodeKind::Opaque(IncompleteCode::SyntaxParseError),
+                AstNodeKind::Opaque(code),
                 span,
                 Some(parent),
                 AstNodeDetail::None,
@@ -348,10 +620,15 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             if !self.has_node_budget(span) {
                 return;
             }
-            self.saw_syntax_error = true;
-            self.record_site(span, IncompleteCode::SyntaxParseError);
+            let code = if self.overlaps_module_directive(span) {
+                IncompleteCode::UnsupportedLanguageConstruct
+            } else {
+                self.saw_syntax_error = true;
+                IncompleteCode::SyntaxParseError
+            };
+            self.record_site(span, code);
             let id = self.push_node(
-                AstNodeKind::Opaque(IncompleteCode::SyntaxParseError),
+                AstNodeKind::Opaque(code),
                 span,
                 Some(parent),
                 AstNodeDetail::None,
@@ -365,8 +642,11 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
 
         let kind_str = node.kind();
 
-        // Skip comments and unnamed punctuation tokens.
-        if kind_str == "comment" || !node.is_named() {
+        // Skip comments and unnamed punctuation tokens (preserving key C++ specifier tokens via parent).
+        // A rule's `...` can stand where the grammar reads an unnamed variadic token.
+        let is_hole_token =
+            kind_str == "..." && self.hole_map.is_some_and(|hm| hm.contains_key(&span));
+        if kind_str == "comment" || (!node.is_named() && !is_hole_token) {
             return;
         }
 
@@ -390,13 +670,29 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             return;
         }
 
+        // Skip statements that are strictly inside a detected C++20 module directive.
+        if self.overlaps_module_directive(span) {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            self.record_site(span, IncompleteCode::UnsupportedLanguageConstruct);
+            let id = self.push_node(
+                AstNodeKind::Opaque(IncompleteCode::UnsupportedLanguageConstruct),
+                span,
+                Some(parent),
+                AstNodeDetail::None,
+            );
+            out.push(id);
+            return;
+        }
+
         // Transparent wrappers.
         if kind_str == "parenthesized_expression" || kind_str == "argument_list" {
             self.lower_children(cursor, parent, depth + 1, out);
             return;
         }
 
-        // Expression statement: unwrap assigns, aug-assigns, and pattern statement ellipses directly.
+        // Expression statement unwrapping (matching C & Python conventions for rule patterns).
         if kind_str == "expression_statement" {
             let mut inner = Vec::new();
             self.lower_children(cursor, parent, depth + 1, &mut inner);
@@ -436,7 +732,7 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             return;
         }
 
-        // Operator-bearing expressions: preserve exact operator token span (`=`, `+=`, `->`, `.`, `&`, `*`, etc.).
+        // Operator-bearing expressions.
         if matches!(
             kind_str,
             "binary_expression"
@@ -452,7 +748,6 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             let op_node = node.child_by_field_name("operator");
             let op_span = op_node.map_or(ByteSpan::new(0, 0), node_span);
             let op_text = op_node.and_then(|n| {
-                // Avoid slicing directly here; inspect kind of unnamed operator token.
                 let k = n.kind();
                 if k == "=" { Some("=") } else { None }
             });
@@ -479,8 +774,7 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             return;
         }
 
-        // `for_statement`: normalize to 4 positional slots `[init, cond, update, body]` using
-        // empty `ControlJump(Pass)` placeholders for omitted clauses so `c_cfg` is unambiguous.
+        // `for_statement`: normalize to 4 positional slots `[init, cond, update, body]`.
         if kind_str == "for_statement" {
             if !self.has_node_budget(span) {
                 return;
@@ -511,7 +805,30 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             return;
         }
 
-        // `case_statement`: mark `case val:` vs `default:` cleanly via `ClauseKind`.
+        // `for_range_loop`: `[declarator, right, body]` (plus optional initializer).
+        if kind_str == "for_range_loop" {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            let id = self.push_node(
+                AstNodeKind::Loop,
+                span,
+                Some(parent),
+                AstNodeDetail::Loop(LoopKind::For),
+            );
+            let mut kids = Vec::new();
+            for field in ["type", "declarator", "right", "body"] {
+                if let Some(child_node) = node.child_by_field_name(field) {
+                    let mut child_cursor = child_node.walk();
+                    self.lower_current(&mut child_cursor, id, depth + 1, &mut kids);
+                }
+            }
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        // `case_statement`.
         if kind_str == "case_statement" {
             if !self.has_node_budget(span) {
                 return;
@@ -529,7 +846,60 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             return;
         }
 
-        // Preprocessor directive nodes (seen only in unpreprocessed `OriginalView`).
+        // `declaration` that may actually be a constructor call (`Widget w(src);`).
+        if self.is_ambiguous_decl_or_ctor(node) {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            let id = self.push_node(
+                AstNodeKind::AmbiguousDeclOrCtor,
+                span,
+                Some(parent),
+                AstNodeDetail::None,
+            );
+            let mut kids = Vec::new();
+            self.lower_children(cursor, id, depth + 1, &mut kids);
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        // `qualified_identifier` (`std::system`, `Widget::run`, `ns::func`): lower as
+        // `Attribute` with `op_span = "::"` and child nodes (`scope`, `name`) so patterns
+        // with metavariables like `$NS::run($X)` match cleanly without losing structure.
+        if kind_str == "qualified_identifier" {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            let mut op_span = ByteSpan::new(0, 0);
+            let mut c2 = node.walk();
+            if c2.goto_first_child() {
+                loop {
+                    let ch = c2.node();
+                    if !ch.is_named() && ch.kind() == "::" {
+                        op_span = node_span(ch);
+                        break;
+                    }
+                    if !c2.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            let id = self.push_node(
+                AstNodeKind::Attribute,
+                span,
+                Some(parent),
+                AstNodeDetail::None,
+            );
+            self.nodes[id.0 as usize].op_span = op_span;
+            let mut kids = Vec::new();
+            self.lower_children(cursor, id, depth + 1, &mut kids);
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        // Preprocessor directives (only in unpreprocessed `OriginalView`).
         if kind_str.starts_with("preproc_") || kind_str == "system_lib_string" {
             if !self.has_node_budget(span) {
                 return;
@@ -547,8 +917,11 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             return;
         }
 
-        // Leaf storage/type qualifier tokens (`static`, `extern`, `const`, `volatile`).
-        if kind_str == "storage_class_specifier" || kind_str == "type_qualifier" {
+        // Leaf storage/type/method qualifiers (`static`, `extern`, `const`, `virtual`, `override`, `final`).
+        if matches!(
+            kind_str,
+            "storage_class_specifier" | "type_qualifier" | "virtual_specifier"
+        ) {
             if !self.has_node_budget(span) {
                 return;
             }
@@ -562,7 +935,38 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
             return;
         }
 
-        let (ast_kind, detail) = match classify_c_kind(kind_str) {
+        // Explicit unmodeled C++20/C++17 constructs -> `Opaque` Precision-tier gap preserving children.
+        if matches!(
+            kind_str,
+            "co_await_expression"
+                | "co_return_statement"
+                | "co_yield_statement"
+                | "concept_definition"
+                | "requires_clause"
+                | "requires_expression"
+                | "fold_expression"
+                | "structured_binding_declarator"
+        ) {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            self.record_site(span, IncompleteCode::UnsupportedLanguageConstruct);
+            let id = self.push_node(
+                AstNodeKind::Opaque(IncompleteCode::UnsupportedLanguageConstruct),
+                span,
+                Some(parent),
+                AstNodeDetail::None,
+            );
+            let mut kids = Vec::new();
+            self.lower_children(cursor, id, depth + 1, &mut kids);
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        // Check `template_function` / `template_method` inside a `call_expression`:
+        // Keep its `span` so `pp_cfg` and `cpp_index` can strip `<...>` cleanly.
+        let (ast_kind, detail) = match classify_kind(self.language, kind_str) {
             Some(pair) => pair,
             None => {
                 if !self.has_node_budget(span) {
@@ -598,7 +1002,13 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
 
         let id = self.push_node(ast_kind, span, Some(parent), detail);
         let mut kids = Vec::new();
-        self.lower_children(cursor, id, depth + 1, &mut kids);
+        // Keywords that `cpp_cfg` and `cpp_index` read, though the grammar leaves them unnamed.
+        let keyword = match kind_str {
+            "function_definition" | "field_declaration" => "virtual",
+            "using_declaration" => "namespace",
+            _ => "",
+        };
+        self.lower_children_and(keyword, cursor, id, depth + 1, &mut kids);
         self.set_children(id, &kids);
         out.push(id);
     }
@@ -610,12 +1020,36 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
         depth: u32,
         out: &mut Vec<AstNodeId>,
     ) {
+        self.lower_children_and("", cursor, parent, depth, out);
+    }
+
+    /// Lowers the children, and an unnamed `keyword` among them as an operator.
+    fn lower_children_and(
+        &mut self,
+        keyword: &str,
+        cursor: &mut TreeCursor<'_>,
+        parent: AstNodeId,
+        depth: u32,
+        out: &mut Vec<AstNodeId>,
+    ) {
         if cursor.goto_first_child() {
             loop {
                 if self.aborted() {
                     break;
                 }
-                self.lower_current(cursor, parent, depth, out);
+                let node = cursor.node();
+                if !keyword.is_empty() && !node.is_named() && node.kind() == keyword {
+                    let span = node_span(node);
+                    let id = self.push_node(
+                        AstNodeKind::Operator,
+                        span,
+                        Some(parent),
+                        AstNodeDetail::None,
+                    );
+                    out.push(id);
+                } else {
+                    self.lower_current(cursor, parent, depth, out);
+                }
                 if !cursor.goto_next_sibling() {
                     break;
                 }
@@ -625,20 +1059,45 @@ impl<'h, 's, 'l> CLowerer<'h, 's, 'l> {
     }
 }
 
-fn lower_c_tree(
+fn lower_tree(
+    language: LanguageId,
     file_id: FileId,
     text: Arc<str>,
     root: Node<'_>,
-    hole_map: Option<&FxHashMap<ByteSpan, (u32, HoleKind)>>,
     span_map: Option<Arc<SpanMap>>,
-    expansions: Option<Arc<ExpansionTable>>,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
+    let mut module_spans = match language {
+        LanguageId::Cpp => find_cpp20_module_directives(&text),
+        _ => Vec::new(),
+    };
+    let has_module_directives = !module_spans.is_empty();
+    if has_module_directives {
+        for es in find_cpp20_export_prefixes(&text) {
+            if !module_spans.iter().any(|&ms| spans_overlap(ms, es)) {
+                module_spans.push(es);
+            }
+        }
+    }
     let est_nodes = root
         .descendant_count()
         .min(limits.max_syntax_nodes as usize)
         .min(65_536);
-    let mut lowerer = CLowerer::new(file_id, hole_map, span_map.as_deref(), limits, est_nodes);
+    let mut lowerer = Lowerer::new(
+        file_id,
+        language,
+        None,
+        span_map.as_deref(),
+        limits,
+        est_nodes,
+    );
+    lowerer.module_spans = &module_spans;
+
+    // Emit one site-deduplicated Precision-tier gap per detected C++20 module directive.
+    for &ms in &module_spans {
+        lowerer.record_site(ms, IncompleteCode::UnsupportedLanguageConstruct);
+    }
+
     let root_span = node_span(root);
     let root_id = lowerer.push_node(AstNodeKind::Module, root_span, None, AstNodeDetail::None);
 
@@ -647,7 +1106,12 @@ fn lower_c_tree(
     lowerer.lower_children(&mut cursor, root_id, 1, &mut kids);
     lowerer.set_children(root_id, &kids);
 
-    if root.has_error() && !lowerer.saw_syntax_error && !lowerer.cancelled && !lowerer.timed_out {
+    if root.has_error()
+        && !lowerer.saw_syntax_error
+        && !has_module_directives
+        && !lowerer.cancelled
+        && !lowerer.timed_out
+    {
         lowerer.record_site(root_span, IncompleteCode::SyntaxParseError);
     }
 
@@ -656,18 +1120,16 @@ fn lower_c_tree(
     let timed_out = lowerer.timed_out;
     let nodes = lowerer.nodes;
     let children = lowerer.children_buf;
-    // Note: `lowerer` is fully moved out above, releasing its borrow of `span_map`.
 
     LoweredFile {
         ast: NormalizedAst {
             file: file_id,
-            language: LanguageId::C,
+            language,
             text,
             nodes,
             children,
             root: root_id,
             span_map,
-            expansions,
             names: ImportedNames::default(),
         },
         incomplete,
@@ -684,22 +1146,36 @@ fn node_span(node: Node<'_>) -> ByteSpan {
     ByteSpan::new(node.start_byte() as u32, node.end_byte() as u32)
 }
 
-fn classify_c_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
+fn classify_kind(language: LanguageId, kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
     Some(match kind {
-        "translation_unit" => (AstNodeKind::Module, AstNodeDetail::None),
         "compound_statement" => (AstNodeKind::Block, AstNodeDetail::None),
+        "declaration_list" | "field_declaration_list" if language == LanguageId::Cpp => {
+            (AstNodeKind::Block, AstNodeDetail::None)
+        }
         "function_definition" => (AstNodeKind::FunctionDef, AstNodeDetail::None),
+        "class_specifier" => (AstNodeKind::ClassDef, AstNodeDetail::None),
+        "struct_specifier" if language == LanguageId::Cpp => {
+            (AstNodeKind::ClassDef, AstNodeDetail::None)
+        }
         "declaration" => (AstNodeKind::Declaration, AstNodeDetail::None),
         "init_declarator" => (AstNodeKind::Assign, AstNodeDetail::None),
         "parameter_list" => (AstNodeKind::Parameters, AstNodeDetail::None),
-        "parameter_declaration" | "variadic_parameter" => {
-            (AstNodeKind::Parameter, AstNodeDetail::None)
-        }
+        "parameter_declaration"
+        | "variadic_parameter"
+        | "optional_parameter_declaration"
+        | "variadic_parameter_declaration" => (AstNodeKind::Parameter, AstNodeDetail::None),
         "call_expression" => (AstNodeKind::Call, AstNodeDetail::None),
+        "new_expression" => (AstNodeKind::Call, AstNodeDetail::None),
+        "delete_expression" => (AstNodeKind::Delete, AstNodeDetail::None),
         "subscript_expression" => (AstNodeKind::Subscript, AstNodeDetail::None),
         "cast_expression" => (AstNodeKind::Cast, AstNodeDetail::None),
         "conditional_expression" => (AstNodeKind::Conditional, AstNodeDetail::None),
         "return_statement" => (AstNodeKind::Return, AstNodeDetail::None),
+        "throw_statement" => (AstNodeKind::Raise, AstNodeDetail::None),
+        "try_statement" => (AstNodeKind::Try, AstNodeDetail::None),
+        "catch_clause" => (AstNodeKind::Except, AstNodeDetail::None),
+        "using_declaration" => (AstNodeKind::Import, AstNodeDetail::None),
+        "lambda_expression" => (AstNodeKind::Lambda, AstNodeDetail::None),
         "break_statement" => (
             AstNodeKind::ControlJump,
             AstNodeDetail::Jump(JumpKind::Break),
@@ -730,7 +1206,11 @@ fn classify_c_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::Pair),
         ),
-        "pointer_declarator" | "abstract_pointer_declarator" => (
+        "pointer_declarator"
+        | "abstract_pointer_declarator"
+        | "pointer_type_declarator"
+        | "reference_declarator"
+        | "abstract_reference_declarator" => (
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::DeclPointer),
         ),
@@ -750,12 +1230,31 @@ fn classify_c_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::StructField),
         ),
+        // Only in C; C++ classes and their members are lowered above.
         "struct_specifier"
+        | "field_declaration_list"
+        | "declaration_list"
+        | "namespace_definition"
+        | "namespace_alias_definition"
+        | "base_class_clause"
+        | "access_specifier"
+        | "template_declaration"
+        | "template_parameter_list"
+        | "template_argument_list"
+        | "template_instantiation"
+        | "type_parameter_declaration"
+        | "optional_type_parameter_declaration"
+        | "variadic_type_parameter_declaration"
+        | "template_template_parameter_declaration"
+        | "field_initializer_list"
+        | "field_initializer"
+        | "condition_clause"
+        | "init_statement"
+        | "alias_declaration"
         | "union_specifier"
         | "enum_specifier"
         | "type_definition"
         | "type_descriptor"
-        | "field_declaration_list"
         | "enumerator_list"
         | "enumerator"
         | "compound_literal_expression"
@@ -763,11 +1262,34 @@ fn classify_c_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         | "subscript_designator"
         | "bitfield_clause"
         | "attribute_specifier"
+        | "attribute_declaration"
         | "attributed_statement"
         | "attributed_declarator"
-        | "declaration_list"
         | "linkage_specification"
-        | "extension_expression" => (
+        | "extension_expression"
+        | "friend_declaration"
+        | "explicit_function_specifier"
+        | "pure_virtual_clause"
+        | "default_method_clause"
+        | "delete_method_clause"
+        | "noexcept"
+        | "throw_specifier"
+        | "ref_qualifier"
+        | "trailing_return_type"
+        | "static_assert_declaration"
+        | "new_declarator"
+        | "subscript_argument_list"
+        | "lambda_capture_specifier"
+        | "lambda_capture_initializer"
+        | "lambda_default_capture"
+        | "parameter_pack_expansion"
+        | "variadic_declarator"
+        | "operator_cast"
+        | "dependent_name"
+        | "dependent_type"
+        | "alignas_qualifier"
+        | "ms_declspec_modifier"
+        | "ms_call_modifier" => (
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::Other),
         ),
@@ -775,9 +1297,22 @@ fn classify_c_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         | "field_identifier"
         | "statement_identifier"
         | "type_identifier"
+        | "namespace_identifier"
+        | "nested_namespace_specifier"
         | "primitive_type"
-        | "sized_type_specifier" => (AstNodeKind::Identifier, AstNodeDetail::None),
-        "string_literal" | "concatenated_string" | "char_literal" => (
+        | "sized_type_specifier"
+        | "placeholder_type_specifier"
+        | "destructor_name"
+        | "operator_name"
+        | "template_function"
+        | "template_method"
+        | "template_type"
+        | "this" => (AstNodeKind::Identifier, AstNodeDetail::None),
+        "string_literal"
+        | "concatenated_string"
+        | "char_literal"
+        | "raw_string_literal"
+        | "user_defined_literal" => (
             AstNodeKind::Literal,
             AstNodeDetail::Literal(LiteralKind::String),
         ),
@@ -789,7 +1324,7 @@ fn classify_c_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
             AstNodeKind::Literal,
             AstNodeDetail::Literal(LiteralKind::Bool),
         ),
-        "null" => (
+        "null" | "nullptr" => (
             AstNodeKind::Literal,
             AstNodeDetail::Literal(LiteralKind::None),
         ),

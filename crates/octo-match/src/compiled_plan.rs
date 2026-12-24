@@ -61,7 +61,6 @@ pub(crate) struct CompiledIndirectHint {
     pub(crate) language: LanguageId,
     pub(crate) call: DirectCallPatternSpec,
     pub(crate) focus_arg_index: Option<usize>,
-    pub(crate) exact: bool,
     pub(crate) excluded_calls: Vec<DirectCallPatternSpec>,
     pub(crate) inside_groups: Vec<PatternId>,
 }
@@ -1115,12 +1114,7 @@ impl CompiledPlan {
                     for &lang in &meta.languages {
                         for sink in sinks {
                             let mut raw_hints = Vec::new();
-                            collect_raw_indirect_sink_hints(
-                                sink.exact,
-                                &sink.formula,
-                                lang,
-                                &mut raw_hints,
-                            );
+                            collect_raw_indirect_sink_hints(&sink.formula, lang, &mut raw_hints);
                             for rh in raw_hints {
                                 let mut inside_groups = Vec::new();
                                 for inside_group in rh.insides {
@@ -1135,7 +1129,6 @@ impl CompiledPlan {
                                     language: lang,
                                     call: rh.call,
                                     focus_arg_index: rh.focus_arg_index,
-                                    exact: rh.exact,
                                     excluded_calls: rh.excluded_calls,
                                     inside_groups,
                                 });

@@ -27,9 +27,10 @@ use octo_match::{
     match_file_with_mode,
 };
 use octo_taint::{
-    BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, LostTaintPass, TaintLimits,
-    bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches, compute_lost_scope,
-    compute_relevant_funcs, solve_taint_flows, solve_taint_rule, solve_taint_rule_with_bound_specs,
+    BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
+    TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
+    compute_lost_scope, compute_relevant_funcs, solve_taint_flows, solve_taint_rule,
+    solve_taint_rule_with_bound_specs,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -681,7 +682,6 @@ fn solve_and_materialize_prebound(
 
     let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
     let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-    let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
     let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
     let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> = BTreeMap::new();
 
@@ -713,7 +713,6 @@ fn solve_and_materialize_prebound(
                     &cfg_map,
                     prebound,
                     &empty_raw_specs,
-                    &file_texts_map,
                     rule_id,
                     models,
                     taint_limits,
@@ -746,43 +745,20 @@ fn materialize_interproc_findings(
     max_file_bytes: u64,
     all_findings: &mut Vec<RawFinding>,
 ) {
-    let mut needed_files: BTreeSet<FileId> = BTreeSet::new();
     let mut pending_findings: Vec<RawFinding> = Vec::new();
     for tout in outputs {
         record_incomplete(all_incomplete, tout.incomplete, false);
         for tf in tout.findings {
-            let Some(meta) = rule_meta_map.get(&tf.rule_id) else {
-                continue;
-            };
-            needed_files.insert(tf.sink_file);
-            let rel_path = file_paths.get(&tf.sink_file).cloned().unwrap_or_default();
-            let trace = tf
-                .trace
-                .into_iter()
-                .map(|step| {
-                    needed_files.insert(step.file);
-                    let step_rel = file_paths.get(&step.file).cloned().unwrap_or_default();
-                    RawTraceStep {
-                        kind: step.kind,
-                        file: step.file,
-                        rel_path: step_rel,
-                        span: step.span,
-                        message: step.message,
-                    }
-                })
-                .collect();
-            pending_findings.push(RawFinding {
-                rule_id: tf.rule_id,
-                rule_name: meta.rule_id.clone(),
-                severity: meta.severity,
-                message: meta.message.clone(),
-                file: tf.sink_file,
-                rel_path,
-                span: tf.sink_span,
-                trace,
-            });
+            if let Some(meta) = rule_meta_map.get(&tf.rule_id) {
+                let path_of = |file| file_paths.get(&file).cloned().unwrap_or_default();
+                pending_findings.push(raw_taint_finding(tf, meta, path_of));
+            }
         }
     }
+    let needed_files: BTreeSet<FileId> = pending_findings
+        .iter()
+        .flat_map(|f| f.trace.iter().map(|step| step.file).chain([f.file]))
+        .collect();
 
     // Load source text on demand ONLY for files referenced by taint findings or traces (ADR 0005).
     for fid in needed_files {
@@ -793,23 +769,7 @@ fn materialize_interproc_findings(
             text_store.insert(fid, Arc::<str>::from(content));
         }
     }
-    // Populate collapsed source snippets into trace steps from loaded texts.
-    for finding in &mut pending_findings {
-        for step in &mut finding.trace {
-            let needs_snippet = step.message.is_empty()
-                || (step.kind == TraceStepKind::Return && step.message == "return ");
-            if needs_snippet
-                && let Some(text) = text_store.get(&step.file)
-                && let Some(snip) = collapsed_snippet(text, step.span)
-            {
-                if step.kind == TraceStepKind::Return {
-                    step.message = format!("return {snip}");
-                } else {
-                    step.message = snip;
-                }
-            }
-        }
-    }
+    hydrate_trace_snippets(&mut pending_findings, text_store);
     all_findings.extend(pending_findings);
 }
 
@@ -935,26 +895,24 @@ pub(crate) struct ValidatedScanConfig {
 }
 
 pub(crate) fn validate_scan_config(config: &ScanConfig) -> Result<ValidatedScanConfig, String> {
-    if config.jobs == 0 {
-        return Err("--jobs must be at least 1".to_string());
-    }
-    if config.max_syntax_nodes == 0 {
-        return Err("--max-syntax-nodes must be at least 1".to_string());
-    }
-    if config.max_cfg_iters == 0 {
-        return Err("--max-cfg-iters must be at least 1".to_string());
-    }
-    if config.max_scc_rounds == 0 {
-        return Err("--max-scc-rounds must be at least 1".to_string());
-    }
-    if config.max_shape_depth == 0 {
-        return Err("--max-shape-depth must be at least 1".to_string());
-    }
-    if config.max_polymorphic_targets == 0 {
-        return Err("--max-polymorphic-targets must be at least 1".to_string());
-    }
-    if config.max_trace_hops == 0 {
-        return Err("--max-trace-hops must be at least 1".to_string());
+    for (flag, is_zero) in [
+        ("--jobs", config.jobs == 0),
+        ("--max-file-bytes", config.max_file_bytes == 0),
+        ("--max-syntax-depth", config.max_syntax_depth == 0),
+        ("--max-syntax-nodes", config.max_syntax_nodes == 0),
+        ("--max-match-states", config.max_match_states == 0),
+        ("--max-cfg-iters", config.max_cfg_iters == 0),
+        ("--max-scc-rounds", config.max_scc_rounds == 0),
+        ("--max-shape-depth", config.max_shape_depth == 0),
+        (
+            "--max-polymorphic-targets",
+            config.max_polymorphic_targets == 0,
+        ),
+        ("--max-trace-hops", config.max_trace_hops == 0),
+    ] {
+        if is_zero {
+            return Err(format!("{flag} must be at least 1"));
+        }
     }
     let file_timeout = parse_positive_timeout(config.file_timeout, "--file-timeout")?;
     let scan_deadline = match config.timeout {
@@ -1950,7 +1908,6 @@ pub fn run_scan_with_cfg_threshold(
             .map(|f| IndexedFileSummary::Go(f.summary.clone()))
             .collect();
         let go_config = GoIndexConfig {
-            target: go_target,
             metadata: go_metadata,
             max_polymorphic_targets: config.max_polymorphic_targets,
         };
@@ -2036,7 +1993,6 @@ pub fn run_scan_with_cfg_threshold(
         let c_index_config = CIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
             has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
-            probe_build_metadata: false,
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut c_probe = FsPathProbe::new(probe_root.clone());
@@ -2084,7 +2040,6 @@ pub fn run_scan_with_cfg_threshold(
         let cpp_index_config = CppIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
             has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
-            probe_build_metadata: false,
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut cpp_probe = FsPathProbe::new(probe_root);
@@ -2459,6 +2414,31 @@ pub(crate) fn discover_targets(
         probe_root,
         header_base_dir,
     })
+}
+
+/// The report's form of a taint finding. Its texts are filled in by [`hydrate_trace_snippets`].
+pub(crate) fn raw_taint_finding(
+    finding: InterprocFinding,
+    meta: &CompiledRuleMeta,
+    path_of: impl Fn(FileId) -> String,
+) -> RawFinding {
+    let trace = finding.trace.into_iter().map(|step| RawTraceStep {
+        kind: step.kind,
+        file: step.file,
+        rel_path: path_of(step.file),
+        span: step.span,
+        message: step.message,
+    });
+    RawFinding {
+        rule_id: finding.rule_id,
+        rule_name: meta.rule_id.clone(),
+        severity: meta.severity,
+        message: meta.message.clone(),
+        file: finding.sink_file,
+        rel_path: path_of(finding.sink_file),
+        span: finding.sink_span,
+        trace: trace.collect(),
+    }
 }
 
 pub(crate) fn hydrate_trace_snippets(
@@ -2900,7 +2880,6 @@ fn solve_and_collect_interproc_with_all_specs(
 
     let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
     let mut raw_specs_by_file: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
-    let file_texts_map: BTreeMap<FileId, &str> = BTreeMap::new();
     let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
 
     for &(file_id, raw_specs) in all_raw_specs {
@@ -2930,7 +2909,6 @@ fn solve_and_collect_interproc_with_all_specs(
                     program_model,
                     &cfg_map,
                     &raw_specs_by_file,
-                    &file_texts_map,
                     rule_id,
                     library_models,
                     ctx.taint_limits,
@@ -2940,75 +2918,16 @@ fn solve_and_collect_interproc_with_all_specs(
     });
 
     *acc.lost_taint_skipped |= taint_outputs.iter().any(|o| o.lost_taint_skipped);
-    let mut needed_files: BTreeSet<FileId> = BTreeSet::new();
-    let mut pending_taint_findings: Vec<RawFinding> = Vec::new();
-    for tout in taint_outputs {
-        record_incomplete(acc.all_incomplete, tout.incomplete, false);
-        for tf in tout.findings {
-            let Some(meta) = ctx.rule_meta_map.get(&tf.rule_id) else {
-                continue;
-            };
-            needed_files.insert(tf.sink_file);
-            let rel_path = ctx
-                .file_paths
-                .get(&tf.sink_file)
-                .cloned()
-                .unwrap_or_default();
-            let trace = tf
-                .trace
-                .into_iter()
-                .map(|step| {
-                    needed_files.insert(step.file);
-                    let step_rel = ctx.file_paths.get(&step.file).cloned().unwrap_or_default();
-                    RawTraceStep {
-                        kind: step.kind,
-                        file: step.file,
-                        rel_path: step_rel,
-                        span: step.span,
-                        message: step.message,
-                    }
-                })
-                .collect();
-            pending_taint_findings.push(RawFinding {
-                rule_id: tf.rule_id,
-                rule_name: meta.rule_id.clone(),
-                severity: meta.severity,
-                message: meta.message.clone(),
-                file: tf.sink_file,
-                rel_path,
-                span: tf.sink_span,
-                trace,
-            });
-        }
-    }
-
-    // Load source text on demand ONLY for files referenced by taint findings or traces (ADR 0005).
-    for fid in needed_files {
-        if !acc.text_store.contains_key(&fid)
-            && let Some(abs) = ctx.file_abs_paths.get(&fid)
-            && let Ok(Some(content)) = read_bounded_utf8(abs, ctx.max_file_bytes)
-        {
-            acc.text_store.insert(fid, Arc::<str>::from(content));
-        }
-    }
-    // Populate collapsed source snippets into trace steps from loaded texts.
-    for finding in &mut pending_taint_findings {
-        for step in &mut finding.trace {
-            let needs_snippet = step.message.is_empty()
-                || (step.kind == TraceStepKind::Return && step.message == "return ");
-            if needs_snippet
-                && let Some(text) = acc.text_store.get(&step.file)
-                && let Some(snip) = collapsed_snippet(text, step.span)
-            {
-                if step.kind == TraceStepKind::Return {
-                    step.message = format!("return {snip}");
-                } else {
-                    step.message = snip;
-                }
-            }
-        }
-    }
-    acc.all_findings.extend(pending_taint_findings);
+    materialize_interproc_findings(
+        taint_outputs,
+        acc.all_incomplete,
+        ctx.rule_meta_map,
+        ctx.file_paths,
+        ctx.file_abs_paths,
+        acc.text_store,
+        ctx.max_file_bytes,
+        acc.all_findings,
+    );
 }
 
 fn strip_go_line_comment(raw_line: &str) -> &str {

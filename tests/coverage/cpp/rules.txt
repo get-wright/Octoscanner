@@ -1,0 +1,328 @@
+What a rule matches. Each program has its own rule, and its answers follow from what the rule says.
+
+=== rule-call
+--- rule
+pattern: load(...)
+--- a.cc
+void f() {
+    load(); //~ report
+    auto x = load(1); //~ report
+    reload(1);
+    // load(1);
+    puts("load(1)");
+}
+
+=== rule-qualified-call
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+void f(char *a, char *b) {
+    std::strcpy(a, b); //~ report
+    mine::strcpy(a, b);
+}
+
+=== rule-method-on-anything
+--- rule
+pattern: $X.c_str()
+--- a.cc
+void f(std::string s) {
+    g(s.c_str()); //~ report
+    g((s + "a").c_str()); //~ report
+    g(s.data());
+}
+
+=== rule-dot-and-arrow
+--- rule
+pattern: $X.lock()
+--- a.cc
+void f(M m, M *p) {
+    m.lock(); //~ report
+    p->lock(); //~ report, gap #45
+    p->unlock();
+}
+
+=== rule-new
+--- rule
+pattern: new Lock(...)
+--- a.cc
+void f() {
+    auto a = new Lock(1); //~ report
+    auto b = new Key(1);
+}
+
+=== rule-delete
+--- rule
+pattern: delete $X;
+--- a.cc
+void f(A *a) {
+    delete a; //~ report
+    free(a);
+}
+
+=== rule-named-cast
+--- rule
+pattern: reinterpret_cast<$T>($X)
+--- a.cc
+void f(void *a) {
+    g(reinterpret_cast<int *>(a)); //~ report
+    g(static_cast<int *>(a));
+}
+
+=== rule-statements-in-order
+--- rule
+pattern: |
+  delete $P;
+  ...
+  delete $P;
+--- a.cc
+void f(A *a, A *b) {
+    delete a; //~ report
+    g();
+    delete a;
+}
+void h(A *a, A *b) {
+    delete a;
+    delete b;
+}
+
+=== rule-in-method-lambda-and-template
+--- rule
+pattern: load(...)
+--- a.cc
+struct S {
+    void m() { load(1); } //~ report
+};
+template <class T> void t() {
+    load(T()); //~ report
+}
+namespace n {
+    auto l = [] { load(2); }; //~ report
+}
+
+=== rule-either-not
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: load($X)
+      - pattern: store($X)
+  - pattern-not: load("...")
+--- a.cc
+void f(char *a) {
+    load(a); //~ report
+    store(a); //~ report
+    store("x"); //~ report
+    load("x");
+}
+
+=== rule-name-through-using-namespace
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+using namespace std;
+void f(char *a, char *b) {
+    strcpy(a, b); //~ report
+    mine::strcpy(a, b);
+}
+
+=== rule-name-through-using-declaration
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+using std::strcpy;
+void f(char *a, char *b) {
+    strcpy(a, b); //~ report
+    strcat(a, b);
+}
+
+=== rule-name-through-namespace-alias
+--- rule
+pattern: std::filesystem::remove(...)
+--- a.cc
+namespace fs = std::filesystem;
+namespace other = mine::filesystem;
+void f(char *a) {
+    fs::remove(a); //~ report
+    other::remove(a);
+}
+
+=== rule-own-function-of-that-name-is-clean
+--- rule
+pattern: std::strcpy(...)
+--- a.cc
+void strcpy(char *a, char *b);
+void f(char *a, char *b) {
+    strcpy(a, b);
+}
+
+=== rule-constant-of-file
+--- rule
+pattern: load(7)
+--- a.cc
+const int K = 7;
+constexpr int L = 8;
+void f() {
+    load(K); //~ report, gap #29
+    load(L);
+}
+
+=== rule-constant-string
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not: load("...")
+--- a.cc
+void f(const char *b) {
+    const char *a = "x";
+    load(a); //~ clean, gap #29
+    load(b); //~ report
+}
+
+=== rule-not-inside
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: |
+      if ($X) {
+          ...
+      }
+--- a.cc
+void f(int a) {
+    load(a); //~ report, gap #41
+    if (a) {
+        load(a);
+    }
+}
+
+=== rule-metavariable-regex
+--- rule
+patterns:
+  - pattern: $X.$M(...)
+  - metavariable-regex:
+      metavariable: $M
+      regex: "^exec"
+--- a.cc
+void f(DB d, char *a) {
+    d.exec(a); //~ report, gap #42
+    d.execute(a); //~ report, gap #42
+    d.open(a);
+}
+
+=== rule-return-with-call-inside
+--- rule
+patterns:
+  - pattern: return $X;
+  - pattern: load(...)
+--- a.cc
+int f() {
+    return load(1); //~ report, gap #39
+}
+
+=== rule-with-fix
+--- rule
+pattern: load($X)
+fix: safe_load($X)
+--- a.cc
+void f(int a) {
+    load(a); //~ report, gap #40
+}
+
+=== rule-taint-method-sink
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - pattern: $DB.execute(...)
+pattern-sanitizers:
+  - pattern: quote(...)
+--- a.cc
+void f(DB d) {
+    std::string q = getenv("Q");
+    d.execute(q); //~ report
+    d.execute(quote(q));
+    d.execute("a");
+    d.close(q);
+}
+
+=== rule-taint-source-through-using
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: std::getenv(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+using namespace std;
+void f() {
+    char *q = getenv("Q");
+    sink(q); //~ report
+    sink(std::getenv("Q")); //~ report
+}
+
+=== rule-taint-sink-is-return
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: return $X;
+--- a.cc
+int a() {
+    int x = src();
+    return x; //~ report
+}
+int b() {
+    int x = src();
+    return id(1) + x; //~ report
+}
+int c() {
+    src();
+    return 1;
+}
+
+=== rule-taint-sink-is-index
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $A[$I]
+--- a.cc
+int t[4];
+void f() {
+    int x = src();
+    g(t[x]); //~ report, gap #27
+    g(t[1]);
+}
+
+=== rule-taint-sink-is-operator
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $X * $Y
+--- a.cc
+void f(int a, int b) {
+    int x = src();
+    g(x * 2); //~ report
+    g(x, a * b); //~ clean, gap #27
+}
+
+=== rule-taint-source-fills-its-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: receive($S, $B, ...)
+      - focus-metavariable: $B
+    by-side-effect: true
+pattern-sinks:
+  - pattern: system(...)
+--- a.cc
+void f(int s) {
+    char b[64] = "ls";
+    system(b);
+    receive(s, b, 64);
+    system(b); //~ report, gap #44
+}

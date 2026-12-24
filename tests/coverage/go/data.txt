@@ -1,0 +1,437 @@
+Fields, pointers, slices, maps and copies.
+
+=== other-field-is-clean
+package m
+
+type T struct{ v string; w string }
+
+func f() {
+	t := T{}
+	t.v = src()
+	sink(t.w)
+}
+
+=== literal-positional
+package m
+
+type P struct{ a, b string }
+
+func f() {
+	t := P{"x", src()}
+	sink(t.b) //~ report
+}
+
+=== literal-other-field-is-clean
+package m
+
+type P struct{ a, b string }
+
+func f() {
+	t := P{a: src(), b: "x"}
+	sink(t.b) //~ clean, gap no-issue: one tainted value taints the whole initializer
+}
+
+=== struct-copied
+package m
+
+type T struct{ v string }
+
+func f() {
+	t := T{v: src()}
+	u := t
+	sink(u.v) //~ report
+}
+
+=== struct-copy-is-apart
+package m
+
+type T struct{ v string }
+
+func f() {
+	t := T{}
+	u := t
+	u.v = src()
+	sink(t.v)
+}
+
+=== setter-and-getter
+package m
+
+type T struct{ v string }
+
+func (t *T) Set(s string) { t.v = s }
+
+func (t *T) Get() string { return t.v }
+
+func f() {
+	t := &T{}
+	t.Set(src())
+	sink(t.Get()) //~ report
+}
+
+=== builder-chain
+package m
+
+type T struct{ v string; w string }
+
+func N() *T {
+	return &T{}
+}
+
+func (t *T) W(s string) *T { t.v = s; return t }
+
+func f() {
+	t := N().W(src()).W2("a")
+	sink(t.v) //~ report
+}
+
+func (t *T) W2(s string) *T { t.w = s; return t }
+
+=== builder-changes-in-place
+package m
+
+type T struct{ v string }
+
+func (t *T) W(s string) *T { t.v = s; return t }
+
+func f() {
+	t := &T{}
+	t.W("a").W(src())
+	sink(t.v) //~ report, gap not-planned: a second name for the same data
+}
+
+=== slice-in-field
+package m
+
+type T struct{ s []string }
+
+func (t *T) Add(s string) { t.s = append(t.s, s) }
+
+func f() {
+	t := &T{}
+	t.Add(src())
+	sink(t.s[0]) //~ report
+}
+
+=== map-in-field
+package m
+
+type T struct{ m map[string]string }
+
+func (t *T) Add(s string) { t.m["a"] = s }
+
+func f() {
+	t := &T{m: map[string]string{}}
+	t.Add(src())
+	sink(t.m["a"]) //~ report
+}
+
+=== promoted-setter
+package m
+
+type B struct{ v string }
+
+func (b *B) Set(s string) { b.v = s }
+
+type C struct{ B }
+
+func f() {
+	c := &C{}
+	c.Set(src())
+	sink(c.v) //~ report
+}
+
+=== promoted-getter
+package m
+
+type B struct{ v string }
+
+func (b *B) Get() string { return b.v }
+
+type C struct{ B }
+
+func f() {
+	c := &C{B: B{v: src()}}
+	sink(c.Get()) //~ report
+}
+
+=== promoted-field-by-full-name
+package m
+
+type B struct{ v string }
+type C struct{ B }
+
+func f() {
+	c := C{}
+	c.v = src()
+	sink(c.B.v) //~ report, gap no-issue: a promoted field and its full name
+}
+
+=== promoted-getter-after-full-name
+package m
+
+type B struct{ v string }
+
+func (b *B) Get() string { return b.v }
+
+type C struct{ B }
+
+func f() {
+	c := &C{}
+	c.B.v = src()
+	sink(c.Get()) //~ report, gap no-issue: a promoted field and its full name
+}
+
+=== pointer-to-variable
+package m
+
+func f() {
+	x := ""
+	p := &x
+	*p = src()
+	sink(x) //~ report
+}
+
+=== pointer-to-variable-cleans
+package m
+
+func f() {
+	x := src()
+	p := &x
+	*p = "y"
+	sink(x)
+}
+
+=== pointer-to-variable-after-branch
+package m
+
+func f() {
+	x := ""
+	p := &x
+	if c {
+		g()
+	}
+	*p = src()
+	sink(x) //~ report, gap not-planned: a second name for the same data
+}
+
+=== out-parameter
+package m
+
+func g(p *string) { *p = src() }
+
+func f() {
+	var x string
+	g(&x)
+	sink(x) //~ report
+}
+
+=== out-parameter-field
+package m
+
+type T struct{ v string }
+
+func g(p *T) { p.v = src() }
+
+func f() {
+	var x T
+	g(&x)
+	sink(x.v) //~ report
+}
+
+=== out-parameter-dereferenced-field
+package m
+
+type T struct{ v string }
+
+func g(p *T) { (*p).v = src() }
+
+func f() {
+	var x T
+	g(&x)
+	sink(x.v) //~ report, gap #22
+}
+
+=== value-parameter-is-a-copy
+package m
+
+type T struct{ v string }
+
+func g(p T) { p.v = src() }
+
+func f() {
+	var x T
+	g(x)
+	sink(x.v) //~ clean, gap no-issue: a struct passed by value
+}
+
+=== dereferenced-field-write
+package m
+
+type T struct{ v string }
+
+func f() {
+	p := &T{}
+	(*p).v = src()
+	sink(p.v) //~ report, gap #22
+}
+
+=== dereferenced-field-read
+package m
+
+type T struct{ v string }
+
+func f() {
+	p := &T{}
+	p.v = src()
+	sink((*p).v) //~ report
+}
+
+=== dereferenced-map-write
+package m
+
+func f() {
+	m := &map[string]string{}
+	(*m)["a"] = src()
+	sink((*m)["a"]) //~ report, gap #22
+}
+
+=== copy-into-slice
+package m
+
+func f() {
+	a := make([]byte, 9)
+	copy(a, src())
+	sink(a) //~ report, gap #22
+}
+
+=== copy-from-clean-is-clean
+package m
+
+func f() {
+	a := make([]byte, 3)
+	b := []byte(src())
+	copy(b, a)
+	sink(a)
+}
+
+=== copy-in-helper
+package m
+
+func p(b []byte) { copy(b, src()) }
+
+func f() {
+	b := make([]byte, 9)
+	p(b)
+	sink(b) //~ report, gap #22
+}
+
+=== map-clean-value-is-clean
+package m
+
+func f() {
+	m := map[string]string{}
+	m["a"] = "x"
+	_ = src()
+	sink(m["a"])
+}
+
+=== map-comma-ok
+package m
+
+func f() {
+	m := map[string]string{}
+	m["a"] = src()
+	v, ok := m["a"]
+	_ = ok
+	sink(v) //~ report
+}
+
+=== map-range
+package m
+
+func f() {
+	m := map[string]string{}
+	m["a"] = src()
+	for _, v := range m {
+		sink(v) //~ report
+	}
+}
+
+=== map-key-written
+package m
+
+func f() {
+	m := map[string]int{}
+	m[src()] = 1
+	for k := range m {
+		sink(k) //~ report, gap no-issue: a map key written by an assignment
+	}
+}
+
+=== append
+package m
+
+func f() {
+	a := []string{}
+	a = append(a, "x", src())
+	sink(a[1]) //~ report
+}
+
+=== append-clean-is-clean
+package m
+
+func f() {
+	a := []string{}
+	a = append(a, "x")
+	_ = src()
+	sink(a[0])
+}
+
+=== append-struct-other-field-is-clean
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	var a []T
+	a = append(a, T{v: src(), w: "x"})
+	for _, t := range a {
+		sink(t.w) //~ clean, gap no-issue: one tainted value taints the whole initializer
+	}
+}
+
+=== slice-element-field
+package m
+
+type T struct{ v string }
+
+func f() {
+	a := make([]T, 1)
+	a[0].v = src()
+	sink(a[0].v) //~ report
+}
+
+=== map-filled-by-function
+package m
+
+func p(m map[string]string) { m["a"] = src() }
+
+func f() {
+	m := map[string]string{}
+	p(m)
+	sink(m["a"]) //~ report
+}
+
+=== writer-type
+package m
+
+type W struct{ b []byte }
+
+func (w *W) Write(p []byte) (int, error) { w.b = append(w.b, p...); return len(p), nil }
+
+func f() {
+	w := &W{}
+	w.Write([]byte(src()))
+	sink(w.b) //~ report
+}

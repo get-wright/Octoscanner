@@ -23,7 +23,7 @@ use std::path::PathBuf;
 pub struct PythonIndexConfig {
     /// Explicit Python import roots (normalized forward-slash paths relative to scan root).
     pub explicit_roots: Vec<String>,
-    /// Maximum targets retained on a `PolymorphicMayTaint` call site (default `32`).
+    /// Maximum targets retained on a `PolymorphicMayTaint` call site.
     pub max_polymorphic_targets: u32,
 }
 
@@ -31,7 +31,7 @@ impl Default for PythonIndexConfig {
     fn default() -> Self {
         Self {
             explicit_roots: Vec::new(),
-            max_polymorphic_targets: 32,
+            max_polymorphic_targets: octo_core::limits::MAX_POLYMORPHIC_TARGETS,
         }
     }
 }
@@ -63,15 +63,6 @@ impl PathExistenceProbe for FsPathProbe {
     }
 }
 
-/// Input bundle for indexing an already-parsed and CFG-lowered file.
-pub struct IndexedFileInput<'a> {
-    pub file_id: FileId,
-    pub rel_path: &'a str,
-    pub language: LanguageId,
-    pub ast: &'a NormalizedAst,
-    pub cfgs: &'a FileCfgs,
-}
-
 /// Parsed Python import statement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PyImport {
@@ -79,7 +70,6 @@ pub enum PyImport {
     Module {
         module: String,
         alias: Option<String>,
-        span: ByteSpan,
     },
     /// `from <dots><module> import <name> as <alias>` or wildcard (`name == "*"`).
     From {
@@ -87,7 +77,6 @@ pub enum PyImport {
         module: Option<String>,
         name: String,
         alias: Option<String>,
-        span: ByteSpan,
     },
 }
 
@@ -274,8 +263,6 @@ pub struct PyFuncSummary {
     pub local_imports: Vec<PyImport>,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
     pub nested_funcs: BTreeMap<String, CallableId>,
-    /// Parameter index -> annotated class name (dotted or simple) if statically simple.
-    pub param_type_hints: Vec<(usize, String)>,
     /// Simple local class-constructor bindings and variable copies inside this CFG.
     pub local_bindings: Vec<LocalBindingFact>,
     /// Call instructions present in this callable's CFG.
@@ -323,20 +310,6 @@ pub fn normalize_rel_path(path: &str) -> String {
         s.pop();
     }
     if s == "." { String::new() } else { s }
-}
-
-/// Builds a [`ProgramModel`] directly from full file inputs (convenience wrapper).
-pub fn build_program_model(
-    files: &[IndexedFileInput<'_>],
-    config: &PythonIndexConfig,
-    probe: &mut dyn PathExistenceProbe,
-) -> ProgramModel {
-    let summaries: Vec<FileIndexSummary> = files
-        .iter()
-        .filter(|f| f.language == LanguageId::Python)
-        .map(|f| extract_file_index_summary(f.file_id, f.rel_path, f.ast, f.cfgs))
-        .collect();
-    build_program_model_from_summaries(&summaries, config, probe)
 }
 
 /// Extracts a lightweight [`FileIndexSummary`] from one parsed Python file and its lowered CFGs.
@@ -389,7 +362,6 @@ pub fn extract_file_index_summary(
             origin: mod_cfg.origin,
             local_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
-            param_type_hints: Vec::new(),
             local_bindings,
             calls,
         });
@@ -429,7 +401,6 @@ pub fn extract_file_index_summary(
                 origin: cfg.origin,
                 local_imports: Vec::new(),
                 nested_funcs: BTreeMap::new(),
-                param_type_hints: Vec::new(),
                 local_bindings,
                 calls,
             });
@@ -692,7 +663,6 @@ impl<'a> SummaryExtractor<'a> {
             origin: self.ast.origin_span(fn_id),
             local_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
-            param_type_hints,
             local_bindings,
             calls,
         });
@@ -979,16 +949,11 @@ pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImpo
         let rest = text.strip_prefix(keyword);
         rest.is_some_and(|rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
     };
-    let span = node.span;
     let children = ast.child_ids(id);
     if starts_with("import") {
         let entries = children.iter().map(|&entry| import_entry(ast, entry));
         return entries
-            .map(|(module, alias)| PyImport::Module {
-                module,
-                alias,
-                span,
-            })
+            .map(|(module, alias)| PyImport::Module { module, alias })
             .collect();
     }
     let Some((&module, entries)) = children.split_first().filter(|_| starts_with("from")) else {
@@ -1009,7 +974,6 @@ pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImpo
             module: (!name.is_empty()).then(|| name.to_string()),
             name: entry,
             alias,
-            span,
         })
         .collect()
 }
@@ -1291,7 +1255,6 @@ fn resolve_file_calls_with_resolver(
                     caller: caller_fid,
                     resolution,
                     receiver_binds_self,
-                    origin: call.origin,
                 },
             ));
         }
@@ -1528,7 +1491,6 @@ fn build_program_model_with_state_inner(
                 callable: f.callable,
                 name: f.name.clone(),
                 qualified_name,
-                class_name: f.class_name.clone(),
                 param_count: f.param_count,
                 param_names: f.param_names.clone(),
                 is_method: f.is_method,
@@ -2691,38 +2653,29 @@ mod tests {
     use super::*;
     use octo_core::LanguageId;
 
-    fn parse_import_statement(text: &str, at: ByteSpan) -> Vec<PyImport> {
+    fn parse_import_statement(text: &str) -> Vec<PyImport> {
         let ast = crate::parse_and_lower_file(FileId(0), LanguageId::Python, text.into()).ast;
-        let mut imports = import_statement(&ast, ast.child_ids(ast.root)[0]);
-        for import in &mut imports {
-            let (PyImport::Module { span, .. } | PyImport::From { span, .. }) = import;
-            *span = at;
-        }
-        imports
+        import_statement(&ast, ast.child_ids(ast.root)[0])
     }
 
     #[test]
     fn parse_import_variants() {
-        let sp = ByteSpan::new(0, 10);
         assert_eq!(
-            parse_import_statement("import a.b as c, d.e", sp),
+            parse_import_statement("import a.b as c, d.e"),
             vec![
                 PyImport::Module {
                     module: "a.b".into(),
                     alias: Some("c".into()),
-                    span: sp
                 },
                 PyImport::Module {
                     module: "d.e".into(),
                     alias: None,
-                    span: sp
                 },
             ]
         );
         assert_eq!(
             parse_import_statement(
-                "from ..pkg.mod import (\n    run as r, # comment\n    other\n)",
-                sp
+                "from ..pkg.mod import (\n    run as r, # comment\n    other\n)"
             ),
             vec![
                 PyImport::From {
@@ -2730,25 +2683,22 @@ mod tests {
                     module: Some("pkg.mod".into()),
                     name: "run".into(),
                     alias: Some("r".into()),
-                    span: sp
                 },
                 PyImport::From {
                     level: 2,
                     module: Some("pkg.mod".into()),
                     name: "other".into(),
                     alias: None,
-                    span: sp
                 },
             ]
         );
         assert_eq!(
-            parse_import_statement("from lib import *", sp),
+            parse_import_statement("from lib import *"),
             vec![PyImport::From {
                 level: 0,
                 module: Some("lib".into()),
                 name: "*".into(),
                 alias: None,
-                span: sp
             }]
         );
     }

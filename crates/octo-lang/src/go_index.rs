@@ -17,8 +17,8 @@ use crate::go_names::package_name;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
-    IlNodeId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst, OriginSpan,
-    PathExistenceProbe, ProgramModel, RvalKind,
+    IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan, PathExistenceProbe,
+    ProgramModel, RvalKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -32,7 +32,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct GoTargetConfig {
     pub goos: String,
     pub goarch: String,
-    pub cgo: bool,
     pub include_tests: bool,
 }
 
@@ -80,7 +79,6 @@ impl GoTargetConfig {
         Self {
             goos: goos.to_string(),
             goarch: goarch.to_string(),
-            cgo: false,
             include_tests: false,
         }
     }
@@ -89,7 +87,6 @@ impl GoTargetConfig {
         Self {
             goos: goos.into(),
             goarch: goarch.into(),
-            cgo: false,
             include_tests: false,
         }
     }
@@ -98,7 +95,6 @@ impl GoTargetConfig {
 /// Configuration for the Go [`GoIndexAdapter`].
 #[derive(Clone, Debug)]
 pub struct GoIndexConfig {
-    pub target: GoTargetConfig,
     pub metadata: GoWorkspaceMetadata,
     pub max_polymorphic_targets: u32,
 }
@@ -106,9 +102,8 @@ pub struct GoIndexConfig {
 impl Default for GoIndexConfig {
     fn default() -> Self {
         Self {
-            target: GoTargetConfig::host_default(),
             metadata: GoWorkspaceMetadata::default(),
-            max_polymorphic_targets: 32,
+            max_polymorphic_targets: octo_core::limits::MAX_POLYMORPHIC_TARGETS,
         }
     }
 }
@@ -365,7 +360,7 @@ fn eval_build_tag(tag: &str, target: &GoTargetConfig) -> bool {
         return is_unix_goos(&target.goos);
     }
     if tag == "cgo" {
-        return target.cgo;
+        return false;
     }
     if tag == "gc" {
         return true;
@@ -846,23 +841,6 @@ pub(crate) fn strip_major_version_suffix(module_path: &str) -> Option<&str> {
 // Lightweight per-file summary & zero-offset export summary (ADR 0005)
 // =============================================================================
 
-/// Zero-offset semantic Go export summary for ADR 0005 Early Cutoff #1.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GoFileExportSummary {
-    pub rel_path: String,
-    pub package_name: String,
-    /// `(alias_kind, alias_or_empty, import_path)` — zero byte offsets.
-    pub imports: Vec<(u8, String, String)>,
-    /// Package-level function signatures: `(param_count, param_names, return_type)`.
-    pub funcs: BTreeMap<String, (usize, Vec<String>, Option<GoTypeRef>)>,
-    /// Package-level type declarations (structs, interfaces, other).
-    pub types: BTreeMap<String, GoTypeKindSummary>,
-    /// Method signatures keyed by `(receiver_type, method_name)`: `(param_count, is_pointer_receiver, return_type)`.
-    pub methods: BTreeMap<(String, String), (usize, bool, Option<GoTypeRef>)>,
-    /// Top-level package variables and their declared/inferred named types.
-    pub globals: BTreeMap<String, Option<GoTypeRef>>,
-}
-
 /// Parsed reference to a Go type name (unqualified or `qualifier.Name`).
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct GoTypeRef {
@@ -895,7 +873,6 @@ pub enum GoImportAlias {
 pub struct GoTypeSummary {
     pub name: String,
     pub kind: GoTypeKindSummary,
-    pub origin: OriginSpan,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -992,56 +969,7 @@ pub struct GoFileIndexSummary {
     pub incomplete: Vec<IncompleteSiteKey>,
 }
 
-impl GoFileIndexSummary {
-    /// Extracts the zero-offset [`GoFileExportSummary`] for ADR 0005 Early Cutoff #1.
-    pub fn export_summary(&self) -> GoFileExportSummary {
-        let imports = self
-            .imports
-            .iter()
-            .map(|imp| match &imp.alias {
-                GoImportAlias::Default => (0, String::new(), imp.path.clone()),
-                GoImportAlias::Named(a) => (1, a.clone(), imp.path.clone()),
-                GoImportAlias::Dot => (2, ".".to_string(), imp.path.clone()),
-                GoImportAlias::Blank => (3, "_".to_string(), imp.path.clone()),
-            })
-            .collect();
-        let mut funcs = BTreeMap::new();
-        let mut methods = BTreeMap::new();
-        for f in &self.funcs {
-            if let Some(name) = &f.name {
-                if let Some((_, recv_ty)) = &f.receiver {
-                    methods.insert(
-                        (recv_ty.clone(), name.clone()),
-                        (f.param_count, f.is_pointer_receiver, f.return_type.clone()),
-                    );
-                } else if !f.is_module {
-                    funcs.insert(
-                        name.clone(),
-                        (f.param_count, f.param_names.clone(), f.return_type.clone()),
-                    );
-                }
-            }
-        }
-        let types = self
-            .types
-            .iter()
-            .map(|t| (t.name.clone(), t.kind.clone()))
-            .collect();
-        let mut globals = BTreeMap::new();
-        for (gname, gty) in &self.globals {
-            globals.entry(gname.clone()).or_insert_with(|| gty.clone());
-        }
-        GoFileExportSummary {
-            rel_path: self.rel_path.clone(),
-            package_name: self.package_name.clone(),
-            imports,
-            funcs,
-            types,
-            methods,
-            globals,
-        }
-    }
-}
+impl GoFileIndexSummary {}
 
 /// Extracts a lightweight [`GoFileIndexSummary`] from a parsed Go file and its lowered CFGs.
 pub fn extract_go_file_summary(
@@ -1273,11 +1201,7 @@ fn extract_type_decl(ast: &NormalizedAst, decl_id: AstNodeId, out: &mut Vec<GoTy
         } else {
             GoTypeKindSummary::Other
         };
-        out.push(GoTypeSummary {
-            name,
-            kind,
-            origin: ast.origin_span(spec_id),
-        });
+        out.push(GoTypeSummary { name, kind });
     }
 }
 
@@ -2086,7 +2010,6 @@ pub fn build_go_program_model_from_summaries(
                 callable: f.callable,
                 name: f.name.clone(),
                 qualified_name,
-                class_name,
                 param_count: f.param_count + usize::from(is_method),
                 param_names: f.param_names.clone(),
                 is_method,
@@ -2274,7 +2197,6 @@ pub fn build_go_program_model_from_summaries(
                         caller: *caller_fid,
                         resolution: CallResolution::Resolved(Vec::new()),
                         receiver_binds_self: false,
-                        origin: call.origin,
                     },
                 );
                 continue;
@@ -2294,7 +2216,6 @@ pub fn build_go_program_model_from_summaries(
                             IncompleteCode::DynamicDispatchOrReflection,
                         ),
                         receiver_binds_self: false,
-                        origin: call.origin,
                     },
                 );
                 continue;
@@ -2339,7 +2260,6 @@ pub fn build_go_program_model_from_summaries(
                     caller: *caller_fid,
                     resolution: final_resolution,
                     receiver_binds_self,
-                    origin: call.origin,
                 },
             );
         }
@@ -3233,18 +3153,4 @@ fn merge_var_type(vars: &mut BTreeMap<String, VarType>, name: &str, next: VarTyp
             vars.insert(name.to_string(), other);
         }
     }
-}
-
-/// Convenience wrapper building a Go [`ProgramModel`] directly from full file inputs.
-pub fn build_go_program_model(
-    files: &[crate::python_index::IndexedFileInput<'_>],
-    config: &GoIndexConfig,
-    probe: &mut dyn PathExistenceProbe,
-) -> ProgramModel {
-    let summaries: Vec<GoFileIndexSummary> = files
-        .iter()
-        .filter(|f| f.language == LanguageId::Go)
-        .map(|f| extract_go_file_summary(f.file_id, f.rel_path, f.ast, f.cfgs, &config.target))
-        .collect();
-    build_go_program_model_from_summaries(&summaries, config, probe)
 }

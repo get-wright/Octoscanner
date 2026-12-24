@@ -6,6 +6,7 @@ pub mod ast;
 pub mod completeness;
 pub mod ids;
 pub mod ir;
+pub mod limits;
 pub mod names;
 pub mod pattern;
 pub mod program;
@@ -34,8 +35,7 @@ pub use names::{
     NameUse,
 };
 pub use pattern::{
-    ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,
-    PatternParseError,
+    ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,
 };
 pub use program::{
     CallGraph, CallResolution, CallSiteKey, CallSiteMeta, FuncMeta, PathExistenceProbe,
@@ -51,7 +51,4 @@ pub use report::{
 pub use rule::{
     ExactnessDefaults, RuleConfigError, RuleConfigErrorCode, RuleMode, Severity, TaintClauseKind,
 };
-pub use span::{
-    ByteSpan, ExpansionEntry, ExpansionTable, LineIndex, OriginSpan, SpanMap, SpanMapEntry,
-    YamlLocation,
-};
+pub use span::{ByteSpan, LineIndex, OriginSpan, SpanMap, SpanMapEntry, YamlLocation};
