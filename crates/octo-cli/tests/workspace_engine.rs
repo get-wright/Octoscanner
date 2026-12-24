@@ -2479,6 +2479,155 @@ fn a_renamed_captured_variable_is_shown_to_callers_in_other_files() {
     );
 }
 
+/// The same with braces. These languages are solved again as a whole after an edit.
+#[test]
+fn a_recursion_in_go_c_and_cpp_matches_cold_scan_across_edits() {
+    let c_helper = "void show(char *a) {\n\tsink(a);\n}\nvoid run(char *a) {\n\tshow(a);\n}\n";
+    let c_main = "void run(char *a);\nvoid odd(char *p);\nvoid even(char *p) {\n\todd(p);\n}\n\
+                  void odd(char *p) {\n\teven(p);\n\trun(p);\n}\n\
+                  void start(void) {\n\teven(src());\n}\n";
+    let go_helper =
+        "package p\nfunc show(a string) {\n\tsink(a)\n}\nfunc run(a string) {\n\tshow(a)\n}\n";
+    let go_main = "package p\nfunc even(p string) {\n\todd(p)\n}\n\
+                   func odd(p string) {\n\teven(p)\n\trun(p)\n}\n\
+                   func start() {\n\teven(src())\n}\n";
+    for (language, helper, main, code, user) in [
+        ("go", "helper.go", "main.go", go_helper, go_main),
+        ("c", "helper.c", "main.c", c_helper, c_main),
+        ("cpp", "helper.cc", "main.cc", c_helper, c_main),
+    ] {
+        assert_edits_match_cold(
+            language,
+            helper,
+            (main, user),
+            &[
+                ("first", code, 1),
+                (
+                    "moved",
+                    &format!("{code}\n").replace("\tsink", "\n\tsink"),
+                    1,
+                ),
+                (
+                    "a statement",
+                    &code.replace("\tsink", "\tsink(1);\n\tsink"),
+                    1,
+                ),
+                ("no sink", &code.replace("sink(a)", "other(a)"), 0),
+            ],
+        );
+    }
+}
+
+/// A Python project of functions that call each other across files, most of them in one direction.
+struct RandomProject {
+    seed: u64,
+    /// Of every function `f0`, `f1` and so on: its parameter and the lines of its body, in which
+    /// `$` is the parameter.
+    functions: Vec<(&'static str, Vec<String>)>,
+}
+
+impl RandomProject {
+    const FILES: usize = 3;
+    const FUNCTIONS: usize = 9;
+
+    fn new(seed: u64) -> Self {
+        let functions = vec![("p", Vec::new()); Self::FUNCTIONS];
+        let mut project = Self { seed, functions };
+        for f in 0..Self::FUNCTIONS {
+            for _ in 0..2 {
+                let from = if project.below(6) == 0 { 0 } else { f + 1 };
+                let to = from + project.below(Self::FUNCTIONS);
+                let call = format!("m{}.f{to}($)", to % Self::FILES);
+                let line = match project.below(3) {
+                    _ if to >= Self::FUNCTIONS => {
+                        "def inner():\n        sink($)\n    inner()".into()
+                    }
+                    0 => format!("$ = {call}"),
+                    _ => call,
+                };
+                project.functions[f].1.push(line);
+            }
+        }
+        project
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        self.seed = self
+            .seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (self.seed >> 33) as usize % limit
+    }
+
+    /// Changes one function without changing what it does.
+    fn edit(&mut self) {
+        let f = self.below(Self::FUNCTIONS);
+        let line = self.below(3);
+        match self.below(3) {
+            0 => self.functions[f].0 = ["p", "q", "value"][self.below(3)],
+            1 => self.functions[f].1.insert(line, "# note".to_string()),
+            _ => self.functions[f].1.insert(line, "x = 1".to_string()),
+        }
+    }
+
+    fn file(&self, file: usize) -> String {
+        let mut code: String = (0..Self::FILES).map(|m| format!("import m{m}\n")).collect();
+        for (f, (param, body)) in self.functions.iter().enumerate() {
+            if f % Self::FILES == file {
+                code += &format!("def f{f}({param}):\n");
+                for line in body {
+                    code += &format!("    {}\n", line.replace('$', param));
+                }
+                code += &format!("    return {param}\n");
+            }
+        }
+        code + &format!("def start():\n    m{file}.f{file}(src())\n")
+    }
+}
+
+#[test]
+fn random_edits_that_change_no_flow_match_cold_scan() {
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: SRC_SINK_RULES,
+    }];
+    let mut findings = 0;
+    for seed in 0..8 {
+        let mut project = RandomProject::new(seed);
+        let names: Vec<String> = (0..RandomProject::FILES)
+            .map(|m| format!("m{m}.py"))
+            .collect();
+        let mut adapter = InMemoryWatchAdapter::from_files(
+            names
+                .iter()
+                .enumerate()
+                .map(|(m, name)| (name.as_str(), project.file(m))),
+        );
+        let mut engine =
+            WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+        for step in 0..6 {
+            project.edit();
+            for (m, name) in names.iter().enumerate() {
+                let code = project.file(m);
+                if *adapter.files()[name] != *code {
+                    adapter.write(name.as_str(), code);
+                }
+            }
+            let result = engine.poll_and_apply(&mut adapter);
+            assert_matches_cold(
+                &format!("seed {seed}, edit {step}"),
+                &result.report,
+                result.exit_code,
+                &adapter,
+                SRC_SINK_RULES,
+                &[],
+            );
+            findings += result.report.findings.len();
+        }
+    }
+    assert!(findings > 100, "only {findings} findings");
+}
+
 /// A function that passes very many fields of its parameter to one sink gets a shortened summary.
 /// The finding stays, and watch says so as a cold scan does, also when only a caller was edited.
 #[test]
