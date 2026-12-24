@@ -1,9 +1,10 @@
 //! End-to-end integration tests for `octoscanner watch` and the OSI-permissive file watchers
 //! (Ticket 08 / Issue #9).
 
-use octo_cli::engine::{
-    CacheConfig, EngineConfig, FileWatchAdapter, InMemoryWatchAdapter, WatchEvent, WorkspaceEngine,
-};
+mod memory_workspace;
+
+use memory_workspace::InMemoryWatchAdapter;
+use octo_cli::engine::{CacheConfig, EngineConfig, WatchEvent, WorkspaceEngine};
 use octo_cli::watcher::{OsWatchAdapter, PollingWatcher, RawFileWatcher, RawWatchEvent};
 use octo_match::RuleSource;
 use serde_json::Value;
@@ -781,7 +782,7 @@ fn watch_go_work_compile_flags_recovery_and_metadata_rename_away() {
 }
 
 #[test]
-fn os_watch_adapter_maps_relative_paths_and_drains_events() {
+fn os_watch_adapter_reports_a_changed_file() {
     let dir = TempDir::new("os_adapter");
     let a = dir.write("sub/a.py", "foo()\n");
     let poller = PollingWatcher::new(&[dir.path().to_path_buf()], Duration::from_millis(15));
@@ -789,17 +790,14 @@ fn os_watch_adapter_maps_relative_paths_and_drains_events() {
     let mut adapter = OsWatchAdapter::new(
         Box::new(poller),
         vec![dir.path().to_path_buf()],
-        dir.path().to_path_buf(),
         Duration::from_millis(15),
-        Duration::from_millis(200),
         cancel,
     );
-    assert_eq!(adapter.backend_name(), "poll");
     fs::write(&a, "bar()\n").unwrap();
-    let evs = adapter.drain_events();
+    let evs = adapter.wait_raw(Duration::from_millis(200));
     assert!(
         evs.iter()
-            .any(|e| matches!(e, WatchEvent::Modified(p) if p == "sub/a.py")),
+            .any(|e| matches!(e, RawWatchEvent::Modified(p) if p.ends_with("sub/a.py"))),
         "expected Modified(sub/a.py), got {evs:?}"
     );
 }

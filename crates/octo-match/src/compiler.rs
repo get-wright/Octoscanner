@@ -6,9 +6,9 @@ use crate::semantics::{
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
-    ExactnessDefaults, HoleKind, IndirectArgConstraint, IndirectSinkHint, LanguageId,
-    ParsedPattern, PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode,
-    RuleId, RuleMode, Severity, TaintClauseKind,
+    ExactnessDefaults, HoleKind, IndirectArgConstraint, LanguageId, ParsedPattern, PatternHoleKind,
+    PatternLanguageHost, RuleConfigError, RuleConfigErrorCode, RuleId, RuleMode, Severity,
+    TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
@@ -88,33 +88,6 @@ impl CompiledRuleSet {
     /// Returns the sorted, deduplicated set of languages active in this rule set.
     pub fn active_languages(&self) -> &[LanguageId] {
         &self.active_languages
-    }
-
-    /// Extracts direct-call sink hints for `language` so local function-pointer bindings
-    /// (e.g., C `void (*fn)(char *) = system; fn(user);`) can match direct-call taint sinks.
-    pub fn indirect_sink_hints(&self, language: LanguageId) -> Vec<IndirectSinkHint> {
-        let mut hints = Vec::new();
-        for (meta, plan) in self.meta.iter().zip(self.plan.rules.iter()) {
-            if !meta.languages.contains(&language) {
-                continue;
-            }
-            if let crate::compiled_plan::CompiledRulePlan::Taint { indirect_hints, .. } = plan {
-                for ih in indirect_hints {
-                    if ih.language == language {
-                        hints.push(IndirectSinkHint {
-                            rule_id: meta.id,
-                            call: ih.call.clone(),
-                            focus_arg_index: ih.focus_arg_index,
-                            exact: ih.exact,
-                            excluded_calls: ih.excluded_calls.clone(),
-                            requires_inside: !ih.inside_groups.is_empty(),
-                            inside_spans: Vec::new(),
-                        });
-                    }
-                }
-            }
-        }
-        hints
     }
 
     /// Returns a subset rule set containing only the rules matching `rule_ids`, preserving
@@ -207,13 +180,11 @@ impl CompiledRuleSet {
 pub(crate) struct RawIndirectSinkHint<'a> {
     pub(crate) call: DirectCallPatternSpec,
     pub(crate) focus_arg_index: Option<usize>,
-    pub(crate) exact: bool,
     pub(crate) excluded_calls: Vec<DirectCallPatternSpec>,
     pub(crate) insides: &'a [Vec<ParsedPattern>],
 }
 
 pub(crate) fn collect_raw_indirect_sink_hints<'a>(
-    exact: bool,
     formula: &'a CompiledFormula,
     language: LanguageId,
     out: &mut Vec<RawIndirectSinkHint<'a>>,
@@ -226,7 +197,6 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
                 out.push(RawIndirectSinkHint {
                     call,
                     focus_arg_index,
-                    exact,
                     excluded_calls: Vec::new(),
                     insides: &[],
                 });
@@ -234,7 +204,7 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
         }
         CompiledFormula::Either { alternatives } => {
             for alt in alternatives {
-                collect_raw_indirect_sink_hints(exact, alt, language, out);
+                collect_raw_indirect_sink_hints(alt, language, out);
             }
         }
         CompiledFormula::Conjunction {
@@ -267,7 +237,6 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
                         out.push(RawIndirectSinkHint {
                             call,
                             focus_arg_index,
-                            exact,
                             excluded_calls,
                             insides: insides.as_slice(),
                         });
@@ -275,7 +244,7 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
                 }
                 other => {
                     let start = out.len();
-                    collect_raw_indirect_sink_hints(exact, other, language, out);
+                    collect_raw_indirect_sink_hints(other, language, out);
                     for hint in &mut out[start..] {
                         hint.excluded_calls.extend(excluded_calls.iter().cloned());
                         if !insides.is_empty() && hint.insides.is_empty() {
@@ -774,17 +743,7 @@ fn compile_single_rule(
                     };
                     match LanguageId::from_tag(tag) {
                         Some(lang) => {
-                            if !host.supports_language(lang) {
-                                errors.push(RuleConfigError::new(
-                                    RuleConfigErrorCode::UnsupportedOperator,
-                                    rule_id_opt.clone(),
-                                    index.location_from_span(item.span),
-                                    Some(tag.to_string()),
-                                    format!(
-                                        "language `{tag}` is not yet supported by this scanner build"
-                                    ),
-                                ));
-                            } else if !languages.contains(&lang) {
+                            if !languages.contains(&lang) {
                                 languages.push(lang);
                             }
                         }

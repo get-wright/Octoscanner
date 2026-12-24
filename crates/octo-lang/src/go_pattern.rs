@@ -11,8 +11,7 @@ use crate::pattern_rewrite::{
     next_non_ws_byte, parse_metavar,
 };
 use octo_core::{
-    ByteSpan, LanguageId, ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind,
-    PatternParseError,
+    ByteSpan, LanguageId, ParsedPattern, PatternHole, PatternHoleKind, PatternParseError,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -93,7 +92,6 @@ pub fn parse_go_pattern(source: &str) -> Result<ParsedPattern, PatternParseError
         ));
     }
 
-    let fragment = classify_fragment(container, wrapper);
     let ast = lower_go_pattern_subtree(
         Arc::from(rewritten_out.rewritten.as_str()),
         container,
@@ -117,8 +115,6 @@ pub fn parse_go_pattern(source: &str) -> Result<ParsedPattern, PatternParseError
 
     Ok(ParsedPattern {
         language: LanguageId::Go,
-        fragment,
-        source: source.to_string(),
         ast,
         holes: rewritten_out.holes,
         bound_metavars: bound_set.into_iter().collect(),
@@ -277,39 +273,6 @@ fn unwrap_block_statement_list(container: Node<'_>) -> Node<'_> {
         }
     }
     container
-}
-
-fn classify_fragment(container: Node<'_>, wrapper: WrapperKind) -> PatternFragmentKind {
-    let inner = unwrap_block_statement_list(container);
-    let mut count = 0usize;
-    let mut first_kind = None;
-    let mut skipped_pkg = wrapper != WrapperKind::Package;
-    let mut cursor = inner.walk();
-    if cursor.goto_first_child() {
-        loop {
-            let child = cursor.node();
-            if child.is_named() && child.kind() != "comment" && child.kind() != "empty_statement" {
-                if !skipped_pkg && child.kind() == "package_clause" {
-                    skipped_pkg = true;
-                } else {
-                    count += 1;
-                    if first_kind.is_none() {
-                        first_kind = Some(child.kind());
-                    }
-                }
-            }
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-    if count == 1 && first_kind == Some("expression_statement") {
-        PatternFragmentKind::Expression
-    } else if count == 1 {
-        PatternFragmentKind::Statement
-    } else {
-        PatternFragmentKind::Module
-    }
 }
 
 fn prev_non_ws_byte(bytes: &[u8], mut pos: usize) -> Option<u8> {
@@ -508,7 +471,6 @@ fn rewrite_go_pattern(
             holes.push(PatternHole {
                 id,
                 kind: PatternHoleKind::Metavariable { name },
-                original_span: ByteSpan::new(start as u32, end as u32),
                 rewritten_span: ByteSpan::new(rs, re),
             });
             i = end;
@@ -582,7 +544,6 @@ fn rewrite_go_pattern(
             holes.push(PatternHole {
                 id,
                 kind,
-                original_span: ByteSpan::new(i as u32, (i + 3) as u32),
                 rewritten_span: ByteSpan::new(rs, re),
             });
             i += 3;

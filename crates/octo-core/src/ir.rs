@@ -13,10 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Resolved lexical symbol metadata stored inside [`FileSymbols`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SymbolInfo {
-    pub id: SymbolId,
     pub name: String,
     pub scope: ScopeId,
-    pub is_param: bool,
     pub is_global: bool,
     pub def_span: ByteSpan,
 }
@@ -24,7 +22,6 @@ pub struct SymbolInfo {
 /// Lexical scope metadata inside [`FileSymbols`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScopeInfo {
-    pub id: ScopeId,
     pub parent: Option<ScopeId>,
     pub is_module: bool,
     pub callable: Option<CallableId>,
@@ -34,7 +31,6 @@ pub struct ScopeInfo {
 /// (ADR 0004 — avoids cloning `NormalizedAst` into a separate `NamedAst` tree).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileSymbols {
-    pub file: FileId,
     pub scopes: Vec<ScopeInfo>,
     pub symbols: Vec<SymbolInfo>,
     pub node_symbols: FxHashMap<AstNodeId, SymbolId>,
@@ -247,7 +243,6 @@ pub struct FunctionCfg {
     pub exit: BasicBlockId,
     pub blocks: Vec<BasicBlock>,
     pub edges: Vec<(BasicBlockId, BasicBlockId, EdgeKind)>,
-    pub temp_count: u32,
     /// Number of `u64` words per basic block in the flattened [`Self::live_out`] bitset.
     pub live_out_words: usize,
     /// Flattened backward temporary liveness bitsets (`blocks.len() * live_out_words` entries).
@@ -361,7 +356,6 @@ fn remap_rval_files(rv: &mut Rval, map_file: &impl Fn(FileId) -> FileId) {
 /// Output of lowering one file's module top-level and function bodies into CFGs.
 #[derive(Clone, Debug, Default)]
 pub struct FileCfgs {
-    pub file: FileId,
     pub symbols: FileSymbols,
     pub cfgs: Vec<FunctionCfg>,
     pub incomplete: Vec<IncompleteSiteKey>,
@@ -613,7 +607,6 @@ pub struct IndirectSinkHint {
     pub rule_id: RuleId,
     pub call: DirectCallPatternSpec,
     pub focus_arg_index: Option<usize>,
-    pub exact: bool,
     pub excluded_calls: Vec<DirectCallPatternSpec>,
     /// When `true`, `inside_spans` must contain the call site (derived from `pattern-inside` clauses).
     pub requires_inside: bool,

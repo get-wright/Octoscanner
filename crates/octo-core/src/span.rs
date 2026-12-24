@@ -1,11 +1,8 @@
 use crate::ids::{ExpansionId, FileId};
-use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Canonical half-open UTF-8 byte range `[start, end)`.
-#[derive(
-    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
-)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct ByteSpan {
     pub start: u32,
     pub end: u32,
@@ -29,9 +26,7 @@ impl ByteSpan {
 }
 
 /// Source provenance span carrying file identity and optional macro-expansion link.
-#[derive(
-    Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize,
-)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct OriginSpan {
     pub file: FileId,
     pub range: ByteSpan,
@@ -46,52 +41,6 @@ impl OriginSpan {
             range,
             expansion: None,
         }
-    }
-}
-
-/// Provenance entry recording a macro expansion's call site and definition site (ADR 0004).
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub struct ExpansionEntry {
-    pub call_site: OriginSpan,
-    pub def_site: OriginSpan,
-    pub macro_name: String,
-}
-
-/// Table of macro expansions indexed by [`ExpansionId`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ExpansionTable {
-    entries: Vec<ExpansionEntry>,
-}
-
-impl ExpansionTable {
-    /// Creates an empty expansion table.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Inserts an expansion record and returns its [`ExpansionId`].
-    pub fn push(&mut self, entry: ExpansionEntry) -> ExpansionId {
-        let id = ExpansionId(self.entries.len() as u32);
-        self.entries.push(entry);
-        id
-    }
-
-    /// Returns the expansion entry for `id`.
-    #[inline]
-    pub fn get(&self, id: ExpansionId) -> Option<&ExpansionEntry> {
-        self.entries.get(id.0 as usize)
-    }
-
-    /// Returns the number of recorded expansions.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns whether no expansions have been recorded.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -122,12 +71,6 @@ impl SpanMap {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    /// Returns the underlying sorted entries.
-    #[inline]
-    pub fn entries(&self) -> &[SpanMapEntry] {
-        &self.entries
     }
 
     /// Maps an expanded UTF-8 [`ByteSpan`] back to its original [`OriginSpan`].
@@ -289,19 +232,6 @@ impl LineIndex {
         };
         ((line_idx + 1) as u32, col as u32)
     }
-
-    /// Returns the 0-based source line text (without trailing newline) for a 1-based line number.
-    pub fn line_text<'a>(&self, text: &'a str, line_1based: u32) -> Option<&'a str> {
-        let idx = line_1based.checked_sub(1)? as usize;
-        let start = *self.line_starts.get(idx)? as usize;
-        let end = self
-            .line_starts
-            .get(idx + 1)
-            .map_or(text.len(), |&s| s as usize);
-        let slice = text.get(start..end)?;
-        let no_nl = slice.strip_suffix('\n').unwrap_or(slice);
-        Some(no_nl.strip_suffix('\r').unwrap_or(no_nl))
-    }
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -313,7 +243,7 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 }
 
 /// Actionable location inside a YAML rule file (1-based line and column).
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct YamlLocation {
     pub file: String,
     pub line: usize,

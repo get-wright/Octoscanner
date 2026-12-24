@@ -1,8 +1,8 @@
 //! Single-pass `tree-sitter-c` (0.24.2) and `tree-sitter-cpp` (0.23.4) CST lowering into `NormalizedAst` (ADR 0004).
 //!
 //! Handles both the original unpreprocessed view (for `mode: search` rules) and the
-//! bounded preprocessed view reusing `c_preproc::preprocess_c` with `SpanMap` +
-//! `ExpansionTable` provenance (for `mode: taint` specs and `FunctionCfg` lowering).
+//! bounded preprocessed view reusing `c_preproc::preprocess_c` with `SpanMap`
+//! provenance (for `mode: taint` specs and `FunctionCfg` lowering).
 //!
 //! Models C++ namespaces, classes/structs, inheritance, templates, `try`/`catch`/`throw`,
 //! `new`/`delete`, range-for, `using` declarations, `AmbiguousDeclOrCtor` nodes
@@ -16,9 +16,9 @@ use crate::ParseLimits;
 use crate::c_preproc::{PreprocConfig, preprocess_c, scan_cpp_raw_string_end};
 use crate::parser_pool::with_parser;
 use octo_core::{
-    AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind,
-    ExpansionTable, FileId, HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId,
-    LiteralKind, LoopKind, NormalizedAst, PatternHole, SpanMap,
+    AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
+    HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind, LoopKind,
+    NormalizedAst, PatternHole, SpanMap,
 };
 use rustc_hash::FxHashMap;
 use std::ops::ControlFlow;
@@ -35,11 +35,11 @@ pub(crate) fn parse_and_lower_original(
     text: Arc<str>,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
-    parse_and_lower_buffer(language, file_id, text, None, None, limits)
+    parse_and_lower_buffer(language, file_id, text, None, limits)
 }
 
 /// Runs bounded C/C++ preprocessing and lowers the expanded buffer into a `NormalizedAst`
-/// with binary-searchable `SpanMap` and `ExpansionTable` provenance (`AnalysisView`).
+/// with binary-searchable `SpanMap` provenance (`AnalysisView`).
 ///
 /// Any header that the file includes is expanded inside this buffer and parsed in the language of
 /// the file. The `tree_sitter::Tree` is dropped immediately before returning.
@@ -63,14 +63,8 @@ pub(crate) fn preprocess_and_lower(
         }
     }
     let pp = preprocess_c(file_id, file_path, text, &pp_cfg);
-    let mut lowered = parse_and_lower_buffer(
-        language,
-        file_id,
-        pp.expanded,
-        Some(pp.span_map),
-        Some(pp.expansions),
-        limits,
-    );
+    let mut lowered =
+        parse_and_lower_buffer(language, file_id, pp.expanded, Some(pp.span_map), limits);
     lowered.included_headers = pp.included_headers;
     lowered.include_facts = pp.include_facts;
     let mut combined = pp.incomplete;
@@ -84,7 +78,6 @@ fn parse_and_lower_buffer(
     file_id: FileId,
     text: Arc<str>,
     span_map: Option<Arc<SpanMap>>,
-    expansions: Option<Arc<ExpansionTable>>,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
     let mut cancelled = false;
@@ -115,15 +108,7 @@ fn parse_and_lower_buffer(
     });
 
     match parse_res {
-        Ok(tree) => lower_tree(
-            language,
-            file_id,
-            text,
-            tree.root_node(),
-            span_map,
-            expansions,
-            limits,
-        ),
+        Ok(tree) => lower_tree(language, file_id, text, tree.root_node(), span_map, limits),
         Err(_err) => {
             let len = text.len().min(u32::MAX as usize) as u32;
             let orig = match &span_map {
@@ -149,7 +134,6 @@ fn parse_and_lower_buffer(
             };
             let mut ast = NormalizedAst::empty(file_id, language, text);
             ast.span_map = span_map;
-            ast.expansions = expansions;
             LoweredFile {
                 ast,
                 incomplete,
@@ -207,7 +191,6 @@ pub(crate) fn lower_pattern_tree(
         children: lowerer.children_buf,
         root: root_id,
         span_map: None,
-        expansions: None,
     }
 }
 
@@ -1080,7 +1063,6 @@ fn lower_tree(
     text: Arc<str>,
     root: Node<'_>,
     span_map: Option<Arc<SpanMap>>,
-    expansions: Option<Arc<ExpansionTable>>,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
     let mut module_spans = match language {
@@ -1146,7 +1128,6 @@ fn lower_tree(
             children,
             root: root_id,
             span_map,
-            expansions,
         },
         incomplete,
         included_headers: Vec::new(),
@@ -1163,7 +1144,6 @@ fn node_span(node: Node<'_>) -> ByteSpan {
 
 fn classify_kind(language: LanguageId, kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
     Some(match kind {
-        "translation_unit" => (AstNodeKind::Module, AstNodeDetail::None),
         "compound_statement" => (AstNodeKind::Block, AstNodeDetail::None),
         "declaration_list" | "field_declaration_list" if language == LanguageId::Cpp => {
             (AstNodeKind::Block, AstNodeDetail::None)
@@ -1329,10 +1309,6 @@ fn classify_kind(language: LanguageId, kind: &str) -> Option<(AstNodeKind, AstNo
         | "char_literal"
         | "raw_string_literal"
         | "user_defined_literal" => (
-            AstNodeKind::Literal,
-            AstNodeDetail::Literal(LiteralKind::String),
-        ),
-        "raw_string_content" | "raw_string_delimiter" | "literal_suffix" => (
             AstNodeKind::Literal,
             AstNodeDetail::Literal(LiteralKind::String),
         ),

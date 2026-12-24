@@ -165,8 +165,6 @@ pub struct InterprocOutput {
     pub findings: Vec<InterprocFinding>,
     pub summaries: BTreeMap<FuncId, FunctionSummary>,
     pub incomplete: Vec<IncompleteSiteKey>,
-    /// Deterministic callees-first Tarjan SCC order executed by the solver.
-    pub scc_order: Vec<Vec<FuncId>>,
     /// Whether the lost-taint pass would have had something to do but was not asked for
     /// ([`TaintLimits::find_lost_taint`]).
     pub lost_taint_skipped: bool,
@@ -1698,7 +1696,6 @@ fn solve(
         findings: findings.into_values().collect(),
         summaries,
         incomplete: incomplete_set.into_iter().collect(),
-        scc_order,
         lost_taint_skipped,
     }
 }
@@ -1843,17 +1840,6 @@ impl FileSpanMap {
         }
         true
     }
-
-    /// Computes `old_span -> new_span` mappings across all structurally-matching callables
-    /// between two revisions of the same file.
-    pub fn diff_spans(&self, next: &FileSpanMap, out: &mut BTreeMap<ByteSpan, ByteSpan>) {
-        for &cid in self.callables.keys() {
-            let mut tmp = BTreeMap::new();
-            if self.diff_callable_spans(cid, next, &mut tmp) {
-                out.extend(tmp);
-            }
-        }
-    }
 }
 
 fn collect_rval_spans(rv: &Rval, out: &mut Vec<ByteSpan>) {
@@ -1958,21 +1944,6 @@ pub struct IncrementalRuleCache {
 }
 
 impl IncrementalRuleCache {
-    /// Creates an empty cache.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns whether the cache has been populated by at least one solve pass.
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
-
-    /// Clears all cached state so the next solve runs cold.
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
     /// Drops everything solved, and keeps which files and functions hold the endpoints.
     fn forget_solve(&mut self) {
         *self = Self {
@@ -2437,15 +2408,8 @@ pub fn solve_taint_flows_incremental(
     );
 
     let (relevant_funcs, scc_order) = if cache.spec_files.is_empty() {
-        if raw_specs_by_file.is_empty() && !cache.initialized {
-            // Synthetic zero-spec test harness mode (e.g., parser-free convergence tests).
-            let all: BTreeSet<FuncId> = (0..model.funcs.len()).map(|i| FuncId(i as u32)).collect();
-            let sccs = compute_tarjan_sccs(model);
-            (all, sccs)
-        } else {
-            cache.forget_solve();
-            return (InterprocOutput::default(), stats);
-        }
+        cache.forget_solve();
+        return (InterprocOutput::default(), stats);
     } else {
         let src_funcs: BTreeSet<FuncId> = cache
             .fn_has_source
@@ -2851,7 +2815,6 @@ pub fn solve_taint_flows_incremental(
             findings: all_findings.into_values().collect(),
             summaries,
             incomplete: all_incomplete.into_iter().collect(),
-            scc_order,
             lost_taint_skipped: false,
         },
         stats,

@@ -1882,7 +1882,6 @@ pub(crate) fn match_file_opt_with_mode(
                             rule_id: meta.id,
                             call: ih.call.clone(),
                             focus_arg_index: ih.focus_arg_index,
-                            exact: ih.exact,
                             excluded_calls: ih.excluded_calls.clone(),
                             requires_inside: !ih.inside_groups.is_empty(),
                             inside_spans,

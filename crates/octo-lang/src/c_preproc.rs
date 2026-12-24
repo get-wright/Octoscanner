@@ -1,4 +1,4 @@
-//! Private bounded C preprocessor with `OriginSpan`, `SpanMap`, and `ExpansionTable` provenance
+//! Private bounded C preprocessor with `OriginSpan` and `SpanMap` provenance
 //! (ADR 0002 & ADR 0004).
 //!
 //! Expands local `#include "..."` (and configured `-I` include directories),
@@ -7,8 +7,8 @@
 
 use crate::header_lookup::{IncludeFacts, UnresolvedInclude};
 use octo_core::{
-    ByteSpan, ExpansionEntry, ExpansionId, ExpansionTable, FileId, IncompleteCode,
-    IncompleteSiteKey, OriginSpan, SpanMap, SpanMapEntry,
+    ByteSpan, ExpansionId, FileId, IncompleteCode, IncompleteSiteKey, OriginSpan, SpanMap,
+    SpanMapEntry,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
@@ -54,7 +54,6 @@ impl Default for PreprocConfig {
 pub struct IncludedHeader {
     pub file_id: FileId,
     pub path: PathBuf,
-    pub text: Arc<str>,
 }
 
 /// Output of bounded C preprocessing, ready to be parsed by `tree-sitter-c` and dropped
@@ -63,7 +62,6 @@ pub struct IncludedHeader {
 pub(crate) struct PreprocOutput {
     pub expanded: Arc<str>,
     pub span_map: Arc<SpanMap>,
-    pub expansions: Arc<ExpansionTable>,
     pub included_headers: Vec<IncludedHeader>,
     pub include_facts: IncludeFacts,
     pub incomplete: Vec<IncompleteSiteKey>,
@@ -133,7 +131,6 @@ struct MacroDef {
     params: Option<Vec<String>>,
     is_variadic: bool,
     body: Vec<PpToken>,
-    def_site: OriginSpan,
     has_token_paste: bool,
 }
 
@@ -218,7 +215,7 @@ pub(crate) fn preprocess_c(
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
         unknown_conditions: 0,
-        expansions: ExpansionTable::new(),
+        expansion_count: 0,
         out_buf: String::with_capacity(root_text.len()),
         span_entries: Vec::new(),
         last_tok_kind: None,
@@ -259,7 +256,6 @@ pub(crate) fn preprocess_c(
                 is_variadic: false,
                 has_token_paste: body.iter().any(|t| t.text == "##"),
                 body,
-                def_site: cli_origin,
             })]),
         );
     }
@@ -281,7 +277,6 @@ pub(crate) fn preprocess_c(
     PreprocOutput {
         expanded: Arc::from(pp.out_buf),
         span_map: Arc::new(SpanMap::new(pp.span_entries)),
-        expansions: Arc::new(pp.expansions),
         included_headers: pp.included_headers,
         include_facts: facts,
         incomplete: pp.incomplete,
@@ -297,7 +292,7 @@ struct Preprocessor<'c> {
     include_facts: IncludeFacts,
     /// How many of the open conditionals have a condition nobody told us.
     unknown_conditions: u32,
-    expansions: ExpansionTable,
+    expansion_count: u32,
     out_buf: String,
     span_entries: Vec<SpanMapEntry>,
     last_tok_kind: Option<TokKind>,
@@ -646,7 +641,7 @@ impl<'c> Preprocessor<'c> {
                         }
                     }
                     "define" if active => {
-                        self.handle_define(args, dir_origin);
+                        self.handle_define(args);
                     }
                     "undef" if active => {
                         if let Some(name_tok) = args.first()
@@ -764,7 +759,7 @@ impl<'c> Preprocessor<'c> {
         }
     }
 
-    fn handle_define(&mut self, args: &[PpToken], dir_origin: OriginSpan) {
+    fn handle_define(&mut self, args: &[PpToken]) {
         let Some(name_tok) = args.first() else {
             return;
         };
@@ -816,14 +811,6 @@ impl<'c> Preprocessor<'c> {
             first.leading_space = false;
         }
         let has_token_paste = body.iter().any(|t| t.text == "##");
-        let def_site = if let (Some(first), Some(last)) = (body.first(), body.last()) {
-            OriginSpan::direct(
-                dir_origin.file,
-                ByteSpan::new(first.origin.range.start, last.origin.range.end),
-            )
-        } else {
-            name_tok.origin
-        };
 
         self.macros.insert(
             name.clone(),
@@ -832,7 +819,6 @@ impl<'c> Preprocessor<'c> {
                 params,
                 is_variadic,
                 body,
-                def_site,
                 has_token_paste,
             })]),
         );
@@ -1019,7 +1005,6 @@ impl<'c> Preprocessor<'c> {
         self.included_headers.push(IncludedHeader {
             file_id: header_id,
             path: path.clone(),
-            text: Arc::clone(&content_arc),
         });
 
         self.include_stack.push(canon);
@@ -1126,6 +1111,12 @@ impl<'c> Preprocessor<'c> {
         out
     }
 
+    fn next_expansion(&mut self) -> ExpansionId {
+        let id = ExpansionId(self.expansion_count);
+        self.expansion_count += 1;
+        id
+    }
+
     fn expand_single_macro(
         &mut self,
         def: &MacroDef,
@@ -1167,11 +1158,7 @@ impl<'c> Preprocessor<'c> {
                 self.record(call_origin, IncompleteCode::UnsupportedLanguageConstruct);
                 return Some((tokens[i..=close_idx].to_vec(), close_idx + 1));
             }
-            let exp_id = self.expansions.push(ExpansionEntry {
-                call_site: call_origin,
-                def_site: def.def_site,
-                macro_name: def.name.clone(),
-            });
+            let exp_id = self.next_expansion();
             let mut expanded_args: Vec<Vec<PpToken>> = Vec::with_capacity(raw_args.len());
             for arg in &raw_args {
                 expanded_args.push(self.expand_tokens(arg, depth + 1, hideset));
@@ -1194,11 +1181,7 @@ impl<'c> Preprocessor<'c> {
                 self.record(tok.origin, IncompleteCode::UnsupportedLanguageConstruct);
                 return Some((vec![tok.clone()], i + 1));
             }
-            let exp_id = self.expansions.push(ExpansionEntry {
-                call_site: tok.origin,
-                def_site: def.def_site,
-                macro_name: def.name.clone(),
-            });
+            let exp_id = self.next_expansion();
             let substituted: Vec<PpToken> = def
                 .body
                 .iter()

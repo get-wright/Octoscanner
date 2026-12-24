@@ -21,7 +21,7 @@ struct LoweringCtx<'a> {
 /// Lowers a file's module top-level code and every `FunctionDef` (including methods
 /// and nested/decorated functions) into immutable [`FileSymbols`] and [`FunctionCfg`]s.
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
-    let mut resolver = SymbolResolver::new(file_id, ast);
+    let mut resolver = SymbolResolver::new(ast);
     let mod_scope = resolver.push_scope(None, true, None);
 
     // Pre-collect top-level declarations in module scope.
@@ -65,7 +65,6 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
 
     crate::chain::record_cfg_facts(&mut ctx.cfgs, ast, &resolver.symbols);
     FileCfgs {
-        file: file_id,
         symbols: resolver.symbols,
         cfgs: ctx.cfgs,
         incomplete: ctx.incomplete,
@@ -211,7 +210,7 @@ fn collect_param_symbols(
     for &child in ast.child_ids(params_node) {
         match ast.node(child).kind {
             AstNodeKind::Identifier => {
-                let sym = resolver.define_local(scope, child, true);
+                let sym = resolver.define_local(scope, child);
                 out.push(sym);
             }
             AstNodeKind::Parameter => {
@@ -221,7 +220,7 @@ fn collect_param_symbols(
                     .iter()
                     .find(|&&c| ast.node(c).kind == AstNodeKind::Identifier)
                 {
-                    let sym = resolver.define_local(scope, ident, true);
+                    let sym = resolver.define_local(scope, ident);
                     out.push(sym);
                 }
             }
@@ -244,13 +243,10 @@ struct SymbolResolver<'a> {
 }
 
 impl<'a> SymbolResolver<'a> {
-    fn new(file_id: FileId, ast: &'a NormalizedAst) -> Self {
+    fn new(ast: &'a NormalizedAst) -> Self {
         Self {
             ast,
-            symbols: FileSymbols {
-                file: file_id,
-                ..FileSymbols::default()
-            },
+            symbols: FileSymbols::default(),
             frames: Vec::new(),
             module_scope: ScopeId(0),
         }
@@ -267,7 +263,6 @@ impl<'a> SymbolResolver<'a> {
             self.module_scope = id;
         }
         self.symbols.scopes.push(ScopeInfo {
-            id,
             parent,
             is_module,
             callable,
@@ -280,7 +275,7 @@ impl<'a> SymbolResolver<'a> {
         id
     }
 
-    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId, is_param: bool) -> SymbolId {
+    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId) -> SymbolId {
         let name = self.ast.node_text(ident_node).to_string();
         let def_span = self.ast.node(ident_node).span;
         let frame = &mut self.frames[scope.0 as usize];
@@ -291,10 +286,8 @@ impl<'a> SymbolResolver<'a> {
         let id = SymbolId(self.symbols.symbols.len() as u32);
         let is_module = self.symbols.scopes[scope.0 as usize].is_module;
         self.symbols.symbols.push(SymbolInfo {
-            id,
             name: name.clone(),
             scope,
-            is_param,
             is_global: is_module,
             def_span,
         });
@@ -305,7 +298,7 @@ impl<'a> SymbolResolver<'a> {
 
     fn resolve_or_create_global(&mut self, ident_node: AstNodeId) -> SymbolId {
         let mod_scope = self.module_scope;
-        let sym = self.define_local(mod_scope, ident_node, false);
+        let sym = self.define_local(mod_scope, ident_node);
         self.symbols.symbols[sym.0 as usize].is_global = true;
         sym
     }
@@ -370,7 +363,7 @@ impl<'a> SymbolResolver<'a> {
             let (sym, base) = self.resolve_name(scope, ident_node);
             return (sym, base);
         }
-        let sym = self.define_local(scope, ident_node, false);
+        let sym = self.define_local(scope, ident_node);
         let is_mod = self.symbols.scopes[scope.0 as usize].is_module;
         let base = if is_mod {
             VarBase::Global(sym)
@@ -460,7 +453,7 @@ impl<'a> SymbolResolver<'a> {
                     let target = kids[kids.len() - 2];
                     let name = self.ast.node_text(target).to_string();
                     if !self.frames[scope.0 as usize].globals.contains_key(&name) {
-                        self.define_local(scope, target, false);
+                        self.define_local(scope, target);
                     }
                 }
                 for &k in kids {
@@ -484,7 +477,7 @@ impl<'a> SymbolResolver<'a> {
                 if !self.frames[scope.0 as usize].globals.contains_key(name)
                     && !self.frames[scope.0 as usize].nonlocals.contains_key(name)
                 {
-                    self.define_local(scope, target, false);
+                    self.define_local(scope, target);
                 }
             }
             AstNodeKind::Container => {
@@ -681,7 +674,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             exit: self.exit_bb,
             blocks: self.blocks,
             edges: self.edges,
-            temp_count: self.next_temp_id,
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),

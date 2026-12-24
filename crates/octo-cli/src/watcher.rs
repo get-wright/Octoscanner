@@ -3,17 +3,12 @@
 //!
 //! Deliberately avoids `notify` (`CC0-1.0` is not OSI-approved).
 
-use crate::engine::{FileWatchAdapter, WatchEvent};
-use octo_lang::normalize_rel_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-
-/// Default polling interval used by [`PollingWatcher`] when falling back or on non-Linux hosts.
-pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Maximum bytes hashed per file by [`PollingWatcher`]; larger files fall back to size + mtime.
 const MAX_POLL_HASH_BYTES: u64 = 2 * 1024 * 1024;
@@ -52,41 +47,28 @@ pub trait RawFileWatcher {
     }
 }
 
-/// Adapter mapping a [`RawFileWatcher`] rooted at `base_dir` to [`FileWatchAdapter`].
+/// A [`RawFileWatcher`] that is replaced by polling when it runs out of OS resources.
 pub struct OsWatchAdapter {
     watcher: Box<dyn RawFileWatcher>,
     roots: Vec<PathBuf>,
-    base_dir: PathBuf,
     poll_interval: Duration,
-    poll_timeout: Duration,
     cancel: std::sync::Arc<AtomicBool>,
-    pending_overflow: bool,
 }
 
 impl OsWatchAdapter {
-    /// Creates an [`OsWatchAdapter`] wrapping `watcher` relative to `base_dir`.
+    /// Creates an [`OsWatchAdapter`] wrapping `watcher`, which watches `roots`.
     pub fn new(
         watcher: Box<dyn RawFileWatcher>,
         roots: Vec<PathBuf>,
-        base_dir: PathBuf,
         poll_interval: Duration,
-        poll_timeout: Duration,
         cancel: std::sync::Arc<AtomicBool>,
     ) -> Self {
         Self {
             watcher,
             roots,
-            base_dir: fs::canonicalize(&base_dir).unwrap_or(base_dir),
             poll_interval,
-            poll_timeout,
             cancel,
-            pending_overflow: false,
         }
-    }
-
-    /// Returns the active watcher backend name (`"inotify"` or `"poll"`).
-    pub fn backend_name(&self) -> &'static str {
-        self.watcher.backend_name()
     }
 
     /// Waits up to `timeout` for raw filesystem events, automatically swapping to
@@ -96,10 +78,6 @@ impl OsWatchAdapter {
         if self.watcher.needs_polling_fallback() {
             eprintln!("warning: native file watcher exhausted OS limits; falling back to polling");
             self.watcher = Box::new(PollingWatcher::new(&self.roots, self.poll_interval));
-            self.pending_overflow = true;
-        }
-        if self.pending_overflow {
-            self.pending_overflow = false;
             events.push(RawWatchEvent::Overflow);
         }
         events
@@ -108,54 +86,6 @@ impl OsWatchAdapter {
     /// Flushes any unpaired move cookies queued by the underlying backend.
     pub fn flush_raw(&mut self) -> Vec<RawWatchEvent> {
         self.watcher.flush_pending()
-    }
-
-    /// Converts an absolute/canonical path to a normalized relative path under `base_dir`.
-    pub fn to_rel(&self, path: &Path) -> Option<String> {
-        let rel = path.strip_prefix(&self.base_dir).ok()?;
-        let s = rel.to_string_lossy();
-        let norm = if std::path::MAIN_SEPARATOR == '\\' {
-            normalize_rel_path(&s.replace('\\', "/"))
-        } else {
-            normalize_rel_path(&s)
-        };
-        if norm.is_empty() { None } else { Some(norm) }
-    }
-}
-
-impl FileWatchAdapter for OsWatchAdapter {
-    fn drain_events(&mut self) -> Vec<WatchEvent> {
-        let mut raw = self.wait_raw(self.poll_timeout);
-        raw.extend(self.flush_raw());
-        let mut out = Vec::with_capacity(raw.len());
-        for ev in raw {
-            match ev {
-                RawWatchEvent::Overflow => out.push(WatchEvent::Overflow),
-                RawWatchEvent::Created(p) => {
-                    if let Some(rel) = self.to_rel(&p) {
-                        out.push(WatchEvent::Created(rel));
-                    }
-                }
-                RawWatchEvent::Modified(p) => {
-                    if let Some(rel) = self.to_rel(&p) {
-                        out.push(WatchEvent::Modified(rel));
-                    }
-                }
-                RawWatchEvent::Deleted(p) => {
-                    if let Some(rel) = self.to_rel(&p) {
-                        out.push(WatchEvent::Deleted(rel));
-                    }
-                }
-                RawWatchEvent::Renamed { from, to } => match (self.to_rel(&from), self.to_rel(&to))
-                {
-                    (Some(f), Some(t)) => out.push(WatchEvent::Renamed { from: f, to: t }),
-                    (Some(f), None) => out.push(WatchEvent::Deleted(f)),
-                    (None, Some(t)) => out.push(WatchEvent::Created(t)),
-                    (None, None) => {}
-                },
-            }
-        }
-        out
     }
 }
 

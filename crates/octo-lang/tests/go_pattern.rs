@@ -1,7 +1,4 @@
-use octo_core::{
-    AstNodeKind, IncompleteCode, LanguageId, PatternFragmentKind, PatternHoleKind,
-    PatternLanguageHost,
-};
+use octo_core::{AstNodeKind, IncompleteCode, LanguageId, PatternHoleKind, PatternLanguageHost};
 use octo_lang::{LanguageRegistry, lower_file_to_cfgs, parse_and_lower_file};
 use std::sync::Arc;
 
@@ -14,7 +11,6 @@ fn parses_go_patterns_with_metavars_and_ellipses() {
         .parse_pattern(LanguageId::Go, r#"exec.Command($CMD, ...)"#)
         .unwrap();
     assert_eq!(pat.language, LanguageId::Go);
-    assert_eq!(pat.fragment, PatternFragmentKind::Expression);
     assert_eq!(pat.bound_metavars, vec!["$CMD"]);
     assert_eq!(pat.holes.len(), 2);
     assert!(matches!(
@@ -27,7 +23,6 @@ fn parses_go_patterns_with_metavars_and_ellipses() {
     let fn_pat = host
         .parse_pattern(LanguageId::Go, "func $F($A, ...) {\n    ...\n}")
         .unwrap();
-    assert_eq!(fn_pat.fragment, PatternFragmentKind::Statement);
     assert_eq!(fn_pat.bound_metavars, vec!["$A", "$F"]);
     assert!(
         fn_pat
@@ -46,7 +41,6 @@ fn parses_go_patterns_with_metavars_and_ellipses() {
     let seq_pat = host
         .parse_pattern(LanguageId::Go, "$X := src()\n...\nsink($X)")
         .unwrap();
-    assert_eq!(seq_pat.fragment, PatternFragmentKind::Module);
     assert!(
         seq_pat
             .holes
@@ -58,7 +52,6 @@ fn parses_go_patterns_with_metavars_and_ellipses() {
     let method_pat = host
         .parse_pattern(LanguageId::Go, "func ($R *Server) Handle(...) { ... }")
         .unwrap();
-    assert_eq!(method_pat.fragment, PatternFragmentKind::Statement);
     assert!(method_pat.bound_metavars.contains(&"$R".to_string()));
     assert!(
         method_pat
