@@ -1,7 +1,7 @@
 //! Python `FileSymbols` side-table overlay and `NormalizedAst -> FunctionCfg` lowering
 //! (Public IR Seam #2 per ADR 0004).
 
-use crate::chain::{names_in, unfollowed_index};
+use crate::chain::{names_in, subtree, unfollowed_index};
 use crate::python_index::import_statement;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -1707,6 +1707,36 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
+    /// Lowers `a if cond else b`, or `cond or b` and `cond and b`, which have the value of `cond` or
+    /// of `b`. What `a` and `b` write is kept apart, as only one of them runs.
+    fn lower_either(
+        &mut self,
+        id: AstNodeId,
+        cond: AstNodeId,
+        a: Option<AstNodeId>,
+        b: AstNodeId,
+    ) -> Rval {
+        let origin = self.ast.origin_span(id);
+        let cond = self.lower_expr(cond, false);
+        let place = Lval::temp(self.fresh_temp(), Some(id), origin);
+        let [then_bb, else_bb, join_bb] = std::array::from_fn(|_| self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: Box::new(cond.clone()),
+            then_bb,
+            else_bb,
+        });
+        for (bb, operand) in [(then_bb, a), (else_bb, Some(b))] {
+            self.switch_to(bb);
+            let src = operand.map_or(cond.clone(), |operand| self.lower_expr(operand, false));
+            let dst = place.clone();
+            let kind = IlInstrKind::Assign { dst, src };
+            self.push_instr(Some(id), origin, false, true, kind);
+            self.terminate(Terminator::Goto(join_bb));
+        }
+        self.switch_to(join_bb);
+        Rval::new(Some(id), origin, RvalKind::Var(place))
+    }
+
     fn lower_expr(&mut self, id: AstNodeId, as_stmt_step: bool) -> Rval {
         let node = self.ast.node(id);
         let origin = self.ast.origin_span(id);
@@ -1793,6 +1823,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::Call => self.lower_call(id, as_stmt_step),
             AstNodeKind::BinaryOp | AstNodeKind::BoolOp => {
                 let kids = self.ast.child_ids(id).to_vec();
+                let assigns = |id| self.ast.node(id).kind == AstNodeKind::NamedExpr;
+                if let [a, b] = kids[..]
+                    && node.kind == AstNodeKind::BoolOp
+                    && subtree(self.ast, b).into_iter().any(assigns)
+                {
+                    return self.lower_either(id, a, None, b);
+                }
                 if kids.len() >= 2 {
                     let l = self.lower_expr(kids[0], false);
                     let r = self.lower_expr(kids[1], false);
@@ -1837,55 +1874,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     Rval::new(Some(id), origin, RvalKind::Literal)
                 }
             }
-            AstNodeKind::Conditional => {
-                let kids = self.ast.child_ids(id).to_vec();
-                if kids.len() >= 3 {
-                    let true_rv = self.lower_expr(kids[0], false);
-                    let cond_rv = self.lower_expr(kids[1], false);
-                    let false_rv = self.lower_expr(kids[2], false);
-                    let t = self.fresh_temp();
-                    let then_bb = self.new_block();
-                    let else_bb = self.new_block();
-                    let join_bb = self.new_block();
-                    self.terminate(Terminator::Branch {
-                        cond: Box::new(cond_rv),
-                        then_bb,
-                        else_bb,
-                    });
-                    self.switch_to(then_bb);
-                    self.push_instr(
-                        Some(id),
-                        origin,
-                        false,
-                        true,
-                        IlInstrKind::Assign {
-                            dst: Lval::temp(t, Some(id), origin),
-                            src: true_rv,
-                        },
-                    );
-                    self.terminate(Terminator::Goto(join_bb));
-                    self.switch_to(else_bb);
-                    self.push_instr(
-                        Some(id),
-                        origin,
-                        false,
-                        true,
-                        IlInstrKind::Assign {
-                            dst: Lval::temp(t, Some(id), origin),
-                            src: false_rv,
-                        },
-                    );
-                    self.terminate(Terminator::Goto(join_bb));
-                    self.switch_to(join_bb);
-                    Rval::new(
-                        Some(id),
-                        origin,
-                        RvalKind::Var(Lval::temp(t, Some(id), origin)),
-                    )
-                } else {
-                    Rval::new(Some(id), origin, RvalKind::Literal)
-                }
-            }
+            AstNodeKind::Conditional => match self.ast.child_ids(id) {
+                &[a, cond, b, ..] => self.lower_either(id, cond, Some(a), b),
+                _ => Rval::new(Some(id), origin, RvalKind::Literal),
+            },
             AstNodeKind::NamedExpr => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if kids.len() >= 2 {

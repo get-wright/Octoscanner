@@ -1051,3 +1051,46 @@ def main():
         raise E(src())
     except E as e:
         sink(e.m) #~ report, gap no-issue: values carried by an exception
+
+=== walrus-in-operand-that-may-not-run
+def by_or(flag):
+    p = src()
+    flag or (p := "ok")
+    sink(p) #~ report
+def by_and(flag):
+    p = src()
+    flag and (p := "ok")
+    sink(p) #~ report
+def by_else(flag):
+    p = src()
+    "a" if flag else (p := "ok")
+    sink(p) #~ report
+def by_then(flag):
+    p = src()
+    (p := "ok") if flag else "a"
+    sink(p) #~ report
+def main():
+    for flag in (True, False):
+        by_or(flag)
+        by_and(flag)
+        by_else(flag)
+        by_then(flag)
+
+=== walrus-in-operand-that-runs
+def by_first(flag):
+    p = src()
+    (p := "ok") or flag
+    sink(p)
+def by_condition():
+    p = src()
+    "a" if (p := "ok") else "b"
+    sink(p)
+def by_both(flag):
+    p = src()
+    (p := "ok") if flag else (p := "fine")
+    sink(p)
+def main():
+    by_first(True)
+    by_condition()
+    by_both(True)
+    by_both(False)
