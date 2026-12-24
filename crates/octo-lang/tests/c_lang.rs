@@ -1,7 +1,10 @@
 use octo_core::{
     FileId, IncompleteClass, IncompleteCode, LanguageId, PatternHoleKind, PatternLanguageHost,
 };
-use octo_lang::{LanguageRegistry, ParseLimits, PreprocConfig, preprocess_and_lower_c_file};
+use octo_lang::{
+    LanguageRegistry, ParseLimits, PreprocConfig, parse_and_lower_file_with_limits,
+    preprocess_and_lower_c_file,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -264,6 +267,21 @@ fn c_preprocessor_reports_complex_constructs_and_budgets_cleanly() {
         "expected PreprocBudgetExceeded for token budget, got {:?}",
         budget_res.incomplete
     );
+}
+
+#[test]
+fn calling_conventions_are_not_reported_in_either_language() {
+    for language in [LanguageId::C, LanguageId::Cpp] {
+        let lower = |text: &str| {
+            let text = Arc::from(text);
+            parse_and_lower_file_with_limits(FileId(0), language, text, &ParseLimits::default())
+        };
+        let lowered = lower("static void __stdcall f(char *p) { sink(p); }\n");
+        assert_eq!(lowered.incomplete, [], "{language:?}");
+        // The same check does notice a construct that is not supported.
+        let lowered = lower("void f(void) { asm(\"nop\"); }\n");
+        assert!(!lowered.incomplete.is_empty(), "{language:?}");
+    }
 }
 
 #[test]
