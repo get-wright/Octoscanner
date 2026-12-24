@@ -18,7 +18,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
-    OriginSpan, PathExistenceProbe, ProgramModel,
+    OriginSpan, PathExistenceProbe, ProgramModel, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
@@ -1317,12 +1317,11 @@ pub fn build_c_program_model_from_summaries(
             });
         }
 
-        // Step 3: `static` functions of headers whose `#include` was not found. What is known about
-        // a library function goes first.
-        if is_known_c_stdlib_fn(name) {
-            return None;
-        }
-        guess(name).map(|found| found.record(call_origin, incomplete))
+        // Step 3: `static` functions of headers whose `#include` was not found.
+        let mut found = guess(name)?;
+        // The library function of that name may be meant as well.
+        found.certain &= !is_known_c_stdlib_fn(name);
+        Some(found.record(call_origin, incomplete))
     };
 
     // 3. Populate call graph edges across all translation units.
@@ -1510,11 +1509,7 @@ pub fn build_c_program_model_from_summaries(
                 let is_stdlib = call
                     .direct_name
                     .as_deref()
-                    .is_some_and(is_known_c_stdlib_fn)
-                    || call
-                        .bound_fn_ptr_targets
-                        .as_ref()
-                        .is_some_and(|names| names.iter().all(|n| is_known_c_stdlib_fn(n)));
+                    .is_some_and(is_known_c_stdlib_fn);
                 call_graph.insert_site(
                     site_key,
                     CallSiteMeta {
@@ -1547,9 +1542,11 @@ pub(crate) fn unknown_callee_resolution(is_known_library_fn: bool) -> CallResolu
     }
 }
 
-pub(crate) fn is_known_c_stdlib_fn(name: &str) -> bool {
+/// Whether `callee`, if it is no function of the project, is a C library function whose effect is
+/// known: what a library model says, or only a result that depends on its arguments.
+pub(crate) fn is_known_c_stdlib_fn(callee: &str) -> bool {
     matches!(
-        name,
+        without_std_prefix(callee),
         "system"
             | "popen"
             | "pclose"

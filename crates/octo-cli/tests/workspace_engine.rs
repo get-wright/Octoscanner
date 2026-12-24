@@ -2824,6 +2824,49 @@ fn an_edited_buffer_write_matches_cold_scan() {
     }
 }
 
+/// Edits that decide whether `strcpy` is the library function or one of the project.
+#[test]
+fn an_edited_function_with_a_library_name_matches_cold_scan() {
+    let main = "void f() {\n    char b[9];\n    strcpy(b, src());\n    sink(b);\n}\n";
+    let own = "char *strcpy(char *a, char *b) { return a; }";
+    let hidden = "static char *strcpy(char *a, char *b) { return a; }";
+    let unfit = "void strcpy(const std::string &a, const std::string &b) {}";
+    let edits = [(own, 0, 0), (hidden, 1, 0), (unfit, 1, 1), ("", 1, 0)];
+    for (language, ext, edits) in [("c", "c", &edits[..2]), ("cpp", "cpp", &edits[..])] {
+        let rules_yaml = SRC_SINK_RULES.replace("python", language);
+        let (own_file, main_file) = (format!("own.{ext}"), format!("main.{ext}"));
+        let main = main.replace("strcpy", if ext == "c" { "strcpy" } else { "::strcpy" });
+        let mut adapter = InMemoryWatchAdapter::from_files([
+            (own_file.as_str(), ""),
+            (main_file.as_str(), main.as_str()),
+        ]);
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: &rules_yaml,
+        }];
+        let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+        assert_eq!(engine.last_result().report.findings.len(), 1);
+
+        for &(own, findings, gaps) in edits {
+            adapter.write(&own_file, own);
+            let result = engine.poll_and_apply(&mut adapter);
+            assert_eq!(result.report.findings.len(), findings, "{language}: {own}");
+            let json = report_to_json(&result.report);
+            let summary = &json["completeness"]["summary"]["precision_gap"];
+            let found = summary["UNSUPPORTED_LANGUAGE_CONSTRUCT"].as_u64();
+            assert_eq!(found.unwrap_or(0), gaps, "{language}: {own}");
+            assert_matches_cold(
+                own,
+                &result.report,
+                result.exit_code,
+                &adapter,
+                &rules_yaml,
+                &["--report-lost-taint"],
+            );
+        }
+    }
+}
+
 /// Edits of an `#ifdef` that decide whether the code after it can be reached.
 #[test]
 fn an_edited_ifdef_around_an_else_matches_cold_scan() {

@@ -34,14 +34,14 @@ int main() {
 int main() {
     char name[32] = "", line[64] = "", title[32] = "";
     std::strcpy(name, src());
-    sink(name); //~ report, gap no-issue: C functions called with `std::` or `::`
+    sink(name); //~ report
     std::snprintf(line, sizeof line, "hello %s", src());
-    sink(line); //~ report, gap no-issue: C functions called with `std::` or `::`
+    sink(line); //~ report
     ::strncpy(title, src(), sizeof title - 1);
-    sink(title); //~ report, gap no-issue: C functions called with `std::` or `::`
+    sink(title); //~ report
     char copy[64];
     std::memcpy(copy, line, sizeof copy);
-    sink(copy); //~ report, gap no-issue: C functions called with `std::` or `::`
+    sink(copy); //~ report
 }
 
 === compile-time-choice

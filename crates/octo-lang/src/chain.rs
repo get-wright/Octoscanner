@@ -133,7 +133,7 @@ fn whole_args(
             }
             (AstNodeKind::Call, &[callee, ref args @ ..]) => {
                 let callee = ast.node_text(callee);
-                if !is_known_c_stdlib_fn(callee.strip_prefix("std::").unwrap_or(callee)) {
+                if !is_known_c_stdlib_fn(callee) {
                     args.iter().copied().for_each(moves);
                 }
             }
