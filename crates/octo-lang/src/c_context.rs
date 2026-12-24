@@ -145,9 +145,14 @@ impl Writer<'_> {
             let is_called = part.get(end).is_some_and(|t| t.text == "(");
             (!is_called && are_known(&names, self.known_names)).then_some(names)
         });
-        let Some(names) = names.filter(|_| is_whole_statement(part)) else {
+        let Some(names) = names else {
             return;
         };
+        // `if (T *x = f(NAME))`
+        let may_declare = is_statement || part.iter().any(|t| t.text == "=");
+        if part[0].text == "[" || may_declare && !is_whole_statement(part) {
+            return;
+        }
         let copies: Vec<Vec<PpToken>> = (0..names.len())
             .map(|choice| with_variable(part, &names, choice))
             .collect();
@@ -671,10 +676,10 @@ fn parens_len(tokens: &[PpToken], at: usize) -> Option<usize> {
 }
 
 /// Whether the code starts with a statement that can stand in a block of its own as a whole. Not a
-/// declaration, a label, an `else`, a block or a lambda.
+/// declaration, a label, an `else` or a block.
 fn is_whole_statement(tokens: &[PpToken]) -> bool {
     let first = tokens[0].text.as_str();
-    if matches!(first, "{" | "[") || is_declaration_or_statement_word(first) && first != "return" {
+    if first == "{" || is_declaration_or_statement_word(first) && first != "return" {
         return false;
     }
     if is_prefix_word(first) {

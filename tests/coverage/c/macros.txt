@@ -263,7 +263,7 @@ int main() {
 
 === macro-names-other-variable-over-lines
 struct S { char *text, *more; };
-static void fill(int n, char *p) { strcpy(p, src()); }
+static int fill(int n, char *p) { strcpy(p, src()); return 1; }
 static int show(char *p) { sink(p); return 1; } //~ report
 int main(int argc, char **v) {
     char one[9] = "x", two[9] = "x", clean[9] = "x";
@@ -276,8 +276,10 @@ int main(int argc, char **v) {
     show(
         s.text);
     if (argc &&
-        show(clean))
+        fill(2, one))
         sink(clean);
+    sink(two); //~ report
+    strcpy(two, "x");
     char *k = argc
         ? s.text
         : "k";
