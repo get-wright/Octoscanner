@@ -8,7 +8,7 @@ use crate::c_cfg::find_fn_declarator;
 use crate::c_preproc::{ForcedInclude, PreprocConfig};
 use crate::cpp_cfg::{
     extract_declarator_ident, find_func_def_header, is_fn_proto, record_using_declaration,
-    short_cpp_name,
+    short_cpp_name, without_value,
 };
 use crate::header_lookup::{
     Fitting, Guess, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude,
@@ -960,9 +960,8 @@ pub(crate) fn names_given_to_others(ast: &NormalizedAst, includes: &IncludeFacts
                     .filter(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)
                     .skip(1);
                 for &declarator in declarators {
-                    let target = match ast.node(declarator).kind {
-                        AstNodeKind::Assign => ast.child_ids(declarator)[0],
-                        _ => declarator,
+                    let Some(target) = without_value(ast, declarator) else {
+                        continue;
                     };
                     let is_function =
                         is_fn_proto(ast, target) && !is_fn_ptr_declarator(ast, target);

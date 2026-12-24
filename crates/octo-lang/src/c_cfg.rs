@@ -979,9 +979,10 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             // `c ? f : g` calls either, if both are known, and `c ? f : 0` calls `f`.
             AstNodeKind::Conditional => {
                 let before = self.fn_ptrs.clone();
-                let mut values = self.ast.child_ids(rhs_node).to_vec();
-                values.remove(0);
-                values.retain(|&value| self.ast.node(value).kind != AstNodeKind::Literal);
+                // There are none if a limit cut them off.
+                let values = self.ast.child_ids(rhs_node).iter().skip(1).copied();
+                let is_literal = |id| self.ast.node(id).kind == AstNodeKind::Literal;
+                let values: Vec<_> = values.filter(|&value| !is_literal(value)).collect();
                 let mut targets = Vec::new();
                 for value in values {
                     self.fn_ptrs.clone_from(&before);
@@ -989,7 +990,9 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     targets.push(self.fn_ptrs.remove(&fp_key));
                 }
                 self.fn_ptrs.remove(&fp_key);
-                if let Some(known) = targets.into_iter().collect::<Option<Vec<_>>>() {
+                if let Some(known) = targets.into_iter().collect::<Option<Vec<_>>>()
+                    && !known.is_empty()
+                {
                     self.fn_ptrs.insert(fp_key, known.concat());
                 }
                 if dst.offsets.is_empty() {
