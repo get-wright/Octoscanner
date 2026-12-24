@@ -1643,8 +1643,8 @@ fn every_entry_of_a_file_is_used() {
         // Nothing tells whether the compiler defines it.
         (ifdef, &["-USAFE"], &[], &["a.c:4"]),
         (value, &["-DMODE=1"], &["-DMODE=2"], &["a.c:3", "a.c:5"]),
-        // A value that no build has counts too, as for an unknown macro.
-        (value, &["-DMODE=1"], &["-DMODE=3"], &["a.c:3", "a.c:5"]),
+        // No build has the second branch.
+        (value, &["-DMODE=1"], &["-DMODE=3"], &["a.c:3"]),
         (nested, &["-DMODE=1"], &["-DMODE=0"], &["a.c:6"]),
         (nested, &["-DMODE"], &["-UMODE"], &["a.c:6"]),
         (call, &["-DRUN=puts"], &["-DRUN=system"], &["a.c:1"]),
@@ -1671,10 +1671,35 @@ fn every_entry_of_a_file_is_used() {
     assert_eq!(found.len(), 0);
     assert!(gaps.contains(&ambiguous), "{gaps:?}");
 
+    // One of those left out can turn on other code.
+    let truth = "int f(void) {\n#if RUN\nreturn system(getenv(\"X\"));\n#endif\nreturn 0;\n}\n";
+    let values = ["-DRUN=0", "-DRUN=00", "-DRUN=0L", "-DRUN=0U", "-DRUN=ON"];
+    let options: Vec<[&str; 1]> = values.iter().map(|value| [*value]).collect();
+    let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+    let (found, _) = scan_with_entries(&[("a.c", truth)], &entries);
+    assert_eq!(found, ["a.c:3"]);
+
     // What is the same in all builds is known, whatever else they differ in.
     let entries = [("a.c", &["-DSAFE"][..]), ("a.c", &["-fPIC", "-DSAFE=1"])];
     let (found, gaps) = scan_with_entries(&[("a.c", ifdef)], &entries);
     assert_eq!((found.len(), gaps.len()), (0, 0), "{found:?} {gaps:?}");
+    let entries = [("a.c", &["-DRUN=1"][..]), ("a.c", &["-DRUN=2"])];
+    let (found, gaps) = scan_with_entries(&[("a.c", truth)], &entries);
+    assert_eq!((found.len(), gaps.len()), (1, 0), "{found:?} {gaps:?}");
+    // Also with so many macros that not every combination of their values is read.
+    let names: Vec<String> = (0..8).map(|i| format!("N{i}")).collect();
+    let options = [1, 2].map(|v| names.iter().map(|n| format!("-D{n}={v}")).collect());
+    let options: [Vec<String>; 2] = options;
+    let options = options
+        .each_ref()
+        .map(|o| o.iter().map(String::as_str).collect::<Vec<_>>());
+    let disabled = format!(
+        "int f(void) {{ return system(\n#if 0 && {}\n\"\"\n#else\ngetenv(\"X\")\n#endif\n); }}\n",
+        names.join(" + ")
+    );
+    let entries = [("a.c", &options[0][..]), ("a.c", &options[1])];
+    let (found, gaps) = scan_with_entries(&[("a.c", &disabled)], &entries);
+    assert_eq!((found.len(), gaps.len()), (1, 0), "{found:?} {gaps:?}");
 }
 
 /// Two builds often differ in the folder with their `config.h`, or in the file that they include

@@ -5,9 +5,7 @@
 //! `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, and simple object-like & function-like
 //! `#define` macros under explicit depth, copy, token, and byte budgets without invoking any compiler.
 
-use crate::c_context::{
-    BraceKind, Statement, Writer, is_statement_head, take_alternatives, variables_at, what_opens,
-};
+use crate::c_context::{BraceKind, Statement, Writer, is_statement_head, variables_at, what_opens};
 use crate::header_lookup::{IncludeFacts, UnresolvedInclude};
 use octo_core::{
     ByteSpan, ExpansionId, FileId, IncompleteCode, IncompleteSiteKey, OriginSpan, SpanMap,
@@ -26,7 +24,8 @@ const MAX_COPIES: usize = 64;
 /// Explicit resource bounds and configuration for the bounded C preprocessor.
 #[derive(Clone, Debug)]
 pub struct PreprocConfig {
-    /// Additional header search directories (`-I` / `--include-dir`), searched in order.
+    /// Additional header search directories (`-I` / `--include-dir`), searched in order unless
+    /// `include_orders` says more.
     pub include_dirs: Vec<PathBuf>,
     /// The order of each build, if the file is built in several ways that do not search the same
     /// directories in the same order.
@@ -35,7 +34,8 @@ pub struct PreprocConfig {
     /// uses it.
     pub is_borrowed: bool,
     /// Predefined macros (`-D NAME` as `None`, `-D NAME=VALUE` as `Some(value)`). A name that is
-    /// there more than once can have each of the values.
+    /// there more than once can have each of the values, and others if they are more than
+    /// [`MAX_VARIANTS`].
     pub defines: Vec<(String, Option<String>)>,
     /// Explicitly undefined macros (`-U NAME`), distinguished from unknown build flags. A name that
     /// is also in `defines` can be either.
@@ -419,7 +419,13 @@ pub(crate) fn preprocess_c(
             has_token_paste: body.iter().any(|t| t.text == "##"),
             body,
         }));
-        push_unique(may_be.entry(name).or_default(), &value);
+        let known = may_be.entry(name).or_default();
+        let is_defined = |m: &&Meaning| matches!(m, Meaning::Defined(_));
+        if known.iter().filter(is_defined).count() < MAX_VARIANTS {
+            push_unique(known, &value);
+        } else {
+            push_unique(known, &Meaning::DefinedElsewhere);
+        }
     }
     for (name, meanings) in may_be {
         let may_be = MayBe {
@@ -1196,27 +1202,75 @@ impl<'c> Preprocessor<'c> {
     /// builds: it counts the changes so far of each name that decides about it, and the headers that were
     /// not found.
     fn condition_text(&self, directive: &[PpToken], tested: Option<MacroTest<'_>>) -> String {
-        let mut names: Vec<&str> = directive.iter().map(|t| t.text.as_str()).collect();
-        let mut text = names.join(" ");
-        if let Some(MacroTest { name, defined }) = tested {
-            text = format!("{name} {defined}");
-            names = vec![name];
-        }
-        let mut seen = FxHashSet::default();
-        while let Some(name) = names.pop() {
-            if !seen.insert(name) {
-                continue;
-            }
+        let words: Vec<&str> = directive.iter().map(|t| t.text.as_str()).collect();
+        let (mut text, names) = match tested {
+            Some(MacroTest { name, defined }) => (format!("{name} {defined}"), vec![name]),
+            None => (words.join(" "), self.names_behind(directive)),
+        };
+        for name in names {
             if let Some(count) = self.changes.get(name) {
                 text += &format!(" {name} {count}");
             }
-            for meaning in meanings(&self.macros, name) {
-                if let (Meaning::Defined(def), None) = (meaning, tested) {
-                    names.extend(def.body.iter().map(|t| t.text.as_str()));
+        }
+        text + &format!(" after {} headers\n", self.include_facts.unresolved.len())
+    }
+
+    /// The words in `tokens`, and in what the macros among them may stand for.
+    fn names_behind<'t>(&'t self, tokens: &'t [PpToken]) -> Vec<&'t str> {
+        let mut names = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut open: Vec<&PpToken> = tokens.iter().collect();
+        while let Some(tok) = open.pop() {
+            if !seen.insert(tok.text.as_str()) {
+                continue;
+            }
+            names.push(tok.text.as_str());
+            for meaning in meanings(&self.macros, &tok.text) {
+                if let Meaning::Defined(def) = meaning {
+                    open.extend(&def.body);
                 }
             }
         }
-        text + &format!(" after {} headers\n", self.include_facts.unresolved.len())
+        names
+    }
+
+    /// What `read` finds in `tokens` for each combination of what the macros in them may be. Of those
+    /// that would make too many, it does not know the value.
+    fn read_each<T>(&mut self, tokens: &[PpToken], read: impl Fn(&mut Self) -> T) -> Vec<T> {
+        let mut combinations = 1;
+        let mut open: Vec<(String, Rc<MayBe>, Vec<Meaning>)> = Vec::new();
+        for name in self.names_behind(tokens) {
+            let Some(may_be) = self.macros.get(name).filter(|m| m.meanings.len() > 1) else {
+                continue;
+            };
+            let mut meanings = may_be.meanings.clone();
+            if combinations * meanings.len() > MAX_COPIES {
+                meanings = vec![Meaning::DefinedElsewhere];
+            }
+            combinations *= meanings.len();
+            open.push((name.to_string(), Rc::clone(may_be), meanings));
+        }
+        let mut found = Vec::new();
+        self.read_with(&open, &read, &mut found);
+        found
+    }
+
+    fn read_with<T>(
+        &mut self,
+        open: &[(String, Rc<MayBe>, Vec<Meaning>)],
+        read: &impl Fn(&mut Self) -> T,
+        found: &mut Vec<T>,
+    ) {
+        let Some(((name, may_be, meanings), open)) = open.split_first() else {
+            found.push(read(self));
+            return;
+        };
+        for meaning in meanings {
+            let only = MayBe::only(meaning.clone());
+            self.macros.insert(name.clone(), only);
+            self.read_with(open, read, found);
+        }
+        self.macros.insert(name.clone(), Rc::clone(may_be));
     }
 
     /// Starts a branch that is taken if its condition, about which `tested` may tell something, holds.
@@ -1290,8 +1344,7 @@ impl<'c> Preprocessor<'c> {
             return;
         }
 
-        let mut paths = Vec::new();
-        self.collect_header_paths(args, &mut paths);
+        let paths = self.header_paths(args);
         if paths.is_empty() {
             self.record(dir_origin, IncompleteCode::MissingHeader);
         }
@@ -1358,24 +1411,16 @@ impl<'c> Preprocessor<'c> {
     }
 
     /// The headers that `#include` may name, by their path and whether it is quoted.
-    fn collect_header_paths(&mut self, args: &[PpToken], paths: &mut Vec<(String, bool)>) {
+    fn header_paths(&mut self, args: &[PpToken]) -> Vec<(String, bool)> {
         if let Some(path) = header_path(args) {
-            paths.push(path);
-            return;
+            return vec![path];
         }
-        let expanded = self.expand_tokens(args, 0, &mut FxHashSet::default());
-        let mut open = vec![VecDeque::from(expanded)];
-        while let Some(mut tokens) = open.pop() {
-            if tokens.front().is_some_and(|t| t.kind == TokKind::AltOpen) {
-                tokens.pop_front();
-                let alternatives = take_alternatives(&mut tokens);
-                open.extend(alternatives.into_iter().rev().map(VecDeque::from));
-            } else if let Some(path) = header_path(tokens.make_contiguous())
-                && !paths.contains(&path)
-            {
-                paths.push(path);
-            }
-        }
+        let mut paths = self.read_each(args, |pp| {
+            header_path(&pp.expand_tokens(args, 0, &mut FxHashSet::default()))
+        });
+        let mut seen = FxHashSet::default();
+        paths.retain(|path| seen.insert(path.clone()));
+        paths.into_iter().flatten().collect()
     }
 
     fn include_file(
@@ -1747,7 +1792,12 @@ impl<'c> Preprocessor<'c> {
         origin: OriginSpan,
     ) -> CondVal {
         let Some(test) = tested else {
-            return self.eval_if_expr(args, origin);
+            // It is known if it is the same whatever the macros are.
+            let answers = self.read_each(args, |pp| pp.eval_if_expr(args, origin));
+            return match &answers[..] {
+                [first, rest @ ..] if rest.iter().all(|other| other == first) => *first,
+                _ => CondVal::Unknown,
+            };
         };
         match is_defined(&self.macros, test.name) {
             CondVal::Unknown => CondVal::Unknown,
@@ -1799,15 +1849,7 @@ impl<'c> Preprocessor<'c> {
         }
 
         let mut hideset = FxHashSet::default();
-        let mut rest = VecDeque::from(self.expand_tokens(&pre, 0, &mut hideset));
-        let mut expanded = Vec::with_capacity(rest.len());
-        while let Some(mut tok) = rest.pop_front() {
-            if tok.kind == TokKind::AltOpen {
-                take_alternatives(&mut rest);
-                tok.kind = TokKind::UnknownSym;
-            }
-            expanded.push(tok);
-        }
+        let expanded = self.expand_tokens(&pre, 0, &mut hideset);
         let mut parser = IfExprParser {
             tokens: &expanded,
             pos: 0,
@@ -1988,9 +2030,8 @@ fn header_path(tokens: &[PpToken]) -> Option<(String, bool)> {
         return Some((first.text[1..first.text.len() - 1].to_string(), true));
     }
     let end = rest.iter().position(|t| t.text == ">")?;
-    let has_alternatives = rest[..end].iter().any(|t| t.kind == TokKind::AltOpen);
     let path = rest[..end].iter().map(|t| t.text.as_str()).collect();
-    (first.text == "<" && !has_alternatives).then_some((path, false))
+    (first.text == "<").then_some((path, false))
 }
 
 fn parse_macro_call_args(

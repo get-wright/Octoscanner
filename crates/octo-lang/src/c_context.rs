@@ -402,7 +402,7 @@ fn ends_head(statement: Statement<'_>) -> bool {
 }
 
 /// Takes the alternatives after a [`TokKind::AltOpen`] from the front of `rest`.
-pub(crate) fn take_alternatives(rest: &mut VecDeque<PpToken>) -> Vec<Vec<PpToken>> {
+fn take_alternatives(rest: &mut VecDeque<PpToken>) -> Vec<Vec<PpToken>> {
     let mut alternatives = vec![Vec::new()];
     let mut open = 1;
     while let Some(tok) = rest.pop_front() {

@@ -739,6 +739,45 @@ int main(int argc, char **argv) {
     sink(b);
 }
 
+=== macro-value-that-makes-no-difference
+#ifdef FOO
+#define LEVEL 2
+#else
+#define LEVEL 3
+#endif
+int main() {
+    char *p = src(), *q = "x";
+    sink( //~ report
+#if LEVEL >= 2
+        p
+#else
+        q
+#endif
+    );
+#if LEVEL == 2 || LEVEL == 3
+    p = "x";
+#endif
+    sink(p);
+}
+
+=== macro-with-part-of-a-header-name
+--- a.c
+#ifndef FOO
+#define CONFIG one.h
+#else
+#define CONFIG two.h
+#endif
+#define TEXT(x) #x
+#define QUOTED(x) TEXT(x)
+#include QUOTED(CONFIG)
+int main() {
+    OUT(src()); //~ report
+}
+--- one.h
+#define OUT(p) sink(p)
+--- two.h
+#define OUT(p) puts(p)
+
 === macro-with-or-without-parameters
 static void out(char *p) { sink(p); } //~ report
 static char *get(void) { return src(); }

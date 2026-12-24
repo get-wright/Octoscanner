@@ -146,7 +146,7 @@ impl CBuildMetadata {
                 undefines.push(name.clone());
             }
             let values: BTreeSet<&Option<String>> = answers.into_iter().flatten().collect();
-            let values = values.into_iter().take(MAX_VARIANTS);
+            let values = values.into_iter().take(MAX_VARIANTS + 1);
             defines.extend(values.map(|value| (name.clone(), value.clone())));
         }
         defines.extend(by_hand);
