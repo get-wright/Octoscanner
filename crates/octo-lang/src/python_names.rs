@@ -730,17 +730,14 @@ impl<'a> Resolver<'a> {
                 self.walk_comprehension(id, children);
             }
             AstNodeKind::If => self.walk_if(children),
-            AstNodeKind::BoolOp if let [first, rest @ ..] = children => {
-                self.walk(*first);
-                let before = self.scope().now.clone();
-                self.walk_all(rest);
-                self.join(&before);
+            AstNodeKind::BoolOp => {
+                let otherwise = self.walk_condition(id);
+                self.join(&otherwise);
             }
             AstNodeKind::Conditional if let &[then, condition, other] = children => {
-                self.walk(condition);
-                let before = self.scope().now.clone();
+                let otherwise = self.walk_condition(condition);
                 self.walk(then);
-                let after = std::mem::replace(&mut self.scope().now, before);
+                let after = std::mem::replace(&mut self.scope().now, otherwise);
                 self.walk(other);
                 self.join(&after);
             }
@@ -895,6 +892,35 @@ impl<'a> Resolver<'a> {
         self.bind_all(&names, false);
     }
 
+    /// Leaves what the names are if `id` is true, and returns what they are if it is not. An operand
+    /// of `and` or `or` may not run.
+    fn walk_condition(&mut self, id: AstNodeId) -> State {
+        let ast = self.ast;
+        let operator = ast.op_text(id).trim();
+        match (ast.node(id).kind, ast.child_ids(id)) {
+            (AstNodeKind::BoolOp, &[a, b]) => {
+                let mut otherwise = self.walk_condition(a);
+                if operator == "and" {
+                    otherwise.join(&self.walk_condition(b));
+                    otherwise
+                } else {
+                    let then = std::mem::replace(&mut self.scope().now, otherwise);
+                    let otherwise = self.walk_condition(b);
+                    self.join(&then);
+                    otherwise
+                }
+            }
+            (AstNodeKind::UnaryOp, &[operand]) if operator == "not" => {
+                let otherwise = self.walk_condition(operand);
+                std::mem::replace(&mut self.scope().now, otherwise)
+            }
+            _ => {
+                self.walk(id);
+                self.scope().now.clone()
+            }
+        }
+    }
+
     fn walk_if(&mut self, children: &[AstNodeId]) {
         let detail = |id: AstNodeId| self.ast.node(id).detail;
         let is_else = |&id: &AstNodeId| detail(id) == AstNodeDetail::Clause(ClauseKind::Else);
@@ -902,8 +928,7 @@ impl<'a> Resolver<'a> {
         let [condition, then, clauses @ ..] = children else {
             return self.walk_all(children);
         };
-        self.walk(*condition);
-        let mut before = self.scope().now.clone();
+        let mut before = self.walk_condition(*condition);
         let mut after = State::default();
         self.walk(*then);
         after.join(&self.scope().now);
@@ -911,8 +936,7 @@ impl<'a> Resolver<'a> {
             self.scope().now.clone_from(&before);
             let parts = self.ast.child_ids(clause);
             if let [condition, _] = parts {
-                self.walk(*condition);
-                before.clone_from(&self.scope().now);
+                before = self.walk_condition(*condition);
             }
             if let Some(&block) = parts.last() {
                 self.walk(block);
@@ -948,7 +972,12 @@ impl<'a> Resolver<'a> {
                 // It may run without the body.
                 self.join(&before);
             }
-            self.walk(part);
+            if target.is_none() && Some(&part) == children.first() {
+                // The body runs if the condition of a `while` is true.
+                self.walk_condition(part);
+            } else {
+                self.walk(part);
+            }
         }
         self.join(&before);
         // `break` leaves with whatever the body has bound so far.

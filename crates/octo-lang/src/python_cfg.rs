@@ -1179,14 +1179,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let mut clauses: Vec<AstNodeId> = kids[2..].to_vec();
 
         loop {
-            let cond = self.lower_expr(cond_node, false);
             let then_bb = self.new_block();
             let else_bb = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: Box::new(cond),
-                then_bb,
-                else_bb,
-            });
+            self.lower_condition(cond_node, then_bb, else_bb);
 
             self.switch_to(then_bb);
             self.lower_stmt(then_node);
@@ -1232,10 +1227,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
         let iter_rv = self.lower_expr(iterable, false);
         let origin = self.ast.origin_span(for_id);
-        self.lower_loop_common(for_id, body, else_clause, |b| {
+        let header = |b: &mut Self, body_bb, else_bb| {
             b.may_raise();
-            b.assign_target(target, iter_rv.clone(), for_id, origin);
-            Rval::new(Some(for_id), origin, RvalKind::Literal)
+            b.terminate(Terminator::Branch {
+                cond: Box::new(Rval::new(Some(for_id), origin, RvalKind::Literal)),
+                then_bb: body_bb,
+                else_bb,
+            });
+        };
+        self.lower_loop_common(else_clause, header, |b| {
+            b.assign_target(target, iter_rv, for_id, origin);
+            b.lower_stmt(body);
         });
     }
 
@@ -1248,17 +1250,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let body = kids[1];
         let else_clause = kids.get(2).copied();
 
-        self.lower_loop_common(while_id, body, else_clause, |b| {
-            b.lower_expr(cond_node, false)
-        });
+        let header =
+            |b: &mut Self, body_bb, else_bb| b.lower_condition(cond_node, body_bb, else_bb);
+        self.lower_loop_common(else_clause, header, |b| b.lower_stmt(body));
     }
 
     fn lower_loop_common(
         &mut self,
-        _loop_id: AstNodeId,
-        body: AstNodeId,
         else_clause: Option<AstNodeId>,
-        header_fn: impl FnOnce(&mut Self) -> Rval,
+        lower_header: impl FnOnce(&mut Self, BasicBlockId, BasicBlockId),
+        lower_body: impl FnOnce(&mut Self),
     ) {
         let header_bb = self.new_block();
         let body_bb = self.new_block();
@@ -1268,12 +1269,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.terminate(Terminator::Goto(header_bb));
         self.switch_to(header_bb);
 
-        let cond = header_fn(self);
-        self.terminate(Terminator::Branch {
-            cond: Box::new(cond),
-            then_bb: body_bb,
-            else_bb: else_bb.unwrap_or(after_bb),
-        });
+        lower_header(self, body_bb, else_bb.unwrap_or(after_bb));
 
         self.loop_stack.push(LoopTargets {
             continue_bb: header_bb,
@@ -1281,7 +1277,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             tries: self.try_stack.len(),
         });
         self.switch_to(body_bb);
-        self.lower_stmt(body);
+        lower_body(self);
         if !self.terminated {
             self.emit_back_edge(header_bb);
         }
@@ -1707,34 +1703,109 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
-    /// Lowers `a if cond else b`, or `cond or b` and `cond and b`, which have the value of `cond` or
-    /// of `b`. What `a` and `b` write is kept apart, as only one of them runs.
-    fn lower_either(
-        &mut self,
-        id: AstNodeId,
-        cond: AstNodeId,
-        a: Option<AstNodeId>,
-        b: AstNodeId,
-    ) -> Rval {
-        let origin = self.ast.origin_span(id);
-        let cond = self.lower_expr(cond, false);
-        let place = Lval::temp(self.fresh_temp(), Some(id), origin);
+    /// Whether `id` gives a variable a value.
+    fn assigns(&self, id: AstNodeId) -> bool {
+        let is_assignment = |id| self.ast.node(id).kind == AstNodeKind::NamedExpr;
+        subtree(self.ast, id).into_iter().any(is_assignment)
+    }
+
+    /// Goes to `then_bb` if `id` is true and to `else_bb` if not. What an operand of `and` or `or`
+    /// assigns only holds where that operand has run.
+    fn lower_condition(&mut self, id: AstNodeId, then_bb: BasicBlockId, else_bb: BasicBlockId) {
+        let kids = self.ast.child_ids(id).to_vec();
+        match (self.ast.node(id).kind, &kids[..]) {
+            (AstNodeKind::BoolOp, &[a, b]) if self.assigns(id) => {
+                let next = self.new_block();
+                if self.is_and(id) {
+                    self.lower_condition(a, next, else_bb);
+                } else {
+                    self.lower_condition(a, then_bb, next);
+                }
+                self.switch_to(next);
+                self.lower_condition(b, then_bb, else_bb);
+            }
+            (AstNodeKind::UnaryOp, &[operand]) if self.is_not(id) && self.assigns(id) => {
+                self.lower_condition(operand, else_bb, then_bb);
+            }
+            _ => {
+                let cond = Box::new(self.lower_expr(id, false));
+                self.terminate(Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                });
+            }
+        }
+    }
+
+    fn is_and(&self, id: AstNodeId) -> bool {
+        self.ast.op_text(id).trim() == "and"
+    }
+
+    fn is_not(&self, id: AstNodeId) -> bool {
+        self.ast.op_text(id).trim() == "not"
+    }
+
+    /// Lowers `a if cond else b`. Only one of `a` and `b` runs.
+    fn lower_conditional(&mut self, id: AstNodeId, [a, cond, b]: [AstNodeId; 3]) -> Rval {
+        let place = Lval::temp(self.fresh_temp(), Some(id), self.ast.origin_span(id));
         let [then_bb, else_bb, join_bb] = std::array::from_fn(|_| self.new_block());
-        self.terminate(Terminator::Branch {
-            cond: Box::new(cond.clone()),
-            then_bb,
-            else_bb,
-        });
-        for (bb, operand) in [(then_bb, a), (else_bb, Some(b))] {
+        self.lower_condition(cond, then_bb, else_bb);
+        for (bb, operand) in [(then_bb, a), (else_bb, b)] {
             self.switch_to(bb);
-            let src = operand.map_or(cond.clone(), |operand| self.lower_expr(operand, false));
-            let dst = place.clone();
-            let kind = IlInstrKind::Assign { dst, src };
-            self.push_instr(Some(id), origin, false, true, kind);
+            self.lower_into(&place, id, operand);
             self.terminate(Terminator::Goto(join_bb));
         }
         self.switch_to(join_bb);
-        Rval::new(Some(id), origin, RvalKind::Var(place))
+        Rval::new(Some(id), place.origin, RvalKind::Var(place))
+    }
+
+    /// Lowers `a and b and ...` or `a or b or ...`, where each operand decides whether the next one
+    /// runs.
+    fn lower_bool_op(&mut self, id: AstNodeId) -> Rval {
+        let is_and = self.is_and(id);
+        let mut operands = Vec::new();
+        let mut first = id;
+        while let (AstNodeKind::BoolOp, &[a, b]) =
+            (self.ast.node(first).kind, self.ast.child_ids(first))
+            && self.is_and(first) == is_and
+        {
+            operands.push(b);
+            first = a;
+        }
+        operands.push(first);
+        let place = Lval::temp(self.fresh_temp(), Some(id), self.ast.origin_span(id));
+        let join_bb = self.new_block();
+        while let Some(operand) = operands.pop() {
+            let value = self.lower_into(&place, id, operand);
+            if operands.is_empty() {
+                self.terminate(Terminator::Goto(join_bb));
+                break;
+            }
+            let next = self.new_block();
+            let (then_bb, else_bb) = if is_and {
+                (next, join_bb)
+            } else {
+                (join_bb, next)
+            };
+            self.terminate(Terminator::Branch {
+                cond: Box::new(value),
+                then_bb,
+                else_bb,
+            });
+            self.switch_to(next);
+        }
+        self.switch_to(join_bb);
+        Rval::new(Some(id), place.origin, RvalKind::Var(place))
+    }
+
+    /// Lowers `operand` as the value of `id`, which `place` holds.
+    fn lower_into(&mut self, place: &Lval, id: AstNodeId, operand: AstNodeId) -> Rval {
+        let src = self.lower_expr(operand, false);
+        let dst = place.clone();
+        let kind = IlInstrKind::Assign { dst, src };
+        self.push_instr(Some(id), place.origin, false, true, kind);
+        Rval::new(Some(id), place.origin, RvalKind::Var(place.clone()))
     }
 
     fn lower_expr(&mut self, id: AstNodeId, as_stmt_step: bool) -> Rval {
@@ -1821,15 +1892,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 Rval::new(Some(id), origin, RvalKind::Container(parts))
             }
             AstNodeKind::Call => self.lower_call(id, as_stmt_step),
+            AstNodeKind::BoolOp if self.assigns(id) => self.lower_bool_op(id),
             AstNodeKind::BinaryOp | AstNodeKind::BoolOp => {
                 let kids = self.ast.child_ids(id).to_vec();
-                let assigns = |id| self.ast.node(id).kind == AstNodeKind::NamedExpr;
-                if let [a, b] = kids[..]
-                    && node.kind == AstNodeKind::BoolOp
-                    && subtree(self.ast, b).into_iter().any(assigns)
-                {
-                    return self.lower_either(id, a, None, b);
-                }
                 if kids.len() >= 2 {
                     let l = self.lower_expr(kids[0], false);
                     let r = self.lower_expr(kids[1], false);
@@ -1875,7 +1940,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 }
             }
             AstNodeKind::Conditional => match self.ast.child_ids(id) {
-                &[a, cond, b, ..] => self.lower_either(id, cond, Some(a), b),
+                &[a, cond, b, ..] => self.lower_conditional(id, [a, cond, b]),
                 _ => Rval::new(Some(id), origin, RvalKind::Literal),
             },
             AstNodeKind::NamedExpr => {

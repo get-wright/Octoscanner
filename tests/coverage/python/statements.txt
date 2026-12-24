@@ -1094,3 +1094,55 @@ def main():
     by_condition()
     by_both(True)
     by_both(False)
+
+=== walrus-in-condition
+def clean(x):
+    return "ok"
+def by_if(x, flag):
+    if flag and (x := clean(x)):
+        sink(x)
+    else:
+        sink(x) #~ report
+def by_guard(x):
+    if not x or not (x := clean(x)):
+        return
+    sink(x)
+def by_else(flag):
+    p = src()
+    if flag or (p := ""):
+        sink(p) #~ report
+    else:
+        sink(p)
+def by_while(n):
+    p = src()
+    while n and (p := "ok"):
+        sink(p)
+        n = n - 1
+    sink(p) #~ report
+def by_operand(flag):
+    p = src()
+    flag and (p := "ok") and sink(p)
+    flag or (p := "") or sink(p)
+def by_conditional(flag):
+    p = src()
+    sink(p) if flag and (p := "ok") else sink(p) #~ report
+def main():
+    by_if(src(), True)
+    by_if(src(), False)
+    by_guard(src())
+    by_guard("")
+    for flag in (True, False):
+        by_else(flag)
+        by_while(int(flag))
+        by_operand(flag)
+        by_conditional(flag)
+
+=== for-loop-that-may-not-run
+def f(items):
+    p = src()
+    for p in items:
+        sink(p)
+    sink(p) #~ report
+def main():
+    f([])
+    f(["a"])
