@@ -1335,3 +1335,77 @@ int main() {
     char k[] = "k";
     take(k);
 }
+
+=== several-variables-with-initialisers
+struct S { char *v; };
+int main() {
+    S a = {0}, b = {0}, c;
+    b.v = src();
+    c.v = src();
+    sink(a.v);
+    sink(b.v); //~ report
+    sink(c.v); //~ report
+    S d{0}, e{0}, *p = &d, f[2] = {{0}, {0}}, &r{e}, g{src()};
+    f[1].v = src();
+    r.v = src();
+    sink(d.v);
+    sink(r.v); //~ report
+    sink(p->v);
+    sink(f[1].v); //~ report
+    sink(g.v); //~ report
+}
+
+=== several-variables-each-constructed
+struct Row {
+    char *v;
+    Row(char *a) : v(a) { sink(a); } //~ report
+    ~Row() { sink(v); } //~ report
+    void show(char *s) { sink(s); } //~ report
+};
+struct Quiet {
+    char *v;
+    Quiet(char *a) : v(a) { sink(a); }
+    ~Quiet() { sink(v); }
+};
+char none[] = "";
+int main() {
+    char *x = src();
+    Quiet q(none), r{none}, *p = &q;
+    Row a(none), *b{&a}, c{x};
+    b->show(x);
+}
+
+=== several-variables-second-in-parentheses
+struct Row {
+    char *v;
+    Row(char *a) : v(a) { sink(a); } //~ report
+    ~Row() { sink(v); } //~ report
+};
+char none[] = "";
+int main() {
+    char *x = src();
+    Row a(none), b(x);
+}
+
+=== several-references-to-new-objects
+struct Row {
+    Row(char *a) { sink(a); } //~ report
+};
+char none[] = "";
+int main() {
+    char *x = src();
+    const Row &a{none}, &b{x};
+}
+
+=== several-variables-only-the-last-constructed
+struct Row {
+    char *v;
+    Row(char *a = 0) : v(a) { sink(a); } //~ report
+};
+int main() {
+    char *x = src();
+    Row a, b = Row(), c{x};
+    sink(a.v);
+    sink(b.v);
+    sink(c.v); //~ report
+}

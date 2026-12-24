@@ -883,7 +883,8 @@ impl<'a> OptRuleMatcher<'a> {
                         }
                         let first_src = src_stmts[start_si];
                         if let Some(req_kind) = *first_stmt_kind
-                            && self.ast.node(first_src).kind != req_kind
+                            && ast_kind_index(self.ast.node(first_src).kind)
+                                != ast_kind_index(req_kind)
                         {
                             continue;
                         }

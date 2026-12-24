@@ -441,3 +441,22 @@ void f(int *a, int *b) {
     run(a[x]); //~ report, gap #27
     run(b[1]);
 }
+
+=== rule-several-statements-after-several-variables
+--- rule
+pattern: |
+  S $X = $V;
+  ...
+  use($X);
+--- a.cc
+struct S { S(int n = 0); };
+void use(S s);
+void other(S s);
+int main() {
+    S a = 1, b{0}; //~ report
+    use(a);
+    S c{0}, d = 1; //~ report
+    use(d);
+    S e = 1, f{0};
+    other(e);
+}
