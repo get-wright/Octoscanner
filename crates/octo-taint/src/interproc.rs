@@ -8,8 +8,8 @@
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs, span_contains};
 use crate::call::{
-    Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
-    filled_receiver, library_model, passed_lval,
+    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_by_source, filled_first_argument,
+    filled_receiver, passed_lval,
 };
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
@@ -3307,7 +3307,11 @@ fn analyze_function_summary(
         summaries,
         trace_data_map,
         rule_id,
-        library_models,
+        library: LibraryCalls {
+            models: library_models,
+            call_graph: &model.call_graph,
+            cfg,
+        },
         max_shape_depth,
         max_trace_hops,
         max_poly,
@@ -3668,7 +3672,7 @@ struct InterprocTransferCtx<'a> {
     summaries: &'a BTreeMap<FuncId, FunctionSummary>,
     trace_data_map: &'a BTreeMap<FuncId, SummaryTraceData>,
     rule_id: RuleId,
-    library_models: &'a LibraryModelCatalog,
+    library: LibraryCalls<'a>,
     max_shape_depth: usize,
     max_trace_hops: usize,
     max_poly: usize,
@@ -4224,7 +4228,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             self.depth_exceeded,
                         );
                     }
-                    let call_model = library_model(self.library_models, self.cfg, instr.id, call);
+                    let call_model = self.library.model(instr.id, call);
                     if let Some(m) = call_model {
                         for buffer in filled_by_source(self.cfg, m, call) {
                             self.fill_buffer(&buffer, out.clone(), env);
@@ -4707,7 +4711,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
                 }
 
-                let call_model = library_model(self.library_models, self.cfg, instr.id, call);
+                let call_model = self.library.model(instr.id, call);
 
                 if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call))
                     && !arg_shape.is_empty()

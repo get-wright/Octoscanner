@@ -2284,6 +2284,65 @@ void across(void) {{ char *s = change(src()); sink(s); }}
     }
 }
 
+/// What is known of the buffer of a library function says nothing about a function of the project
+/// with the same name, which is only a source because the rule says so: its result is tainted.
+#[test]
+fn a_source_with_the_name_of_a_library_function_fills_a_buffer_only_if_it_may_be_that_function() {
+    let own = "static inline int fgets(char *to) { return 0; }\n";
+    let main = "
+void f(char *p) {
+  int n = CALL(p);
+  USE(p);
+  USE(n);
+}
+void g(void) { sink(1); }
+";
+    for (header, include, filled) in [
+        (own, "", true),
+        (own, "#include \"own.h\"", false),
+        // The header is found by a guess, so the library function may be meant as well.
+        (own, "#include \"gone/own.h\"", true),
+        ("", "#include \"own.h\"", true),
+    ] {
+        for (language, file, calls) in [
+            ("c", "a.c", &["fgets"][..]),
+            ("cpp", "a.cpp", &["fgets", "::fgets"]),
+        ] {
+            for call in calls {
+                let rules = taint_rule(language, &[&format!("{call}(...)")], &[], false);
+                let expected: &[u64] = if filled { &[4, 5] } else { &[5] };
+                let code = format!("{include}{main}").replace("CALL", call);
+                let found = code.replace("USE", "sink");
+                let header_path = if include.contains("gone") {
+                    "gone/x/gone/own.h"
+                } else {
+                    "own.h"
+                };
+                let found = scan(&rules, &[(header_path, header), (file, &found)], &[]).findings();
+                assert_eq!(
+                    found,
+                    lines(file, expected),
+                    "{language}: {include}: {call}"
+                );
+
+                let files = [(header_path, header), (file, code.as_str())];
+                let mut lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+                lost.retain(|(_, code)| code.starts_with("USE"));
+                let expected: &[&str] = if filled {
+                    &["USE(p)", "USE(n)"]
+                } else {
+                    &["USE(n)"]
+                };
+                assert_eq!(
+                    lost,
+                    gap_sites(file, expected),
+                    "{language}: {include}: {call}"
+                );
+            }
+        }
+    }
+}
+
 /// Whether `sink(value)` is a finding, with a tainted `x` and `p`, and when `value` is computed by
 /// a helper from the same parameters.
 fn tainted_value(language: &str, value: &str) -> [bool; 2] {

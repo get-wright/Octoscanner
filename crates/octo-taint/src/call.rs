@@ -3,8 +3,8 @@
 
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
-    CallInstr, CallResolution, CallSiteMeta, CapturedVar, FunctionCfg, IlNodeId, Lval, ParamRef,
-    Rval, RvalKind, SymbolId, VarBase,
+    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
+    IlNodeId, Lval, ParamRef, Rval, RvalKind, SymbolId, VarBase,
 };
 use std::collections::BTreeMap;
 
@@ -124,18 +124,30 @@ impl<'a> Binding<'a> {
     }
 }
 
-/// The model of the library function that `call`, the instruction `instr` of `cfg`, names.
-pub(crate) fn library_model(
-    models: &LibraryModelCatalog,
-    cfg: &FunctionCfg,
-    instr: IlNodeId,
-    call: &CallInstr,
-) -> Option<LibraryCallModel> {
-    // A variable that has the name of a library function is not that function.
-    if cfg.nesting.called.contains_key(&instr) {
-        return None;
+/// The calls of one function that may go to a library function. A project may have functions with
+/// the names of library functions, so the name of a call alone does not tell.
+pub(crate) struct LibraryCalls<'a> {
+    pub(crate) models: &'a LibraryModelCatalog,
+    pub(crate) call_graph: &'a CallGraph,
+    pub(crate) cfg: &'a FunctionCfg,
+}
+
+impl LibraryCalls<'_> {
+    /// The model of the library function that `call`, the instruction `instr`, may go to.
+    pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<LibraryCallModel> {
+        // A variable that has the name of a library function is not that function.
+        if self.cfg.nesting.called.contains_key(&instr) {
+            return None;
+        }
+        let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
+        let stays_in_project = self.call_graph.site(&key).is_some_and(|site| {
+            !site.resolution.targets().is_empty() && !site.resolution.may_be_external()
+        });
+        if stays_in_project {
+            return None;
+        }
+        self.models.model_for(call)
     }
-    models.model_for(call)
 }
 
 /// The variable a passed value names, directly or behind `&`.

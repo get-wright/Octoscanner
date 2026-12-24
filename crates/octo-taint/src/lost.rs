@@ -9,8 +9,8 @@
 
 use crate::bind::BoundTaintSpecs;
 use crate::call::{
-    Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
-    filled_receiver, library_model,
+    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_by_source, filled_first_argument,
+    filled_receiver,
 };
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
@@ -322,7 +322,11 @@ impl<'a> LostTaintPass<'a> {
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
                     let mut function = Function {
                         model,
-                        library_models: self.library_models,
+                        library: LibraryCalls {
+                            models: self.library_models,
+                            call_graph: &model.call_graph,
+                            cfg,
+                        },
                         limits: &self.limits,
                         func: fid,
                         cfg,
@@ -548,7 +552,7 @@ pub fn callee_first_file_batches(
 
 struct Function<'a> {
     model: &'a ProgramModel,
-    library_models: &'a LibraryModelCatalog,
+    library: LibraryCalls<'a>,
     limits: &'a TaintLimits<'a>,
     func: FuncId,
     cfg: &'a FunctionCfg,
@@ -810,7 +814,7 @@ impl Function<'_> {
                     .iter()
                     .map(|(_, value)| self.eval(value, env))
                     .collect();
-                let model = library_model(self.library_models, self.cfg, instr.id, call);
+                let model = self.library.model(instr.id, call);
                 let result = if sanitized {
                     0
                 } else if source != 0 {
