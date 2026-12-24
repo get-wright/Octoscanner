@@ -299,6 +299,10 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             &[3],
         ),
         (
+            "from a import f\ndef g(f: T = (  # a name\n        f)):\n    f(1)\n",
+            &[4],
+        ),
+        (
             "from a import f\ng = lambda f=f: f(1)\nfrom b import f\n",
             &[2],
         ),
@@ -373,6 +377,10 @@ fn a_name_that_depends_on_a_branch_may_be_the_import() {
         (
             "try:\n    g()\nexcept E:\n    pass\nelse:\n    from a import f\n    g()\n    f = 1\nfinally:\n    f(1)\n",
             &[10],
+        ),
+        (
+            "try:\n    from a import f\nexcept E:\n    pass\nelse:\n    g()\n    f = 1\nfinally:\n    f(1)\n",
+            &[9],
         ),
         // An import that failed has bound nothing.
         (
@@ -2428,6 +2436,28 @@ fn the_last_of_several_star_imports_counts() {
         ),
         (
             format!("from b import g\nif x:\n    {a}else:\n    {a}"),
+            true,
+            false,
+        ),
+        // One may have been skipped.
+        (
+            format!("for x in y:\n    {a}    if x:\n        continue\n    {b}"),
+            true,
+            true,
+        ),
+        // One that does not have the name changes nothing.
+        (
+            format!("from b import g\nif x:\n    {a}from c import *\n"),
+            true,
+            true,
+        ),
+        (
+            format!("{a}if x:\n    from b import g\nfrom c import *\n"),
+            true,
+            true,
+        ),
+        (
+            format!("from b import g\n{a}from c import *\n"),
             true,
             false,
         ),

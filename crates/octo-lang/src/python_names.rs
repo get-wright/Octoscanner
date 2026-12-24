@@ -65,8 +65,6 @@ const OTHER: u64 = 1;
 /// On some way here, what binds the name comes after every `*`, which would replace it.
 const LAST: u64 = 1 << 63;
 const MAX_IMPORTS: usize = 62;
-/// Stands for every name that only an `import *` may bring.
-const ANY_NAME: &str = "*";
 const MAX_STARS: usize = 64;
 
 impl Values {
@@ -103,16 +101,43 @@ impl Values {
         both
     }
 
+    /// What it is of `self` that it may be in `other`.
+    fn keep(self, other: Self) -> Self {
+        let depends = (self.either | self.maybe) & (other.either | other.maybe);
+        let maybe = self.maybe & other.maybe;
+        Self {
+            named: self.named & other.named,
+            stars: self.stars & other.stars,
+            either: depends & !maybe,
+            maybe,
+        }
+    }
+
     /// What it may be after an `import *`. The module may not have the name, which then stays
     /// what it was.
     fn after_star(self, star: u64) -> Self {
+        // A way on which something else is last goes past the earlier ones.
+        let past = if self.named & LAST == 0 {
+            0
+        } else {
+            self.stars
+        };
         Self {
             named: self.named & !LAST,
             stars: self.stars | star,
             either: self.either & !star,
-            maybe: self.maybe & !star,
+            maybe: (self.maybe | past) & !star,
         }
     }
+}
+
+/// What a binding does.
+#[derive(Copy, Clone)]
+enum Change {
+    /// It gives this name a value.
+    Name(usize, Values),
+    /// An `import *` may give any name one.
+    Star(u64),
 }
 
 struct Tracked {
@@ -148,43 +173,54 @@ enum ScopeKind {
     Comprehension,
 }
 
-/// What each name may be at one place. Only names that are bound are kept.
+/// What each name may be at one place.
 #[derive(Clone, Default)]
-struct State(BTreeMap<usize, Values>);
+struct State {
+    /// Those that something has named.
+    named: BTreeMap<usize, Values>,
+    /// All others, which only an `import *` may bring.
+    others: Values,
+}
 
 impl State {
     fn get(&self, at: usize) -> Values {
-        self.0.get(&at).copied().unwrap_or_default()
+        self.named.get(&at).copied().unwrap_or(self.others)
     }
 
     fn set(&mut self, at: usize, value: Values) {
-        self.0.insert(at, value);
+        self.named.insert(at, value);
     }
 
-    fn add(&mut self, at: usize, value: Values) {
-        self.set(at, self.get(at).or(value));
+    /// Makes of each name it concerns what `merge` says of its values before and after.
+    fn change(&mut self, change: Change, merge: impl Fn(Values, Values) -> Values) {
+        match change {
+            Change::Name(at, value) => self.set(at, merge(self.get(at), value)),
+            Change::Star(star) => {
+                for value in self.named.values_mut().chain([&mut self.others]) {
+                    *value = merge(*value, value.after_star(star));
+                }
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &State, merge: impl Fn(Values, Values) -> Values) {
+        for &at in other.named.keys() {
+            self.named.entry(at).or_insert(self.others);
+        }
+        for (&at, value) in &mut self.named {
+            *value = merge(*value, other.get(at));
+        }
+        self.others = merge(self.others, other.others);
     }
 
     /// Leaves out what the names cannot be in `other`.
     fn keep(&mut self, other: &State) {
-        for (&at, value) in &mut self.0 {
-            let other = other.get(at);
-            let depends = (value.either | value.maybe) & (other.either | other.maybe);
-            let maybe = value.maybe & other.maybe;
-            *value = Values {
-                named: value.named & other.named,
-                stars: value.stars & other.stars,
-                either: depends & !maybe,
-                maybe,
-            };
-        }
+        self.merge(other, Values::keep);
     }
 
     /// Adds what the names may be on another way to the same place.
     fn join(&mut self, other: &State) {
-        for (&at, &value) in &other.0 {
-            self.set(at, self.get(at).join(value));
-        }
+        self.merge(other, Values::join);
     }
 }
 
@@ -377,7 +413,6 @@ impl<'a> Resolver<'a> {
             }
         }
         if star {
-            self.track_name(ANY_NAME);
             for node in &ast.nodes {
                 if node.kind == AstNodeKind::Identifier {
                     self.track_name(ast.slice(node.span));
@@ -405,41 +440,25 @@ impl<'a> Resolver<'a> {
         !self.interrupted
     }
 
-    /// Which names a binding sets, and what each is after it, given what it was.
-    fn apply(
-        &mut self,
-        binding: &Binding<'a>,
-        mut set: impl FnMut(usize, &dyn Fn(Values) -> Values),
-    ) {
-        match binding {
-            Binding::Other(name) | Binding::Default(name, _) => {
-                if let Some(&at) = self.index.get(*name) {
-                    set(at, &|_| Values::named(OTHER));
-                }
+    /// What a binding does; `None` if its name is not followed.
+    fn change(&mut self, binding: &Binding<'a>) -> Option<Change> {
+        let at = binding.name().map(|name| self.index.get(name).copied());
+        let change = match binding {
+            Binding::Other(_) | Binding::Default(..) => {
+                return Some(Change::Name(at??, Values::named(OTHER)));
             }
-            Binding::Import(name, import) => {
-                if let Some(&at) = self.index.get(&**name)
-                    && let Some(number) = place(&mut self.tracked[at].imports, import, MAX_IMPORTS)
-                {
-                    set(at, &|_| Values::named(2 << number));
-                } else {
-                    self.exceeded = true;
-                }
+            Binding::Import(_, import) => {
+                let at = at??;
+                place(&mut self.tracked[at].imports, import, MAX_IMPORTS)
+                    .map(|number| Change::Name(at, Values::named(2 << number)))
             }
             Binding::Star(module, statement) => {
                 let star = (*statement, Arc::clone(module));
-                let Some(number) = place(&mut self.stars, &star, MAX_STARS) else {
-                    self.exceeded = true;
-                    return;
-                };
-                for at in 0..self.tracked.len() {
-                    if !self.tick() {
-                        return;
-                    }
-                    set(at, &|before| before.after_star(1 << number));
-                }
+                place(&mut self.stars, &star, MAX_STARS).map(|number| Change::Star(1 << number))
             }
-        }
+        };
+        self.exceeded |= change.is_none();
+        change
     }
 
     /// Every binding in a statement or expression that belongs to the scope it is written in.
@@ -680,14 +699,16 @@ impl<'a> Resolver<'a> {
                     !binding.name().is_some_and(|name| elsewhere.contains(name))
                 });
                 for (function, binding) in outer {
-                    self.apply(&binding, |at, bind| {
-                        let values = bind(Values::default());
-                        scope.ever.add(at, values);
+                    let Some(change) = self.change(&binding) else {
+                        continue;
+                    };
+                    scope.ever.change(change, Values::or);
+                    if let Change::Name(at, values) = change {
                         let only = Some(function);
                         let shared = scope.shared.entry(at).or_insert(Shared { values, only });
                         shared.values = shared.values.or(values);
                         shared.only = shared.only.filter(|_| shared.only == only);
-                    });
+                    }
                 }
             }
         }
@@ -695,9 +716,9 @@ impl<'a> Resolver<'a> {
             if binding.name().is_some_and(|name| elsewhere.contains(name)) {
                 continue;
             }
-            self.apply(&binding, |at, bind| {
-                scope.ever.add(at, bind(Values::default()))
-            });
+            if let Some(change) = self.change(&binding) {
+                scope.ever.change(change, Values::or);
+            }
         }
         self.scopes.push(scope);
         for name in elsewhere {
@@ -757,20 +778,19 @@ impl<'a> Resolver<'a> {
 
     /// Binds names in order.
     fn bind_all(&mut self, bindings: &[Binding<'a>]) {
-        let mut now = std::mem::take(&mut self.scope().now);
         for binding in bindings {
-            self.apply(binding, |at, bind| now.set(at, bind(now.get(at))));
+            if let Some(change) = self.change(binding) {
+                self.scope().now.change(change, |_, after| after);
+            }
         }
-        self.scope().now = now;
     }
 
     /// Binds names in `state`, though it may not come to that.
     fn may_bind(&mut self, state: &mut State, bindings: &[Binding<'a>]) {
         for binding in bindings {
-            self.apply(binding, |at, bind| {
-                let before = state.get(at);
-                state.set(at, before.join(bind(before)));
-            });
+            if let Some(change) = self.change(binding) {
+                state.change(change, Values::join);
+            }
         }
     }
 
@@ -856,11 +876,11 @@ impl<'a> Resolver<'a> {
                 for &child in children {
                     self.targets(Some(child), &mut names);
                 }
-                let mut now = std::mem::take(&mut self.scope().now);
                 for name in names {
-                    self.apply(&name, |at, _| now.set(at, Values::default()));
+                    if let Some(Change::Name(at, _)) = self.change(&name) {
+                        self.scope().now.set(at, Values::default());
+                    }
                 }
-                self.scope().now = now;
             }
             AstNodeKind::FunctionDef => self.walk_function(children),
             AstNodeKind::Lambda => self.walk_lambda(children),
@@ -932,12 +952,14 @@ impl<'a> Resolver<'a> {
                 self.targets(Some(name), &mut names);
                 self.walk_all(rest);
                 let text = ast.node_text(name);
-                let is_default = |&value: &AstNodeId| {
-                    let before = &ast.text[..ast.node(value).span.start as usize];
-                    let before = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
-                    ast.node_text(value) == text && before.ends_with('=')
-                };
-                if rest.last().is_some_and(is_default) {
+                let after = &ast.text[ast.node(name).span.end as usize..];
+                // A type stands alone or before the value.
+                let has_value = rest.len() == 2 || after.trim_start().starts_with('=');
+                if has_value
+                    && rest
+                        .last()
+                        .is_some_and(|&value| ast.node_text(value) == text)
+                {
                     let values = self.index.get(text).map(|&at| self.lookup(at));
                     names.push(Binding::Default(text, values.unwrap_or_default()));
                 }
@@ -1093,11 +1115,12 @@ impl<'a> Resolver<'a> {
             }
             self.walk(part);
         }
-        self.join(&before);
         // `break` leaves with whatever the body has bound so far.
         let mut names = Vec::new();
         self.bindings(id, &mut names);
-        self.may_bind_now(&names);
+        let mut left = before;
+        self.may_bind(&mut left, &names);
+        self.join(&left);
     }
 
     /// A handler may start after any part of the body.
@@ -1109,6 +1132,7 @@ impl<'a> Resolver<'a> {
         let mut failed = self.scope().now.clone();
         self.walk(body);
         let mut done = self.scope().now.clone();
+        let finished = done.clone();
         // An import that fails binds nothing, and after the last one nothing is left to fail.
         let imports_one = |id| self.statements.get(id).is_some_and(|b| b.len() == 1);
         let before_failing = match ast.child_ids(body) {
@@ -1146,6 +1170,7 @@ impl<'a> Resolver<'a> {
             for &clause in clauses.iter().filter(|&&clause| clause != last) {
                 self.bindings(clause, &mut names);
             }
+            failed.join(&finished);
             self.may_bind(&mut failed, &names);
             self.join(&failed);
             self.walk_all(ast.child_ids(last));
@@ -1203,6 +1228,17 @@ impl<'a> Resolver<'a> {
         let named = tracked.imports.iter().enumerate();
         let named = named.filter(|(number, _)| values.named & (2 << number) != 0);
         let mut imports: Vec<Import> = named.map(|(_, import)| import.clone()).collect();
+        imports.extend(self.star_imports(values, &tracked.name));
+        Meaning {
+            imports,
+            own: values.named & OTHER != 0,
+            replaced: values.named & LAST == 0,
+        }
+    }
+
+    /// Each `import *` that may bring `name`, once.
+    fn star_imports(&self, values: Values, name: &str) -> Vec<Import> {
+        let mut imports = Vec::new();
         for (number, (_, module)) in self.stars.iter().enumerate() {
             let has = |stars: u64| stars & (1 << number) != 0;
             if has(values.stars) {
@@ -1215,24 +1251,18 @@ impl<'a> Resolver<'a> {
                 };
                 let import = Import {
                     star,
-                    ..Import::name(Arc::clone(module), tracked.name.clone())
+                    ..Import::name(Arc::clone(module), name)
                 };
                 imports.retain(|known| *known != import);
                 imports.push(import);
             }
         }
-        Meaning {
-            imports,
-            own: values.named & OTHER != 0,
-            replaced: values.named & LAST == 0,
-        }
+        imports
     }
 
     /// The imports the module's top level ends with.
     fn export(&self, exports: &mut PythonExports) {
-        if let Some(&any) = self.index.get(ANY_NAME) {
-            exports.stars = self.meaning(any, self.lookup(any)).imports;
-        }
+        exports.stars = self.star_imports(self.scopes[0].now.others, "");
         for (at, tracked) in self.tracked.iter().enumerate() {
             let meaning = self.meaning(at, self.lookup(at));
             // What only a `*` may bring is asked for when it is needed.
