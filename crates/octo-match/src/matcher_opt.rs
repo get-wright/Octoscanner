@@ -957,9 +957,7 @@ impl<'a> OptRuleMatcher<'a> {
 
         for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
             let before = self.scratch.doubts.len();
-            self.scratch
-                .doubts
-                .extend(filled.or_own.then_some((src_id, src_id)));
+            self.scratch.doubts.extend(filled.doubt);
             self.bind_filled(pat, &filled.holes, cont);
             self.scratch.doubts.truncate(before);
         }

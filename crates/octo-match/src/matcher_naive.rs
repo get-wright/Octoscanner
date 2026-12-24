@@ -415,9 +415,7 @@ impl<'a> RuleMatcher<'a> {
         let holes = template_holes(pat);
         for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &holes) {
             let mut start = env.clone();
-            start
-                .doubts
-                .extend(filled.or_own.then_some((src_id, src_id)));
+            start.doubts.extend(filled.doubt);
             let bound = filled
                 .holes
                 .into_iter()

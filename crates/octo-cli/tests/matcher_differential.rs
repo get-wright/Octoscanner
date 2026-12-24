@@ -846,7 +846,7 @@ from a import *
 
 #[test]
 fn names_that_may_be_the_same_have_parity() {
-    let source = "from lib import f as a, f as b, clean\nimport lib as m\nif x:\n    a = own\n    m = own\ng(a, b)\ng(b, b)\ng(k(a), k(b))\ng(m.f, b)\nclean(m, 1)\ng(a, c)\n";
+    let source = "from lib import f as a, f as b, clean\nimport lib as m\nif x:\n    a = own\n    m = own\nelif y:\n    from other import f as a\ng(a, b)\ng(b, b)\ng(k(a), k(b))\ng(m.f, b)\nclean(m, 1)\ng(a, c)\n";
     for body in [
         "pattern: g($X, $X)",
         "pattern: $X.clean($X, ...)",
@@ -854,6 +854,8 @@ fn names_that_may_be_the_same_have_parity() {
         "patterns:\n- pattern: g($X, $Y)\n- pattern: g($Y, $X)\n- pattern-not: g($X, $X)",
         "patterns:\n- pattern: g($X, $X)\n- pattern-not: g(lib.f, lib.f)",
         "patterns:\n- pattern: g(lib.f, $X)\n- pattern-not: g($X, $X)",
+        "patterns:\n- pattern: g(lib.f, $X)\n- pattern-not: g(other.f, $X)",
+        "patterns:\n- pattern: g($M.f, $X)\n- pattern-not: g($X, other.f)",
         "patterns:\n- pattern: g(k($X), k($X))\n- pattern-not: g($Y, $Y)",
         "mode: taint\npattern-sources: [{pattern: 'g($X, $X)'}]\npattern-sinks: [{pattern: '$X.clean($X, ...)'}]\npattern-sanitizers: [{pattern: 'g($X, $X)'}, {pattern: '$X.clean($X, ...)'}]",
     ] {

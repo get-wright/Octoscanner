@@ -104,7 +104,7 @@ except ImportError:
 A search for `html.escape(...)` reports `escape(x)`, because it may be that. But a sanitizer or a `pattern-not` hides something, and hiding is only right if the name surely is the import. So:
 
 - a sanitizer matches only through names that cannot be the project's own;
-- a `pattern-not` excludes a match only through such names, unless the match itself rests on the same possible names;
+- a `pattern-not` excludes a match only through such names, unless the match itself rests on the same possible names, each as the same import: what is `a.f` on one path is not `b.f` there, while a name that is only passed on may be either;
 - a `pattern-not` inside a sanitizer excludes already if the name is possible, since that too makes the sanitizer match less;
 - two names under one metavariable, as in `clean($X, $X)`, are surely the same only if both are surely imports, and come from the same place, whichever modules or namespaces pass them on. If they only may be the same, the match counts as resting on these two names, also where they are part of something larger, as in `clean(k(a), k(b))`.
 

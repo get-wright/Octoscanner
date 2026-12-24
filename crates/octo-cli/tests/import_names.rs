@@ -777,6 +777,36 @@ fn names_that_may_be_the_same_hide_no_finding() {
         let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
         assert_lines("python", body, source, lines);
     }
+    // Which import the name is on one path, it is there at every use.
+    let source =
+        "if x:\n    from a import f\nelif y:\n    from b import f\nelse:\n    f = own\ng(f, f)\n";
+    for (except, lines) in [
+        ("g($Z, b.f)", &[7][..]),
+        ("g(b.f, $Z)", &[7]),
+        ("g(b.f, b.f)", &[7]),
+        ("g($Z, a.f)", &[]),
+        ("g(a.f, a.f)", &[]),
+        ("g($Z, $M.f)", &[]),
+        ("g($Z, $Z)", &[]),
+    ] {
+        let body = json!({"patterns": [pattern("g(a.f, $Y)"), {"pattern-not": except}]});
+        assert_lines("python", body, source, lines);
+    }
+    // Also if a module of the project passes it on.
+    let k = "from a import f\n";
+    let source = source.replace("from a", "from k") + "f(1)\n";
+    for (matches, except, expected) in [
+        ("g(k.f, $Y)", "g($Z, a.f)", &[][..]),
+        ("g(a.f, $Y)", "g($Z, k.f)", &[]),
+        ("k.f(1)", "a.f(1)", &[]),
+        ("a.$F(1)", "k.f(1)", &[]),
+        ("g(a.f, $Y)", "g($Z, b.f)", &["m.py:7"]),
+    ] {
+        let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
+        let files = [("k.py", k), ("m.py", &source)];
+        let report = scan(&files, &rule("python", body.clone()), &[]);
+        assert_eq!(places(&report), expected, "{body}");
+    }
     // It is about the names themselves, whatever holds them.
     let source = "from lib import f as a, f as b\nif x:\n    a = own\ng(k(a), k(b))\ng(k(a.h), k(b.h))\ng(k(a), k(b), 1)\nh(a, b, b, a)\n";
     for (matches, except, lines) in [
