@@ -10,7 +10,7 @@ use crate::semantics::{
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
     IncompleteSiteKey, NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
-    literal_equal,
+    TaintClauseKind, literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,8 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct BindingEnv {
     bindings: Vec<(String, Binding)>,
+    /// A name was taken for an import that may be the file's own instead.
+    or_own: bool,
 }
 
 impl BindingEnv {
@@ -46,6 +48,7 @@ impl BindingEnv {
 
     fn merge(&self, ast: &NormalizedAst, other: &BindingEnv) -> Option<Self> {
         let mut merged = self.clone();
+        merged.or_own |= other.or_own;
         for (name, node) in &other.bindings {
             if let Some(existing) = merged.get(name) {
                 if !same_value(ast, existing, *node) {
@@ -125,7 +128,8 @@ impl<'a> RuleMatcher<'a> {
         true
     }
 
-    fn eval_formula(&mut self, formula: &CompiledFormula) -> Vec<MatchHit> {
+    /// `surely` leaves out what only may match, as for a sanitizer, which then hides nothing.
+    fn eval_formula(&mut self, formula: &CompiledFormula, surely: bool) -> Vec<MatchHit> {
         if self.aborted() {
             return Vec::new();
         }
@@ -134,7 +138,9 @@ impl<'a> RuleMatcher<'a> {
                 let Some(pat) = patterns.iter().find(|p| p.language == self.ast.language) else {
                     return Vec::new();
                 };
-                self.match_pattern(pat)
+                let mut hits = self.match_pattern(pat);
+                hits.retain(|hit| !(surely && hit.env.or_own));
+                hits
             }
             CompiledFormula::Either { alternatives } => {
                 let mut out = Vec::new();
@@ -143,7 +149,7 @@ impl<'a> RuleMatcher<'a> {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
-                    out.extend(self.eval_formula(alt));
+                    out.extend(self.eval_formula(alt, surely));
                 }
                 out
             }
@@ -157,7 +163,7 @@ impl<'a> RuleMatcher<'a> {
 
                 // 1. Positive terms joined by exact span equality and compatible bindings.
                 for pos in positives {
-                    let hits = self.eval_formula(pos);
+                    let hits = self.eval_formula(pos, surely);
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -198,7 +204,8 @@ impl<'a> RuleMatcher<'a> {
                     else {
                         return Vec::new();
                     };
-                    let inside_hits = self.match_pattern(pat);
+                    let mut inside_hits = self.match_pattern(pat);
+                    inside_hits.retain(|hit| !(surely && hit.env.or_own));
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -244,7 +251,12 @@ impl<'a> RuleMatcher<'a> {
                             if !self.tick() {
                                 return Vec::new();
                             }
-                            if neg.span == m.span && m.env.merge(self.ast, &neg.env).is_some() {
+                            // What only may be excluded stays, unless it only may match itself.
+                            let excludes = !neg.env.or_own || m.env.or_own || surely;
+                            if excludes
+                                && neg.span == m.span
+                                && m.env.merge(self.ast, &neg.env).is_some()
+                            {
                                 excluded = true;
                                 break;
                             }
@@ -398,9 +410,12 @@ impl<'a> RuleMatcher<'a> {
         let mut out = Vec::new();
         let holes = template_holes(pat);
         for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &holes) {
+            let mut start = env.clone();
+            start.or_own |= filled.or_own;
             let bound = filled
+                .holes
                 .into_iter()
-                .try_fold(env.clone(), |env, (hole, bound)| {
+                .try_fold(start, |env, (hole, bound)| {
                     match &pat.holes.get(hole as usize)?.kind {
                         PatternHoleKind::Metavariable { name } => env.bind(self.ast, name, bound),
                         _ => None,
@@ -985,7 +1000,7 @@ pub(crate) fn match_file_naive_with_control(
         let mut matcher = RuleMatcher::new(ast, limits.max_states, deadline, cancel);
         match compiled {
             CompiledRule::Search { formula } => {
-                let hits = matcher.eval_formula(formula);
+                let hits = matcher.eval_formula(formula, false);
                 if matcher.cancelled {
                     output.cancelled = true;
                     return output;
@@ -1009,7 +1024,8 @@ pub(crate) fn match_file_naive_with_control(
             } => {
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
                     // Each taint clause evaluates in its own independent binding environment.
-                    let hits = matcher.eval_formula(&clause.formula);
+                    let surely = clause.kind == TaintClauseKind::Sanitizer;
+                    let hits = matcher.eval_formula(&clause.formula, surely);
                     if matcher.cancelled {
                         output.cancelled = true;
                         return output;

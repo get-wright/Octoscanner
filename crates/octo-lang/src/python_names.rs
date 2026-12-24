@@ -5,25 +5,22 @@
 //! while an import in one branch leaves a name that may be either. A function body runs later:
 //! it sees the module as it is in the end, and every value the functions around it ever give a
 //! name.
-//!
-//! An import is written here as `module:attributes`: `from a.b import c` binds `c` to `a.b:c`
-//! and `import a.b as z` binds `z` to `a.b:`. A relative module keeps its dots. A name that
-//! `from a.b import *` may bring is `a.b*c`.
 
-use crate::names::{KnownNames, dotted, name_hash};
-use crate::python_index::{is_builtin_exception, is_python_builtin};
+use crate::ParseLimits;
+use crate::names::{Import, ImportTargets, Meaning, UsedImports, name_hash};
+use crate::python_index::{PyImport, import_statement};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, ImportedNames, JumpKind,
-    LiteralKind, NormalizedAst, string_literal_parts,
+    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName, ImportedNames,
+    ImportedNamesBuilder, InternedName, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// What a module makes available and uses of others, without positions.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PythonImports {
-    /// Every imported name the file uses, with the attributes read from it.
-    pub(crate) uses: BTreeSet<Box<str>>,
+    pub(crate) uses: UsedImports,
     pub(crate) exports: PythonExports,
 }
 
@@ -31,9 +28,9 @@ pub struct PythonImports {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PythonExports {
     /// Names bound by an import, with everything they may be. Sorted by name.
-    pub(crate) imported: Vec<(Box<str>, Vec<Box<str>>)>,
-    /// The modules of `from m import *`.
-    pub(crate) stars: Vec<Box<str>>,
+    pub(crate) imported: Vec<(Box<str>, Meaning)>,
+    /// The modules of `from m import *`, in order.
+    pub(crate) stars: Vec<Arc<str>>,
     /// Hashes of the names bound in another way. Sorted.
     pub(crate) defined: Vec<u64>,
     pub(crate) all: DunderAll,
@@ -50,7 +47,7 @@ pub(crate) enum DunderAll {
 }
 
 impl PythonExports {
-    pub(crate) fn imports(&self, name: &str) -> Option<&[Box<str>]> {
+    pub(crate) fn imports(&self, name: &str) -> Option<&Meaning> {
         let at = self
             .imported
             .binary_search_by(|(known, _)| (**known).cmp(name))
@@ -63,23 +60,35 @@ impl PythonExports {
     }
 }
 
-/// Bit 0 of a [`Values`]: bound to something other than an import. Bit `n + 1` stands for the
-/// name's import number `n`. No bits: not bound.
+/// What a name may be: [`OTHER`], and a bit for each of its imports. No bits: not bound.
 type Values = u64;
+/// Bound to something other than an import.
 const OTHER: Values = 1;
-const MAX_IMPORTS: usize = 63;
+/// On some way here, what binds the name comes after every `*`, which would replace it.
+const LAST: Values = 1 << 63;
+/// Import number `n` of a name is bit `n + 1`.
+const MAX_IMPORTS: usize = 62;
 
-struct Tracked<'a> {
-    name: &'a str,
-    imports: Vec<String>,
-    /// The bits of imports by `*`, which count only for a name nothing else binds.
-    stars: Values,
+struct Tracked {
+    name: Box<str>,
+    imports: Vec<Import>,
 }
 
+#[derive(Clone)]
 enum Binding<'a> {
     Other(&'a str),
-    Import(&'a str, String),
-    Star(String),
+    Import(Rc<str>, Import),
+    Star(Arc<str>),
+}
+
+impl Binding<'_> {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Other(name) => Some(name),
+            Self::Import(name, _) => Some(name),
+            Self::Star(_) => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -154,34 +163,64 @@ struct Later<'a> {
 
 struct Resolver<'a> {
     ast: &'a NormalizedAst,
-    known: &'a KnownNames,
-    index: FxHashMap<&'a str, usize>,
-    tracked: Vec<Tracked<'a>>,
+    targets: &'a ImportTargets,
+    limits: &'a ParseLimits<'a>,
+    index: FxHashMap<Box<str>, usize>,
+    tracked: Vec<Tracked>,
+    /// What each import statement binds.
+    statements: FxHashMap<AstNodeId, Rc<[Binding<'a>]>>,
     scopes: Vec<Scope>,
     /// Functions to follow when the module's own statements are done.
     later: Vec<Later<'a>>,
-    names: ImportedNames,
-    uses: BTreeSet<Box<str>>,
+    names: ImportedNamesBuilder,
+    uses: UsedImports,
+    /// The names behind what an identifier was found to be, as the same comes up often.
+    found: FxHashMap<(usize, Values), Rc<FoundNames>>,
     /// Whether the file has a `global` or `nonlocal` statement at all.
     declares_outer: bool,
+    /// A name has more imports than fit in [`Values`].
+    exceeded: bool,
+    steps: u32,
+    interrupted: bool,
 }
 
-pub(crate) fn resolve(ast: &NormalizedAst, known: &KnownNames) -> (ImportedNames, PythonImports) {
+type FoundNames = (Meaning, Vec<InternedName>);
+
+/// What [`resolve`] found out.
+pub(crate) struct Resolved {
+    pub(crate) names: ImportedNames,
+    pub(crate) imports: PythonImports,
+    /// Some names have more meanings than were followed.
+    pub(crate) exceeded: bool,
+}
+
+/// `None` if the time for the file ran out.
+pub(crate) fn resolve(
+    ast: &NormalizedAst,
+    targets: &ImportTargets,
+    limits: &ParseLimits<'_>,
+) -> Option<Resolved> {
     let mut resolver = Resolver {
         ast,
-        known,
+        targets,
+        limits,
         index: FxHashMap::default(),
         tracked: Vec::new(),
+        statements: FxHashMap::default(),
         scopes: Vec::new(),
         later: Vec::new(),
-        names: ImportedNames::default(),
-        uses: BTreeSet::new(),
+        names: ImportedNamesBuilder::default(),
+        uses: UsedImports::default(),
+        found: FxHashMap::default(),
         declares_outer: false,
+        exceeded: false,
+        steps: 0,
+        interrupted: false,
     };
-    let any_import = resolver.track();
+    resolver.track();
     let mut exports = PythonExports::default();
     let body = ast.child_ids(ast.root);
-    if any_import {
+    if !resolver.statements.is_empty() {
         resolver.enter(ScopeKind::Module, body, &[]);
         resolver.walk_all(body);
         resolver.export(&mut exports);
@@ -192,109 +231,241 @@ pub(crate) fn resolve(ast: &NormalizedAst, known: &KnownNames) -> (ImportedNames
         }
     }
     resolver.define(body, &mut exports);
-    resolver.names.finish();
-    let imports = PythonImports {
-        uses: resolver.uses,
-        exports,
-    };
-    (resolver.names, imports)
+    if resolver.interrupted {
+        return None;
+    }
+    let uses = std::mem::take(&mut resolver.uses);
+    Some(Resolved {
+        names: resolver.names.finish(),
+        imports: PythonImports { uses, exports },
+        exceeded: resolver.exceeded,
+    })
 }
+
+/// The name an import has if nothing is known about its module. `import *` only makes that a
+/// guess, and none for a name that is Python's own or private.
+pub(crate) fn name_alone(import: &Import) -> Option<FullName> {
+    // A relative import keeps its dots until its place in the project is known, so `$X.f(...)`
+    // finds `f` and `pkg.m.f(...)` does not.
+    let text = match (&*import.module, &*import.path) {
+        (module, "") => module.to_string(),
+        (module, path) if module.ends_with('.') => format!("{module}{path}"),
+        (module, path) => format!("{module}.{path}"),
+    };
+    if !import.star {
+        return Some(FullName::sure(text));
+    }
+    is_guessable(&import.path).then(|| FullName::guess(text))
+}
+
+/// Whether `from m import *` may be thought to bring the first part of `path`, not knowing `m`.
+pub(crate) fn is_guessable(path: &str) -> bool {
+    let name = path.split('.').next().unwrap_or("");
+    !name.starts_with('_') && BUILTINS.binary_search(&name).is_err()
+}
+
+/// The names of Python's `builtins` module, sorted.
+const BUILTINS: &[&str] = &[
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "Ellipsis",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "False",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "None",
+    "NotADirectoryError",
+    "NotImplemented",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
+    "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TabError",
+    "TimeoutError",
+    "True",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "ZeroDivisionError",
+    "abs",
+    "aiter",
+    "all",
+    "anext",
+    "any",
+    "ascii",
+    "bin",
+    "bool",
+    "breakpoint",
+    "bytearray",
+    "bytes",
+    "callable",
+    "chr",
+    "classmethod",
+    "compile",
+    "complex",
+    "copyright",
+    "credits",
+    "delattr",
+    "dict",
+    "dir",
+    "divmod",
+    "enumerate",
+    "eval",
+    "exec",
+    "exit",
+    "filter",
+    "float",
+    "format",
+    "frozenset",
+    "getattr",
+    "globals",
+    "hasattr",
+    "hash",
+    "help",
+    "hex",
+    "id",
+    "input",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "license",
+    "list",
+    "locals",
+    "map",
+    "max",
+    "memoryview",
+    "min",
+    "next",
+    "object",
+    "oct",
+    "open",
+    "ord",
+    "pow",
+    "print",
+    "property",
+    "quit",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "setattr",
+    "slice",
+    "sorted",
+    "staticmethod",
+    "str",
+    "sum",
+    "super",
+    "tuple",
+    "type",
+    "vars",
+    "zip",
+];
 
 /// The names an `import` statement binds.
-fn import_bindings(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding<'_>> {
-    let text = |id| ast.node_text(id);
-    let path = |id: AstNodeId| -> String {
-        // `[prefix, name?]` or `[parts...]`
-        let mut out = String::new();
-        let mut pending = vec![id];
-        while let Some(id) = pending.pop() {
-            match ast.node(id).kind {
-                AstNodeKind::Identifier => {
-                    if !out.is_empty() && !out.ends_with('.') {
-                        out.push('.');
-                    }
-                    out.push_str(text(id));
-                }
-                _ if ast.child_ids(id).is_empty() => {
-                    out.extend(text(id).chars().filter(|&c| c == '.'));
-                }
-                _ => pending.extend(ast.child_ids(id).iter().rev()),
-            }
-        }
-        out
-    };
-    // `name as alias`, or a dotted name.
-    let entry = |id: AstNodeId| match *ast.child_ids(id) {
-        [name, alias] if ast.node(name).kind == AstNodeKind::Import => {
-            (path(name), Some(text(alias)))
-        }
-        _ => (path(id), None),
-    };
-    let children = ast.child_ids(statement);
-    let Some(after_from) = after_keyword(text(statement), "from") else {
-        return children
-            .iter()
-            .filter_map(|&id| match entry(id) {
-                (module, Some(alias)) => Some(Binding::Import(alias, format!("{module}:"))),
-                (_, None) => {
-                    let first = text(*ast.child_ids(id).first()?);
-                    Some(Binding::Import(first, format!("{first}:")))
-                }
-            })
-            .collect();
-    };
-    if after_from.trim_start().starts_with("__future__") {
-        return Vec::new();
-    }
-    let Some((&module, entries)) = children.split_first() else {
-        return Vec::new();
-    };
-    let module = path(module);
-    entries
-        .iter()
-        .filter_map(|&id| {
-            if text(id) == "*" {
-                return Some(Binding::Star(module.clone()));
-            }
-            let (name, alias) = entry(id);
-            let local = match alias {
-                Some(alias) => alias,
-                None => text(*ast.child_ids(id).first()?),
+fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding<'a>> {
+    let bind = |import| match import {
+        PyImport::Module { module, alias, .. } => {
+            let first = module.split('.').next().unwrap_or(&module);
+            let (name, module) = match &alias {
+                Some(alias) => (alias.as_str(), module.as_str()),
+                None => (first, first),
             };
-            Some(Binding::Import(local, format!("{module}:{name}")))
-        })
-        .collect()
-}
-
-fn after_keyword<'t>(text: &'t str, keyword: &str) -> Option<&'t str> {
-    text.strip_prefix(keyword)
-        .filter(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
-}
-
-fn is_import_statement(ast: &NormalizedAst, id: AstNodeId) -> bool {
-    let node = ast.node(id);
-    let text = ast.node_text(id);
-    node.kind == AstNodeKind::Import
-        && node
-            .parent
-            .is_none_or(|p| ast.node(p).kind != AstNodeKind::Import)
-        && (after_keyword(text, "from").is_some() || after_keyword(text, "import").is_some())
+            Binding::Import(name.into(), Import::module(module.into()))
+        }
+        PyImport::From {
+            level,
+            module,
+            name,
+            alias,
+            ..
+        } => {
+            let module = Arc::from(".".repeat(level) + module.as_deref().unwrap_or(""));
+            if name == "*" {
+                return Binding::Star(module);
+            }
+            let local = alias.as_deref().unwrap_or(&name);
+            Binding::Import(local.into(), Import::name(module, name.as_str()))
+        }
+    };
+    let imports = import_statement(ast, statement).into_iter();
+    imports.map(bind).collect()
 }
 
 impl<'a> Resolver<'a> {
     /// Finds the names worth following: those an import binds, or every name if one is a `*`.
-    fn track(&mut self) -> bool {
-        let mut any = false;
+    fn track(&mut self) {
+        let ast = self.ast;
         let mut star = false;
-        for (at, node) in self.ast.nodes.iter().enumerate() {
+        for (at, node) in ast.nodes.iter().enumerate() {
             match node.kind {
-                AstNodeKind::Import if is_import_statement(self.ast, AstNodeId(at as u32)) => {
-                    for binding in import_bindings(self.ast, AstNodeId(at as u32)) {
-                        any = true;
+                AstNodeKind::Import => {
+                    let id = AstNodeId(at as u32);
+                    let bindings = import_bindings(ast, id);
+                    for binding in &bindings {
                         match binding {
                             Binding::Import(name, _) => self.track_name(name),
                             _ => star = true,
                         }
+                    }
+                    if !bindings.is_empty() {
+                        self.statements.insert(id, bindings.into());
                     }
                 }
                 AstNodeKind::ControlJump => {
@@ -307,57 +478,78 @@ impl<'a> Resolver<'a> {
             }
         }
         if star {
-            for node in &self.ast.nodes {
+            for node in &ast.nodes {
                 if node.kind == AstNodeKind::Identifier {
-                    self.track_name(self.ast.slice(node.span));
+                    self.track_name(ast.slice(node.span));
                 }
             }
         }
-        any
     }
 
-    fn track_name(&mut self, name: &'a str) {
-        let tracked = &mut self.tracked;
-        self.index.entry(name).or_insert_with(|| {
-            tracked.push(Tracked {
-                name,
+    fn track_name(&mut self, name: &str) {
+        if !self.index.contains_key(name) {
+            self.index.insert(name.into(), self.tracked.len());
+            self.tracked.push(Tracked {
+                name: name.into(),
                 imports: Vec::new(),
-                stars: 0,
             });
-            tracked.len() - 1
-        });
+        }
+    }
+
+    /// Whether to go on; asks the clock now and then.
+    fn tick(&mut self) -> bool {
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps.is_multiple_of(1024) {
+            self.interrupted |= self.limits.interrupted();
+        }
+        !self.interrupted
     }
 
     /// Which names a binding sets, and to what.
-    fn apply(&mut self, binding: Binding<'a>, mut set: impl FnMut(usize, Values)) {
+    fn apply(&mut self, binding: &Binding<'a>, mut set: impl FnMut(usize, Values)) {
         match binding {
             Binding::Other(name) => {
-                if let Some(&at) = self.index.get(name) {
-                    set(at, OTHER);
+                if let Some(&at) = self.index.get(*name) {
+                    set(at, OTHER | LAST);
                 }
             }
-            Binding::Import(name, target) => {
-                if let Some(&at) = self.index.get(name)
-                    && let Some(bit) = self.tracked[at].import(target, false)
+            Binding::Import(name, import) => {
+                if let Some(&at) = self.index.get(&**name)
+                    && let Some(bit) = self.bit(at, || import.clone())
                 {
-                    set(at, bit);
+                    set(at, bit | LAST);
                 }
             }
             Binding::Star(module) => {
                 for at in 0..self.tracked.len() {
-                    let name = self.tracked[at].name;
-                    if name.starts_with('_')
-                        || is_python_builtin(name)
-                        || is_builtin_exception(name)
-                    {
-                        continue;
+                    if !self.tick() {
+                        return;
                     }
-                    if let Some(bit) = self.tracked[at].import(format!("{module}*{name}"), true) {
+                    let name = self.tracked[at].name.clone();
+                    if let Some(bit) = self.bit(at, || Import::star(Arc::clone(module), name)) {
                         set(at, bit);
                     }
                 }
             }
         }
+    }
+
+    /// The bit that stands for an import of a name.
+    fn bit(&mut self, at: usize, import: impl FnOnce() -> Import) -> Option<Values> {
+        let imports = &mut self.tracked[at].imports;
+        let import = import();
+        let number = match imports.iter().position(|known| *known == import) {
+            Some(number) => number,
+            None if imports.len() < MAX_IMPORTS => {
+                imports.push(import);
+                imports.len() - 1
+            }
+            None => {
+                self.exceeded = true;
+                return None;
+            }
+        };
+        Some(2 << number)
     }
 
     /// Every binding in a statement or expression that belongs to the scope it is written in.
@@ -367,9 +559,12 @@ impl<'a> Resolver<'a> {
         let node = ast.node(id);
         match node.kind {
             AstNodeKind::Import => {
-                if is_import_statement(ast, id) {
-                    out.extend(import_bindings(ast, id));
-                }
+                out.extend(
+                    self.statements
+                        .get(&id)
+                        .into_iter()
+                        .flat_map(|b| b.iter().cloned()),
+                );
                 return;
             }
             AstNodeKind::FunctionDef | AstNodeKind::ClassDef => {
@@ -391,6 +586,7 @@ impl<'a> Resolver<'a> {
                 self.targets(children.last().copied(), out);
             }
             _ if self.is_case(id) => self.captures(children[0], out),
+            _ if self.is_type_alias(id) => self.targets(children.first().copied(), out),
             _ => {}
         }
         for &child in children {
@@ -407,6 +603,29 @@ impl<'a> Resolver<'a> {
         matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
             && self.ast.node_text(id).starts_with("case")
             && self.ast.child_ids(id).len() > 1
+    }
+
+    /// `type name = ...`
+    fn is_type_alias(&self, id: AstNodeId) -> bool {
+        let is_target = |id: &AstNodeId| self.ast.node(*id).kind == AstNodeKind::Container;
+        matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
+            && self.ast.node_text(id).starts_with("type ")
+            && self.ast.child_ids(id).first().is_some_and(is_target)
+    }
+
+    /// The `[T]` of `def f[T](x)` and `class C[T]`.
+    fn is_type_parameters(&self, id: AstNodeId) -> bool {
+        matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
+            && self.ast.node_text(id).starts_with('[')
+    }
+
+    /// `name: type` without a value, which binds nothing.
+    fn is_annotation(&self, id: AstNodeId) -> bool {
+        let ast = self.ast;
+        matches!(*ast.child_ids(id), [target, _] if {
+            let after = ast.node(target).span.end as usize;
+            ast.text[after..].trim_start().starts_with(':')
+        })
     }
 
     /// The names an assignment target binds. `a.b` and `a[0]` bind none.
@@ -454,10 +673,11 @@ impl<'a> Resolver<'a> {
             if !declared.is_empty() {
                 let mut own = Vec::new();
                 self.bindings(body, &mut own);
-                out.extend(own.into_iter().filter(|binding| match binding {
-                    Binding::Other(name) | Binding::Import(name, _) => declared.contains(name),
-                    Binding::Star(_) => false,
-                }));
+                out.extend(
+                    own.into_iter().filter(|binding| {
+                        binding.name().is_some_and(|name| declared.contains(name))
+                    }),
+                );
             }
         }
         for &child in children {
@@ -493,9 +713,9 @@ impl<'a> Resolver<'a> {
         };
         for parameter in parameters {
             if let Binding::Other(name) = parameter
-                && let Some(&at) = self.index.get(name)
+                && let Some(&at) = self.index.get(*name)
             {
-                scope.now.set(at, OTHER);
+                scope.now.set(at, OTHER | LAST);
             }
         }
         scope.ever = scope.now.clone();
@@ -522,7 +742,7 @@ impl<'a> Resolver<'a> {
                     self.outer_bindings(id, jump, &mut outer);
                 }
                 for binding in outer {
-                    self.apply(binding, |at, value| {
+                    self.apply(&binding, |at, value| {
                         scope.ever.add(at, value);
                         scope.shared.insert(at);
                     });
@@ -530,12 +750,10 @@ impl<'a> Resolver<'a> {
             }
         }
         for binding in own {
-            if let Binding::Other(name) | Binding::Import(name, _) = &binding
-                && elsewhere.contains(name)
-            {
+            if binding.name().is_some_and(|name| elsewhere.contains(name)) {
                 continue;
             }
-            self.apply(binding, |at, value| scope.ever.add(at, value));
+            self.apply(&binding, |at, value| scope.ever.add(at, value));
         }
         self.scopes.push(scope);
     }
@@ -558,26 +776,23 @@ impl<'a> Resolver<'a> {
             if scope.kind == ScopeKind::Module
                 || (bound && (scope.kind != ScopeKind::Class || values != 0))
             {
-                let stars = self.tracked[at].stars;
-                return if values & !stars != 0 {
-                    values & !stars
-                } else {
-                    values
-                };
+                return values;
             }
             current &= scope.kind != ScopeKind::Function;
         }
         0
     }
 
-    fn bind_all(&mut self, bindings: Vec<Binding<'a>>, replace: bool) {
+    /// Binds names in order. `replace` is false if it may not come to that.
+    fn bind_all(&mut self, bindings: &[Binding<'a>], replace: bool) {
         for binding in bindings {
-            // `*` may not include a name an earlier `*` does.
-            let replace = replace && !matches!(binding, Binding::Star(_));
+            let star = matches!(binding, Binding::Star(_));
             let mut now = std::mem::take(&mut self.scope().now);
-            self.apply(binding, |at, value| match replace {
-                true => now.set(at, value),
-                false => now.add(at, value),
+            self.apply(binding, |at, value| match (replace, star) {
+                (true, false) => now.set(at, value),
+                // The module may not have the name, which then stays what it was.
+                (true, true) => now.set(at, now.get(at) & !LAST | value),
+                (false, _) => now.add(at, value),
             });
             self.scope().now = now;
         }
@@ -600,6 +815,9 @@ impl<'a> Resolver<'a> {
 
     /// Follows one statement or expression in the order it runs.
     fn walk(&mut self, id: AstNodeId) {
+        if !self.tick() {
+            return;
+        }
         let ast = self.ast;
         let node = ast.node(id);
         let children = ast.child_ids(id);
@@ -614,8 +832,9 @@ impl<'a> Resolver<'a> {
                 self.walk_all(children.get(1..).unwrap_or_default());
             }
             AstNodeKind::Import => {
-                if is_import_statement(ast, id) {
-                    self.bind_all(import_bindings(ast, id), true);
+                if let Some(bindings) = self.statements.get(&id).cloned() {
+                    self.bind_all(&bindings, true);
+                    self.use_modules(id);
                 }
             }
             AstNodeKind::ControlJump | AstNodeKind::Return | AstNodeKind::Raise => {
@@ -633,7 +852,9 @@ impl<'a> Resolver<'a> {
             }
             AstNodeKind::Assign | AstNodeKind::NamedExpr => {
                 self.walk_all(children.get(1..).unwrap_or_default());
-                if let Some(&target) = children.first() {
+                if let Some(&target) = children.first()
+                    && !(node.kind == AstNodeKind::Assign && self.is_annotation(id))
+                {
                     self.assign(target);
                 }
             }
@@ -659,7 +880,7 @@ impl<'a> Resolver<'a> {
                 }
                 let mut now = std::mem::take(&mut self.scope().now);
                 for name in names {
-                    self.apply(name, |at, _| now.set(at, 0));
+                    self.apply(&name, |at, _| now.set(at, 0));
                 }
                 self.scope().now = now;
             }
@@ -669,9 +890,15 @@ impl<'a> Resolver<'a> {
                 let [name, bases @ .., body] = children else {
                     return;
                 };
-                self.walk_all(bases);
+                let mut parameters = Vec::new();
+                for &part in bases {
+                    match self.is_type_parameters(part) {
+                        true => self.targets(Some(part), &mut parameters),
+                        false => self.walk(part),
+                    }
+                }
                 let body = std::slice::from_ref(body);
-                self.enter(ScopeKind::Class, body, &[]);
+                self.enter(ScopeKind::Class, body, &parameters);
                 self.walk_all(body);
                 self.scopes.pop();
                 self.assign(*name);
@@ -682,11 +909,15 @@ impl<'a> Resolver<'a> {
             AstNodeKind::If => self.walk_if(children),
             AstNodeKind::Loop => self.walk_loop(id, children),
             AstNodeKind::Try => self.walk_try(children),
+            _ if self.is_type_alias(id) => {
+                self.walk_all(&children[1..]);
+                self.assign(children[0]);
+            }
             _ if self.is_case(id) => {
                 let before = self.scope().now.clone();
                 let mut captured = Vec::new();
                 self.captures(children[0], &mut captured);
-                self.bind_all(captured, true);
+                self.bind_all(&captured, true);
                 self.walk_all(&children[1..]);
                 self.join(&before);
             }
@@ -708,7 +939,7 @@ impl<'a> Resolver<'a> {
                 _ => pending.extend(self.ast.child_ids(id)),
             }
         }
-        self.bind_all(names, true);
+        self.bind_all(&names, true);
     }
 
     /// The names of a parameter list; their defaults and types are read outside the function.
@@ -734,7 +965,9 @@ impl<'a> Resolver<'a> {
         let mut parameters = Vec::new();
         for &part in signature {
             if self.ast.node(part).kind == AstNodeKind::Parameters {
-                parameters = self.parameters(part);
+                parameters.extend(self.parameters(part));
+            } else if self.is_type_parameters(part) {
+                self.targets(Some(part), &mut parameters);
             } else {
                 self.walk(part);
             }
@@ -803,7 +1036,7 @@ impl<'a> Resolver<'a> {
             for &target in targets {
                 self.targets(Some(target), &mut names);
             }
-            self.bind_all(names, true);
+            self.bind_all(&names, true);
             let scope = self.scope();
             scope.ever.clone_from(&scope.now);
         }
@@ -814,7 +1047,7 @@ impl<'a> Resolver<'a> {
         // `:=` inside binds outside.
         let mut names = Vec::new();
         self.bindings(id, &mut names);
-        self.bind_all(names, false);
+        self.bind_all(&names, false);
     }
 
     fn walk_if(&mut self, children: &[AstNodeId]) {
@@ -853,25 +1086,30 @@ impl<'a> Resolver<'a> {
         for &child in children {
             self.bindings(child, &mut names);
         }
-        if self.is_for(id)
-            && let [target, iterable, rest @ ..] = children
-        {
-            self.walk(*iterable);
-            let before = self.scope().now.clone();
-            self.bind_all(names, false);
-            self.assign(*target);
-            self.walk_all(rest);
-            self.join(&before);
-        } else {
-            let before = self.scope().now.clone();
-            self.bind_all(names, false);
-            self.walk_all(children);
-            self.join(&before);
+        let (target, rest) = match children {
+            [target, iterable, rest @ ..] if self.is_for(id) => {
+                self.walk(*iterable);
+                (Some(*target), rest)
+            }
+            _ => (None, children),
+        };
+        let before = self.scope().now.clone();
+        self.bind_all(&names, false);
+        if let Some(target) = target {
+            self.assign(target);
         }
+        for &part in rest {
+            if self.ast.node(part).kind == AstNodeKind::Else {
+                // It may run without the body.
+                self.join(&before);
+            }
+            self.walk(part);
+        }
+        self.join(&before);
         // `break` leaves with whatever the body has bound so far.
         let mut names = Vec::new();
         self.bindings(id, &mut names);
-        self.bind_all(names, false);
+        self.bind_all(&names, false);
     }
 
     /// A handler may start after any part of the body.
@@ -886,7 +1124,7 @@ impl<'a> Resolver<'a> {
         let mut names = Vec::new();
         self.bindings(body, &mut names);
         std::mem::swap(&mut self.scope().now, &mut failed);
-        self.bind_all(names, false);
+        self.bind_all(&names, false);
         std::mem::swap(&mut self.scope().now, &mut failed);
         let mut handled = State::default();
         let mut last = None;
@@ -914,7 +1152,7 @@ impl<'a> Resolver<'a> {
             self.scope().now = after;
             let mut names = Vec::new();
             self.bindings(last, &mut names);
-            self.bind_all(names, true);
+            self.bind_all(&names, true);
         }
     }
 
@@ -924,60 +1162,95 @@ impl<'a> Resolver<'a> {
             return;
         };
         let values = self.lookup(at);
-        for number in 0..self.tracked[at].imports.len() {
-            if values & (2 << number) == 0 {
-                continue;
+        if values & !(OTHER | LAST) == 0 {
+            return;
+        }
+        let found = match self.found.get(&(at, values)) {
+            Some(found) => Rc::clone(found),
+            None => {
+                let meaning = self.meaning(at, values);
+                let names = meaning.names("", self.targets, name_alone);
+                let names = names.iter().map(|name| self.names.intern(name));
+                let found = Rc::new((meaning, names.collect()));
+                self.found.insert((at, values), Rc::clone(&found));
+                found
             }
-            let mut name = self.tracked[at].imports[number].clone();
-            self.record(id, &name, true);
-            // `name.a.b`: a module of the project may pass on what it imported.
-            let mut inner = id;
-            while let Some(outer) = ast.node(inner).parent
-                && ast.node(outer).kind == AstNodeKind::Attribute
-                && let [base, attribute] = *ast.child_ids(outer)
-                && base == inner
-            {
-                if !name.ends_with(':') {
-                    name.push('.');
+        };
+        let (meaning, names) = &*found;
+        for &name in names {
+            self.names.insert(id, name);
+        }
+        // `name.a.b`: a module of the project may pass on what it imported.
+        let mut attributes = String::new();
+        let mut inner = id;
+        while let Some(outer) = ast.node(inner).parent
+            && ast.node(outer).kind == AstNodeKind::Attribute
+            && let [base, attribute] = *ast.child_ids(outer)
+            && base == inner
+        {
+            if !attributes.is_empty() {
+                attributes.push('.');
+            }
+            attributes.push_str(ast.node_text(attribute));
+            for name in self.targets.get(meaning, &attributes).unwrap_or_default() {
+                let name = self.names.intern(name);
+                self.names.insert(outer, name);
+            }
+            inner = outer;
+        }
+        self.uses.add(meaning, &attributes);
+    }
+
+    /// The modules an import statement names.
+    fn use_modules(&mut self, statement: AstNodeId) {
+        let ast = self.ast;
+        let modules: Vec<_> = match ast.node_text(statement).starts_with("from") {
+            true => ast.child_ids(statement).iter().take(1).collect(),
+            false => ast.child_ids(statement).iter().collect(),
+        };
+        let imports = import_statement(ast, statement);
+        for (&&node, import) in modules.iter().zip(&imports) {
+            let (level, module) = match import {
+                PyImport::Module { module, .. } => (0, module.as_str()),
+                PyImport::From { level, module, .. } => (*level, module.as_deref().unwrap_or("")),
+            };
+            let module = Arc::from(".".repeat(level) + module);
+            let import = Import::module(module);
+            let meaning = Meaning::of(import.clone());
+            for name in meaning.names("", self.targets, name_alone) {
+                let name = self.names.intern(&name);
+                for node in written_module(ast, node) {
+                    self.names.insert_in_import(node, name);
                 }
-                name.push_str(ast.node_text(attribute));
-                self.record(outer, &name, false);
-                inner = outer;
             }
-            if !self.uses.contains(name.as_str()) {
-                self.uses.insert(name.into());
-            }
+            self.uses.modules.insert(import);
         }
     }
 
-    fn record(&mut self, id: AstNodeId, import: &str, itself: bool) {
-        match self.known.get(import) {
-            Some(names) => {
-                for name in names {
-                    self.names.insert(id, name);
-                }
-            }
-            None if itself => self.names.insert(id, &dotted(import)),
-            None => {}
+    fn meaning(&self, at: usize, values: Values) -> Meaning {
+        let imports = self.tracked[at].imports.iter().enumerate();
+        Meaning {
+            imports: imports
+                .filter(|(number, _)| values & (2 << number) != 0)
+                .map(|(_, import)| import.clone())
+                .collect(),
+            own: values & OTHER != 0,
+            replaced: values & LAST == 0,
         }
     }
 
     /// The imports the module's top level ends with.
     fn export(&self, exports: &mut PythonExports) {
         for (at, tracked) in self.tracked.iter().enumerate() {
-            let values = self.lookup(at) & !tracked.stars;
-            let names: Vec<Box<str>> = tracked
-                .imports
-                .iter()
-                .enumerate()
-                .filter(|(number, _)| values & (2 << number) != 0)
-                .map(|(_, import)| import.as_str().into())
-                .collect();
-            if !names.is_empty() {
-                exports.imported.push((tracked.name.into(), names));
+            let meaning = self.meaning(at, self.lookup(at));
+            // What only a `*` may bring is asked for when it is needed.
+            if meaning.imports.iter().any(|import| !import.star)
+                || (meaning.own && !meaning.imports.is_empty())
+            {
+                exports.imported.push((tracked.name.clone(), meaning));
             }
         }
-        exports.imported.sort_unstable();
+        exports.imported.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
     /// The other names of the module's top level, `__all__` and `import *`.
@@ -995,17 +1268,18 @@ impl<'a> Resolver<'a> {
             match binding {
                 Binding::Other("__all__") => lists += 1,
                 Binding::Other(name) => exports.defined.push(name_hash(name)),
-                Binding::Star(module) => exports.stars.push(module.into()),
+                Binding::Star(module) => {
+                    exports.stars.retain(|known| *known != module);
+                    exports.stars.push(module);
+                }
                 Binding::Import(..) => {}
             }
         }
         exports.defined.sort_unstable();
         exports.defined.dedup();
-        exports.stars.sort_unstable();
-        exports.stars.dedup();
         if lists > 0 {
             let listed = body.iter().find_map(|&id| match *ast.child_ids(id) {
-                [target, value]
+                [target, .., value]
                     if ast.node(id).kind == AstNodeKind::Assign
                         && ast.node_text(target) == "__all__" =>
                 {
@@ -1023,26 +1297,24 @@ impl<'a> Resolver<'a> {
     }
 }
 
-impl Tracked<'_> {
-    /// The bit that stands for an import, or `None` for a name with too many of them.
-    fn import(&mut self, target: String, star: bool) -> Option<Values> {
-        let number = match self.imports.iter().position(|known| *known == target) {
-            Some(number) => number,
-            None if self.imports.len() < MAX_IMPORTS => {
-                self.imports.push(target);
-                self.imports.len() - 1
-            }
-            None => return None,
-        };
-        let bit = 2 << number;
-        if star {
-            self.stars |= bit;
-        }
-        Some(bit)
+/// The module in `from m import x`, or in one entry of `import a, b as c`. A metavariable binds
+/// the whole of a dotted name, and what is inside if that is a single part.
+fn written_module(ast: &NormalizedAst, mut id: AstNodeId) -> impl Iterator<Item = AstNodeId> {
+    if let [name, alias] = *ast.child_ids(id)
+        && ast.node(name).kind == AstNodeKind::Import
+        && ast.node(alias).kind == AstNodeKind::Identifier
+    {
+        id = name;
     }
+    let only = match *ast.child_ids(id) {
+        [only] => Some(only),
+        _ => None,
+    };
+    [id].into_iter().chain(only)
 }
 
-fn string_list(ast: &NormalizedAst, id: AstNodeId) -> Option<Vec<Box<str>>> {
+/// The strings of a list or tuple that holds nothing else.
+pub(crate) fn string_list(ast: &NormalizedAst, id: AstNodeId) -> Option<Vec<Box<str>>> {
     if !matches!(
         ast.node(id).detail,
         AstNodeDetail::Container(ContainerKind::List | ContainerKind::Tuple)

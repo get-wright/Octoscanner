@@ -6,6 +6,7 @@
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
 use crate::python_modules::{PythonModule, PythonModules, PythonRoot, RootKind};
+use crate::python_names::string_list;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind, IlNodeId,
@@ -462,8 +463,7 @@ impl<'a> SummaryExtractor<'a> {
             let node = self.ast.node(id);
             match node.kind {
                 AstNodeKind::Import => {
-                    let text = self.ast.node_text(id);
-                    let parsed = parse_import_statement(text, node.span);
+                    let parsed = import_statement(self.ast, id);
                     if is_module_level {
                         self.summary.imports.extend(parsed);
                     } else if let Some(fidx) = enclosing_func_idx {
@@ -544,8 +544,8 @@ impl<'a> SummaryExtractor<'a> {
         }
         let name = self.ast.node_text(target);
         if name == "__all__" {
-            if let Some(exports) = extract_static_string_list(self.ast, rhs) {
-                self.summary.all_exports = Some(exports);
+            if let Some(exports) = string_list(self.ast, rhs) {
+                self.summary.all_exports = Some(exports.into_iter().map(String::from).collect());
             } else {
                 // Non-static `__all__` is outside the Python precision tier.
                 self.summary.incomplete.push(IncompleteSiteKey::new(
@@ -769,48 +769,6 @@ fn extract_param_type_hints(ast: &NormalizedAst, params_node: AstNodeId) -> Vec<
     out
 }
 
-fn extract_static_string_list(ast: &NormalizedAst, node_id: AstNodeId) -> Option<Vec<String>> {
-    let node = ast.node(node_id);
-    if node.kind != AstNodeKind::Container
-        || !matches!(
-            node.detail,
-            AstNodeDetail::Container(
-                octo_core::ContainerKind::List | octo_core::ContainerKind::Tuple
-            )
-        )
-    {
-        return None;
-    }
-    let mut items = Vec::new();
-    for &child in ast.child_ids(node_id) {
-        let cn = ast.node(child);
-        if cn.kind != AstNodeKind::Literal {
-            return None;
-        }
-        let raw = ast.node_text(child).trim();
-        let unquoted = unquote_python_string(raw)?;
-        items.push(unquoted);
-    }
-    Some(items)
-}
-
-fn unquote_python_string(s: &str) -> Option<String> {
-    let trimmed = s.trim();
-    if trimmed.len() >= 6
-        && ((trimmed.starts_with("\"\"\"") && trimmed.ends_with("\"\"\""))
-            || (trimmed.starts_with("'''") && trimmed.ends_with("'''")))
-    {
-        return Some(trimmed[3..trimmed.len() - 3].to_string());
-    }
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return Some(trimmed[1..trimmed.len() - 1].to_string());
-    }
-    None
-}
-
 fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
     match ast.node(id).kind {
         AstNodeKind::Identifier => Some(ast.node_text(id).to_string()),
@@ -1008,113 +966,81 @@ fn inspect_receiver(
     }
 }
 
-/// Parses a Python `import` or `from ... import ...` statement slice into [`PyImport`] entries.
-fn parse_import_statement(raw: &str, span: ByteSpan) -> Vec<PyImport> {
-    let cleaned = strip_python_comments_and_parens(raw);
-    let trimmed = cleaned.trim();
-    if let Some(rest) = trimmed.strip_prefix("from ") {
-        let Some((mod_part, names_part)) = rest.split_once(" import ") else {
-            return Vec::new();
-        };
-        let mod_trim = mod_part.trim();
-        let level = mod_trim.bytes().take_while(|&b| b == b'.').count();
-        let rem = mod_trim[level..].trim();
-        let module = if rem.is_empty() {
-            None
-        } else {
-            Some(rem.to_string())
-        };
-        if level == 0 && module.as_deref() == Some("__future__") {
-            return Vec::new();
+/// What a Python `import` or `from ... import ...` statement imports; nothing for the parts of
+/// one, which are also [`AstNodeKind::Import`] nodes, and for `from __future__`.
+pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImport> {
+    let node = ast.node(id);
+    let is_part = |parent: AstNodeId| ast.node(parent).kind == AstNodeKind::Import;
+    if node.kind != AstNodeKind::Import || node.parent.is_some_and(is_part) {
+        return Vec::new();
+    }
+    let text = ast.node_text(id);
+    let starts_with = |keyword| {
+        let rest = text.strip_prefix(keyword);
+        rest.is_some_and(|rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    };
+    let span = node.span;
+    let children = ast.child_ids(id);
+    if starts_with("import") {
+        let entries = children.iter().map(|&entry| import_entry(ast, entry));
+        return entries
+            .map(|(module, alias)| PyImport::Module {
+                module,
+                alias,
+                span,
+            })
+            .collect();
+    }
+    let Some((&module, entries)) = children.split_first().filter(|_| starts_with("from")) else {
+        return Vec::new();
+    };
+    let module = dotted_path(ast, module);
+    let name = module.trim_start_matches('.');
+    if module == "__future__" {
+        return Vec::new();
+    }
+    let entries = entries.iter().map(|&entry| match ast.node_text(entry) {
+        "*" => ("*".to_string(), None),
+        _ => import_entry(ast, entry),
+    });
+    entries
+        .map(|(entry, alias)| PyImport::From {
+            level: module.len() - name.len(),
+            module: (!name.is_empty()).then(|| name.to_string()),
+            name: entry,
+            alias,
+            span,
+        })
+        .collect()
+}
+
+/// `name as alias`, or a name alone.
+fn import_entry(ast: &NormalizedAst, id: AstNodeId) -> (String, Option<String>) {
+    match *ast.child_ids(id) {
+        [name, alias] if ast.node(name).kind == AstNodeKind::Import => {
+            (dotted_path(ast, name), Some(ast.node_text(alias).into()))
         }
-        let mut out = Vec::new();
-        for item in names_part.split(',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if item == "*" {
-                out.push(PyImport::From {
-                    level,
-                    module: module.clone(),
-                    name: "*".to_string(),
-                    alias: None,
-                    span,
-                });
-            } else if let Some((orig, alias)) = split_as_clause(item) {
-                out.push(PyImport::From {
-                    level,
-                    module: module.clone(),
-                    name: orig.to_string(),
-                    alias: Some(alias.to_string()),
-                    span,
-                });
-            } else {
-                out.push(PyImport::From {
-                    level,
-                    module: module.clone(),
-                    name: item.to_string(),
-                    alias: None,
-                    span,
-                });
-            }
-        }
-        out
-    } else if let Some(rest) = trimmed.strip_prefix("import ") {
-        let mut out = Vec::new();
-        for item in rest.split(',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if let Some((orig, alias)) = split_as_clause(item) {
-                out.push(PyImport::Module {
-                    module: orig.to_string(),
-                    alias: Some(alias.to_string()),
-                    span,
-                });
-            } else {
-                out.push(PyImport::Module {
-                    module: item.to_string(),
-                    alias: None,
-                    span,
-                });
-            }
-        }
-        out
-    } else {
-        Vec::new()
+        _ => (dotted_path(ast, id), None),
     }
 }
 
-fn strip_python_comments_and_parens(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for line in s.lines() {
-        let code = match line.find('#') {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
-        for ch in code.chars() {
-            if matches!(ch, '(' | ')' | '\\' | '\r' | '\n' | '\t') {
-                out.push(' ');
-            } else {
-                out.push(ch);
+/// `a.b.c`, or `..a.b` for a relative import.
+fn dotted_path(ast: &NormalizedAst, id: AstNodeId) -> String {
+    let mut path = String::new();
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        match (ast.node(id).kind, ast.child_ids(id)) {
+            (AstNodeKind::Identifier, _) => {
+                if !path.is_empty() && !path.ends_with('.') {
+                    path.push('.');
+                }
+                path.push_str(ast.node_text(id));
             }
+            (_, []) => path.extend(ast.node_text(id).chars().filter(|&c| c == '.')),
+            (_, parts) => pending.extend(parts.iter().rev()),
         }
-        out.push(' ');
     }
-    out
-}
-
-fn split_as_clause(item: &str) -> Option<(&str, &str)> {
-    let (lhs, rhs) = item.split_once(" as ")?;
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
-    if lhs.is_empty() || rhs.is_empty() {
-        None
-    } else {
-        Some((lhs, rhs))
-    }
+    path
 }
 
 // =============================================================================
@@ -2583,79 +2509,6 @@ impl<'a> PyResolver<'a> {
     }
 }
 
-/// The module a relative import with `level` dots means in a file called `cur_mod`.
-pub(crate) fn relative_module(
-    (cur_mod, is_pkg): &(String, bool),
-    level: usize,
-    module: Option<&str>,
-) -> Option<String> {
-    let mut pkg_parts: Vec<&str> = if cur_mod.is_empty() {
-        Vec::new()
-    } else {
-        cur_mod.split('.').collect()
-    };
-    // Non-package modules drop their module leaf first (level 1 = current package).
-    let pops = if *is_pkg {
-        level.saturating_sub(1)
-    } else {
-        level
-    };
-    for _ in 0..pops {
-        pkg_parts.pop();
-    }
-    if let Some(m) = module
-        && !m.is_empty()
-    {
-        for seg in m.split('.') {
-            pkg_parts.push(seg);
-        }
-    }
-    if pkg_parts.is_empty() {
-        None
-    } else {
-        Some(pkg_parts.join("."))
-    }
-}
-
-/// The file each dotted module name means under `roots`, and the name of each file with whether
-/// it is a package. `files` are in path order.
-/// Packages (`pkg/__init__.py`) always shadow sibling modules (`pkg.py`) in Python.
-pub(crate) fn map_modules<'a>(
-    files: impl Iterator<Item = (&'a str, FileId)>,
-    roots: &[String],
-) -> (BTreeMap<String, FileId>, FxHashMap<FileId, (String, bool)>) {
-    let mut module_to_file: BTreeMap<String, FileId> = BTreeMap::new();
-    let mut module_is_pkg: BTreeMap<String, bool> = BTreeMap::new();
-    let mut file_to_module: FxHashMap<FileId, (String, bool)> = FxHashMap::default();
-    let mut insert_mod = |mod_name: &str, is_pkg: bool, fid: FileId| {
-        let should_insert = match module_is_pkg.get(mod_name) {
-            None => true,
-            Some(&prev_is_pkg) => is_pkg && !prev_is_pkg,
-        };
-        if should_insert {
-            module_to_file.insert(mod_name.to_string(), fid);
-            module_is_pkg.insert(mod_name.to_string(), is_pkg);
-        }
-    };
-    for (rel_path, file_id) in files {
-        let mut assigned = false;
-        for root in roots {
-            if let Some((mod_name, is_pkg)) = path_to_module_name(rel_path, root) {
-                insert_mod(&mod_name, is_pkg, file_id);
-                if !assigned {
-                    file_to_module.insert(file_id, (mod_name, is_pkg));
-                    assigned = true;
-                }
-            }
-        }
-        if !assigned && let Some((mod_name, is_pkg)) = path_to_module_name(rel_path, "") {
-            insert_mod(&mod_name, is_pkg, file_id);
-            file_to_module.insert(file_id, (mod_name, is_pkg));
-        }
-    }
-    (module_to_file, file_to_module)
-}
-
 /// Notes where modules that the project lacks would have been, so that watching sees them come.
 fn probe_missing_modules(
     modules: &FxHashSet<String>,
@@ -2836,6 +2689,17 @@ pub(crate) fn path_to_module_name(rel_path: &str, root: &str) -> Option<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octo_core::LanguageId;
+
+    fn parse_import_statement(text: &str, at: ByteSpan) -> Vec<PyImport> {
+        let ast = crate::parse_and_lower_file(FileId(0), LanguageId::Python, text.into()).ast;
+        let mut imports = import_statement(&ast, ast.child_ids(ast.root)[0]);
+        for import in &mut imports {
+            let (PyImport::Module { span, .. } | PyImport::From { span, .. }) = import;
+            *span = at;
+        }
+        imports
+    }
 
     #[test]
     fn parse_import_variants() {

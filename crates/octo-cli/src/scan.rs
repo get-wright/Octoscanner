@@ -1,3 +1,4 @@
+use crate::follow::{follow_project, match_again, rules_to_run_again};
 use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
@@ -14,14 +15,17 @@ use octo_core::{
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
     FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig, GoWorkspaceMetadata,
-    ImportFacts, IndexedFileSummary, KnownNames, LanguageRegistry, ParseLimits, ProgramIndex,
-    ProjectFile, PythonIndexConfig, eval_go_file_build_constraint, extract_c_file_index_summary,
-    extract_cpp_known_types, extract_file_index_summary, extract_go_file_summary, known_names,
+    ImportFacts, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
+    PythonIndexConfig, eval_go_file_build_constraint, extract_c_file_index_summary,
+    extract_cpp_known_types, extract_file_index_summary, extract_go_file_summary,
     load_c_build_metadata, lower_cpp_file_and_extract_summary, lower_file_to_cfgs,
     normalize_rel_path, parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod,
-    parse_go_work, preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, resolve_names,
+    parse_go_work, preprocess_and_lower_c_file, preprocess_and_lower_cpp_file,
 };
-use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
+use octo_match::{
+    CompiledRuleMeta, CompiledRuleSet, FileMatchOutput, MatchLimits, StructuralMatch,
+    match_file_with_mode,
+};
 use octo_taint::{
     BoundTaintSpecs, InterprocOutput, LibraryModelCatalog, LostTaintPass, TaintLimits,
     bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches, compute_lost_scope,
@@ -354,6 +358,7 @@ struct GoTaintFileData {
 
 struct WorkerResult {
     findings: Vec<RawFinding>,
+    imports: Vec<(FileId, ImportFacts)>,
     incomplete: IncompleteCollector,
     header_incomplete: Vec<HeaderIncomplete>,
     header_abs_paths: Vec<(String, PathBuf)>,
@@ -362,7 +367,6 @@ struct WorkerResult {
     go_taint_files: Vec<GoTaintFileData>,
     c_taint_files: Vec<CTaintFileData>,
     cpp_taint_files: Vec<CppTaintFileData>,
-    imports: Vec<(FileId, ImportFacts)>,
     cancelled: bool,
 }
 
@@ -370,6 +374,7 @@ impl WorkerResult {
     fn new() -> Self {
         Self {
             findings: Vec::new(),
+            imports: Vec::new(),
             incomplete: IncompleteCollector::new(),
             header_incomplete: Vec::new(),
             header_abs_paths: Vec::new(),
@@ -378,23 +383,13 @@ impl WorkerResult {
             go_taint_files: Vec::new(),
             c_taint_files: Vec::new(),
             cpp_taint_files: Vec::new(),
-            imports: Vec::new(),
             cancelled: false,
         }
     }
 
-    /// Drops the results of files that are about to be matched again.
-    fn forget_files(&mut self, files: &FxHashMap<FileId, KnownNames>) {
-        let keep = |file: &FileId| !files.contains_key(file);
-        self.findings.retain(|f| keep(&f.file));
-        self.incomplete.retain(|site| keep(&site.file));
-        self.finding_texts.retain(|(file, _)| keep(file));
-        self.taint_files.retain(|f| keep(&f.file_id));
-        self.go_taint_files.retain(|f| keep(&f.file_id));
-    }
-
     fn merge(mut self, other: Self) -> Self {
         self.findings.extend(other.findings);
+        self.imports.extend(other.imports);
         self.incomplete.merge(other.incomplete);
         self.header_incomplete.extend(other.header_incomplete);
         self.header_abs_paths.extend(other.header_abs_paths);
@@ -403,9 +398,25 @@ impl WorkerResult {
         self.go_taint_files.extend(other.go_taint_files);
         self.c_taint_files.extend(other.c_taint_files);
         self.cpp_taint_files.extend(other.cpp_taint_files);
-        self.imports.extend(other.imports);
         self.cancelled |= other.cancelled;
         self
+    }
+}
+
+fn structural_finding(
+    meta: &CompiledRuleMeta,
+    found: &StructuralMatch,
+    rel_path: &str,
+) -> RawFinding {
+    RawFinding {
+        rule_id: found.rule_id,
+        rule_name: meta.rule_id.clone(),
+        severity: meta.severity,
+        message: meta.message.clone(),
+        file: found.file,
+        rel_path: rel_path.to_string(),
+        span: found.span,
+        trace: Vec::new(),
     }
 }
 
@@ -1202,453 +1213,535 @@ pub fn run_scan_with_cfg_threshold(
     let py_two_pass = has_taint_rules && py_target_count >= two_pass_threshold;
     let go_two_pass = has_taint_rules && go_target_count >= two_pass_threshold;
 
-    let scan_target = |mut acc: WorkerResult, target: &TargetFile, known: Option<&KnownNames>| {
-        if cancel.load(Ordering::Relaxed) {
-            acc.cancelled = true;
-            return acc;
-        }
-        if scan_deadline.is_some_and(|d| Instant::now() >= d) {
-            acc.incomplete.record(IncompleteSiteKey::new(
-                target.file_id,
-                ByteSpan::new(0, 0),
-                IncompleteCode::ScanTimeoutExceeded,
-                None,
-            ));
-            return acc;
-        }
-
-        let content = match read_bounded_utf8(&target.abs_path, config.max_file_bytes) {
-            Ok(Some(content)) => content,
-            Ok(None) => {
-                acc.incomplete.record(IncompleteSiteKey::new(
-                    target.file_id,
-                    ByteSpan::new(0, 0),
-                    IncompleteCode::FileSizeLimitExceeded,
-                    None,
-                ));
-                return acc;
-            }
-            Err(_err) => {
-                acc.incomplete.record(IncompleteSiteKey::new(
-                    target.file_id,
-                    ByteSpan::new(0, 0),
-                    IncompleteCode::SourceReadError,
-                    None,
-                ));
-                return acc;
-            }
-        };
-        let text = Arc::<str>::from(content);
-
-        // Filter inactive Go platform files (`_GOOS`, `_GOARCH`, `//go:build`, `// +build`)
-        // before parsing, matching, or taint solving.
-        if target.language == LanguageId::Go {
-            let build_eval = eval_go_file_build_constraint(&target.rel_path, &text, &go_target);
-            if let Some(code) = build_eval.diagnostic {
-                acc.incomplete.record(IncompleteSiteKey::new(
-                    target.file_id,
-                    ByteSpan::new(0, 0),
-                    code,
-                    None,
-                ));
-            }
-            if !build_eval.active {
-                return acc;
-            }
-        }
-
-        let own_deadline = Instant::now().checked_add(file_timeout);
-        let (effective_deadline, bounded_by_scan) = match (scan_deadline, own_deadline) {
-            (Some(sd), Some(od)) if sd <= od => (Some(sd), true),
-            (Some(sd), None) => (Some(sd), true),
-            (_, od) => (od, false),
-        };
-
-        let parse_limits = ParseLimits {
-            max_syntax_depth: config.max_syntax_depth,
-            max_syntax_nodes: config.max_syntax_nodes,
-            deadline: effective_deadline,
-            cancel: Some(cancel.as_ref()),
-        };
-
-        let mut search_findings = Vec::new();
-        let mut taint_data: Option<TaintFileData> = None;
-        let mut go_taint_data: Option<GoTaintFileData> = None;
-        let mut c_taint_data: Option<CTaintFileData> = None;
-        let mut cpp_taint_data: Option<CppTaintFileData> = None;
-
-        if target.language == LanguageId::C || target.language == LanguageId::Cpp {
-            let is_cpp = target.language == LanguageId::Cpp;
-            let has_lang_search = if is_cpp {
-                has_cpp_search_rules
-            } else {
-                has_c_search_rules
-            };
-            let has_lang_taint = if is_cpp {
-                has_cpp_taint_rules
-            } else {
-                has_c_taint_rules
-            };
-            // ADR 0002 & ADR 0004 Strict Dual-View Matching:
-            // 1. ONLY `mode: search` rules run on the ORIGINAL unpreprocessed NormalizedAst.
-            if has_lang_search {
-                let lowered_orig = parse_and_lower_file_with_limits(
-                    target.file_id,
-                    target.language,
-                    Arc::clone(&text),
-                    &parse_limits,
-                );
-                if lowered_orig.cancelled || cancel.load(Ordering::Relaxed) {
+    let mut worker_result = pool.install(|| {
+        discovery
+            .targets
+            .par_iter()
+            .fold(WorkerResult::new, |mut acc, target| {
+                if cancel.load(Ordering::Relaxed) {
                     acc.cancelled = true;
                     return acc;
                 }
-                record_incomplete(
-                    &mut acc.incomplete,
-                    lowered_orig.incomplete,
-                    bounded_by_scan,
-                );
-                if lowered_orig.timed_out {
+                if scan_deadline.is_some_and(|d| Instant::now() >= d) {
+                    acc.incomplete.record(IncompleteSiteKey::new(
+                        target.file_id,
+                        ByteSpan::new(0, 0),
+                        IncompleteCode::ScanTimeoutExceeded,
+                        None,
+                    ));
                     return acc;
                 }
-                let orig_match = match_file_with_mode(
-                    &compiled,
-                    &lowered_orig.ast,
-                    target.file_id,
-                    &match_limits,
-                    Some(RuleMode::Search),
-                    effective_deadline,
-                    Some(cancel.as_ref()),
-                );
-                if orig_match.cancelled || cancel.load(Ordering::Relaxed) {
-                    acc.cancelled = true;
-                    return acc;
-                }
-                record_incomplete(&mut acc.incomplete, orig_match.incomplete, bounded_by_scan);
-                search_findings = orig_match.findings;
-                drop(lowered_orig.ast);
-            }
 
-            // 2. ONLY `mode: taint` rules run on the bounded expanded view, keeping true
-            // OriginSpan provenance for both the TU file and any `#include`d headers
-            // (`.h` headers are preprocessed and parsed in each including TU's language).
-            if has_lang_taint {
-                let tu_preproc_cfg = c_build_metadata.preproc_config_for(&target.abs_path);
-                let lowered_exp = if is_cpp {
-                    preprocess_and_lower_cpp_file(
-                        target.file_id,
-                        Some(&target.abs_path),
-                        Arc::clone(&text),
-                        &tu_preproc_cfg,
-                        &parse_limits,
-                    )
-                } else {
-                    preprocess_and_lower_c_file(
-                        target.file_id,
-                        Some(&target.abs_path),
-                        Arc::clone(&text),
-                        &tu_preproc_cfg,
-                        &parse_limits,
-                    )
+                let content = match read_bounded_utf8(&target.abs_path, config.max_file_bytes) {
+                    Ok(Some(content)) => content,
+                    Ok(None) => {
+                        acc.incomplete.record(IncompleteSiteKey::new(
+                            target.file_id,
+                            ByteSpan::new(0, 0),
+                            IncompleteCode::FileSizeLimitExceeded,
+                            None,
+                        ));
+                        return acc;
+                    }
+                    Err(_err) => {
+                        acc.incomplete.record(IncompleteSiteKey::new(
+                            target.file_id,
+                            ByteSpan::new(0, 0),
+                            IncompleteCode::SourceReadError,
+                            None,
+                        ));
+                        return acc;
+                    }
                 };
-                if lowered_exp.cancelled || cancel.load(Ordering::Relaxed) {
-                    acc.cancelled = true;
-                    return acc;
+                let text = Arc::<str>::from(content);
+
+                // Filter inactive Go platform files (`_GOOS`, `_GOARCH`, `//go:build`, `// +build`)
+                // before parsing, matching, or taint solving.
+                if target.language == LanguageId::Go {
+                    let build_eval =
+                        eval_go_file_build_constraint(&target.rel_path, &text, &go_target);
+                    if let Some(code) = build_eval.diagnostic {
+                        acc.incomplete.record(IncompleteSiteKey::new(
+                            target.file_id,
+                            ByteSpan::new(0, 0),
+                            code,
+                            None,
+                        ));
+                    }
+                    if !build_eval.active {
+                        return acc;
+                    }
                 }
-                let mut local_header_rels: FxHashMap<FileId, String> = FxHashMap::default();
-                for hdr in lowered_exp.included_headers {
-                    let rel = compute_header_rel_path(
-                        &hdr.path,
-                        header_base_dir.as_deref(),
-                        target.abs_path.parent(),
-                    );
-                    // Retain only header path (not text) so clean headers are dropped
-                    // immediately; text is reloaded on demand for findings/diagnostics (ADR 0005).
-                    acc.header_abs_paths.push((rel.clone(), hdr.path));
-                    local_header_rels.insert(hdr.file_id, rel);
-                }
-                record_incomplete_with_headers(
-                    &mut acc,
-                    lowered_exp.incomplete,
-                    target.file_id,
-                    &local_header_rels,
-                    bounded_by_scan,
-                );
-                // A timeout here keeps the findings the search view already made.
-                if !lowered_exp.timed_out {
-                    let exp_match = match_file_with_mode(
-                        &compiled,
-                        &lowered_exp.ast,
+
+                let own_deadline = Instant::now().checked_add(file_timeout);
+                let (effective_deadline, bounded_by_scan) = match (scan_deadline, own_deadline) {
+                    (Some(sd), Some(od)) if sd <= od => (Some(sd), true),
+                    (Some(sd), None) => (Some(sd), true),
+                    (_, od) => (od, false),
+                };
+
+                let parse_limits = ParseLimits {
+                    max_syntax_depth: config.max_syntax_depth,
+                    max_syntax_nodes: config.max_syntax_nodes,
+                    deadline: effective_deadline,
+                    cancel: Some(cancel.as_ref()),
+                };
+
+                let mut search_findings = Vec::new();
+                let mut taint_data: Option<TaintFileData> = None;
+                let mut go_taint_data: Option<GoTaintFileData> = None;
+                let mut c_taint_data: Option<CTaintFileData> = None;
+                let mut cpp_taint_data: Option<CppTaintFileData> = None;
+
+                if target.language == LanguageId::C || target.language == LanguageId::Cpp {
+                    let is_cpp = target.language == LanguageId::Cpp;
+                    let has_lang_search = if is_cpp {
+                        has_cpp_search_rules
+                    } else {
+                        has_c_search_rules
+                    };
+                    let has_lang_taint = if is_cpp {
+                        has_cpp_taint_rules
+                    } else {
+                        has_c_taint_rules
+                    };
+                    // ADR 0002 & ADR 0004 Strict Dual-View Matching:
+                    // 1. ONLY `mode: search` rules run on the ORIGINAL unpreprocessed NormalizedAst.
+                    if has_lang_search {
+                        let lowered_orig = parse_and_lower_file_with_limits(
+                            target.file_id,
+                            target.language,
+                            Arc::clone(&text),
+                            &parse_limits,
+                        );
+                        if lowered_orig.cancelled || cancel.load(Ordering::Relaxed) {
+                            acc.cancelled = true;
+                            return acc;
+                        }
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            lowered_orig.incomplete,
+                            bounded_by_scan,
+                        );
+                        if lowered_orig.timed_out {
+                            return acc;
+                        }
+                        let orig_match = match_file_with_mode(
+                            &compiled,
+                            &lowered_orig.ast,
+                            target.file_id,
+                            &match_limits,
+                            Some(RuleMode::Search),
+                            effective_deadline,
+                            Some(cancel.as_ref()),
+                        );
+                        if orig_match.cancelled || cancel.load(Ordering::Relaxed) {
+                            acc.cancelled = true;
+                            return acc;
+                        }
+                        record_incomplete(
+                            &mut acc.incomplete,
+                            orig_match.incomplete,
+                            bounded_by_scan,
+                        );
+                        search_findings = orig_match.findings;
+                        drop(lowered_orig.ast);
+                    }
+
+                    // 2. ONLY `mode: taint` rules run on the bounded expanded view, keeping true
+                    // OriginSpan provenance for both the TU file and any `#include`d headers
+                    // (`.h` headers are preprocessed and parsed in each including TU's language).
+                    if has_lang_taint {
+                        let tu_preproc_cfg = c_build_metadata.preproc_config_for(&target.abs_path);
+                        let lowered_exp = if is_cpp {
+                            preprocess_and_lower_cpp_file(
+                                target.file_id,
+                                Some(&target.abs_path),
+                                Arc::clone(&text),
+                                &tu_preproc_cfg,
+                                &parse_limits,
+                            )
+                        } else {
+                            preprocess_and_lower_c_file(
+                                target.file_id,
+                                Some(&target.abs_path),
+                                Arc::clone(&text),
+                                &tu_preproc_cfg,
+                                &parse_limits,
+                            )
+                        };
+                        if lowered_exp.cancelled || cancel.load(Ordering::Relaxed) {
+                            acc.cancelled = true;
+                            return acc;
+                        }
+                        let mut local_header_rels: FxHashMap<FileId, String> = FxHashMap::default();
+                        for hdr in lowered_exp.included_headers {
+                            let rel = compute_header_rel_path(
+                                &hdr.path,
+                                header_base_dir.as_deref(),
+                                target.abs_path.parent(),
+                            );
+                            // Retain only header path (not text) so clean headers are dropped
+                            // immediately; text is reloaded on demand for findings/diagnostics (ADR 0005).
+                            acc.header_abs_paths.push((rel.clone(), hdr.path));
+                            local_header_rels.insert(hdr.file_id, rel);
+                        }
+                        record_incomplete_with_headers(
+                            &mut acc,
+                            lowered_exp.incomplete,
+                            target.file_id,
+                            &local_header_rels,
+                            bounded_by_scan,
+                        );
+                        // A timeout here keeps the findings the search view already made.
+                        if !lowered_exp.timed_out {
+                            let exp_match = match_file_with_mode(
+                                &compiled,
+                                &lowered_exp.ast,
+                                target.file_id,
+                                &match_limits,
+                                Some(RuleMode::Taint),
+                                effective_deadline,
+                                Some(cancel.as_ref()),
+                            );
+                            if exp_match.cancelled || cancel.load(Ordering::Relaxed) {
+                                acc.cancelled = true;
+                                return acc;
+                            }
+                            let mapped_match_incomplete =
+                                exp_match.incomplete.into_iter().map(|mut key| {
+                                    let orig = lowered_exp.ast.resolve_origin(key.span);
+                                    key.file = orig.file;
+                                    key.span = orig.range;
+                                    key
+                                });
+                            record_incomplete_with_headers(
+                                &mut acc,
+                                mapped_match_incomplete,
+                                target.file_id,
+                                &local_header_rels,
+                                bounded_by_scan,
+                            );
+                            if is_cpp {
+                                // ADR 0005 batch memory discipline: the bounded preprocessor already
+                                // expanded local `#include`s into `lowered_exp.ast`, so every class
+                                // and destructor visible to this TU is present locally. Lower CFGs,
+                                // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
+                                let local_types = extract_cpp_known_types(&lowered_exp.ast);
+                                let (mut file_cfgs, mut summary) =
+                                    lower_cpp_file_and_extract_summary(
+                                        target.file_id,
+                                        &target.rel_path,
+                                        &lowered_exp.ast,
+                                        &local_types,
+                                        &lowered_exp.include_facts,
+                                    );
+                                let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
+                                    &file_cfgs,
+                                    &lowered_exp.ast,
+                                    &exp_match.raw_taint_specs,
+                                    &exp_match.indirect_sink_hints,
+                                    &mut summary.matched_indirect_sites,
+                                );
+                                file_cfgs.drop_symbols();
+                                cpp_taint_data = Some(CppTaintFileData {
+                                    file_id: target.file_id,
+                                    cfgs: file_cfgs,
+                                    summary,
+                                    bound_specs,
+                                    rule_ids: cpp_rule_ids,
+                                    local_header_rels,
+                                });
+                                drop(lowered_exp.ast);
+                            } else {
+                                let mut file_cfgs =
+                                    lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
+                                let mut summary = extract_c_file_index_summary(
+                                    target.file_id,
+                                    &target.rel_path,
+                                    &lowered_exp.ast,
+                                    &file_cfgs,
+                                    &lowered_exp.include_facts,
+                                );
+                                let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
+                                    &file_cfgs,
+                                    &lowered_exp.ast,
+                                    &exp_match.raw_taint_specs,
+                                    &exp_match.indirect_sink_hints,
+                                    &mut summary.matched_indirect_sites,
+                                );
+                                file_cfgs.drop_symbols();
+                                c_taint_data = Some(CTaintFileData {
+                                    file_id: target.file_id,
+                                    cfgs: file_cfgs,
+                                    summary,
+                                    bound_specs,
+                                    rule_ids: c_rule_ids,
+                                    local_header_rels,
+                                });
+                                // Drop lowered expanded AST immediately after CFG, summary, and spec binding (ADR 0005).
+                                drop(lowered_exp.ast);
+                            }
+                        }
+                    }
+                } else {
+                    let lowered = parse_and_lower_file_with_limits(
                         target.file_id,
-                        &match_limits,
-                        Some(RuleMode::Taint),
-                        effective_deadline,
-                        Some(cancel.as_ref()),
+                        target.language,
+                        Arc::clone(&text),
+                        &parse_limits,
                     );
-                    if exp_match.cancelled || cancel.load(Ordering::Relaxed) {
+                    if lowered.cancelled || cancel.load(Ordering::Relaxed) {
                         acc.cancelled = true;
                         return acc;
                     }
-                    let mapped_match_incomplete =
-                        exp_match.incomplete.into_iter().map(|mut key| {
-                            let orig = lowered_exp.ast.resolve_origin(key.span);
-                            key.file = orig.file;
-                            key.span = orig.range;
-                            key
-                        });
-                    record_incomplete_with_headers(
-                        &mut acc,
-                        mapped_match_incomplete,
-                        target.file_id,
-                        &local_header_rels,
-                        bounded_by_scan,
-                    );
-                    if is_cpp {
-                        // ADR 0005 batch memory discipline: the bounded preprocessor already
-                        // expanded local `#include`s into `lowered_exp.ast`, so every class
-                        // and destructor visible to this TU is present locally. Lower CFGs,
-                        // extract summary, bind specs, and DROP `lowered_exp.ast` immediately.
-                        let local_types = extract_cpp_known_types(&lowered_exp.ast);
-                        let (mut file_cfgs, mut summary) = lower_cpp_file_and_extract_summary(
-                            target.file_id,
-                            &target.rel_path,
-                            &lowered_exp.ast,
-                            &local_types,
-                            &lowered_exp.include_facts,
-                        );
-                        let (bound_specs, cpp_rule_ids) = bind_tu_taint_specs(
-                            &file_cfgs,
-                            &lowered_exp.ast,
-                            &exp_match.raw_taint_specs,
-                            &exp_match.indirect_sink_hints,
-                            &mut summary.matched_indirect_sites,
-                        );
-                        file_cfgs.drop_symbols();
-                        cpp_taint_data = Some(CppTaintFileData {
-                            file_id: target.file_id,
-                            cfgs: file_cfgs,
-                            summary,
-                            bound_specs,
-                            rule_ids: cpp_rule_ids,
-                            local_header_rels,
-                        });
-                        drop(lowered_exp.ast);
-                    } else {
-                        let mut file_cfgs = lower_file_to_cfgs(&lowered_exp.ast, target.file_id);
-                        let mut summary = extract_c_file_index_summary(
-                            target.file_id,
-                            &target.rel_path,
-                            &lowered_exp.ast,
-                            &file_cfgs,
-                            &lowered_exp.include_facts,
-                        );
-                        let (bound_specs, c_rule_ids) = bind_tu_taint_specs(
-                            &file_cfgs,
-                            &lowered_exp.ast,
-                            &exp_match.raw_taint_specs,
-                            &exp_match.indirect_sink_hints,
-                            &mut summary.matched_indirect_sites,
-                        );
-                        file_cfgs.drop_symbols();
-                        c_taint_data = Some(CTaintFileData {
-                            file_id: target.file_id,
-                            cfgs: file_cfgs,
-                            summary,
-                            bound_specs,
-                            rule_ids: c_rule_ids,
-                            local_header_rels,
-                        });
-                        // Drop lowered expanded AST immediately after CFG, summary, and spec binding (ADR 0005).
-                        drop(lowered_exp.ast);
+                    record_incomplete(&mut acc.incomplete, lowered.incomplete, bounded_by_scan);
+                    if lowered.timed_out {
+                        return acc;
                     }
-                }
-            }
-        } else {
-            let mut lowered = parse_and_lower_file_with_limits(
-                target.file_id,
-                target.language,
-                Arc::clone(&text),
-                &parse_limits,
-            );
-            if let Some(known) = known {
-                resolve_names(&mut lowered.ast, known);
-            }
-            if lowered.cancelled || cancel.load(Ordering::Relaxed) {
-                acc.cancelled = true;
-                return acc;
-            }
-            record_incomplete(&mut acc.incomplete, lowered.incomplete, bounded_by_scan);
-            if lowered.timed_out {
-                return acc;
-            }
-            let imports = lowered.imports.map(|facts| (target.file_id, facts));
-            acc.imports.extend(imports);
+                    let imports = lowered.imports.map(|facts| (target.file_id, facts));
+                    acc.imports.extend(imports);
 
-            let match_out = match_file_with_mode(
-                &compiled,
-                &lowered.ast,
-                target.file_id,
-                &match_limits,
-                None,
-                effective_deadline,
-                Some(cancel.as_ref()),
-            );
-            if match_out.cancelled || cancel.load(Ordering::Relaxed) {
-                acc.cancelled = true;
-                return acc;
-            }
-            record_incomplete(&mut acc.incomplete, match_out.incomplete, bounded_by_scan);
-            search_findings = match_out.findings;
-
-            if has_taint_rules {
-                let mut file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
-                if target.language == LanguageId::Python {
-                    let summary = extract_file_index_summary(
-                        target.file_id,
-                        &target.rel_path,
+                    let match_out = match_file_with_mode(
+                        &compiled,
                         &lowered.ast,
-                        &file_cfgs,
-                    );
-                    file_cfgs.drop_symbols();
-                    let (cfgs, rule_endpoints) = if py_two_pass {
-                        let eps = collect_rule_endpoints(&file_cfgs, &match_out.raw_taint_specs);
-                        drop(file_cfgs);
-                        (None, eps)
-                    } else {
-                        (Some(file_cfgs), Vec::new())
-                    };
-                    taint_data = Some(TaintFileData {
-                        file_id: target.file_id,
-                        cfgs,
-                        summary,
-                        raw_specs: match_out.raw_taint_specs,
-                        rule_endpoints,
-                    });
-                } else if target.language == LanguageId::Go {
-                    let summary = extract_go_file_summary(
                         target.file_id,
-                        &target.rel_path,
-                        &lowered.ast,
-                        &file_cfgs,
-                        &go_target,
+                        &match_limits,
+                        None,
+                        effective_deadline,
+                        Some(cancel.as_ref()),
                     );
-                    file_cfgs.drop_symbols();
-                    let (cfgs, rule_endpoints) = if go_two_pass {
-                        let eps = collect_rule_endpoints(&file_cfgs, &match_out.raw_taint_specs);
-                        drop(file_cfgs);
-                        (None, eps)
-                    } else {
-                        (Some(file_cfgs), Vec::new())
+                    if match_out.cancelled || cancel.load(Ordering::Relaxed) {
+                        acc.cancelled = true;
+                        return acc;
+                    }
+                    record_incomplete(&mut acc.incomplete, match_out.incomplete, bounded_by_scan);
+                    search_findings = match_out.findings;
+
+                    if has_taint_rules {
+                        let mut file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                        if target.language == LanguageId::Python {
+                            let summary = extract_file_index_summary(
+                                target.file_id,
+                                &target.rel_path,
+                                &lowered.ast,
+                                &file_cfgs,
+                            );
+                            file_cfgs.drop_symbols();
+                            let (cfgs, rule_endpoints) = if py_two_pass {
+                                let eps =
+                                    collect_rule_endpoints(&file_cfgs, &match_out.raw_taint_specs);
+                                drop(file_cfgs);
+                                (None, eps)
+                            } else {
+                                (Some(file_cfgs), Vec::new())
+                            };
+                            taint_data = Some(TaintFileData {
+                                file_id: target.file_id,
+                                cfgs,
+                                summary,
+                                raw_specs: match_out.raw_taint_specs,
+                                rule_endpoints,
+                            });
+                        } else if target.language == LanguageId::Go {
+                            let summary = extract_go_file_summary(
+                                target.file_id,
+                                &target.rel_path,
+                                &lowered.ast,
+                                &file_cfgs,
+                                &go_target,
+                            );
+                            file_cfgs.drop_symbols();
+                            let (cfgs, rule_endpoints) = if go_two_pass {
+                                let eps =
+                                    collect_rule_endpoints(&file_cfgs, &match_out.raw_taint_specs);
+                                drop(file_cfgs);
+                                (None, eps)
+                            } else {
+                                (Some(file_cfgs), Vec::new())
+                            };
+                            go_taint_data = Some(GoTaintFileData {
+                                file_id: target.file_id,
+                                cfgs,
+                                summary,
+                                raw_specs: match_out.raw_taint_specs,
+                                rule_endpoints,
+                            });
+                        }
+                    }
+
+                    // Drop lowered AST immediately after matching, CFG lowering, and summary extraction
+                    // to bound batch RSS (ADR 0005).
+                    drop(lowered.ast);
+                }
+
+                if !search_findings.is_empty() {
+                    let mut pushed_tu_text = false;
+                    let mut ensure_tu_text = |acc: &mut WorkerResult| {
+                        if !pushed_tu_text {
+                            acc.finding_texts.push((target.file_id, Arc::clone(&text)));
+                            pushed_tu_text = true;
+                        }
                     };
-                    go_taint_data = Some(GoTaintFileData {
-                        file_id: target.file_id,
-                        cfgs,
-                        summary,
-                        raw_specs: match_out.raw_taint_specs,
-                        rule_endpoints,
-                    });
+                    for m in search_findings {
+                        if let Some(meta) = rule_meta_map.get(&m.rule_id) {
+                            ensure_tu_text(&mut acc);
+                            acc.findings
+                                .push(structural_finding(meta, &m, &target.rel_path));
+                        }
+                    }
+                } else {
+                    // Release source buffer immediately for files without structural findings (ADR 0005);
+                    // cross-file taint findings reload text on demand only for referenced files.
+                    drop(text);
                 }
-            }
-
-            // Drop lowered AST immediately after matching, CFG lowering, and summary extraction
-            // to bound batch RSS (ADR 0005).
-            drop(lowered.ast);
-        }
-
-        if !search_findings.is_empty() {
-            let mut pushed_tu_text = false;
-            let mut ensure_tu_text = |acc: &mut WorkerResult| {
-                if !pushed_tu_text {
-                    acc.finding_texts.push((target.file_id, Arc::clone(&text)));
-                    pushed_tu_text = true;
+                if let Some(td) = taint_data {
+                    acc.taint_files.push(td);
                 }
-            };
-            for m in search_findings {
-                if let Some(meta) = rule_meta_map.get(&m.rule_id) {
-                    ensure_tu_text(&mut acc);
-                    acc.findings.push(RawFinding {
-                        rule_id: m.rule_id,
-                        rule_name: meta.rule_id.clone(),
-                        severity: meta.severity,
-                        message: meta.message.clone(),
-                        file: m.file,
-                        rel_path: target.rel_path.clone(),
-                        span: m.span,
-                        trace: Vec::new(),
-                    });
+                if let Some(gd) = go_taint_data {
+                    acc.go_taint_files.push(gd);
                 }
-            }
-        } else {
-            // Release source buffer immediately for files without structural findings (ADR 0005);
-            // cross-file taint findings reload text on demand only for referenced files.
-            drop(text);
-        }
-        if let Some(td) = taint_data {
-            acc.taint_files.push(td);
-        }
-        if let Some(gd) = go_taint_data {
-            acc.go_taint_files.push(gd);
-        }
-        if let Some(ctd) = c_taint_data {
-            acc.c_taint_files.push(ctd);
-        }
-        if let Some(cpptd) = cpp_taint_data {
-            acc.cpp_taint_files.push(cpptd);
-        }
+                if let Some(ctd) = c_taint_data {
+                    acc.c_taint_files.push(ctd);
+                }
+                if let Some(cpptd) = cpp_taint_data {
+                    acc.cpp_taint_files.push(cpptd);
+                }
 
-        acc
-    };
-    let mut worker_result = pool.install(|| {
-        let targets = discovery.targets.par_iter();
-        targets
-            .fold(WorkerResult::new, |acc, target| {
-                scan_target(acc, target, None)
+                acc
             })
             .reduce(WorkerResult::new, WorkerResult::merge)
     });
 
-    // What a name means may depend on what other project files import. The few files where that
-    // matters to a rule are matched again.
-    if !worker_result.cancelled {
-        let files: Vec<ProjectFile<'_>> = worker_result
-            .imports
-            .iter()
-            .map(|(file, facts)| ProjectFile {
-                file: *file,
-                rel_path: &file_paths[file],
-                facts,
-            })
-            .collect();
-        let py_config = PythonIndexConfig {
-            explicit_roots: explicit_python_roots.clone(),
-            max_polymorphic_targets: config.max_polymorphic_targets,
-        };
-        let known = known_names(
-            &files,
-            &py_config,
-            &go_metadata,
-            &mut FsPathProbe::new(probe_root.clone()),
-            &|language, old, new| compiled.tells_names_apart(language, old, new),
-            Some(&pool),
-        );
-        drop(files);
-        if !known.is_empty() {
-            worker_result.forget_files(&known);
-            let again = pool.install(|| {
-                let targets = discovery.targets.par_iter();
-                targets
-                    .filter_map(|target| Some((target, known.get(&target.file_id)?)))
-                    .fold(WorkerResult::new, |acc, (target, known)| {
-                        scan_target(acc, target, Some(known))
-                    })
-                    .reduce(WorkerResult::new, WorkerResult::merge)
-            });
-            worker_result = worker_result.merge(again);
-        }
-    }
-
     if worker_result.cancelled || cancel.load(Ordering::Relaxed) {
         eprintln!("cancelled: scan interrupted by signal");
         return ExitCode::from(130);
+    }
+
+    let imports = std::mem::take(&mut worker_result.imports);
+    let followed = follow_project(
+        imports
+            .iter()
+            .map(|(file, facts)| (*file, file_paths[file].as_str(), facts)),
+        &explicit_python_roots,
+        &go_metadata,
+        &mut FsPathProbe::new(probe_root.clone()),
+        &compiled,
+        Some(&pool),
+    );
+    drop(imports);
+    for &file in &followed.exceeded {
+        worker_result.incomplete.record(IncompleteSiteKey::new(
+            file,
+            ByteSpan::new(0, 0),
+            IncompleteCode::ImportedNameBudgetExceeded,
+            None,
+        ));
+    }
+    if !followed.files.is_empty() {
+        let files = followed.files.values().map(|file| file.rules.as_slice());
+        let rules = rules_to_run_again(&compiled, files);
+        let match_file_again = |target: &TargetFile| {
+            let file = target.file_id;
+            let names = followed.files.get(&file)?;
+            let now = Instant::now();
+            let own_deadline = now.checked_add(file_timeout);
+            if scan_deadline.is_some_and(|d| now >= d) {
+                let code = IncompleteCode::ScanTimeoutExceeded;
+                let site = IncompleteSiteKey::new(file, ByteSpan::new(0, 0), code, None);
+                let output = FileMatchOutput {
+                    incomplete: vec![site],
+                    timed_out: true,
+                    ..FileMatchOutput::default()
+                };
+                return Some((file, None, output, Vec::new(), true));
+            }
+            let text = read_bounded_utf8(&target.abs_path, config.max_file_bytes).ok()??;
+            let text = Arc::<str>::from(text);
+            let bounded_by_scan =
+                scan_deadline.is_some_and(|scan| own_deadline.is_none_or(|own| scan <= own));
+            let limits = ParseLimits {
+                max_syntax_depth: config.max_syntax_depth,
+                max_syntax_nodes: config.max_syntax_nodes,
+                deadline: if bounded_by_scan {
+                    scan_deadline
+                } else {
+                    own_deadline
+                },
+                cancel: Some(cancel.as_ref()),
+            };
+            let (ast, output) = match_again(
+                file,
+                target.language,
+                Arc::clone(&text),
+                names,
+                &rules,
+                &limits,
+                &match_limits,
+            );
+            let two_pass = match target.language {
+                LanguageId::Python => py_two_pass,
+                _ => go_two_pass,
+            };
+            let endpoints = if two_pass && !output.raw_taint_specs.is_empty() {
+                let cfgs = lower_file_to_cfgs(&ast, file);
+                collect_rule_endpoints(&cfgs, &output.raw_taint_specs)
+            } else {
+                Vec::new()
+            };
+            Some((file, Some(text), output, endpoints, bounded_by_scan))
+        };
+        let again: Vec<_> = pool.install(|| {
+            let targets = discovery.targets.par_iter();
+            targets.filter_map(match_file_again).collect()
+        });
+        if cancel.load(Ordering::Relaxed) {
+            eprintln!("cancelled: scan interrupted by signal");
+            return ExitCode::from(130);
+        }
+        let replaced = |file: FileId, rule: RuleId| {
+            let names = followed.files.get(&file);
+            names.is_some_and(|names| names.rules.binary_search(&rule).is_ok())
+        };
+        worker_result
+            .findings
+            .retain(|found| !replaced(found.file, found.rule_id));
+        worker_result
+            .incomplete
+            .retain(|site| !site.rule.is_some_and(|rule| replaced(site.file, rule)));
+        let mut specs: FxHashMap<FileId, (Vec<RawSpecMatch>, Vec<_>)> = FxHashMap::default();
+        for (file, text, output, endpoints, bounded_by_scan) in again {
+            record_incomplete(
+                &mut worker_result.incomplete,
+                output.incomplete,
+                bounded_by_scan,
+            );
+            for found in &output.findings {
+                if let Some(meta) = rule_meta_map.get(&found.rule_id) {
+                    let finding = structural_finding(meta, found, &file_paths[&file]);
+                    worker_result.findings.push(finding);
+                }
+            }
+            if let Some(text) = text.filter(|_| !output.findings.is_empty()) {
+                worker_result.finding_texts.push((file, text));
+            }
+            specs.insert(file, (output.raw_taint_specs, endpoints));
+        }
+        let mut update = |file, raw_specs: &mut Vec<RawSpecMatch>, endpoints: &mut Vec<_>| {
+            raw_specs.retain(|spec| !replaced(file, spec.rule_id));
+            endpoints
+                .retain(|&(rule, ..): &(RuleId, CallableId, bool, bool)| !replaced(file, rule));
+            if let Some((new_specs, new_endpoints)) = specs.remove(&file) {
+                raw_specs.extend(new_specs);
+                endpoints.extend(new_endpoints);
+            }
+        };
+        for data in &mut worker_result.taint_files {
+            update(data.file_id, &mut data.raw_specs, &mut data.rule_endpoints);
+        }
+        for data in &mut worker_result.go_taint_files {
+            update(data.file_id, &mut data.raw_specs, &mut data.rule_endpoints);
+        }
     }
 
     // Deterministically assign canonical `FileId`s to any `#include`d headers or build metadata

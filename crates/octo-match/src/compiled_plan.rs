@@ -928,7 +928,7 @@ impl PlanBuilder {
         }
     }
 
-    fn finish(mut self, rules: Vec<CompiledRulePlan>) -> CompiledPlan {
+    fn finish(mut self, rules: Vec<CompiledRulePlan>, names: RuleNames) -> CompiledPlan {
         let token_words = self.token_map.len().div_ceil(64).max(1);
         for (pat, req_ids) in self.patterns.iter_mut().zip(self.pattern_token_ids.iter()) {
             pat.required_tokens = TokenBitSet::from_ids(req_ids, token_words);
@@ -936,11 +936,6 @@ impl PlanBuilder {
 
         let needs_any_call_index = !self.call_buckets.is_empty();
         let needs_any_kind_index = self.num_kind_buckets > 0;
-
-        let mut names = RuleNames::default();
-        for pattern in &self.patterns {
-            names.add(&pattern.ast);
-        }
 
         CompiledPlan {
             patterns: self.patterns,
@@ -1087,7 +1082,9 @@ impl CompiledPlan {
     pub(crate) fn build(metas: &[CompiledRuleMeta], compiled_rules: &[CompiledRule]) -> Self {
         let mut builder = PlanBuilder::new();
         let mut rule_plans = Vec::with_capacity(compiled_rules.len());
+        let mut names = RuleNames::default();
         for (meta, rule) in metas.iter().zip(compiled_rules.iter()) {
+            names.add(meta.id, rule);
             match rule {
                 CompiledRule::Search { formula } => {
                     let (fplan, _) = builder.compile_formula(formula);
@@ -1154,7 +1151,7 @@ impl CompiledPlan {
                 }
             }
         }
-        builder.finish(rule_plans)
+        builder.finish(rule_plans, names)
     }
 
     /// The buckets of calls to `callee`, by what is written there and by what is imported.

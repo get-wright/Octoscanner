@@ -3,27 +3,32 @@
 //!
 //! A name is looked up from the innermost block outwards, as C++ does. Only what the file
 //! itself shows is known: after `using namespace std;`, a name nothing here declares may be from
-//! `std` or from a header, so it is recorded as a guess.
+//! `std` or from a header, so it is recorded as a guess that may be the project's own.
 //!
-//! Not followed: overloads, base classes that a header declares, `using T = std::string;` and
+//! A class also has the members of its base classes, as far as the text shows them. That text is
+//! the file itself for search rules, and the file with its headers filled in for taint rules.
+//!
+//! Not followed: overloads, bases that are not in the text, `using T = std::string;` and
 //! `typedef`, which name a type without importing it.
 
-use crate::cpp_cfg::strip_template_args;
+use crate::ParseLimits;
+use crate::cpp_cfg::{is_linkage_spec, is_template_decl, strip_template_args};
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNames, LoopKind,
-    NormalizedAst,
+    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNames,
+    ImportedNamesBuilder, LoopKind, NormalizedAst,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) fn resolve(ast: &NormalizedAst) -> ImportedNames {
+/// `None` if the time for the file ran out.
+pub(crate) fn resolve(ast: &NormalizedAst, limits: &ParseLimits<'_>) -> Option<ImportedNames> {
     let mut resolver = Resolver {
         ast,
         spaces: vec![Scope::default()],
         by_path: FxHashMap::default(),
         members: FxHashMap::default(),
         scopes: Vec::new(),
-        names: ImportedNames::default(),
+        names: ImportedNamesBuilder::default(),
     };
     let names_others = ast.nodes.iter().any(|node| {
         let text = ast.slice(node.span);
@@ -36,10 +41,14 @@ pub(crate) fn resolve(ast: &NormalizedAst) -> ImportedNames {
     if names_others {
         resolver.by_path.insert(String::new(), 0);
         resolver.scopes.push(Place::Space(0));
-        resolver.walk_all(ast.child_ids(ast.root));
-        resolver.names.finish();
+        for &id in ast.child_ids(ast.root) {
+            if limits.interrupted() {
+                return None;
+            }
+            resolver.walk(id);
+        }
     }
-    resolver.names
+    Some(resolver.names.finish())
 }
 
 fn is_namespace(text: &str) -> bool {
@@ -74,7 +83,7 @@ struct Resolver<'a> {
     members: FxHashMap<&'a str, FxHashSet<&'a str>>,
     /// Innermost last.
     scopes: Vec<Place<'a>>,
-    names: ImportedNames,
+    names: ImportedNamesBuilder,
 }
 
 /// What a name was found to be.
@@ -263,7 +272,7 @@ impl<'a> Resolver<'a> {
                     self.scope().declared.insert(name);
                 }
             }
-            AstNodeDetail::Container(ContainerKind::Other) if text.starts_with("template") => {
+            AstNodeDetail::Container(ContainerKind::Other) if is_template_decl(ast, id) => {
                 let [parameters, rest @ ..] = children else {
                     return;
                 };
@@ -279,7 +288,7 @@ impl<'a> Resolver<'a> {
                 }
                 self.walk_all(rest);
             }
-            AstNodeDetail::Container(ContainerKind::Other) if text.starts_with("extern") => {
+            AstNodeDetail::Container(ContainerKind::Other) if is_linkage_spec(ast, id) => {
                 for &child in children {
                     match ast.node(child).kind {
                         AstNodeKind::Block => self.walk_all(ast.child_ids(child)),
@@ -364,6 +373,7 @@ impl<'a> Resolver<'a> {
     fn walk_class(&mut self, children: &[AstNodeId]) {
         let ast = self.ast;
         let mut name = "";
+        let mut declared = FxHashSet::default();
         for (at, &child) in children.iter().enumerate() {
             match ast.node(child).kind {
                 AstNodeKind::Identifier if at == 0 => {
@@ -371,19 +381,36 @@ impl<'a> Resolver<'a> {
                     self.scope().declared.insert(name);
                 }
                 AstNodeKind::Block => {
-                    let mut declared = FxHashSet::default();
                     for &member in ast.child_ids(child) {
                         self.member_names(member, &mut declared);
                     }
                     self.members.insert(name, declared.clone());
                     self.scopes.push(Place::Local(Scope {
-                        declared,
+                        declared: std::mem::take(&mut declared),
                         ..Scope::default()
                     }));
                     self.walk_all(ast.child_ids(child));
                     self.scopes.pop();
                 }
-                _ => self.walk(child),
+                _ => {
+                    self.inherited(child, &mut declared);
+                    self.walk(child);
+                }
+            }
+        }
+    }
+
+    /// The members of the classes named in a base clause.
+    fn inherited(&self, bases: AstNodeId, out: &mut FxHashSet<&'a str>) {
+        let ast = self.ast;
+        let mut pending = vec![bases];
+        while let Some(id) = pending.pop() {
+            let mut parts = Vec::new();
+            if self.path_parts(id, &mut parts) {
+                let members = parts.last().and_then(|name| self.members.get(name));
+                out.extend(members.into_iter().flatten());
+            } else {
+                pending.extend(ast.child_ids(id));
             }
         }
     }
@@ -393,7 +420,7 @@ impl<'a> Resolver<'a> {
         let ast = self.ast;
         let children = ast.child_ids(id);
         match ast.node(id).kind {
-            AstNodeKind::Container if ast.node_text(id).starts_with("template") => {
+            AstNodeKind::Container if is_template_decl(ast, id) => {
                 if let Some(&inner) = children.last() {
                     self.member_names(inner, out);
                 }
@@ -416,13 +443,16 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The name of an enumeration and the names in it.
+    /// The name of an enumeration, and the names in it unless they need that name before them.
     fn enumerators(&self, id: AstNodeId) -> Vec<&'a str> {
         let ast = self.ast;
+        let mut words = ast.node_text(id).split_whitespace().skip(1);
+        let scoped = matches!(words.next(), Some("class" | "struct"));
         let mut names = Vec::new();
         for &child in ast.child_ids(id) {
             match ast.node(child).kind {
                 AstNodeKind::Identifier => names.push(ast.node_text(child)),
+                _ if scoped => {}
                 _ => names.extend(ast.child_ids(child).iter().filter_map(|&value| {
                     let name = *ast.child_ids(value).first()?;
                     Some(ast.node_text(name))
@@ -611,20 +641,20 @@ impl<'a> Resolver<'a> {
         }
         match self.lookup(name) {
             Found::Itself => {}
-            Found::Named(text) => self.names.insert(
-                id,
-                &FullName {
-                    text,
-                    certain: true,
-                },
-            ),
+            Found::Named(text) => self.record(id, FullName::sure(text)),
             Found::Guess(names) => {
                 for text in names {
-                    let certain = false;
-                    self.names.insert(id, &FullName { text, certain });
+                    let or_own = true;
+                    let guess = FullName::guess(text);
+                    self.record(id, FullName { or_own, ..guess });
                 }
             }
         }
+    }
+
+    fn record(&mut self, id: AstNodeId, name: FullName) {
+        let name = self.names.intern(&name);
+        self.names.insert(id, name);
     }
 
     /// The parts of `a::b::c`; false when it is more than names or starts with `::`.
@@ -662,7 +692,12 @@ impl<'a> Resolver<'a> {
                 text.push_str(part);
             }
             if text != parts.join(".") {
-                self.names.insert(id, &FullName { text, certain });
+                let name = FullName {
+                    text,
+                    certain,
+                    or_own: !certain,
+                };
+                self.record(id, name);
             }
         }
     }

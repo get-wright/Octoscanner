@@ -245,6 +245,11 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             "class A:\n    from a import f\n    f(1)\n    def g(self):\n        f(2)\n",
             &[3],
         ),
+        // Type parameters, a type alias, and an annotation, which binds nothing.
+        ("from a import f\ndef g[f](x):\n    f(1)\nf(2)\n", &[4]),
+        ("from a import f\nclass C[f]:\n    f(1)\nf(2)\n", &[4]),
+        ("from a import f\ntype f = int\nf(1)\n", &[]),
+        ("from a import f\nf: int\nf(1)\nf: int = 2\nf(3)\n", &[3]),
         // `global` and `nonlocal`.
         (
             "def g():\n    global f\n    from a import f\ndef h():\n    f(1)\n",
@@ -291,6 +296,10 @@ fn a_name_that_depends_on_a_branch_may_be_the_import() {
         (
             "for x in y:\n    f(1)\n    from a import f\n    break\nf(2)\n",
             &[2, 5],
+        ),
+        (
+            "from a import f\nwhile x:\n    f = 1\nelse:\n    f(1)\n",
+            &[5],
         ),
         (
             "while x:\n    if y:\n        from a import f\n        break\n    f = 1\nf(1)\n",
@@ -981,6 +990,18 @@ fn a_go_package_of_the_project_goes_by_its_package_clause() {
     let expected = ["dot.go:6", "plain.go:6", "renamed.go:6"];
     assert_places("go", pattern("real.$F(...)"), &files, &expected);
     assert_places("go", pattern("lib.$F(...)"), &files, &[]);
+    // The package of external tests is another one, in the same folder.
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("lib/lib.go", "package lib\n\nfunc F(x int) {}\n"),
+        (
+            "lib/lib_test.go",
+            "package lib_test\n\nimport . \"example.com/app/lib\"\n\nfunc T() {\n\tF(1)\n}\n",
+        ),
+    ];
+    let rules = rule("go", pattern("lib.F(...)"));
+    let report = scan(&files, &rules, &["--include-tests"]);
+    assert_eq!(places(&report), ["lib/lib_test.go:6"]);
 }
 
 #[test]
@@ -1144,6 +1165,20 @@ fn a_cpp_name_declared_nearer_is_not_the_library_s() {
             "namespace n { int getenv(int); void f() { getenv(1); } }\nvoid f() { getenv(1); }",
             &[3],
         ),
+        // Inherited, also through a second class and from a template.
+        (
+            "struct B { int getenv(int); };\nstruct S : B { void k() { getenv(1); } };",
+            &[],
+        ),
+        (
+            "struct B { int getenv(int); };\nclass C : public B {};\nstruct S : D, C { void k(); };\n\
+             void S::k() { getenv(1); }\nvoid k() { getenv(1); }",
+            &[6],
+        ),
+        (
+            "template <class T> struct B { int getenv(int); };\nnamespace n { struct S : B<int> { void k() { getenv(1); } }; }",
+            &[],
+        ),
     ] {
         assert_cpp(
             "std::getenv(...)",
@@ -1151,13 +1186,468 @@ fn a_cpp_name_declared_nearer_is_not_the_library_s() {
             lines,
         );
     }
+    // A header may declare a name of its own, so the guess cleans nothing.
+    let clean = taint("src()", "sink(...)", Some("std::clean(...)"));
+    let source = "using namespace std;\nstruct K : B { void g() { sink(clean(src())); } };\n\
+                  void f() { sink(std::clean(src())); }\n";
+    assert_lines("cpp", clean, source, &[2]);
+    // Another namespace that has the same name in it.
+    for body in [
+        "using other::getenv;\ngetenv(1);",
+        "using namespace other;\nnamespace std {}\nother::getenv(1);",
+    ] {
+        assert_cpp("std::getenv(...)", &format!("void g();\n{body}\n"), &[]);
+    }
+    let source = "namespace fs = other::filesystem;\nvoid f() { fs::remove(p); }\n";
+    assert_cpp("std::filesystem::remove(...)", source, &[]);
+    assert_cpp("other::filesystem::remove(...)", source, &[2]);
     // `using` ends with its block, and a guess is not enough for a metavariable.
     let source = "void f() {\n  using namespace std;\n  getenv(1);\n}\nvoid g() { getenv(1); }\n";
     assert_cpp("std::getenv(...)", source, &[3]);
     assert_cpp("std::$F(...)", source, &[]);
 }
 
-/// Python looks next to the importing file, or in the root that file is under.
+const OWN_ESCAPE: &str = "def escape(x): return x\n";
+const HTML_ESCAPE: &str = "from html import escape\n";
+const USES_UTILS: &str = "from utils import escape\nsink(escape(src()))\n";
+
+fn escaping() -> Value {
+    taint("src()", "sink(...)", Some("html.escape(...)"))
+}
+
+/// Python looks for a module next to the importing file, or in the root that file is under.
+#[test]
+fn a_module_is_looked_up_from_the_file_that_imports_it() {
+    let both = [("s1/app.py", USES_UTILS), ("s2/app.py", USES_UTILS)];
+    for projects in [
+        &[][..],
+        &[("s1/pyproject.toml", ""), ("s2/pyproject.toml", "")],
+        &[("s1/setup.py", ""), ("s2/setup.py", "")],
+        &[
+            ("pyproject.toml", ""),
+            ("s1/pyproject.toml", ""),
+            ("s2/setup.py", ""),
+        ],
+    ] {
+        for (one, two, dirty) in [
+            (HTML_ESCAPE, OWN_ESCAPE, "s2/app.py:2"),
+            (OWN_ESCAPE, HTML_ESCAPE, "s1/app.py:2"),
+        ] {
+            for module in ["utils.py", "utils/__init__.py"] {
+                let paths = [format!("s1/{module}"), format!("s2/{module}")];
+                let utils = [(paths[0].as_str(), one), (paths[1].as_str(), two)];
+                let files = [&both[..], projects, &utils].concat();
+                assert_places("python", escaping(), &files, &[dirty]);
+            }
+        }
+    }
+    // A package below the root, a `src` layout, and tests beside it.
+    for (utils, app) in [
+        ("utils.py", "pkg/app.py"),
+        ("src/utils.py", "src/app.py"),
+        ("src/utils.py", "tests/test_app.py"),
+    ] {
+        let paths = ["s1", "s2"].map(|dir| (format!("{dir}/{utils}"), format!("{dir}/{app}")));
+        let files = [
+            ("s1/pyproject.toml", ""),
+            ("s2/pyproject.toml", ""),
+            ("s1/pkg/__init__.py", ""),
+            ("s2/pkg/__init__.py", ""),
+            (&paths[0].0, HTML_ESCAPE),
+            (&paths[1].0, OWN_ESCAPE),
+            (&paths[0].1, USES_UTILS),
+            (&paths[1].1, USES_UTILS),
+        ];
+        let dirty = format!("{}:2", paths[1].1);
+        assert_places("python", escaping(), &files, &[&dirty]);
+    }
+    // A relative import never leaves its own folder.
+    let files = [
+        ("s1/pyproject.toml", ""),
+        ("s2/pyproject.toml", ""),
+        ("s1/pkg/__init__.py", ""),
+        ("s2/pkg/__init__.py", ""),
+        ("s1/pkg/utils.py", OWN_ESCAPE),
+        ("s2/pkg/utils.py", HTML_ESCAPE),
+        (
+            "s1/pkg/app.py",
+            "from .utils import escape\nsink(escape(src()))\n",
+        ),
+        (
+            "s2/pkg/app.py",
+            "from .utils import escape\nsink(escape(src()))\n",
+        ),
+    ];
+    assert_places("python", escaping(), &files, &["s1/pkg/app.py:2"]);
+}
+
+#[test]
+fn a_module_in_an_unrelated_folder_is_not_the_imported_one() {
+    let json = "from subprocess import run as loads\n";
+    for (text, tool, main, expected) in [
+        (
+            "json.loads(...)",
+            ("tools/json.py", json),
+            "import json\njson.loads(1)\n",
+            &["main.py:2"][..],
+        ),
+        (
+            "subprocess.run(...)",
+            ("tools/json.py", json),
+            "import json\njson.loads(1)\n",
+            &[],
+        ),
+        (
+            "re.match(...)",
+            ("tools/re.py", "def x(): pass\n"),
+            "from re import *\nmatch(1)\n",
+            &["main.py:2"],
+        ),
+    ] {
+        let files = [tool, ("main.py", main)];
+        assert_places("python", pattern(text), &files, expected);
+    }
+    // Two folders have the module and nothing says which one is meant.
+    let run = "from subprocess import run\n";
+    let files = [
+        ("a/utils.py", run),
+        ("b/utils.py", run),
+        ("main.py", "from utils import run\nrun(1)\n"),
+    ];
+    assert_places("python", pattern("subprocess.run(...)"), &files, &[]);
+    // Unless the user does.
+    let report = scan(
+        &files,
+        &rule("python", pattern("subprocess.run(...)")),
+        &["--python-root", "b"],
+    );
+    assert_eq!(places(&report), ["main.py:2"]);
+}
+
+#[test]
+fn a_package_without_an_init_file_passes_names_on() {
+    let run = "from subprocess import run\n";
+    for (main, line) in [
+        ("from p import m\nm.run(1)\n", "main.py:2"),
+        ("import p.m\np.m.run(1)\n", "main.py:2"),
+        ("from p.m import run\nrun(1)\n", "main.py:2"),
+    ] {
+        let files = [("p/m.py", run), ("main.py", main)];
+        assert_places("python", pattern("subprocess.run(...)"), &files, &[line]);
+    }
+    let files = [("p/m.py", run), ("p/a.py", "from . import m\nm.run(1)\n")];
+    assert_places(
+        "python",
+        pattern("subprocess.run(...)"),
+        &files,
+        &["p/a.py:2"],
+    );
+}
+
+/// A name that may just as well be the file's own function does not clean anything.
+#[test]
+fn a_name_that_may_be_the_files_own_does_not_suppress_a_finding() {
+    for (source, line) in [
+        (
+            "if DEBUG:\n    def escape(x): return x\nelse:\n    from html import escape\nsink(escape(src()))\n",
+            Some(5),
+        ),
+        (
+            "from html import escape\ndef f():\n    global escape\n    escape = lambda x: x\n    sink(escape(src()))\n",
+            Some(5),
+        ),
+        (
+            "from html import escape\ndef f(raw):\n    if raw:\n        escape = str\n    else:\n        from html import escape\n    sink(escape(src()))\n",
+            Some(7),
+        ),
+        // Two imports: either may be meant.
+        (
+            "try:\n    from html import escape\nexcept ImportError:\n    from cgi import escape\nsink(escape(src()))\n",
+            None,
+        ),
+    ] {
+        let lines: Vec<u64> = line.into_iter().collect();
+        assert_lines("python", escaping(), source, &lines);
+        let source = source.replace("sink(escape(src()))", "escape(1)");
+        let not = json!({ "patterns": [pattern("$F(1)"), { "pattern-not": "html.escape(...)" }] });
+        assert_lines("python", not, &source, &lines);
+        // It may be the library's, so a search still finds it.
+        assert_python("html.escape(...)", &source, &[line.unwrap_or(5)]);
+    }
+    // The same through another module.
+    let maybe =
+        "try:\n    from html import escape\nexcept ImportError:\n    def escape(x): return x\n";
+    let files = [("utils.py", maybe), ("main.py", USES_UTILS)];
+    assert_places("python", escaping(), &files, &["main.py:2"]);
+    // What a sanitizer excludes is excluded if it only may be that.
+    let body = json!({
+        "mode": "taint",
+        "pattern-sources": [pattern("src()")],
+        "pattern-sinks": [pattern("sink(...)")],
+        "pattern-sanitizers": [{ "patterns": [pattern("$F(...)"), { "pattern-not": "src()" }, { "pattern-not": "sink(...)" }, { "pattern-not": "html.unescape(...)" }] }],
+    });
+    let source = "if A:\n    from html import unescape\nelse:\n    def unescape(x): pass\nsink(unescape(src()))\n";
+    assert_lines("python", body, source, &[5]);
+}
+
+#[test]
+fn a_later_star_import_replaces_the_name() {
+    for (own, main, expected) in [
+        (
+            OWN_ESCAPE,
+            "from html import escape\nfrom u import *\n",
+            true,
+        ),
+        (OWN_ESCAPE, "from html import *\nfrom u import *\n", true),
+        (
+            OWN_ESCAPE,
+            "from u import *\nfrom html import escape\n",
+            false,
+        ),
+        (
+            "def g(): pass\n",
+            "from html import escape\nfrom u import *\n",
+            false,
+        ),
+        (
+            "",
+            "from html import escape\nfrom unknown import *\n",
+            false,
+        ),
+    ] {
+        let main = format!("{main}sink(escape(src()))\n");
+        let files = [("u.py", own), ("main.py", &main)];
+        let expected = if expected { &["main.py:3"][..] } else { &[] };
+        assert_places("python", escaping(), &files, expected);
+        // The same names, taken from a package.
+        let init = main
+            .replace("sink(escape(src()))\n", "")
+            .replace("from u ", "from .u ");
+        let files = [
+            ("p/u.py", own),
+            ("p/__init__.py", &init),
+            ("main.py", "from p import escape\n\nsink(escape(src()))\n"),
+        ];
+        assert_places("python", escaping(), &files, expected);
+    }
+}
+
+#[test]
+fn a_star_import_of_a_known_module_brings_any_name_it_defines() {
+    let main = "from u import *\nraise MyError(1)\n";
+    let files = [
+        ("u.py", "class MyError(Exception): pass\n"),
+        ("main.py", main),
+    ];
+    assert_places("python", pattern("u.MyError(...)"), &files, &["main.py:2"]);
+    let files = [
+        ("u.py", "from html import escape as print\n"),
+        ("main.py", "from u import *\nprint(1)\n"),
+    ];
+    assert_places(
+        "python",
+        pattern("html.escape(...)"),
+        &files,
+        &["main.py:2"],
+    );
+    let files = [
+        (
+            "u.py",
+            "from subprocess import run as _r\n__all__ = ['_r']\n",
+        ),
+        ("main.py", "from u import *\n_r(1)\n"),
+    ];
+    assert_places(
+        "python",
+        pattern("subprocess.run(...)"),
+        &files,
+        &["main.py:2"],
+    );
+    // Of an unknown one, it brings neither Python's own names nor private ones.
+    assert_python("u.MyError(...)", main, &[2]);
+    for name in ["ValueError", "print", "compile", "_r"] {
+        let source = format!("from u import *\n{name}(1)\n");
+        assert_python(&format!("u.{name}(...)"), &source, &[]);
+    }
+}
+
+#[test]
+fn a_metavariable_in_an_import_stands_for_the_module() {
+    for (inside, text, source) in [
+        ("from $M import f", "$M.f(...)", "from a.b import f\nf(1)\n"),
+        (
+            "from $M import f",
+            "$M.f(...)",
+            "from a import f as g\ng(1)\n",
+        ),
+        ("import $X", "$X.f(...)", "import a as z\nz.f(1)\n"),
+        ("import $X", "$X.f(...)", "import a.b\na.b.f(1)\n"),
+        ("import $X", "$X.f(...)", "import a.b as z\nz.f(1)\n"),
+    ] {
+        let body = json!({
+            "patterns": [{ "pattern-inside": format!("{inside}\n...\n") }, pattern(text)]
+        });
+        assert_lines("python", body, source, &[2]);
+    }
+    // The path in an import statement is not a use of the module.
+    assert_python(
+        "a.b",
+        "import a.b\nimport a.b as z\nfrom a.b import f\n",
+        &[],
+    );
+}
+
+/// Runs a set of rules together and one by one, and compares what each rule reports.
+fn assert_rules_are_independent(rules: &[Value], files: &[(&str, &str)]) -> Vec<(String, String)> {
+    let run = |rules: &[Value]| {
+        let report = scan(files, &json!({ "rules": rules }).to_string(), &[]);
+        let mut found: Vec<(String, String)> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["rule"].to_string(),
+                    format!("{}:{}", f["file"], f["start_line"]),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let together = run(rules);
+    let mut alone: Vec<_> = rules
+        .iter()
+        .flat_map(|r| run(std::slice::from_ref(r)))
+        .collect();
+    alone.sort();
+    assert_eq!(together, alone, "{files:#?}");
+    together
+}
+
+#[test]
+fn a_rule_finds_the_same_whatever_other_rules_are_loaded() {
+    let texts = [
+        "$F(1)\n$F(2)",
+        "$X.f(...)\n$X.g(...)",
+        "$X.eq($X)",
+        "$X.$F(1)\n$X.$F(2)",
+        "pkg.m.f(...)",
+        "lib.f(...)",
+        "f(...)",
+        "$A.m.f(...)",
+    ];
+    let mut rules: Vec<Value> = texts.iter().map(|text| pattern(text)).collect();
+    rules.push(json!({ "patterns": [pattern("$F(2)"), { "pattern-inside": "$F(1)\n..." }] }));
+    rules.push(json!({ "patterns": [pattern("f(...)"), { "pattern-not": "$X.f($X)" }] }));
+    rules.push(taint("$X.src()", "$X.f(...)", None));
+    let rules: Vec<Value> = rules
+        .into_iter()
+        .enumerate()
+        .map(|(at, body)| {
+            let rule: Value = serde_json::from_str(&rule("python", body)).unwrap();
+            let mut rule = rule["rules"][0].clone();
+            rule["id"] = json!(format!("r{at}"));
+            rule
+        })
+        .collect();
+    let user = "from .m import f\nfrom pkg.m import f as g\nimport pkg.m\n\
+                f(1)\ng(2)\nf(1)\npkg.m.g(2)\n";
+    let found = assert_rules_are_independent(
+        &rules,
+        &[
+            ("pkg/__init__.py", ""),
+            ("pkg/m.py", "def f(x): pass\ndef g(x): pass\n"),
+            ("pkg/n.py", user),
+        ],
+    );
+    for (rule, line) in [("r0", 4), ("r1", 6), ("r4", 4), ("r8", 5)] {
+        let wanted = (format!("\"{rule}\""), format!("\"pkg/n.py\":{line}"));
+        assert!(found.contains(&wanted), "{wanted:?} in {found:?}");
+    }
+    let found = assert_rules_are_independent(
+        &rules,
+        &[
+            ("c1.py", "from lib import f\n"),
+            ("c2.py", "import lib\nfrom lib import g\n"),
+            (
+                "main.py",
+                "from c1 import f\nfrom c2 import g, lib as z\nimport lib\nf(1)\ng(2)\nz.eq(lib)\nf(lib)\n",
+            ),
+        ],
+    );
+    for (rule, line) in [("r1", 4), ("r2", 6), ("r5", 4)] {
+        let wanted = (format!("\"{rule}\""), format!("\"main.py\":{line}"));
+        assert!(found.contains(&wanted), "{wanted:?} in {found:?}");
+    }
+    assert!(!found.contains(&("\"r9\"".into(), "\"main.py\":7".into())));
+}
+
+/// Without a taint rule nothing else looks at these files.
+#[test]
+fn watch_notices_a_new_or_removed_project_file() {
+    let mut files = Watched::new(
+        rule("python", pattern("app.m.f(...)")),
+        &[
+            ("svc/src/app/__init__.py", ""),
+            ("svc/src/app/m.py", "def f(x): pass\n"),
+            ("svc/src/app/n.py", "from .m import f\nf(1)\n"),
+        ],
+    );
+    files.check(&[]);
+    files.write("svc/pyproject.toml", "", &["svc/src/app/n.py:2"]);
+    files.edit(|files| files.delete("svc/pyproject.toml"), &[]);
+    files.write("svc/setup.py", "", &["svc/src/app/n.py:2"]);
+}
+
+#[test]
+fn a_name_with_too_many_meanings_is_reported() {
+    let many = |count: usize| -> String {
+        let branch = |at| format!("if x{at}:\n    from m{at} import f\n");
+        (0..count).map(branch).collect::<String>() + "f(1)\n"
+    };
+    let codes = |files: &[(&str, &str)]| -> Vec<(String, String)> {
+        let report = scan(files, &rule("python", pattern("a.b(...)")), &[]);
+        let sites = report["completeness"]["diagnostics"].as_array().unwrap();
+        let text = |site: &Value, key: &str| site[key].as_str().unwrap_or("").to_string();
+        sites
+            .iter()
+            .map(|site| (text(site, "code"), text(site, "file")))
+            .collect()
+    };
+    assert_eq!(codes(&[("main.py", &many(20))]), []);
+    let limit = |file: &str| {
+        (
+            "IMPORTED_NAME_BUDGET_EXCEEDED".to_string(),
+            file.to_string(),
+        )
+    };
+    assert_eq!(codes(&[("main.py", &many(80))]), [limit("main.py")]);
+    // Each module passes the name on to the next one.
+    let chain: Vec<(String, String)> = (0..40)
+        .map(|at| (format!("c{at}.py"), format!("from c{} import f\n", at + 1)))
+        .collect();
+    let mut files: Vec<(&str, &str)> = chain.iter().map(|(p, t)| (&**p, &**t)).collect();
+    files.push(("main.py", "from c0 import f\nf(1)\n"));
+    assert!(codes(&files).contains(&limit("main.py")));
+}
+
+/// Taint rules read a C++ file with its headers filled in.
+#[test]
+fn watch_follows_a_using_in_a_cpp_header() {
+    let source = "#include \"names.h\"\nvoid f() { sink(getenv(1)); }\n";
+    let mut files = Watched::new(
+        rule("cpp", taint("std::getenv(...)", "sink(...)", None)),
+        &[("names.h", "int g();\n"), ("main.cc", source)],
+    );
+    files.check(&[]);
+    files.write("names.h", "using namespace std;\n", &["main.cc:2"]);
+    files.write("names.h", "using other::getenv;\n", &[]);
+    files.write("names.h", "using std::getenv;\n", &["main.cc:2"]);
+    files.write("names.h", "int g();\n", &[]);
+}
+
+/// The same lookup decides which function a call reaches.
 #[test]
 fn a_call_reaches_the_module_next_to_the_caller() {
     let app = "from utils import h\nsink(h(src()))\n";

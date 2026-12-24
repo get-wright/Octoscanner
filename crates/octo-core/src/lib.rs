@@ -29,7 +29,9 @@ pub use ir::{
     LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator,
     UNPACKED_ARGS_MARKER, VarBase,
 };
-pub use names::{FullName, ImportedNames, NameId, NameUse};
+pub use names::{
+    FullName, ImportedNames, ImportedNamesBuilder, InternedName, NameChange, NameId, NameUse,
+};
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,
     PatternParseError,

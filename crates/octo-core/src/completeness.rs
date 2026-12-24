@@ -50,6 +50,7 @@ pub enum IncompleteCode {
     ShapeDepthBudgetExceeded,
     PolymorphicTargetBudgetExceeded,
     TraceHopBudgetExceeded,
+    ImportedNameBudgetExceeded,
     PreprocBudgetExceeded,
     BuildMetadataError,
     FileTimeoutExceeded,
@@ -80,6 +81,7 @@ impl IncompleteCode {
             | Self::ShapeDepthBudgetExceeded
             | Self::PolymorphicTargetBudgetExceeded
             | Self::TraceHopBudgetExceeded
+            | Self::ImportedNameBudgetExceeded
             | Self::PreprocBudgetExceeded
             | Self::BuildMetadataError
             | Self::FileTimeoutExceeded
@@ -110,6 +112,7 @@ impl IncompleteCode {
             Self::ShapeDepthBudgetExceeded => "SHAPE_DEPTH_BUDGET_EXCEEDED",
             Self::PolymorphicTargetBudgetExceeded => "POLYMORPHIC_TARGET_BUDGET_EXCEEDED",
             Self::TraceHopBudgetExceeded => "TRACE_HOP_BUDGET_EXCEEDED",
+            Self::ImportedNameBudgetExceeded => "IMPORTED_NAME_BUDGET_EXCEEDED",
             Self::PreprocBudgetExceeded => "PREPROC_BUDGET_EXCEEDED",
             Self::BuildMetadataError => "BUILD_METADATA_ERROR",
             Self::FileTimeoutExceeded => "FILE_TIMEOUT_EXCEEDED",
@@ -141,6 +144,9 @@ impl IncompleteCode {
             Self::ShapeDepthBudgetExceeded => "taint path depth or count limit exceeded (folded)",
             Self::PolymorphicTargetBudgetExceeded => "polymorphic call target limit exceeded",
             Self::TraceHopBudgetExceeded => "taint trace hop limit exceeded",
+            Self::ImportedNameBudgetExceeded => {
+                "an imported name may stand for more names than are followed"
+            }
             Self::PreprocBudgetExceeded => {
                 "preprocessor macro recursion or expansion budget exceeded"
             }

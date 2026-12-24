@@ -7,42 +7,38 @@
 //! A package goes by the name in its `package` clause. For one outside the project that is not
 //! known, and the last part of the import path is taken without a version: `yaml` for
 //! `gopkg.in/yaml.v3`.
-//!
-//! An import is written here as its path and `:`, and a name from a dot import as `path*Name`.
 
+use crate::ParseLimits;
 use crate::go_index::{GoImportAlias, extract_imports, strip_major_version_suffix};
-use crate::names::{KnownNames, name_hash};
+use crate::names::{Import, ImportTargets, Meaning, name_hash};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName, ImportedNames,
-    NormalizedAst,
+    ImportedNamesBuilder, NormalizedAst,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// What a Go file imports under another name, and what it adds to its package.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GoImports {
-    pub(crate) uses: BTreeSet<Box<str>>,
+    pub(crate) uses: BTreeSet<Import>,
     pub(crate) package: Box<str>,
     /// Hashes of the capitalized names declared at the top level. Sorted.
     pub(crate) declared: Vec<u64>,
 }
 
 /// The name an import stands for as far as its path tells.
-pub(crate) fn go_name(import: &str) -> Option<FullName> {
-    let at = import.find([':', '*'])?;
-    let package = package_name(&import[..at])?;
-    let name = &import[at + 1..];
-    Some(FullName {
-        text: match name {
-            "" => package.to_string(),
-            _ => format!("{package}.{name}"),
-        },
-        certain: name.is_empty(),
+pub(crate) fn name_alone(import: &Import) -> Option<FullName> {
+    let package = package_name(&import.module)?;
+    Some(match &*import.path {
+        "" => FullName::sure(package),
+        name => FullName::guess(format!("{package}.{name}")),
     })
 }
 
-fn package_name(path: &str) -> Option<&str> {
+/// The name of the package at an import path by convention, if the path has one.
+pub(crate) fn package_name(path: &str) -> Option<&str> {
     let path = strip_major_version_suffix(path).unwrap_or(path);
     let last = path.rsplit('/').next()?;
     let last = match last.rsplit_once(".v") {
@@ -63,15 +59,20 @@ fn package_name(path: &str) -> Option<&str> {
     (!plain.is_empty() && plain.chars().all(is_name)).then_some(plain)
 }
 
-pub(crate) fn resolve(ast: &NormalizedAst, known: &KnownNames) -> (ImportedNames, GoImports) {
+/// `None` if the time for the file ran out.
+pub(crate) fn resolve(
+    ast: &NormalizedAst,
+    targets: &ImportTargets,
+    limits: &ParseLimits<'_>,
+) -> Option<(ImportedNames, GoImports)> {
     let mut resolver = Resolver {
         ast,
-        known,
+        targets,
         renamed: FxHashMap::default(),
         dots: Vec::new(),
         declared: FxHashSet::default(),
         local: Vec::new(),
-        names: ImportedNames::default(),
+        names: ImportedNamesBuilder::default(),
         uses: BTreeSet::new(),
     };
     let mut package = "";
@@ -102,18 +103,21 @@ pub(crate) fn resolve(ast: &NormalizedAst, known: &KnownNames) -> (ImportedNames
     for import in imports {
         match import.alias {
             GoImportAlias::Named(name) => {
-                resolver.renamed.insert(name, format!("{}:", import.path));
+                let import = Import::module(import.path.into());
+                resolver.renamed.insert(name, import);
             }
-            GoImportAlias::Dot => resolver.dots.push(import.path),
+            GoImportAlias::Dot => resolver.dots.push(import.path.into()),
             GoImportAlias::Default | GoImportAlias::Blank => {}
         }
     }
     if !resolver.renamed.is_empty() || !resolver.dots.is_empty() {
         for &id in top {
+            if limits.interrupted() {
+                return None;
+            }
             resolver.walk(id);
         }
     }
-    resolver.names.finish();
     let mut declared: Vec<u64> = resolver
         .declared
         .iter()
@@ -125,21 +129,21 @@ pub(crate) fn resolve(ast: &NormalizedAst, known: &KnownNames) -> (ImportedNames
         package: package.into(),
         declared,
     };
-    (resolver.names, facts)
+    Some((resolver.names.finish(), facts))
 }
 
 struct Resolver<'a> {
     ast: &'a NormalizedAst,
-    known: &'a KnownNames,
+    targets: &'a ImportTargets,
     /// The import behind each name that is not the package's own.
-    renamed: FxHashMap<String, String>,
+    renamed: FxHashMap<String, Import>,
     /// The paths of dot imports.
-    dots: Vec<String>,
+    dots: Vec<Arc<str>>,
     declared: FxHashSet<&'a str>,
     /// Names declared in the blocks around the current node, innermost last.
     local: Vec<&'a str>,
-    names: ImportedNames,
-    uses: BTreeSet<Box<str>>,
+    names: ImportedNamesBuilder,
+    uses: BTreeSet<Import>,
 }
 
 fn is_exported(name: &str) -> bool {
@@ -370,7 +374,7 @@ impl<'a> Resolver<'a> {
             && let Some(import) = self.renamed.get(name).cloned()
         {
             if !self.local.contains(&name) {
-                self.record(base, &import);
+                self.record(base, import);
             }
         } else {
             self.walk(base);
@@ -382,28 +386,18 @@ impl<'a> Resolver<'a> {
         let name = self.ast.node_text(id);
         if is_exported(name) && !self.declared.contains(name) && !self.local.contains(&name) {
             for at in 0..self.dots.len() {
-                let import = format!("{}*{name}", self.dots[at]);
-                self.record(id, &import);
+                let import = Import::star(Arc::clone(&self.dots[at]), name);
+                self.record(id, import);
             }
         }
     }
 
-    fn record(&mut self, id: AstNodeId, import: &str) {
-        if !self.uses.contains(import) {
-            self.uses.insert(import.into());
+    fn record(&mut self, id: AstNodeId, import: Import) {
+        for name in Meaning::of(import.clone()).names("", self.targets, name_alone) {
+            let name = self.names.intern(&name);
+            self.names.insert(id, name);
         }
-        match self.known.get(import) {
-            Some(names) => {
-                for name in names {
-                    self.names.insert(id, name);
-                }
-            }
-            None => {
-                if let Some(name) = go_name(import) {
-                    self.names.insert(id, &name);
-                }
-            }
-        }
+        self.uses.insert(import);
     }
 }
 

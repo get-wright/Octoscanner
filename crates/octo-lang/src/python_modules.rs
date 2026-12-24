@@ -151,13 +151,19 @@ impl PythonModules {
     }
 
     /// The module that `import name` in `file` means: the one next to `file` or under the
-    /// nearest root around it, else the only one elsewhere. `None` if there is none, or if
-    /// several folders have one and nothing says which is meant.
-    pub(crate) fn find_likely(&self, file: FileId, name: &str) -> Option<PythonModule> {
-        self.found(file, name)
+    /// nearest root around it, else one that a project elsewhere provides. `None` if there is
+    /// none, or if several projects have one and nothing says which is meant.
+    pub(crate) fn find(&self, file: FileId, name: &str) -> Option<PythonModule> {
+        self.found(file, name, false)
     }
 
-    fn found(&self, file: FileId, name: &str) -> Option<PythonModule> {
+    /// Like [`Self::find`]; a folder that no project declares also counts if it alone has the
+    /// module. Good enough to follow a call, where a wrong guess rarely fits.
+    pub(crate) fn find_likely(&self, file: FileId, name: &str) -> Option<PythonModule> {
+        self.found(file, name, true)
+    }
+
+    fn found(&self, file: FileId, name: &str, likely: bool) -> Option<PythonModule> {
         let entries = self.by_name.get(name)?;
         let place = self.places.get(&file)?;
         // A module or package anywhere comes before a plain folder.
@@ -178,7 +184,7 @@ impl PythonModules {
             let entry = near
                 .map(|(_, entry)| entry)
                 .or_else(|| only(RootKind::Explicit..=RootKind::Project))
-                .or_else(|| only(RootKind::Explicit..=RootKind::Folder))?;
+                .or_else(|| only(RootKind::Explicit..=RootKind::Folder).filter(|_| likely))?;
             Some(self.module(name, entry))
         })
     }

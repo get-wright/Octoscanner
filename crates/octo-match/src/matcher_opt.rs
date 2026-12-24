@@ -16,7 +16,7 @@ use crate::semantics::{
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
     IncompleteCode, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, RawSpecMatch,
-    RuleId, RuleMode, literal_equal,
+    RuleId, RuleMode, TaintClauseKind, literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
@@ -24,13 +24,21 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 /// Compact binding vector indexed by dense formula-local or pattern-canonical numeric slot IDs.
-type SlotEnv = Box<[Option<Binding>]>;
+type Slots = Box<[Option<Binding>]>;
+
+/// What a match binds and how sure it is.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SlotEnv {
+    slots: Slots,
+    /// It takes a name for an import that may be the file's own instead.
+    or_own: bool,
+}
 
 #[derive(Clone, Debug)]
 struct CachedPatternHit {
     node: AstNodeId,
     span: ByteSpan,
-    slots: SlotEnv,
+    env: SlotEnv,
 }
 
 #[derive(Clone, Debug)]
@@ -38,13 +46,15 @@ struct MatchHit {
     node: AstNodeId,
     span: ByteSpan,
     focus: Option<FocusTarget>,
-    slots: SlotEnv,
+    env: SlotEnv,
 }
 
 /// Reusable mutable capture-slot array with rollback log for allocation-free backtracking.
 struct SlotScratch {
     slots: Vec<Option<Binding>>,
     rollback: Vec<u16>,
+    /// How many of the names matched so far may be the file's own.
+    or_own: u32,
 }
 
 impl SlotScratch {
@@ -52,6 +62,7 @@ impl SlotScratch {
         Self {
             slots: Vec::new(),
             rollback: Vec::new(),
+            or_own: 0,
         }
     }
 
@@ -59,6 +70,7 @@ impl SlotScratch {
         self.slots.clear();
         self.slots.resize(slot_count, None);
         self.rollback.clear();
+        self.or_own = 0;
     }
 
     #[inline]
@@ -76,7 +88,10 @@ impl SlotScratch {
 
     #[inline]
     fn snapshot(&self) -> SlotEnv {
-        self.slots.as_slice().into()
+        SlotEnv {
+            slots: self.slots.as_slice().into(),
+            or_own: self.or_own > 0,
+        }
     }
 }
 
@@ -380,7 +395,8 @@ impl<'a> OptRuleMatcher<'a> {
         true
     }
 
-    fn eval_formula(&mut self, formula: &CompiledFormulaPlan) -> Vec<MatchHit> {
+    /// `surely` leaves out what only may match, as for a sanitizer, which then hides nothing.
+    fn eval_formula(&mut self, formula: &CompiledFormulaPlan, surely: bool) -> Vec<MatchHit> {
         if self.aborted() {
             return Vec::new();
         }
@@ -392,7 +408,9 @@ impl<'a> OptRuleMatcher<'a> {
                 let Some(pref) = patterns.iter().find(|p| p.language == self.ast.language) else {
                     return Vec::new();
                 };
-                self.eval_pattern_ref(pref, *slot_count as usize)
+                let mut hits = self.eval_pattern_ref(pref, *slot_count as usize);
+                hits.retain(|hit| !(surely && hit.env.or_own));
+                hits
             }
             CompiledFormulaPlan::Either {
                 slot_count,
@@ -405,7 +423,7 @@ impl<'a> OptRuleMatcher<'a> {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
-                    let alt_hits = self.eval_formula(alt_plan);
+                    let alt_hits = self.eval_formula(alt_plan, surely);
                     for h in alt_hits {
                         out.push(remap_hit(h, remap, sc));
                     }
@@ -424,7 +442,7 @@ impl<'a> OptRuleMatcher<'a> {
 
                 // 1. Positive terms joined by sorted exact-span range join + numeric slot merge.
                 for (pos_plan, remap) in positives {
-                    let raw_hits = self.eval_formula(pos_plan);
+                    let raw_hits = self.eval_formula(pos_plan, surely);
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -463,14 +481,14 @@ impl<'a> OptRuleMatcher<'a> {
                                                 if !self.tick() {
                                                     return Vec::new();
                                                 }
-                                                if let Some(slots) =
-                                                    merge_slots(self.ast, &p.slots, &h.slots)
+                                                if let Some(env) =
+                                                    merge_slots(self.ast, &p.env, &h.env)
                                                 {
                                                     joined.push(MatchHit {
                                                         node: p.node,
                                                         span: ps,
                                                         focus: p.focus.or(h.focus),
-                                                        slots,
+                                                        env,
                                                     });
                                                 }
                                             }
@@ -500,6 +518,7 @@ impl<'a> OptRuleMatcher<'a> {
                         return Vec::new();
                     };
                     let mut inside_hits = self.eval_pattern_ref(iref, sc);
+                    inside_hits.retain(|hit| !(surely && hit.env.or_own));
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -535,13 +554,13 @@ impl<'a> OptRuleMatcher<'a> {
                                 return Vec::new();
                             }
                             if m.span.end <= ins.span.end
-                                && let Some(slots) = merge_slots(self.ast, &m.slots, &ins.slots)
+                                && let Some(env) = merge_slots(self.ast, &m.env, &ins.env)
                             {
                                 next.push(MatchHit {
                                     node: m.node,
                                     span: m.span,
                                     focus: m.focus,
-                                    slots,
+                                    env,
                                 });
                             }
                         }
@@ -580,7 +599,10 @@ impl<'a> OptRuleMatcher<'a> {
                             if !self.tick() {
                                 return Vec::new();
                             }
-                            if slots_compatible(self.ast, &m.slots, &neg.slots) {
+                            // What only may be excluded stays, unless it only may match itself.
+                            let excludes = !neg.env.or_own || m.env.or_own || surely;
+                            if excludes && slots_compatible(self.ast, &m.env.slots, &neg.env.slots)
+                            {
                                 excluded = true;
                                 break;
                             }
@@ -599,7 +621,7 @@ impl<'a> OptRuleMatcher<'a> {
                 if let Some(fslot) = *focus_slot {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
-                        if let Some(bound) = m.slots.get(fslot as usize).copied().flatten() {
+                        if let Some(bound) = m.env.slots.get(fslot as usize).copied().flatten() {
                             let target_id = bound.node;
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
@@ -609,7 +631,7 @@ impl<'a> OptRuleMatcher<'a> {
                                     node: target_id,
                                     span: fspan,
                                 }),
-                                slots: m.slots,
+                                env: m.env,
                             });
                         }
                     }
@@ -670,12 +692,12 @@ impl<'a> OptRuleMatcher<'a> {
         let first = hits.len();
         self.match_node(pat, pat_target, src_id, &mut |this| {
             // Unordered elements can reach the same bindings in several ways.
-            let slots = this.scratch.snapshot();
-            if hits[first..].iter().all(|hit| hit.slots != slots) {
+            let env = this.scratch.snapshot();
+            if hits[first..].iter().all(|hit| hit.env != env) {
                 hits.push(CachedPatternHit {
                     node: src_id,
                     span: src_span,
-                    slots,
+                    env,
                 });
             }
         });
@@ -875,7 +897,7 @@ impl<'a> OptRuleMatcher<'a> {
                                     hits.push(CachedPatternHit {
                                         node: first_src,
                                         span: ByteSpan::new(start_byte, end_byte),
-                                        slots: snap,
+                                        env: snap,
                                     });
                                 }
                             },
@@ -914,7 +936,9 @@ impl<'a> OptRuleMatcher<'a> {
         }
 
         for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
-            self.bind_filled(pat, &filled, cont);
+            self.scratch.or_own += u32::from(filled.or_own);
+            self.bind_filled(pat, &filled.holes, cont);
+            self.scratch.or_own -= u32::from(filled.or_own);
         }
         self.match_plain(pat, pat_id, src_id, cont)
     }
@@ -1566,44 +1590,47 @@ fn sort_hits_by_span(hits: &mut [MatchHit]) {
 
 #[inline]
 fn remap_hit(h: MatchHit, remap: &[u16], target_slots: usize) -> MatchHit {
-    if target_slots == 0 && h.slots.is_empty() {
+    if target_slots == 0 && h.env.slots.is_empty() {
         return h;
     }
-    let mut slots = vec![None; target_slots];
-    for (src_i, &dst_i) in remap.iter().enumerate() {
-        if let Some(Some(nid)) = h.slots.get(src_i) {
-            slots[dst_i as usize] = Some(*nid);
-        }
-    }
     MatchHit {
-        node: h.node,
-        span: h.span,
-        focus: h.focus,
-        slots: slots.into_boxed_slice(),
+        env: remap_env(&h.env, remap, target_slots),
+        ..h
     }
 }
 
 #[inline]
 fn remap_cached_hit(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -> MatchHit {
-    let mut slots = vec![None; target_slots];
-    for (src_i, &dst_i) in remap.iter().enumerate() {
-        if let Some(Some(nid)) = ch.slots.get(src_i) {
-            slots[dst_i as usize] = Some(*nid);
-        }
-    }
     MatchHit {
         node: ch.node,
         span: ch.span,
         focus: None,
+        env: remap_env(&ch.env, remap, target_slots),
+    }
+}
+
+#[inline]
+fn remap_env(env: &SlotEnv, remap: &[u16], target_slots: usize) -> SlotEnv {
+    let mut slots = vec![None; target_slots];
+    for (src_i, &dst_i) in remap.iter().enumerate() {
+        if let Some(Some(nid)) = env.slots.get(src_i) {
+            slots[dst_i as usize] = Some(*nid);
+        }
+    }
+    SlotEnv {
         slots: slots.into_boxed_slice(),
+        or_own: env.or_own,
     }
 }
 
 #[inline]
 fn merge_slots(
     ast: &NormalizedAst,
-    a: &[Option<Binding>],
-    b: &[Option<Binding>],
+    SlotEnv { slots: a, or_own }: &SlotEnv,
+    SlotEnv {
+        slots: b,
+        or_own: other,
+    }: &SlotEnv,
 ) -> Option<SlotEnv> {
     let len = a.len().max(b.len());
     let mut out = Vec::with_capacity(len);
@@ -1622,7 +1649,10 @@ fn merge_slots(
             (None, None) => out.push(None),
         }
     }
-    Some(out.into_boxed_slice())
+    Some(SlotEnv {
+        slots: out.into_boxed_slice(),
+        or_own: *or_own || *other,
+    })
 }
 
 #[inline]
@@ -1785,7 +1815,7 @@ pub(crate) fn match_file_opt_with_mode(
 
         match compiled_plan {
             CompiledRulePlan::Search { formula } => {
-                let hits = matcher.eval_formula(formula);
+                let hits = matcher.eval_formula(formula, false);
                 if matcher.cancelled {
                     output.cancelled = true;
                     return output;
@@ -1808,7 +1838,8 @@ pub(crate) fn match_file_opt_with_mode(
                 indirect_hints,
             } => {
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
-                    let hits = matcher.eval_formula(&clause.formula);
+                    let surely = clause.kind == TaintClauseKind::Sanitizer;
+                    let hits = matcher.eval_formula(&clause.formula, surely);
                     if matcher.cancelled {
                         output.cancelled = true;
                         return output;

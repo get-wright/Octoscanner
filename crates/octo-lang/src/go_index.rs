@@ -13,6 +13,7 @@
 //! polymorphic target budget overflow, and cgo (`import "C"` / `C.*`) calls.
 
 use crate::go_cfg::spelled_callee;
+use crate::go_names::package_name;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
@@ -2365,9 +2366,11 @@ pub(crate) enum ImportResolveResult {
     External,
 }
 
+/// The name a package is used by when its files are not known.
 fn default_import_qualifier(import_path: &str) -> String {
     let base = strip_major_version_suffix(import_path).unwrap_or(import_path);
-    base.rsplit('/').next().unwrap_or(base).to_string()
+    let last = || base.rsplit('/').next().unwrap_or(base);
+    package_name(import_path).unwrap_or_else(last).to_string()
 }
 
 fn is_in_dir(pkg_dir: &str, base_dir: &str) -> bool {

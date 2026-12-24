@@ -79,7 +79,10 @@ pub use index::{
     CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageFileSummary,
     LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
 };
-pub use names::{ImportFacts, KnownNames, ProjectFile, TellsApart, known_names, resolve_names};
+pub use names::{
+    FollowedFile, FollowedImports, ImportFacts, ImportTargets, ProjectFile, RulesThatTell,
+    follow_imports,
+};
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
     PythonIndexState, build_program_model, build_program_model_from_summaries,
@@ -136,10 +139,9 @@ fn preprocess_and_lower_c_like(
     }
     match lang {
         LanguageId::Cpp => {
-            let mut lowered =
+            let lowered =
                 cpp_lower::preprocess_and_lower_cpp(file_id, file_path, &text, preproc, limits);
-            resolve_names(&mut lowered.ast, &KnownNames::default());
-            lowered
+            with_names(lowered, &ImportTargets::default(), limits)
         }
         _ => c_lower::preprocess_and_lower_c(file_id, file_path, &text, preproc, limits),
     }
@@ -188,6 +190,17 @@ pub struct ParseLimits<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
+impl ParseLimits<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Whether work on the file should stop.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.is_cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
 impl Default for ParseLimits<'_> {
     fn default() -> Self {
         Self {
@@ -211,6 +224,17 @@ pub fn parse_and_lower_file_with_limits(
     file_id: FileId,
     language: LanguageId,
     text: Arc<str>,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
+    parse_and_lower_file_in_project(file_id, language, text, &ImportTargets::default(), limits)
+}
+
+/// Like [`parse_and_lower_file_with_limits`], with what the project says the imports stand for.
+pub fn parse_and_lower_file_in_project(
+    file_id: FileId,
+    language: LanguageId,
+    text: Arc<str>,
+    targets: &ImportTargets,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
     if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -241,13 +265,44 @@ pub fn parse_and_lower_file_with_limits(
             timed_out: true,
         };
     }
-    let mut lowered = match language {
+    let lowered = match language {
         LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
         LanguageId::Go => go_lower::parse_and_lower_go(file_id, text, limits),
         LanguageId::C => c_lower::parse_and_lower_c_original(file_id, text, limits),
         LanguageId::Cpp => cpp_lower::parse_and_lower_cpp_original(file_id, text, limits),
     };
-    lowered.imports = resolve_names(&mut lowered.ast, &KnownNames::default());
+    with_names(lowered, targets, limits)
+}
+
+/// Fills in what the names of a parsed file mean.
+fn with_names(
+    mut lowered: LoweredFile,
+    targets: &ImportTargets,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
+    if lowered.cancelled || lowered.timed_out {
+        return lowered;
+    }
+    let code = match names::resolve(&lowered.ast, targets, limits) {
+        Some(resolved) => {
+            lowered.ast.names = resolved.names;
+            lowered.imports = resolved.facts;
+            if !resolved.exceeded {
+                return lowered;
+            }
+            IncompleteCode::ImportedNameBudgetExceeded
+        }
+        None if limits.is_cancelled() => {
+            lowered.cancelled = true;
+            return lowered;
+        }
+        None => {
+            lowered.timed_out = true;
+            IncompleteCode::FileTimeoutExceeded
+        }
+    };
+    let site = IncompleteSiteKey::new(lowered.ast.file, ByteSpan::new(0, 0), code, None);
+    lowered.incomplete.push(site);
     lowered
 }
 

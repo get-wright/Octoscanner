@@ -5,12 +5,15 @@
 //! `run`. A rule's `$X.run(...)` then binds `$X` to `subprocess`, which is written nowhere at
 //! the call: such a binding points at the identifier and names the part of it that is meant.
 
+use crate::compiler::{CompiledFormula, CompiledRule};
 use crate::semantics::{is_ellipsis_literal, is_template_name, template_base, template_matches};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, HoleKind, LanguageId, NameId,
-    NameUse, NormalizedAst, string_literal_parts,
+    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, HoleKind, LanguageId,
+    NameChange, NameId, NameUse, NormalizedAst, ParsedPattern, PatternHoleKind, RuleId,
+    string_literal_parts,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 
 /// What a metavariable stands for.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -100,9 +103,11 @@ fn written_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
     Some(parts.join("."))
 }
 
-/// The imported names a node stands for, including attributes read from one.
+/// The imported names a node stands for, including attributes read from one, or the module it
+/// names in an import statement.
 fn meant_names(ast: &NormalizedAst, id: AstNodeId) -> Vec<NameId> {
-    let mut names: Vec<NameId> = ast.names.of(id).map(|found| found.name).collect();
+    let found = ast.names.of(id).chain(ast.names.in_import(id));
+    let mut names: Vec<NameId> = found.map(|found| found.name).collect();
     if let Some((base, last)) = qualified(ast, id) {
         for parent in meant_names(ast, base) {
             names.extend(ast.names.child(Some(parent), ast.node_text(last)));
@@ -145,63 +150,168 @@ fn qualified(ast: &NormalizedAst, id: AstNodeId) -> Option<(AstNodeId, AstNodeId
     joins.then_some((base, last))
 }
 
-/// The dotted names written in the rules, to tell whether a name's meaning matters to any.
+/// What the rules of a set ask about names, to tell which of them a change in what the names of
+/// a file mean can matter to.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RuleNames {
-    /// By language and first part; no first part when the name starts with a hole.
-    names: FxHashMap<(LanguageId, Option<Box<str>>), FxHashSet<RuleName>>,
+    /// The dotted names written in rules, by language and first part; no first part when the
+    /// name starts with a hole.
+    names: FxHashMap<(LanguageId, Option<Box<str>>), RulesByName>,
+    /// Rules that use a metavariable twice and so compare names of the file with each other.
+    compare: Vec<(LanguageId, RuleId)>,
 }
 
 /// The parts after the first; `None` for a hole.
 type RuleName = Vec<Option<Box<str>>>;
+type RulesByName = FxHashMap<RuleName, Vec<RuleId>>;
 
 impl RuleNames {
-    pub(crate) fn add(&mut self, pattern: &NormalizedAst) {
-        for at in 0..pattern.nodes.len() {
-            let parts = name_parts(pattern, AstNodeId(at as u32));
-            let first = pattern.node(parts[0]).kind;
-            if matches!(first, AstNodeKind::Identifier | AstNodeKind::Hole { .. })
-                || is_ellipsis_literal(pattern, parts[0])
-            {
-                let mut parts = parts.into_iter().map(|part| name_part(pattern, part));
-                let first = parts.next().flatten();
-                let names = self.names.entry((pattern.language, first)).or_default();
-                names.insert(parts.collect());
+    pub(crate) fn add(&mut self, rule: RuleId, compiled: &CompiledRule) {
+        let formulas: Vec<&CompiledFormula> = match compiled {
+            CompiledRule::Search { formula } => vec![formula],
+            CompiledRule::Taint {
+                sources,
+                sanitizers,
+                sinks,
+            } => [sources, sanitizers, sinks]
+                .into_iter()
+                .flatten()
+                .map(|clause| &clause.formula)
+                .collect(),
+        };
+        for formula in formulas {
+            for ((language, _), uses) in self.add_formula(rule, formula) {
+                if uses > 1 && !self.compare.contains(&(language, rule)) {
+                    self.compare.push((language, rule));
+                }
             }
         }
     }
 
-    /// Whether some rule can tell that a name means `new` and not `old`.
-    pub(crate) fn tell_apart(
-        &self,
-        language: LanguageId,
-        old: &FullName,
-        new: &[FullName],
-    ) -> bool {
-        let parts =
-            |name: &FullName| -> Vec<Box<str>> { name.text.split('.').map(Into::into).collect() };
-        let old = (parts(old), old.certain);
-        let new: Vec<_> = new.iter().map(|name| (parts(name), name.certain)).collect();
-        let firsts = new
-            .iter()
-            .chain([&old])
-            .map(|(name, _)| Some(name[0].clone()));
-        firsts.chain([None]).any(|first| {
-            let Some(rules) = self.names.get(&(language, first.clone())) else {
-                return false;
-            };
-            rules.iter().any(|rule| {
-                let matched = |(name, certain): &(Vec<Box<str>>, bool)| match &first {
-                    Some(first) if *first == name[0] => matched_parts(rule, &name[1..], *certain),
-                    None if *certain => (1..name.len())
-                        .fold(0, |all, at| all | matched_parts(rule, &name[at..], true)),
-                    _ => 0,
+    /// Returns how often a match may use each metavariable.
+    fn add_formula(&mut self, rule: RuleId, formula: &CompiledFormula) -> HoleUses {
+        let mut uses = HoleUses::default();
+        let mut add = |more: HoleUses| {
+            for (hole, count) in more {
+                *uses.entry(hole).or_default() += count;
+            }
+        };
+        match formula {
+            CompiledFormula::Pattern { patterns } => {
+                patterns.iter().for_each(|p| add(self.add_pattern(rule, p)));
+            }
+            CompiledFormula::Either { alternatives } => {
+                for alternative in alternatives {
+                    for (hole, count) in self.add_formula(rule, alternative) {
+                        let most = uses.entry(hole).or_default();
+                        *most = count.max(*most);
+                    }
+                }
+            }
+            CompiledFormula::Conjunction {
+                positives,
+                insides,
+                nots,
+                ..
+            } => {
+                positives
+                    .iter()
+                    .for_each(|f| add(self.add_formula(rule, f)));
+                let patterns = insides.iter().chain(nots).flatten();
+                patterns.for_each(|p| add(self.add_pattern(rule, p)));
+            }
+        }
+        uses
+    }
+
+    fn add_pattern(&mut self, rule: RuleId, pattern: &ParsedPattern) -> HoleUses {
+        let mut uses = HoleUses::default();
+        let ast = &pattern.ast;
+        for at in 0..ast.nodes.len() {
+            let id = AstNodeId(at as u32);
+            if let AstNodeKind::Hole { index, .. } = ast.node(id).kind
+                && let Some(hole) = pattern.holes.get(index as usize)
+                && let PatternHoleKind::Metavariable { name } = &hole.kind
+            {
+                *uses.entry((ast.language, name.clone())).or_default() += 1;
+            }
+            let parts = name_parts(ast, id);
+            let first = ast.node(parts[0]).kind;
+            if matches!(first, AstNodeKind::Identifier | AstNodeKind::Hole { .. })
+                || is_ellipsis_literal(ast, parts[0])
+            {
+                let mut parts = parts.into_iter().map(|part| name_part(ast, part));
+                let first = parts.next().flatten();
+                let names = self.names.entry((ast.language, first)).or_default();
+                let rules = names.entry(parts.collect()).or_default();
+                if rules.last() != Some(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
+        uses
+    }
+
+    /// The rules that may give other results when the names of a file change like this.
+    pub(crate) fn that_tell(&self, language: LanguageId, changes: &[NameChange]) -> Vec<RuleId> {
+        let mut found = BTreeSet::new();
+        if !changes.is_empty() {
+            let compare = self.compare.iter().filter(|(of, _)| *of == language);
+            found.extend(compare.map(|&(_, rule)| rule));
+        }
+        for change in changes.iter().filter(|change| !change.in_import) {
+            let [alone, in_project] = [&change.alone, &change.in_project].map(|names| {
+                let split = |name: &FullName| -> (Vec<Box<str>>, FullNameKind) {
+                    let kind = (name.certain, name.or_own);
+                    (name.text.split('.').map(Into::into).collect(), kind)
                 };
-                matched(&old) != new.iter().fold(0, |all, name| all | matched(name))
-            })
-        })
+                names.iter().map(split).collect::<Vec<_>>()
+            });
+            let firsts: BTreeSet<Option<&Box<str>>> = alone
+                .iter()
+                .chain(&in_project)
+                .map(|(name, _)| Some(&name[0]))
+                .chain([None])
+                .collect();
+            for first in firsts {
+                let Some(names) = self.names.get(&(language, first.cloned())) else {
+                    continue;
+                };
+                for (wanted, rules) in names {
+                    if rules.iter().all(|rule| found.contains(rule)) {
+                        continue;
+                    }
+                    let matched = |names: &[(Vec<Box<str>>, FullNameKind)]| {
+                        // Those that may be the file's own are told from those that are sure.
+                        let mut matched = [0, 0];
+                        for (name, (certain, or_own)) in names {
+                            matched[usize::from(*or_own)] |= match first {
+                                Some(first) if *first == name[0] => {
+                                    matched_parts(wanted, &name[1..], *certain)
+                                }
+                                None if *certain => (1..name.len()).fold(0, |all, at| {
+                                    all | matched_parts(wanted, &name[at..], true)
+                                }),
+                                _ => 0,
+                            };
+                        }
+                        matched
+                    };
+                    if matched(&alone) != matched(&in_project) {
+                        found.extend(rules);
+                    }
+                }
+            }
+        }
+        found.into_iter().collect()
     }
 }
+
+/// How often each metavariable of a language is used.
+type HoleUses = FxHashMap<(LanguageId, String), u32>;
+
+/// [`FullName::certain`] and [`FullName::or_own`].
+type FullNameKind = (bool, bool);
 
 /// How many parts of `rule` a name takes up, as a bit; none when they differ.
 fn matched_parts(rule: &RuleName, name: &[Box<str>], certain: bool) -> u64 {
@@ -215,15 +325,23 @@ fn name_part(pattern: &NormalizedAst, id: AstNodeId) -> Option<Box<str>> {
     (pattern.node(id).kind == AstNodeKind::Identifier).then(|| pattern.node_text(id).into())
 }
 
-/// The ways a dotted name in a rule matches what `src_id` was imported as, each with the holes
-/// it fills. What is written at `src_id` is compared elsewhere.
+/// One way a dotted name in a rule matches what an identifier was imported as.
+pub(crate) struct ImportedMatch {
+    /// The holes it fills.
+    pub(crate) holes: Vec<(u32, Binding)>,
+    /// See [`FullName::or_own`].
+    pub(crate) or_own: bool,
+}
+
+/// The ways a dotted name in a rule matches what `src_id` was imported as. What is written at
+/// `src_id` is compared elsewhere.
 pub(crate) fn imported_matches(
     pattern: &NormalizedAst,
     pat_id: AstNodeId,
     source: &NormalizedAst,
     src_id: AstNodeId,
     holes: &[String],
-) -> Vec<Vec<(u32, Binding)>> {
+) -> Vec<ImportedMatch> {
     if !source.names.has(src_id) {
         return Vec::new();
     }
@@ -237,7 +355,11 @@ pub(crate) fn imported_matches(
         .filter(|found| {
             parts.len() > 1 || source.names.last_part(found.name) != source.node_text(src_id)
         })
-        .filter_map(|found| fill(pattern, &parts, source, src_id, found, holes))
+        .filter_map(|found| {
+            let holes = fill(pattern, &parts, source, src_id, found, holes)?;
+            let or_own = found.or_own;
+            Some(ImportedMatch { holes, or_own })
+        })
         .collect()
 }
 
