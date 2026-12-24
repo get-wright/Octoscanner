@@ -1,0 +1,268 @@
+Character buffers: copying, formatting, moving pointers and writing single characters.
+
+=== memcpy-into-new-buffer
+int main() {
+    char *s = src();
+    size_t n = strlen(s);
+    char *p = malloc(n + 1);
+    memcpy(p, s, n);
+    p[n] = 0;
+    sink(p); //~ report
+}
+
+=== realloc-keeps-content
+int main() {
+    char *p = src();
+    p = realloc(p, 200);
+    sink(p); //~ report
+}
+
+=== sprintf
+int main() {
+    char b[64];
+    sprintf(b, "a" "%s", src());
+    sink(b); //~ report
+}
+
+=== static-buffer-returned
+static char *fmtx(const char *s) {
+    static char b[64];
+    snprintf(b, sizeof b, "%s", s);
+    return b;
+}
+int main() {
+    sink(fmtx(src())); //~ report
+}
+
+=== buffer-filled-by-function
+static void rd(char *b, int n) { strncpy(b, src(), n); }
+int main() {
+    char b[64];
+    rd(b, 63);
+    sink(b); //~ report
+    char c[8];
+    rd(&c[0], 7);
+    sink(c); //~ report
+}
+
+=== buffer-filled-from-an-offset
+static void rd(char *b, int n) { strncpy(b, src(), n); }
+int main() {
+    char b[64] = "ab";
+    rd(b + 2, 60);
+    sink(b); //~ report, gap no-issue: a buffer filled from an offset
+}
+
+=== buffer-in-struct-filled
+struct S { char name[32]; char o[32]; };
+static void rd(char *b, int n) { strncpy(b, src(), n); }
+int main() {
+    struct S s = {{0}};
+    rd(s.name, 31);
+    sink(s.name); //~ report
+    sink(s.o);
+    struct S *p = &s;
+    strcpy(p->o, src());
+    sink(p->o); //~ report
+}
+
+=== strcpy-at-the-end
+int main() {
+    char b[64] = "x";
+    strcpy(b + strlen(b), src());
+    sink(b); //~ report
+    char c[64] = "x";
+    strcpy(&c[1], src());
+    sink(c); //~ report
+}
+
+=== sprintf-at-moving-end
+int main() {
+    char b[64] = "";
+    char *p = b;
+    p += sprintf(p, "%s", "x");
+    p += sprintf(p, "%s", src());
+    sink(b); //~ report, gap not-planned: a second name for the same data
+}
+
+=== append-to-buffer-struct
+struct B { char buf[64]; size_t len; };
+static void add(struct B *b, const char *s) {
+    memcpy(b->buf + b->len, s, strlen(s) + 1);
+    b->len += strlen(s);
+}
+int main() {
+    struct B b = {{0}, 0};
+    add(&b, src());
+    sink(b.buf); //~ report
+}
+
+=== growing-buffer
+struct B { char *buf; size_t len; };
+static void add(struct B *b, const char *s) {
+    size_t n = strlen(s);
+    b->buf = realloc(b->buf, b->len + n + 1);
+    memcpy(b->buf + b->len, s, n + 1);
+    b->len += n;
+}
+int main() {
+    struct B b = {0};
+    add(&b, "x");
+    add(&b, src());
+    sink(b.buf); //~ report
+}
+
+=== pointer-moved-forward
+int main() {
+    char *s = src();
+    while (*s == ' ') s++;
+    sink(s); //~ report
+    s += 0;
+    sink(s); //~ report
+}
+
+=== characters-filtered-in-place
+static char *clean(char *s) {
+    char *o = s, *w = s;
+    for (; *s; s++) if (*s != ' ') *w++ = *s;
+    *w = 0;
+    return o;
+}
+int main() {
+    sink(clean(src())); //~ report
+}
+
+=== copy-function-by-index
+static void cp(char d[], const char s[], int n) {
+    int i;
+    for (i = 0; i < n && s[i]; ++i) d[i] = s[i];
+    d[i] = '\0';
+}
+int main() {
+    char b[64];
+    cp(b, src(), 60);
+    sink(b); //~ report
+}
+
+=== copy-loop-through-second-pointer
+int main() {
+    char *s = src();
+    char b[64];
+    char *d = b;
+    while (*s) *d++ = *s++;
+    *d = 0;
+    sink(b); //~ report, gap not-planned: a second name for the same data
+}
+
+=== copy-function-without-terminator
+static void cp(char *d, const char *s) {
+    while (*s) {
+        *d = *s;
+        d++;
+        s++;
+    }
+}
+int main() {
+    char b[64] = {0};
+    cp(b, src());
+    sink(b); //~ report
+}
+
+=== copy-function-with-terminator
+static void cp(char *d, const char *s) {
+    while (*s) {
+        *d = *s;
+        d++;
+        s++;
+    }
+    *d = 0;
+}
+int main() {
+    char b[64];
+    cp(b, src());
+    sink(b); //~ report, gap #26
+}
+
+=== copy-function-post-increment
+static void cp(char *d, const char *s) { while (*s) *d++ = *s++; }
+int main() {
+    char b[64] = {0};
+    cp(b, src());
+    sink(b); //~ report, gap no-issue: a pointer parameter that is written and then moved
+}
+
+=== first-character-overwritten
+int main() {
+    char b[64];
+    strcpy(b, src());
+    *b = 'T';
+    sink(b); //~ report, gap #26
+}
+
+=== last-character-overwritten
+int main() {
+    char b[64];
+    strcpy(b, src());
+    char *e = b + strlen(b) - 1;
+    *e = 'T';
+    sink(b); //~ report
+    char *p = strchr(b, 'x');
+    if (p) *p = 0;
+    sink(b); //~ report
+}
+
+=== cut-at-moved-pointer
+int main() {
+    char *s = src();
+    char *p = s;
+    while (*p) p++;
+    *p = 0;
+    sink(s); //~ report
+    sink(p - 5); //~ report, gap #26
+}
+
+=== terminated-inside-function
+static void f(char *o) {
+    char *p = o;
+    strcpy(o, src());
+    p = strchr(o, 'z');
+    if (p) *p = '\0';
+}
+int main() {
+    char b[64];
+    f(b);
+    sink(b); //~ report
+}
+
+=== strtok
+int main() {
+    char *s = src();
+    char *t = strtok(s, " ");
+    sink(t); //~ report
+}
+
+=== strchr-and-strstr
+int main() {
+    char *s = src();
+    char *t = strchr(s, 'T');
+    sink(t); //~ report
+    t = strstr(s, "T");
+    sink(t); //~ report
+}
+
+=== sscanf
+int main() {
+    char b[64];
+    sscanf(src(), "%63s", b);
+    sink(b); //~ report, gap #18
+}
+
+=== asprintf
+#define _GNU_SOURCE
+#include <stdio.h>
+int asprintf(char **, const char *, ...);
+int main() {
+    char *b;
+    asprintf(&b, "%s", src());
+    sink(b); //~ report, gap #18
+}

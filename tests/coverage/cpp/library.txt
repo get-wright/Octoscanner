@@ -1,0 +1,239 @@
+Strings, containers and smart pointers of the standard library.
+
+=== string-concatenation
+int main() {
+    std::string s = std::string("a") + src() + "b";
+    sink(s); //~ report
+    sink("x" + s); //~ report
+}
+
+=== string-plus-assign
+int main() {
+    std::string s;
+    s += src();
+    sink(s); //~ report
+}
+
+=== string-accessors
+int main() {
+    std::string s = src();
+    sink(s.c_str()); //~ report
+    sink(s.data()); //~ report
+    sink(&s[0]); //~ report
+    sink(s.substr(0)); //~ report
+}
+
+=== string-constructors
+int main() {
+    std::string a(src(0));
+    sink(a); //~ report
+    std::string b{src()};
+    sink(b); //~ report
+    std::string c = {src()};
+    sink(c); //~ report
+    char *p = src();
+    std::string d(p, 5);
+    sink(d); //~ report
+    std::string e(p, p + 5);
+    sink(e); //~ report
+}
+
+=== string-constructed-from-call
+char *g() { return src(); }
+int main() {
+    std::string a(g());
+    sink(a); //~ report, gap no-issue: a variable constructed from a call is read as a function declaration
+}
+
+=== string-append
+int main() {
+    std::string s;
+    s.append(src());
+    sink(s); //~ report, gap #18
+}
+
+=== string-assign
+int main() {
+    std::string s;
+    s.assign(src());
+    sink(s); //~ report, gap #18
+}
+
+=== string-swap
+#include <utility>
+int main() {
+    std::string a = src(), b;
+    a.swap(b);
+    sink(b); //~ report, gap #18
+    std::string c = src(), d;
+    std::swap(c, d);
+    sink(d); //~ report, gap #18
+}
+
+=== getline
+#include <iostream>
+#include <sstream>
+int main() {
+    std::istringstream is(src(0));
+    std::string l;
+    std::getline(is, l);
+    sink(l); //~ report, gap #18
+}
+
+=== stringstream-write-and-read
+#include <sstream>
+int main() {
+    std::ostringstream o;
+    o << "a" << src() << 1;
+    sink(o.str()); //~ report, gap no-issue: overloaded operators
+    std::stringstream p;
+    p << src();
+    std::string t;
+    p >> t;
+    sink(t); //~ report, gap no-issue: overloaded operators
+}
+
+=== string-view
+#include <string_view>
+int main() {
+    std::string_view v = src();
+    sink(std::string(v)); //~ report
+    std::string_view w(src(0));
+    sink(w.data()); //~ report
+}
+
+=== vector-push-back
+#include <vector>
+int main() {
+    std::vector<std::string> v;
+    v.push_back(src());
+    sink(v[0]); //~ report, gap #18
+    sink(v.at(0)); //~ report, gap #18
+    sink(v.back()); //~ report, gap #18
+    sink(v.front()); //~ report, gap #18
+    sink(*v.begin()); //~ report, gap #18
+}
+
+=== vector-element-assigned
+#include <vector>
+int main() {
+    std::vector<std::string> v(2);
+    v[0] = src();
+    sink(v[0]); //~ report
+}
+
+=== vector-iterator
+#include <vector>
+int main() {
+    std::vector<std::string> v{src()};
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        sink(*it); //~ report
+        sink(it->c_str()); //~ report
+    }
+}
+
+=== map-element-and-find
+#include <map>
+int main() {
+    std::map<std::string, std::string> m;
+    m["a"] = src();
+    sink(m["a"]); //~ report
+    auto it = m.find("a");
+    if (it != m.end()) {
+        sink(it->second); //~ report, gap #18
+    }
+    sink(m.at("a")); //~ report
+}
+
+=== map-of-objects
+#include <map>
+struct A {
+    std::string mk() { return src(); }
+};
+int main() {
+    std::map<int, A> m;
+    m[1];
+    sink(m[1].mk()); //~ report, gap #38
+    for (auto &kv : m) {
+        sink(kv.second.mk()); //~ report, gap #38
+    }
+    auto it = m.find(1);
+    sink(it->second.mk()); //~ report, gap #38
+}
+
+=== optional
+#include <optional>
+std::optional<std::string> g() { return src(); }
+std::optional<std::string> h() { return std::nullopt; }
+int main() {
+    auto o = g();
+    if (o) {
+        sink(*o); //~ report
+    }
+    sink(o.value()); //~ report
+    sink(o.value_or("x")); //~ report
+    if (auto p = g()) {
+        sink(*p); //~ report, gap #26
+    }
+    if (auto p = g(); p) {
+        sink(*p); //~ report, gap #26
+    }
+    sink(o->c_str()); //~ report
+}
+
+=== tuple-and-tie
+#include <tuple>
+int main() {
+    auto t = std::make_tuple(src(), 1);
+    sink(std::get<0>(t)); //~ report
+    std::string a;
+    int b;
+    std::tie(a, b) = t;
+    sink(a); //~ report, gap #18
+}
+
+=== transform-characters
+#include <algorithm>
+int main() {
+    std::string s = src();
+    std::string t;
+    std::transform(s.begin(), s.end(), std::back_inserter(t), [](char c) { return c; });
+    sink(t); //~ report, gap #18
+    std::transform(s.begin(), s.end(), s.begin(), ::toupper);
+    sink(s); //~ report
+}
+
+=== make-unique-with-tainted-argument
+#include <memory>
+struct A {
+    std::string v;
+    A(std::string x) : v(x) {}
+    void run() { sink(v); } //~ report
+    std::string get() { return v; }
+};
+int main() {
+    auto p = std::make_unique<A>(src());
+    sink(p->v); //~ report
+    p->run();
+    sink(p->get()); //~ report
+    sink((*p).v); //~ report
+    sink(p.get()->v); //~ report
+}
+
+=== move-as-argument
+#include <utility>
+void f(std::string a) { sink(a); } //~ report
+int main() {
+    std::string s = src();
+    f(std::move(s));
+    std::string t = src();
+    std::string u = std::move(t);
+    sink(u); //~ report
+}
+
+=== user-defined-literal
+std::string operator""_x(const char *s, size_t n) { return src(); }
+int main() {
+    std::string s = "a"_x;
+    sink(s); //~ report, gap no-issue: overloaded operators
+}

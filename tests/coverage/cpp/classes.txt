@@ -1,0 +1,867 @@
+Constructors, fields, inheritance, and which method a call leads to.
+
+=== setter-and-getter
+class A {
+    std::string v;
+    std::string w;
+public:
+    void set(const std::string &x) { v = x; }
+    std::string get() const { return v; }
+    std::string other() const { return w; }
+};
+int main() {
+    A a;
+    a.set(src());
+    sink(a.get()); //~ report
+    sink(a.other());
+}
+
+=== builder-chained
+class B {
+    std::string v;
+public:
+    B &with(const std::string &x) {
+        v = x;
+        return *this;
+    }
+    std::string build() { return v; }
+};
+int main() {
+    sink(B().with(src()).build()); //~ report
+    B b;
+    b.with(src());
+    sink(b.build()); //~ report
+}
+
+=== field-in-unnamed-struct
+class S {
+    struct { std::string v; } d_;
+public:
+    void set(std::string x) { d_.v = x; }
+    void run() { sink(d_.v); } //~ report
+};
+int main() {
+    S s;
+    s.set(src());
+    s.run();
+}
+
+=== field-per-branch
+class S {
+public:
+#ifdef FOO
+    int k_;
+#else
+    std::string v_;
+#endif
+    void set(std::string x) { v_ = x; }
+    void run() { sink(v_); } //~ report
+};
+int main() {
+    S s;
+    s.set(src());
+    s.run();
+}
+
+=== field-second-in-declaration
+struct S {
+    std::string a, b;
+    void set(std::string x) { b = x; }
+    void run() { sink(b); } //~ report, gap #33
+};
+int main() {
+    S s;
+    s.set(src());
+    s.run();
+}
+
+=== field-is-an-object
+struct I {
+    std::string v;
+    I(std::string x) : v(x) {}
+};
+struct O {
+    I i;
+    O(std::string x) : i(x) {}
+    void run() { sink(i.v); } //~ report
+};
+int main() {
+    O o(src(0));
+    o.run();
+}
+
+=== field-object-set-by-method
+struct I {
+    std::string v;
+    void set(std::string x) { v = x; }
+};
+struct O { I i; };
+int main() {
+    O o;
+    o.i.set(src());
+    sink(o.i.v); //~ report, gap #38
+}
+
+=== field-filled-by-reference
+void get(std::string &o) { o = src(); }
+struct S {
+    std::string v;
+    void load() { get(v); }
+    void run() { sink(v); } //~ report
+};
+int main() {
+    S s;
+    s.load();
+    s.run();
+}
+
+=== constructor-initializer-list
+struct A {
+    std::string v, w;
+    A(std::string x) : v(x), w("k") {}
+};
+int main() {
+    A a(src(0));
+    sink(a.v); //~ report
+    sink(a.w);
+}
+
+=== constructor-braces
+struct A {
+    std::string v, w;
+    A(std::string x) : v{x}, w{"k"} {}
+};
+int main() {
+    A a{src()};
+    sink(a.v); //~ report
+    sink(a.w);
+}
+
+=== constructor-body
+struct A {
+    std::string v, w;
+    A(std::string x) {
+        v = x;
+        w = "k";
+    }
+};
+int main() {
+    A a = A(src());
+    sink(a.v); //~ report
+    sink(a.w);
+}
+
+=== constructor-defined-outside
+class A { std::string v_; public: A(const std::string &x); void run(); };
+A::A(const std::string &x) : v_(x) {}
+void A::run() { sink(v_); } //~ report
+int main() {
+    A a(src(0));
+    a.run();
+}
+
+=== constructor-in-other-file
+--- a.cc
+#include "a.h"
+int main() {
+    A a(src(0));
+    a.run();
+}
+--- a.h
+#pragma once
+#include <string>
+class A { std::string v_; public: explicit A(const std::string &x); void run(); };
+--- b.cc
+#include "a.h"
+A::A(const std::string &x) : v_(x) {}
+void A::run() { sink(v_); } //~ report
+
+=== constructor-with-new
+class A {
+    std::string v;
+public:
+    A(std::string x) : v(x) {}
+    std::string get() { return v; }
+    void run() { sink(v); } //~ report
+};
+int main() {
+    A *a = new A(src(0));
+    sink(a->get()); //~ report
+    a->run();
+    auto b = new A(src(0));
+    sink(b->get()); //~ report
+}
+
+=== constructor-copies
+struct A {
+    std::string v;
+    A() {}
+    A(const A &o) : v(o.v) {}
+};
+int main() {
+    A a;
+    a.v = src();
+    A b(a);
+    sink(b.v); //~ report
+    A c = a;
+    sink(c.v); //~ report
+}
+
+=== constructor-overloads
+struct O {
+    std::string q;
+    O(int n) {}
+    O(std::string a) : q(a) {}
+};
+int main() {
+    O o(src(0));
+    sink(o.q); //~ report
+}
+
+=== constructor-from-variable
+struct A {
+    std::string v, w;
+    A(std::string x) : v(x), w("k") {}
+};
+int main() {
+    char *z = src();
+    A a(z);
+    sink(a.v); //~ report
+    sink(a.w); //~ clean, gap #33
+}
+
+=== constructor-second-argument
+struct O {
+    std::string q;
+    O(std::string a, std::string b) : q(b) {}
+};
+int main() {
+    O o("x", src());
+    sink(o.q); //~ report, gap #33
+}
+
+=== constructor-first-of-two
+struct O {
+    std::string q;
+    O(std::string a, std::string b) : q(a) {}
+};
+int main() {
+    O o(src(0), "x");
+    sink(o.q); //~ report
+}
+
+=== constructor-second-argument-with-new
+struct O {
+    std::string q;
+    O(std::string a, std::string b) : q(b) {}
+};
+int main() {
+    O *o = new O("x", src());
+    sink(o->q); //~ report
+}
+
+=== constructor-second-argument-in-braces
+struct O {
+    std::string q;
+    O(std::string a, std::string b) : q(b) {}
+};
+int main() {
+    O o{"x", src()};
+    sink(o.q); //~ report
+}
+
+=== constructor-sinks-argument
+struct O {
+    O(std::string a, std::string b) { sink(b); } //~ report, gap #33
+};
+int main() {
+    O o("x", src());
+}
+
+=== constructor-each-argument-its-field
+struct O {
+    std::string p;
+    std::string q;
+    O(std::string a, std::string b) : p(a), q(b) {}
+};
+int main() {
+    O o("x", src());
+    sink(o.q); //~ report, gap #33
+    sink(o.p);
+}
+
+=== constructor-delegates
+struct A {
+    std::string v;
+    A(std::string x, int n) : v(x) {}
+    A(std::string x) : A(x, 1) {}
+};
+int main() {
+    A a(src(0));
+    sink(a.v); //~ report, gap #33
+}
+
+=== constructor-calls-base
+struct B {
+    std::string v;
+    B(std::string x) : v(x) {}
+};
+struct D : B {
+    int n;
+    D(std::string x) : B(x), n(1) {}
+};
+int main() {
+    D d(src(0));
+    sink(d.v); //~ report, gap #33
+}
+
+=== constructor-inherited
+struct B {
+    std::string v;
+    B(std::string x) : v(x) {}
+};
+struct D : B { using B::B; };
+int main() {
+    D d(src(0));
+    sink(d.v); //~ report
+}
+
+=== constructor-field-from-source
+struct O {
+    std::string p;
+    O() : p(src(0)) {}
+    void run() { sink(p); } //~ report, gap #33
+};
+int main() {
+    O o;
+    o.run();
+}
+
+=== constructor-default
+struct O {
+    std::string p;
+    O() { p = src(); }
+};
+int main() {
+    O o;
+    sink(o.p); //~ report, gap #33
+    O r{};
+    sink(r.p); //~ report
+    O s = O();
+    sink(s.p); //~ report
+}
+
+=== field-default-value
+struct A { std::string v = src(); };
+int main() {
+    A a;
+    sink(a.v); //~ report, gap no-issue: a source as default value of a field
+}
+
+=== constructor-try-block
+struct O {
+    std::string q;
+    O(std::string a) try : q(a) { } catch (...) { }
+};
+int main() {
+    O o(src(0));
+    sink(o.q); //~ report, gap no-issue: functions whose body is a `try` block
+}
+
+=== aggregate-initializer
+struct A { std::string v, w; };
+int main() {
+    A a{src(), "k"};
+    sink(a.v); //~ report
+    A b = {src(), "k"};
+    sink(b.v); //~ report
+    A c{.v = src()};
+    sink(c.v); //~ report
+}
+
+=== destructor-sinks
+struct A {
+    std::string v;
+    A(std::string x) : v(x) {}
+    ~A() { sink(v); } //~ report
+};
+int main() {
+    A a(src(0));
+}
+
+=== base-field
+struct B { std::string v; };
+struct D : B {
+    void set(std::string x) { v = x; }
+    void run() { sink(v); } //~ report, gap #33
+};
+int main() {
+    D d;
+    d.set(src());
+    d.run();
+    sink(d.v); //~ report, gap #33
+}
+
+=== base-field-through-this
+struct B { std::string v; };
+struct D : B {
+    void set(std::string x) { this->v = x; }
+    void run() { sink(this->v); } //~ report
+};
+int main() {
+    D d;
+    d.set(src());
+    d.run();
+}
+
+=== base-methods
+struct B {
+    std::string get() { return src(); }
+    void out(std::string s) { sink(s); } //~ report
+};
+struct D : B {
+    void run() { out(get()); }
+};
+int main() {
+    D d;
+    d.run();
+    d.out(src());
+    sink(d.get()); //~ report
+}
+
+=== base-across-files
+--- a.cc
+#include "b.h"
+void D::run() {
+    out(name_);
+    sink(name_); //~ report, gap #33
+}
+int main() {
+    D d;
+    d.load();
+    d.run();
+}
+--- b.h
+#pragma once
+#include <string>
+struct B { std::string name_; void load(); void out(const std::string &s); };
+struct D : B { void run(); };
+--- b.cc
+#include "b.h"
+void B::load() { name_ = src(); }
+void B::out(const std::string &s) { sink(s); } //~ report, gap #33
+
+=== base-second-of-two
+struct B1 {
+    std::string a() { return src(); }
+};
+struct B2 {
+    std::string b;
+    void setb(std::string x) { b = x; }
+};
+struct D : B1, B2 {
+    void run() {
+        setb(a());
+        sink(b); //~ report, gap #33
+    }
+};
+int main() {
+    D d;
+    d.run();
+}
+
+=== base-method-by-name
+class B {
+protected:
+    std::string get() { return src(); }
+};
+class D : public B {
+public:
+    void run() {
+        sink(get()); //~ report
+        sink(B::get()); //~ report, gap no-issue: a base method named with its class
+        sink(this->get()); //~ report
+    }
+};
+int main() {
+    D d;
+    d.run();
+}
+
+=== base-method-qualified
+struct B {
+    std::string get() { return src(); }
+};
+struct D : B {
+    std::string get() { return B::get(); }
+};
+int main() {
+    D d;
+    sink(d.get()); //~ report, gap no-issue: a base method named with its class
+}
+
+=== virtual-method
+struct B {
+    virtual void run(const std::string &s) { sink("x"); }
+    virtual ~B() {}
+};
+struct D : B {
+    void run(const std::string &s) override { sink(s); } //~ report
+};
+int main() {
+    B *b = new D;
+    b->run(src());
+    B c;
+    c.run("ok");
+}
+
+=== virtual-method-called-from-base
+struct B {
+    void go() { sink(step()); } //~ report
+    virtual std::string step() = 0;
+};
+struct D : B {
+    std::string step() override { return src(); }
+};
+int main() {
+    D d;
+    d.go();
+}
+
+=== base-template-calls-derived
+template <class T> struct B {
+    void go() { static_cast<T *>(this)->impl(src()); }
+};
+struct D : B<D> {
+    void impl(const std::string &s) { sink(s); } //~ report, gap not-planned: templates are not analysed for each type
+};
+int main() {
+    D d;
+    d.go();
+}
+
+=== receiver-from-cast
+struct B {
+    virtual ~B() {}
+};
+struct D : B {
+    std::string get() { return src(); }
+};
+int main() {
+    B *b = new D;
+    if (auto *d = dynamic_cast<D *>(b)) {
+        sink(d->get()); //~ report, gap #38
+    }
+    sink(static_cast<D *>(b)->get()); //~ report, gap #38
+    D *e = static_cast<D *>(b);
+    sink(e->get()); //~ report
+}
+
+=== receiver-pointer-field
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+struct O {
+    I *p;
+    void go() { p->run(src()); }
+};
+int main() {
+    I i;
+    O o;
+    o.p = &i;
+    o.go();
+}
+
+=== receiver-object-field
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+struct O {
+    I p;
+    void go() { p.run(src()); }
+};
+int main() {
+    O o;
+    o.go();
+}
+
+=== receiver-interface-field
+struct B { virtual void run(const std::string &s) = 0; };
+struct D : B {
+    void run(const std::string &s) override { sink(s); } //~ report, gap #38
+};
+struct O {
+    B *b;
+    O(B *x) : b(x) {}
+    void go() { b->run(src()); }
+};
+int main() {
+    D d;
+    O o(&d);
+    o.go();
+}
+
+=== receiver-returned-value
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+I mk() { return I(); }
+int main() {
+    mk().run(src());
+}
+
+=== receiver-returned-pointer
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+I *mk() { return new I; }
+int main() {
+    auto p = mk();
+    p->run(src());
+}
+
+=== receiver-array-element
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+int main() {
+    I a[2];
+    a[0].run(src());
+}
+
+=== receiver-range-for-variable
+#include <vector>
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #26 #38
+};
+int main() {
+    std::vector<I> a(2);
+    for (auto &i : a) i.run(src());
+}
+
+=== receiver-unique-pointer
+#include <memory>
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+int main() {
+    std::unique_ptr<I> p(new I);
+    p->run(src());
+}
+
+=== receiver-made-by-make-unique
+#include <memory>
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report
+};
+int main() {
+    auto p = std::make_unique<I>();
+    p->run(src());
+}
+
+=== receiver-shared-pointer-parameter
+#include <memory>
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+void go(std::shared_ptr<I> p) { p->run(src()); }
+int main() {
+    go(std::make_shared<I>());
+}
+
+=== receiver-unique-pointer-field
+#include <memory>
+struct A {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+class S {
+    std::unique_ptr<A> a_;
+public:
+    S() : a_(new A) {}
+    void go() { a_->run(src()); }
+};
+int main() {
+    S s;
+    s.go();
+}
+
+=== receiver-temporary
+struct I {
+    I(int) {}
+    void run(const std::string &s) { sink(s); } //~ report
+};
+int main() {
+    I(1).run(src());
+    I{1}.run(src());
+}
+
+=== receiver-global
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+static I g;
+I *gp = &g;
+int main() {
+    g.run(src());
+}
+
+=== receiver-static-member
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+struct O {
+    static I i;
+    static void go() { i.run(src()); }
+};
+I O::i;
+int main() {
+    O::go();
+    O::i.run(src());
+}
+
+=== receiver-type-named-by-using
+struct I {
+    void run(const std::string &s) { sink(s); } //~ report, gap #38
+};
+using K = I;
+int main() {
+    K k;
+    k.run(src());
+}
+
+=== own-method-returning-pointer
+struct S { char *get(); void run(); void out(const char *p); };
+char *S::get() { return src(); }
+void S::run() { sink(get()); } //~ report, gap no-issue: methods that return a pointer or reference
+int main() {
+    S s;
+    s.run();
+}
+
+=== own-method-returning-value
+struct S { std::string get(); void run(); };
+std::string S::get() { return src(); }
+void S::run() { sink(get()); } //~ report
+int main() {
+    S s;
+    s.run();
+}
+
+=== own-template-method
+struct S {
+    template <class T> void out(T x) { sink(x); } //~ report, gap no-issue: template methods called without a receiver
+    void run() { out(src()); }
+};
+int main() {
+    S s;
+    s.run();
+}
+
+=== template-method-sets-field
+struct S {
+    std::string v;
+    template <class T> void set(T x) { v = x; }
+    void run() { sink(v); } //~ report
+};
+int main() {
+    S s;
+    s.set(src());
+    s.run();
+}
+
+=== template-class
+template <typename T> class Box {
+    T v;
+public:
+    void set(const T &x) { v = x; }
+    T get() const { return v; }
+};
+int main() {
+    Box<std::string> b;
+    b.set(src());
+    sink(b.get()); //~ report
+}
+
+=== class-in-function
+int main() {
+    struct L {
+        static void f(const char *p) { sink(p); } //~ report, gap #19
+    };
+    L::f(src());
+}
+
+=== friend-function
+class A {
+    std::string v;
+public:
+    A(std::string x) : v(x) {}
+    friend std::string peek(const A &a) { return a.v; }
+};
+int main() {
+    A a(src(0));
+    sink(peek(a)); //~ report
+}
+
+=== class-with-export-macro
+#include <string>
+#ifdef _WIN32
+#define API __declspec(dllexport)
+#else
+#define API __attribute__((visibility("default")))
+#endif
+class API S {
+    std::string v;
+public:
+    void set(std::string x) { v = x; }
+    void run() { sink(v); } //~ report, gap #34
+};
+API std::string g() { return src(); }
+int main() {
+    std::string t = src();
+    S s;
+    s.set(t);
+    s.run();
+    sink(g()); //~ report
+}
+
+=== constructor-list-per-branch
+class S { std::string a_, b_; public: S(std::string x); void run(); };
+S::S(std::string x) : a_("k"),
+#ifdef FOO
+b_("z")
+#else
+b_(x)
+#endif
+{ }
+void S::run() { sink(b_); } //~ report, gap no-issue: `#ifdef` inside a constructor initializer list
+int main() {
+    std::string t = src();
+    S s(t);
+    s.run();
+}
+
+=== class-members-per-branch
+class S {
+public:
+    void set(std::string x) { v_ = x; }
+    void run() { sink(v_); } //~ report
+private:
+#ifndef _WIN32
+    int *m_ = nullptr;
+    std::string v_;
+#else
+    void *h_;
+#endif
+    bool q(bool b);
+#ifndef _WIN32
+    bool r(bool b);
+#else
+    void *r(bool b);
+#endif
+};
+int main() {
+    std::string t = src();
+    S s;
+    s.set(t);
+    s.run();
+}

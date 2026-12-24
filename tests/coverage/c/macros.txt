@@ -1,0 +1,314 @@
+Macros and conditional compilation. Unknown branches count as possible.
+
+=== macro-calls-sink
+#define SAY(x) sink(x)
+int main() {
+    SAY(src()); //~ report
+}
+
+=== macro-assigns
+#define SAFE_SET(d, s) do { (d) = (s); } while (0)
+int main() {
+    char *p = "x";
+    SAFE_SET(p, src());
+    sink(p); //~ report
+}
+
+=== macro-variadic
+#define CALL(f, ...) f(__VA_ARGS__)
+int main() {
+    CALL(sink, src()); //~ report
+}
+
+=== macro-pastes-call
+#define GET(n) get_##n()
+static char *get_a(void) { return src(); }
+int main() {
+    sink(GET(a)); //~ report, gap not-planned: macros that paste names together
+}
+
+=== macro-stands-for-field
+struct S { char *_a; };
+#define a_of(s) ((s)->_a)
+int main() {
+    struct S s;
+    a_of(&s) = src();
+    sink(a_of(&s)); //~ report, gap #26
+    sink(s._a); //~ report, gap #26
+}
+
+=== macro-is-a-loop
+struct N { char *v; struct N *next; };
+#define FOREACH(c, h) for (struct N *c = (h); c; c = c->next)
+int main() {
+    struct N n = {0, 0};
+    n.v = src();
+    FOREACH(c, &n) { sink(c->v); } //~ report
+}
+
+=== macro-in-header
+--- a.c
+#include "m.h"
+int main() {
+    char *p = FETCH();
+    sink(p); //~ report
+    EMIT(p); //~ report
+}
+--- m.h
+#define FETCH() src()
+#define EMIT(x) sink(x)
+
+=== macro-hides-goto
+#define TRY(x) do { if ((x) != 0) goto err; } while (0)
+static int g(char **o) {
+    *o = src();
+    return 0;
+}
+int main() {
+    char *p = 0;
+    TRY(g(&p));
+    sink(p); //~ report
+    return 0;
+err:
+    return 1;
+}
+
+=== macro-is-a-field-list
+#define FIELDS char *v; int n;
+struct S { FIELDS };
+int main() {
+    struct S s;
+    s.v = src();
+    sink(s.v); //~ report
+}
+
+=== macro-starts-a-definition
+#define HANDLER(n) static void n(char *p)
+HANDLER(h) { sink(p); } //~ report
+int main() {
+    h(src());
+}
+
+=== macro-is-a-statement-expression
+#define GET() ({ char *t = src(); if (!t) return 1; t; })
+int main() {
+    char *p = GET();
+    sink(p); //~ report
+}
+
+=== macro-empty-in-one-branch
+#ifdef DEBUG
+#define TRACE(...) printf(__VA_ARGS__)
+#else
+#define TRACE(...) do { } while (0)
+#endif
+int main() {
+    char *p = src();
+    if (p) TRACE("a");
+    else TRACE("b");
+    sink(p); //~ report
+}
+
+=== macro-hides-function-in-one-branch
+#ifdef _WIN32
+#define snk(a) not_on_windows
+#endif
+static void snk(char *p) { sink(p); } //~ report, gap #34
+int main() {
+    snk(src());
+}
+
+=== macro-hides-source-in-one-branch
+#ifdef _WIN32
+#define getit() "x"
+#endif
+static char *getit(void) { return src(); }
+int main() {
+    sink(getit()); //~ report, gap #34
+}
+
+=== macro-is-sink-in-one-branch
+#ifdef _WIN32
+#define sinkit(a) not_on_windows
+#else
+#define sinkit(a) sink(a)
+#endif
+int main() {
+    sinkit(src()); //~ report
+}
+
+=== macro-renames-in-one-branch
+#ifdef _WIN32
+#define snk _snk
+#endif
+static void snk(char *p) { sink(p); } //~ report
+int main() {
+    snk(src());
+}
+
+=== macro-type-per-branch
+#ifdef _WIN32
+#define fd_type unsigned long
+#else
+#define fd_type int
+#endif
+static void rd(char *b, fd_type n) { sink(b); } //~ report, gap #34
+int main() {
+    rd(src(), 1);
+}
+
+=== macro-type-in-one-branch
+#include <sys/types.h>
+#ifdef _WIN32
+#define ssize_t int
+#endif
+static void rd(char *b, ssize_t n) { sink(b); } //~ report
+int main() {
+    rd(src(), 1);
+}
+
+=== macro-field-per-branch
+#ifdef _WIN32
+#define BIT(x) int x
+#else
+#define BIT(x) unsigned int x:1
+#endif
+struct S { BIT(on); char *v; };
+int main() {
+    struct S s;
+    s.v = src();
+    sink(s.v); //~ report
+}
+
+=== macro-in-format-string
+#ifdef _WIN32
+#define FMT_SZ "I64u"
+#else
+#define FMT_SZ "zu"
+#endif
+int main() {
+    char b[64];
+    snprintf(b, 64, "%" FMT_SZ " %s", (size_t)1, src());
+    sink(b); //~ report
+}
+
+=== macro-fallthrough
+#ifdef DEBUG
+#define FALLTHROUGH() do { } while (0)
+#else
+#define FALLTHROUGH() __attribute__((fallthrough))
+#endif
+int main(int c, char **v) {
+    char *p = src();
+    switch (c) {
+    case 1:
+        p[0] = 'T';
+        FALLTHROUGH();
+    case 2:
+        sink(p); //~ report
+    }
+}
+
+=== ifdef-else
+int main() {
+    char *p;
+#ifdef FOO
+    p = "x";
+#else
+    p = src();
+#endif
+    sink(p); //~ report
+}
+
+=== ifdef-splits-an-if
+int main(int argc,char**v) {
+    char *p = src();
+#ifndef FOO
+    if (argc) {
+#else
+    if (argc > 5) {
+#endif
+        sink(p); //~ report
+    }
+}
+
+=== ifdef-in-parameters
+static char *get(int a
+#ifdef FOO
+, int b
+#endif
+) { return src(); }
+int main() {
+    sink(get(1)); //~ report
+}
+
+=== ifdef-around-else-if
+int main(int argc,char**v) {
+    char *p = src();
+    if (argc > 9) {
+        p = "x";
+    }
+#ifndef FOO
+    else if (argc) {
+        sink(p); //~ report
+    }
+#endif
+    sink(p); //~ report
+}
+
+=== ifdef-around-braces
+int main(int c, char **v) {
+    char *p = src();
+#ifdef FOO
+    if (c > 5) {
+#endif
+        sink(p); //~ report
+#ifdef FOO
+    }
+#endif
+}
+
+=== ifdef-in-arguments
+static void two(char *a, char *b) { sink(b); } //~ report, gap no-issue: `#ifdef` inside an argument list
+int main() {
+    two("x",
+#ifdef FOO
+    "y"
+#else
+    src()
+#endif
+    );
+}
+
+=== ifdef-in-struct
+struct S {
+#ifdef FOO
+    int k;
+#else
+    char *v;
+#endif
+};
+int main() {
+    struct S s;
+    s.v = src();
+    sink(s.v); //~ report
+}
+
+=== disabled-code-that-does-not-parse
+int main() {
+    char *p = src();
+#if 0
+    broken (
+#endif
+    sink(p); //~ report
+}
+
+=== condition-over-two-lines
+int main() {
+    char *p = src();
+#if defined(X) && \
+    defined(Y)
+    p = "x";
+#endif
+    sink(p); //~ report
+}

@@ -1,0 +1,336 @@
+Package variables, second names for the same data, channels and shared fields.
+
+=== start-up-value
+package m
+
+var k = src()
+
+func f() {
+	sink(k) //~ report, gap #47
+}
+
+=== start-up-value-set-in-init
+package m
+
+var k string
+
+func init() { k = src() }
+
+func f() {
+	sink(k) //~ report, gap #47
+}
+
+=== start-up-value-derived
+package m
+
+var k = src()
+var u = "x" + k
+
+func b() { sink(u) } //~ report, gap #47
+
+=== start-up-value-of-another-file
+--- go.mod
+module m
+--- a.go
+package m
+
+var k = src()
+--- b.go
+package m
+
+func f() {
+	sink(k) //~ report, gap #47
+}
+
+=== start-up-value-of-another-package
+--- go.mod
+module m
+--- cfg/c.go
+package cfg
+
+var K = src()
+--- a.go
+package m
+
+import "m/cfg"
+
+func f() {
+	sink(cfg.K) //~ report, gap #47
+}
+
+=== start-up-value-hidden-by-local
+package m
+
+var k = src()
+
+func b() { k := "x"; sink(k) }
+
+=== start-up-value-of-same-name-is-apart
+--- go.mod
+module m
+--- cfg/c.go
+package cfg
+
+var K = src()
+--- a.go
+package m
+
+var K = "x"
+
+func f() {
+	sink(K)
+}
+
+=== variable-set-by-function
+package m
+
+var k string
+
+func a() { k = src() }
+
+func b() { sink(k) } //~ report, gap #48
+
+=== variable-set-by-setter
+package m
+
+var k string
+
+func set(s string) { k = s }
+
+func a() { set(src()) }
+
+func b() { sink(k) } //~ report, gap #48
+
+=== variable-read-by-getter
+package m
+
+var k string
+
+func a() { k = src() }
+
+func get() string { return k }
+
+func b() { sink(get()) } //~ report, gap #48
+
+=== variable-struct-field
+package m
+
+type T struct{ v string }
+
+var c T
+
+func a() { c.v = src() }
+
+func b() { sink(c.v) } //~ report, gap #48
+
+=== variable-other-field-is-clean
+package m
+
+type T struct{ v string; w string }
+
+var c T
+
+func a() { c.v = src() }
+
+func b() { sink(c.w) }
+
+=== variable-map
+package m
+
+var m = map[string]string{}
+
+func a() { m["a"] = src() }
+
+func b() { sink(m["a"]) } //~ report, gap #48
+
+=== variable-filled-by-address
+package m
+
+var k string
+
+func fill(p *string) { *p = src() }
+
+func a() { fill(&k) }
+
+func b() { sink(k) } //~ report, gap #48
+
+=== variable-overwritten-in-reader-is-clean
+package m
+
+var k string
+
+func a() { k = src() }
+
+func b() { k = "x"; sink(k) }
+
+=== variable-cleared-elsewhere-is-clean
+package m
+
+var k string
+
+func a() { k = src() }
+
+func z() { k = "x" }
+
+func main() {
+	a()
+	z()
+	sink(k)
+}
+
+=== variable-in-one-function
+package m
+
+var x string
+
+func a() { x = src(); sink(x) } //~ report
+
+=== second-name-pointer-write
+package m
+
+type T struct{ v string }
+
+func f() {
+	t := T{}
+	p := &t
+	p.v = src()
+	sink(t.v) //~ report, gap not-planned: a second name for the same data
+}
+
+=== second-name-from-range
+package m
+
+type T struct{ v string }
+
+func f() {
+	a := []*T{{}, {}}
+	for _, e := range a {
+		e.v = src()
+	}
+	sink(a[0].v) //~ report, gap not-planned: a second name for the same data
+}
+
+=== second-name-map
+package m
+
+func f() {
+	a := map[string]string{}
+	b := a
+	b["k"] = src()
+	sink(a["k"]) //~ report, gap not-planned: a second name for the same data
+}
+
+=== range-value-is-a-copy
+package m
+
+type T struct{ v string }
+
+func f() {
+	a := []T{{}, {}}
+	for _, e := range a {
+		e.v = src()
+	}
+	sink(a[0].v)
+}
+
+=== second-name-rebound-is-clean
+package m
+
+type T struct{ v string }
+
+func f() {
+	a, b := &T{}, &T{}
+	p := a
+	p = b
+	p.v = src()
+	sink(a.v)
+}
+
+=== channel-in-one-function
+package m
+
+func f() {
+	ch := make(chan string, 1)
+	ch <- src()
+	sink(<-ch) //~ report, gap not-planned: Go channels
+}
+
+=== channel-in-field
+package m
+
+type S struct { ch chan string; q chan int }
+
+func (s *S) put() { s.ch <- src() }
+
+func (s *S) run() {
+	for {
+		select {
+		case x := <-s.ch:
+			sink(x) //~ report, gap not-planned: Go channels
+		case <-s.q:
+			return
+		}
+	}
+}
+
+=== channel-clean-value-is-clean
+package m
+
+func f() {
+	ch := make(chan string, 1)
+	d := make(chan string, 1)
+	d <- src()
+	ch <- "x"
+	sink(<-ch)
+	<-d
+}
+
+=== methods-called-together
+package m
+
+type S struct { v string }
+
+func (s *S) a() { s.v = src() }
+
+func (s *S) b() { sink(s.v) } //~ report
+
+func f() {
+	s := &S{}
+	s.a()
+	s.b()
+}
+
+=== methods-never-called-together
+package m
+
+type S struct { v string }
+
+func (s *S) a() { s.v = src() }
+
+func (s *S) b() { sink(s.v) } //~ report, gap not-planned: fields shared by methods that nothing calls together
+
+=== constructor-and-handler
+package m
+
+type S struct { v string }
+
+func New() *S {
+	return &S{v: src()}
+}
+
+func (s *S) Handle() { sink(s.v) } //~ report, gap not-planned: fields shared by methods that nothing calls together
+
+=== methods-on-other-object-is-clean
+package m
+
+type S struct { v string }
+
+func (s *S) a() { s.v = src() }
+
+func (s *S) b() { sink(s.v) }
+
+func f() {
+	s, t := &S{}, &S{}
+	s.a()
+	t.b()
+}

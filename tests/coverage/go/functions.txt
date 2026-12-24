@@ -1,0 +1,396 @@
+Calls, results, generics, variadic functions and function literals.
+
+=== value-and-error
+package m
+
+func g() (string, error) { return src(), nil }
+
+func f() {
+	a, err := g()
+	_ = err
+	sink(a) //~ report
+}
+
+=== results-are-apart
+package m
+
+func g() (string, string) { return src(), "x" }
+
+func f() {
+	_, b := g()
+	sink(b) //~ clean, gap #22
+}
+
+=== results-returned-on
+package m
+
+func g() (string, error) { return src(), nil }
+
+func k() (string, error) { return g() }
+
+func f() {
+	a, _ := k()
+	sink(a) //~ report
+}
+
+=== results-as-arguments
+package m
+
+func g() (string, error) { return src(), nil }
+
+func k(s string, e error) { sink(s) } //~ report
+
+func f() {
+	k(g())
+}
+
+=== results-as-arguments-second
+package m
+
+func g() (int, string) { return 1, src() }
+
+func k(n int, s string) { sink(s) } //~ report, gap no-issue: several results passed on as arguments
+
+func f() {
+	k(g())
+}
+
+=== error-wrapped
+package m
+
+import "fmt"
+
+func f() {
+	err := fmt.Errorf("a %w", src())
+	sink(err.Error()) //~ report
+}
+
+=== named-results
+package m
+
+func g() (s string, err error) { s = src(); return s, nil }
+
+func f() {
+	a, _ := g()
+	sink(a) //~ report
+}
+
+=== named-result-bare-return
+package m
+
+func g() (s string) { s = src(); return }
+
+func f() {
+	sink(g()) //~ report
+}
+
+=== go-statement
+package m
+
+func w(s string) { sink(s) } //~ report
+
+func f() {
+	d := src()
+	go w(d)
+}
+
+=== recursion
+package m
+
+func r(n int, s string) {
+	if n == 0 {
+		sink(s) //~ report
+		return
+	}
+	r(n-1, s)
+}
+
+func f() {
+	r(3, src())
+}
+
+=== generic-function
+package m
+
+func G[T any](x T) { sink(x) } //~ report
+
+func h() { G(src()) }
+
+=== generic-function-returns
+package m
+
+func G[T any](x T) T { return x }
+
+func h() { sink(G(src())) } //~ report
+
+=== generic-type
+package m
+
+type B[T any] struct{ v T }
+
+func (b *B[T]) Set(v T) { b.v = v }
+
+func (b *B[T]) Get() T { return b.v }
+
+func h() {
+	b := &B[string]{}
+	b.Set(src())
+	sink(b.Get()) //~ report
+}
+
+=== generic-constraint-method
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func G[T R](x T) { x.Run(src()) }
+
+=== variadic-first
+package m
+
+func v(xs ...string) { sink(xs[0]) } //~ report
+
+func h() { v(src()) }
+
+=== variadic-later-argument
+package m
+
+func v(n int, xs ...string) {
+	for _, x := range xs {
+		sink(x) //~ report, gap #30
+	}
+}
+
+func h() { v(1, "a", "b", src()) }
+
+=== variadic-joined
+package m
+
+import "strings"
+
+func v(xs ...string) string { return strings.Join(xs, "") }
+
+func h() { sink(v("a", src())) } //~ report, gap #30
+
+=== variadic-from-slice
+package m
+
+func v(xs ...string) { sink(xs[1]) } //~ report
+
+func h() {
+	a := []string{"a", src()}
+	v(a...)
+}
+
+=== variadic-declared-parameter-is-apart
+package m
+
+func v(n string, xs ...string) { sink(xs) }
+
+func h() { v(src(), "a", "b") }
+
+=== literal-in-go-statement
+package m
+
+func f() {
+	d := src()
+	go func(s string) { sink(s) }(d) //~ report, gap #19
+}
+
+=== literal-body-in-go-statement
+package m
+
+func f() {
+	go func() { d := src(); sink(d) }() //~ report
+}
+
+=== literal-called-in-place
+package m
+
+func h() {
+	func(x string) { sink(x) }(src()) //~ report, gap #19
+}
+
+=== literal-in-variable
+package m
+
+func h() {
+	g := func(x string) { sink(x) } //~ report, gap #19
+	g(src())
+}
+
+=== literal-returns-source
+package m
+
+func h() {
+	g := func() string { return src() }
+	sink(g()) //~ report, gap #19
+}
+
+=== literal-returns-argument
+package m
+
+func h() {
+	g := func(x string) string { return x + "a" }
+	sink(g(src())) //~ report
+}
+
+=== literal-calls-method
+package m
+
+type S struct{}
+
+func (s *S) do(x string) { sink(x) } //~ report, gap #19
+
+func (s *S) h() {
+	reg(func(r int) { x := src(); s.do(x) })
+}
+
+=== literal-calls-function
+package m
+
+func do(x string) { sink(x) } //~ report
+
+func h() {
+	reg(func(r int) { x := src(); do(x) })
+}
+
+=== literal-in-map
+package m
+
+func f() {
+	m := map[string]func() string{}
+	m["a"] = func() string { return src() }
+	sink(m["a"]()) //~ report, gap #19
+}
+
+=== literal-in-package-variable
+package m
+
+var h = func(x string) { d := src(); sink(d) } //~ report, gap #19
+
+=== literal-in-package-variable-clean
+package m
+
+var h = func(x string) {
+	d := src()
+	d = "x"
+	sink(d)
+}
+
+=== literal-passed-in-package-variable
+package m
+
+var h = wrap(func(x string) { d := src(); sink(d) }) //~ report, gap #19
+
+=== literal-in-package-struct
+package m
+
+func run(s string) error { return sink(s) } //~ report, gap #19
+
+var rootCmd = &cobra.Command{
+	Use: "a",
+	RunE: func(cmd *cobra.Command, args []string) error { return run(src()) },
+}
+
+=== literal-in-package-map
+package m
+
+var m = map[string]func(){"a": func() { sink(src()) }} //~ report, gap #19
+
+=== function-in-variable
+package m
+
+func w(s string) { sink(s) } //~ report, gap no-issue: functions and methods called through a variable
+
+func g() { h := w; h(src()) }
+
+=== method-value
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap no-issue: functions and methods called through a variable
+
+func g(a A) { h := a.Run; h(src()) }
+
+=== literal-in-package-variable-called
+package m
+
+var g = func(x string) { sink(x) } //~ report, gap no-issue: functions and methods called through a variable
+
+func h() { g(src()) }
+
+=== functional-options
+package m
+
+type T struct{ v string }
+type O func(*T)
+
+func WV(s string) O {
+	return func(t *T) { t.v = s }
+}
+
+func N(os ...O) *T {
+	t := &T{}
+	for _, o := range os {
+		o(t)
+	}
+	return t
+}
+
+func f() {
+	t := N(WV(src()))
+	sink(t.v) //~ report, gap not-planned: functions kept in tables, fields or parameters
+}
+
+=== function-passed-as-argument
+package m
+
+func w(s string) { sink(s) } //~ report, gap not-planned: functions kept in tables, fields or parameters
+
+func ap(g func(string), s string) { g(s) }
+
+func h() { ap(w, src()) }
+
+=== function-in-map
+package m
+
+func g(s string) { sink(s) } //~ report, gap not-planned: functions kept in tables, fields or parameters
+
+var t = map[string]func(string){"a": g}
+
+func f() {
+	t["a"](src())
+}
+
+=== function-in-field
+package m
+
+type C struct { Run func(string) }
+
+func g(s string) { sink(s) } //~ report, gap not-planned: functions kept in tables, fields or parameters
+
+var c = &C{Run: g}
+
+func f() {
+	c.Run(src())
+}
+
+=== function-other-field-is-clean
+package m
+
+type C struct { Run, Log func(string) }
+
+func g(s string) { sink(s) }
+
+func l(s string) {}
+
+var c = &C{Run: g, Log: l}
+
+func f() {
+	c.Log(src())
+}
