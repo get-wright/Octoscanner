@@ -2217,9 +2217,12 @@ fn a_call_only_named_like_a_library_function_can_move_a_pointer() {
         ("", "[&] { strlen(s); }();"),
         ("", "int a[strlen(s)];"),
         ("void (*printf)(char *&)", "printf(s);"),
+        // Types are only compared by name, so whether this one fits is not known.
+        ("long n", "puts(s, n);"),
+        ("long n", "::puts(s, n);"),
     ] {
         let code = format!(
-            "void strlen(char *&p) {{ p += 3; }}
+            "void strlen(char *&p) {{ p += 3; }} void puts(char *&p, int n) {{ p += n; }}
 void f({parameter}) {{ char *s = src(); {call} sprintf(s, \"x\"); USE(s - 3); }}
 "
         );
@@ -2227,15 +2230,36 @@ void f({parameter}) {{ char *s = src(); {call} sprintf(s, \"x\"); USE(s - 3); }}
     }
 }
 
-/// An overload for a type of the project neither moves a pointer nor keeps what a buffer held.
+/// Where the project has no such function, the library function is meant in code that is not
+/// followed as well, and it takes the value of a pointer.
 #[test]
-fn an_overload_that_does_not_fit_leaves_the_library_function() {
+fn a_library_function_never_moves_a_pointer() {
+    for call in [
+        "*(q + strlen(s)) = 0;",
+        "m[strlen(s)].n = 2;",
+        "char d[strlen(s) + 1];",
+        "auto n = [=] { return strlen(s); }();",
+        "int n = sizeof(strlen(s));",
+    ] {
+        let code = format!(
+            "struct M {{ int n; }};
+void f(char *q, M *m) {{ char *s = src(); {call} sprintf(s, \"x\"); USE(s); }}
+"
+        );
+        assert_eq!(lines_reached("cpp", &code), BTreeSet::new(), "{call}");
+    }
+}
+
+/// An overload for a type of the project does not keep what a buffer held, and moving a field does
+/// not move the pointer to its object.
+#[test]
+fn a_function_for_something_else_leaves_the_library_function() {
     let code = "\
-struct Text {};
+struct Text { char *name; };
 void strcpy(Text &to, const char *s) {}
-void strlen(Text &text) {}
+void strlen(char *&p) { p += 3; }
 void f(void) { char b[9]; b[0] = src(); strcpy(b, \"x\"); USE(b); }
-void g(void) { char *s = src(); strlen(s); sprintf(s, \"x\"); USE(s); }
+void g(void) { Text *t = src(); strlen(t->name); sprintf(t, \"x\"); USE(t); }
 ";
     assert_eq!(lines_reached("cpp", code), BTreeSet::new());
 }

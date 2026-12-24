@@ -149,13 +149,11 @@ impl<'a> LibraryCalls<'a> {
             moved: FxHashMap::default(),
         };
         for &PassedByName { call, var, from } in &cfg.whole_args.passed {
-            // Such a call is resolved, to no target, if it goes to the library. A function that
-            // only fits after a conversion gets a copy of the pointer.
-            let is_unknown = matches!(
-                library.resolution(call),
-                Some(CallResolution::Unresolved(_))
+            // Such a call is resolved, to no target, if it surely goes to the library.
+            let is_library = library.resolution(call).is_some_and(
+                |resolution| matches!(resolution, CallResolution::Resolved(to) if to.is_empty()),
             );
-            if is_unknown || library.reach(call) != Reach::Library {
+            if !is_library {
                 let first = library.moved.entry(var).or_insert(from);
                 *first = from.min(*first);
             }

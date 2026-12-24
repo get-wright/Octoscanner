@@ -4,13 +4,14 @@
 //! Lowering collapses `a.b["c"]` into one [`Lval`](octo_core::Lval) over `a`, so without this
 //! table a source or sanitizer matching `a` or `a.b` would have no IL node to bind to.
 
+use crate::c_cfg::find_fn_declarator;
 use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::is_fn_proto;
 use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
     IlInstrKind, IlNodeId, IncompleteCode, LanguageId, Lval, NormalizedAst, PassedByName, Rval,
-    RvalKind, SymbolId, VarBase, WholeArgs,
+    RvalKind, SymbolId, VarBase, WholeArgs, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,13 +42,14 @@ pub(crate) fn record_cfg_facts(
     let left_behind = link_inner_functions(cfgs, ast, symbols);
     add_left_behind(cfgs, &left_behind);
     record_unfollowed(cfgs);
+    let own_names = own_library_names(ast);
     for cfg in cfgs {
         cfg.param_spans = cfg
             .params
             .iter()
             .map(|&param| symbols.symbol(param).def_span)
             .collect();
-        cfg.whole_args = whole_args(cfg, ast, symbols);
+        cfg.whole_args = whole_args(cfg, ast, symbols, &own_names);
         let mut reads: Vec<AstNodeId> = Vec::new();
         cfg.for_each_read(|rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {
@@ -65,6 +67,24 @@ pub(crate) fn record_cfg_facts(
     }
 }
 
+/// The names of library functions that a C++ file declares for functions that take a reference.
+fn own_library_names(ast: &NormalizedAst) -> FxHashSet<String> {
+    if ast.language != LanguageId::Cpp {
+        return FxHashSet::default();
+    }
+    let nodes = (0..).map(AstNodeId).zip(&ast.nodes);
+    let functions = nodes
+        .filter(|(_, node)| node.detail == AstNodeDetail::Container(ContainerKind::DeclFn))
+        .filter_map(|(id, _)| find_fn_declarator(ast, id));
+    let own = functions.filter_map(|(name, params)| {
+        name.filter(|name| {
+            is_known_c_stdlib_fn(name)
+                && params.is_some_and(|params| ast.node_text(params).contains('&'))
+        })
+    });
+    own.collect()
+}
+
 /// What [`FunctionCfg::whole_args`] holds.
 ///
 /// An array names its whole value. A pointer does until something that may run before the call can
@@ -73,7 +93,12 @@ pub(crate) fn record_cfg_facts(
 /// or a macro). A global can move in any function, and a field through any pointer to its object,
 /// so they never do. This goes by the names in the syntax tree, because code that is not lowered
 /// can move a pointer too.
-fn whole_args(cfg: &FunctionCfg, ast: &NormalizedAst, symbols: &FileSymbols) -> WholeArgs {
+fn whole_args(
+    cfg: &FunctionCfg,
+    ast: &NormalizedAst,
+    symbols: &FileSymbols,
+    own_names: &FxHashSet<String>,
+) -> WholeArgs {
     let mut whole = WholeArgs::default();
     let Some(root) = cfg.origin_ast else {
         return whole;
@@ -87,12 +112,15 @@ fn whole_args(cfg: &FunctionCfg, ast: &NormalizedAst, symbols: &FileSymbols) -> 
     // Where each name may first have moved.
     let mut moved: FxHashMap<&str, u32> = FxHashMap::default();
     // Where the calls to what may be a library function could move something. In C++ only the call
-    // graph tells, which knows the calls of this function that are lowered.
+    // graph tells. It does not know a call that is not lowered, which counts as one to a function
+    // of the project if the file declares one that could move something.
     let mut by_name: FxHashMap<AstNodeId, u32> = FxHashMap::default();
-    let is_cpp = ast.language == LanguageId::Cpp;
-    let lowered: FxHashSet<AstNodeId> = match is_cpp {
-        true => calls_of(cfg).map(|(node, ..)| node).collect(),
-        false => FxHashSet::default(),
+    let lowered: FxHashSet<AstNodeId> = match own_names.is_empty() {
+        true => FxHashSet::default(),
+        false => calls_of(cfg).map(|(node, ..)| node).collect(),
+    };
+    let is_own = |call: AstNodeId, callee: &str| {
+        own_names.contains(without_std_prefix(callee)) && !lowered.contains(&call)
     };
     let mut has_goto = false;
     // Each node with the start of the outermost loop around it, whose body runs again.
@@ -137,7 +165,7 @@ fn whole_args(cfg: &FunctionCfg, ast: &NormalizedAst, symbols: &FileSymbols) -> 
             }
             (AstNodeKind::Call, &[callee, ref args @ ..]) => {
                 let callee = ast.node_text(callee);
-                if is_known_c_stdlib_fn(callee) && (!is_cpp || lowered.contains(&id)) {
+                if is_known_c_stdlib_fn(callee) && !is_own(id, callee) {
                     by_name.insert(id, from);
                 } else {
                     args.iter().copied().for_each(moves);
@@ -175,7 +203,7 @@ fn whole_args(cfg: &FunctionCfg, ast: &NormalizedAst, symbols: &FileSymbols) -> 
             whole.starts.insert(arg, node.span.start);
         }
     });
-    if !is_cpp || whole.starts.is_empty() {
+    if ast.language != LanguageId::Cpp || whole.starts.is_empty() {
         return whole;
     }
     for (node, call, args) in calls_of(cfg) {
@@ -186,6 +214,7 @@ fn whole_args(cfg: &FunctionCfg, ast: &NormalizedAst, symbols: &FileSymbols) -> 
         for arg in args {
             if let RvalKind::Var(lval) = &arg.kind
                 && let VarBase::Local(var) = lval.base
+                && lval.offsets.is_empty()
                 && !is_array(&symbols.symbol(var).name)
             {
                 whole.passed.push(PassedByName { call, var, from });
