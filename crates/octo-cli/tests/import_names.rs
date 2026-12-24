@@ -1913,6 +1913,36 @@ fn a_cpp_call_and_a_rule_agree_on_what_a_name_means() {
     }
 }
 
+/// Of several `import *` that bring a name, the last one counts, for a call and for a rule.
+#[test]
+fn the_last_of_several_star_imports_counts() {
+    let modules = [
+        ("a.py", "def g(): return src()\n"),
+        ("b.py", "def g(): return 1\n"),
+    ];
+    let (a, b) = ("from a import *\n", "from b import *\n");
+    for (stars, lines) in [
+        (format!("{b}{a}"), &[5][..]),
+        (format!("{a}{b}"), &[]),
+        (format!("{a}{b}{a}"), &[6]),
+        (format!("{b}{a}{b}"), &[]),
+        (format!("{b}{a}{a}"), &[6]),
+    ] {
+        let user = format!("{stars}def f():\n    x = 1\n    sink(g())\n");
+        assert_agree("python", "a.g", &modules, ("u.py", &user), lines);
+        // Passed on by another module.
+        let user = "from n import g\nsink(g())\n";
+        let lines: &[u64] = if lines.is_empty() { &[] } else { &[2] };
+        let through = [modules[0], modules[1], ("n.py", &*stars)];
+        assert_agree("python", "a.g", &through, ("u.py", user), lines);
+    }
+    // Between them, the name is what the ones before bring.
+    let body = pattern("b.g(...)");
+    let user = format!("{a}{b}g(1)\n{a}g(2)\n");
+    let files = [modules[0], modules[1], ("u.py", &*user)];
+    assert_places("python", body, &files, &["u.py:3"]);
+}
+
 /// `global` in a function also decides for the functions in it, whatever the functions around it
 /// call by that name.
 #[test]

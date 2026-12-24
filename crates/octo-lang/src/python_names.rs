@@ -59,7 +59,9 @@ const MAX_IMPORTS: usize = 62;
 
 struct Tracked {
     name: Box<str>,
-    imports: Vec<Import>,
+    /// In the order of the file. An `import *` has its statement, because the last one that has
+    /// the name counts, also if an earlier one is for the same module.
+    imports: Vec<(Import, Option<AstNodeId>)>,
 }
 
 #[derive(Clone)]
@@ -68,7 +70,7 @@ enum Binding<'a> {
     /// The parameter of `def f(name=name)`, which may be what the name is outside.
     Default(&'a str),
     Import(Rc<str>, Import),
-    Star(Arc<str>),
+    Star(Arc<str>, AstNodeId),
 }
 
 impl Binding<'_> {
@@ -76,7 +78,7 @@ impl Binding<'_> {
         match self {
             Self::Other(name) | Self::Default(name) => Some(name),
             Self::Import(name, _) => Some(name),
-            Self::Star(_) => None,
+            Self::Star(..) => None,
         }
     }
 }
@@ -246,7 +248,7 @@ fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding
         } => {
             let module = Arc::from(".".repeat(level) + module.as_deref().unwrap_or(""));
             if name == "*" {
-                return Binding::Star(module);
+                return Binding::Star(module, statement);
             }
             let local = alias.as_deref().unwrap_or(&name);
             Binding::Import(local.into(), Import::name(module, name.as_str()))
@@ -323,18 +325,19 @@ impl<'a> Resolver<'a> {
             }
             Binding::Import(name, import) => {
                 if let Some(&at) = self.index.get(&**name)
-                    && let Some(bit) = self.bit(at, || import.clone())
+                    && let Some(bit) = self.bit(at, (import.clone(), None))
                 {
                     set(at, bit | LAST);
                 }
             }
-            Binding::Star(module) => {
+            Binding::Star(module, statement) => {
                 for at in 0..self.tracked.len() {
                     if !self.tick() {
                         return;
                     }
                     let name = self.tracked[at].name.clone();
-                    if let Some(bit) = self.bit(at, || Import::star(Arc::clone(module), name)) {
+                    let import = Import::star(Arc::clone(module), name);
+                    if let Some(bit) = self.bit(at, (import, Some(*statement))) {
                         set(at, bit);
                     }
                 }
@@ -343,9 +346,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// The bit that stands for an import of a name.
-    fn bit(&mut self, at: usize, import: impl FnOnce() -> Import) -> Option<Values> {
+    fn bit(&mut self, at: usize, import: (Import, Option<AstNodeId>)) -> Option<Values> {
         let imports = &mut self.tracked[at].imports;
-        let import = import();
         let number = match imports.iter().position(|known| *known == import) {
             Some(number) => number,
             None if imports.len() < MAX_IMPORTS => {
@@ -608,7 +610,7 @@ impl<'a> Resolver<'a> {
     /// Binds names in order. `replace` is false if it may not come to that.
     fn bind_all(&mut self, bindings: &[Binding<'a>], replace: bool) {
         for binding in bindings {
-            let star = matches!(binding, Binding::Star(_));
+            let star = matches!(binding, Binding::Star(..));
             let mut now = std::mem::take(&mut self.scope().now);
             self.apply(binding, |at, value| match (replace, star) {
                 (true, false) => now.set(at, value),
@@ -1027,12 +1029,15 @@ impl<'a> Resolver<'a> {
     }
 
     fn meaning(&self, at: usize, values: Values) -> Meaning {
-        let imports = self.tracked[at].imports.iter().enumerate();
+        let mut imports: Vec<Import> = Vec::new();
+        for (number, (import, _)) in self.tracked[at].imports.iter().enumerate() {
+            if values & (2 << number) != 0 {
+                imports.retain(|known| known != import);
+                imports.push(import.clone());
+            }
+        }
         Meaning {
-            imports: imports
-                .filter(|(number, _)| values & (2 << number) != 0)
-                .map(|(_, import)| import.clone())
-                .collect(),
+            imports,
             own: values & OTHER != 0,
             replaced: values & LAST == 0,
         }
@@ -1068,7 +1073,7 @@ impl<'a> Resolver<'a> {
                 Binding::Other(name) | Binding::Default(name) => {
                     exports.defined.insert(name.into());
                 }
-                Binding::Star(module) => {
+                Binding::Star(module, _) => {
                     exports.stars.retain(|known| *known != module);
                     exports.stars.push(module);
                 }

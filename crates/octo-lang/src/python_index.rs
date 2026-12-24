@@ -2559,7 +2559,8 @@ impl<'a> PyResolver<'a> {
 
         // Wildcard imports `from m import *` honoring static `__all__`!
         let wildcards = self.file_wildcards.get(&file).cloned().unwrap_or_default();
-        for (level, module) in wildcards {
+        // The last one that has the name replaces the others.
+        for (level, module) in wildcards.into_iter().rev() {
             let target = self.imported_module(file, level, module.as_deref());
             let Some(target_file) = target.and_then(|module| module.file) else {
                 continue;
