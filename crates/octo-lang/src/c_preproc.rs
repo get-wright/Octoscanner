@@ -1609,12 +1609,24 @@ impl<'c> Preprocessor<'c> {
         self.leave_condition(unknown_from);
     }
 
-    /// What some of the `branches` did to a macro, another one can do in its own way.
+    /// What some of the `branches` did to a macro, another one can do in its own way. It can also give any
+    /// other macro a new value.
     fn forget_changes(&mut self, branches: &[MacroTable]) {
         for (name, may_be) in branches.iter().flatten() {
             let before = self.macros.get(name);
             if before.is_some_and(|before| !Rc::ptr_eq(before, may_be)) {
                 self.macros.remove(name);
+            }
+        }
+        for may_be in self.macros.values_mut() {
+            let mut meanings = may_be.meanings.clone();
+            if meanings.iter().any(|m| matches!(m, Meaning::Defined(_))) {
+                push_unique(&mut meanings, &Meaning::DefinedElsewhere);
+                let condition = may_be.condition.clone();
+                *may_be = Rc::new(MayBe {
+                    meanings,
+                    condition,
+                });
             }
         }
     }

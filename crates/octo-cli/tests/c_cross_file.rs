@@ -2493,3 +2493,21 @@ fn one_of_the_headers_of_a_statement_runs() {
         assert_eq!(found.len(), expected, "{count} {files:?}");
     }
 }
+
+/// A header that a limit leaves out may give any macro another value, also one that the headers before
+/// it do not touch.
+#[test]
+fn a_header_that_is_left_out_may_change_any_macro() {
+    let source = "#include <conf.h>\n#if MODE\nint f(void) { return system(getenv(\"X\")); }\n#endif\n\
+                  #define LATER 0\n#if LATER\nint g(void) { return system(getenv(\"X\")); }\n#endif\n";
+    let dirs = ["a", "b", "c", "d", "e"];
+    let mut files = vec![("a.c".to_string(), source)];
+    files.extend(dirs.map(|dir| (format!("{dir}/conf.h"), "\n")));
+    files[5].1 = "#undef MODE\n#define MODE 1\n";
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (&n[..], *t)).collect();
+    let options = dirs.map(|dir| ["-DMODE=0".to_string(), format!("-I{dir}")]);
+    let options = options.each_ref().map(|[a, b]| [&a[..], &b[..]]);
+    let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+    let (found, gaps) = scan_with_entries(&files, &entries);
+    assert_eq!(found, ["a.c:3"], "{gaps:?}");
+}
