@@ -3364,3 +3364,37 @@ fn go_copy_adds_to_the_destination() {
          \tput(b, src())\n\tsink(b) // reached\n}\n",
     );
 }
+
+#[test]
+fn cpp_range_loops_and_declarations_in_conditions_keep_taint() {
+    for body in [
+        "std::string s = src(), r;\nfor (char c : s) { r += c; }\nsink(r); // reached",
+        "std::string s = src(), r;\nfor (char c : s) r += c;\nsink(r); // reached",
+        "for (auto &s : get(src())) { sink(s); } // reached",
+        "for (const std::string &s : list) { sink(s); }",
+        "std::map<int, std::string> m = src();\nfor (auto &[k, v] : m) { sink(v); } // reached",
+        "std::map<int, std::string> m = src();\nfor (auto [k, v] : m) { v = \"\"; sink(v); }",
+        "std::string l[2];\nfor (auto &s : l) { s = src(); }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto s : l) { s = src(); }\nsink(l[0]);",
+        "if (char *p = src()) { sink(p); } // reached",
+        "if (char *p = get(); p) { sink(p); } else { sink(p); }",
+        "if (auto p = src(); ok(p)) { sink(p); } // reached",
+        "if (auto p = src()) { use(p); }\nelse {\nsink(p); // reached\n}",
+        "std::string p;\nif (auto p = src()) { use(p); }\nsink(p);",
+        "while (char *p = src()) { sink(p); } // reached",
+        "switch (auto p = src(); p[0]) { case 1: sink(p); } // reached",
+        "switch (int p = src()) { case 1: sink(p); } // reached",
+    ] {
+        assert_reached("cpp", "a.cc", &format!("void f() {{\n{body}\n}}\n"));
+    }
+    let code = "std::string join(std::vector<std::string> v) {\n\tstd::string r;\n\t\
+                for (auto &s : v) { if (s.empty()) continue; r += s; }\n\treturn r;\n}\n\
+                void f() { sink(join(src())); }\n";
+    let out = scan(
+        &taint_rule("cpp", &["src()"], &[], false),
+        &[("a.cc", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cc", &[6]));
+    assert_eq!(out.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 0);
+}

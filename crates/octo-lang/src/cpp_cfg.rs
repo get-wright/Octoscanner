@@ -1739,13 +1739,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 self.lower_try_catch(id);
             }
             AstNodeKind::If => {
-                self.lower_if(id);
+                self.in_new_scope(|this| this.lower_if(id));
             }
             AstNodeKind::Loop => {
-                self.lower_loop(id);
+                self.in_new_scope(|this| this.lower_loop(id));
             }
             AstNodeKind::Switch => {
-                self.lower_switch(id);
+                self.in_new_scope(|this| this.lower_switch(id));
             }
             AstNodeKind::ControlJump => match node.detail {
                 AstNodeDetail::Jump(JumpKind::Break) => {
@@ -1941,12 +1941,59 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         self.cur_bb = after_bb;
     }
 
+    fn in_new_scope(&mut self, lower: impl FnOnce(&mut Self)) {
+        let outer = self.cur_scope;
+        self.cur_scope = self
+            .resolver
+            .push_scope(Some(outer), false, Some(self.callable));
+        lower(self);
+        self.cur_scope = outer;
+    }
+
+    /// Lowers the condition of a statement, with what it declares.
+    fn lower_condition(&mut self, id: AstNodeId) -> Rval {
+        let ast = self.ast;
+        let is_list =
+            |id: AstNodeId| ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other);
+        let kids = ast.child_ids(id);
+        let (&[ref init @ .., value], true) = (kids, is_list(id)) else {
+            return self.lower_expr(id);
+        };
+        for &item in init {
+            let stmts = if is_list(item) {
+                ast.child_ids(item)
+            } else {
+                std::slice::from_ref(&item)
+            };
+            stmts.iter().for_each(|&stmt| self.lower_stmt(stmt));
+        }
+        if ast.node(value).kind != AstNodeKind::Declaration {
+            return self.lower_expr(value);
+        }
+        // `if (T *p = f())` has the type, the declarator and the value side by side.
+        let parts = ast.child_ids(value).iter().copied();
+        let parts: Vec<_> = parts
+            .filter(|&part| ast.node(part).kind != AstNodeKind::Operator)
+            .collect();
+        let &[ty, declarator, init] = &parts[..] else {
+            return self.lower_expr(value);
+        };
+        let base_type = normalize_cpp_type(ast.node_text(ty));
+        self.lower_initialized(value, &base_type, declarator, init);
+        match self
+            .lower_lval(extract_declarator_ident(ast, declarator, false).unwrap_or(declarator))
+        {
+            Some(place) => Rval::new(Some(value), place.origin, RvalKind::Var(place)),
+            None => Rval::new(Some(value), ast.origin_span(value), RvalKind::Literal),
+        }
+    }
+
     fn lower_if(&mut self, if_id: AstNodeId) {
         let kids = self.ast.child_ids(if_id).to_vec();
         if kids.len() < 2 {
             return;
         }
-        let cond_rv = self.lower_expr(kids[0]);
+        let cond_rv = self.lower_condition(kids[0]);
         let then_bb = self.new_block();
         let has_else = kids.len() >= 3;
         let else_bb = self.new_block();
@@ -1991,7 +2038,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 self.emit_jump(cond_bb, EdgeKind::Normal);
 
                 self.cur_bb = cond_bb;
-                let cond_rv = self.lower_expr(kids[0]);
+                let cond_rv = self.lower_condition(kids[0]);
                 self.emit_branch(cond_rv, body_bb, exit_bb);
 
                 self.loop_stack.push(LoopTarget {
@@ -2030,7 +2077,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 self.emit_branch(cond_rv, body_bb, exit_bb);
                 self.cur_bb = exit_bb;
             }
-            AstNodeDetail::Loop(LoopKind::For) if kids.len() == 4 => {
+            AstNodeDetail::Loop(LoopKind::For)
+                if kids.len() == 4 && !is_range_loop(self.ast, &kids) =>
+            {
                 // Standard 4-slot C/C++ `for (init; cond; update) body`.
                 if self.ast.node(kids[0]).kind != AstNodeKind::ControlJump {
                     self.lower_stmt(kids[0]);
@@ -2043,7 +2092,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
                 self.cur_bb = cond_bb;
                 if self.ast.node(kids[1]).kind != AstNodeKind::ControlJump {
-                    let cond_rv = self.lower_expr(kids[1]);
+                    let cond_rv = self.lower_condition(kids[1]);
                     self.emit_branch(cond_rv, body_bb, exit_bb);
                 } else {
                     self.emit_jump(body_bb, EdgeKind::Normal);
@@ -2079,6 +2128,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let right_rv = self.lower_expr(right_id);
                     let cond_bb = self.new_block();
                     let body_bb = self.new_block();
+                    let next_bb = self.new_block();
                     let exit_bb = self.new_block();
                     self.emit_jump(cond_bb, EdgeKind::Normal);
                     self.cur_bb = cond_bb;
@@ -2088,27 +2138,57 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                         exit_bb,
                     );
                     self.loop_stack.push(LoopTarget {
-                        continue_bb: cond_bb,
+                        continue_bb: next_bb,
                         break_bb: exit_bb,
                         raii_depth: saved_depth,
                     });
                     self.cur_bb = body_bb;
-                    if let Some(ident) = extract_declarator_ident(self.ast, decl_id, false) {
+                    let head = self.ast.node(loop_id).span.start as usize
+                        ..self.ast.node(decl_id).span.start as usize;
+                    let writes_elements = is_reference_declarator(self.ast, decl_id)
+                        && !self.ast.text[head].contains("const");
+                    let mut element = right_rv.clone();
+                    if let RvalKind::Var(place) = &mut element.kind {
+                        place.offsets.push(LvalOffset::DynamicIndex);
+                        if !writes_elements {
+                            // A class may keep its elements in a field.
+                            let either =
+                                RvalKind::Binary(Box::new(right_rv.clone()), Box::new(element));
+                            element = Rval::new(right_rv.origin_ast, right_rv.origin, either);
+                        }
+                    }
+                    let mut variables = Vec::new();
+                    for ident in declared_idents(self.ast, decl_id) {
                         let sym = self.resolver.define_local(self.cur_scope, ident, false);
                         let elem_lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
+                        variables.push(elem_lv.clone());
                         self.push_instr(
                             Some(loop_id),
                             self.ast.origin_span(loop_id),
                             IlInstrKind::Assign {
                                 dst: elem_lv,
-                                src: right_rv,
+                                src: element.clone(),
                             },
                         );
                     }
                     self.lower_stmt(body_id);
                     if !self.bb_is_terminated(self.cur_bb) {
-                        self.emit_jump(cond_bb, EdgeKind::BackEdge);
+                        self.emit_jump(next_bb, EdgeKind::Normal);
                     }
+                    self.cur_bb = next_bb;
+                    if let RvalKind::Var(mut place) = right_rv.kind
+                        && writes_elements
+                    {
+                        place.offsets.push(LvalOffset::DynamicIndex);
+                        for variable in variables {
+                            let (origin_ast, origin) = (variable.origin_ast, variable.origin);
+                            let src = Rval::new(origin_ast, origin, RvalKind::Var(variable));
+                            let dst = place.clone();
+                            let write = IlInstrKind::Assign { dst, src };
+                            self.push_instr_flags(None, origin, false, true, write);
+                        }
+                    }
+                    self.emit_jump(cond_bb, EdgeKind::BackEdge);
                     self.loop_stack.pop();
                     self.cur_bb = exit_bb;
                 }
@@ -2121,7 +2201,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         if kids.len() < 2 {
             return;
         }
-        let _ = self.lower_expr(kids[0]);
+        let _ = self.lower_condition(kids[0]);
         let body = kids[1];
         let exit_bb = self.new_block();
         let saved_depth = self.raii_scopes.len();
@@ -2305,6 +2385,47 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
     }
 
+    /// Lowers the declaration `lhs = rhs` of the statement `item`.
+    fn lower_initialized(
+        &mut self,
+        item: AstNodeId,
+        base_type: &str,
+        lhs: AstNodeId,
+        rhs: AstNodeId,
+    ) {
+        let origin = self.ast.origin_span(item);
+        let decl_type = full_decl_type(base_type, self.ast, lhs);
+        // A variable is visible in its own initialiser.
+        let declared = extract_declarator_ident(self.ast, lhs, false).map(|ident| {
+            (
+                ident,
+                self.resolver.define_local(self.cur_scope, ident, false),
+            )
+        });
+        let rhs_rv = self.lower_expr(rhs);
+        if let Some((ident, sym)) = declared {
+            if is_reference_declarator(self.ast, lhs) {
+                self.written_through.insert(sym);
+            }
+            let final_ty = if base_type == "auto" {
+                self.infer_expr_type(rhs).unwrap_or(decl_type)
+            } else {
+                decl_type
+            };
+            self.var_types.insert(sym, final_ty.clone());
+            let lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
+            self.push_instr(
+                Some(item),
+                origin,
+                IlInstrKind::Assign {
+                    dst: lv,
+                    src: rhs_rv,
+                },
+            );
+            self.destroy_at_scope_end(sym, &final_ty, lhs);
+        }
+    }
+
     fn lower_declaration(&mut self, decl_id: AstNodeId) {
         let kids = self.ast.child_ids(decl_id).to_vec();
         let non_op: Vec<AstNodeId> = kids
@@ -2321,7 +2442,6 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
         for &item in &non_op[1..] {
             let item_node = self.ast.node(item);
-            let origin = self.ast.origin_span(item);
             let decl_type = full_decl_type(&base_type, self.ast, item);
 
             if item_node.kind == AstNodeKind::Assign {
@@ -2331,36 +2451,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 }
                 let lhs = ak[0];
                 let rhs = ak[1];
-                let decl_type = full_decl_type(&base_type, self.ast, lhs);
-                // A variable is visible in its own initialiser.
-                let declared = extract_declarator_ident(self.ast, lhs, false).map(|ident| {
-                    (
-                        ident,
-                        self.resolver.define_local(self.cur_scope, ident, false),
-                    )
-                });
-                let rhs_rv = self.lower_expr(rhs);
-                if let Some((ident, sym)) = declared {
-                    if is_reference_declarator(self.ast, lhs) {
-                        self.written_through.insert(sym);
-                    }
-                    let final_ty = if base_type == "auto" {
-                        self.infer_expr_type(rhs).unwrap_or(decl_type)
-                    } else {
-                        decl_type
-                    };
-                    self.var_types.insert(sym, final_ty.clone());
-                    let lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
-                    self.push_instr(
-                        Some(item),
-                        origin,
-                        IlInstrKind::Assign {
-                            dst: lv,
-                            src: rhs_rv,
-                        },
-                    );
-                    self.destroy_at_scope_end(sym, &final_ty, lhs);
-                }
+                self.lower_initialized(item, &base_type, lhs, rhs);
             } else if !is_fn_proto(self.ast, item)
                 && let Some(ident) = extract_declarator_ident(self.ast, item, false)
             {
@@ -3322,6 +3413,31 @@ fn pointer_names(ast: &NormalizedAst, function: AstNodeId) -> PointerNames<'_> {
         }
     }
     names
+}
+
+/// Whether a `for` loop with the parts `kids` goes over a range: `type declarator : range body`,
+/// not `init; condition; update body`. An omitted part of the latter is a placeholder.
+fn is_range_loop(ast: &NormalizedAst, kids: &[AstNodeId]) -> bool {
+    let is_omitted = |&kid: &AstNodeId| ast.node(kid).kind == AstNodeKind::ControlJump;
+    let between = ast.node(kids[1]).span.end as usize..ast.node(kids[2]).span.start as usize;
+    !kids[..3].iter().any(is_omitted)
+        && ast
+            .text
+            .get(between)
+            .is_some_and(|text| !text.contains(';'))
+}
+
+/// The names that `declarator` declares: one, or those of a structured binding.
+fn declared_idents(ast: &NormalizedAst, declarator: AstNodeId) -> Vec<AstNodeId> {
+    match extract_declarator_ident(ast, declarator, false) {
+        Some(ident) => vec![ident],
+        None => {
+            let names = subtree(ast, declarator).into_iter();
+            names
+                .filter(|&id| ast.node(id).kind == AstNodeKind::Identifier)
+                .collect()
+        }
+    }
 }
 
 /// The pointer `p` in the target `*p++`, which is only a part of what `p` points to.
