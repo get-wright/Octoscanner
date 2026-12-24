@@ -1386,6 +1386,76 @@ def hit(n, m):
     );
 }
 
+/// The way through a function that calls itself, or through two that call each other, is shown like
+/// the way through any other function: a call back into the recursion adds nothing to a flow that
+/// is there without it.
+#[test]
+fn a_trace_through_a_recursion_shows_every_step() {
+    // Each `BACK` stands for the call that closes a cycle.
+    let python = "\
+def run(a):
+    sink(a)
+def hit(a):
+    sink(a)
+def walk(p):
+    BACK1(p)
+    run(p)
+def even(p):
+    odd(p)
+def odd(p):
+    BACK2(p)
+    hit(p)
+def last(p):
+    BACK3(p)
+    return p
+def main():
+    walk(src())
+    even(src())
+    sink(last(src()))
+";
+    let go = "\
+package p
+func run(a string) { sink(a) }
+func hit(a string) { sink(a) }
+func walk(p string) { BACK1(p); run(p) }
+func even(p string) { odd(p) }
+func odd(p string) { BACK2(p); hit(p) }
+func last(p string) string { BACK3(p); return p }
+func main() { walk(src()); even(src()); sink(last(src())) }
+";
+    let c = "\
+void run(char *a) { sink(a); }
+void hit(char *a) { sink(a); }
+void walk(char *p) { BACK1(p); run(p); }
+void odd(char *p);
+void even(char *p) { odd(p); }
+void odd(char *p) { BACK2(p); hit(p); }
+char *last(char *p) { BACK3(p); return p; }
+int main(void) { walk(src()); even(src()); sink(last(src())); }
+";
+    for (language, file, code) in [
+        ("python", "a.py", python),
+        ("go", "a.go", go),
+        ("c", "a.c", c),
+        ("cpp", "a.cc", c),
+    ] {
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let findings = |back: [&str; 3]| {
+            let mut code = code.to_string();
+            for (i, name) in back.into_iter().enumerate() {
+                code = code.replace(&format!("BACK{}", i + 1), name);
+            }
+            scan(&rules, &[(file, &code)], &[]).report["findings"].clone()
+        };
+        let straight = findings(["skip"; 3]);
+        let steps = |finding: &Value| finding["trace"].as_array().unwrap().len();
+        let lengths: Vec<usize> = straight.as_array().unwrap().iter().map(steps).collect();
+        assert_eq!(lengths.len(), 3, "{language}: {straight}");
+        assert!(lengths.iter().all(|&n| n > 4), "{language}: {straight}");
+        assert_eq!(findings(["walk", "even", "last"]), straight, "{language}");
+    }
+}
+
 /// The shape of a generated parser: one loop over many cases, each moving a value between shared
 /// variables. The solver has to settle the loop within its iteration budget.
 #[test]

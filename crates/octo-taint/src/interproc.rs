@@ -155,6 +155,14 @@ struct SummaryTraceData {
 }
 
 impl SummaryTraceData {
+    /// Frees what only direct callers read. Where a sink is, callers at any distance look up.
+    fn keep_only_sinks(&mut self) {
+        *self = Self {
+            sink_meta: std::mem::take(&mut self.sink_meta),
+            ..Self::default()
+        };
+    }
+
     fn intern_source(&mut self, file: FileId, span: ByteSpan) -> u32 {
         if let Some(&id) = self.source_id_by_loc.get(&(file, span)) {
             return id;
@@ -1771,7 +1779,17 @@ fn solve(
         let prebound = prebound_specs.get(&fid).copied();
         prebound.or_else(|| owned_bound_specs.get(&fid))
     };
-    for scc in &scc_order {
+    // Solving a component reads the traces of its functions and of those they call. Together they
+    // can take more memory than all the rest, so they are kept only until the last such component.
+    let read_by = |scc: &[FuncId]| -> BTreeSet<FuncId> {
+        let callees = scc.iter().flat_map(|&f| model.call_graph.callees_of(f));
+        callees.chain(scc).copied().collect()
+    };
+    let mut last_reader: BTreeMap<FuncId, usize> = BTreeMap::new();
+    for (at, scc) in scc_order.iter().enumerate() {
+        last_reader.extend(read_by(scc).into_iter().map(|fid| (fid, at)));
+    }
+    for (at, scc) in scc_order.iter().enumerate() {
         if limits.should_stop() {
             incomplete_set.extend(stopped_site(model, scc, limits));
             break;
@@ -1789,6 +1807,13 @@ fn solve(
         if solved.stopped {
             incomplete_set.extend(stopped_site(model, scc, limits));
             break;
+        }
+        for fid in read_by(scc) {
+            if last_reader.get(&fid) == Some(&at)
+                && let Some(traces) = trace_data.get_mut(&fid)
+            {
+                traces.keep_only_sinks();
+            }
         }
     }
 
@@ -2327,10 +2352,15 @@ fn steps_match_under_remaps(
         return false;
     }
     for (o, n) in old_steps.iter().zip(new_steps.iter()) {
-        if o.file != n.file || o.kind != n.kind {
-            return false;
-        }
-        if resolve_span_with_override(o.file, o.span, remaps, override_file) != n.span {
+        // Taken apart, so that a new field of a step cannot be forgotten here.
+        let TaintTraceStep {
+            kind,
+            file,
+            span,
+            message,
+        } = o;
+        let span = resolve_span_with_override(*file, *span, remaps, override_file);
+        if (*kind, *file, span, message) != (n.kind, n.file, n.span, &n.message) {
             return false;
         }
     }
@@ -2338,7 +2368,7 @@ fn steps_match_under_remaps(
 }
 
 /// Verifies that every span in `old_td` maps via the [`FileSpanMap`]-derived remap tables
-/// to the exact corresponding span in `new_td` with identical trace structure.
+/// to the exact corresponding span in `new_td` with identical trace structure and messages.
 fn trace_data_matches_under_remaps(
     old_td: &SummaryTraceData,
     new_td: &SummaryTraceData,
@@ -2459,15 +2489,35 @@ fn apply_remaps_to_trace_data(
         .chain(td.param_sink_traces.values_mut())
         .chain(td.internal_src_mut_traces.values_mut())
     {
-        for step in steps {
-            let (next, changed) = remap_span(step.file, step.span, remaps);
-            if changed {
-                step.span = next;
-                updated += 1;
-            }
-        }
+        updated += apply_remaps_to_steps(steps, remaps);
     }
     updated
+}
+
+fn apply_remaps_to_steps(
+    steps: &mut [TaintTraceStep],
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> usize {
+    let mut updated = 0;
+    for step in steps {
+        let (next, changed) = remap_span(step.file, step.span, remaps);
+        step.span = next;
+        updated += usize::from(changed);
+    }
+    updated
+}
+
+fn apply_remaps_to_finding(
+    finding: &mut InterprocFinding,
+    remaps: &BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>>,
+) -> usize {
+    let (source, source_moved) = remap_span(finding.source_file, finding.source_span, remaps);
+    let (sink, sink_moved) = remap_span(finding.sink_file, finding.sink_span, remaps);
+    finding.source_span = source;
+    finding.sink_span = sink;
+    usize::from(source_moved)
+        + usize::from(sink_moved)
+        + apply_remaps_to_steps(&mut finding.trace, remaps)
 }
 
 /// Incrementally solves context-sensitive interprocedural taint for one rule, reusing cached
@@ -2607,17 +2657,13 @@ pub fn solve_taint_flows_incremental(
         }
         let mut needs_solve = dirty_files.contains(&meta.file);
         if !needs_solve {
-            let same_params = cache
-                .prev_param_names
-                .get(&key)
-                .is_some_and(|p| p == &meta.param_names);
             let same_calls = cache
                 .prev_call_targets
                 .get(&key)
                 .unwrap_or(&empty_call_targets)
                 == cur_call_targets.get(&key).unwrap_or(&empty_call_targets);
             let same_cyclic = cache.prev_is_cyclic.get(&key) == cur_is_cyclic.get(&key);
-            if !same_params || !same_calls || !same_cyclic {
+            if !same_calls || !same_cyclic {
                 needs_solve = true;
             }
         }
@@ -2664,7 +2710,6 @@ pub fn solve_taint_flows_incremental(
         library_models,
         limits,
     };
-    let mut solved_fids: BTreeSet<FuncId> = BTreeSet::new();
     let mut file_span_remaps: BTreeMap<FileId, BTreeMap<ByteSpan, ByteSpan>> = BTreeMap::new();
     let mut new_scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>> =
         BTreeMap::new();
@@ -2685,8 +2730,14 @@ pub fn solve_taint_flows_incremental(
                 if let Some(s) = summaries.get(&fid) {
                     cache.summaries.insert(key, s.clone());
                 }
-                if let Some(td) = trace_data.get(&fid) {
+                // Every step comes from these functions or from callees, which are done by now.
+                if let Some(td) = trace_data.get_mut(&fid) {
+                    stats.spans_rematerialized += apply_remaps_to_trace_data(td, &file_span_remaps);
                     cache.trace_data.insert(key, td.clone());
+                }
+                for finding in cache.fn_findings.get_mut(&key).into_iter().flatten() {
+                    stats.spans_rematerialized +=
+                        apply_remaps_to_finding(finding, &file_span_remaps);
                 }
             }
             if let Some(inc) = cache.scc_incomplete.get(&scc_keys) {
@@ -2749,14 +2800,18 @@ pub fn solve_taint_flows_incremental(
         // and derive exact span remaps via `FileSpanMap::diff_callable_spans` (ADR 0005).
         let scc_set: BTreeSet<FuncId> = scc.iter().copied().collect();
         for &fid in scc {
-            solved_fids.insert(fid);
             let key = cur_keys[&fid];
             let (file, callable) = key;
             let new_sum = summaries.get(&fid).cloned().unwrap_or_default();
             let new_td = trace_data.get(&fid).cloned().unwrap_or_default();
 
+            // A caller may be skipped only if everything it could show is unchanged, or is moved
+            // along by `file_span_remaps` when its turn comes. It reads the summary and the trace
+            // data of this function, and the names of the parameters to bind keyword arguments.
+            // Still open: which of two equally long traces it prefers can depend on their places.
             let mut propagate_to_callers = true;
             if cache.initialized
+                && cache.prev_param_names.get(&key) == Some(&model.func(fid).param_names)
                 && let Some(old_sum) = old_summaries.get(&fid)
                 && old_sum == &new_sum
             {
@@ -2837,39 +2892,6 @@ pub fn solve_taint_flows_incremental(
             scc.iter().map(|fid| cur_keys[fid]).collect(),
             stopped_site(model, scc, limits).into_iter().collect(),
         );
-    }
-
-    // Materialize updated UTF-8 byte spans for un-solved cached callers via FileSpanMap remaps.
-    if !file_span_remaps.is_empty() {
-        for (&fid, &key) in &cur_keys {
-            if solved_fids.contains(&fid) {
-                continue;
-            }
-            if let Some(findings) = cache.fn_findings.get_mut(&key) {
-                for f in findings.iter_mut() {
-                    let (ns, c1) = remap_span(f.source_file, f.source_span, &file_span_remaps);
-                    if c1 {
-                        f.source_span = ns;
-                        stats.spans_rematerialized += 1;
-                    }
-                    let (nk, c2) = remap_span(f.sink_file, f.sink_span, &file_span_remaps);
-                    if c2 {
-                        f.sink_span = nk;
-                        stats.spans_rematerialized += 1;
-                    }
-                    for step in &mut f.trace {
-                        let (ns, c) = remap_span(step.file, step.span, &file_span_remaps);
-                        if c {
-                            step.span = ns;
-                            stats.spans_rematerialized += 1;
-                        }
-                    }
-                }
-            }
-            if let Some(td) = cache.trace_data.get_mut(&key) {
-                stats.spans_rematerialized += apply_remaps_to_trace_data(td, &file_span_remaps);
-            }
-        }
     }
 
     // Ensure rule_id on cached findings/incomplete matches the active compiled RuleId.
@@ -3081,7 +3103,8 @@ fn widen_recursive_paths(
         return;
     }
     /// Rewrites the `found` paths of each key by those `seen` under it, and calls `moved` with
-    /// every path that changed and what it became. A path that `seen` already describes is dropped.
+    /// every path that changed and what it became. A path that `seen` holds stays, and with it the
+    /// trace; one that `seen` describes in more general terms is dropped.
     fn widened<'a, K: Copy + Ord, S: Iterator<Item = &'a AccessPath> + Clone>(
         found: impl Iterator<Item = (K, AccessPath)>,
         seen: impl Fn(K) -> S,
@@ -3093,10 +3116,15 @@ fn widen_recursive_paths(
                 let seen = seen(key)
                     .filter(|p| p.param == from.param)
                     .map(|p| p.offsets.as_slice());
-                let to = (!seen.clone().any(|p| covers(p, &from.offsets))).then(|| {
+                let to = if seen.clone().any(|p| p == from.offsets) {
+                    Some(from.clone())
+                } else if seen.clone().any(|p| covers(p, &from.offsets)) {
+                    None
+                } else {
                     let offsets = widen(&from.offsets, seen, max_depth);
-                    AccessPath::new(from.param, offsets.unwrap_or(from.offsets.clone()))
-                });
+                    let offsets = offsets.unwrap_or(from.offsets.clone());
+                    Some(AccessPath::new(from.param, offsets))
+                };
                 (key, from, to)
             })
             .collect();
