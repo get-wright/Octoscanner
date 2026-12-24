@@ -19,7 +19,8 @@ use octo_lang::{
     extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod, parse_go_work,
-    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, resolve_include_dir,
+    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, read_build_file,
+    resolve_include_dir,
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
@@ -3044,7 +3045,7 @@ pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> Go
             .and_then(|p| p.strip_prefix(probe_root).ok())
             .map(|p| normalize_rel_path(&normalize_slashes(p)))
             .unwrap_or_default();
-        let content = fs::read_to_string(&path).map_err(|err| err.to_string());
+        let content = read_build_file(&path).map_err(|err| err.to_string());
         load.add(path, &rel_dir, content.as_deref().map_err(String::clone));
     }
 
@@ -3060,7 +3061,7 @@ pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> Go
         if load.errors.iter().any(|(path, _)| *path == mod_path) {
             continue;
         }
-        let content = fs::read_to_string(&mod_path).map_err(|err| err.to_string());
+        let content = read_build_file(&mod_path).map_err(|err| err.to_string());
         load.add(
             mod_path,
             &use_dir,
