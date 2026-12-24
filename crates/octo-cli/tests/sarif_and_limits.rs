@@ -734,3 +734,108 @@ fn strict_complete_lets_findings_decide_the_exit_code() {
         assert_eq!(report["completeness"]["complete"], false);
     }
 }
+
+const CALL_RULE: &str = "rules:\n  - id: r\n    languages: [python, c, cpp]\n    message: m\n    severity: ERROR\n    pattern: sink(...)\n";
+
+/// Runs `command` in `dir` with `CALL_RULE`; returns the exit code, stdout and stderr.
+fn run_in(dir: &TempDir, command: &str, args: &[&str]) -> (Option<i32>, String, String) {
+    let rule = dir.write("rule.yaml", CALL_RULE);
+    let output = Command::new(bin())
+        .current_dir(dir.path())
+        .args([command, "--format", "json", "--rules"])
+        .arg(&rule)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn inputs_that_cannot_have_an_effect_are_errors() {
+    let dir = TempDir::new("wrong_inputs");
+    dir.write("p/a.c", "void f(void) { sink(1); }\n");
+    dir.write("p/notes.txt", "sink(1)\n");
+    dir.write("p/script", "sink(1)\n");
+    for (args, named) in [
+        (&["p/notes.txt"][..], "p/notes.txt"),
+        (&["p/script"], "p/script"),
+        (&["p", "p/notes.txt"], "p/notes.txt"),
+        (&["p", "-I", "no/such"], "no/such"),
+        (&["p", "-I", "p/notes.txt"], "p/notes.txt"),
+        (&["p", "--python-root", "no/such"], "no/such"),
+        (&["p", "--python-root", "a.c"], "a.c"),
+    ] {
+        for command in ["scan", "watch"] {
+            // A watch that wrongly starts ends by itself.
+            let args = [args, &["--timeout", "2"]].concat();
+            let (code, stdout, stderr) = run_in(&dir, command, &args);
+            assert_eq!(code, Some(2), "{command} {args:?}: {stderr}");
+            assert!(stdout.is_empty(), "{command} {args:?}: {stdout}");
+            assert!(
+                stderr.starts_with("error: ") && stderr.contains(named),
+                "{command} {args:?}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inputs_that_exist_are_accepted() {
+    let dir = TempDir::new("right_inputs");
+    dir.write("p/a.c", "void f(void) { sink(1); }\n");
+    // Found in a folder, not named: skipped as before.
+    dir.write("p/notes.txt", "sink(1)\n");
+    dir.write("p/src/m.py", "x = 1\n");
+    dir.write("inc/h.h", "\n");
+    let root = dir.path().join("p/src");
+    for args in [
+        &["p"][..],
+        // Relative to the current folder, or to the scanned one.
+        &["p", "-I", "inc"],
+        &["p", "-I", "src"],
+        &["p", "--python-root", "src"],
+        &["p", "--python-root", root.to_str().unwrap()],
+    ] {
+        let (code, _, stderr) = run_in(&dir, "scan", args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+    }
+}
+
+#[test]
+fn a_scan_without_files_says_so() {
+    let dir = TempDir::new("no_files");
+    dir.write("p/a.c", "void f(void) { sink(1); }\n");
+    dir.write("p/b.go", "package p\n");
+    fs::create_dir_all(dir.path().join("empty")).unwrap();
+    for args in [
+        &["empty"][..],
+        &["p", "--include", "*.xyz"],
+        &["p/a.c", "--exclude", "*.c"],
+        // A known language that no rule is for.
+        &["p/b.go"],
+    ] {
+        let (code, _, stderr) = run_in(&dir, "scan", args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert!(stderr.contains("no file was scanned"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn every_cpp_file_ending_of_gcc_is_scanned() {
+    for ending in [
+        "C", "cc", "cp", "cpp", "CPP", "cxx", "c++", "H", "hh", "hp", "hpp", "HPP", "hxx", "h++",
+        "tcc",
+    ] {
+        let dir = TempDir::new("cpp_endings");
+        let file = format!("a.{ending}");
+        // `namespace` makes sure that the file is read as C++.
+        dir.write(&file, "namespace n { void f() { sink(1); } }\n");
+        let (code, stdout, stderr) = run_in(&dir, "scan", &[&file]);
+        assert_eq!(code, Some(1), "{file}: {stdout} {stderr}");
+    }
+}
