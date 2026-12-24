@@ -2230,6 +2230,9 @@ fn the_first_build_is_kept_at_each_limit() {
                  #pragma once\ngetenv(\"X\");\nsystem(p);\nreturn system(q);\n}\n";
     let plain = "int f(char *p, char *q) {\n#ifdef A\n#define p q\n#endif\np =\n#pragma once\n\
                  getenv(\"X\");\nreturn system(q);\n}\n";
+    // `TO` is one of the names that `p` may be, or not a macro.
+    let through = "int f(char *p, char *q) {\n#ifndef H\n#define TO p\n#endif\n#ifdef A\n#define p q\n#endif\n\
+                   TO =\n#pragma once\ngetenv(\"X\");\nreturn system(TO);\n}\n";
     let call = "int f(void) { return RUN(getenv(\"X\")); }\n";
     // Each of the outer macros has four values, and so has the one inside.
     let nested = "int f(void) { return W1(W2(W3(W4(RUN(getenv(\"X\")))))); }\n";
@@ -2259,6 +2262,7 @@ fn the_first_build_is_kept_at_each_limit() {
         (value, vec![one("-UA"), one("-DA")], "a.c:11"),
         // Another build does not define it.
         (plain, vec![one("-DA"), one("-UA")], "a.c:8"),
+        (through, vec![one("-DA"), one("-UA")], "a.c:11"),
         (nested, nested_builds("system"), "a.c:1"),
         (
             call,

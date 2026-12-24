@@ -285,7 +285,7 @@ impl Writer<'_> {
         if place == Place::Declaration && are_complete && is_start {
             return alternatives.concat();
         }
-        if are_values {
+        if are_values && !is_target {
             return as_value(alternatives, open.origin);
         }
         let more_follows = is_start || next[0].is_some_and(Piece::is_identifier);
