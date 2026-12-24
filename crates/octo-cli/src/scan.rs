@@ -28,7 +28,7 @@ use octo_taint::{
     BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
     TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
     compute_lost_scope, compute_relevant_funcs, solve_taint_flows, solve_taint_rule,
-    solve_taint_rule_with_bound_specs, unanalyzed_matches,
+    solve_taint_rule_with_bound_specs, unanalyzed_matches, unanalyzed_matches_by_role,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -612,7 +612,7 @@ pub(crate) fn bind_tu_taint_specs(
     }
     let specs = TuSpecs {
         bound: bound_specs,
-        unanalyzed: unanalyzed_matches(file_cfgs, ast, raw_taint_specs),
+        unanalyzed: unanalyzed_matches_by_role(file_cfgs, ast, raw_taint_specs),
     };
     (specs, rule_ids)
 }
@@ -1505,7 +1505,6 @@ pub fn run_scan_with_cfg_threshold(
                             &lowered.ast,
                             &match_out.raw_taint_specs,
                         );
-                        let lost = lost.into_iter().map(|(_, site)| site);
                         record_incomplete(&mut acc.incomplete, lost, false);
                         if target.language == LanguageId::Python {
                             let summary = extract_file_index_summary(

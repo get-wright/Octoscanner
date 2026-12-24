@@ -63,8 +63,8 @@ pub struct BoundTaintSpecs {
     pub rval_base_cleared: BTreeSet<RvalKey>,
     /// Matched source expressions. Calls inside one are described by the rule, not unresolved.
     pub source_matches: BTreeSet<(FileId, ByteSpan)>,
-    /// The instructions that a sink matched as a whole, wherever its value is checked. The rule
-    /// describes a call among them, so it is not unresolved.
+    /// The instructions that a sink matched, or that take the value it matched, wherever the value
+    /// to check is. The rule describes a call among them, so it is not unresolved.
     pub sink_matches: BTreeSet<IlNodeId>,
 }
 
@@ -93,10 +93,10 @@ impl BoundTaintSpecs {
             || !self.nonexact_source_spans.is_empty()
     }
 
-    /// Returns true when at least one sink (instruction or terminator) is bound.
+    /// Returns true when at least one sink matches, even if there is no value to check.
     #[inline]
     pub fn has_sink(&self) -> bool {
-        !self.sinks.is_empty() || !self.term_sinks.is_empty()
+        !self.sinks.is_empty() || !self.term_sinks.is_empty() || !self.sink_matches.is_empty()
     }
 
     /// Whether the rule already describes the call in `instr`: it is a sink or sanitizer, or
@@ -148,13 +148,6 @@ impl BoundTaintSpecs {
             origin_ast: rv.origin_ast,
             span: ast_span,
         })
-    }
-
-    fn add_sink(&mut self, owner: RvalOwner, sink: BoundSink) {
-        match owner {
-            RvalOwner::Instr(id) => self.sinks.entry(id).or_default().push(sink),
-            RvalOwner::Terminator(id) => self.term_sinks.entry(id).or_default().push(sink),
-        }
     }
 
     /// Where the bound sources and sinks are reported.
@@ -227,6 +220,8 @@ pub(crate) fn ast_span_of(
 
 struct InstrSite {
     id: IlNodeId,
+    /// Known only as a whole: its inputs do not tell which part of the code they are.
+    is_opaque: bool,
     origin_ast: Option<AstNodeId>,
     span: ByteSpan,
 }
@@ -244,8 +239,9 @@ struct RvalSite {
     origin_range: ByteSpan,
     /// A variable read, possibly through fields, subscripts or dereferences.
     is_var: bool,
-    /// Where the method is named, if this is the object of its call.
-    method: Option<ByteSpan>,
+    /// The callee of the call that this is the receiver of, or a part of it: `x.run`, in C++ only
+    /// `run`.
+    callee: Option<ByteSpan>,
 }
 
 #[inline]
@@ -265,7 +261,7 @@ fn collect_rval_sites(
         span: ast_span_of(ast, rv.origin_ast, rv.origin.range),
         origin_range: rv.origin.range,
         is_var: matches!(rv.kind, RvalKind::Var(_)),
-        method: None,
+        callee: None,
     });
     match &rv.kind {
         RvalKind::Var(_) | RvalKind::Literal => {}
@@ -352,6 +348,7 @@ fn collect_sites(
             if !instr.is_synthetic {
                 sites.push(InstrSite {
                     id: instr.id,
+                    is_opaque: matches!(instr.kind, IlInstrKind::Opaque { .. }),
                     origin_ast: instr.origin_ast,
                     span: ast_span_of(ast, instr.origin_ast, instr.origin.range),
                 });
@@ -366,14 +363,16 @@ fn collect_sites(
                         collect_rval_sites(ast, owner, rv, &mut rval_sites);
                     }
                     if let Some(recv) = &call.receiver {
-                        let object = rval_sites.len();
+                        let receiver = rval_sites.len();
                         collect_rval_sites(ast, owner, recv, &mut rval_sites);
                         if let CallTarget::Direct {
                             origin_ast, origin, ..
                         } = &call.callee
                         {
-                            let method = ast_span_of(ast, *origin_ast, origin.range);
-                            rval_sites[object].method = Some(method);
+                            let callee = ast_span_of(ast, *origin_ast, origin.range);
+                            for part in &mut rval_sites[receiver..] {
+                                part.callee = Some(callee);
+                            }
                         }
                     }
                     for a in &call.args {
@@ -552,33 +551,25 @@ fn bind_taint_specs_inner(
             }
             TaintClauseKind::Sink => {
                 let (report_file, report_span) = resolve_span(spec.report_span);
-                let mut bind = |owner, focus| {
+                let places = sink_places(cfg, ast, &sites, &rval_sites, spec);
+                for (owner, focus) in places.checked {
                     let sink = BoundSink {
                         focus,
                         report_file,
                         report_span,
                     };
-                    bound.add_sink(owner, sink);
-                };
-                let matched = matched_by_sink(cfg, ast, &sites, &rval_sites, spec);
-                match spec.focus {
-                    Some(focus) => {
-                        for value in focused_values(cfg, &rval_sites, focus, spec.exact) {
-                            let focus = FocusTarget {
-                                node: value.origin_ast.unwrap_or(focus.node),
-                                span: value.origin_range,
-                            };
-                            bind(value.owner, Some(focus));
+                    match owner {
+                        RvalOwner::Instr(id) => bound.sinks.entry(id).or_default().push(sink),
+                        RvalOwner::Terminator(id) => {
+                            bound.term_sinks.entry(id).or_default().push(sink);
                         }
                     }
-                    None => matched.iter().for_each(|&owner| bind(owner, None)),
                 }
-                bound
-                    .sink_matches
-                    .extend(matched.iter().filter_map(|owner| match owner {
-                        RvalOwner::Instr(id) => Some(*id),
-                        RvalOwner::Terminator(_) => None,
-                    }));
+                for owner in places.matched {
+                    if let RvalOwner::Instr(id) = owner {
+                        bound.sink_matches.insert(id);
+                    }
+                }
             }
         }
     }
@@ -646,12 +637,11 @@ fn bind_taint_specs_inner(
                         let (rfile, rspan) = resolve_span(call_ast_span);
                         (None, rfile, rspan)
                     };
-                    let sink = BoundSink {
+                    bound.sinks.entry(instr.id).or_default().push(BoundSink {
                         focus,
                         report_file,
                         report_span,
-                    };
-                    bound.add_sink(RvalOwner::Instr(instr.id), sink);
+                    });
                     bound.sink_matches.insert(instr.id);
                 }
             }
@@ -669,7 +659,46 @@ fn bound_part(spec: &RawSpecMatch) -> (AstNodeId, ByteSpan) {
     }
 }
 
-/// The instructions and terminators that a sink matches as a whole.
+/// Where a sink is in the code of a function.
+struct SinkPlaces {
+    /// The instructions and terminators that the sink matches, or that take the value it matches.
+    matched: Vec<RvalOwner>,
+    /// Where a value is checked, and which one: everything that is taken there, or the focus. There
+    /// are none if the focus is no value that the analysis sees, such as an index, the name of a
+    /// method, or what is assigned to.
+    checked: Vec<(RvalOwner, Option<FocusTarget>)>,
+}
+
+fn sink_places(
+    cfg: &FunctionCfg,
+    ast: Option<&NormalizedAst>,
+    sites: &[InstrSite],
+    rval_sites: &[RvalSite],
+    spec: &RawSpecMatch,
+) -> SinkPlaces {
+    let matched = matched_by_sink(cfg, ast, sites, rval_sites, spec);
+    let whole = |&owner: &RvalOwner| (owner, None);
+    let Some(focus) = spec.focus else {
+        let checked = matched.iter().map(whole).collect();
+        return SinkPlaces { matched, checked };
+    };
+    let values = focused_values(cfg, ast, rval_sites, focus, spec.exact);
+    let target = |value: &RvalSite| FocusTarget {
+        node: value.origin_ast.unwrap_or(focus.node),
+        span: value.origin_range,
+    };
+    let mut checked: Vec<_> = values.iter().map(|v| (v.owner, Some(target(v)))).collect();
+    if checked.is_empty() {
+        let opaque = sites.iter().filter(|site| site.is_opaque);
+        let opaque: BTreeSet<IlNodeId> = opaque.map(|site| site.id).collect();
+        let is_opaque =
+            |owner: &&RvalOwner| matches!(owner, RvalOwner::Instr(id) if opaque.contains(id));
+        checked.extend(matched.iter().filter(is_opaque).map(whole));
+    }
+    SinkPlaces { matched, checked }
+}
+
+/// The instructions and terminators that a sink matches, or that take the value it matches.
 fn matched_by_sink(
     cfg: &FunctionCfg,
     ast: Option<&NormalizedAst>,
@@ -678,12 +707,10 @@ fn matched_by_sink(
     spec: &RawSpecMatch,
 ) -> Vec<RvalOwner> {
     if spec.exact {
-        if let Some(id) = select_exact_instr(sites, spec.ast_node, spec.match_span) {
-            return vec![RvalOwner::Instr(id)];
-        }
-        if let Some(value) = select_exact_rval(rval_sites, spec.ast_node, spec.match_span) {
-            return vec![value.owner];
-        }
+        let instr = select_exact_instr(sites, spec.ast_node, spec.match_span);
+        let value = || select_exact_rval(rval_sites, spec.ast_node, spec.match_span);
+        let owner = instr.map(RvalOwner::Instr).or_else(|| Some(value()?.owner));
+        return owner.into_iter().collect();
     }
     let is_inside = |span| span_contains(spec.match_span, span);
     let instrs = sites
@@ -703,32 +730,44 @@ fn matched_by_sink(
     instrs.chain(terminators).collect()
 }
 
-/// The values that a sink checks if its focus is `focus`, wherever in the match they are computed.
-/// There are none if the focus is no value that the analysis sees, such as an index, the name of
-/// a method, or what is assigned to.
+/// The reads of the expression that `focus` names, wherever in the match it is computed. A value can
+/// be read more than once: a comprehension reads its own while building it.
 fn focused_values<'a>(
     cfg: &FunctionCfg,
+    ast: Option<&NormalizedAst>,
     rval_sites: &'a [RvalSite],
     focus: FocusTarget,
     exact: bool,
 ) -> Vec<&'a RvalSite> {
-    let is_named = |value: &&RvalSite| {
-        value.origin_ast == Some(focus.node) || (!exact && span_contains(focus.span, value.span))
+    let is_inside = |span| span_contains(focus.span, span);
+    let select = |is_read: &dyn Fn(&RvalSite) -> bool| -> Vec<&'a RvalSite> {
+        rval_sites.iter().filter(|value| is_read(value)).collect()
     };
-    // The value of a comprehension is read more than once while it is built.
-    let named: Vec<&RvalSite> = rval_sites.iter().filter(is_named).collect();
+    let named =
+        select(&|value| value.origin_ast == Some(focus.node) || (!exact && is_inside(value.span)));
     if !named.is_empty() {
         return named;
     }
-    // `x` is all there is of `*x`, but not of the method `x.run`.
-    let is_object = |value: &&RvalSite| value.method.is_some_and(|m| span_contains(focus.span, m));
     // `x` in `x.name` is only read as a part of that.
-    let is_base = |value: &&RvalSite| chain_of(cfg, value).any(|part| part == focus.node);
-    select_exact_rval(rval_sites, focus.node, focus.span)
-        .filter(|value| !is_object(value))
-        .or_else(|| rval_sites.iter().find(is_base))
-        .into_iter()
-        .collect()
+    let read_through = select(&|value| chain_of(cfg, value).any(|part| part == focus.node));
+    if !read_through.is_empty() {
+        return read_through;
+    }
+    // Of the cast `(T)x`, only `x` is kept. What a call inside the focus takes is not its value,
+    // and neither is the receiver `x` that of the method `x.run`.
+    let instrs = cfg.blocks.iter().flat_map(|bb| &bb.instrs);
+    let inner: FxHashSet<IlNodeId> = instrs
+        .filter(|instr| is_inside(ast_span_of(ast, instr.origin_ast, instr.origin.range)))
+        .map(|instr| instr.id)
+        .collect();
+    let parts = select(&|value| {
+        is_inside(value.span)
+            && !value.callee.is_some_and(is_inside)
+            && !matches!(value.owner, RvalOwner::Instr(id) if inner.contains(&id))
+    });
+    let largest = parts.iter().map(|part| part.span.len()).max();
+    let is_largest = |part: &&RvalSite| Some(part.span.len()) == largest;
+    parts.into_iter().filter(is_largest).collect()
 }
 
 /// The expression that `value` reads and the ones it reads through: `x.a.b`, `x.a` and `x`.
@@ -736,17 +775,31 @@ fn chain_of(cfg: &FunctionCfg, value: &RvalSite) -> impl Iterator<Item = AstNode
     std::iter::successors(value.origin_ast, |id| Some(cfg.chain_bases.get(id)?.0))
 }
 
-/// Reports the source and sink matches that no function of the file takes up, because the code
-/// they are in was not lowered. Code that is never reached is left out on purpose, so a match there
+/// Reports the source and sink matches that no function of the file takes up: the code they are in
+/// was not lowered, or the focus is no value that the analysis sees. Code that is never reached is left out on purpose, so a match there
 /// is no loss. Nor is a sanitizer, which cannot hide a finding.
 pub fn unanalyzed_matches(
+    file_cfgs: &FileCfgs,
+    ast: &NormalizedAst,
+    specs: &[RawSpecMatch],
+) -> Vec<IncompleteSiteKey> {
+    let matches = unanalyzed_matches_by_role(file_cfgs, ast, specs);
+    matches.into_iter().map(|(_, site)| site).collect()
+}
+
+/// As [`unanalyzed_matches`]. A source and a sink can be at the same place.
+pub fn unanalyzed_matches_by_role(
     file_cfgs: &FileCfgs,
     ast: &NormalizedAst,
     specs: &[RawSpecMatch],
 ) -> Vec<(TaintClauseKind, IncompleteSiteKey)> {
     let mut lost: Vec<&RawSpecMatch> = specs
         .iter()
-        .filter(|s| s.role != TaintClauseKind::Sanitizer && has_value(ast, bound_part(s).0))
+        .filter(|s| match s.role {
+            TaintClauseKind::Source => has_value(ast, bound_part(s).0),
+            TaintClauseKind::Sanitizer => false,
+            TaintClauseKind::Sink => has_value(ast, s.ast_node) || has_value(ast, bound_part(s).0),
+        })
         .collect();
     for cfg in &file_cfgs.cfgs {
         let cfg_span = ast_span_of(Some(ast), cfg.origin_ast, cfg.origin.range);
@@ -770,16 +823,14 @@ pub fn unanalyzed_matches(
             .collect();
         lost.retain(|spec| {
             let (node, span) = bound_part(spec);
-            let is_bound = match (spec.role, spec.focus) {
-                (TaintClauseKind::Sink, Some(focus)) => {
-                    !focused_values(cfg, &rvals, focus, spec.exact).is_empty()
-                }
-                (role, _) => {
-                    (role == TaintClauseKind::Source && bases.contains(&node))
-                        || sites
-                            .iter()
-                            .any(|&(id, part)| id == Some(node) || span_contains(span, part))
-                }
+            let is_bound = if spec.role == TaintClauseKind::Sink {
+                let places = sink_places(cfg, Some(ast), &instrs, &rvals, spec);
+                // Where the program has no value at the focus, it is enough to know the match.
+                let is_checked = !places.checked.is_empty();
+                is_checked || (!has_value(ast, node) && !places.matched.is_empty())
+            } else {
+                let is_part = |&(id, part)| id == Some(node) || span_contains(span, part);
+                bases.contains(&node) || sites.iter().any(is_part)
             };
             !(is_inside(spec) && is_bound)
         });

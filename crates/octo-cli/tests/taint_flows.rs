@@ -3878,7 +3878,7 @@ fn in_functions(languages: &[&str], statements: &str) -> Vec<(String, &'static s
     languages.iter().map(wrap).collect()
 }
 
-const ALL: [&str; 4] = ["python", "go", "c", "cpp"];
+const LANGUAGES: [&str; 4] = ["python", "go", "c", "cpp"];
 
 /// The sink is the part of the match that the focus names, wherever that is computed. What is
 /// tainted next to it does not matter.
@@ -3891,36 +3891,57 @@ fn a_focus_picks_out_a_part_of_a_nested_call() {
     // The sink, a line where `$X` is tainted, and one where only something else is.
     for (languages, sink, tainted, other) in [
         (
-            &ALL[..],
+            &LANGUAGES[..],
             "run(g($X), $Y)",
             "run(g(src()), a)",
             "run(g(a), src())",
         ),
         (
-            &ALL,
+            &LANGUAGES,
             "run(g(h($X, $Y)))",
             "run(g(h(src(), a)))",
             "run(g(h(a, src())))",
         ),
-        (&ALL, "$O.run(g($X))", "a.run(g(src()))", "src().run(g(a))"),
-        (&ALL, "return g($X, $Y)", "return g(src(), a)", ""),
-        (&ALL, "return h(g($X), $Y)", "", "return h(g(a), src())"),
         (
-            &ALL,
+            &LANGUAGES,
+            "$O.run(g($X))",
+            "a.run(g(src()))",
+            "src().run(g(a))",
+        ),
+        (&LANGUAGES, "return g($X, $Y)", "return g(src(), a)", ""),
+        (
+            &LANGUAGES,
+            "return h(g($X), $Y)",
+            "",
+            "return h(g(a), src())",
+        ),
+        (
+            &LANGUAGES,
             "$V = h(g($X), $Y)",
             "a = h(g(src()), b)",
             "a = h(g(b), src())",
         ),
         (
-            &ALL,
+            &LANGUAGES,
             "$O.v = g($X, $Y)",
             "a.v = g(src(), b)",
             "a.v = g(b, src())",
         ),
-        // The base of what is read.
-        (&ALL, "run($X.v, $Y)", "run(src().v, a)", "run(a.v, src())"),
         (
-            &ALL,
+            &LANGUAGES,
+            "$D.execute($Q.format($X))",
+            "a.execute(b.format(src()))",
+            "a.execute(src().format(b))",
+        ),
+        // The base of what is read.
+        (
+            &LANGUAGES,
+            "run($X.v, $Y)",
+            "run(src().v, a)",
+            "run(a.v, src())",
+        ),
+        (
+            &LANGUAGES,
             "run($X[0], $Y)",
             "run(src()[0], a)",
             "run(a[0], src())",
@@ -3945,7 +3966,9 @@ fn a_focus_picks_out_a_part_of_a_nested_call() {
             "run([g(a), src()])",
         ),
         (python, "raise E(g($X), $Y)", "raise E(g(src()), a)", ""),
-        // All there is of the focus is a part of it, or the focus is read more than once.
+        (python, "raise E(g($X), $Y)", "", "raise E(g(a), src())"),
+        (&LANGUAGES, "return g($X, $Y)", "", "return g(a, src())"),
+        // Only a part of the focus is kept (`src()` of the cast), or it is read more than once.
         (python, "run($X, $Y)", "run(*src(), a)", "run(*a, src())"),
         (
             python,
@@ -3973,20 +3996,33 @@ fn a_focus_picks_out_a_part_of_a_nested_call() {
     }
 }
 
-/// Where the focus names no value that the analysis sees, the match is reported. It is not where
-/// the program has no value either.
+/// A focus that names no value which the analysis sees is reported. Nothing is reported where the
+/// program has no value there: a function name, what is assigned to, and an operand of `sizeof`.
 #[test]
 fn a_focus_on_something_that_is_not_analyzed_is_reported() {
     let c_family = &["c", "cpp"][..];
     for (languages, sink, code, lost) in [
-        (&ALL[..], "run($Y[$X])", "run(a[src()])", true),
-        (&ALL, "run($Y[g($X)])", "run(a[1])\nrun(b[src()])", false),
-        (&ALL, "$X($Y)", "src().v(a)", true),
-        (&ALL, "$X($Y)", "run(src())", false),
+        (&LANGUAGES[..], "run($Y[$X])", "run(a[src()])", true),
+        (
+            &LANGUAGES,
+            "run($Y[g($X)])",
+            "run(a[1])\nrun(b[src()])",
+            false,
+        ),
+        (&LANGUAGES, "$X($Y)", "src().v(a)", true),
+        (&LANGUAGES, "$X($Y)", "run(src())", false),
         (&["python"], "run(lambda: $X)", "run(lambda: a)", true),
-        // A target and an operand of `sizeof`.
-        (&ALL, "$X = g($Y)", "a = g(src())", false),
-        (&ALL, "$X.v = g($Y)", "a.v = g(src())", false),
+        // Nothing takes the value.
+        (&["python"], "assert $X", "assert g(src(), a)", true),
+        (&["python"], "assert $X", "assert a", true),
+        (
+            c_family,
+            "run($X ? $Y : 1)",
+            "run(g(src(), a) ? a : 1)",
+            true,
+        ),
+        (&LANGUAGES, "$X = g($Y)", "a = g(src())", false),
+        (&LANGUAGES, "$X.v = g($Y)", "a.v = g(src())", false),
         (c_family, "run(sizeof($X))", "run(sizeof(a))", false),
     ] {
         for (language, file, code) in in_functions(languages, code) {
@@ -4007,7 +4043,7 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
 /// and without a focus.
 #[test]
 fn a_focus_does_not_change_which_calls_lose_taint() {
-    for (language, file, code) in in_functions(&ALL, "run(g(h(src())))") {
+    for (language, file, code) in in_functions(&LANGUAGES, "run(g(h(src())))") {
         let focused = focused_rule(&language, "run(g(h($X)))");
         let whole = focused.replace(", {focus-metavariable: $X}", "");
         assert_ne!(focused, whole);
@@ -4024,7 +4060,7 @@ fn a_focus_does_not_change_which_calls_lose_taint() {
 /// A field of the focused value counts as a part of it. Semgrep and OpenGrep do not report it.
 #[test]
 fn a_focus_on_an_object_includes_the_field_that_is_passed() {
-    for (language, file, code) in in_functions(&ALL, "a.v = src()\nrun(a.v)\nrun(a.w)") {
+    for (language, file, code) in in_functions(&LANGUAGES, "a.v = src()\nrun(a.v)\nrun(a.w)") {
         let out = scan(
             &focused_rule(&language, "run($X.$F)"),
             &[(file, &code)],
@@ -4038,7 +4074,7 @@ fn a_focus_on_an_object_includes_the_field_that_is_passed() {
 #[test]
 fn a_focus_in_a_sanitizer_is_clean_only_if_the_sanitizer_is_not_exact() {
     for (exact, found) in [(true, &[2][..]), (false, &[])] {
-        for (language, file, code) in in_functions(&ALL, "run(clean(src()))\nrun(clean(a))") {
+        for (language, file, code) in in_functions(&LANGUAGES, "run(clean(src()))\nrun(clean(a))") {
             let sanitizer = format!(
                 "    pattern-sanitizers: [{{pattern: clean(...), exact: {exact}}}]\n    pattern-sinks:"
             );
@@ -4066,6 +4102,131 @@ fn a_focused_sink_that_is_not_exact_checks_the_parts_of_its_focus() {
             );
             let out = scan(&rules, &[(file, &code)], &[]);
             assert_eq!(out.findings(), lines(file, found), "exact: {exact}");
+        }
+    }
+}
+
+/// A call in the focus counts for what it returns, not for what it takes.
+#[test]
+fn a_focus_on_a_call_checks_its_result() {
+    let c_family = &["c", "cpp"][..];
+    for (languages, sink, code) in [
+        (&LANGUAGES[..], "run($X.v)", "run(CALL.v)"),
+        (&LANGUAGES, "run($X[0])", "run(CALL[0])"),
+        (&LANGUAGES, "run(g($X))", "run(g(CALL))"),
+        (&LANGUAGES, "return $X", "return CALL"),
+        (c_family, "run($X)", "run((char *)CALL)"),
+        (&["python"], "run($X)", "run(*CALL)"),
+    ] {
+        for (call, found) in [
+            ("h(src(), a.long_name)", &[2][..]),
+            ("h(a.long_name, src())", &[2]),
+            ("clean(src(), a.long_name)", &[]),
+        ] {
+            let code = code.replace("CALL", call);
+            for (language, file, code) in in_functions(languages, &code) {
+                let sanitizer = "    pattern-sanitizers: [{pattern: clean(...), exact: true}]\n";
+                let rules = focused_rule(&language, sink) + sanitizer;
+                let out = scan(&rules, &[(file, &code)], &[]);
+                assert_eq!(out.findings(), lines(file, found), "{language}: {code}");
+            }
+        }
+    }
+}
+
+/// What a macro adds has the place of the whole macro call, like the argument next to it.
+#[test]
+fn a_focus_in_a_macro_is_told_apart_from_what_is_next_to_it() {
+    for (sink, body, tainted, other) in [
+        (
+            "$V = query($D, $X);",
+            "query(esc(v), esc(w))",
+            "a = Q(b, src())",
+            "a = Q(src(), b)",
+        ),
+        (
+            "$V = query($D, $X);",
+            "query(\"db\", g(v, w))",
+            "a = Q(b, src())",
+            "a = Q(b, 1)",
+        ),
+        (
+            "run(g($D, $X))",
+            "run(g(esc(v), esc(w)))",
+            "Q(b, src())",
+            "Q(src(), b)",
+        ),
+        (
+            "run(g($D, $X))",
+            "run(g(\"db\", w))",
+            "Q(b, src())",
+            "Q(src(), b)",
+        ),
+    ] {
+        for (language, file, code) in in_functions(&["c", "cpp"], &format!("{tainted}\n{other}")) {
+            let code = format!("#define Q(v, w) {body}\n{code}");
+            let out = scan(&focused_rule(&language, sink), &[(file, &code)], &[]);
+            assert_eq!(out.findings(), lines(file, &[3]), "{language}: {code}");
+        }
+    }
+}
+
+/// A `finally` block is analyzed once for each way into it.
+#[test]
+fn a_focus_is_checked_in_every_copy_of_a_finally_block() {
+    for (sink, call) in [
+        ("run($X)", "run(*x)"),
+        ("run($X[0])", "run(x[0])"),
+        ("run(g($X))", "run(g(x))"),
+    ] {
+        for (early, late, found) in [
+            ("src()", "1", &[8][..]),
+            ("1", "src()", &[8]),
+            ("1", "1", &[]),
+        ] {
+            let code = format!(
+                "def f(a):\n    try:\n        x = {early}\n        if a: return 1\n        x = {late}\n    \
+                 finally:\n        y = 1\n        {call}\n"
+            );
+            let out = scan(&focused_rule("python", sink), &[("a.py", &code)], &[]);
+            assert_eq!(out.findings(), lines("a.py", found), "{code}");
+        }
+    }
+}
+
+/// A statement that is not followed is only known as a whole, with and without a focus.
+#[test]
+fn a_focus_in_a_statement_that_is_not_followed_checks_all_of_it() {
+    for (sink, statement) in [
+        ("co_yield $X;", "co_yield g(x);"),
+        ("co_return $X;", "co_return x;"),
+    ] {
+        for (value, found) in [("src()", &[3][..]), ("1", &[])] {
+            let code = format!("T f(T x) {{\n    x = {value};\n    {statement}\n}}\n");
+            let out = scan(&focused_rule("cpp", sink), &[("a.cpp", &code)], &[]);
+            assert_eq!(out.findings(), lines("a.cpp", found), "{code}");
+        }
+    }
+}
+
+/// A source can be a part of a nested call as well.
+#[test]
+fn a_source_can_be_a_part_of_a_nested_call() {
+    for (source, tainted, other) in [
+        ("h(g($S), $T)", "run(h(g(a), b))", "run(g(a), h(b, a))"),
+        ("h($S.v, $T)", "run(h(a.v, b))", "run(a.v, h(b, a.v))"),
+    ] {
+        for (language, file, code) in in_functions(&LANGUAGES, &format!("{tainted}\n{other}")) {
+            let rules = focused_rule(&language, "run(...)")
+                .replace(", {focus-metavariable: $X}", "")
+                .replace(
+                    "[{pattern: src()}]",
+                    &format!(
+                        "[{{patterns: [{{pattern: '{source}'}}, {{focus-metavariable: $S}}]}}]"
+                    ),
+                );
+            let out = scan(&rules, &[(file, &code)], &[]);
+            assert_eq!(out.findings(), lines(file, &[2]), "{language}: {code}");
         }
     }
 }
