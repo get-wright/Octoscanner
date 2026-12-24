@@ -804,7 +804,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             IlInstrKind::Assign { dst, .. } => {
                 let base = dst.base;
                 let id = self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
-                self.update_possible(id, &[], base);
+                self.update_possible(id, &[], Some(base));
                 return id;
             }
             IlInstrKind::Opaque { .. } => {
@@ -874,9 +874,14 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// Adds what was written since the instruction `first` to the part `offsets` of variables to
     /// the pointers that possibly point there. The pointer `written` has it: it was written through
     /// that.
-    fn update_possible(&mut self, first: IlNodeId, offsets: &[LvalOffset], written: VarBase) {
+    fn update_possible(
+        &mut self,
+        first: IlNodeId,
+        offsets: &[LvalOffset],
+        written: Option<VarBase>,
+    ) {
         let pairs = self.pointers.possible();
-        let pairs = pairs.filter(|&(pointer, _)| written != VarBase::Local(pointer));
+        let pairs = pairs.filter(|&(pointer, _)| written != Some(VarBase::Local(pointer)));
         let mut pairs: Vec<(SymbolId, VarBase)> = pairs.collect();
         loop {
             let (now, later): (Vec<_>, Vec<_>) = pairs
@@ -1417,8 +1422,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let is_short_decl =
             self.ast.op_text(id) == ":=" || self.ast.node(id).detail == AstNodeDetail::VarDecl;
         let origin = self.ast.origin_span(id);
+        let first = IlNodeId(self.next_instr);
+        let writes_through =
+            |target: &Target| matches!(target, Target::Place { others, .. } if !others.is_empty());
+        let is_parallel = targets.len() > 1 && targets.iter().any(writes_through);
         for (target, (src, points_to)) in targets.into_iter().zip(values) {
             self.assign_to((id, origin), target, src, is_short_decl, points_to);
+        }
+        if is_parallel {
+            // In `*p, q = v, p`, the value for `q` was read before the write.
+            self.update_possible(first, &[], None);
         }
     }
 
@@ -1521,7 +1534,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         for (var, _) in others {
             self.add_silently(var, base, &offsets);
         }
-        self.update_possible(first, &offsets, base);
+        self.update_possible(first, &offsets, Some(base));
     }
 
     /// Follows that something that points to `points_to` is assigned to `pointer`.
