@@ -1587,3 +1587,20 @@ if len("ok") > 100:
 --- other.py
 def late(x):
     sink(x) #~ report
+
+=== parameter-with-the-name-of-a-none
+--- a.py
+def same(x):
+    return x
+def process(clean, late):
+    if late:
+        from m import clean
+    sink(clean(src())) #~ report
+def other():
+    clean = None
+    return clean
+other()
+process(same, False)
+--- m.py
+def clean(x):
+    return "ok"
