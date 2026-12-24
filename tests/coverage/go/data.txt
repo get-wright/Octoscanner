@@ -1210,6 +1210,56 @@ func pointerToPointer() {
 	sink(x)
 }
 
+=== pointer-moved-and-written-in-one-statement
+package m
+
+func f(isOn bool) {
+	x, y, z := "ok", "ok", "ok"
+	p := &x
+	if isOn {
+		p = &y
+	}
+	p, *p = &z, src()
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(z)
+	sink(*p)
+}
+
+func cleaned(isOn bool) {
+	x, z := src(), src()
+	p := &x
+	if isOn {
+		p = new(string)
+	}
+	*p, p = "ok", &z
+	sink(*p) //~ report
+	p = &x
+	*p, p = "ok", &z
+	sink(x)
+}
+
+=== pointer-assigned-through-two-levels
+package m
+
+func get() *string { s := src(); return &s }
+
+func f(isOn bool) {
+	a, b := "ok", "ok"
+	x, y := &a, &b
+	p := &x
+	if isOn {
+		p = &y
+	}
+	pp := &p
+	**pp = get()
+	sink(a)
+	sink(b)
+	sink(*x) //~ report
+	sink(*y) //~ report
+}
+
+
 === out-parameter
 package m
 

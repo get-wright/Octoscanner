@@ -572,9 +572,14 @@ struct BreakTarget {
 enum Target {
     /// A variable, which `:=` declares only after the value.
     Name(AstNodeId),
-    /// `levels` is how many pointers it goes through: two for `**p` and `(*p).v`. Where it is not
-    /// known what `p` points to, the place is `p` itself.
-    Place { place: Option<Lval>, levels: usize },
+    /// `levels` is how many pointers it goes through that are not known to point to a certain
+    /// variable: two for `**p` and `(*p).v`. If there are any, the place is that of the first, and
+    /// `others` are the variables that it possibly is, each with the levels that remain.
+    Place {
+        place: Option<Lval>,
+        levels: usize,
+        others: Vec<(VarBase, usize)>,
+    },
 }
 
 /// Where a value is in the code.
@@ -858,20 +863,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         written.retain(|_, others| !others.is_empty());
         written
-    }
-
-    /// Adds what was written to the part `offsets` of `pointer` to what the pointer may point to,
-    /// and so on for as many `levels` as the write went through.
-    fn write_through(&mut self, pointer: SymbolId, offsets: &[LvalOffset], levels: usize) {
-        if levels == 0 {
-            return;
-        }
-        for var in self.pointers.targets(VarBase::Local(pointer)) {
-            self.add_silently(var, VarBase::Local(pointer), offsets);
-            if let VarBase::Local(inner) = var {
-                self.write_through(inner, offsets, levels - 1);
-            }
-        }
     }
 
     /// Adds what was written since the instruction `first` to the part `offsets` of variables to
@@ -1388,8 +1379,26 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let Some(&lhs) = self.ast.child_ids(id).first() else {
             return Vec::new();
         };
-        let targets = self.list_items(lhs).into_iter();
-        targets.map(|target| self.lower_target(target)).collect()
+        let nodes = self.list_items(lhs);
+        let mut targets: Vec<Target> = nodes.iter().map(|&node| self.lower_target(node)).collect();
+        let assigned = self.local_vars(&nodes);
+        for target in &mut targets {
+            if let Target::Place {
+                place: Some(place),
+                others,
+                ..
+            } = target
+                && let VarBase::Local(pointer) = place.base
+                && assigned.contains(&pointer)
+                && !others.is_empty()
+            {
+                // In `p, *p = q, v`, the write goes to where `p` pointed before.
+                let old = Lval::local(pointer, None, place.origin);
+                let old = self.stage(Rval::new(None, place.origin, RvalKind::Var(old)));
+                place.base = place_of(&old).map_or(place.base, |old| old.base);
+            }
+        }
+        targets
     }
 
     /// Assigns `values` to the `targets` of the assignment `id`.
@@ -1414,16 +1423,36 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         let mut levels = 0;
         let mut node = id;
-        while let Some(inner) = self.inner_place(node) {
+        while let Some(inner) = self.inner_place(node)
+            && self.known_pointer(inner).is_none()
+        {
             levels += 1;
             node = inner;
         }
-        // What `*p` stands for when `p` is known is a variable like any other.
-        let is_known = (self.deref_operand(id)).is_some_and(|p| self.known_pointer(p).is_some());
         let place = self.lower_lval(id, false);
+        let mut others = Vec::new();
+        if let Some(place) = &place {
+            self.add_destinations(place.base, levels, &mut others);
+        }
         Target::Place {
             place,
-            levels: if is_known { 0 } else { levels },
+            levels,
+            others,
+        }
+    }
+
+    /// Adds the variables that a write through `levels` pointers, of which `pointer` is the first,
+    /// possibly goes to, each with the levels that remain: it is not known where they lead.
+    fn add_destinations(&self, pointer: VarBase, levels: usize, found: &mut Vec<(VarBase, usize)>) {
+        if levels == 0 {
+            return;
+        }
+        for var in self.pointers.targets(pointer) {
+            if levels == 1 || self.pointers.targets(var).is_empty() {
+                found.push((var, levels - 1));
+            } else {
+                self.add_destinations(var, levels - 1, found);
+            }
         }
     }
 
@@ -1447,31 +1476,44 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         is_short_decl: bool,
         points_to: PointsTo,
     ) {
-        let (place, levels) = match target {
-            Target::Name(name) => (self.lower_lval(name, is_short_decl), 0),
-            Target::Place { place, levels } => (place, levels),
+        let (place, levels, others) = match target {
+            Target::Name(name) => (self.lower_lval(name, is_short_decl), 0, Vec::new()),
+            Target::Place {
+                place,
+                levels,
+                others,
+            } => (place, levels, others),
         };
         let Some(dst) = place else {
             return;
         };
-        match whole_local(&dst) {
-            Some(symbol) if levels == 0 => self.assign_pointer(symbol, points_to),
-            symbol => {
-                if let Some(pointee) = points_to.known {
-                    // Stored where any code may find it.
-                    self.hand_out(pointee.var, origin);
-                }
-                if let Some(symbol) = symbol {
-                    self.written_through.insert(symbol);
-                    self.assign_targets(symbol, levels, &points_to);
+        if let Some(symbol) = whole_local(&dst)
+            && levels == 0
+        {
+            self.assign_pointer(symbol, points_to);
+        } else {
+            if let Some(pointee) = points_to.known {
+                // Stored where any code may find it.
+                self.hand_out(pointee.var, origin);
+            }
+            if let Some(symbol) = whole_local(&dst) {
+                self.written_through.insert(symbol);
+            }
+            for &(var, levels) in &others {
+                if let VarBase::Local(moved) = var
+                    && levels == 0
+                    && dst.offsets.is_empty()
+                {
+                    self.doubt(moved);
+                    self.pointers.set_possible(moved, points_to.vars());
                 }
             }
         }
         let (base, offsets) = (dst.base, dst.offsets.clone());
         let kind = IlInstrKind::Assign { dst, src };
         let first = self.push_instr(Some(id), origin, true, false, kind);
-        if let VarBase::Local(symbol) = base {
-            self.write_through(symbol, &offsets, levels);
+        for (var, _) in others {
+            self.add_silently(var, base, &offsets);
         }
         self.update_possible(first, &offsets, base);
     }
@@ -1486,22 +1528,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             self.pointers.set_known(pointer, pointee);
         } else {
             self.pointers.set_possible(pointer, points_to.vars());
-        }
-    }
-
-    /// Follows that something that points to `points_to` is assigned to `*pointer`, if `levels` is
-    /// one, to `**pointer` if it is two, and so on.
-    fn assign_targets(&mut self, pointer: SymbolId, levels: usize, points_to: &PointsTo) {
-        for var in self.pointers.targets(VarBase::Local(pointer)) {
-            let VarBase::Local(target) = var else {
-                continue;
-            };
-            if levels > 1 {
-                self.assign_targets(target, levels - 1, points_to);
-            } else {
-                self.doubt(target);
-                self.pointers.set_possible(target, points_to.vars());
-            }
         }
     }
 
