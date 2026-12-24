@@ -47,7 +47,8 @@ pub(crate) struct Binding<'a> {
     pub(crate) params: Vec<Vec<Input>>,
     /// The variables of the caller that the target captures.
     pub(crate) captures: &'a [CapturedVar],
-    /// The keyword arguments that match no parameter.
+    /// The keyword arguments that match no parameter. Positional arguments beyond the last
+    /// parameter are in `params`.
     pub(crate) unmatched: Vec<Input>,
     /// Whether the call creates the `self` the target writes to: it is the call's result.
     pub(crate) constructs: bool,

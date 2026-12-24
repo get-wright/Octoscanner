@@ -115,6 +115,8 @@ fn what_a_go_literal_writes_is_seen_outside() {
         "x := \"\"\nfunc() { x = src() }()\nsink(x) // reached",
         "x := \"\"\nset := func() { x = src() }\nsink(x)\nset()\nsink(x) // reached",
         "x := \"\"\ngo func() { for { x = src() } }()\nsink(x) // reached",
+        "x := \"\"\ngo func() { for { x = clean(src()) } }()\nsink(x)",
+        "x := \"\"\ngo func() { for { y := src(); use(y) } }()\nsink(x)",
         // Taint that goes in through one variable and comes out through another.
         "d := src()\nx := \"\"\nrun(func() { x = d })\nsink(x) // reached",
         "d := clean(src())\nx := \"\"\nrun(func() { x = d })\nsink(x)",
@@ -377,7 +379,8 @@ fn gaps(code: &str, report: &Value) -> Vec<String> {
         let [start, end] = ["start_byte", "end_byte"].map(|at| gap[at].as_u64().unwrap() as usize);
         code[start..end].to_string()
     };
-    diagnostics.iter().map(text).collect()
+    let in_code = |gap: &&Value| gap["code"] != "MISSING_BUILD_METADATA";
+    diagnostics.iter().filter(in_code).map(text).collect()
 }
 
 #[test]
@@ -392,6 +395,10 @@ fn only_what_is_not_followed_is_reported_as_incomplete() {
             "go",
             "package m\nfunc f() {\n\tx := src()\n\tg := func() { x = x + \"a\" }\n\tg()\n}\nfunc h() { sink(1) }\n",
         ),
+        (
+            "cpp",
+            "void f() {\n  auto x = src();\n  auto g = [&] { x = x + 1; };\n  g();\n}\nvoid h() { sink(1); }\n",
+        ),
     ] {
         let report = check(language, code);
         assert_eq!(gaps(code, &report), Vec::<String>::new(), "{code}");
@@ -405,6 +412,10 @@ fn only_what_is_not_followed_is_reported_as_incomplete() {
         (
             "go",
             "package m\nfunc f() {\n\tx := src()\n\tgo func() { unknown(x) }()\n\tsink(1)\n}\n",
+        ),
+        (
+            "cpp",
+            "void f() {\n  auto x = src();\n  run([=] { unknown(x); });\n  sink(1);\n}\n",
         ),
     ] {
         let report = check(language, code);
@@ -444,6 +455,17 @@ fn a_trace_shows_where_the_variable_is_captured() {
             "def f():\n    x = ''\n    def g():\n        nonlocal x\n        x = src()\n    run(g)\n    sink(x)\n",
             &[("source", 5), ("propagation", 5), ("call", 3), ("sink", 7)],
         ),
+        (
+            "cpp",
+            "void f() {\n  auto d = src();\n  run([&] {\n    use(d);\n    sink(d);\n  });\n}\n",
+            &[
+                ("source", 2),
+                ("propagation", 2),
+                ("call", 3),
+                ("parameter", 4),
+                ("sink", 5),
+            ],
+        ),
     ] {
         let report = scan(language, code);
         let trace = report["findings"][0]["trace"].as_array().unwrap();
@@ -457,7 +479,7 @@ fn a_trace_shows_where_the_variable_is_captured() {
             })
             .collect();
         assert_eq!(steps, expected, "{code}{trace:?}");
-        if language == "go" {
+        if language != "python" {
             assert_eq!(trace[3]["message"], "captured variable d");
         }
     }

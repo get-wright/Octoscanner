@@ -313,9 +313,9 @@ pub struct FunctionCfg {
 /// What links a callable to the functions around and inside it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Nesting {
-    /// The variables of the functions around this one that it, or a function inside it, uses.
-    /// They act as further parameters passed by reference ([`ParamRef::Captured`]), and go by the
-    /// same [`SymbolId`] in every function of the file.
+    /// The variables of the functions around this one that it uses, or that an inner function
+    /// uses which it creates or calls. They act as further parameters passed by reference
+    /// ([`ParamRef::Captured`]), and go by the same [`SymbolId`] in every function of the file.
     pub captures: Vec<CapturedVar>,
     /// Those of `captures` that an inner function created elsewhere, which may run at any time,
     /// uses as well. It may see a value that is replaced before this function ends.
