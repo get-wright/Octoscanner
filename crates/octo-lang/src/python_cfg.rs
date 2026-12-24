@@ -223,19 +223,25 @@ pub(crate) fn function_params(ast: &NormalizedAst, function: AstNodeId) -> Optio
     }
 }
 
+/// The name and the default value of a parameter that has one.
+pub(crate) fn param_default(
+    ast: &NormalizedAst,
+    param: AstNodeId,
+) -> Option<(AstNodeId, AstNodeId)> {
+    let &[name, .., last] = ast.child_ids(param) else {
+        return None;
+    };
+    let is_param = ast.node(param).kind == AstNodeKind::Parameter;
+    (is_param && !is_annotation(ast, last)).then_some((name, last))
+}
+
 /// The parameters of a list that have a default value: `(name, value)`.
 pub(crate) fn param_defaults(
     ast: &NormalizedAst,
     params: AstNodeId,
 ) -> impl Iterator<Item = (AstNodeId, AstNodeId)> {
-    ast.child_ids(params).iter().filter_map(|&param| {
-        let &[name, .., last] = ast.child_ids(param) else {
-            return None;
-        };
-        let is_param = ast.node(param).kind == AstNodeKind::Parameter;
-        let has_default = is_param && !is_annotation(ast, last);
-        has_default.then_some((name, last))
-    })
+    let params = ast.child_ids(params).iter();
+    params.filter_map(|&param| param_default(ast, param))
 }
 
 /// Whether calling `function` only creates a generator or coroutine, which runs later.

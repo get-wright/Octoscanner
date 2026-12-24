@@ -10,11 +10,11 @@ use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_
 use crate::python_modules::{PythonModule, PythonModules, PythonRoot, RootKind};
 use crate::python_names::string_list;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlockId, ByteSpan, CallInstr, CallResolution,
-    CallSiteKey, CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId,
-    FuncMeta, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey,
-    JumpKind, LanguageId, NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval,
-    RvalKind, ScopeId, SymbolId, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallInstr, CallResolution, CallSiteKey,
+    CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta,
+    FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId,
+    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SymbolId,
+    VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -855,7 +855,7 @@ fn extract_param_type_hints(ast: &NormalizedAst, params_node: AstNodeId) -> Vec<
     out
 }
 
-fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
+pub(crate) fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
     match ast.node(id).kind {
         AstNodeKind::Identifier => Some(ast.node_text(id).to_string()),
         AstNodeKind::Attribute => {
@@ -878,8 +878,6 @@ struct CalleeNames<'a> {
     symbols: &'a FileSymbols,
     /// The names that are default values of parameters (`def f(x, now=time.time)`).
     defaults: FxHashMap<SymbolId, String>,
-    /// The parameters that surely have another value than their default when a block starts.
-    replaced: FxHashMap<(CallableId, BasicBlockId), FxHashSet<SymbolId>>,
 }
 
 impl<'a> CalleeNames<'a> {
@@ -888,43 +886,21 @@ impl<'a> CalleeNames<'a> {
             ast,
             symbols: &cfgs.symbols,
             defaults: FxHashMap::default(),
-            replaced: FxHashMap::default(),
         };
         let mut functions: Vec<&FunctionCfg> = cfgs.cfgs.iter().collect();
         // A function comes before the ones inside it.
         functions.sort_by_key(|cfg| cfg.callable);
-        // The parameters that are replaced when an inner function is created.
-        let mut created: FxHashMap<AstNodeId, FxHashSet<SymbolId>> = FxHashMap::default();
         for cfg in functions {
-            let before = cfg
-                .origin_ast
-                .and_then(|function| created.remove(&function));
-            let before = before.unwrap_or_default();
-            names.add_defaults(cfg, &before);
-            names.add_replaced(cfg, &before);
-            for block in &cfg.blocks {
-                let mut replaced = names.replaced_at(cfg, block.id);
-                for instr in &block.instrs {
-                    if let IlInstrKind::Call(call) = &instr.kind
-                        && let CallTarget::Inner { func, .. } = call.callee
-                    {
-                        let known = created.entry(func).or_insert_with(|| replaced.clone());
-                        known.retain(|param| replaced.contains(param));
-                    }
-                    names.replace(&mut replaced, instr);
-                }
-            }
+            names.add_defaults(cfg);
         }
         names
     }
 
-    /// `replaced` are the parameters that have another value when the function is defined.
-    fn add_defaults(&mut self, cfg: &FunctionCfg, replaced: &FxHashSet<SymbolId>) {
-        let params = (cfg.origin_ast).and_then(|function| function_params(self.ast, function));
-        for (param, value) in params
-            .into_iter()
-            .flat_map(|list| param_defaults(self.ast, list))
-        {
+    fn add_defaults(&mut self, cfg: &FunctionCfg) {
+        let Some(params) = (cfg.origin_ast).and_then(|id| function_params(self.ast, id)) else {
+            return;
+        };
+        for (param, value) in param_defaults(self.ast, params) {
             let (Some(symbol), Some(text)) = (
                 self.symbols.symbol_for_node(param),
                 dotted_expr_name(self.ast, value),
@@ -932,7 +908,7 @@ impl<'a> CalleeNames<'a> {
                 continue;
             };
             // In `def g(call=call)`, that of the parameter of the function around it.
-            let value = self.name(&text, Some(value), replaced);
+            let value = self.name(&text, Some(value));
             let is_outer = value.start == NameStart::Outer;
             if let Some(default) = is_outer.then_some(value.text).or(value.default) {
                 self.defaults.insert(symbol, default);
@@ -940,73 +916,18 @@ impl<'a> CalleeNames<'a> {
         }
     }
 
-    fn may_be_default(&self, call: &CallInstr, replaced: &FxHashSet<SymbolId>) -> bool {
-        let CallTarget::Direct {
-            name, origin_ast, ..
-        } = &call.callee
-        else {
-            return false;
-        };
-        let name = self.name(name, *origin_ast, replaced);
-        name.default.is_some()
-    }
-
-    /// Finds what `cfg` replaces on every way to a block, or was replaced `before`.
-    fn add_replaced(&mut self, cfg: &FunctionCfg, before: &FxHashSet<SymbolId>) {
-        let mut writes: BTreeMap<SymbolId, FxHashSet<BasicBlockId>> = BTreeMap::new();
-        for block in &cfg.blocks {
-            for variable in block.instrs.iter().filter_map(replaced_variable) {
-                if self.defaults.contains_key(&variable) {
-                    writes.entry(variable).or_default().insert(block.id);
-                }
-            }
-        }
-        if !before.is_empty() {
-            let blocks = cfg.blocks.iter().map(|block| (cfg.callable, block.id));
-            (self.replaced).extend(blocks.map(|block| (block, before.clone())));
-        }
-        if writes.is_empty() {
-            return;
-        }
-        let mut next: FxHashMap<BasicBlockId, Vec<BasicBlockId>> = FxHashMap::default();
-        for &(from, to, _) in &cfg.edges {
-            next.entry(from).or_default().push(to);
-        }
-        for (param, writes) in writes {
-            // The blocks at whose start it may still have its default.
-            let mut reached = FxHashSet::from_iter([cfg.entry]);
-            let mut pending = vec![cfg.entry];
-            while let Some(block) = pending.pop() {
-                if !writes.contains(&block) {
-                    let after = next.get(&block).into_iter().flatten();
-                    pending.extend(after.filter(|&&to| reached.insert(to)));
-                }
-            }
-            for block in cfg
-                .blocks
-                .iter()
-                .filter(|block| !reached.contains(&block.id))
-            {
-                let replaced = self.replaced.entry((cfg.callable, block.id));
-                replaced.or_default().insert(param);
-            }
+    fn may_be_default(&self, call: &CallInstr) -> bool {
+        match &call.callee {
+            CallTarget::Direct {
+                name, origin_ast, ..
+            } => self.name(name, *origin_ast).default.is_some(),
+            _ => false,
         }
     }
 
-    fn replaced_at(&self, cfg: &FunctionCfg, block: BasicBlockId) -> FxHashSet<SymbolId> {
-        let replaced = self.replaced.get(&(cfg.callable, block));
-        replaced.cloned().unwrap_or_default()
-    }
-
-    /// Adds what `instr` replaces.
-    fn replace(&self, replaced: &mut FxHashSet<SymbolId>, instr: &IlInstr) {
-        let variable = replaced_variable(instr);
-        replaced.extend(variable.filter(|variable| self.defaults.contains_key(variable)));
-    }
-
-    /// What a dotted name starts with, and its symbol. Not every name of the module has one.
-    /// Whether a variable may be an import is decided by the table that rules use too.
-    fn start(&self, name: AstNodeId) -> (NameStart, Option<SymbolId>) {
+    /// What a dotted name starts with, and its default value if it is a parameter. Whether it may be
+    /// an import, or may still have its default, is decided by the table that rules use too.
+    fn start(&self, name: AstNodeId) -> (NameStart, Option<&String>) {
         let mut first = name;
         while let (AstNodeKind::Attribute, &[object, ..]) =
             (self.ast.node(first).kind, self.ast.child_ids(first))
@@ -1026,40 +947,23 @@ impl<'a> CalleeNames<'a> {
             let is_in_class = callable.is_some() && callable == around;
             !info.is_global && !is_in_class
         };
-        if !symbol.is_some_and(hides) || self.ast.names.has(first) {
-            (NameStart::Outer, symbol)
+        let start = if !symbol.is_some_and(hides) || self.ast.names.has(first) {
+            NameStart::Outer
         } else {
-            (NameStart::Local, symbol)
-        }
+            NameStart::Local
+        };
+        let param = symbol.filter(|_| self.ast.names.may_be_default(first));
+        (start, param.and_then(|param| self.defaults.get(&param)))
     }
 
-    /// `replaced` are the parameters that surely have another value than their default here.
-    fn name(
-        &self,
-        text: &str,
-        callee: Option<AstNodeId>,
-        replaced: &FxHashSet<SymbolId>,
-    ) -> CalleeName {
-        let (start, symbol) = callee.map_or((NameStart::Value, None), |callee| self.start(callee));
-        let param = symbol.filter(|symbol| !replaced.contains(symbol));
-        let default = param.and_then(|param| self.defaults.get(&param));
+    fn name(&self, text: &str, callee: Option<AstNodeId>) -> CalleeName {
+        let (start, default) = callee.map_or((NameStart::Value, None), |callee| self.start(callee));
         let rest = text.find('.').map_or("", |dot| &text[dot..]);
         CalleeName {
             text: text.to_string(),
             start,
             default: default.map(|default| format!("{default}{rest}")),
         }
-    }
-}
-
-/// The variable that `instr` gives another value. What gives a parameter its default stands for no
-/// name in the code.
-fn replaced_variable(instr: &IlInstr) -> Option<SymbolId> {
-    let dst = instr.dst()?;
-    let is_written = !instr.is_synthetic || dst.origin_ast.is_some();
-    match dst.base {
-        VarBase::Local(symbol) if dst.offsets.is_empty() && is_written => Some(symbol),
-        _ => None,
     }
 }
 
@@ -1089,13 +993,11 @@ fn extract_cfg_facts(
     }
 
     for bb in &cfg.blocks {
-        let mut replaced = names.replaced_at(cfg, bb.id);
         for instr in &bb.instrs {
             match &instr.kind {
                 // An inner function, unless a parameter may still have its default value.
                 IlInstrKind::Call(call)
-                    if cfg.nesting.runs.contains_key(&instr.id)
-                        && !names.may_be_default(call, &replaced) => {}
+                    if cfg.nesting.runs.contains_key(&instr.id) && !names.may_be_default(call) => {}
                 IlInstrKind::Call(call) => {
                     let dst = &call.dst;
                     let callee = &call.callee;
@@ -1122,7 +1024,7 @@ fn extract_cfg_facts(
                                     (None, false, None, None, None)
                                 };
                             (
-                                Some(names.name(name, *origin_ast, &replaced)),
+                                Some(names.name(name, *origin_ast)),
                                 false,
                                 rv_dotted,
                                 mname,
@@ -1220,7 +1122,6 @@ fn extract_cfg_facts(
                 }
                 IlInstrKind::Opaque { .. } => {}
             }
-            names.replace(&mut replaced, instr);
         }
     }
 

@@ -5,10 +5,13 @@
 //! while an import in one branch leaves a name that may be either. A function body runs later:
 //! it sees the module as it is in the end, and every value the functions around it ever give a
 //! name.
+//!
+//! The same walk finds where a parameter may still have the default value it is defined with.
 
 use crate::ParseLimits;
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
-use crate::python_index::{PyImport, import_statement};
+use crate::python_cfg::{param_default, param_defaults};
+use crate::python_index::{PyImport, dotted_expr_name, import_statement};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
     ImportedNamesBuilder, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
@@ -54,8 +57,10 @@ type Values = u64;
 const OTHER: Values = 1;
 /// On some way here, what binds the name comes after every `*`, which would replace it.
 const LAST: Values = 1 << 63;
+/// A parameter that has its default value.
+const DEFAULT: Values = 1 << 62;
 /// Import number `n` of a name is bit `n + 1`.
-const MAX_IMPORTS: usize = 62;
+const MAX_IMPORTS: usize = 61;
 
 struct Tracked {
     name: Box<str>,
@@ -67,7 +72,8 @@ struct Tracked {
 #[derive(Clone)]
 enum Binding<'a> {
     Other(&'a str),
-    /// The parameter of `def f(name=name)`, and what the name may be where that is written.
+    /// A parameter with a default value that is a name. Of `def f(name=name)`, what the name may be
+    /// where that is written.
     Default(&'a str, Values),
     Import(Rc<str>, Import),
     Star(Arc<str>, AstNodeId),
@@ -189,7 +195,7 @@ pub(crate) fn resolve(
     resolver.track();
     let mut exports = PythonExports::default();
     let body = ast.child_ids(ast.root);
-    if !resolver.statements.is_empty() {
+    if !resolver.tracked.is_empty() {
         resolver.enter(ScopeKind::Module, body, &[]);
         resolver.walk_all(body);
         resolver.export(&mut exports);
@@ -259,7 +265,8 @@ fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding
 }
 
 impl<'a> Resolver<'a> {
-    /// Finds the names worth following: those an import binds, or every name if one is a `*`.
+    /// Finds the names worth following: those an import binds, or every name if one is a `*`, and
+    /// parameters with a default value that is a name.
     fn track(&mut self) {
         let ast = self.ast;
         let mut star = false;
@@ -276,6 +283,13 @@ impl<'a> Resolver<'a> {
                     }
                     if !bindings.is_empty() {
                         self.statements.insert(id, bindings.into());
+                    }
+                }
+                AstNodeKind::Parameters | AstNodeKind::Lambda => {
+                    for (name, value) in param_defaults(ast, AstNodeId(at as u32)) {
+                        if dotted_expr_name(ast, value).is_some() {
+                            self.track_name(ast.node_text(name));
+                        }
                     }
                 }
                 AstNodeKind::ControlJump => {
@@ -548,7 +562,14 @@ impl<'a> Resolver<'a> {
                 let globals = elsewhere.iter().filter_map(|&name| self.index.get(name));
                 scope.globals = globals.copied().collect();
                 for &id in body {
-                    elsewhere.extend(self.declared(id, JumpKind::Nonlocal));
+                    for name in self.declared(id, JumpKind::Nonlocal) {
+                        if let Some(&at) = self.index.get(name)
+                            && self.may_be_default(at)
+                        {
+                            scope.now.set(at, OTHER | DEFAULT);
+                        }
+                        elsewhere.insert(name);
+                    }
                 }
             }
             let jump = match kind {
@@ -608,6 +629,21 @@ impl<'a> Resolver<'a> {
             current &= scope.kind != ScopeKind::Function;
         }
         0
+    }
+
+    /// Whether `at` is a parameter that may still have its default value. Nothing gives it back, so
+    /// an inner function cannot find it where it was replaced before the function was created.
+    fn may_be_default(&self, at: usize) -> bool {
+        for (depth, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.kind == ScopeKind::Class && depth + 1 != self.scopes.len() {
+                continue;
+            }
+            let is_here = scope.now.get(at) != 0 || scope.ever.get(at) != 0;
+            if is_here || scope.globals.contains(&at) {
+                return scope.now.get(at) & DEFAULT != 0;
+            }
+        }
+        false
     }
 
     /// Binds names in order. `replace` is false if it may not come to that.
@@ -674,11 +710,12 @@ impl<'a> Resolver<'a> {
                 }
             }
             AstNodeKind::Assign | AstNodeKind::NamedExpr => {
-                self.walk_all(children.get(1..).unwrap_or_default());
-                if let Some(&target) = children.first()
-                    && !(node.kind == AstNodeKind::Assign && self.is_annotation(id))
-                {
-                    self.assign(target);
+                let [target, values @ ..] = children else {
+                    return;
+                };
+                self.walk_all(values);
+                if !(node.kind == AstNodeKind::Assign && self.is_annotation(id)) {
+                    self.assign(*target);
                 }
             }
             AstNodeKind::AugAssign => {
@@ -788,12 +825,15 @@ impl<'a> Resolver<'a> {
                 self.targets(Some(name), &mut names);
                 self.walk_all(rest);
                 let text = ast.node_text(name);
-                if rest
-                    .last()
-                    .is_some_and(|&value| ast.node_text(value) == text)
+                if let Some((_, value)) = param_default(ast, parameter)
+                    && dotted_expr_name(ast, value).is_some()
                 {
-                    let values = self.index.get(text).map_or(0, |&at| self.lookup(at));
-                    names.push(Binding::Default(text, values));
+                    let outside = self
+                        .index
+                        .get(text)
+                        .filter(|_| ast.node_text(value) == text);
+                    let values = outside.map_or(0, |&at| self.lookup(at));
+                    names.push(Binding::Default(text, DEFAULT | values));
                 }
             }
         }
@@ -1038,8 +1078,11 @@ impl<'a> Resolver<'a> {
         let Some(&at) = self.index.get(ast.node_text(id)) else {
             return;
         };
+        if self.may_be_default(at) {
+            self.names.insert_default(id);
+        }
         let values = self.lookup(at);
-        if values & !(OTHER | LAST) == 0 {
+        if values & !(OTHER | LAST | DEFAULT) == 0 {
             return;
         }
         let meaning = &self.meaning(at, values);
