@@ -1480,3 +1480,24 @@ fn a_macro_that_quotes_an_argument_over_two_lines_leaves_valid_code() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Inside `#ifndef MODE`, a header that is not found may still define `MODE`.
+#[test]
+fn a_missing_header_may_define_what_the_condition_says_is_undefined() {
+    let dir = make_temp_dir("missing_header_defines");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let app = |include: &str| {
+        format!(
+            "#ifndef MODE\n{include}\n#ifdef MODE\nvoid run(char *p) {{ system(p); }}\n#else\nvoid run(char *p) {{ (void)p; }}\n#endif\n#endif\nint main(void) {{ run(getenv(\"A\")); return 0; }}\n"
+        )
+    };
+    let rules = write_cmdi_rule(&dir);
+    for (include, findings) in [("#include \"config.h\"", 1), ("", 0)] {
+        fs::write(proj.join("app.c"), app(include)).unwrap();
+        let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        let found = json["findings"].as_array().unwrap();
+        assert_eq!(found.len(), findings, "{include}: {found:?} {stderr}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1102,3 +1102,54 @@ int main() {
     assert!(codes.contains(&"MISSING_HEADER"), "{codes:?}");
     assert!(!codes.contains(&"SYNTAX_PARSE_ERROR"), "{codes:?}");
 }
+
+/// Names before `{` that look like a macro and a class, but are not.
+#[test]
+fn only_macros_before_a_class_name_are_left_out() {
+    let proj = TempProject::new("class-lookalikes");
+    proj.write(
+        "app.cpp",
+        r#"// The settings of this class
+Config options{};
+struct Entry { std::string text; };
+struct API Holder { const char *end = "}"; std::string text; void set(std::string x) { text = x; } void run() { system(text); } };
+class OLD(1) API(2) Runner : public Base<int(int)> {
+public:
+#ifdef WITH_COUNT
+    int count;
+#endif
+    std::string text;
+    void set(std::string x) { text = x; }
+    void run() { system(text); }
+};
+struct Entry make(std::string x) { struct Entry e{}; e.text = x; return e; }
+int main() {
+    Holder h;
+    h.set(getenv("A"));
+    h.run();
+    Runner r;
+    r.set(getenv("B"));
+    r.run();
+    struct Entry e = make(getenv("C"));
+    system(e.text);
+    struct Entry clean = make("ls");
+    system(clean.text);
+}
+"#,
+    );
+    let rules = write_cmd_taint_rule(&proj);
+    let (_, json, stderr) = scan_json(proj.path(), &rules, &[]);
+    let lines: Vec<u64> = finding_files_and_lines(&json)
+        .iter()
+        .map(|(_, _, line)| *line)
+        .collect();
+    assert_eq!(lines, [4, 12, 23], "stderr: {stderr}");
+    let search = proj.path().join("search.yaml");
+    fs::write(
+        &search,
+        "rules: [{id: config, languages: [cpp], message: m, severity: ERROR, pattern: 'Config $X{};'}]",
+    )
+    .unwrap();
+    let (_, json, stderr) = scan_json(proj.path(), &search, &[]);
+    assert_eq!(finding_files_and_lines(&json).len(), 1, "stderr: {stderr}");
+}

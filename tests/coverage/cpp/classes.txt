@@ -893,6 +893,48 @@ int main() {
     sink(c);
 }
 
+=== macro-renames-class-in-one-branch
+#ifdef FOO
+#define Event WideEvent
+#define Show ShowA
+#endif
+struct Event {
+    std::string v, w;
+    Event() : w("w") {}
+    void Show(std::string x) const { sink(x); //~ report
+        sink(w); }
+    void run() { sink(v); } //~ report
+};
+int main() {
+    Event e, *p = &e;
+    e.v = src(0);
+    e.run();
+    p->Show(src(0));
+}
+
+=== macro-type-in-heads
+#ifdef FOO
+#define T text
+#else
+#define T words
+#endif
+typedef std::string text, words;
+int main() {
+    std::string s = src(0), k = "k";
+    auto show = [](T &x, T &y) { sink(x); //~ report
+        sink(y); };
+    show(s, k);
+    using W = T;
+    W w = s;
+    sink(w); //~ report
+    sink(static_cast<T &>(s)); //~ report
+    try {
+        throw k;
+    } catch (T &e) {
+        sink(e);
+    }
+}
+
 === constructor-list-per-branch
 class S { std::string a_, b_; public: S(std::string x); void run(); };
 S::S(std::string x) : a_("k"),

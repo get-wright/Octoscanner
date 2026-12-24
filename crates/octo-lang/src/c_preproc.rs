@@ -3,18 +3,25 @@
 //!
 //! Expands local `#include "..."` (and configured `-I` include directories),
 //! `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, and simple object-like & function-like
-//! `#define` macros under explicit depth, token, and byte budgets without invoking any compiler.
+//! `#define` macros under explicit depth, copy, token, and byte budgets without invoking any compiler.
 
+use crate::c_context::{
+    BraceKind, Statement, is_statement_head, take_alternatives, what_opens, write_alternatives,
+};
 use crate::header_lookup::{IncludeFacts, UnresolvedInclude};
 use octo_core::{
     ByteSpan, ExpansionId, FileId, IncompleteCode, IncompleteSiteKey, OriginSpan, SpanMap,
     SpanMapEntry,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// How many alternatives there can be of one piece of code, all macros around it taken together.
+const MAX_COPIES: usize = 64;
 
 /// Explicit resource bounds and configuration for the bounded C preprocessor.
 #[derive(Clone, Debug)]
@@ -81,14 +88,15 @@ pub(crate) struct PreprocOutput {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum TokKind {
+pub(crate) enum TokKind {
     Ident,
     Number,
     StringLit,
     CharLit,
     Punct,
     Newline,
-    /// Sentinel produced inside `#if` / `#elif` for `defined(UNKNOWN_MACRO)`.
+    /// Sentinel produced inside `#if` / `#elif` for `defined(UNKNOWN_MACRO)` and for a macro that may
+    /// have several values.
     UnknownSym,
     /// An identifier in its plain meaning, although it may be a macro.
     PlainIdent,
@@ -130,69 +138,23 @@ impl IfVal {
     }
 }
 
-/// What stands between a `{` and its `}`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum BraceKind {
-    Code,
-    /// Members, or the declarations of a namespace.
-    Declarations,
-    Values,
-}
-
 /// An open `{`, and what was open before it.
 struct Brace {
     kind: BraceKind,
     parens_before: usize,
     statement_before: usize,
+    value_before: Option<usize>,
     /// Where it is in [`Preprocessor::written`].
     at: usize,
 }
 
-/// A token without its place in the source.
-#[derive(Copy, Clone)]
-struct Piece<'t> {
-    kind: TokKind,
-    text: &'t str,
-}
-
-impl Piece<'_> {
-    fn is_identifier(self) -> bool {
-        matches!(self.kind, TokKind::Ident | TokKind::PlainIdent)
-    }
-
-    fn is_operand(self) -> bool {
-        self.is_identifier()
-            || matches!(
-                self.kind,
-                TokKind::Number | TokKind::StringLit | TokKind::CharLit
-            )
-    }
-
-    /// Whether a value can end with it.
-    fn ends_value(self) -> bool {
-        match self.kind {
-            TokKind::Punct => matches!(self.text, ")" | "]" | "}" | "++" | "--"),
-            _ => !is_prefix_word(self.text),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
-struct PpToken {
-    kind: TokKind,
-    text: String,
-    origin: OriginSpan,
+pub(crate) struct PpToken {
+    pub(crate) kind: TokKind,
+    pub(crate) text: String,
+    pub(crate) origin: OriginSpan,
     /// Whether whitespace (or comment) preceded this token on the same line.
-    leading_space: bool,
-}
-
-impl PpToken {
-    fn piece(&self) -> Piece<'_> {
-        Piece {
-            kind: self.kind,
-            text: &self.text,
-        }
-    }
+    pub(crate) leading_space: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -224,16 +186,19 @@ fn meanings<'m>(macros: &'m MacroTable, name: &str) -> &'m [Meaning] {
 
 fn is_defined(macros: &MacroTable, name: &str) -> CondVal {
     let may_be = meanings(macros, name);
-    let undefined = may_be.iter().filter(|m| matches!(m, Meaning::Undefined));
-    match undefined.count() {
-        0 => CondVal::True,
-        n if n == may_be.len() => CondVal::False,
-        _ => CondVal::Unknown,
+    let is_undefined = |m: &Meaning| matches!(m, Meaning::Undefined);
+    if may_be.iter().all(is_undefined) {
+        CondVal::False
+    } else if may_be.iter().any(is_undefined) {
+        CondVal::Unknown
+    } else {
+        CondVal::True
     }
 }
 
-/// Keeps only what `name` may be where it is known to be `defined`, or not to be.
-fn narrow(macros: &mut MacroTable, (name, defined): (&str, bool)) {
+/// Keeps only what `name` may be where it is known to be `defined`, or not to be. Until now both were
+/// possible.
+fn narrow(macros: &mut MacroTable, name: &str, defined: bool) {
     let left = meanings(macros, name)
         .iter()
         .filter(|m| matches!(m, Meaning::Undefined) != defined)
@@ -242,14 +207,24 @@ fn narrow(macros: &mut MacroTable, (name, defined): (&str, bool)) {
     macros.insert(name.to_string(), left);
 }
 
-/// The macro that alone decides a condition, and whether it has to be defined.
-fn tested_macro<'t>(directive: &str, args: &'t [PpToken]) -> Option<(&'t str, bool)> {
+/// A condition that holds if `name` is a macro, or if it is none.
+#[derive(Copy, Clone)]
+struct MacroTest<'t> {
+    name: &'t str,
+    defined: bool,
+}
+
+/// The macro that alone decides the condition of a directive, if there is one.
+fn tested_macro<'t>(directive: &str, args: &'t [PpToken]) -> Option<MacroTest<'t>> {
     let (name, defined) = match (directive, args) {
         ("ifdef", [name, ..]) => (name, true),
         ("ifndef", [name, ..]) => (name, false),
         ("if" | "elif", [not, rest @ ..]) if not.text == "!" => {
-            let (name, defined) = tested_macro(directive, rest)?;
-            return Some((name, !defined));
+            let test = tested_macro(directive, rest)?;
+            return Some(MacroTest {
+                defined: !test.defined,
+                ..test
+            });
         }
         ("if" | "elif", [def, name]) if def.text == "defined" => (name, true),
         ("if" | "elif", [def, open, name, _]) if def.text == "defined" && open.text == "(" => {
@@ -257,7 +232,10 @@ fn tested_macro<'t>(directive: &str, args: &'t [PpToken]) -> Option<(&'t str, bo
         }
         _ => return None,
     };
-    (name.kind == TokKind::Ident).then_some((name.text.as_str(), defined))
+    (name.kind == TokKind::Ident).then_some(MacroTest {
+        name: &name.text,
+        defined,
+    })
 }
 
 #[derive(Default)]
@@ -357,10 +335,12 @@ pub(crate) fn preprocess_c(
         open_parens: 0,
         written: Vec::new(),
         statement_start: 0,
+        value_parens: None,
         copies: 1,
         at_line_start: true,
         emitted_tokens: 0,
         budget_exceeded: false,
+        assumed_undefined: Vec::new(),
         incomplete: Vec::new(),
         reported_sites: FxHashSet::default(),
     };
@@ -453,12 +433,16 @@ struct Preprocessor<'c> {
     written: Vec<(TokKind, ByteSpan)>,
     /// Where the current statement or declaration begins in `written`.
     statement_start: usize,
+    /// How many parentheses were open where the current declaration came to a value.
+    value_parens: Option<usize>,
     /// How often what is being expanded will be in the output, because each alternative of the macros
     /// around it has its own copy.
     copies: usize,
     at_line_start: bool,
     emitted_tokens: usize,
     budget_exceeded: bool,
+    /// Names that a condition says are no macros. A file that is not found may define them.
+    assumed_undefined: Vec<String>,
     incomplete: Vec<IncompleteSiteKey>,
     reported_sites: FxHashSet<IncompleteSiteKey>,
 }
@@ -551,16 +535,17 @@ impl<'c> Preprocessor<'c> {
     /// Follows the braces, the parentheses and where a statement begins.
     fn track_statement(&mut self, tok: &PpToken, span: ByteSpan) {
         let at = self.written.len();
-        self.written.push((tok.kind, span));
         let mut ends = false;
         match tok.text.as_str() {
             "(" => self.open_parens += 1,
             ")" => self.open_parens = self.open_parens.saturating_sub(1),
+            "=" => self.value_parens = self.value_parens.or(Some(self.open_parens)),
             "{" => {
                 self.brace_stack.push(Brace {
-                    kind: self.brace_kind(),
+                    kind: what_opens(self.statement()),
                     parens_before: std::mem::take(&mut self.open_parens),
                     statement_before: self.statement_start,
+                    value_before: self.value_parens.take(),
                     at,
                 });
                 self.statement_start = at + 1;
@@ -570,51 +555,47 @@ impl<'c> Preprocessor<'c> {
                 if let Some(brace) = self.brace_stack.pop() {
                     self.open_parens = brace.parens_before;
                     self.statement_start = brace.statement_before;
+                    self.value_parens = brace.value_before;
                     self.written.truncate(brace.at + 1);
-                    self.written.push((tok.kind, span));
                     ends = brace.kind != BraceKind::Values && brace.parens_before == 0;
                 }
             }
             ";" => ends = self.open_parens == 0,
             "," => ends = self.open_parens == 0 && self.scope() == Some(BraceKind::Values),
-            // A label: `case 1:`, `default:`, `out:`, `public:`.
+            // The list of a constructor, or a label: `case 1:`, `default:`, `out:`, `public:`.
             ":" if self.open_parens == 0 => {
+                if self.last_sig_text == ")" {
+                    self.value_parens = Some(0);
+                }
                 let statement = self.statement();
-                ends = statement.len() == 2 || statement[0].text == "case";
+                ends = statement.tokens.len() == 1
+                    || statement.iter().next().is_some_and(|t| t.text == "case");
             }
             _ => {}
         }
+        self.written.push((tok.kind, span));
+        // The value of a parameter ends with it.
+        if self.value_parens.is_some_and(|parens| {
+            self.open_parens < parens || parens > 0 && tok.text == "," && self.open_parens == parens
+        }) {
+            self.value_parens = None;
+        }
         if ends {
-            self.written.truncate(self.statement_start);
+            self.end_statement();
         }
     }
 
-    /// The current statement or declaration so far.
-    fn statement(&self) -> Vec<Piece<'_>> {
-        let text = |span: ByteSpan| &self.out_buf[span.start as usize..span.end as usize];
-        self.written[self.statement_start..]
-            .iter()
-            .map(|&(kind, span)| Piece {
-                kind,
-                text: text(span),
-            })
-            .collect()
+    fn end_statement(&mut self) {
+        self.written.truncate(self.statement_start);
+        self.value_parens = None;
     }
 
-    /// What the `{` opens that was just written.
-    fn brace_kind(&self) -> BraceKind {
-        let statement = self.statement();
-        let head = &statement[..statement.len() - 1];
-        let in_values = self.scope() == Some(BraceKind::Values);
-        match head.last() {
-            Some(last) if matches!(last.text, "=" | "," | "[" | "(") => BraceKind::Values,
-            None if in_values => BraceKind::Values,
-            // `extern "C" {`
-            Some(last) if last.kind == TokKind::StringLit => BraceKind::Declarations,
-            _ => match head.iter().rposition(|t| is_scope_key(t.text)) {
-                Some(key) if !has_parameters(&head[key + 1..]) => BraceKind::Declarations,
-                _ => BraceKind::Code,
-            },
+    fn statement(&self) -> Statement<'_> {
+        Statement {
+            text: &self.out_buf,
+            tokens: &self.written[self.statement_start..],
+            scope: self.scope(),
+            in_value: self.value_parens.is_some(),
         }
     }
 
@@ -668,21 +649,16 @@ impl<'c> Preprocessor<'c> {
                         let tested = tested_macro(dir_name, args);
                         let cond = if !active {
                             CondVal::False
-                        } else if let Some((name, false)) = tested
+                        } else if let Some(test) = tested
+                            && !test.defined
                             && self.brace_stack.is_empty()
-                            && !self.macros.contains_key(name)
-                            && is_include_guard(&lines, line_idx, name)
+                            && !self.macros.contains_key(test.name)
+                            && is_include_guard(&lines, line_idx, test.name)
                         {
                             // Take the body of a guarded header without reporting an unknown branch.
                             CondVal::True
-                        } else if let Some((name, wanted)) = tested {
-                            match is_defined(&self.macros, name) {
-                                CondVal::Unknown => CondVal::Unknown,
-                                known if (known == CondVal::True) == wanted => CondVal::True,
-                                _ => CondVal::False,
-                            }
                         } else {
-                            self.eval_if_expr(args, dir_origin)
+                            self.eval_condition(tested, args, dir_origin)
                         };
                         let frame = self
                             .open_cond_frame(active, cond, tested, &lines, line_idx, dir_origin);
@@ -697,7 +673,8 @@ impl<'c> Preprocessor<'c> {
                                 frame.branch_active = false;
                             } else {
                                 self.leave_branch(&mut frame);
-                                let cond = self.eval_if_expr(args, dir_origin);
+                                let tested = tested_macro(dir_name, args);
+                                let cond = self.eval_condition(tested, args, dir_origin);
                                 match cond {
                                     CondVal::False => {
                                         frame.branch_active = false;
@@ -742,7 +719,6 @@ impl<'c> Preprocessor<'c> {
                                                     );
                                                 }
                                             }
-                                            let tested = tested_macro(dir_name, args);
                                             self.enter_branch(&mut frame, tested);
                                             frame.emitted_branches += 1;
                                             frame.branch_active = true;
@@ -859,19 +835,19 @@ impl<'c> Preprocessor<'c> {
             line_idx = next_idx;
 
             let mut hideset = FxHashSet::default();
-            let mut expanded = self.expand_tokens(&stream, 0, &mut hideset);
+            let expanded = self.expand_tokens(&stream, 0, &mut hideset);
             let next_line = lines.get(line_idx).filter(|line| !is_directive_line(line));
             let next_line = next_line.map_or(&[][..], |line| line);
-            expanded.reverse();
-            while let Some(tok) = expanded.pop() {
+            let mut expanded = VecDeque::from(expanded);
+            while let Some(tok) = expanded.pop_front() {
                 if self.budget_exceeded {
                     break;
                 }
                 if tok.kind == TokKind::AltOpen {
-                    self.resolve_alternatives(&tok, &mut expanded, next_line);
+                    write_alternatives(&tok, &mut expanded, next_line, self.statement());
                     continue;
                 }
-                let shared_else = self.is_shared_else(&mut cond_stack, &tok, expanded.last());
+                let shared_else = self.is_shared_else(&mut cond_stack, &tok, expanded.front());
                 self.emit_token(&tok);
                 if shared_else {
                     self.emit_synthetic_raw(" if (1) ", tok.origin);
@@ -910,6 +886,11 @@ impl<'c> Preprocessor<'c> {
     }
 
     fn note_unresolved(&mut self, path: String) {
+        for name in std::mem::take(&mut self.assumed_undefined) {
+            if is_defined(&self.macros, &name) == CondVal::False {
+                self.macros.remove(&name);
+            }
+        }
         let conditional = self.unknown_conditions > 0;
         self.include_facts
             .unresolved
@@ -1007,7 +988,7 @@ impl<'c> Preprocessor<'c> {
         }
         self.out_buf.push_str(text);
         self.at_line_start = text.ends_with('\n');
-        self.written.truncate(self.statement_start);
+        self.end_statement();
         self.last_tok_kind = Some(TokKind::Newline);
         self.last_tok_text.clear();
     }
@@ -1049,7 +1030,7 @@ impl<'c> Preprocessor<'c> {
         &mut self,
         parent_active: bool,
         cond: CondVal,
-        tested: Option<(&str, bool)>,
+        tested: Option<MacroTest<'_>>,
         lines: &[Vec<PpToken>],
         line_idx: usize,
         dir_origin: OriginSpan,
@@ -1095,11 +1076,12 @@ impl<'c> Preprocessor<'c> {
 
     /// Starts a branch that is taken if its condition, about which `tested` may tell something, holds.
     /// Every later branch is taken if it does not.
-    fn enter_branch(&mut self, frame: &mut CondFrame, tested: Option<(&str, bool)>) {
+    fn enter_branch(&mut self, frame: &mut CondFrame, tested: Option<MacroTest<'_>>) {
         let saved = frame.saved_state.get_or_insert_with(|| self.macros.clone());
-        if let Some((name, defined)) = tested {
-            narrow(saved, (name, !defined));
-            narrow(&mut self.macros, (name, defined));
+        if let Some(MacroTest { name, defined }) = tested {
+            narrow(saved, name, !defined);
+            narrow(&mut self.macros, name, defined);
+            self.assumed_undefined.push(name.to_string());
         }
     }
 
@@ -1236,6 +1218,7 @@ impl<'c> Preprocessor<'c> {
         self.brace_stack.clear();
         self.open_parens = 0;
         self.written.clear();
+        self.value_parens = None;
         self.statement_start = 0;
         self.at_line_start = true;
     }
@@ -1353,13 +1336,9 @@ impl<'c> Preprocessor<'c> {
 
         let mut expanded: Vec<(Vec<PpToken>, usize)> = Vec::new();
         for def in defs {
-            let mut plain = tokens[i].clone();
-            if def.is_none() {
-                plain.kind = TokKind::PlainIdent;
-            }
             let expansion =
                 def.and_then(|def| self.expand_single_macro(def, tokens, i, depth, hideset));
-            expanded.push(expansion.unwrap_or_else(|| (vec![plain], i + 1)));
+            expanded.push(expansion.unwrap_or_else(|| (vec![tokens[i].clone()], i + 1)));
         }
         // Each alternative has the arguments that follow, as only some of them may take these.
         let mut end = expanded.iter().map(|(_, end)| *end).max().unwrap_or(i + 1);
@@ -1385,70 +1364,14 @@ impl<'c> Preprocessor<'c> {
                 alternatives.push(alternative);
             }
         }
+        // Among others, the plain name must not become a macro again when this is an argument.
+        if let [plain, _, ..] = &mut alternatives[..]
+            && may_be.iter().any(|m| matches!(m, Meaning::Undefined))
+        {
+            plain[0].kind = TokKind::PlainIdent;
+        }
         self.copies = copies;
         (alternatives, end)
-    }
-
-    /// Takes the alternatives of a macro from the front of `rest`, which is in reverse, and puts back
-    /// code with as many of them as can stand here.
-    fn resolve_alternatives(&self, open: &PpToken, rest: &mut Vec<PpToken>, next_line: &[PpToken]) {
-        let alternatives = take_alternatives(rest);
-        let is_code = |t: &&PpToken| !matches!(t.kind, TokKind::Newline | TokKind::AltOpen);
-        let mut after = rest.iter().rev().chain(next_line).filter(is_code);
-        let next = [after.next(), after.next()].map(|t| t.map(PpToken::piece));
-
-        let statement = self.statement();
-        let place = self.place(&statement);
-        let all = |test: fn(&[PpToken]) -> bool| alternatives.iter().all(|a| test(a));
-        let are_values = place != Place::Declaration
-            && all(is_expression)
-            && takes_value(&statement, next, all(is_name));
-        let are_complete = all(|a| a.last().is_none_or(|t| ends_statement(&t.text)));
-        let rest_of_statement = (place == Place::Statement
-            && (are_values || next[0].is_some_and(|t| t.text == ";")))
-        .then(|| statement_end(rest))
-        .flatten();
-
-        let mut code = match place {
-            Place::Statement
-                if all(is_balanced) && (are_complete || rest_of_statement.is_some()) =>
-            {
-                let end = rest_of_statement.map_or(Vec::new(), |end| rest.split_off(end));
-                as_statements(alternatives, &end, open.origin)
-            }
-            Place::Declaration if all(is_balanced) && are_complete => alternatives.concat(),
-            _ if are_values => as_value(alternatives, open.origin),
-            _ => {
-                let more_follows =
-                    statement.is_empty() || next[0].is_some_and(Piece::is_identifier);
-                one_of(alternatives, more_follows)
-            }
-        };
-        if let Some(first) = code.first_mut() {
-            first.leading_space = open.leading_space;
-        }
-        rest.extend(code.into_iter().rev());
-    }
-
-    /// What can stand after `statement`, the current one so far.
-    fn place(&self, statement: &[Piece<'_>]) -> Place {
-        match self.scope() {
-            Some(BraceKind::Values) => Place::Value,
-            Some(BraceKind::Code) => {
-                let last = statement.last().map_or("", |t| t.text);
-                let after_head = last == ")"
-                    && opening_paren(statement)
-                        .and_then(|open| statement.get(open.checked_sub(1)?))
-                        .is_some_and(|t| is_statement_head(t.text));
-                if statement.is_empty() || after_head || matches!(last, "else" | "do") {
-                    Place::Statement
-                } else {
-                    Place::Value
-                }
-            }
-            _ if is_after_equals(statement) => Place::Value,
-            _ => Place::Declaration,
-        }
     }
 
     fn next_expansion(&mut self) -> ExpansionId {
@@ -1548,6 +1471,22 @@ impl<'c> Preprocessor<'c> {
         }
     }
 
+    fn eval_condition(
+        &mut self,
+        tested: Option<MacroTest<'_>>,
+        args: &[PpToken],
+        origin: OriginSpan,
+    ) -> CondVal {
+        let Some(test) = tested else {
+            return self.eval_if_expr(args, origin);
+        };
+        match is_defined(&self.macros, test.name) {
+            CondVal::Unknown => CondVal::Unknown,
+            known if (known == CondVal::True) == test.defined => CondVal::True,
+            _ => CondVal::False,
+        }
+    }
+
     fn eval_if_expr(&mut self, args: &[PpToken], origin: OriginSpan) -> CondVal {
         // Resolve `defined(X)` and `defined X` before macro expansion.
         let mut pre: Vec<PpToken> = Vec::with_capacity(args.len());
@@ -1591,10 +1530,9 @@ impl<'c> Preprocessor<'c> {
         }
 
         let mut hideset = FxHashSet::default();
-        let mut rest = self.expand_tokens(&pre, 0, &mut hideset);
-        rest.reverse();
+        let mut rest = VecDeque::from(self.expand_tokens(&pre, 0, &mut hideset));
         let mut expanded = Vec::with_capacity(rest.len());
-        while let Some(mut tok) = rest.pop() {
+        while let Some(mut tok) = rest.pop_front() {
             if tok.kind == TokKind::AltOpen {
                 take_alternatives(&mut rest);
                 tok.kind = TokKind::UnknownSym;
@@ -1636,14 +1574,16 @@ fn substitute_function_macro(
             && let Some(pidx) = params.iter().position(|p| p == &next.text)
         {
             let mut literal = String::from("\"");
+            let mut new_line = false;
             for (ai, at) in raw_args[pidx].iter().enumerate() {
-                if ai > 0 && at.leading_space {
-                    literal.push(' ');
-                }
                 if at.kind == TokKind::Newline {
-                    literal.push(' ');
+                    new_line = true;
                     continue;
                 }
+                if ai > 0 && (at.leading_space || new_line) {
+                    literal.push(' ');
+                }
+                new_line = false;
                 for ch in at.text.chars() {
                     if ch == '"' || ch == '\\' {
                         literal.push('\\');
@@ -1758,38 +1698,14 @@ fn substitute_function_macro(
 /// include guard (`#ifndef GUARD` or `#if !defined(GUARD)`) whose `GUARD` macro is
 /// already defined in `macros`.
 fn has_active_include_guard(content: &str, macros: &MacroTable) -> bool {
-    let mut rest = content.trim_start_matches(BYTE_ORDER_MARK);
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("/*") {
-            let Some(end) = after.find("*/") else {
-                return false;
-            };
-            rest = &after[end + 2..];
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix("//") {
-            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
-            continue;
-        }
-        break;
+    match split_lines(tokenize(FileId(0), content))
+        .first()
+        .map(|line| &line[..])
+    {
+        Some([_, directive, args @ ..]) => tested_macro(&directive.text, args)
+            .is_some_and(|test| !test.defined && is_defined(macros, test.name) == CondVal::True),
+        _ => false,
     }
-    let Some(line) = rest.lines().next() else {
-        return false;
-    };
-    let Some(dir) = line.trim_start().strip_prefix('#') else {
-        return false;
-    };
-    let dir = dir.trim_start();
-    let name = if let Some(after) = dir.strip_prefix("ifndef") {
-        after.split_whitespace().next()
-    } else {
-        dir.strip_prefix("if")
-            .and_then(|after| after.trim_start().strip_prefix("!defined"))
-            .map(|after| after.trim_start().trim_start_matches('('))
-            .map(|name| &name[..identifier_len(name)])
-    };
-    name.is_some_and(|name| is_defined(macros, name) == CondVal::True)
 }
 
 fn parse_include_target(args: &[PpToken], pp: &mut Preprocessor<'_>) -> Option<(String, bool)> {
@@ -1874,360 +1790,6 @@ fn same_meaning(a: &Meaning, b: &Meaning) -> bool {
     }
 }
 
-/// How many alternatives there can be of one piece of code, all macros around it taken together.
-const MAX_COPIES: usize = 64;
-
-/// What the code around a macro takes in its place.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Place {
-    Statement,
-    Value,
-    Declaration,
-}
-
-/// Takes the alternatives after an [`TokKind::AltOpen`] from the end of `rest`, which is in reverse.
-fn take_alternatives(rest: &mut Vec<PpToken>) -> Vec<Vec<PpToken>> {
-    let mut alternatives = vec![Vec::new()];
-    let mut open = 1;
-    while let Some(tok) = rest.pop() {
-        match tok.kind {
-            TokKind::AltOpen => open += 1,
-            TokKind::AltClose => open -= 1,
-            _ => {}
-        }
-        if open == 0 {
-            break;
-        }
-        if open == 1 && tok.kind == TokKind::AltNext {
-            alternatives.push(Vec::new());
-        } else if let Some(last) = alternatives.last_mut() {
-            last.push(tok);
-        }
-    }
-    alternatives
-}
-
-fn synthetic(words: &[&str], origin: OriginSpan) -> impl Iterator<Item = PpToken> {
-    words.iter().map(move |word| PpToken {
-        kind: TokKind::Punct,
-        text: word.to_string(),
-        origin,
-        leading_space: true,
-    })
-}
-
-/// `if (1) { a; } else if (1) { b; } else { c; }`, where `end` is the rest of the statement, in reverse.
-fn as_statements(
-    alternatives: Vec<Vec<PpToken>>,
-    end: &[PpToken],
-    origin: OriginSpan,
-) -> Vec<PpToken> {
-    let last = alternatives.len() - 1;
-    let mut code = Vec::new();
-    for (idx, alternative) in alternatives.into_iter().enumerate() {
-        let head = match idx {
-            0 => &["if", "(", "1", ")", "{"][..],
-            _ if idx < last => &["else", "if", "(", "1", ")", "{"],
-            _ => &["else", "{"],
-        };
-        code.extend(synthetic(head, origin));
-        code.extend(alternative);
-        code.extend(end.iter().rev().cloned());
-        code.extend(synthetic(&["}"], origin));
-    }
-    code
-}
-
-/// `(0 ? (a) : (0 ? (b) : (c)))`
-fn as_value(mut alternatives: Vec<Vec<PpToken>>, origin: OriginSpan) -> Vec<PpToken> {
-    let last = alternatives.pop().unwrap_or_default();
-    let closing = vec![")"; alternatives.len() + 1];
-    let mut code = Vec::new();
-    for alternative in alternatives {
-        code.extend(synthetic(&["(", "0", "?", "("], origin));
-        code.extend(alternative);
-        code.extend(synthetic(&[")", ":"], origin));
-    }
-    code.extend(synthetic(&["("], origin));
-    code.extend(last);
-    code.extend(synthetic(&closing, origin));
-    code
-}
-
-/// The alternative that leaves valid code where only one can stand, as a type, an attribute or the
-/// name of a function. The plain name, which comes first, can be the one that is declared, but not
-/// where more of the declaration follows.
-fn one_of(mut alternatives: Vec<Vec<PpToken>>, more_follows: bool) -> Vec<PpToken> {
-    let first = alternatives[0].first();
-    if more_follows && first.is_some_and(|t| t.kind == TokKind::PlainIdent) {
-        alternatives.remove(0);
-    }
-    // A `static` that only some builds have must not hide a function from other files.
-    let hides = |a: &Vec<PpToken>| a.iter().any(|t| t.text == "static");
-    alternatives.sort_by_key(|a| (hides(a), a.is_empty()));
-    alternatives.swap_remove(0)
-}
-
-fn is_statement_head(word: &str) -> bool {
-    matches!(word, "if" | "for" | "while" | "switch" | "constexpr")
-}
-
-fn is_scope_key(word: &str) -> bool {
-    matches!(word, "class" | "struct" | "union" | "enum" | "namespace")
-}
-
-/// Keywords that a value can follow.
-fn is_prefix_word(word: &str) -> bool {
-    matches!(
-        word,
-        "return"
-            | "else"
-            | "do"
-            | "case"
-            | "throw"
-            | "sizeof"
-            | "delete"
-            | "and"
-            | "or"
-            | "not"
-            | "co_return"
-            | "co_yield"
-            | "co_await"
-    )
-}
-
-/// Keywords that are not part of a value, unless parentheses are around them.
-pub(crate) fn is_declaration_or_statement_word(word: &str) -> bool {
-    is_scope_key(word)
-        || is_statement_head(word)
-        || word.starts_with("__attribute")
-        || matches!(
-            word,
-            "void"
-                | "char"
-                | "short"
-                | "int"
-                | "long"
-                | "float"
-                | "double"
-                | "signed"
-                | "unsigned"
-                | "bool"
-                | "_Bool"
-                | "auto"
-                | "const"
-                | "volatile"
-                | "static"
-                | "extern"
-                | "inline"
-                | "register"
-                | "typedef"
-                | "restrict"
-                | "typename"
-                | "template"
-                | "virtual"
-                | "explicit"
-                | "friend"
-                | "mutable"
-                | "noexcept"
-                | "override"
-                | "final"
-                | "public"
-                | "private"
-                | "protected"
-                | "using"
-                | "operator"
-                | "alignas"
-                | "_Alignas"
-                | "__declspec"
-                | "__inline"
-                | "__inline__"
-                | "__forceinline"
-                | "__restrict"
-                | "__cdecl"
-                | "__stdcall"
-                | "__fastcall"
-                | "__vectorcall"
-                | "asm"
-                | "__asm"
-                | "__asm__"
-                | "_Pragma"
-                | "return"
-                | "break"
-                | "continue"
-                | "goto"
-                | "do"
-                | "else"
-                | "case"
-                | "default"
-                | "try"
-                | "catch"
-        )
-}
-
-/// Whether `tokens` are one complete value, judged by how its operands and operators follow each
-/// other. What is inside parentheses is not looked at.
-fn is_expression(tokens: &[PpToken]) -> bool {
-    let mut depth = 0i32;
-    let mut last: Option<Piece<'_>> = None;
-    for tok in tokens.iter().filter(|t| t.kind != TokKind::Newline) {
-        let tok = tok.piece();
-        let is_close = matches!(tok.text, ")" | "]" | "}") || tok.kind == TokKind::AltClose;
-        depth -= i32::from(is_close);
-        if depth < 0 {
-            return false;
-        }
-        if depth == 0 && !is_close {
-            // After `)`, which can end a cast, another value can follow.
-            let after_value = last.is_some_and(Piece::ends_value);
-            let starts_value = !after_value || last.is_some_and(|t| t.text == ")");
-            let fits = match tok.kind {
-                TokKind::Ident | TokKind::PlainIdent => {
-                    starts_value && !is_declaration_or_statement_word(tok.text)
-                }
-                TokKind::StringLit => starts_value || last.is_some_and(|t| t.kind == tok.kind),
-                TokKind::Number | TokKind::CharLit | TokKind::AltOpen => starts_value,
-                TokKind::AltNext => false,
-                _ => match tok.text {
-                    "," | ";" => false,
-                    "(" | "[" | "+" | "-" | "*" | "&" | "!" | "~" | "++" | "--" | "::" => true,
-                    _ => after_value,
-                },
-            };
-            if !fits {
-                return false;
-            }
-        }
-        depth += i32::from(matches!(tok.text, "(" | "[" | "{") || tok.kind == TokKind::AltOpen);
-        last = Some(tok);
-    }
-    depth == 0 && last.is_some_and(Piece::ends_value)
-}
-
-/// Whether `tokens` are only a name, so that they can be a value or a type.
-fn is_name(tokens: &[PpToken]) -> bool {
-    tokens
-        .iter()
-        .all(|t| t.piece().is_identifier() || t.text == "::")
-}
-
-/// Whether a value can stand between the statement so far and the tokens that come `next`. If it may
-/// be a type, `may_be_type`, then not where a type is the usual reading.
-fn takes_value(statement: &[Piece<'_>], next: [Option<Piece<'_>>; 2], may_be_type: bool) -> bool {
-    let fits_before = match statement.last() {
-        Some(t) if t.is_operand() => is_prefix_word(t.text),
-        Some(t) => !matches!(t.text, "]" | "}"),
-        None => true,
-    };
-    let next_text = next[0].map_or("", |t| t.text);
-    if !fits_before || next[0].is_some_and(Piece::is_operand) || next_text == "{" {
-        return false;
-    }
-    if !may_be_type {
-        return true;
-    }
-    let before = |n| statement.iter().nth_back(n);
-    let last = before(0).map_or("", |t| t.text);
-    match next_text {
-        "*" | "::" => false,
-        "&" | "&&" | "<" => !statement.is_empty(),
-        ">" => !matches!(last, "<" | ","),
-        "," => last != "<",
-        // `(T)x`, but not `f(x)`, `if (x) y`
-        ")" if last == "(" => {
-            before(1).is_some_and(|t| t.ends_value())
-                || !next[1].is_some_and(|t| t.is_operand() || t.text == "(")
-        }
-        _ => true,
-    }
-}
-
-fn is_balanced(tokens: &[PpToken]) -> bool {
-    let mut open = Vec::new();
-    for tok in tokens {
-        let expected = match tok.text.as_str() {
-            text @ ("(" | "[" | "{") => {
-                open.push(text);
-                continue;
-            }
-            ")" => "(",
-            "]" => "[",
-            "}" => "{",
-            _ => continue,
-        };
-        if open.pop() != Some(expected) {
-            return false;
-        }
-    }
-    open.is_empty()
-}
-
-/// Where the `(` is that belongs to the `)` at the end.
-fn opening_paren(tokens: &[Piece<'_>]) -> Option<usize> {
-    let mut depth = 0i32;
-    tokens.iter().rposition(|t| {
-        depth += match t.text {
-            ")" => 1,
-            "(" => -1,
-            _ => 0,
-        };
-        depth == 0
-    })
-}
-
-/// Where the `;` of the current statement is in `rest`, which is in reverse.
-fn statement_end(rest: &[PpToken]) -> Option<usize> {
-    let mut depth = 0i32;
-    let end = rest.iter().rposition(|t| {
-        match t.text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth -= 1,
-            _ => {}
-        }
-        depth < 0 || depth == 0 && t.text == ";"
-    })?;
-    (rest[end].text == ";").then_some(end)
-}
-
-/// Whether a declaration has come to a value: after `=`, or in the list of a constructor.
-fn is_after_equals(declaration: &[Piece<'_>]) -> bool {
-    let mut depth = 0usize;
-    let mut value: Option<usize> = None;
-    let mut last = "";
-    for tok in declaration {
-        match tok.text {
-            "(" => depth += 1,
-            ")" => depth = depth.saturating_sub(1),
-            "=" => value = value.or(Some(depth)),
-            ":" if depth == 0 && last == ")" => value = Some(0),
-            _ => {}
-        }
-        // `= x` ends with the parameter that has it.
-        if value.is_some_and(|at| depth < at || tok.text == "," && depth == at && at > 0) {
-            value = None;
-        }
-        last = tok.text;
-    }
-    value.is_some()
-}
-
-/// Whether `head`, from after `struct` up to a `{`, is the start of a function and not of a type:
-/// `S f(int x)`, but not `ATTRIBUTE(1) S`.
-fn has_parameters(mut head: &[Piece<'_>]) -> bool {
-    while let [name, open, ..] = head
-        && name.is_identifier()
-        && open.text == "("
-    {
-        let mut depth = 0i32;
-        let close = head.iter().position(|t| {
-            depth += i32::from(t.text == "(") - i32::from(t.text == ")");
-            t.text == ")" && depth == 0
-        });
-        head = close.map_or(&[], |close| &head[close + 1..]);
-    }
-    head.iter().any(|t| t.text == ")")
-}
-
 fn has_open_macro_call(tokens: &[PpToken], macros: &MacroTable) -> bool {
     let mut i = 0usize;
     while i < tokens.len() {
@@ -2252,7 +1814,7 @@ fn is_case_label(tok: &PpToken) -> bool {
     matches!(tok.text.as_str(), "case" | "default")
 }
 
-fn ends_statement(text: &str) -> bool {
+pub(crate) fn ends_statement(text: &str) -> bool {
     matches!(text, ";" | "{" | "}")
 }
 
@@ -2309,7 +1871,7 @@ fn group_shape(lines: &[Vec<PpToken>], start_idx: usize, macros: &MacroTable) ->
                     split |= (braces, parens) != (*old_braces, *old_parens);
                     // `FOO(x)` can be a macro that is a statement, but `if (x)` needs another.
                     joined |= match last {
-                        Some(")") => matches!(first, "if" | "else" | "for" | "while" | "switch"),
+                        Some(")") => first == "else" || is_statement_head(first),
                         _ => !last.is_none_or(ends_statement),
                     };
                     last = None;
@@ -2439,7 +2001,7 @@ fn tokens_need_separator(prev_kind: Option<TokKind>, prev_text: &str, next: &PpT
 const BYTE_ORDER_MARK: char = '\u{feff}';
 
 /// Lexes C source into preprocessor tokens with exact original UTF-8 byte spans.
-fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
+pub(crate) fn tokenize(file_id: FileId, text: &str) -> Vec<PpToken> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     // Some editors start a file with a byte order mark, which is not part of the code.
@@ -2765,7 +2327,7 @@ impl<'a> IfExprParser<'a> {
             TokKind::Number => IfVal::Known(parse_c_int(&text)),
             TokKind::CharLit => IfVal::Known(parse_c_char(&text)),
             TokKind::UnknownSym => IfVal::Unknown,
-            TokKind::Ident => {
+            TokKind::Ident | TokKind::PlainIdent => {
                 if is_defined(self.macros, &text) == CondVal::False {
                     IfVal::Known(0)
                 } else {

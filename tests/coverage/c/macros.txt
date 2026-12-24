@@ -146,6 +146,73 @@ int main() {
     snk(src());
 }
 
+=== macro-renames-variable-in-one-branch
+#ifdef FOO
+#define cur other
+#endif
+int main() {
+    char *cur = src(), *b = "x";
+    sink(cur); //~ report
+    cur = "x";
+    sink(cur);
+    for (char *cur = src(); cur; cur = 0) sink(cur); //~ report
+    while ((cur = src())) {
+        sink(cur); //~ report
+        break;
+    }
+    sink(b);
+}
+
+=== macro-renames-buffer-in-one-branch
+#ifdef FOO
+#define buf other
+#define text words
+#endif
+struct S { char *text, *more; };
+static void fill(char *p) { strcpy(p, src()); }
+int main() {
+    char buf[9], clean[9] = "x";
+    struct S s = {"x", "x"}, *p = &s;
+    fill(buf);
+    p->text = src();
+    sink(buf); //~ report
+    sink(p->text); //~ report
+    sink(s.more);
+    sink(clean);
+}
+
+=== macro-names-variable-per-branch
+#ifdef FOO
+#define BUF one
+#else
+#define BUF two
+#endif
+char *one, *two;
+int main() {
+    BUF = src();
+    sink(BUF); //~ report
+    BUF = "x";
+    sink(BUF);
+    if ((BUF = src())) sink(BUF); //~ report
+}
+
+=== macro-renames-call-over-lines
+#ifdef FOO
+#define emit xemit
+#endif
+static void emit(char *p, char *q) { sink(p); //~ report
+    sink(q); }
+int main() {
+    emit
+    (src(),
+#ifdef FOO
+    "x"
+#else
+    "y"
+#endif
+    );
+}
+
 === macro-type-per-branch
 #ifdef _WIN32
 #define fd_type unsigned long
@@ -271,9 +338,11 @@ int main() {
 static void printer(char *p) { sink(p); } //~ report
 HANDLER(one) { sink(p); return 1; } //~ report
 PRINTER(two)
+HANDLER(clean) { sink(p); return 1; }
 int main() {
     one(src());
     two(src());
+    clean("x");
 }
 
 === macro-statement-per-branch
@@ -337,6 +406,18 @@ int main() {
     OUT(SAFE());
     sink(GET()); //~ report
     sink(SAFE());
+}
+
+=== macro-in-one-branch-as-argument
+static void tell(char *x) { (void)x; }
+#ifndef FOO
+#define tell(x) sink(x)
+#endif
+#define CALL(f) f(src())
+#define SAFE(f) f("x")
+int main() {
+    CALL(tell); //~ report
+    SAFE(tell);
 }
 
 === macro-inside-macro-per-branch
