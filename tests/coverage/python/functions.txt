@@ -1033,3 +1033,17 @@ def run(x, call=show):
     outer()
 def main():
     run(src())
+
+=== default-value-replaced-by-loop-over-literal
+def show(x):
+    sink(x)
+def quiet(x):
+    return "ok"
+def run(x, call=show):
+    call("ok")
+    for call in [quiet]:
+        pass
+    call(x)
+def main():
+    run(src())
+    sink(src()) #~ report

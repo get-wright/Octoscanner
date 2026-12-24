@@ -224,7 +224,7 @@ pub(crate) fn function_params(ast: &NormalizedAst, function: AstNodeId) -> Optio
 }
 
 /// Whether `id` is written as a list, tuple or set that is not empty (`[*rest]` may be).
-fn is_filled_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn is_filled_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let is_list = matches!(
         ast.node(id).detail,
         AstNodeDetail::Container(ContainerKind::List | ContainerKind::Tuple | ContainerKind::Set)
@@ -745,6 +745,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.edges.push((from, to, EdgeKind::Exception));
     }
 
+    /// Whether a handler of this function may take an exception that is raised here.
+    fn is_handled(&self) -> bool {
+        self.try_stack.iter().any(|guarded| guarded.has_handlers)
+    }
+
     /// Expects an exception at this place, so that a handler sees what the variables hold here.
     fn may_raise(&mut self) {
         let handler = self.exception_bb();
@@ -1143,7 +1148,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     Terminator::Throw
                 };
                 // A handler or a `finally` of this function goes on with the exception.
-                if !is_return && self.try_stack.iter().any(|guarded| guarded.has_handlers) {
+                if !is_return && self.is_handled() {
                     self.terminate(term(rv.map(Box::new)));
                     return;
                 }
@@ -1151,6 +1156,21 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     rv = rv.map(|value| self.keep(value, id));
                 }
                 self.leave_tries(0, |b| b.terminate(term(rv.map(Box::new))));
+            }
+            AstNodeKind::Assert if assigns(self.ast, id) => {
+                let kids = self.ast.child_ids(id).to_vec();
+                let [holds, fails] = std::array::from_fn(|_| self.new_block());
+                self.lower_condition(kids[0], holds, fails);
+                self.switch_to(fails);
+                for &message in &kids[1..] {
+                    self.lower_expr(message, false);
+                }
+                if self.is_handled() {
+                    self.terminate(Terminator::Throw(None));
+                } else {
+                    self.leave_tries(0, |b| b.terminate(Terminator::Throw(None)));
+                }
+                self.switch_to(holds);
             }
             AstNodeKind::Assert | AstNodeKind::Delete => {
                 let kids = self.ast.child_ids(id).to_vec();

@@ -1164,3 +1164,28 @@ def main():
     for p in []:
         pass
     sink(p) #~ report
+
+=== walrus-in-assert
+def by_assert(flag):
+    p = src()
+    assert flag and (p := "ok"), sink(p) #~ report
+    sink(p)
+def by_handler(flag):
+    p = src()
+    try:
+        assert flag and (p := "ok")
+    except AssertionError:
+        sink(p) #~ report
+def by_finally(flag):
+    p = src()
+    try:
+        assert flag and (p := "ok")
+    finally:
+        sink(p) #~ report
+def main():
+    for run in (by_assert, by_handler, by_finally):
+        for flag in (True, False):
+            try:
+                run(flag)
+            except AssertionError:
+                pass

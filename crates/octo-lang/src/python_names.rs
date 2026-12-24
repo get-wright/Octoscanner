@@ -10,7 +10,7 @@
 
 use crate::ParseLimits;
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
-use crate::python_cfg::assigns;
+use crate::python_cfg::{assigns, is_filled_literal};
 use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
@@ -791,6 +791,15 @@ impl<'a> Resolver<'a> {
                 let otherwise = self.walk_condition(id);
                 self.join(&otherwise);
             }
+            AstNodeKind::Assert if assigns(ast, id) => {
+                let [condition, message @ ..] = children else {
+                    return;
+                };
+                let fails = self.walk_condition(*condition);
+                let holds = std::mem::replace(&mut self.scope().now, fails);
+                self.walk_all(message);
+                self.scope().now = holds;
+            }
             AstNodeKind::Conditional if let &[then, condition, other] = children => {
                 let otherwise = self.walk_condition(condition);
                 self.walk(then);
@@ -1061,6 +1070,11 @@ impl<'a> Resolver<'a> {
             }
             _ => (None, children),
         };
+        if let (Some(target), [_, iterable, ..]) = (target, children)
+            && is_filled_literal(self.ast, *iterable)
+        {
+            self.assign(target);
+        }
         let before = self.scope().now.clone();
         self.bind_all(&names, false);
         if let Some(target) = target {
