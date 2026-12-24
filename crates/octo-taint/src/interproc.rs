@@ -3294,7 +3294,11 @@ fn analyze_function_summary(
         .iter()
         .map(|&sym| VarBase::Local(sym))
         .collect();
-    let library = LibraryCalls::new(library_models, &model.call_graph, cfg);
+    let library = LibraryCalls {
+        models: library_models,
+        call_graph: &model.call_graph,
+        cfg,
+    };
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,

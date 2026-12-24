@@ -2439,50 +2439,6 @@ fn an_edited_function_with_a_library_name_matches_cold_scan() {
     }
 }
 
-/// Whether a write replaces a buffer depends on where the calls around it go.
-#[test]
-fn an_edited_function_that_moves_a_pointer_matches_cold_scan() {
-    let main = "void moved() {
-    char *p = src();
-    ::strlen(p);
-    sprintf(p, \"x\");
-    sink(p - 3);
-}
-void written() {
-    char b[9];
-    b[0] = src();
-    ::strcpy(b, \"x\");
-    sink(b);
-}
-";
-    let rules_yaml = SRC_SINK_RULES.replace("python", "cpp");
-    let mut adapter = InMemoryWatchAdapter::from_files([("own.cpp", ""), ("main.cpp", main)]);
-    let rules = [RuleSource {
-        file: "rules.yaml",
-        content: &rules_yaml,
-    }];
-    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
-    assert_eq!(engine.last_result().report.findings.len(), 0);
-
-    for (own, findings) in [
-        ("void strlen(char *&p) { p += 3; }", 1),
-        ("void strcpy(char *to, const char *s) { to[1] = 0; }", 1),
-        ("", 0),
-    ] {
-        adapter.write("own.cpp", own);
-        let result = engine.poll_and_apply(&mut adapter);
-        assert_eq!(result.report.findings.len(), findings, "{own}");
-        assert_matches_cold(
-            own,
-            &result.report,
-            result.exit_code,
-            &adapter,
-            &rules_yaml,
-            &["--report-lost-taint"],
-        );
-    }
-}
-
 /// Edits of an `#ifdef` that decide whether the code after it can be reached.
 #[test]
 fn an_edited_ifdef_around_an_else_matches_cold_scan() {

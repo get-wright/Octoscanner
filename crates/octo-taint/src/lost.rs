@@ -317,7 +317,11 @@ impl<'a> LostTaintPass<'a> {
                         return;
                     }
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
-                    let library = LibraryCalls::new(self.library_models, &model.call_graph, cfg);
+                    let library = LibraryCalls {
+                        models: self.library_models,
+                        call_graph: &model.call_graph,
+                        cfg,
+                    };
                     let mut function = Function {
                         model,
                         library: &library,

@@ -4,9 +4,8 @@
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
     CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
-    IlNodeId, Lval, ParamRef, PassedByName, Rval, RvalKind, SymbolId, VarBase,
+    IlNodeId, Lval, ParamRef, Rval, RvalKind, SymbolId, VarBase,
 };
-use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
 /// One value a call passes, by its place in the [`CallInstr`].
@@ -128,48 +127,17 @@ impl<'a> Binding<'a> {
 /// The calls of one function that may go to a library function. A project may have functions with
 /// the names of library functions, so the name of a call alone does not tell.
 pub(crate) struct LibraryCalls<'a> {
-    models: &'a LibraryModelCatalog,
-    call_graph: &'a CallGraph,
-    cfg: &'a FunctionCfg,
-    /// The variables that a function of the project with the name of a library function may move,
-    /// each with the first place where it can have happened.
-    moved: FxHashMap<SymbolId, u32>,
+    pub(crate) models: &'a LibraryModelCatalog,
+    pub(crate) call_graph: &'a CallGraph,
+    pub(crate) cfg: &'a FunctionCfg,
 }
 
-impl<'a> LibraryCalls<'a> {
-    pub(crate) fn new(
-        models: &'a LibraryModelCatalog,
-        call_graph: &'a CallGraph,
-        cfg: &'a FunctionCfg,
-    ) -> Self {
-        let mut library = Self {
-            models,
-            call_graph,
-            cfg,
-            moved: FxHashMap::default(),
-        };
-        for &PassedByName { call, var, from } in &cfg.whole_args.passed {
-            // Such a call is resolved, to no target, if it surely goes to the library.
-            let is_library = library.resolution(call).is_some_and(
-                |resolution| matches!(resolution, CallResolution::Resolved(to) if to.is_empty()),
-            );
-            if !is_library {
-                let first = library.moved.entry(var).or_insert(from);
-                *first = from.min(*first);
-            }
-        }
-        library
-    }
-
-    fn resolution(&self, instr: IlNodeId) -> Option<&'a CallResolution> {
-        let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
-        self.call_graph.site(&key).map(|site| &site.resolution)
-    }
-
+impl LibraryCalls<'_> {
     /// Where the call `instr`, which has the name of a library function, may go. One to a function
     /// of the project that is not known goes to the library as far as can be told.
     fn reach(&self, instr: IlNodeId) -> Reach {
-        match self.resolution(instr) {
+        let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
+        match self.call_graph.site(&key).map(|site| &site.resolution) {
             Some(resolution) if !resolution.targets().is_empty() => {
                 if resolution.may_be_external() {
                     Reach::Both
@@ -198,22 +166,11 @@ impl<'a> LibraryCalls<'a> {
         Some(model)
     }
 
-    /// Whether `arg` names a whole value (see [`WholeArgs`](octo_core::WholeArgs)).
-    fn is_whole(&self, arg: &Rval, var: VarBase) -> bool {
-        let start = arg
-            .origin_ast
-            .and_then(|id| self.cfg.whole_args.starts.get(&id));
-        let moved = match var {
-            VarBase::Local(var) => self.moved.get(&var),
-            _ => None,
-        };
-        start.is_some_and(|start| moved.is_none_or(|from| start < from))
-    }
-
     fn written_buffer(&self, model: LibraryCallModel, arg: &Rval) -> Option<WrittenBuffer> {
         let lval =
             extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
-        let replaced = model.replaces_buffer && self.is_whole(arg, lval.base);
+        let is_whole = |id| self.cfg.whole_args.contains(&id);
+        let replaced = model.replaces_buffer && arg.origin_ast.is_some_and(is_whole);
         Some(WrittenBuffer { lval, replaced })
     }
 

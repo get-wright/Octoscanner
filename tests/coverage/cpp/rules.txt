@@ -330,6 +330,28 @@ void g(char *line) {
     sink(count); //~ report
 }
 
+=== rule-taint-function-with-the-name-of-a-library-function-moves-a-pointer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void strlen(char *&p) { p += 3; }
+void plain() {
+    char *p = src();
+    strlen(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report, gap #147
+}
+void global() {
+    char *p = src();
+    ::strlen(p);
+    sprintf(p, "x");
+    sink(p - 3); //~ report
+}
+
 === rule-taint-source-fills-its-argument
 --- rule
 mode: taint
