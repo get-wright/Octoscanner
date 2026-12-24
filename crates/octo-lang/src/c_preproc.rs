@@ -12,6 +12,7 @@ use octo_core::{
     SpanMapEntry,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub struct PreprocConfig {
     /// The order of each build, if the file is built in several ways that do not search the same
     /// directories in the same order.
     pub include_orders: Arc<[Vec<PathBuf>]>,
+    /// The options of the first build alone, if there are several.
+    pub first_build: Option<Arc<PreprocConfig>>,
     /// The options are those of other files. A build that does not find a header is then not one that
     /// uses it.
     pub is_borrowed: bool,
@@ -58,6 +61,7 @@ impl Default for PreprocConfig {
         Self {
             include_dirs: Vec::new(),
             include_orders: Arc::default(),
+            first_build: None,
             is_borrowed: false,
             defines: Vec::new(),
             undefines: Vec::new(),
@@ -103,7 +107,12 @@ pub(crate) struct PreprocOutput {
     pub included_headers: Vec<IncludedHeader>,
     pub include_facts: IncludeFacts,
     pub incomplete: Vec<IncompleteSiteKey>,
+    answers: Answers,
 }
+
+/// What each `#if` and `#elif` came to, by its file and place. It is unknown if it was not always the
+/// same.
+type Answers = FxHashMap<(PathBuf, u32), CondVal>;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TokKind {
@@ -357,12 +366,18 @@ pub(crate) fn preprocess_c(
     root_text: &str,
     config: &PreprocConfig,
 ) -> PreprocOutput {
+    let ask_first_build = || {
+        let config = config.first_build.as_ref()?;
+        Some(preprocess_c(root_file_id, root_path, root_text, config).answers)
+    };
     let orders: SearchOrders = match &config.include_orders[..] {
         [] => Rc::new([&config.include_dirs[..]]),
         orders => orders.iter().map(Vec::as_slice).collect(),
     };
     let mut pp = Preprocessor {
         config,
+        answers: Answers::default(),
+        answers_of_first_build: LazyCell::new(&ask_first_build),
         orders,
         macros: FxHashMap::default(),
         include_stack: Vec::new(),
@@ -461,11 +476,14 @@ pub(crate) fn preprocess_c(
         included_headers: pp.included_headers,
         include_facts: facts,
         incomplete: pp.incomplete,
+        answers: pp.answers,
     }
 }
 
 struct Preprocessor<'c> {
     config: &'c PreprocConfig,
+    answers: Answers,
+    answers_of_first_build: LazyCell<Option<Answers>, &'c dyn Fn() -> Option<Answers>>,
     orders: SearchOrders<'c>,
     macros: MacroTable,
     include_stack: Vec<PathBuf>,
@@ -759,6 +777,7 @@ impl<'c> Preprocessor<'c> {
                                 self.leave_branch(&mut frame);
                                 let tested = tested_macro(dir_name, args);
                                 let cond = self.eval_condition(tested, args, dir_origin);
+                                let cond = self.settle(cond, frame.shape, dir_origin);
                                 frame.condition += &self.condition_text(line, tested);
                                 match cond {
                                     CondVal::False => {
@@ -1170,6 +1189,7 @@ impl<'c> Preprocessor<'c> {
             return frame;
         }
         frame.shape = group_shape(lines, line_idx, &self.macros);
+        let cond = self.settle(cond, frame.shape, dir_origin);
         if frame.shape == GroupShape::Split {
             self.record(dir_origin, IncompleteCode::UnsupportedLanguageConstruct);
         } else if !self.is_statement_start() {
@@ -1792,6 +1812,28 @@ impl<'c> Preprocessor<'c> {
             hideset.remove(&def.name);
             Some((res, i + 1))
         }
+    }
+
+    /// The answer of the first build to an unknown condition, if the group cuts through a call or a
+    /// block: its branches cannot stand next to each other.
+    fn settle(&mut self, cond: CondVal, shape: GroupShape, origin: OriginSpan) -> CondVal {
+        let file = self.include_stack.last().cloned().unwrap_or_default();
+        let place = (file, origin.range.start);
+        let is_cut = shape == GroupShape::Split || self.open_parens > 0;
+        let first = if is_cut && cond == CondVal::Unknown {
+            let answers = self.answers_of_first_build.as_ref();
+            answers.and_then(|answers| answers.get(&place).copied())
+        } else {
+            None
+        };
+        let known = self.answers.entry(place).or_insert(cond);
+        if *known != cond {
+            *known = CondVal::Unknown;
+        }
+        if first.is_some() {
+            self.record(origin, IncompleteCode::AmbiguousPreprocessorBranch);
+        }
+        first.unwrap_or(cond)
     }
 
     fn eval_condition(

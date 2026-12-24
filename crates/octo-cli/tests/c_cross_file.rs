@@ -1578,6 +1578,15 @@ fn scan_with_entries(
     files: &[(&str, &str)],
     entries: &[(&str, &[&str])],
 ) -> (Vec<String>, Vec<String>) {
+    let json = report_with_entries(files, entries);
+    let reversed: Vec<_> = entries.iter().rev().copied().collect();
+    let reversed = report_with_entries(files, &reversed);
+    assert_eq!(json["findings"], reversed["findings"], "{entries:?}");
+    assert_eq!(json["completeness"], reversed["completeness"]);
+    places_and_gaps(&json)
+}
+
+fn report_with_entries(files: &[(&str, &str)], entries: &[(&str, &[&str])]) -> Value {
     let dir = make_temp_dir("several_entries");
     let proj = dir.join("proj");
     for (name, text) in files {
@@ -1586,27 +1595,23 @@ fn scan_with_entries(
         fs::write(path, text).unwrap();
     }
     let rules = write_cmdi_rule(&dir);
-    let mut db: Vec<Value> = (entries.iter().enumerate())
-        .map(|(i, (file, options))| {
-            let output = format!("{i}.o");
-            let mut arguments = vec!["cc", "-c", file, "-o", &output];
+    let db: Vec<Value> = (entries.iter())
+        .map(|(file, options)| {
+            let mut arguments = vec!["cc", "-c", file];
             arguments.extend(*options);
             serde_json::json!({
                 "directory": proj.to_string_lossy(), "file": file, "arguments": arguments
             })
         })
         .collect();
-    let scan = |db: &[Value]| {
-        let text = serde_json::to_string(db).unwrap();
-        fs::write(proj.join("compile_commands.json"), text).unwrap();
-        run_scan_json(&rules, &proj, &[]).1
-    };
-    let json = scan(&db);
-    db.reverse();
-    let reversed = scan(&db);
-    assert_eq!(json["findings"], reversed["findings"], "{entries:?}");
-    assert_eq!(json["completeness"], reversed["completeness"]);
+    let text = serde_json::to_string(&db).unwrap();
+    fs::write(proj.join("compile_commands.json"), text).unwrap();
+    let json = run_scan_json(&rules, &proj, &[]).1;
     let _ = fs::remove_dir_all(&dir);
+    json
+}
+
+fn places_and_gaps(json: &Value) -> (Vec<String>, Vec<String>) {
     let findings = json["findings"].as_array().unwrap().iter();
     let gaps = json["completeness"]["diagnostics"].as_array().unwrap();
     (
@@ -1937,5 +1942,52 @@ fn macros_of_several_builds_do_not_choose_together() {
         ];
         let (found, _) = scan_with_entries(&files, &[("a.c", first), ("a.c", second)]);
         assert_eq!(found.len(), count, "{first:?} {second:?}");
+    }
+}
+
+/// Where a group cuts through a call or a block, its branches cannot be followed next to each other.
+/// The first entry decides then, if it tells the answer.
+#[test]
+fn a_group_that_cuts_through_code_follows_the_first_entry() {
+    let call = "#ifdef A\n1,\n#else\n2,\n#endif\n";
+    let unknown = "#ifdef UNKNOWN\nputs(\"\");\n#endif\n";
+    // The header decides, with a macro of its own.
+    let header = "#include <conf.h>\n#ifdef B\n1,\n#else\n2,\n#endif\n";
+    let run = "static void run(int n, char *s) { system(s); }\n";
+    let calls = |between: &str, args: &str| {
+        let (include, args) = args.split_at(args.find("#ifdef").unwrap());
+        format!("{include}{run}int f(void) {{\n{between}run(\n{args}getenv(\"X\"));\n}}\n")
+    };
+    let block = |between: &str| {
+        format!(
+            "int f(int x) {{\nchar *p = getenv(\"X\");\n{between}#ifdef A\nif (x) {{\nsystem(p);\n#endif\n\
+             puts(p);\n#ifdef A\n}}\n#endif\nreturn 0;\n}}\n"
+        )
+    };
+    let a = &["-DA", "-Ione"][..];
+    let other = &["-Itwo"][..];
+    let undefined = &["-UA", "-Itwo"][..];
+    for (source, first, second, count) in [
+        (calls("", call), a, other, 1),
+        (calls(unknown, call), a, other, 1),
+        (calls("", call), undefined, a, 1),
+        (calls("", header), a, other, 1),
+        (block(""), a, other, 1),
+        (block(unknown), a, other, 1),
+        // The second build alone has the call.
+        (block(""), undefined, a, 0),
+        // Whether the compiler defines `A` is not known.
+        (calls("", call), other, a, 0),
+        (block(""), other, a, 0),
+    ] {
+        let files = [
+            ("a.c", &source[..]),
+            ("one/conf.h", "#define B\n"),
+            ("two/conf.h", "#undef B\n"),
+        ];
+        let entries = [("a.c", first), ("a.c", second)];
+        let (found, gaps) = places_and_gaps(&report_with_entries(&files, &entries));
+        assert_eq!(found.len(), count, "{first:?} {second:?}\n{source}");
+        assert!(gaps.contains(&"AMBIGUOUS_PREPROCESSOR_BRANCH".to_string()));
     }
 }

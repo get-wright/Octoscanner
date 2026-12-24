@@ -157,6 +157,7 @@ impl CBuildMetadata {
             include_orders,
             defines,
             undefines,
+            first_build: (builds.len() > 1).then(|| Arc::new(self.merge_builds(&builds[..1]))),
             forced_includes: forced_includes.into_iter().cloned().collect(),
             ..PreprocConfig::default()
         }
