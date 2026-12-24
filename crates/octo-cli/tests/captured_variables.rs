@@ -241,6 +241,220 @@ fn a_go_literal_that_is_returned_keeps_what_it_captured() {
     );
 }
 
+/// [`check`] for the body of a Python function.
+fn check_python(body: &str) -> Value {
+    check(
+        "python",
+        &format!("def f():\n    {}\n", body.replace('\n', "\n    ")),
+    )
+}
+
+#[test]
+fn a_python_inner_function_sees_a_captured_variable_wherever_it_goes() {
+    for body in [
+        "d = src()\nrun(lambda: sink(d))  # reached",
+        "d = src()\ndef g():\n    sink(d)  # reached\nrun(g)",
+        "d = src()\ndef g():\n    sink(d)  # reached\ng()",
+        "d = src()\ndef g():\n    sink(d)  # reached",
+        "d = src()\ndef g():\n    sink(d)  # reached\nreturn g",
+        "d = src()\ndef g():\n    sink(d)  # reached\nself.g = g",
+        "d = src()\nhandlers['a'] = lambda: sink(d)  # reached",
+        "d = src()\nasync def g():\n    sink(d)  # reached\nstart(g())",
+        "d = src()\n@route('/')\ndef g():\n    sink(d)  # reached",
+        "d = src()\n@route(lambda: sink(d))  # reached\ndef g():\n    pass",
+        "d = src()\nreturn [lambda: sink(d) for _ in range(3)]  # reached",
+        "return [lambda: sink(d) for d in src()]  # reached",
+        "d = src()\nif (g := lambda: sink(d)):  # reached\n    g()",
+        // A method of a local class.
+        "d = src()\nclass A:\n    def m(self):\n        sink(d)  # reached\nrun(A())",
+        "d = src()\nclass A(B):\n    m = lambda self: sink(d)  # reached\nrun(A())",
+    ] {
+        check_python(body);
+        check_python(
+            &body
+                .replace("src()", "clean(src())")
+                .replace("# reached", ""),
+        );
+    }
+}
+
+#[test]
+fn what_a_python_inner_function_writes_is_seen_outside() {
+    for body in [
+        "x = ''\ndef g():\n    nonlocal x\n    x = src()\nrun(g)\nsink(x)  # reached",
+        "x = ''\ndef g():\n    nonlocal x\n    x = src()\nsink(x)\ng()\nsink(x)  # reached",
+        // Without `nonlocal` it writes to a variable of its own.
+        "x = ''\ndef g():\n    x = src()\n    use(x)\nrun(g)\nsink(x)",
+        // `global` is a third variable.
+        "x = ''\ndef g():\n    global x\n    x = src()\nrun(g)\nsink(x)",
+        "x = []\ndef g():\n    x.append(src())\nrun(g)\nsink(x)  # reached",
+        "x = {}\nrun(lambda: x.update(a=src()))\nsink(x)  # reached",
+        "x = {}\ndef g():\n    x['a'] = src()\nrun(g)\nsink(x['a'])  # reached",
+        "x = A()\ndef g():\n    x.a = src()\nrun(g)\nsink(x.a)  # reached\nsink(x.b)",
+        "x = ''\ndef g(v):\n    nonlocal x\n    x = v\ng(src())\nsink(x)  # reached",
+        "x = ''\ndef g(v):\n    nonlocal x\n    x = v\ng('a')\nsink(x)",
+        "d = src()\nget = lambda: d\nsink(get())  # reached",
+        "d = src()\nget = lambda: 'a'\nsink(get())",
+        "x = ''\nwhile more():\n    def g():\n        nonlocal x\n        x = src()\n    g()\nsink(x)  # reached",
+        // A generator runs when something takes values from it.
+        "d = ''\ndef g():\n    yield sink(d)  # reached\nit = g()\nd = src()\nnext(it)",
+        "d = ''\ndef g():\n    return sink(d)\nit = g()\nd = src()\nnext(it)",
+    ] {
+        check_python(body);
+    }
+}
+
+#[test]
+fn a_python_default_argument_keeps_the_value_of_the_definition() {
+    for body in [
+        "d = src()\nrun(lambda d=d: sink(d))  # reached\nd = ''",
+        "d = ''\nrun(lambda d=d: sink(d))\nd = src()",
+        "d = ''\nrun(lambda: sink(d))  # reached\nd = src()",
+        "d = src()\ndef g(a, b=d, *, c=d.x):\n    sink(a)\n    sink(b)  # reached\n    sink(c)  # reached\nrun(g)",
+        "d = src()\ndef g(a: str, b: str = d):\n    sink(a)\n    sink(b)  # reached\nrun(g)",
+        "def g(d=src()):\n    sink(d)  # reached\nrun(g)",
+        "d = src()\ndef g(e=''):\n    sink(e)\nrun(g)",
+    ] {
+        check_python(body);
+    }
+}
+
+#[test]
+fn python_scopes_decide_which_variable_is_captured() {
+    for body in [
+        "d = src()\ndef g(d):\n    sink(d)\nrun(g)",
+        "d = src()\ndef g():\n    d = ''\n    sink(d)\nrun(g)",
+        "d = src()\ndef g():\n    return [sink(d) for d in ['a']]\nrun(g)",
+        // The body of a class is not a scope that its functions see.
+        "d = src()\nclass A:\n    d = ''\n    def m(self):\n        sink(d)  # reached\nrun(A())",
+        "d = ''\nclass A:\n    d = src()\n    def m(self):\n        sink(d)\nrun(A())",
+        // Several levels.
+        "d = src()\ndef g():\n    def h():\n        sink(d)  # reached\n    run(h)\nrun(g)",
+        "d = src()\ndef g():\n    d = ''\n    def h():\n        sink(d)\n    run(h)\nrun(g)",
+        "x = ''\ndef g():\n    def h():\n        nonlocal x\n        x = src()\n    run(h)\nrun(g)\nsink(x)  # reached",
+        "d = src()\ndef h():\n    sink(d)  # reached\ndef g():\n    h()\ng()",
+        "d = src()\ndef g(n):\n    sink(d)  # reached\n    g(n - 1)\ng(3)",
+        "d = ''\ndef g(n):\n    sink(d)\n    g(n - 1)\ng(3)",
+    ] {
+        check_python(body);
+    }
+}
+
+#[test]
+fn python_decorators_and_objects_are_followed_through_captured_variables() {
+    // The wrapper that a decorator returns captures what the decorator was given.
+    check(
+        "python",
+        "def label(name):\n    def wrap(fn):\n        def call(*args):\n            sink(name)  # reached\n            \
+         sink(fn)\n            return fn(*args)\n        return call\n    return wrap\n\
+         def f():\n    label(src())(work)\n",
+    );
+    // Calls on captured objects.
+    check(
+        "python",
+        "class Box:\n    def put(self, v):\n        self.v = v\n    def show(self):\n        sink(self.v)  # reached\n    \
+         def quiet(self):\n        sink(self.w)\n\
+         def f():\n    box = Box()\n    run(lambda: box.put(src()))\n    run(lambda: box.show())\n    run(lambda: box.quiet())\n",
+    );
+    check(
+        "python",
+        "class A:\n    def show(self, v):\n        sink(v)  # reached\n    def f(self):\n        run(lambda: self.show(src()))\n",
+    );
+}
+
+/// The source text of every place the report says was not followed.
+fn gaps(code: &str, report: &Value) -> Vec<String> {
+    let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+    let text = |gap: &Value| {
+        let [start, end] = ["start_byte", "end_byte"].map(|at| gap[at].as_u64().unwrap() as usize);
+        code[start..end].to_string()
+    };
+    diagnostics.iter().map(text).collect()
+}
+
+#[test]
+fn only_what_is_not_followed_is_reported_as_incomplete() {
+    for (language, code) in [
+        (
+            "python",
+            "def f(p):\n    x = src()\n    def g():\n        nonlocal x\n        x = x + p\n    g()\n    \
+             h = lambda y: y\n    return h(x)\n\ndef k():\n    sink(1)\n",
+        ),
+        (
+            "go",
+            "package m\nfunc f() {\n\tx := src()\n\tg := func() { x = x + \"a\" }\n\tg()\n}\nfunc h() { sink(1) }\n",
+        ),
+    ] {
+        let report = check(language, code);
+        assert_eq!(gaps(code, &report), Vec::<String>::new(), "{code}");
+    }
+    // An unknown function in the inner one may hide a sink.
+    for (language, code) in [
+        (
+            "python",
+            "def f():\n    x = src()\n    run(lambda: unknown(x))\n    sink(1)\n",
+        ),
+        (
+            "go",
+            "package m\nfunc f() {\n\tx := src()\n\tgo func() { unknown(x) }()\n\tsink(1)\n}\n",
+        ),
+    ] {
+        let report = check(language, code);
+        let found = gaps(code, &report);
+        assert!(
+            found.contains(&"unknown(x)".to_string()),
+            "{found:?}\n{code}"
+        );
+    }
+    // What an unknown caller passes, and gets back, is not seen.
+    let code = "def f():\n    x = src()\n    def g(t):\n        t.v = x\n    run(g)\n    sink(1)\n";
+    let report = check("python", code);
+    assert_eq!(gaps(code, &report), ["def g(t):\n        t.v = x"]);
+    // A module variable is not a captured one.
+    let code = "x = src()\ndef f():\n    run(lambda: sink(x))\n";
+    let report = check("python", code);
+    assert_eq!(gaps(code, &report), ["x"]);
+}
+
+#[test]
+fn a_trace_shows_where_the_variable_is_captured() {
+    for (language, code, expected) in [
+        (
+            "go",
+            "package m\nfunc f() {\n\td := src()\n\trun(func() {\n\t\tuse(d)\n\t\tsink(d)\n\t})\n}\n",
+            [
+                ("source", 3),
+                ("propagation", 3),
+                ("call", 4),
+                ("parameter", 5),
+                ("sink", 6),
+            ]
+            .as_slice(),
+        ),
+        (
+            "python",
+            "def f():\n    x = ''\n    def g():\n        nonlocal x\n        x = src()\n    run(g)\n    sink(x)\n",
+            &[("source", 5), ("propagation", 5), ("call", 3), ("sink", 7)],
+        ),
+    ] {
+        let report = scan(language, code);
+        let trace = report["findings"][0]["trace"].as_array().unwrap();
+        let steps: Vec<(&str, u64)> = trace
+            .iter()
+            .map(|step| {
+                (
+                    step["kind"].as_str().unwrap(),
+                    step["start_line"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(steps, expected, "{code}{trace:?}");
+        if language == "go" {
+            assert_eq!(trace[3]["message"], "captured variable d");
+        }
+    }
+}
+
 #[test]
 fn a_go_literal_knows_the_types_of_its_variables() {
     check(
@@ -278,10 +492,20 @@ fn an_inner_function_that_outlives_the_one_around_it_sees_later_values() {
 
 #[test]
 fn a_captured_parameter_that_is_replaced_does_not_change_the_argument() {
-    check(
-        "go",
-        "package m\nfunc g(c string) {\n\tfunc() { func() { c = src() }() }()\n\tsink(c) // reached\n}\n\
+    for (language, code) in [
+        (
+            "python",
+            "def g(c):\n    def h():\n        nonlocal c\n        c = src()\n    h()\n    sink(c)  # reached\n\
+             def m(c):\n    def h():\n        c.append(src())\n    h()\n\
+             def f():\n    x = ''\n    g(x)\n    sink(x)\n    y = []\n    m(y)\n    sink(y)  # reached\n",
+        ),
+        (
+            "go",
+            "package m\nfunc g(c string) {\n\tfunc() { func() { c = src() }() }()\n\tsink(c) // reached\n}\n\
              func m(c *T) { func() { c.v = src() }() }\n\
              func f(y *T) {\n\tx := \"\"\n\tg(x)\n\tsink(x)\n\tm(y)\n\tsink(y.v) // reached\n}\n",
-    );
+        ),
+    ] {
+        check(language, code);
+    }
 }

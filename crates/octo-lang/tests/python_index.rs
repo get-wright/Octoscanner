@@ -87,7 +87,7 @@ fn records_probed_missing_paths_and_heuristic_src_root() {
 }
 
 #[test]
-fn decorators_getattr_importlib_module_getattr_and_nonlocal_emit_precision_gaps() {
+fn decorators_getattr_importlib_module_getattr_and_global_emit_precision_gaps() {
     let f0_text: Arc<str> = Arc::from(
         r#"
 import importlib
@@ -95,7 +95,7 @@ import importlib
 @my_decorator
 def view(x):
     def inner():
-        nonlocal x
+        global x
         x = 1
     inner()
     getattr(obj, "run")(x)

@@ -955,28 +955,6 @@ def c():
         ),
         (
             "\
-def a():
-    x = src()
-    def inner():
-        sink(x)
-    inner()
-",
-            "x",
-        ),
-        (
-            "\
-def a(x):
-    def inner():
-        sink(x)
-    inner()
-
-def b():
-    a(src())
-",
-            "x",
-        ),
-        (
-            "\
 g = None
 
 def set_it():

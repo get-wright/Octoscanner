@@ -1265,9 +1265,9 @@ fn unresolved_call_gaps_match_cold_scan_across_edits() {
             "helper gains a closure without touching specs",
             "h.py",
             "def helper(value):\n    def inner():\n        return value\n",
-            2,
+            1,
         ),
-        ("unrelated file", "u.py", "def u():\n    pass\n", 2),
+        ("unrelated file", "u.py", "def u():\n    pass\n", 1),
         (
             "helper forwards to a second file",
             "h.py",

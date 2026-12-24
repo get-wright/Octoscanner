@@ -5,6 +5,7 @@
 //! `from m import *` honoring static `__all__`, direct calls, and methods on locally known
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
+use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind, IlNodeId,
@@ -278,6 +279,9 @@ pub struct PyFuncSummary {
     pub local_bindings: Vec<LocalBindingFact>,
     /// Call instructions present in this callable's CFG.
     pub calls: Vec<PyCallHint>,
+    pub inner_calls: Vec<InnerCall>,
+    /// The variables it captures from the functions around it.
+    pub captures: Vec<SymbolId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -390,6 +394,8 @@ pub fn extract_file_index_summary(
             param_type_hints: Vec::new(),
             local_bindings,
             calls,
+            inner_calls: inner_calls(mod_cfg, ast),
+            captures: Vec::new(),
         });
     }
 
@@ -422,7 +428,7 @@ pub fn extract_file_index_summary(
                     .collect(),
                 is_method: false,
                 is_decorated: false,
-                is_module: cfg.name.is_none(),
+                is_module: false,
                 has_closure_mutation: false,
                 origin: cfg.origin,
                 local_imports: Vec::new(),
@@ -430,12 +436,18 @@ pub fn extract_file_index_summary(
                 param_type_hints: Vec::new(),
                 local_bindings,
                 calls,
+                inner_calls: inner_calls(cfg, ast),
+                captures: captured_symbols(cfg),
             });
         }
     }
 
     summary.funcs.sort_unstable_by_key(|f| f.callable);
     summary
+}
+
+fn captured_symbols(cfg: &octo_core::FunctionCfg) -> Vec<SymbolId> {
+    cfg.nesting.captures.iter().map(|var| var.symbol).collect()
 }
 
 struct SummaryExtractor<'a> {
@@ -638,7 +650,7 @@ impl<'a> SummaryExtractor<'a> {
             .map(|pn| extract_param_type_hints(self.ast, pn))
             .unwrap_or_default();
 
-        // Check for `nonlocal`/`global` statements inside this function body (without descending into nested defs).
+        // Check for `global` statements inside this function body (without descending into nested defs).
         let mut closure_mutation_spans = Vec::new();
         if let Some(b) = body_node {
             collect_closure_mutations(self.ast, b, &mut closure_mutation_spans);
@@ -694,6 +706,8 @@ impl<'a> SummaryExtractor<'a> {
             param_type_hints,
             local_bindings,
             calls,
+            inner_calls: cfg.map(|c| inner_calls(c, self.ast)).unwrap_or_default(),
+            captures: cfg.map(captured_symbols).unwrap_or_default(),
         });
 
         if let Some(name) = fn_name {
@@ -720,10 +734,7 @@ fn collect_closure_mutations(ast: &NormalizedAst, node_id: AstNodeId, out: &mut 
     match node.kind {
         AstNodeKind::FunctionDef | AstNodeKind::ClassDef | AstNodeKind::Lambda => {}
         AstNodeKind::ControlJump
-            if matches!(
-                node.detail,
-                AstNodeDetail::Jump(JumpKind::Global | JumpKind::Nonlocal)
-            ) =>
+            if matches!(node.detail, AstNodeDetail::Jump(JumpKind::Global)) =>
         {
             out.push(node.span);
         }
@@ -1299,6 +1310,8 @@ fn resolve_file_calls_with_resolver(
     resolver: &mut PyResolver<'_>,
     out_sites: &mut Vec<(CallSiteKey, CallSiteMeta)>,
 ) {
+    // A function comes before the ones inside it, which see its variables.
+    let mut classes_in_file: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
     for f in &s.funcs {
         let Some(&caller_fid) = local_to_func.get(&(s.file_id, f.callable)) else {
             continue;
@@ -1308,7 +1321,10 @@ fn resolve_file_calls_with_resolver(
         let nested_map = file_func_nested.get(&caller_fid);
 
         // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
-        let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
+        let captured = f.captures.iter();
+        let mut var_classes: FxHashMap<SymbolId, BTreeSet<ClassId>> = captured
+            .filter_map(|&var| Some((var, classes_in_file.get(&var)?.clone())))
+            .collect();
         for b in &f.local_bindings {
             match b {
                 LocalBindingFact::IsSelf { var } => {
@@ -1378,7 +1394,15 @@ fn resolve_file_calls_with_resolver(
             closure_mutating: func_has_closure_mutation,
             max_poly,
         };
+        out_sites.extend(inner_call_sites(
+            local_to_func,
+            (s.file_id, f.callable),
+            &f.inner_calls,
+        ));
         for call in &f.calls {
+            if f.inner_calls.iter().any(|inner| inner.instr == call.instr) {
+                continue;
+            }
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let (resolution, receiver_binds_self) = resolve_call_site(&call_ctx, call, resolver);
             out_sites.push((
@@ -1391,6 +1415,7 @@ fn resolve_file_calls_with_resolver(
                 },
             ));
         }
+        classes_in_file.extend(var_classes);
     }
 }
 
