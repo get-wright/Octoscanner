@@ -15,7 +15,7 @@ use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
     extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
     is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
-    strip_template_args,
+    strip_template_args, without_value,
 };
 use crate::header_lookup::{Fitting, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude};
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
@@ -23,7 +23,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NameUse, NormalizedAst, OriginSpan,
-    ProgramModel,
+    ProgramModel, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -140,18 +140,18 @@ pub fn lower_cpp_file_and_extract_summary(
 fn callee_names(ast: &NormalizedAst, callee: Option<AstNodeId>, written: &str) -> Vec<String> {
     let recorded = callee.into_iter().flat_map(|callee| ast.names.of(callee));
     let found: Vec<NameUse> = recorded.filter(|name| name.certain).collect();
-    let full = found.iter().map(|found| {
-        let name = ast.names.text(found.name).replace('.', "::");
-        match name.contains("::") {
-            true => name,
-            false => format!("::{name}"),
-        }
-    });
-    let mut names: Vec<String> = full.collect();
+    let full = found.iter().map(|found| ast.names.text(found.name));
+    let mut names: Vec<String> = full
+        .map(|name| format!("::{}", name.replace('.', "::")))
+        .collect();
     // No name is recorded for a function of the file's own global scope, nor for one that a
     // `using namespace` brings from another file.
     if !written.contains("::") || found.iter().all(|name| name.or_own) {
-        names.push(written.to_string());
+        // A `using` may bring what `::a::f` names, so only a found name is a full one.
+        let path = written
+            .strip_prefix("::")
+            .filter(|path| path.contains("::"));
+        names.push(path.unwrap_or(written).to_string());
     }
     names
 }
@@ -288,11 +288,8 @@ fn class_members(ast: &NormalizedAst, body: AstNodeId) -> Vec<(String, bool)> {
                 .filter(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)
                 .skip(1);
             for &declarator in declarators {
-                let target = match ast.node(declarator).kind {
-                    AstNodeKind::Assign => ast.child_ids(declarator)[0],
-                    _ => declarator,
-                };
-                if let Some(name) = extract_declarator_ident(ast, target, false) {
+                let target = without_value(ast, declarator);
+                if let Some(name) = target.and_then(|t| extract_declarator_ident(ast, t, false)) {
                     members.push((ast.node_text(name).trim().to_string(), false));
                 }
             }
@@ -827,34 +824,23 @@ pub fn build_cpp_program_model_from_summaries(
     let functions_named = |callee_clean: &str, f: &CppFuncSummary| -> Vec<usize> {
         let mut candidate_idxs: Vec<usize> = Vec::new();
         if let Some((scope, short)) = callee_clean.rsplit_once("::") {
+            // `::a::f` is looked up nowhere else, `a::f` also from the caller's namespace.
+            let is_full = callee_clean.starts_with("::");
             let scope = scope.trim_start_matches("::");
-            if scope.is_empty() {
-                // Global scope `::f`.
-                if let Some(list) = free_by_ns_name.get(&(String::new(), short.to_string())) {
-                    candidate_idxs.extend_from_slice(list);
-                }
-            } else if let Some(list) = free_by_ns_name.get(&(scope.to_string(), short.to_string()))
-            {
+            let key = (scope.to_string(), short.to_string());
+            let nested = (format!("{}::{scope}", f.namespace), short.to_string());
+            if let Some(list) = free_by_ns_name.get(&key) {
                 candidate_idxs.extend_from_slice(list);
-            } else {
-                // Nested namespace relative to caller (`a::b::f` from inside `a`).
-                if !f.namespace.is_empty() {
-                    let nested = format!("{}::{scope}", f.namespace);
-                    if let Some(list) = free_by_ns_name.get(&(nested, short.to_string())) {
-                        candidate_idxs.extend_from_slice(list);
-                    }
-                }
+            } else if !is_full && let Some(list) = free_by_ns_name.get(&nested) {
+                candidate_idxs.extend_from_slice(list);
+            } else if let Some(list) = methods_by_class_name.get(&key) {
                 // Static class method call (`Widget::helper(...)`).
-                if candidate_idxs.is_empty()
-                    && let Some(list) =
-                        methods_by_class_name.get(&(scope.to_string(), short.to_string()))
-                {
-                    for &idx in list {
-                        if !indexed_funcs[idx].f.is_method {
-                            candidate_idxs.push(idx);
-                        }
-                    }
-                }
+                let is_meant = |idx: &usize| {
+                    let IndexedFunc { f, .. } = indexed_funcs[*idx];
+                    let class = f.class_name.as_deref().map(strip_template_args);
+                    !f.is_method && (!is_full || class == Some(scope))
+                };
+                candidate_idxs.extend(list.iter().copied().filter(is_meant));
             }
         } else {
             // Unqualified call precedence (ADR 0002):
@@ -997,19 +983,20 @@ pub fn build_cpp_program_model_from_summaries(
                     let own =
                         visible_if(&|cand| !cand.f.is_internal || cand.file == summary.file_id);
                     let (targets, tied) = best(&own);
-                    let own = Found {
+                    let mut own = Found {
+                        in_reach: !own.is_empty(),
                         targets,
                         tied,
                         certain: None,
                     };
-                    // Those of a header whose `#include` was not found come last, and what is
-                    // known about a library function goes before them.
-                    if !own.targets.is_empty() || is_known_library_call(call) {
+                    // Those of a header whose `#include` was not found come last.
+                    if !own.targets.is_empty() {
                         return own;
                     }
                     let in_text = visible_if(&|cand| {
                         cand.f.is_internal && lookup.may_include(&text, cand.file)
                     });
+                    own.in_reach |= !in_text.is_empty();
                     // An overload is chosen for each header on its own, since only one of several
                     // may be meant.
                     let by_file =
@@ -1029,8 +1016,10 @@ pub fn build_cpp_program_model_from_summaries(
                     let Some(mut guess) = lookup.guess(&text, names, max_poly, candidates) else {
                         return own;
                     };
-                    guess.certain &= !may_differ;
+                    // The library function of that name may be meant as well.
+                    guess.certain &= !may_differ && !is_known_library_call(call);
                     Found {
+                        in_reach: true,
                         tied: guess.targets.len() > 1,
                         certain: Some(guess.certain),
                         targets: guess.record(call.origin, incomplete).targets().to_vec(),
@@ -1060,6 +1049,7 @@ pub fn build_cpp_program_model_from_summaries(
                             mut targets,
                             tied,
                             certain,
+                            in_reach,
                         } = find_targets(
                             cands,
                             &[&member],
@@ -1067,7 +1057,7 @@ pub fn build_cpp_program_model_from_summaries(
                             &call.arg_types,
                             &mut incomplete_set,
                         );
-                        if !targets.is_empty() {
+                        if in_reach {
                             if targets.len() > max_poly {
                                 targets.truncate(max_poly);
                                 incomplete_set.insert(IncompleteSiteKey::new(
@@ -1313,6 +1303,7 @@ pub fn build_cpp_program_model_from_summaries(
                         mut targets,
                         tied,
                         certain,
+                        in_reach,
                     } = find_targets(
                         &candidate_idxs,
                         &names,
@@ -1320,7 +1311,7 @@ pub fn build_cpp_program_model_from_summaries(
                         &call.arg_types,
                         &mut incomplete_set,
                     );
-                    if !targets.is_empty() {
+                    if in_reach {
                         if targets.len() > max_poly {
                             targets.truncate(max_poly);
                             incomplete_set.insert(IncompleteSiteKey::new(
@@ -1389,6 +1380,8 @@ pub fn build_cpp_program_model_from_summaries(
 /// The functions a call may mean.
 struct Found {
     targets: Vec<FuncId>,
+    /// There are functions that the call may mean, even if none of them fits.
+    in_reach: bool,
     tied: bool,
     /// Set when they come from headers that were guessed: whether the call surely means one.
     certain: Option<bool>,
@@ -1402,8 +1395,13 @@ fn both_certain(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     }
 }
 
+/// The resolution of a call that may mean functions of the project, of which `targets` fit.
 fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certain: Option<bool>) -> CallResolution {
     match certain {
+        _ if targets.is_empty() => CallResolution::Guessed {
+            targets,
+            certain: false,
+        },
         Some(certain) => CallResolution::Guessed { targets, certain },
         None if is_virtual || targets.len() > 1 => CallResolution::PolymorphicMayTaint(targets),
         None => CallResolution::Resolved(targets),
@@ -1413,8 +1411,7 @@ fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certain: Option<bool>) 
 /// Whether a call by this name is a conversion to a built-in or standard type, or an operator
 /// spelled like a call. None of these names can be a function of the project.
 fn is_cpp_conversion(name: &str) -> bool {
-    let name = name.trim_start_matches("::");
-    let name = name.strip_prefix("std::").unwrap_or(name);
+    let name = without_std_prefix(name);
     is_builtin_type_word(name)
         || matches!(
             name,
@@ -1490,11 +1487,9 @@ fn is_known_library_name(call: &CppCallHint, name: &str) -> bool {
                 "c_str" | "data" | "size" | "length" | "empty" | "begin" | "end" | "substr"
             );
     }
-    let name = name.trim_start_matches("::");
-    let name = name.strip_prefix("std::").unwrap_or(name);
     is_known_c_stdlib_fn(name)
         || matches!(
-            name,
+            without_std_prefix(name),
             "move"
                 | "forward"
                 | "to_string"

@@ -104,7 +104,7 @@ except ImportError:
 A search for `html.escape(...)` reports `escape(x)`, because it may be that. But a sanitizer or a `pattern-not` hides something, and hiding is only right if the name surely is the import. So:
 
 - a sanitizer matches only through names that cannot be the project's own;
-- a `pattern-not` excludes a match only through such names, unless the match itself rests on the same possible names;
+- a `pattern-not` excludes a match only through such names, unless the match itself rests on the same possible names, each as the same import: what is `a.f` on one path is not `b.f` there, while a name that is only passed on may be either;
 - a `pattern-not` inside a sanitizer excludes already if the name is possible, since that too makes the sanitizer match less;
 - two names under one metavariable, as in `clean($X, $X)`, are surely the same only if both are surely imports, and come from the same place, whichever modules or namespaces pass them on. If they only may be the same, the match counts as resting on these two names, also where they are part of something larger, as in `clean(k(a), k(b))`.
 
@@ -158,6 +158,7 @@ A name is followed through at most 32 steps from module to module, and one name 
 - **Values that hold a function**: `h = subprocess.run; h(x)`. The references miss this as well.
 - **C++ types that rename a type**: `using S = std::string;` and `typedef`. The references miss these as well.
 - **C++ overloads added later.** `using a::f` brings the functions declared before it. Those that `a` declares after it are taken for possible as well.
+- **C++ functions that a nearer one hides.** A function declared in a namespace hides those of the same name that a `using namespace` brings from further out. Calls in taint analysis are followed into both, so a finding in the hidden one is false.
 - **C++ alternatives chosen by `#ifdef`.** After `using a::f;` in one branch and `using b::f;` in the other, `f` counts as a pair of overloads. Neither is sure, so `f` does not clean, even if a rule names both as sanitizers.
 - **C++ headers.** A `using` or a declaration inside a header is seen in the view that taint rules use, where headers are filled in, and not by search rules, which read the file as it is written.
 - **C++ template arguments**: `std::vector<std::string>` in a rule does not match `vector<string>`. The name `vector` is resolved, but the text between the brackets is compared as written.

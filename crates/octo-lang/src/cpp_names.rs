@@ -702,8 +702,10 @@ impl<'a> Resolver<'a> {
             names = self.members(&names, part);
         }
         let written = parts.join(".");
-        for name in names.into_iter().filter(|name| name.text != written) {
-            self.record(id, name);
+        if names.iter().any(|name| name.text != written) {
+            for name in names {
+                self.record(id, name);
+            }
         }
     }
 }

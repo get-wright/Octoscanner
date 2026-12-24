@@ -62,8 +62,8 @@ impl From<bool> for Same {
 }
 
 /// What a match takes for granted: that these two parts of the code are the same or, if it is one
-/// part, that a name there is the import it may be.
-pub(crate) type Doubt = (AstNodeId, AstNodeId);
+/// part, that a name there is the import it may be. That is the last part, if it is known.
+pub(crate) type Doubt = (AstNodeId, AstNodeId, Option<NameId>);
 
 /// What is taken for granted where two parts of the code that may be the same count as that: each
 /// is the import it may be.
@@ -73,10 +73,10 @@ pub(crate) fn doubts_between(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) ->
     let unsure = meant
         .iter()
         .filter(|(_, meant)| one_import && !meant.surely);
-    let doubts: Vec<Doubt> = unsure.map(|&(id, _)| (id, id)).collect();
+    let doubts: Vec<Doubt> = unsure.map(|&(id, _)| (id, id, None)).collect();
     if doubts.is_empty() {
         // Which of its imports a name is depends on the other one.
-        return vec![(a, b)];
+        return vec![(a, b, None)];
     }
     doubts
 }
@@ -87,9 +87,11 @@ pub(crate) fn is_doubted(ast: &NormalizedAst, doubts: &[Doubt], doubt: Doubt) ->
     let same = |a: AstNodeId, b: AstNodeId| {
         a == b || (ast.node_text(a) == ast.node_text(b) && ast.names.of(a).eq(ast.names.of(b)))
     };
-    let (a, b) = doubt;
-    let mut known = doubts.iter();
-    known.any(|&(c, d)| (same(a, c) && same(b, d)) || (same(a, d) && same(b, c)))
+    let (a, b, import) = doubt;
+    doubts.iter().any(|&(c, d, other)| {
+        let fits = import.is_none() || other.is_none() || import == other;
+        fits && ((same(a, c) && same(b, d)) || (same(a, d) && same(b, c)))
+    })
 }
 
 /// Compares two bindings of one metavariable; `None` when both are whole nodes, whose structure
@@ -335,8 +337,8 @@ impl RuleNames {
 pub(crate) struct ImportedMatch {
     /// The holes it fills.
     pub(crate) holes: Vec<(u32, Binding)>,
-    /// See [`FullName::or_own`].
-    pub(crate) or_own: bool,
+    /// Set if the name may also be the project's own.
+    pub(crate) doubt: Option<Doubt>,
 }
 
 /// The ways a dotted name in a rule matches what `src_id` was imported as. What is written at
@@ -379,8 +381,10 @@ pub(crate) fn imported_matches(
     found
         .filter_map(|found| {
             let holes = fill(pattern, &parts, source, src_id, found, holes)?;
-            let or_own = found.or_own;
-            Some(ImportedMatch { holes, or_own })
+            // What is passed on is one of the other names, but not which.
+            let import = (!found.passed_on).then_some(found.name);
+            let doubt = found.or_own.then_some((src_id, src_id, import));
+            Some(ImportedMatch { holes, doubt })
         })
         .collect()
 }
