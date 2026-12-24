@@ -59,7 +59,7 @@ int main(int argc,char**v) {
 === conditional-without-middle
 int main() {
     char *p = src() ?: "x";
-    sink(p); //~ report, gap #26
+    sink(p); //~ report
 }
 
 === assignment-in-if
@@ -289,4 +289,83 @@ int main() {
 void logit(const char *fmt, ...) { sink(fmt); } //~ report
 int main() {
     logit(src(), 1);
+}
+
+=== conditional-without-middle-nested
+static char *f(char *p) {
+    sink(p); //~ report
+    return p;
+}
+int main(int argc, char **v) {
+    char *z = argc > 5 ? "q" : 0;
+    char *p = z ?: (argc > 9 ? "x" : f(src()));
+    sink(p); //~ report
+    sink(z ?: "a");
+}
+
+=== write-in-operand-that-may-not-run
+int main() {
+    char *p = src(), *r = src(), *s = src(), *t = src(), *u = src(), *q;
+    char a[] = "a";
+    int one = nsrc() > 0;
+    q = a ?: (p = "x");
+    sink(p); //~ report
+    q = one ? "a" : (r = "x");
+    sink(r); //~ report
+    int n = one || (s = "x");
+    sink(s); //~ report
+    n = !one && (t = "x");
+    sink(t); //~ report
+    q = one ? (u = "a") : (u = "x");
+    sink(u);
+    p = src();
+    q = (p = "x") ?: "y";
+    sink(p);
+    sink(q);
+}
+
+=== value-of-operand-that-may-not-run
+int main() {
+    char *a = 0, *p = "x", *q = "y";
+    char *v = a ?: (p = src());
+    sink(p); //~ report
+    sink(v); //~ report
+    v = p ? (q = "x") : (q = src());
+    sink(a);
+    int i = 0;
+    char *s = src(), *c;
+    while (i < 3 && (c = s + i)) {
+        sink(c); //~ report
+        i++;
+    }
+}
+
+=== write-in-condition-that-guards
+int main() {
+    char *t[4] = {"a", "b", "c", 0};
+    int n = nsrc() > 0, i;
+    char *p = src(), *q = src(), *r = src(), *s = src(), *u = src(), *w = src();
+    if (n && (p = "x")) sink(p);
+    for (i = 0; i < 3 && (q = t[i]); i++) sink(q);
+    i = 0;
+    while (i < 3 && !((r = t[i]) == 0)) {
+        sink(r);
+        i++;
+    }
+    i = 0;
+    do i++;
+    while ((s = "x") && i < 3);
+    sink(s);
+    if (!n || (u = strdup("x")) == 0) return 1;
+    sink(u);
+    char *v = n && (w = "x") ? w : "k";
+    sink(v);
+}
+
+=== written-through-either-operand
+int main() {
+    char a[64] = "a", b[64] = "b", *p;
+    char *s = src();
+    strcpy((p = a) ? a : b, s);
+    sink(a); //~ report
 }

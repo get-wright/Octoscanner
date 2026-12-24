@@ -9,8 +9,8 @@ use octo_core::{
     ByteSpan, CallableId, FileCfgs, FileId, FuncId, FunctionCfg, IlNodeId, IncompleteCode,
     IncompleteCollector, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst,
     ProgramModel, RawFinding, RawSpecMatch, RawTraceStep, ReportHeader, RuleDescriptor, RuleId,
-    RuleMode, TraceStepKind, build_scan_report, classify_exit_code, render_human, render_json,
-    render_sarif,
+    RuleMode, TaintClauseKind, TraceStepKind, build_scan_report, classify_exit_code, render_human,
+    render_json, render_sarif,
 };
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
@@ -28,7 +28,7 @@ use octo_taint::{
     BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
     TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
     compute_lost_scope, compute_relevant_funcs, solve_taint_flows, solve_taint_rule,
-    solve_taint_rule_with_bound_specs, unanalyzed_matches,
+    solve_taint_rule_with_bound_specs, unanalyzed_matches, unanalyzed_matches_by_role,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -574,7 +574,7 @@ pub(crate) fn is_active_target_language(lang: LanguageId, active_langs: &[Langua
 #[derive(Clone, Default)]
 pub(crate) struct TuSpecs {
     pub(crate) bound: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
-    pub(crate) unanalyzed: Vec<IncompleteSiteKey>,
+    pub(crate) unanalyzed: Vec<(TaintClauseKind, IncompleteSiteKey)>,
 }
 
 pub(crate) fn bind_tu_taint_specs(
@@ -597,7 +597,7 @@ pub(crate) fn bind_tu_taint_specs(
             let bound =
                 bind_taint_specs_resolved(cfg, ast, raw_taint_specs, rid, indirect_sink_hints);
             if !bound.is_empty() {
-                for &site in bound.sinks.keys() {
+                for &site in &bound.sink_matches {
                     matched_indirect_sites.insert((cfg.callable, site));
                 }
                 for &site in bound.sources.keys() {
@@ -612,29 +612,36 @@ pub(crate) fn bind_tu_taint_specs(
     }
     let specs = TuSpecs {
         bound: bound_specs,
-        unanalyzed: unanalyzed_matches(file_cfgs, ast, raw_taint_specs),
+        unanalyzed: unanalyzed_matches_by_role(file_cfgs, ast, raw_taint_specs),
     };
     (specs, rule_ids)
 }
 
 /// The matches that no translation unit takes up. A header is analyzed once for each file that
-/// includes it, and can hold code that makes sense in only some of them.
+/// includes it, and can hold code that makes sense in only some of them. All matches in the body of
+/// a macro are at the place of its call, so a unit settles a place only if it loses none there.
 pub(crate) fn unanalyzed_in_all<'a>(
     units: impl Iterator<Item = &'a TuSpecs> + Clone,
 ) -> impl Iterator<Item = IncompleteSiteKey> {
-    let mut lost: FxHashSet<IncompleteSiteKey> = units
-        .clone()
-        .flat_map(|unit| unit.unanalyzed.iter().copied())
-        .collect();
+    let lost_in = |unit: &TuSpecs| -> FxHashSet<(TaintClauseKind, IncompleteSiteKey)> {
+        unit.unanalyzed.iter().copied().collect()
+    };
+    let mut lost: FxHashSet<_> = units.clone().flat_map(lost_in).collect();
     if !lost.is_empty() {
-        for (&(_, rule), bound) in units.flat_map(|unit| &unit.bound) {
-            for (file, span) in bound.places() {
-                let code = IncompleteCode::UnsupportedLanguageConstruct;
-                lost.remove(&IncompleteSiteKey::new(file, span, code, Some(rule)));
+        for unit in units {
+            let lost_here = lost_in(unit);
+            for (&(_, rule), bound) in &unit.bound {
+                for (role, file, span) in bound.places() {
+                    let code = IncompleteCode::UnsupportedLanguageConstruct;
+                    let place = (role, IncompleteSiteKey::new(file, span, code, Some(rule)));
+                    if !lost_here.contains(&place) {
+                        lost.remove(&place);
+                    }
+                }
             }
         }
     }
-    lost.into_iter()
+    lost.into_iter().map(|(_, site)| site)
 }
 
 pub(crate) fn remap_tu_headers(
@@ -660,7 +667,7 @@ pub(crate) fn remap_tu_headers(
     for bound in specs.bound.values_mut() {
         bound.remap_files(map_file);
     }
-    for site in &mut specs.unanalyzed {
+    for (_, site) in &mut specs.unanalyzed {
         site.file = map_file(site.file);
     }
 }
