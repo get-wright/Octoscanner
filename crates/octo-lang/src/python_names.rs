@@ -10,7 +10,6 @@
 //! inner function cannot find that where it was replaced before the function was created.
 
 use crate::ParseLimits;
-use crate::chain::subtree;
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star};
 use crate::python_cfg::{assigns, is_filled_literal};
 use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
@@ -1343,6 +1342,20 @@ impl<'a> Resolver<'a> {
         self.join(&left);
     }
 
+    /// Whether a `raise` or an import runs in `id`.
+    fn may_fail(&self, id: AstNodeId, is_left_early: bool) -> bool {
+        match self.ast.node(id).kind {
+            AstNodeKind::Raise => true,
+            // Before a `return`, it would only bring back what the names were.
+            AstNodeKind::Import => !is_left_early,
+            AstNodeKind::FunctionDef | AstNodeKind::Lambda => false,
+            _ => {
+                let mut parts = self.ast.child_ids(id).iter();
+                parts.any(|&part| self.may_fail(part, is_left_early))
+            }
+        }
+    }
+
     /// The object of a `with` may catch what the body raises, which may be after any part of it. Only
     /// a `raise` and an import count: to say of every body that it may not have run hides more.
     fn walk_with(&mut self, children: &[AstNodeId]) {
@@ -1353,13 +1366,7 @@ impl<'a> Resolver<'a> {
         let mut raised = self.scope().now.clone();
         self.walk(body);
         let is_left_early = self.scope().now.is_empty();
-        let may_fail = |id| match self.ast.node(id).kind {
-            AstNodeKind::Raise => true,
-            // Before a `return`, it would only bring back what the names were.
-            AstNodeKind::Import => !is_left_early,
-            _ => false,
-        };
-        if subtree(self.ast, body).into_iter().any(may_fail) {
+        if self.may_fail(body, is_left_early) {
             let mut names = Vec::new();
             self.bindings(body, &mut names);
             self.may_bind(&mut raised, &names);
