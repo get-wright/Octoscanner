@@ -223,6 +223,16 @@ pub(crate) fn function_params(ast: &NormalizedAst, function: AstNodeId) -> Optio
     }
 }
 
+/// Whether `id` is written as a list, tuple or set that is not empty (`[*rest]` may be).
+fn is_filled_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let is_list = matches!(
+        ast.node(id).detail,
+        AstNodeDetail::Container(ContainerKind::List | ContainerKind::Tuple | ContainerKind::Set)
+    );
+    let is_item = |&item: &AstNodeId| !ast.node_text(item).starts_with('*');
+    is_list && ast.child_ids(id).iter().any(is_item)
+}
+
 /// The name and the default value of a parameter that has one.
 pub(crate) fn param_default(
     ast: &NormalizedAst,
@@ -1256,6 +1266,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 else_bb,
             });
         };
+        if is_filled_literal(self.ast, iterable) {
+            // The loop runs, so the target surely gets a value.
+            self.assign_target(target, iter_rv.clone(), for_id, origin);
+        }
         self.lower_loop_common(else_clause, header, |b| {
             b.assign_target(target, iter_rv, for_id, origin);
             b.lower_stmt(body);

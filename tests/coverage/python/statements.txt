@@ -1153,3 +1153,14 @@ def main():
     sink(p) #~ report
     class p: pass
     sink(p)
+
+=== for-loop-over-literal
+def main():
+    p = src()
+    for p in ["a", "b"]:
+        pass
+    sink(p)
+    p = src()
+    for p in []:
+        pass
+    sink(p) #~ report
