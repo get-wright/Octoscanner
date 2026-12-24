@@ -1686,3 +1686,99 @@ def Make(x):
 --- pkg/__init__.py
 --- pkg/sub.py
 from m import Make
+
+=== raise-that-a-with-statement-catches
+--- a.py
+from contextlib import suppress
+from lib import show, save
+from other import late
+late("ok")
+from lib import late
+try:
+    import ends
+except ValueError:
+    pass
+show(src())
+save(src())
+with suppress(ValueError):
+    raise ValueError()
+def after():
+    late(src())
+after()
+from other import optional
+with suppress(ImportError):
+    from missing import optional
+def use():
+    optional(src())
+use()
+def inside(flag):
+    from other import once
+    if flag:
+        from lib import once
+        with suppress(ValueError):
+            raise ValueError()
+        once(src())
+    else:
+        once("ok")
+inside("yes")
+inside("")
+def returns(flag):
+    from lib import again
+    if flag:
+        from other import again
+        again("ok")
+        with suppress(ValueError):
+            return
+    again(src())
+returns("yes")
+returns("")
+--- lib.py
+from contextlib import suppress
+from other import show, save
+show("ok")
+save("ok")
+def show(x):
+    sink(x) #~ report
+from real import save
+def late(x):
+    sink(x) #~ report
+def once(x):
+    sink(x) #~ report, gap no-issue: code after a `raise` that a `with` statement catches
+def again(x):
+    sink(x) #~ report
+with suppress(ValueError):
+    raise ValueError()
+--- real.py
+def save(x):
+    sink(x) #~ report
+--- other.py
+def show(x):
+    sink(x)
+def save(x):
+    sink(x)
+def late(x):
+    sink(x)
+def once(x):
+    sink(x)
+def again(x):
+    sink(x)
+def last(x):
+    return x
+def optional(x):
+    sink(x) #~ report
+--- ends.py
+from other import last
+def last(x):
+    sink(x) #~ report
+from real import save as final
+import user
+raise ValueError()
+--- user.py
+from ends import last, final
+last(src())
+final(src())
+--- missing.py
+if len("ok") == 2:
+    raise ImportError()
+def optional(x):
+    return x

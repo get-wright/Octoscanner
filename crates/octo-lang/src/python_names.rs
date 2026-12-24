@@ -10,6 +10,7 @@
 //! inner function cannot find that where it was replaced before the function was created.
 
 use crate::ParseLimits;
+use crate::chain::subtree;
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star};
 use crate::python_cfg::{assigns, is_filled_literal};
 use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
@@ -201,6 +202,11 @@ struct State {
 }
 
 impl State {
+    /// Whether nothing is bound, as where the code cannot be reached.
+    fn is_empty(&self) -> bool {
+        self.named.is_empty() && !self.others.is_bound()
+    }
+
     fn get(&self, at: usize) -> Values {
         self.named.get(&at).copied().unwrap_or(self.others)
     }
@@ -338,6 +344,11 @@ pub(crate) fn resolve(
     if !resolver.tracked.is_empty() || !resolver.statements.is_empty() {
         resolver.enter(ScopeKind::Module, body, &[]);
         resolver.walk_all(body);
+        let module = resolver.scope();
+        if module.now.is_empty() {
+            // It ends with a `raise`: another module may have imported it before that.
+            module.now.clone_from(&module.ever);
+        }
         resolver.export(&mut exports);
         for function in std::mem::take(&mut resolver.later) {
             resolver.scopes.truncate(1);
@@ -1053,6 +1064,7 @@ impl<'a> Resolver<'a> {
                 self.join(&after);
             }
             AstNodeKind::Loop => self.walk_loop(id, children),
+            AstNodeKind::With => self.walk_with(children),
             AstNodeKind::Try => self.walk_try(children),
             _ if self.is_type_alias(id) => {
                 self.walk_all(&children[1..]);
@@ -1329,6 +1341,30 @@ impl<'a> Resolver<'a> {
             }
         }
         self.join(&left);
+    }
+
+    /// The object of a `with` may catch what the body raises, which may be after any part of it. Only
+    /// a `raise` and an import count: to say of every body that it may not have run hides more.
+    fn walk_with(&mut self, children: &[AstNodeId]) {
+        let Some((&body, items)) = children.split_last() else {
+            return;
+        };
+        self.walk_all(items);
+        let mut raised = self.scope().now.clone();
+        self.walk(body);
+        let is_left_early = self.scope().now.is_empty();
+        let may_fail = |id| match self.ast.node(id).kind {
+            AstNodeKind::Raise => true,
+            // Before a `return`, it would only bring back what the names were.
+            AstNodeKind::Import => !is_left_early,
+            _ => false,
+        };
+        if subtree(self.ast, body).into_iter().any(may_fail) {
+            let mut names = Vec::new();
+            self.bindings(body, &mut names);
+            self.may_bind(&mut raised, &names);
+            self.join(&raised);
+        }
     }
 
     /// A handler may start after any part of the body.
