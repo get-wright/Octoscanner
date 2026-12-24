@@ -160,6 +160,7 @@ impl ImportTargets {
 }
 
 /// What the names of one file mean.
+#[derive(Default)]
 pub(crate) struct ResolvedNames {
     pub(crate) names: ImportedNames,
     pub(crate) facts: Option<ImportFacts>,
@@ -173,17 +174,12 @@ pub(crate) fn resolve(
     targets: &ImportTargets,
     limits: &ParseLimits<'_>,
 ) -> Option<ResolvedNames> {
-    let names = match ast.language {
-        LanguageId::Python => return python_names::resolve(ast, targets, limits),
-        LanguageId::Go => return go_names::resolve(ast, targets, limits),
-        LanguageId::Cpp => cpp_names::resolve(ast, limits)?,
-        LanguageId::C => ImportedNames::default(),
-    };
-    Some(ResolvedNames {
-        names,
-        facts: None,
-        exceeded: false,
-    })
+    match ast.language {
+        LanguageId::Python => python_names::resolve(ast, targets, limits),
+        LanguageId::Go => go_names::resolve(ast, targets, limits),
+        LanguageId::Cpp => cpp_names::resolve(ast, limits),
+        LanguageId::C => Some(ResolvedNames::default()),
+    }
 }
 
 /// Returns the rules of a language whose results may differ in a file in which something no

@@ -15,14 +15,16 @@ use crate::ParseLimits;
 use crate::c_family::is_linkage_spec;
 use crate::cpp_cfg::{is_template_decl, strip_template_args};
 use crate::cpp_index::is_builtin_type_word;
+use crate::names::ResolvedNames;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNames,
-    ImportedNamesBuilder, LoopKind, NormalizedAst,
+    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNamesBuilder, LoopKind,
+    NormalizedAst,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::rc::Rc;
 
 /// `None` if the time for the file ran out.
-pub(crate) fn resolve(ast: &NormalizedAst, limits: &ParseLimits<'_>) -> Option<ImportedNames> {
+pub(crate) fn resolve(ast: &NormalizedAst, limits: &ParseLimits<'_>) -> Option<ResolvedNames> {
     let mut resolver = Resolver {
         ast,
         scopes: vec![Scope::default()],
@@ -30,6 +32,7 @@ pub(crate) fn resolve(ast: &NormalizedAst, limits: &ParseLimits<'_>) -> Option<I
         by_path: FxHashMap::default(),
         members: FxHashMap::default(),
         names: ImportedNamesBuilder::default(),
+        noted: 0,
     };
     resolver.by_path.insert(String::new(), 0);
     for &id in ast.child_ids(ast.root) {
@@ -38,7 +41,11 @@ pub(crate) fn resolve(ast: &NormalizedAst, limits: &ParseLimits<'_>) -> Option<I
         }
         resolver.walk(id);
     }
-    Some(resolver.names.finish())
+    Some(ResolvedNames {
+        exceeded: resolver.is_full(),
+        names: resolver.names.finish(),
+        facts: None,
+    })
 }
 
 fn is_namespace(text: &str) -> bool {
@@ -53,6 +60,8 @@ struct Scope<'a> {
     /// The full name of a namespace, with dots; empty for anything else.
     path: String,
     declared: FxHashSet<&'a str>,
+    /// Those of a class, which the bodies of its functions share.
+    members: Rc<FxHashSet<&'a str>>,
     /// Names that stand for another: by `using a::b` and `namespace x = a::b`.
     aliases: FxHashMap<&'a str, Vec<FullName>>,
     /// The namespaces of `using namespace`.
@@ -71,8 +80,12 @@ struct Resolver<'a> {
     /// The namespaces, which can be opened again.
     by_path: FxHashMap<String, usize>,
     /// The members of each class, for functions defined outside it.
-    members: FxHashMap<&'a str, FxHashSet<&'a str>>,
+    members: FxHashMap<&'a str, Rc<FxHashSet<&'a str>>>,
     names: ImportedNamesBuilder,
+    /// How much was noted so far: names, members, and the letters of namespaces. A few lines can
+    /// make that much: every name may be from each `using namespace`, and a class has all members
+    /// of its bases.
+    noted: usize,
 }
 
 /// Adds what another `using` brings to the names of something. The arguments choose between two
@@ -93,7 +106,7 @@ impl Scope<'_> {
     /// What `name` is if this scope has it: its name in a namespace, and those that it is passed
     /// on from. None of them for a name that is only this file's.
     fn names(&self, name: &str) -> Option<Vec<FullName>> {
-        let is_declared = self.declared.contains(name);
+        let is_declared = self.declared.contains(name) || self.members.contains(name);
         let passed_on = self.aliases.get(name);
         if !is_declared && passed_on.is_none() {
             return None;
@@ -111,7 +124,14 @@ impl Scope<'_> {
     }
 }
 
+/// How much is noted for one file, about four times for each node it can have.
+const MAX_NOTED: usize = 1_000_000;
+
 impl<'a> Resolver<'a> {
+    fn is_full(&self) -> bool {
+        self.noted > MAX_NOTED
+    }
+
     /// The scope that declarations go to.
     fn scope(&mut self) -> &mut Scope<'a> {
         let holds_more = |at: &&usize| !self.scopes[**at].is_template;
@@ -131,6 +151,11 @@ impl<'a> Resolver<'a> {
             declared,
             ..Scope::default()
         });
+    }
+
+    fn open_class(&mut self, members: Rc<FxHashSet<&'a str>>) {
+        self.open(FxHashSet::default());
+        self.scope().members = members;
     }
 
     /// The full names that `name` may have here. None if it has no other than what is written.
@@ -220,6 +245,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn walk(&mut self, id: AstNodeId) {
+        if self.is_full() {
+            return;
+        }
         let ast = self.ast;
         let node = ast.node(id);
         let children = ast.child_ids(id);
@@ -384,6 +412,10 @@ impl<'a> Resolver<'a> {
                     "" => part.to_string(),
                     outer => format!("{outer}.{part}"),
                 };
+                self.noted += path.len();
+                if self.is_full() {
+                    return;
+                }
                 at = match self.by_path.get(&path) {
                     Some(&known) => known,
                     None => {
@@ -416,8 +448,10 @@ impl<'a> Resolver<'a> {
                     for &member in ast.child_ids(child) {
                         self.member_names(member, &mut declared);
                     }
-                    self.members.insert(name, declared.clone());
-                    self.open(std::mem::take(&mut declared));
+                    self.noted += declared.len();
+                    let members = Rc::new(std::mem::take(&mut declared));
+                    self.members.insert(name, Rc::clone(&members));
+                    self.open_class(members);
                     self.walk_all(ast.child_ids(child));
                     self.around.pop();
                 }
@@ -437,7 +471,7 @@ impl<'a> Resolver<'a> {
             let mut parts = Vec::new();
             if self.path_parts(id, &mut parts) {
                 let members = parts.last().and_then(|name| self.members.get(name));
-                out.extend(members.into_iter().flatten());
+                out.extend(members.into_iter().flat_map(|members| members.iter()));
             } else {
                 pending.extend(ast.child_ids(id));
             }
@@ -630,7 +664,7 @@ impl<'a> Resolver<'a> {
                 self.around.push(at);
                 opened += 1;
             } else if let Some(members) = self.members.get(part) {
-                self.open(members.clone());
+                self.open_class(Rc::clone(members));
                 opened += 1;
             }
         }
@@ -670,6 +704,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn record(&mut self, id: AstNodeId, name: FullName) {
+        self.noted += 1;
         let name = self.names.intern(&name);
         self.names.insert(id, name);
     }

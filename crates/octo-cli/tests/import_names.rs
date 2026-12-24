@@ -2290,6 +2290,40 @@ fn a_name_with_too_many_meanings_is_reported() {
     assert!(codes(&files).contains(&limit("main.py")));
 }
 
+/// In C++ one file can make every name mean very much.
+#[test]
+fn a_cpp_file_with_too_many_names_is_reported() {
+    let lines = |count: usize, line: &dyn Fn(usize) -> String| -> String {
+        (0..count).map(|at| line(at) + "\n").collect()
+    };
+    let using = lines(3000, &|at| format!("using namespace a{at};"));
+    let calls = lines(3000, &|at| format!("f{at}(1);"));
+    // A class with many members, each with its body outside, is just long.
+    let members = lines(2000, &|at| format!("void f{at}();"));
+    let bodies = lines(2000, &|at| format!("void K::f{at}() {{ g(1); }}"));
+    let source = format!("using lib::g;\nstruct K {{\n{members}}};\n{bodies}");
+    let report = scan(
+        &[("m.cc", &source)],
+        &rule("cpp", pattern("lib::g(...)")),
+        &[],
+    );
+    assert_eq!(places(&report).len(), 2000);
+    let bases = lines(4000, &|at| {
+        format!("struct B{} : B{at} {{ void x{at}(); }};", at + 1)
+    });
+    for source in [
+        format!("{using}void g() {{\n{calls}}}\n"),
+        format!("namespace {} {{ void f(); }}\n", vec!["a"; 5000].join("::")),
+        bases,
+    ] {
+        let files = [("m.cc", &*source)];
+        let report = scan(&files, &rule("cpp", pattern("lib::f(...)")), &[]);
+        let diagnostics = &report["completeness"]["diagnostics"];
+        let mut codes = diagnostics.as_array().unwrap().iter().map(|d| &d["code"]);
+        assert!(codes.any(|code| code == "IMPORTED_NAME_BUDGET_EXCEEDED"));
+    }
+}
+
 /// `del` takes a name from the module again, so an `import *` does not bring it.
 #[test]
 fn a_deleted_name_is_not_passed_on() {

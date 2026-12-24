@@ -143,7 +143,7 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 
 ## Limits
 
-A name is followed through at most 32 steps from module to module, on which at most 1,024 `import *` are looked at to see whether they bring it (151 is the most in Django, the standard library and numpy), and one name keeps at most 62 different imports in a file. A file has at most 64 `import *`. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
+A name is followed through at most 32 steps from module to module, on which at most 1,024 `import *` are looked at to see whether they bring it (151 is the most in Django, the standard library and numpy), and one name keeps at most 62 different imports in a file. A file has at most 64 `import *`. In C++, at most a million notes are made for a file, such as one for each `using namespace` that a name may be from. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
 
 ## What is still missed
 
