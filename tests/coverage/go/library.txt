@@ -128,6 +128,74 @@ func method() {
 	sink(x) //~ clean, gap no-issue: methods of the elements of a list are not followed
 }
 
+=== object-with-defaults-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type inner struct{ Name string }
+
+type config struct {
+	Inner inner
+	Top   string
+}
+
+func text(name string) []byte {
+	return []byte(`{"Inner": {"Name": "` + name + `"}, "Top": "` + name + `"}`)
+}
+
+func nested() {
+	var c config
+	c.Inner.Name = "default"
+	json.Unmarshal(text(src()), &c)
+	sink(c.Inner.Name) //~ report
+}
+
+func inLiteral() {
+	c := config{Top: "default", Inner: inner{Name: "default"}}
+	sink(c.Top)
+	json.Unmarshal(text(src()), &c)
+	sink(c.Top) //~ report
+	sink(c.Inner.Name) //~ report
+	c.Top = "ok"
+	sink(c.Top)
+}
+
+func load(name string) (*config, error) {
+	c := config{Top: "default"}
+	err := json.Unmarshal(text(name), &c)
+	return &c, err
+}
+
+func returned() {
+	c, _ := load(src())
+	sink(c.Top) //~ report
+	other, _ := load("ok")
+	sink(other.Top)
+}
+
+=== sanitizer-that-fills-a-variable
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sanitizers:
+  - pattern: fmt.Sscanf(...)
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+import "fmt"
+
+func f() {
+	var word string
+	count, _ := fmt.Sscanf(src(), "%s", &word)
+	sink(word) //~ report
+	sink(count)
+}
+
 === address-from-elsewhere-given-to-unknown-code
 package m
 

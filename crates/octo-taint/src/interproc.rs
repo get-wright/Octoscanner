@@ -8,8 +8,7 @@
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::call::{
-    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, exposed_places, filled_receiver,
-    is_modeled, passed_lval,
+    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver, is_modeled, passed_lval,
 };
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
@@ -3976,7 +3975,7 @@ impl<'a> InterprocTransferCtx<'a> {
         self.summary.handed_over.extend(params);
     }
 
-    /// Adds what `call`, which cannot be followed, gets to the places whose address it gets as well.
+    /// Adds what `call` gets to the places whose address it gets as well, if it is not followed.
     fn fill_exposed_places(
         &mut self,
         instr: &IlInstr,
@@ -3991,7 +3990,7 @@ impl<'a> InterprocTransferCtx<'a> {
             span: instr.origin.range,
             message: String::new(),
         };
-        for (number, place) in exposed_places(self.cfg, instr.id, call) {
+        for (number, place) in self.library.exposed_places(instr.id, call) {
             let others = args.iter().enumerate().filter(|(idx, _)| *idx != number);
             let mut given = SymTaintSet::empty();
             for value in others.map(|(_, value)| value).chain(receiver) {
@@ -4463,6 +4462,9 @@ impl<'a> InterprocTransferCtx<'a> {
                     .collect();
                 let kwarg_shapes: Vec<SymShape> =
                     kwargs.iter().map(|(_, v)| self.eval_rval(v, env)).collect();
+
+                // A sanitizer cleans what the call returns, not what it writes.
+                self.fill_exposed_places(instr, call, recv_shape.as_ref(), &arg_shapes, env);
 
                 if is_sanitized {
                     if let Some(d) = dst {
@@ -4959,9 +4961,6 @@ impl<'a> InterprocTransferCtx<'a> {
                         matches!(&site.resolution, CallResolution::Resolved(_))
                     });
                 let is_modeled = is_modeled(call_model, call);
-                if !is_modeled && !is_builtin {
-                    self.fill_exposed_places(instr, call, recv_shape.as_ref(), &arg_shapes, env);
-                }
                 if !is_modeled && (!is_builtin || self.builtin_may_keep_arguments(call)) {
                     self.note_handed_over(&arg_shape);
                     // A method can only keep its receiver in an argument.
