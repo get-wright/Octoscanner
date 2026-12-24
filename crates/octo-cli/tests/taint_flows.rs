@@ -3391,6 +3391,25 @@ fn cpp_range_loops_and_declarations_in_conditions_keep_taint() {
         "std::map<int, std::string> m = src();\nfor (auto [k, v] : m) { v = \"\"; sink(v); }",
         "std::string l[2];\nfor (auto &s : l) { s = src(); }\nsink(l[0]); // reached",
         "std::string l[2];\nfor (auto s : l) { s = src(); }\nsink(l[0]);",
+        // However the body is left.
+        "std::string l[2];\nfor (auto &s : l) { s = src(); break; }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { if (x) { s = src(); break; } }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { s = src(); continue; }\nsink(l[0]); // reached",
+        "std::string l[2];\ntry { for (auto &s : l) { s = src(); throw 1; } } catch (...) {}\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { for (;;) { s = src(); break; } break; }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { s = clean(src()); break; }\nsink(l[0]);",
+        "std::string l[2];\nauto g = [&] { for (auto &s : l) { s = src(); return; } };\ng();\nsink(l[0]); // reached",
+        // Only what cannot be assigned is `const`.
+        "std::vector<constraint> l;\nfor (constraint &s : l) s.v = src();\nsink(l[0].v); // reached",
+        "std::vector<const char *> l;\nfor (const char *&s : l) s = src();\nsink(l[0]); // reached",
+        "std::vector<A<const T>> l;\nfor (A<const T> &s : l) s.v = src();\nsink(l[0].v); // reached",
+        // With an initialiser.
+        "std::string l[2];\nfor (int n = 1; auto &s : l) { s = src(); }\nsink(l[0]); // reached",
+        "for (std::string p = src(); auto &s : l) { sink(p); } // reached",
+        // A pointer element.
+        "std::vector<T *> l;\nfor (T *p : l) p->v = src();\nsink(l[0]->v); // reached",
+        "std::vector<T *> l;\nfor (const auto &p : l) { p->v = src(); break; }\nsink(l[0]->v); // reached",
+        "std::vector<T *> l;\nfor (auto p : l) { p = src(); }\nsink(l[0]);",
         "if (char *p = src()) { sink(p); } // reached",
         "if (char *p = get(); p) { sink(p); } else { sink(p); }",
         "if (auto p = src(); ok(p)) { sink(p); } // reached",

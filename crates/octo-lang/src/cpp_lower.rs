@@ -860,7 +860,7 @@ impl<'t, 'h, 's, 'l> CppLowerer<'t, 'h, 's, 'l> {
             return;
         }
 
-        // `for_range_loop`: `[declarator, right, body]` (plus optional initializer).
+        // `for_range_loop`: `[type, declarator, right, body]`, after an optional initializer.
         if kind_str == "for_range_loop" {
             if !self.has_node_budget(span) {
                 return;
@@ -872,7 +872,7 @@ impl<'t, 'h, 's, 'l> CppLowerer<'t, 'h, 's, 'l> {
                 AstNodeDetail::Loop(LoopKind::For),
             );
             let mut kids = Vec::new();
-            for field in ["type", "declarator", "right", "body"] {
+            for field in ["initializer", "type", "declarator", "right", "body"] {
                 if let Some(child_node) = node.child_by_field_name(field) {
                     let mut child_cursor = child_node.walk();
                     self.lower_current(&mut child_cursor, id, depth + 1, &mut kids);

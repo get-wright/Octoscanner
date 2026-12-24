@@ -883,6 +883,8 @@ fn a_cpp_object_that_two_functions_may_share_is_reported() {
         "void f(X<T> o) {\n  run([o]{ show(o); });\n  o->v = src();\n}",
         "void put(X& t) { t.v = src(); }\nvoid f(X o) {\n  run([o]{ show(o); });\n  put(o);\n}",
         "void f(X<T> o) {\n  run([o]() mutable { o->v = src(); });\n  sink(o->v);\n}",
+        // The same for the variable of a loop.
+        "void put(T *t) { t->v = src(); }\nvoid f(X l) {\n  for (T *o : l) put(o);\n  sink(l[0]->v);\n}",
     ] {
         let code = format!("struct T {{ std::string v; }};\n{body}\nvoid g() {{ sink(1); }}\n");
         let report = check("cpp", &code);

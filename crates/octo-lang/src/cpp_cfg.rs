@@ -1078,6 +1078,15 @@ impl<'a> CppSymbolResolver<'a> {
 // CFG Builder
 // =============================================================================
 
+/// What happens when a scope is left, however that is.
+#[derive(Clone)]
+enum ScopeEnd {
+    /// The destructor of a variable runs.
+    Destroy(SymbolId, String),
+    /// The element that a loop variable refers to has what was written to the variable.
+    Store { to: Lval, from: Lval },
+}
+
 struct LoopTarget {
     continue_bb: BasicBlockId,
     break_bb: BasicBlockId,
@@ -1139,7 +1148,7 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     next_temp: u32,
 
     /// Stack of lexical scopes holding `(local_var, class_type)` for LIFO RAII destructors.
-    raii_scopes: Vec<Vec<(SymbolId, String)>>,
+    scope_ends: Vec<Vec<ScopeEnd>>,
     loop_stack: Vec<LoopTarget>,
     try_stack: Vec<TryTarget>,
     labels: BTreeMap<String, BasicBlockId>,
@@ -1206,7 +1215,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             cur_bb: BasicBlockId(0),
             next_instr: 0,
             next_temp: 0,
-            raii_scopes: Vec::new(),
+            scope_ends: Vec::new(),
             loop_stack: Vec::new(),
             try_stack: Vec::new(),
             labels: BTreeMap::new(),
@@ -1529,18 +1538,27 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
         let is_used = names.pointers.contains(name) || names.pointers.contains(source);
         match self.infer_expr_type(node).as_deref() {
-            Some(ty) if ty.ends_with('*') => Some(true),
             Some("auto") | None => is_used.then_some(true),
-            Some(ty) => {
-                let using = [self.base_using_ns, &self.local_using_ns].concat();
-                let is_value = is_scalar_type(ty)
-                    || !is_used
-                        && self
-                            .known_types
-                            .is_known_class_in_scope(ty, self.ns_stack, &using);
-                is_value.then_some(false)
-            }
+            Some(ty) => match self.is_value_type(ty) {
+                // A class of the project may have an operator `->`.
+                Some(true) if is_used => None,
+                is_value => is_value.map(|is_value| !is_value),
+            },
         }
+    }
+
+    /// Whether a copy of a `ty` is another object. A copy of a pointer is not. `None` if the type
+    /// is not known.
+    fn is_value_type(&self, ty: &str) -> Option<bool> {
+        let using = [self.base_using_ns, &self.local_using_ns].concat();
+        if ty.ends_with('*') {
+            return Some(false);
+        }
+        let is_known = |ty| {
+            self.known_types
+                .is_known_class_in_scope(ty, self.ns_stack, &using)
+        };
+        (is_scalar_type(ty) || is_known(ty)).then_some(true)
     }
 
     fn copy_capture(
@@ -1664,15 +1682,21 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         self.terminated[idx] = true;
     }
 
-    fn emit_dtor_calls_down_to(&mut self, target_depth: usize, origin: OriginSpan) {
-        // Collect variables in reverse LIFO order across active scopes down to `target_depth`.
-        let mut to_destroy: Vec<(SymbolId, String)> = Vec::new();
-        for scope in self.raii_scopes.iter().skip(target_depth).rev() {
-            for item in scope.iter().rev() {
-                to_destroy.push(item.clone());
-            }
-        }
-        for (sym, cls_ty) in to_destroy {
+    fn end_scopes_down_to(&mut self, target_depth: usize, origin: OriginSpan) {
+        // In reverse order across the active scopes down to `target_depth`.
+        let scopes = self.scope_ends.iter().skip(target_depth).rev();
+        let ends: Vec<ScopeEnd> = scopes.flat_map(|s| s.iter().rev().cloned()).collect();
+        for end in ends {
+            let (sym, cls_ty) = match end {
+                ScopeEnd::Destroy(sym, cls_ty) => (sym, cls_ty),
+                ScopeEnd::Store { to, from } => {
+                    let (origin_ast, origin) = (from.origin_ast, from.origin);
+                    let src = Rval::new(origin_ast, origin, RvalKind::Var(from));
+                    let store = IlInstrKind::Assign { dst: to, src };
+                    self.push_instr_flags(None, origin, false, true, store);
+                    continue;
+                }
+            };
             let short = short_cpp_name(&cls_ty);
             let dtor_name = format!("{cls_ty}::~{short}");
             let recv_lv = Lval::local(sym, None, origin);
@@ -1727,12 +1751,12 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
     fn lower_block_stmts(&mut self, stmts: &[AstNodeId], push_scope: bool) {
         let prev_scope = self.cur_scope;
-        let saved_depth = self.raii_scopes.len();
+        let saved_depth = self.scope_ends.len();
         if push_scope {
             self.cur_scope = self
                 .resolver
                 .push_scope(Some(prev_scope), false, Some(self.callable));
-            self.raii_scopes.push(Vec::new());
+            self.scope_ends.push(Vec::new());
         }
         for &stmt in stmts {
             if self.bb_is_terminated(self.cur_bb) {
@@ -1746,9 +1770,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
         if push_scope {
             if !self.bb_is_terminated(self.cur_bb) {
-                self.emit_dtor_calls_down_to(saved_depth, self.origin);
+                self.end_scopes_down_to(saved_depth, self.origin);
             }
-            self.raii_scopes.pop();
+            self.scope_ends.pop();
             self.cur_scope = prev_scope;
         }
     }
@@ -1796,7 +1820,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     );
                     Rval::new(Some(id), origin, RvalKind::Var(lv))
                 });
-                self.emit_dtor_calls_down_to(0, origin);
+                self.end_scopes_down_to(0, origin);
                 self.emit_return(ret_val);
             }
             AstNodeKind::Raise => {
@@ -1820,14 +1844,14 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 if let Some(try_tgt) = self.try_stack.last() {
                     let depth = try_tgt.raii_depth;
                     let first_catch = try_tgt.catch_bbs.first().copied();
-                    self.emit_dtor_calls_down_to(depth, origin);
+                    self.end_scopes_down_to(depth, origin);
                     if let Some(cbb) = first_catch {
                         self.emit_jump(cbb, EdgeKind::Exception);
                     } else {
                         self.emit_unreachable();
                     }
                 } else {
-                    self.emit_dtor_calls_down_to(0, origin);
+                    self.end_scopes_down_to(0, origin);
                     self.emit_return(None);
                 }
             }
@@ -1848,7 +1872,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     if let Some(lt) = self.loop_stack.last() {
                         let depth = lt.raii_depth;
                         let target = lt.break_bb;
-                        self.emit_dtor_calls_down_to(depth, origin);
+                        self.end_scopes_down_to(depth, origin);
                         self.emit_jump(target, EdgeKind::Normal);
                     }
                 }
@@ -1856,7 +1880,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     if let Some(lt) = self.loop_stack.last() {
                         let depth = lt.raii_depth;
                         let target = lt.continue_bb;
-                        self.emit_dtor_calls_down_to(depth, origin);
+                        self.end_scopes_down_to(depth, origin);
                         self.emit_jump(target, EdgeKind::BackEdge);
                     }
                 }
@@ -1973,7 +1997,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
         self.try_stack.push(TryTarget {
             catch_bbs: catch_bbs.clone(),
-            raii_depth: self.raii_scopes.len(),
+            raii_depth: self.scope_ends.len(),
         });
         if let Some(body) = try_body {
             self.lower_block_stmts(self.ast.child_ids(body), true);
@@ -1988,11 +2012,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         for (idx, (&catch_id, &cbb)) in catches.iter().zip(catch_bbs.iter()).enumerate() {
             self.cur_bb = cbb;
             let prev_scope = self.cur_scope;
-            let saved_depth = self.raii_scopes.len();
+            let saved_depth = self.scope_ends.len();
             self.cur_scope = self
                 .resolver
                 .push_scope(Some(prev_scope), false, Some(self.callable));
-            self.raii_scopes.push(Vec::new());
+            self.scope_ends.push(Vec::new());
 
             let ck = self.ast.child_ids(catch_id).to_vec();
             let mut cbody = None;
@@ -2027,10 +2051,10 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 self.lower_block_stmts(self.ast.child_ids(body), false);
             }
             if !self.bb_is_terminated(self.cur_bb) {
-                self.emit_dtor_calls_down_to(saved_depth, self.ast.origin_span(catch_id));
+                self.end_scopes_down_to(saved_depth, self.ast.origin_span(catch_id));
                 self.emit_jump(after_bb, EdgeKind::Normal);
             }
-            self.raii_scopes.pop();
+            self.scope_ends.pop();
             self.cur_scope = prev_scope;
         }
 
@@ -2075,6 +2099,18 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         self.cur_scope = outer;
     }
 
+    /// Lowers the initialiser of a condition or a range-based `for`.
+    fn lower_init(&mut self, init: &[AstNodeId]) {
+        let ast = self.ast;
+        for item in init {
+            let stmts = match ast.node(*item).detail {
+                AstNodeDetail::Container(ContainerKind::Other) => ast.child_ids(*item),
+                _ => std::slice::from_ref(item),
+            };
+            stmts.iter().for_each(|&stmt| self.lower_stmt(stmt));
+        }
+    }
+
     /// Lowers the condition of a statement, with what it declares.
     fn lower_condition(&mut self, id: AstNodeId) -> Rval {
         let ast = self.ast;
@@ -2084,14 +2120,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let (&[ref init @ .., value], true) = (kids, is_list(id)) else {
             return self.lower_expr(id);
         };
-        for &item in init {
-            let stmts = if is_list(item) {
-                ast.child_ids(item)
-            } else {
-                std::slice::from_ref(&item)
-            };
-            stmts.iter().for_each(|&stmt| self.lower_stmt(stmt));
-        }
+        self.lower_init(init);
         if ast.node(value).kind != AstNodeKind::Declaration {
             return self.lower_expr(value);
         }
@@ -2153,7 +2182,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     fn lower_loop(&mut self, loop_id: AstNodeId) {
         let detail = self.ast.node(loop_id).detail;
         let kids = self.ast.child_ids(loop_id).to_vec();
-        let saved_depth = self.raii_scopes.len();
+        let saved_depth = self.scope_ends.len();
 
         match detail {
             AstNodeDetail::Loop(LoopKind::While) if kids.len() >= 2 => {
@@ -2246,77 +2275,79 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             _ => {
                 // Range-for (`for (auto &x : container) body`).
-                if kids.len() >= 3 {
-                    let body_id = kids[kids.len() - 1];
-                    let right_id = kids[kids.len() - 2];
-                    let decl_id = kids[kids.len() - 3];
-                    let right_rv = self.lower_expr(right_id);
-                    let cond_bb = self.new_block();
-                    let body_bb = self.new_block();
-                    let next_bb = self.new_block();
-                    let exit_bb = self.new_block();
-                    self.emit_jump(cond_bb, EdgeKind::Normal);
-                    self.cur_bb = cond_bb;
-                    self.emit_branch(
-                        Rval::new(None, self.ast.origin_span(loop_id), RvalKind::Literal),
-                        body_bb,
-                        exit_bb,
-                    );
-                    self.loop_stack.push(LoopTarget {
-                        continue_bb: next_bb,
-                        break_bb: exit_bb,
-                        raii_depth: saved_depth,
-                    });
-                    self.cur_bb = body_bb;
-                    let head = self.ast.node(loop_id).span.start as usize
-                        ..self.ast.node(decl_id).span.start as usize;
-                    let writes_elements = is_reference_declarator(self.ast, decl_id)
-                        && !self.ast.text[head].contains("const");
-                    let mut element = right_rv.clone();
-                    if let RvalKind::Var(place) = &mut element.kind {
-                        place.offsets.push(LvalOffset::DynamicIndex);
-                        if !writes_elements {
-                            // A class may keep its elements in a field.
-                            let either =
-                                RvalKind::Binary(Box::new(right_rv.clone()), Box::new(element));
-                            element = Rval::new(right_rv.origin_ast, right_rv.origin, either);
-                        }
+                let (init, &[type_id, decl_id, right_id, body_id]) =
+                    kids.split_at(kids.len().saturating_sub(4))
+                else {
+                    return;
+                };
+                self.lower_init(init);
+                let right_rv = self.lower_expr(right_id);
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.emit_jump(cond_bb, EdgeKind::Normal);
+                self.cur_bb = cond_bb;
+                self.emit_branch(
+                    Rval::new(None, self.ast.origin_span(loop_id), RvalKind::Literal),
+                    body_bb,
+                    exit_bb,
+                );
+                self.loop_stack.push(LoopTarget {
+                    continue_bb: cond_bb,
+                    break_bb: exit_bb,
+                    raii_depth: saved_depth,
+                });
+                self.cur_bb = body_bb;
+                let is_changeable = is_reference_declarator(self.ast, decl_id)
+                    && !(self.ast.node_text(decl_id).starts_with('&')
+                        && is_const(self.ast, type_id, decl_id));
+                let mut element = right_rv.clone();
+                let mut place = None;
+                if let RvalKind::Var(lval) = &mut element.kind {
+                    lval.offsets.push(LvalOffset::DynamicIndex);
+                    place = Some(lval.clone());
+                    if !is_changeable {
+                        // A class may keep its elements in a field.
+                        let either =
+                            RvalKind::Binary(Box::new(right_rv.clone()), Box::new(element));
+                        element = Rval::new(right_rv.origin_ast, right_rv.origin, either);
                     }
-                    let mut variables = Vec::new();
-                    for ident in declared_idents(self.ast, decl_id) {
-                        let sym = self.resolver.define_local(self.cur_scope, ident, false);
-                        let elem_lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
-                        variables.push(elem_lv.clone());
-                        self.push_instr(
-                            Some(loop_id),
-                            self.ast.origin_span(loop_id),
-                            IlInstrKind::Assign {
-                                dst: elem_lv,
-                                src: element.clone(),
-                            },
-                        );
-                    }
-                    self.lower_stmt(body_id);
-                    if !self.bb_is_terminated(self.cur_bb) {
-                        self.emit_jump(next_bb, EdgeKind::Normal);
-                    }
-                    self.cur_bb = next_bb;
-                    if let RvalKind::Var(mut place) = right_rv.kind
-                        && writes_elements
-                    {
-                        place.offsets.push(LvalOffset::DynamicIndex);
-                        for variable in variables {
-                            let (origin_ast, origin) = (variable.origin_ast, variable.origin);
-                            let src = Rval::new(origin_ast, origin, RvalKind::Var(variable));
-                            let dst = place.clone();
-                            let write = IlInstrKind::Assign { dst, src };
-                            self.push_instr_flags(None, origin, false, true, write);
-                        }
-                    }
-                    self.emit_jump(cond_bb, EdgeKind::BackEdge);
-                    self.loop_stack.pop();
-                    self.cur_bb = exit_bb;
                 }
+                let element_type = normalize_cpp_type(self.ast.node_text(type_id));
+                let element_type = full_decl_type(&element_type, self.ast, decl_id);
+                let mut written = Vec::new();
+                for ident in declared_idents(self.ast, decl_id) {
+                    let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                    let elem_lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
+                    let name = self.ast.node_text(ident);
+                    if let Some(place) = &place
+                        && (is_changeable || writes_through(self.ast, body_id, name))
+                    {
+                        written.push(ScopeEnd::Store {
+                            to: place.clone(),
+                            from: elem_lv.clone(),
+                        });
+                    } else if self.is_value_type(&element_type) != Some(true) {
+                        self.parted.insert(sym, elem_lv.origin.range);
+                    }
+                    self.push_instr(
+                        Some(loop_id),
+                        self.ast.origin_span(loop_id),
+                        IlInstrKind::Assign {
+                            dst: elem_lv,
+                            src: element.clone(),
+                        },
+                    );
+                }
+                self.scope_ends.push(written);
+                self.lower_stmt(body_id);
+                if !self.bb_is_terminated(self.cur_bb) {
+                    self.end_scopes_down_to(saved_depth, self.ast.origin_span(loop_id));
+                    self.emit_jump(cond_bb, EdgeKind::BackEdge);
+                }
+                self.scope_ends.pop();
+                self.loop_stack.pop();
+                self.cur_bb = exit_bb;
             }
         }
     }
@@ -2329,7 +2360,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let _ = self.lower_condition(kids[0]);
         let body = kids[1];
         let exit_bb = self.new_block();
-        let saved_depth = self.raii_scopes.len();
+        let saved_depth = self.scope_ends.len();
 
         let case_nodes: Vec<AstNodeId> = self.ast.child_ids(body).to_vec();
         let case_bbs: Vec<BasicBlockId> = case_nodes.iter().map(|_| self.new_block()).collect();
@@ -2509,9 +2540,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let cls = strip_template_args(object_ty);
         if !object_ty.ends_with('*')
             && self.known_types.has_dtor_in_ns(cls, self.ns_stack)
-            && let Some(scope) = self.raii_scopes.last_mut()
+            && let Some(scope) = self.scope_ends.last_mut()
         {
-            scope.push((sym, cls.to_string()));
+            scope.push(ScopeEnd::Destroy(sym, cls.to_string()));
         }
     }
 
@@ -3588,6 +3619,28 @@ fn declared_idents(ast: &NormalizedAst, declarator: AstNodeId) -> Vec<AstNodeId>
                 .collect()
         }
     }
+}
+
+/// Whether the variable `declarator` of a loop is `const`. The type itself, which may contain the
+/// word, does not count.
+fn is_const(ast: &NormalizedAst, ty: AstNodeId, declarator: AstNodeId) -> bool {
+    let (ty, end) = (ast.node(ty).span, ast.node(declarator).span.start);
+    let before = ast.text[..ty.start as usize].rsplit(['(', ';']).next();
+    let after = &ast.text[ty.end as usize..end as usize];
+    let words = before.unwrap_or_default().split_whitespace();
+    let mut words = words.chain(after.split_whitespace());
+    words.any(|word| word == "const")
+}
+
+/// Whether `function` assigns to what `name` points to.
+fn writes_through(ast: &NormalizedAst, function: AstNodeId, name: &str) -> bool {
+    assigned_in(ast, function).any(|(target, _)| {
+        subtree(ast, target).into_iter().any(|id| {
+            let base = ast.child_ids(id).first();
+            matches!(ast.op_text(id).trim(), "->" | "*")
+                && base.is_some_and(|&base| ast.node_text(base).trim() == name)
+        })
+    })
 }
 
 /// The pointer `p` in the target `*p++`, which is only a part of what `p` points to.
