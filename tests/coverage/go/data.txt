@@ -1350,6 +1350,72 @@ func f(isOn bool) {
 }
 
 
+=== call-gets-part-of-one-of-two
+package m
+
+type inner struct{ v, w string }
+type outer struct{ in inner }
+
+func (i *inner) fill() { i.v = src() }
+
+func fill(i *inner) { i.v = src() }
+
+func f(isOn bool) {
+	t, u := outer{}, outer{}
+	p := &t
+	if isOn {
+		p = &u
+	}
+	p.in.fill()
+	sink(t.in.v) //~ report
+	sink(u.in.v) //~ report
+	sink(t.in.w)
+}
+
+func g(isOn bool) {
+	t, u := outer{}, outer{}
+	p := &t
+	if isOn {
+		p = &u
+	}
+	fill(&p.in)
+	sink(u.in.v) //~ report
+	sink(u.in.w)
+}
+
+=== literal-passes-on-one-of-two
+package m
+
+func fill(s *string) { *s = src() }
+
+func f(isOn bool) {
+	x, y, z := "ok", "ok", "ok"
+	p := &x
+	if isOn {
+		p = &y
+	}
+	func() { fill(p) }()
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(z)
+}
+
+=== copy-through-one-of-two
+package m
+
+func f(isOn bool) {
+	x, y, z := []byte("ok..."), []byte("ok..."), []byte("ok...")
+	p := &x
+	if isOn {
+		p = &y
+	}
+	copy(*p, src())
+	sink(string(x)) //~ report
+	sink(string(y)) //~ report
+	sink(string(z))
+}
+
+
 === out-parameter
 package m
 

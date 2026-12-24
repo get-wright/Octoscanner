@@ -839,12 +839,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let Some(place) = place_of(arg) else {
                 continue;
             };
-            // A known pointer is lowered as the address of the variable.
             let targets = match arg.origin_ast {
-                Some(node)
-                    if whole_local(&place).is_some() && self.known_pointer(node).is_none() =>
-                {
-                    self.possible_targets(node)
+                _ if !place.offsets.is_empty() => self.pointers.targets(place.base),
+                // A known pointer is lowered as the address of the variable.
+                Some(node) if self.known_pointer(node).is_none() => {
+                    match self.deref_operand(node) {
+                        // The callee gets what `p` points to.
+                        Some(pointer) if self.possible_targets(node).is_empty() => {
+                            self.possible_targets(pointer)
+                        }
+                        _ => self.possible_targets(node),
+                    }
                 }
                 _ => BTreeSet::new(),
             };

@@ -4809,9 +4809,8 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
-                if let Some(buffer) =
-                    call_model.and_then(|m| filled_first_argument(self.cfg, m, call))
-                {
+                let filled = call_model.map(|m| filled_first_argument(self.cfg, instr.id, m, call));
+                for buffer in filled.into_iter().flatten() {
                     let mut src_shape = SymShape::bot();
                     for ash in &arg_shapes[1..] {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);

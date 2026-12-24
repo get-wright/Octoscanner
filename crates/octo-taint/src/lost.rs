@@ -973,9 +973,9 @@ impl Function<'_> {
                         if let Some(lval) = model.and_then(|m| filled_receiver(m, call)) {
                             self.store(instr, lval.base, args_in, env);
                         }
-                        if let Some(buffer) =
-                            model.and_then(|m| filled_first_argument(self.cfg, m, call))
-                        {
+                        let filled =
+                            model.map(|m| filled_first_argument(self.cfg, instr.id, m, call));
+                        for buffer in filled.into_iter().flatten() {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
                             self.fill(instr, &buffer, rest, env);
                         }

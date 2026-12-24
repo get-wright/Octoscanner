@@ -124,20 +124,23 @@ impl<'a> Binding<'a> {
         };
         let second_names = self.second_names;
         let places = written.into_iter().chain(original);
-        let places = places.flat_map(move |place| {
-            let others = second_names.and_then(|names| names.get(&place.base));
-            let others: Vec<Lval> = others
-                .into_iter()
-                .flatten()
-                .map(|&base| Lval {
-                    base,
-                    ..place.clone()
-                })
-                .collect();
-            std::iter::once(place).chain(others)
-        });
+        let places = places.flat_map(move |place| with_second_names(place, second_names));
         places.filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
     }
+}
+
+/// `place`, and the other names it has.
+fn with_second_names(place: Lval, names: Option<&SecondNames>) -> impl Iterator<Item = Lval> {
+    let others = names.and_then(|names| names.get(&place.base));
+    let others: Vec<Lval> = others
+        .into_iter()
+        .flatten()
+        .map(|&base| Lval {
+            base,
+            ..place.clone()
+        })
+        .collect();
+    std::iter::once(place).chain(others)
 }
 
 /// The model of the library function that `call`, the instruction `instr` of `cfg`, names.
@@ -194,14 +197,22 @@ impl WrittenBuffer {
     }
 }
 
-/// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`).
+/// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`), under each
+/// name that it has.
 pub(crate) fn filled_first_argument(
     cfg: &FunctionCfg,
+    instr: IlNodeId,
     model: LibraryCallModel,
     call: &CallInstr,
-) -> Option<WrittenBuffer> {
-    (model.mutates_arg0_from_rest && call.args.len() >= 2)
-        .then(|| WrittenBuffer::new(cfg, model, &call.args[0]))?
+) -> Vec<WrittenBuffer> {
+    let is_filled = model.mutates_arg0_from_rest && call.args.len() >= 2;
+    let buffer = is_filled.then(|| WrittenBuffer::new(cfg, model, &call.args[0]));
+    let Some(buffer) = buffer.flatten() else {
+        return Vec::new();
+    };
+    let replaced = buffer.replaced;
+    let names = with_second_names(buffer.lval, cfg.second_names.get(&instr));
+    names.map(|lval| WrittenBuffer { lval, replaced }).collect()
 }
 
 /// The buffers a modeled function fills when it is a taint source (`fgets(buf, n, f)`).
