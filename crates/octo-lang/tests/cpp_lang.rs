@@ -331,7 +331,11 @@ fn whole_arguments(language: LanguageId, body: &str) -> Vec<String> {
         preprocess_and_lower_cpp_file(FileId(0), None, src, &pp, &limits).ast
     };
     let file = lower_file_to_cfgs(&ast, FileId(0));
-    let mut nodes: Vec<_> = file.cfgs.iter().flat_map(|cfg| &cfg.whole_args).collect();
+    let mut nodes: Vec<_> = file
+        .cfgs
+        .iter()
+        .flat_map(|cfg| cfg.whole_args.starts.keys())
+        .collect();
     nodes.sort_by_key(|&&id| ast.node(id).span.start);
     nodes
         .iter()

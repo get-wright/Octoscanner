@@ -9,8 +9,8 @@ use crate::cpp_cfg::is_fn_proto;
 use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
-    IlInstrKind, IncompleteCode, LanguageId, Lval, NormalizedAst, Rval, RvalKind, SymbolId,
-    VarBase,
+    IlInstrKind, IlNodeId, IncompleteCode, LanguageId, Lval, NormalizedAst, PassedByName, Rval,
+    RvalKind, SymbolId, VarBase, WholeArgs,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,12 +73,8 @@ pub(crate) fn record_cfg_facts(
 /// or a macro). A global can move in any function, and a field through any pointer to its object,
 /// so they never do. This goes by the names in the syntax tree, because code that is not lowered
 /// can move a pointer too.
-fn whole_args(
-    cfg: &FunctionCfg,
-    ast: &NormalizedAst,
-    symbols: &FileSymbols,
-) -> FxHashSet<AstNodeId> {
-    let mut whole = FxHashSet::default();
+fn whole_args(cfg: &FunctionCfg, ast: &NormalizedAst, symbols: &FileSymbols) -> WholeArgs {
+    let mut whole = WholeArgs::default();
     let Some(root) = cfg.origin_ast else {
         return whole;
     };
@@ -90,6 +86,14 @@ fn whole_args(
     let mut arrays: FxHashSet<&str> = FxHashSet::default();
     // Where each name may first have moved.
     let mut moved: FxHashMap<&str, u32> = FxHashMap::default();
+    // Where the calls to what may be a library function could move something. In C++ only the call
+    // graph tells, which knows the calls of this function that are lowered.
+    let mut by_name: FxHashMap<AstNodeId, u32> = FxHashMap::default();
+    let is_cpp = ast.language == LanguageId::Cpp;
+    let lowered: FxHashSet<AstNodeId> = match is_cpp {
+        true => calls_of(cfg).map(|(node, ..)| node).collect(),
+        false => FxHashSet::default(),
+    };
     let mut has_goto = false;
     // Each node with the start of the outermost loop around it, whose body runs again.
     let mut pending = vec![(root, None)];
@@ -133,7 +137,9 @@ fn whole_args(
             }
             (AstNodeKind::Call, &[callee, ref args @ ..]) => {
                 let callee = ast.node_text(callee);
-                if !is_known_c_stdlib_fn(callee) {
+                if is_known_c_stdlib_fn(callee) && (!is_cpp || lowered.contains(&id)) {
+                    by_name.insert(id, from);
+                } else {
                     args.iter().copied().for_each(moves);
                 }
             }
@@ -146,6 +152,8 @@ fn whole_args(
             _ => {}
         }
     }
+    // An array parameter is a pointer, and so may be another variable of the same name.
+    let is_array = |name: &str| arrays.contains(name) && !defined.contains(name);
     let span = ast.node(root).span;
     cfg.for_each_read(|rv, lval| {
         let (VarBase::Local(var), Some(arg)) = (lval.base, rv.origin_ast) else {
@@ -160,16 +168,40 @@ fn whole_args(
         let name = info.name.as_str();
         // A closure sees only its own part of what happens to a variable it captures.
         let is_own = span.start <= info.def_span.start && info.def_span.end <= span.end;
-        // An array parameter is a pointer, and so may be another variable of the same name.
-        let is_array = arrays.contains(name) && !defined.contains(name);
         let has_moved = moved
             .get(name)
             .is_some_and(|&from| has_goto || from <= node.span.start);
-        if is_arg && is_own && lval.offsets.is_empty() && (is_array || !has_moved) {
-            whole.insert(arg);
+        if is_arg && is_own && lval.offsets.is_empty() && (is_array(name) || !has_moved) {
+            whole.starts.insert(arg, node.span.start);
         }
     });
+    if !is_cpp || whole.starts.is_empty() {
+        return whole;
+    }
+    for (node, call, args) in calls_of(cfg) {
+        let Some(&from) = by_name.get(&node) else {
+            continue;
+        };
+        let from = if has_goto { 0 } else { from };
+        for arg in args {
+            if let RvalKind::Var(lval) = &arg.kind
+                && let VarBase::Local(var) = lval.base
+                && !is_array(&symbols.symbol(var).name)
+            {
+                whole.passed.push(PassedByName { call, var, from });
+            }
+        }
+    }
     whole
+}
+
+/// The calls that `cfg` makes, each with its node and arguments.
+fn calls_of(cfg: &FunctionCfg) -> impl Iterator<Item = (AstNodeId, IlNodeId, &[Rval])> {
+    let instrs = cfg.blocks.iter().flat_map(|block| &block.instrs);
+    instrs.filter_map(|instr| match &instr.kind {
+        IlInstrKind::Call(call) => Some((instr.origin_ast?, instr.id, call.args.as_slice())),
+        _ => None,
+    })
 }
 
 /// `id` and everything below it.

@@ -7,7 +7,7 @@ use crate::ids::{
 };
 use crate::rule::TaintClauseKind;
 use crate::span::{ByteSpan, OriginSpan};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolved lexical symbol metadata stored inside [`FileSymbols`].
@@ -301,10 +301,7 @@ pub struct FunctionCfg {
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
-    /// Call arguments of C and C++ that name a whole value: an array, or a pointer that cannot
-    /// have moved from where it first pointed. A write that goes there and ends the value leaves
-    /// nothing of the old one.
-    pub whole_args: FxHashSet<AstNodeId>,
+    pub whole_args: WholeArgs,
     /// Variables of this callable that no flow is followed through, with the place that shows it:
     /// another callable in the file reads a module variable, or a pointer to the variable.
     pub unfollowed: BTreeMap<VarBase, ByteSpan>,
@@ -312,6 +309,26 @@ pub struct FunctionCfg {
     /// The spans are those of the AST nodes.
     pub unreached: Vec<ByteSpan>,
     pub nesting: Nesting,
+}
+
+/// Call arguments of C and C++ that name a whole value: an array, or a pointer that cannot have
+/// moved from where it first pointed. A write that goes there and ends the value leaves nothing of
+/// the old one.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WholeArgs {
+    /// Each with where it starts in the text of the AST.
+    pub starts: FxHashMap<AstNodeId, u32>,
+    pub passed: Vec<PassedByName>,
+}
+
+/// A C++ pointer passed to a call with the name of a library function, which cannot move it.
+/// Should the call go to a function of the project, `var` may have moved from the place `from` on.
+/// Only the call graph tells.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PassedByName {
+    pub call: IlNodeId,
+    pub var: SymbolId,
+    pub from: u32,
 }
 
 /// What links a callable to the functions around and inside it.
@@ -614,8 +631,15 @@ impl FileCfgs {
                 ));
             bytes = bytes.saturating_add(
                 cfg.whole_args
+                    .starts
                     .capacity()
-                    .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
+                    .saturating_mul(size_of::<(AstNodeId, u32)>().saturating_add(1)),
+            );
+            bytes = bytes.saturating_add(
+                cfg.whole_args
+                    .passed
+                    .capacity()
+                    .saturating_mul(size_of::<PassedByName>()),
             );
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
             bytes = bytes.saturating_add(cfg.unfollowed.len().saturating_mul(32));

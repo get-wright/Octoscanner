@@ -8,10 +8,7 @@
 //! All results are precision-tier gaps: they never change a finding or the default exit code.
 
 use crate::bind::BoundTaintSpecs;
-use crate::call::{
-    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_by_source, filled_first_argument,
-    filled_receiver,
-};
+use crate::call::{Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
@@ -320,13 +317,10 @@ impl<'a> LostTaintPass<'a> {
                         return;
                     }
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
+                    let library = LibraryCalls::new(self.library_models, &model.call_graph, cfg);
                     let mut function = Function {
                         model,
-                        library: LibraryCalls {
-                            models: self.library_models,
-                            call_graph: &model.call_graph,
-                            cfg,
-                        },
+                        library: &library,
                         limits: &self.limits,
                         func: fid,
                         cfg,
@@ -552,7 +546,7 @@ pub fn callee_first_file_batches(
 
 struct Function<'a> {
     model: &'a ProgramModel,
-    library: LibraryCalls<'a>,
+    library: &'a LibraryCalls<'a>,
     limits: &'a TaintLimits<'a>,
     func: FuncId,
     cfg: &'a FunctionCfg,
@@ -820,7 +814,7 @@ impl Function<'_> {
                 } else if source != 0 {
                     for buffer in model
                         .iter()
-                        .flat_map(|&m| filled_by_source(self.cfg, m, call))
+                        .flat_map(|&m| self.library.filled_by_source(m, call))
                     {
                         self.fill(instr, &buffer, SOURCE, env);
                     }
@@ -981,7 +975,7 @@ impl Function<'_> {
                             self.store(instr, lval.base, args_in, env);
                         }
                         if let Some(buffer) =
-                            model.and_then(|m| filled_first_argument(self.cfg, m, call))
+                            model.and_then(|m| self.library.filled_first_argument(m, call))
                         {
                             let rest = args.iter().skip(1).fold(0, |acc, &o| acc | o);
                             self.fill(instr, &buffer, rest, env);

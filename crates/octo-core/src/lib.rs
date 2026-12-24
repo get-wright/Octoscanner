@@ -26,8 +26,9 @@ pub use ids::{
 pub use ir::{
     BasicBlock, CallInstr, CallTarget, CapturedVar, DirectCallPatternSpec, EdgeKind, FileCfgs,
     FileSymbols, FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint,
-    IndirectSinkHint, Lval, LvalOffset, Nesting, ParamRef, RawSpecMatch, Rval, RvalKind, ScopeInfo,
-    SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, without_std_prefix,
+    IndirectSinkHint, Lval, LvalOffset, Nesting, ParamRef, PassedByName, RawSpecMatch, Rval,
+    RvalKind, ScopeInfo, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, WholeArgs,
+    without_std_prefix,
 };
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,

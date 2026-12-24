@@ -4,8 +4,9 @@
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
     CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
-    IlNodeId, Lval, ParamRef, Rval, RvalKind, SymbolId, VarBase,
+    IlNodeId, Lval, ParamRef, PassedByName, Rval, RvalKind, SymbolId, VarBase,
 };
+use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
 /// One value a call passes, by its place in the [`CallInstr`].
@@ -127,12 +128,61 @@ impl<'a> Binding<'a> {
 /// The calls of one function that may go to a library function. A project may have functions with
 /// the names of library functions, so the name of a call alone does not tell.
 pub(crate) struct LibraryCalls<'a> {
-    pub(crate) models: &'a LibraryModelCatalog,
-    pub(crate) call_graph: &'a CallGraph,
-    pub(crate) cfg: &'a FunctionCfg,
+    models: &'a LibraryModelCatalog,
+    call_graph: &'a CallGraph,
+    cfg: &'a FunctionCfg,
+    /// The variables that a function of the project with the name of a library function may move,
+    /// each with the first place where it can have happened.
+    moved: FxHashMap<SymbolId, u32>,
 }
 
-impl LibraryCalls<'_> {
+impl<'a> LibraryCalls<'a> {
+    pub(crate) fn new(
+        models: &'a LibraryModelCatalog,
+        call_graph: &'a CallGraph,
+        cfg: &'a FunctionCfg,
+    ) -> Self {
+        let mut library = Self {
+            models,
+            call_graph,
+            cfg,
+            moved: FxHashMap::default(),
+        };
+        for &PassedByName { call, var, from } in &cfg.whole_args.passed {
+            // Such a call is resolved, to no target, if it goes to the library. A function that
+            // only fits after a conversion gets a copy of the pointer.
+            let is_unknown = matches!(
+                library.resolution(call),
+                Some(CallResolution::Unresolved(_))
+            );
+            if is_unknown || library.reach(call) != Reach::Library {
+                let first = library.moved.entry(var).or_insert(from);
+                *first = from.min(*first);
+            }
+        }
+        library
+    }
+
+    fn resolution(&self, instr: IlNodeId) -> Option<&'a CallResolution> {
+        let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
+        self.call_graph.site(&key).map(|site| &site.resolution)
+    }
+
+    /// Where the call `instr`, which has the name of a library function, may go. One to a function
+    /// of the project that is not known goes to the library as far as can be told.
+    fn reach(&self, instr: IlNodeId) -> Reach {
+        match self.resolution(instr) {
+            Some(resolution) if !resolution.targets().is_empty() => {
+                if resolution.may_be_external() {
+                    Reach::Both
+                } else {
+                    Reach::Project
+                }
+            }
+            _ => Reach::Library,
+        }
+    }
+
     /// The model of the library function that `call`, the instruction `instr`, may go to.
     pub(crate) fn model(&self, instr: IlNodeId, call: &CallInstr) -> Option<LibraryCallModel> {
         // A variable that has the name of a library function is not that function.
@@ -140,18 +190,61 @@ impl LibraryCalls<'_> {
             return None;
         }
         let mut model = self.models.model_for(call)?;
-        let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
-        if let Some(CallSiteMeta { resolution, .. }) = self.call_graph.site(&key) {
-            if resolution.may_be_external() {
-                // A function of the project may be called instead, and leave what the buffer held
-                // or write something else to it.
-                model.replaces_buffer = false;
-            } else if !resolution.targets().is_empty() {
-                return None;
-            }
+        match self.reach(instr) {
+            Reach::Library => {}
+            // A function of the project may be called instead, and leave what the buffer held or
+            // write something else to it.
+            Reach::Both => model.replaces_buffer = false,
+            Reach::Project => return None,
         }
         Some(model)
     }
+
+    /// Whether `arg` names a whole value (see [`WholeArgs`](octo_core::WholeArgs)).
+    fn is_whole(&self, arg: &Rval, var: VarBase) -> bool {
+        let start = arg
+            .origin_ast
+            .and_then(|id| self.cfg.whole_args.starts.get(&id));
+        let moved = match var {
+            VarBase::Local(var) => self.moved.get(&var),
+            _ => None,
+        };
+        start.is_some_and(|start| moved.is_none_or(|from| start < from))
+    }
+
+    fn written_buffer(&self, model: LibraryCallModel, arg: &Rval) -> Option<WrittenBuffer> {
+        let lval =
+            extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
+        let replaced = model.replaces_buffer && self.is_whole(arg, lval.base);
+        Some(WrittenBuffer { lval, replaced })
+    }
+
+    /// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`).
+    pub(crate) fn filled_first_argument(
+        &self,
+        model: LibraryCallModel,
+        call: &CallInstr,
+    ) -> Option<WrittenBuffer> {
+        (model.mutates_arg0_from_rest && call.args.len() >= 2)
+            .then(|| self.written_buffer(model, &call.args[0]))?
+    }
+
+    /// The buffers a modeled function fills when it is a taint source (`fgets(buf, n, f)`).
+    pub(crate) fn filled_by_source(
+        &self,
+        model: LibraryCallModel,
+        call: &CallInstr,
+    ) -> impl Iterator<Item = WrittenBuffer> {
+        let filled = model.source_out_args.select(&call.args).iter();
+        filled.filter_map(move |arg| self.written_buffer(model, arg))
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Reach {
+    Library,
+    Project,
+    Both,
 }
 
 /// The variable a passed value names, directly or behind `&`.
@@ -176,41 +269,4 @@ pub(crate) struct WrittenBuffer {
     pub(crate) lval: Lval,
     /// Whether nothing of the value it held is left. Otherwise the write adds to its taint.
     pub(crate) replaced: bool,
-}
-
-impl WrittenBuffer {
-    fn new(cfg: &FunctionCfg, model: LibraryCallModel, arg: &Rval) -> Option<Self> {
-        let lval =
-            extract_buffer_lval(arg).filter(|lval| !matches!(lval.base, VarBase::Temp(_)))?;
-        Some(Self {
-            lval,
-            replaced: model.replaces_buffer
-                && arg
-                    .origin_ast
-                    .is_some_and(|id| cfg.whole_args.contains(&id)),
-        })
-    }
-}
-
-/// The buffer a modeled function writes its later arguments into (`strcpy(dst, src)`).
-pub(crate) fn filled_first_argument(
-    cfg: &FunctionCfg,
-    model: LibraryCallModel,
-    call: &CallInstr,
-) -> Option<WrittenBuffer> {
-    (model.mutates_arg0_from_rest && call.args.len() >= 2)
-        .then(|| WrittenBuffer::new(cfg, model, &call.args[0]))?
-}
-
-/// The buffers a modeled function fills when it is a taint source (`fgets(buf, n, f)`).
-pub(crate) fn filled_by_source(
-    cfg: &FunctionCfg,
-    model: LibraryCallModel,
-    call: &CallInstr,
-) -> impl Iterator<Item = WrittenBuffer> {
-    model
-        .source_out_args
-        .select(&call.args)
-        .iter()
-        .filter_map(move |arg| WrittenBuffer::new(cfg, model, arg))
 }

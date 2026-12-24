@@ -8,8 +8,7 @@
 
 use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs, span_contains};
 use crate::call::{
-    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_by_source, filled_first_argument,
-    filled_receiver, passed_lval,
+    Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver, passed_lval,
 };
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
@@ -3295,6 +3294,7 @@ fn analyze_function_summary(
         .iter()
         .map(|&sym| VarBase::Local(sym))
         .collect();
+    let library = LibraryCalls::new(library_models, &model.call_graph, cfg);
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,
@@ -3307,11 +3307,7 @@ fn analyze_function_summary(
         summaries,
         trace_data_map,
         rule_id,
-        library: LibraryCalls {
-            models: library_models,
-            call_graph: &model.call_graph,
-            cfg,
-        },
+        library: &library,
         max_shape_depth,
         max_trace_hops,
         max_poly,
@@ -3672,7 +3668,7 @@ struct InterprocTransferCtx<'a> {
     summaries: &'a BTreeMap<FuncId, FunctionSummary>,
     trace_data_map: &'a BTreeMap<FuncId, SummaryTraceData>,
     rule_id: RuleId,
-    library: LibraryCalls<'a>,
+    library: &'a LibraryCalls<'a>,
     max_shape_depth: usize,
     max_trace_hops: usize,
     max_poly: usize,
@@ -4230,7 +4226,7 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                     let call_model = self.library.model(instr.id, call);
                     if let Some(m) = call_model {
-                        for buffer in filled_by_source(self.cfg, m, call) {
+                        for buffer in self.library.filled_by_source(m, call) {
                             self.fill_buffer(&buffer, out.clone(), env);
                         }
                     }
@@ -4740,7 +4736,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
 
                 if let Some(buffer) =
-                    call_model.and_then(|m| filled_first_argument(self.cfg, m, call))
+                    call_model.and_then(|m| self.library.filled_first_argument(m, call))
                 {
                     let mut src_shape = SymShape::bot();
                     for ash in &arg_shapes[1..] {

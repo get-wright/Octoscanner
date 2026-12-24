@@ -2177,6 +2177,69 @@ void library(char *t) { char *s = src(); std::puts(s); strcpy(s, \"x\"); USE(s);
     );
 }
 
+/// So can a function of the project that has the name of a library function, wherever it is
+/// defined.
+#[test]
+fn a_function_with_the_name_of_a_library_function_can_move_a_pointer() {
+    let own = "void strlen(char *&p) { p += 3; }\n";
+    let main = "void strlen(char *&p);
+void after(void) { char *s = src(); CALL(s); sprintf(s, \"x\"); sink(s - 3); }
+void before(void) { char *s = src(); sprintf(s, \"x\"); CALL(s); sink(s - 3); }
+void in_loop(int n) { char *s = src(); do { sprintf(s, \"x\"); CALL(s); } while (n--); sink(s - 3); }
+void jumps(int n) { char *s = src(); again: sprintf(s, \"x\"); CALL(s); if (n--) goto again; sink(s - 3); }
+void array(void) { char s[9]; s[0] = src(); CALL(s); sprintf(s, \"x\"); sink(s); }
+void other(char *t) { char *s = src(); CALL(t); sprintf(s, \"x\"); sink(s); }
+";
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    for call in ["strlen", "::strlen"] {
+        let main = main.replace("CALL", call);
+        for (other, moved) in [(own, &[2, 4, 5][..]), ("", &[])] {
+            // Without a definition, the declaration is that of the library function.
+            let files = [("a.cpp", main.as_str()), ("b.cpp", other)];
+            let found = scan(&rules, &files, &[]).findings();
+            assert_eq!(found, lines("a.cpp", moved), "{call}: {other}");
+        }
+    }
+
+    // C has no references.
+    let own = "int strlen(char *p) { return 0; }\n";
+    let main = "void f(void) { char *s = src(); strlen(s); sprintf(s, \"x\"); sink(s); }\n";
+    let files = [("a.c", main), ("b.c", own)];
+    let found = scan(&taint_rule("c", &["src()"], &[], false), &files, &[]).findings();
+    assert_eq!(found, BTreeSet::new());
+}
+
+/// The name of a library function says nothing about a call that is not followed, or that goes
+/// through a pointer.
+#[test]
+fn a_call_only_named_like_a_library_function_can_move_a_pointer() {
+    for (parameter, call) in [
+        ("", "[&] { strlen(s); }();"),
+        ("", "int a[strlen(s)];"),
+        ("void (*printf)(char *&)", "printf(s);"),
+    ] {
+        let code = format!(
+            "void strlen(char *&p) {{ p += 3; }}
+void f({parameter}) {{ char *s = src(); {call} sprintf(s, \"x\"); USE(s - 3); }}
+"
+        );
+        assert_eq!(lines_reached("cpp", &code), BTreeSet::from([2]), "{call}");
+    }
+}
+
+/// An overload for a type of the project neither moves a pointer nor keeps what a buffer held.
+#[test]
+fn an_overload_that_does_not_fit_leaves_the_library_function() {
+    let code = "\
+struct Text {};
+void strcpy(Text &to, const char *s) {}
+void strlen(Text &text) {}
+void f(void) { char b[9]; b[0] = src(); strcpy(b, \"x\"); USE(b); }
+void g(void) { char *s = src(); strlen(s); sprintf(s, \"x\"); USE(s); }
+";
+    assert_eq!(lines_reached("cpp", code), BTreeSet::new());
+}
+
 /// Buffers that stay where they are are still replaced.
 #[test]
 fn a_write_to_an_array_or_an_unchanged_pointer_replaces_the_value() {
