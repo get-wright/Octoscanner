@@ -182,8 +182,11 @@ type T struct{ v string }
 
 func g(s string) *T { sink(s); return &T{} } //~ report
 
+func h(s string) *T { sink(s); return &T{} }
+
 func f() {
 	g(src()).v = "x"
+	h("x").v = src()
 }
 
 === assign-to-field-of-assertion

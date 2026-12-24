@@ -517,7 +517,7 @@ fn sees(
 }
 
 /// The function that `symbol` is a variable of.
-fn owner(symbols: &FileSymbols, symbol: SymbolId) -> Option<CallableId> {
+pub(crate) fn owner(symbols: &FileSymbols, symbol: SymbolId) -> Option<CallableId> {
     let mut scope = Some(symbols.symbol(symbol).scope);
     while let Some(id) = scope {
         let info = &symbols.scopes[id.0 as usize];

@@ -776,11 +776,11 @@ impl SymShape {
         }
         let mut wanted = Vec::new();
         fields.retain(|name, result| {
-            let is_result = is_result_number(name);
-            if is_result && number.is_none_or(|number| number == name) {
+            let is_numbered = is_result_number(name);
+            if is_numbered && number.is_none_or(|number| number == name) {
                 wanted.push(std::mem::take(result));
             }
-            !is_result
+            !is_numbered
         });
         self.prune_empty();
         for result in &wanted {

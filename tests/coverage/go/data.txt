@@ -231,6 +231,95 @@ func f() {
 	(*p)["b"] = "x"
 	sink(x["a"]) //~ report
 	sink((*p)["a"]) //~ report
+	y := map[string]string{}
+	p = &y
+	(*p)["a"] = "x"
+	sink(y["a"])
+	sink((*p)["a"])
+}
+
+=== pointer-assigned-after-literal
+package m
+
+func h() {}
+
+func f() {
+	x, y := "", ""
+	defer func() { h() }()
+	p := &x
+	p = &y
+	*p = src()
+	sink(y) //~ report
+	sink(x)
+}
+
+=== pointer-assigned-in-literal
+package m
+
+func f() {
+	func() {
+		x, y := "", src()
+		var p *string
+		p = &y
+		*p = "x"
+		sink(y)
+		p = &x
+		*p = src()
+		sink(x) //~ report
+	}()
+}
+
+=== pointer-with-name-of-parameter
+package m
+
+func f() {
+	x, y := "", ""
+	p, q := &x, &y
+	func(p string) { sink(p) }("x")
+	*p = src()
+	sink(x) //~ report
+	sink(y)
+	_ = q
+}
+
+=== pointer-changed-through-pointer
+package m
+
+type T struct{ v string }
+
+func f() {
+	x, y := T{}, T{}
+	p := &x
+	q := &p
+	*q = &y
+	p.v = src()
+	sink(y.v) //~ report
+	sink(x.v)
+	*q = &T{v: src()}
+	sink(p.v) //~ report
+	y.v = "x"
+	sink(y.v)
+}
+
+=== pointer-to-pointer
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x, y := T{}, T{}
+	q := &x
+	p := &q
+	(*p).v = src()
+	sink(x.v) //~ report
+	sink((*p).v) //~ report
+	sink((**p).v) //~ report
+	sink(q.w)
+	*p = &y
+	sink(q.v)
+	(**p).w = src()
+	sink(y.w) //~ report
+	sink(x.w)
 }
 
 === pointer-to-variable-changed-by-function
@@ -296,13 +385,15 @@ func f() {
 package m
 
 func f() {
-	x, y := "", ""
+	x, y, z := "", "", ""
 	p := &x
 	func() { q := &y; *q = src() }()
+	func() { q := &z; *q = src(); *q = "x" }()
 	func() { *p = src() }()
 	sink(y) //~ report
+	sink(z)
 	sink(*p) //~ report
-	sink(x) //~ report, gap not-planned: a second name for the same data
+	sink(x) //~ report
 }
 
 === pointer-to-variable-after-branch
@@ -395,9 +486,11 @@ package m
 func g(p *map[string]string) { (*p)["b"] = "x" }
 
 func f() {
-	x := map[string]string{"a": src()}
+	x, y := map[string]string{"a": src()}, map[string]string{}
 	g(&x)
+	g(&y)
 	sink(x["a"]) //~ report
+	sink(y["a"])
 }
 
 === out-parameter-captured
@@ -499,6 +592,9 @@ func f() {
 	copy(a, src())
 	copy(a[5:], "x")
 	sink(a) //~ report
+	b := make([]byte, 9)
+	copy(b[5:], "x")
+	sink(b)
 }
 
 === copy-through-pointer
@@ -639,12 +735,13 @@ func f() {
 === list-of-struct-with-field
 package m
 
-type T struct{ v string }
+type T struct{ v, w string }
 
 func f() {
 	t := T{}
 	t.v = src()
 	a := []T{t}
+	sink(a[0].w)
 	sink(a[0].v) //~ report, gap no-issue: a value with a tainted field in a list or map literal
 }
 
