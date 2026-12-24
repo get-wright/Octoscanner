@@ -646,7 +646,7 @@ fn class_macros(tokens: &[Piece<'_>], key: usize) -> Vec<Range<usize>> {
     }
     names.pop();
     let is_class = match tokens[at].text {
-        "{" => tokens[key].text == "class" || has_statement(&tokens[brace..]),
+        "{" => has_members(&tokens[brace..]),
         ":" | "<" | "::" | "final" => true,
         _ => false,
     };
@@ -654,12 +654,32 @@ fn class_macros(tokens: &[Piece<'_>], key: usize) -> Vec<Range<usize>> {
     names
 }
 
-/// Whether there is a `;` between the `{` at the start and its `}`, but not only in other braces.
-fn has_statement(tokens: &[Piece<'_>]) -> bool {
+/// Whether the `{` at the start opens the body of a class, with a `;`, `public:` or a function in it,
+/// and not the values of a variable. An empty one can be both, and the parser takes it for a variable.
+fn has_members(tokens: &[Piece<'_>]) -> bool {
     let mut depth = 0i32;
-    let end = tokens.iter().find(|t| {
-        depth += i32::from(t.text == "{") - i32::from(t.text == "}");
-        depth == 0 || depth == 1 && t.text == ";"
-    });
-    end.is_some_and(|t| t.text == ";")
+    let mut last = "";
+    let mut is_lambda = false;
+    for tok in tokens {
+        if depth == 1 {
+            match tok.text {
+                ";" | "public" | "protected" | "private" => return true,
+                "(" => is_lambda = last == "]",
+                "{" if !is_lambda && matches!(last, ")" | "const" | "noexcept" | "override") => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match tok.text {
+            "{" | "(" | "[" => depth += 1,
+            "}" | ")" | "]" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        last = tok.text;
+    }
+    false
 }

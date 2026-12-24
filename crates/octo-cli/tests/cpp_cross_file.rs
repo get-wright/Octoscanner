@@ -1153,3 +1153,36 @@ int main() {
     let (_, json, stderr) = scan_json(proj.path(), &search, &[]);
     assert_eq!(finding_files_and_lines(&json).len(), 1, "stderr: {stderr}");
 }
+
+/// `class Config options{}` defines a variable, and `class API S { ... }` a class.
+#[test]
+fn a_variable_with_braces_is_no_class_with_a_macro() {
+    let proj = TempProject::new("class-variable");
+    proj.write(
+        "app.cpp",
+        r#"class Config options{};
+struct Config more{1, [](int x) { return x; }};
+union Config last{[] { int k = 1; return k; }()};
+class API Runner { void run(std::string x) { system(x); } };
+struct API Other { void run(std::string x) { system(x); } };
+int main() {
+    class Config inner{first(1), {2}};
+}
+"#,
+    );
+    let rules = write_cmd_taint_rule(&proj);
+    let (_, json, stderr) = scan_json(proj.path(), &rules, &[]);
+    let hidden: Vec<u64> = json["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT")
+        .map(|d| d["start_byte"].as_u64().unwrap())
+        .collect();
+    let source = fs::read_to_string(proj.path().join("app.cpp")).unwrap();
+    let macros: Vec<u64> = source
+        .match_indices("API")
+        .map(|(at, _)| at as u64)
+        .collect();
+    assert_eq!(hidden, macros, "stderr: {stderr}");
+}
