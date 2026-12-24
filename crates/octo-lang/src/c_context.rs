@@ -141,12 +141,12 @@ impl Writer<'_> {
             return;
         };
         let part = &self.rest.make_contiguous()[..len];
-        let names = (0..len).find_map(|at| {
+        let found = (0..len).find_map(|at| {
             let (names, end) = variables_at(part, at)?;
             let is_called = part.get(end).is_some_and(|t| t.text == "(");
-            (!is_called && are_known(&names, self.known_names)).then_some(names)
+            (!is_called && are_known(&names, self.known_names)).then_some((at, names))
         });
-        let Some(names) = names else {
+        let Some((first, names)) = found else {
             return;
         };
         // `if (T *x = f(NAME))`
@@ -155,7 +155,7 @@ impl Writer<'_> {
             return;
         }
         let copies: Vec<Vec<PpToken>> = (0..names.len())
-            .map(|choice| with_variable(part, &names, choice))
+            .map(|branch| with_variable(part, first, branch))
             .collect();
         let origin = part[0].origin;
         let is_code = is_statement || copies.iter().all(|copy| is_expression(copy));
@@ -289,20 +289,22 @@ pub(crate) fn variables_at(tokens: &[PpToken], at: usize) -> Option<(Vec<PpToken
     Some((names, at + 1))
 }
 
-/// The code with the same one of the `names` wherever there is a macro for them.
-fn with_variable(tokens: &[PpToken], names: &[PpToken], choice: usize) -> Vec<PpToken> {
-    let is_same = |found: &[PpToken]| {
-        found
-            .iter()
-            .map(|t| &t.text)
-            .eq(names.iter().map(|t| &t.text))
+/// The code in one `branch` of the condition that decides about the macro at `first`: with the name it
+/// has there, also for other macros with the same names that depend on the same condition.
+fn with_variable(tokens: &[PpToken], first: usize, branch: usize) -> Vec<PpToken> {
+    let is_same = |at: usize| {
+        let texts = |at: usize| {
+            let (names, _) = variables_at(tokens, at)?;
+            Some(names.into_iter().map(|t| t.text).collect::<Vec<_>>())
+        };
+        tokens[at].text == tokens[first].text && texts(at) == texts(first)
     };
     let mut code = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
         match variables_at(tokens, at) {
-            Some((mut found, end)) if is_same(&found) => {
-                let mut name = found.swap_remove(choice);
+            Some((mut found, end)) if is_same(at) => {
+                let mut name = found.swap_remove(branch);
                 name.leading_space = tokens[at].leading_space;
                 code.push(name);
                 at = end;

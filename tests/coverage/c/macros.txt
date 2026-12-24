@@ -327,6 +327,110 @@ out: sink(one); //~ report
     { sink(clean); }
 }
 
+=== macros-with-independent-names
+#ifndef FOO
+#define DST two
+#else
+#define DST one
+#endif
+#ifndef BAR
+#define SRC one
+#else
+#define SRC two
+#endif
+#ifdef BAR
+#define TEXT two
+#else
+#define TEXT one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two); //~ report
+    two = "x";
+    DST = TEXT;
+    sink(two); //~ report
+}
+
+=== macros-with-names-of-one-condition
+#ifdef FOO
+#define DST two
+#else
+#define DST one
+#endif
+#ifdef FOO
+#define SRC two
+#else
+#define SRC one
+#endif
+#if defined(FOO)
+#define TEXT two
+#else
+#define TEXT one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    DST = TEXT;
+    sink(two);
+    sink(one); //~ report
+}
+
+=== macros-with-names-of-one-group
+#ifdef FOO
+#define VERSION 1
+#else
+#define VERSION 2
+#endif
+#if VERSION == 1
+#define DST two
+#define SRC two
+#else
+#define DST one
+#define SRC one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two);
+    sink(one); //~ report
+}
+
+=== macro-of-unknown-condition-in-string
+#if defined(FOO)
+#define VERSION 1
+#else
+#define VERSION 2
+#endif
+#define TEXT(x) #x
+#define STRING(x) TEXT(x)
+int main() {
+    char *s = "x";
+    if (strcmp(s, STRING(VERSION))) s = src();
+    sink(s); //~ report
+}
+
+=== macro-names-with-equal-branches
+#if FOO == 2
+#define DST two
+#elif FOO == 1
+#define DST one
+#else
+#define DST two
+#endif
+#if FOO == 2
+#define SRC two
+#elif FOO == 1
+#define SRC one
+#else
+#define SRC one
+#endif
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two); //~ report
+}
+
 === macro-name-before-comma-in-conditional
 #ifdef FOO
 #define NAME first

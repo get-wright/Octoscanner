@@ -101,7 +101,8 @@ pub(crate) enum TokKind {
     /// An identifier in its plain meaning, although it may be a macro.
     PlainIdent,
     /// Around and between the alternatives of a macro that may be several things. They stay in the
-    /// expanded tokens until [`Preprocessor::resolve_alternatives`] sees what they stand in.
+    /// expanded tokens until [`Preprocessor::resolve_alternatives`] sees what they stand in. Their text
+    /// is no code: it tells what decides between the alternatives.
     AltOpen,
     AltNext,
     AltClose,
@@ -175,13 +176,29 @@ enum Meaning {
     DefinedElsewhere,
 }
 
+struct MayBe {
+    meanings: Vec<Meaning>,
+    /// The condition that decides between them, one for each of its branches. `None` if there is more
+    /// than that to it.
+    condition: Option<String>,
+}
+
+impl MayBe {
+    fn only(meaning: Meaning) -> Rc<Self> {
+        Rc::new(Self {
+            meanings: vec![meaning],
+            condition: None,
+        })
+    }
+}
+
 /// What each name may be. A name that is missing is [`UNSEEN`].
-type MacroTable = FxHashMap<String, Rc<[Meaning]>>;
+type MacroTable = FxHashMap<String, Rc<MayBe>>;
 
 const UNSEEN: &[Meaning] = &[Meaning::Undefined, Meaning::DefinedElsewhere];
 
 fn meanings<'m>(macros: &'m MacroTable, name: &str) -> &'m [Meaning] {
-    macros.get(name).map_or(UNSEEN, |may_be| may_be)
+    macros.get(name).map_or(UNSEEN, |may_be| &may_be.meanings)
 }
 
 fn is_defined(macros: &MacroTable, name: &str) -> CondVal {
@@ -204,7 +221,11 @@ fn narrow(macros: &mut MacroTable, name: &str, defined: bool) {
         .filter(|m| matches!(m, Meaning::Undefined) != defined)
         .cloned()
         .collect();
-    macros.insert(name.to_string(), left);
+    let left = MayBe {
+        meanings: left,
+        condition: None,
+    };
+    macros.insert(name.to_string(), Rc::new(left));
 }
 
 /// A condition that holds if `name` is a macro, or if it is none.
@@ -252,6 +273,8 @@ struct CondFrame {
     shared_else_below: usize,
     /// How many branches so far have such an `else`.
     shared_elses: u32,
+    /// The conditions of its branches, as [`Preprocessor::condition_text`] gives them.
+    condition: String,
     saved_state: Option<MacroTable>,
     /// Where the output begins that depends on a condition nobody told us.
     unknown_from: Option<usize>,
@@ -344,6 +367,7 @@ pub(crate) fn preprocess_c(
         emitted_tokens: 0,
         budget_exceeded: false,
         assumed_undefined: Vec::new(),
+        changed_names: FxHashSet::default(),
         incomplete: Vec::new(),
         reported_sites: FxHashSet::default(),
     };
@@ -351,7 +375,7 @@ pub(crate) fn preprocess_c(
     // Seed explicit `-U` undefines first, then `-D` definitions (defines win if also listed).
     for name in &config.undefines {
         pp.macros
-            .insert(name.clone(), Rc::new([Meaning::Undefined]));
+            .insert(name.clone(), MayBe::only(Meaning::Undefined));
     }
 
     // Seed command-line `-D` definitions with synthetic origin at file start.
@@ -452,6 +476,8 @@ struct Preprocessor<'c> {
     budget_exceeded: bool,
     /// Names that a condition says are no macros. A file that is not found may define them.
     assumed_undefined: Vec<String>,
+    /// Names that a `#define` or `#undef` was read for.
+    changed_names: FxHashSet<String>,
     incomplete: Vec<IncompleteSiteKey>,
     reported_sites: FxHashSet<IncompleteSiteKey>,
 }
@@ -702,6 +728,7 @@ impl<'c> Preprocessor<'c> {
                                 self.leave_branch(&mut frame);
                                 let tested = tested_macro(dir_name, args);
                                 let cond = self.eval_condition(tested, args, dir_origin);
+                                frame.condition += &self.condition_text(line, tested, dir_origin);
                                 match cond {
                                     CondVal::False => {
                                         frame.branch_active = false;
@@ -804,7 +831,8 @@ impl<'c> Preprocessor<'c> {
                         if let Some(name_tok) = args.first()
                             && name_tok.kind == TokKind::Ident
                         {
-                            let undefined = Rc::new([Meaning::Undefined]);
+                            self.changed_names.insert(name_tok.text.clone());
+                            let undefined = MayBe::only(Meaning::Undefined);
                             self.macros.insert(name_tok.text.clone(), undefined);
                         }
                     }
@@ -944,7 +972,7 @@ impl<'c> Preprocessor<'c> {
         };
         let may_be = self.macros.get(&tok.text);
         tok.kind == TokKind::Ident
-            && may_be.is_some_and(|may_be| may_be.len() > 1 && may_be.iter().any(is_name))
+            && may_be.is_some_and(|m| m.meanings.len() > 1 && m.meanings.iter().any(is_name))
     }
 
     fn note_unresolved(&mut self, path: String) {
@@ -1030,6 +1058,7 @@ impl<'c> Preprocessor<'c> {
         }
         let has_token_paste = body.iter().any(|t| t.text == "##");
 
+        self.changed_names.insert(name.clone());
         self.define(MacroDef {
             name,
             params,
@@ -1040,8 +1069,10 @@ impl<'c> Preprocessor<'c> {
     }
 
     fn define(&mut self, def: MacroDef) {
-        self.macros
-            .insert(def.name.clone(), Rc::new([Meaning::Defined(Rc::new(def))]));
+        self.macros.insert(
+            def.name.clone(),
+            MayBe::only(Meaning::Defined(Rc::new(def))),
+        );
     }
 
     fn emit_synthetic_raw(&mut self, text: &str, origin: OriginSpan) {
@@ -1098,6 +1129,7 @@ impl<'c> Preprocessor<'c> {
         dir_origin: OriginSpan,
     ) -> CondFrame {
         let mut frame = CondFrame {
+            condition: self.condition_text(&lines[line_idx], tested, dir_origin),
             parent_active,
             definitely_taken: !parent_active,
             ..CondFrame::default()
@@ -1134,6 +1166,29 @@ impl<'c> Preprocessor<'c> {
             }
         }
         frame
+    }
+
+    /// The text of an unknown condition. Where the same text comes again, the condition holds in the same
+    /// builds. So it has its place in it if this file, or a header that was not found, may have changed
+    /// a name.
+    fn condition_text(
+        &self,
+        directive: &[PpToken],
+        tested: Option<MacroTest<'_>>,
+        origin: OriginSpan,
+    ) -> String {
+        let headers = self.include_facts.unresolved.len();
+        if directive
+            .iter()
+            .any(|t| self.changed_names.contains(&t.text))
+        {
+            return format!("{:?} {}\n", origin.file, origin.range.start);
+        }
+        if let Some(MacroTest { name, defined }) = tested {
+            return format!("{name} {defined} after {headers} headers\n");
+        }
+        let words: Vec<&str> = directive.iter().map(|t| t.text.as_str()).collect();
+        format!("{} after {headers} headers\n", words.join(" "))
     }
 
     /// Starts a branch that is taken if its condition, about which `tested` may tell something, holds.
@@ -1186,7 +1241,13 @@ impl<'c> Preprocessor<'c> {
             if let [Undefined, DefinedElsewhere] | [DefinedElsewhere, Undefined] = may_be[..] {
                 self.macros.remove(name);
             } else {
-                self.macros.insert(name.clone(), may_be.into());
+                let is_one_each = may_be.len() == branches.len()
+                    && branches.iter().all(|b| meanings(b, name).len() == 1);
+                let may_be = MayBe {
+                    meanings: may_be,
+                    condition: is_one_each.then(|| frame.condition.clone()),
+                };
+                self.macros.insert(name.clone(), Rc::new(may_be));
             }
         }
     }
@@ -1355,8 +1416,10 @@ impl<'c> Preprocessor<'c> {
                 continue;
             }
 
-            let is_macro =
-                |may_be: &&Rc<[Meaning]>| may_be.iter().any(|m| matches!(m, Meaning::Defined(_)));
+            let is_macro = |may_be: &&Rc<MayBe>| {
+                let mut meanings = may_be.meanings.iter();
+                meanings.any(|m| matches!(m, Meaning::Defined(_)))
+            };
             let Some(may_be) = self.macros.get(&tok.text).filter(is_macro).cloned() else {
                 out.push(tok.clone());
                 i += 1;
@@ -1368,17 +1431,23 @@ impl<'c> Preprocessor<'c> {
                 i += 1;
                 continue;
             }
-            if may_be.len() > 1 {
+            if may_be.meanings.len() > 1 {
                 self.record(tok.origin, IncompleteCode::AmbiguousPreprocessorBranch);
             }
             let (mut alternatives, next_i) =
-                self.expand_alternatives(&may_be, tokens, i, depth, hideset);
+                self.expand_alternatives(&may_be.meanings, tokens, i, depth, hideset);
             if alternatives.len() == 1 {
                 out.append(&mut alternatives[0]);
             } else {
+                // Two macros with the same text here have the same choice in each build.
+                let condition = may_be
+                    .condition
+                    .as_ref()
+                    .filter(|_| alternatives.len() == may_be.meanings.len());
+                let decided_by = condition.unwrap_or(&tok.text);
                 let mark = |kind| PpToken {
                     kind,
-                    text: String::new(),
+                    text: decided_by.clone(),
                     origin: OriginSpan {
                         range: ByteSpan::new(
                             tok.origin.range.start,
@@ -1667,11 +1736,15 @@ fn substitute_function_macro(
             && next.kind == TokKind::Ident
             && let Some(pidx) = params.iter().position(|p| p == &next.text)
         {
+            use TokKind::{AltClose, AltNext, AltOpen};
             let mut literal = String::from("\"");
             let mut new_line = false;
             for (ai, at) in raw_args[pidx].iter().enumerate() {
                 if at.kind == TokKind::Newline {
                     new_line = true;
+                    continue;
+                }
+                if matches!(at.kind, AltOpen | AltNext | AltClose) {
                     continue;
                 }
                 if ai > 0 && (at.leading_space || new_line) {
@@ -1878,7 +1951,7 @@ fn has_open_macro_call(tokens: &[PpToken], macros: &MacroTable) -> bool {
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok.kind == TokKind::Ident {
-            let may_be = macros.get(&tok.text).map_or(&[][..], |may_be| may_be);
+            let may_be = macros.get(&tok.text).map_or(&[][..], |m| &m.meanings);
             let is_fn_macro = |m: &Meaning| matches!(m, Meaning::Defined(d) if d.params.is_some());
             let takes_arguments = may_be.len() > 1 || may_be.iter().any(is_fn_macro);
             if takes_arguments
