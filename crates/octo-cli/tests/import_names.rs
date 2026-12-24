@@ -1887,6 +1887,41 @@ fn a_cpp_call_and_a_rule_agree_on_what_a_name_means() {
     }
 }
 
+/// `global` in a function also decides for the functions in it, whatever the functions around it
+/// call by that name.
+#[test]
+fn a_global_name_stays_global_in_inner_functions() {
+    let user = |body: &str| {
+        format!(
+            "from m import g\ndef outer():\n    g = None\n    def middle():\n{body}    middle()\n"
+        )
+    };
+    for (body, lines) in [
+        ("        global g\n        sink(g())\n", &[6][..]),
+        (
+            "        global g\n        def inner():\n            sink(g())\n        inner()\n",
+            &[7],
+        ),
+        ("        global g\n        reg(lambda: sink(g()))\n", &[6]),
+        // Without `global`, or with an own variable, it is another one.
+        (
+            "        def inner():\n            sink(g())\n        inner()\n",
+            &[],
+        ),
+        (
+            "        global g\n        def inner(g):\n            sink(g())\n        inner(k)\n",
+            &[],
+        ),
+    ] {
+        let user = user(body);
+        let module = [("m.py", "def g(): return src()\n")];
+        assert_agree("python", "m.g", &module, ("a.py", &user), lines);
+    }
+    // What the function around it gives the name does not reach the global one.
+    let variable = "def outer():\n    v = src()\n    def middle():\n        global v\n        def inner():\n            sink(v)\n        inner()\n    middle()\nv = 1\n";
+    assert_lines("python", taint("src()", "sink(...)", None), variable, &[]);
+}
+
 /// Sources, sinks and sanitizers inside a function literal, whose names are imported outside it.
 #[test]
 fn names_are_followed_into_function_literals() {

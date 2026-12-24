@@ -406,9 +406,11 @@ impl<'a> SymbolResolver<'a> {
             };
             return (sym, base);
         }
-        // Walk enclosing scopes.
+        // Walk enclosing scopes. What one of them declares `global` is so for this one too.
         let mut cur = self.symbols.scopes[scope.0 as usize].parent;
-        while let Some(sc) = cur {
+        while let Some(sc) = cur
+            && !self.frames[sc.0 as usize].globals.contains_key(name)
+        {
             if let Some(&sym) = self.frames[sc.0 as usize].locals.get(name) {
                 self.symbols.node_symbols.insert(ident_node, sym);
                 let is_mod = self.symbols.scopes[sc.0 as usize].is_module;

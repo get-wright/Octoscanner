@@ -123,6 +123,8 @@ struct Scope {
     ever: State,
     /// Names a nested function also assigns, by `global` or `nonlocal`.
     shared: FxHashSet<usize>,
+    /// Names it declares `global`, which they are in the functions in it as well.
+    globals: FxHashSet<usize>,
 }
 
 /// A function body, its parameters and the scopes between it and the module.
@@ -465,8 +467,10 @@ impl<'a> Resolver<'a> {
     fn outer_bindings(&self, id: AstNodeId, jump: JumpKind, out: &mut Vec<Binding<'a>>) {
         let ast = self.ast;
         let children = ast.child_ids(id);
-        if ast.node(id).kind == AstNodeKind::FunctionDef
-            && let Some(&body) = children.last()
+        if matches!(
+            ast.node(id).kind,
+            AstNodeKind::FunctionDef | AstNodeKind::ClassDef
+        ) && let Some(&body) = children.last()
         {
             let declared = self.declared(body, jump);
             if !declared.is_empty() {
@@ -509,6 +513,7 @@ impl<'a> Resolver<'a> {
             now: State::default(),
             ever: State::default(),
             shared: FxHashSet::default(),
+            globals: FxHashSet::default(),
         };
         for parameter in parameters {
             let Some(&at) = parameter.name().and_then(|name| self.index.get(name)) else {
@@ -527,9 +532,13 @@ impl<'a> Resolver<'a> {
         }
         let mut elsewhere = FxHashSet::default();
         if self.declares_outer {
-            if kind == ScopeKind::Function {
+            if matches!(kind, ScopeKind::Function | ScopeKind::Class) {
                 for &id in body {
                     elsewhere.extend(self.declared(id, JumpKind::Global));
+                }
+                let globals = elsewhere.iter().filter_map(|&name| self.index.get(name));
+                scope.globals = globals.copied().collect();
+                for &id in body {
                     elsewhere.extend(self.declared(id, JumpKind::Nonlocal));
                 }
             }
@@ -564,10 +573,14 @@ impl<'a> Resolver<'a> {
     fn lookup(&self, at: usize) -> Values {
         // Whether the scopes further out are where they were when this code was reached.
         let mut current = true;
+        let mut is_global = false;
         for (depth, scope) in self.scopes.iter().enumerate().rev() {
-            if scope.kind == ScopeKind::Class && depth + 1 != self.scopes.len() {
+            if (scope.kind == ScopeKind::Class && depth + 1 != self.scopes.len())
+                || (scope.kind != ScopeKind::Module && is_global)
+            {
                 continue;
             }
+            is_global |= scope.globals.contains(&at);
             let bound = scope.ever.get(at) != 0;
             let in_order = current || (scope.kind == ScopeKind::Module && scope.now.get(at) != 0);
             let values = if in_order && !scope.shared.contains(&at) {
