@@ -1104,3 +1104,74 @@ int main() {
     x.bare(src());
     x.through_this(src());
 }
+
+=== callable-field-in-another-class-of-the-same-name
+static char *pass(char *p) { return p; }
+struct Worker { char *(*send)(char *) = pass; };
+namespace app {
+struct Base { char *send(char *p) { sink(p); return p; } }; //~ report
+struct Worker : Base {};
+void run() { Worker w; w.send(src()); }
+}
+int main() {
+    Worker a;
+    char k[] = "k";
+    a.send(k);
+    app::run();
+}
+
+=== method-hides-callable-field-of-virtual-base
+static void drop(char *) {}
+struct Root { void (*send)(char *) = drop; };
+struct Method : virtual Root {
+    void send(char *p) { sink(p); } //~ report
+};
+struct Middle : Method {};
+struct Derived : virtual Root, Middle {
+    void run() { send(src()); }
+};
+int main() {
+    Derived d;
+    d.run();
+    static_cast<Root &>(d).send(src());
+}
+
+=== using-declaration-in-a-block-hides-callable-field
+static void drop(char *) {}
+namespace helpers {
+void pick(char *p) { sink(p); } //~ report
+}
+struct S {
+    void (*pick)(char *) = drop;
+    void run() {
+        using helpers::pick;
+        pick(src());
+    }
+    void other() { pick(src()); }
+};
+int main() {
+    S s;
+    s.run();
+    s.other();
+}
+
+=== callable-field-in-a-base-that-may-depend-on-a-parameter
+static void drop(char *) {}
+void pick(char *p) { sink(p); } //~ report
+void take(char *p) { sink(p); }
+template <class T> struct Base { void (*take)(char *) = drop; };
+struct Concrete : Base<int> {
+    void run() { take(src()); }
+};
+struct T { void (*pick)(char *) = drop; };
+template <class T> struct Parameter : T {
+    void run() { pick(src()); }
+};
+int main() {
+    Concrete c;
+    c.run();
+    Parameter<T> p;
+    p.run();
+    char k[] = "k";
+    take(k);
+}

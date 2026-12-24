@@ -42,9 +42,11 @@ pub struct CppProjectTypes {
     pub class_fields: FxHashMap<String, FxHashSet<String>>,
     /// Known member method names per class/struct name (for implicit-`this` calls).
     pub class_methods: FxHashMap<String, FxHashSet<String>>,
-    /// Direct base classes per class/struct name, with their template arguments (for inherited
-    /// fields/methods).
+    /// Direct base class names per class/struct name (for inherited fields/methods).
     pub class_bases: FxHashMap<String, Vec<String>>,
+    /// Where the class with a short name is defined, or `None` if there are several or if a base
+    /// depends on a template parameter.
+    clear_classes: FxHashMap<String, Option<OriginSpan>>,
 }
 
 impl CppProjectTypes {
@@ -71,6 +73,19 @@ impl CppProjectTypes {
                     entry.push(b.clone());
                 }
             }
+        }
+        for (name, &definition) in &other.clear_classes {
+            self.add_class(name, definition);
+        }
+    }
+
+    /// Records the class `name` at `definition`, which is `None` if a base is not known.
+    fn add_class(&mut self, name: &str, definition: Option<OriginSpan>) {
+        let known = self.clear_classes.entry(name.to_string());
+        // The classes of a file may be recorded twice.
+        let known = known.or_insert(definition);
+        if *known != definition {
+            *known = None;
         }
     }
 
@@ -157,16 +172,13 @@ impl CppProjectTypes {
         entry_of(&self.class_fields, strip_template_args(class_name))
     }
 
-    /// `class_name` and the classes it inherits from through bases that `follows` accepts, the
-    /// nearest ones first.
-    fn lineage<'a>(&'a self, class_name: &'a str, follows: fn(&str) -> bool) -> Vec<&'a str> {
+    /// `class_name` and the classes it inherits from.
+    fn lineage<'a>(&'a self, class_name: &'a str) -> Vec<&'a str> {
         let mut found = vec![strip_template_args(class_name)];
         let mut next = 0;
         while let Some(&class) = found.get(next) {
-            let bases = entry_of(&self.class_bases, class).into_iter().flatten();
-            for base in bases.filter(|base| follows(base)) {
-                let base = strip_template_args(base);
-                if !found.contains(&base) {
+            for base in entry_of(&self.class_bases, class).into_iter().flatten() {
+                if !found.contains(&base.as_str()) {
                     found.push(base);
                 }
             }
@@ -177,27 +189,25 @@ impl CppProjectTypes {
 
     /// Collects all known member methods of `class_name` including inherited base class methods.
     pub(crate) fn methods_in_hierarchy(&self, class_name: &str) -> FxHashSet<String> {
-        let lineage = self.lineage(class_name, |_| true).into_iter();
+        let lineage = self.lineage(class_name).into_iter();
         let methods = lineage.filter_map(|class| entry_of(&self.class_methods, class));
         methods.flatten().cloned().collect()
     }
 
-    /// Whether `name` is a field of the class `ty` or of a base that `follows` accepts. Like any
-    /// data, a field that can be called hides functions and is never overridden.
-    fn is_field(&self, ty: &str, name: &str, follows: fn(&str) -> bool) -> bool {
+    /// Whether `name` is certainly a field in `ty`. Which declaration hides which is not decided:
+    /// if a class on the way is not clear or has a method `name`, it is not certain.
+    fn is_surely_field(&self, ty: &str, name: &str) -> bool {
         let ty = normalize_cpp_type(ty);
-        let declares = |table, class| {
-            entry_of::<FxHashSet<String>>(table, class).is_some_and(|names| names.contains(name))
+        let lineage = self.lineage(strip_ptr(&ty));
+        let declared = |members: &FxHashMap<String, FxHashSet<String>>| {
+            let mut of_classes = lineage.iter().filter_map(|class| entry_of(members, class));
+            of_classes.any(|names| names.contains(name))
         };
-        for class in self.lineage(strip_ptr(&ty), follows) {
-            if declares(&self.class_methods, class) {
-                return false;
-            }
-            if declares(&self.class_fields, class) {
-                return true;
-            }
-        }
-        false
+        let is_clear =
+            |class| matches!(self.clear_classes.get(short_cpp_name(class)), Some(Some(_)));
+        lineage.iter().all(|class| is_clear(class))
+            && declared(&self.class_fields)
+            && !declared(&self.class_methods)
     }
 }
 
@@ -298,6 +308,7 @@ fn collect_known_types_walk(
             }
 
             let mut bases = Vec::new();
+            let mut bases_are_known = true;
             for &kid in ast.child_ids(node_id) {
                 if ast.node(kid).kind == AstNodeKind::Container
                     && ast.node(kid).detail == AstNodeDetail::Container(ContainerKind::Other)
@@ -305,19 +316,23 @@ fn collect_known_types_walk(
                 {
                     for &bk in ast.child_ids(kid) {
                         if is_cpp_name_node(ast, bk) {
-                            let base = ast.node_text(bk).trim();
-                            let name = strip_template_args(base);
-                            if !name.is_empty() {
-                                let full_base = if !ns_stack.is_empty() && !name.contains("::") {
-                                    join_ns(ns_stack, base)
+                            bases_are_known &= !names_template_parameter(ast, bk);
+                            let bname = strip_template_args(ast.node_text(bk).trim()).to_string();
+                            if !bname.is_empty() {
+                                let full_base = if !ns_stack.is_empty() && !bname.contains("::") {
+                                    join_ns(ns_stack, &bname)
                                 } else {
-                                    base.to_string()
+                                    bname
                                 };
                                 bases.push(full_base);
                             }
                         }
                     }
                 }
+            }
+            if find_class_body(ast, node_id).is_some() {
+                let definition = bases_are_known.then(|| ast.origin_span(node_id));
+                out.add_class(&short, definition);
             }
             if !bases.is_empty() {
                 out.class_bases.insert(qual.clone(), bases.clone());
@@ -3107,21 +3122,23 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         Rval::new(Some(call_id), origin, RvalKind::Var(dst_lv))
     }
 
-    /// Whether `id` is `f` in a method, `a.f` or `p->f`, and `f` is a field.
+    /// Whether `id` is `f` in a method, `a.f` or `p->f`, and `f` is certainly a field.
     fn is_field(&self, id: AstNodeId) -> bool {
         let text = |id| self.ast.node_text(id).trim();
-        match (self.ast.node(id).kind, self.ast.child_ids(id)) {
-            // A name alone is not looked up in a base that depends on a template parameter, and
-            // any base with template arguments may do so.
-            (AstNodeKind::Identifier, _) => self.class_name.as_ref().is_some_and(|class| {
-                let types = self.known_types;
-                types.is_field(class, text(id), |base| !base.contains('<'))
-            }),
-            (AstNodeKind::Attribute, &[object, name]) => self
-                .receiver_type(object)
-                .is_some_and(|class| self.known_types.is_field(&class, text(name), |_| true)),
-            _ => false,
-        }
+        let (class, name) = match (self.ast.node(id).kind, self.ast.child_ids(id)) {
+            (AstNodeKind::Identifier, _) if !self.is_imported(text(id)) => {
+                (self.class_name.clone(), id)
+            }
+            (AstNodeKind::Attribute, &[object, name]) => (self.receiver_type(object), name),
+            _ => return false,
+        };
+        class.is_some_and(|class| self.known_types.is_surely_field(&class, text(name)))
+    }
+
+    /// Whether a `using` declaration in the function names `name`.
+    fn is_imported(&self, name: &str) -> bool {
+        let mut imported = self.local_using_decls.iter();
+        imported.any(|full_name| short_cpp_name(full_name) == name)
     }
 
     /// The type of `object` in `object.f()`.
@@ -3464,6 +3481,22 @@ pub(crate) fn is_template_decl(ast: &NormalizedAst, node_id: AstNodeId) -> bool 
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_whitespace() || c == '<')
+}
+
+/// Whether `base` of a class names a parameter of a template around the class.
+fn names_template_parameter(ast: &NormalizedAst, base: AstNodeId) -> bool {
+    let words = |id| {
+        let text: &str = ast.node_text(id);
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|word| !word.is_empty())
+    };
+    let around = std::iter::successors(ast.node(base).parent, |&id| ast.node(id).parent);
+    let mut templates = around
+        .filter(|&id| ast.node(id).kind == AstNodeKind::Container && is_template_decl(ast, id));
+    templates.any(|template| {
+        let parameters = ast.child_ids(template)[0];
+        words(base).any(|word| words(parameters).any(|parameter| parameter == word))
+    })
 }
 
 /// The `T` of `static_cast<T>` when it builds a `T`, not a pointer or reference to one.
