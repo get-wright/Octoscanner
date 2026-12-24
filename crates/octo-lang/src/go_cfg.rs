@@ -825,8 +825,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
     /// The parts of a list such as `a, b`, or `node` itself.
     fn list_items(&self, node: AstNodeId) -> Vec<AstNodeId> {
+        let items = self.ast.child_ids(node);
         match self.ast.node(node).detail {
-            AstNodeDetail::Container(ContainerKind::Tuple) => self.ast.child_ids(node).to_vec(),
+            AstNodeDetail::Container(ContainerKind::Tuple) if !items.is_empty() => items.to_vec(),
             _ => vec![node],
         }
     }
