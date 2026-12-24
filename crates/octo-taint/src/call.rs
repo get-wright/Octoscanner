@@ -139,14 +139,18 @@ impl LibraryCalls<'_> {
         if self.cfg.nesting.called.contains_key(&instr) {
             return None;
         }
+        let mut model = self.models.model_for(call)?;
         let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
-        let stays_in_project = self.call_graph.site(&key).is_some_and(|site| {
-            !site.resolution.targets().is_empty() && !site.resolution.may_be_external()
-        });
-        if stays_in_project {
-            return None;
+        if let Some(CallSiteMeta { resolution, .. }) = self.call_graph.site(&key) {
+            if resolution.may_be_external() {
+                // A function of the project may be called instead, and leave what the buffer held
+                // or write something else to it.
+                model.replaces_buffer = false;
+            } else if !resolution.targets().is_empty() {
+                return None;
+            }
         }
-        self.models.model_for(call)
+        Some(model)
     }
 }
 

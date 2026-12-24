@@ -3140,6 +3140,53 @@ void f(void) { char b[9]; strcpy(b, src()); sink(b); }
     }
 }
 
+/// The two are alternatives: the library function does not undo what the one in the header did.
+#[test]
+fn a_library_function_does_not_replace_what_a_header_function_of_that_name_wrote() {
+    let define =
+        |body: &str| format!("static inline void strcpy(char *to, const char *s) {{ {body} }}\n");
+    let writes = define("to[0] = src(); to[1] = 0;");
+    let copies = define("to[0] = s[0]; to[1] = 0;");
+    let main = "#include \"lib/pick.h\"
+void clean(void) { char b[9] = \"\"; strcpy(b, \"x\"); USE(b); }
+void tainted(void) { char c[9]; c[0] = src(); strcpy(c, \"x\"); USE(c); }
+void g(void) { sink(1); }
+";
+    for (path, header, expected) in [
+        ("a/lib/pick.h", &writes, &[2, 3][..]),
+        ("lib/pick.h", &writes, &[2, 3]),
+        // Only the library function is known to end the value with what it writes.
+        ("a/lib/pick.h", &copies, &[3]),
+        ("lib/pick.h", &copies, &[3]),
+        ("a/lib/other.h", &writes, &[]),
+    ] {
+        let sinks = main.replace("USE", "sink");
+        let scans = scan_c_family(&[(path, header), ("main.c", &sinks)], &[]);
+        let found: BTreeSet<(String, u64)> = expected
+            .iter()
+            .map(|&line| ("main".to_string(), line))
+            .collect();
+        for (language, out) in scans {
+            assert_eq!(places(&out), found, "{language}: {path}: {header}");
+        }
+        for (file, language) in [("main.c", "c"), ("main.cpp", "cpp")] {
+            let files = [(path, header.as_str()), (file, main)];
+            let rules = taint_rule(language, &["src()"], &[], false);
+            let mut lost = scan(&rules, &files, &[REPORT]).gaps(&files);
+            lost.retain(|(_, code)| code.starts_with("USE"));
+            let names = expected
+                .iter()
+                .map(|&line| ["USE(b)", "USE(c)"][line as usize - 2]);
+            let names: Vec<&str> = names.collect();
+            assert_eq!(
+                lost,
+                gap_sites(file, &names),
+                "{language}: {path}: {header}"
+            );
+        }
+    }
+}
+
 /// In C the number of arguments decides whether a function can be meant at all.
 #[test]
 fn a_header_function_is_only_called_with_as_many_arguments_as_it_takes() {
