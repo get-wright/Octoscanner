@@ -1361,6 +1361,40 @@ fn a_cpp_overload_next_to_a_using_is_still_called() {
     }
 }
 
+/// The arguments of a call choose among all overloads that a name brings, wherever they are from.
+#[test]
+fn a_cpp_call_reaches_an_overload_that_is_passed_on() {
+    let lib = "namespace lib { void send(char *p) { sink(p); } }\n";
+    let global = "void send(char *p) { sink(p); }\n";
+    let own = "void send(char *p, int n) {}";
+    let call = "void f() { app::send(src()); }\n";
+    for source in [
+        format!("{lib}namespace app {{ using lib::send; {own} }}\n{call}"),
+        format!("{global}namespace app {{ using ::send; {own} }}\n{call}"),
+        format!("{lib}namespace x {{ using lib::send; {own} }}\nnamespace app = x;\n{call}"),
+        format!("{lib}namespace app {{ using lib::send; {own}\nvoid f() {{ send(src()); }} }}\n"),
+        format!(
+            "{lib}namespace x {{ using lib::send; {own} }}\nusing x::send;\nvoid f() {{ send(src()); }}\n"
+        ),
+        format!(
+            "{lib}namespace m {{ {own} }}\nnamespace app {{ using lib::send; using m::send; }}\n{call}"
+        ),
+        // Of the global scope, by several names.
+        format!("{global}namespace x {{ using ::send; }}\nnamespace app = x;\n{call}"),
+        format!(
+            "{global}namespace x {{ using ::send; }}\nnamespace app {{ using x::send; }}\n{call}"
+        ),
+        format!("{global}namespace app {{ using ::send; }}\nnamespace n {{ {own}\n{call} }}\n"),
+    ] {
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[1]);
+    }
+    // The other one is meant.
+    let source = format!(
+        "{lib}namespace app {{ using lib::send; {own} }}\nvoid f() {{ app::send(src(), 1); }}\n"
+    );
+    assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[]);
+}
+
 /// Every way to write a name leads to one place, which decides whether two of them are the same.
 #[test]
 fn two_ways_to_one_name_are_the_same() {

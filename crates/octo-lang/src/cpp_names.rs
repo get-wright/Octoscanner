@@ -339,7 +339,15 @@ impl<'a> Resolver<'a> {
             let name = name.strip_prefix("typename ").unwrap_or(name);
             if let Some((_, short)) = name.rsplit_once("::") {
                 let full = self.full_names(name);
-                self.scope().aliases.insert(short.trim(), full);
+                let known = self.scope().aliases.entry(short.trim()).or_default();
+                let is_known = |name: &FullName| known.iter().any(|known| known.text == name.text);
+                if known.is_empty() {
+                    *known = full;
+                } else if !full.iter().all(is_known) {
+                    // The arguments choose between the overloads of each.
+                    known.extend(full);
+                    known.iter_mut().for_each(|name| name.or_own = true);
+                }
             }
         }
     }
