@@ -270,6 +270,24 @@ fn a_name_bound_to_something_else_is_not_the_import() {
         ("from b import f\ng = lambda: f(1)\nfrom a import f\n", &[2]),
         ("from a import f\ndef g():\n    f(1)\ndef f(x): pass\n", &[]),
         ("def g():\n    f(1)\nfrom a import f\n", &[2]),
+        // A default value is read where the function is written.
+        (
+            "from a import f\ndef g(f=f):\n    f(1)\nfrom b import f\n",
+            &[3],
+        ),
+        (
+            "from b import f\ndef g(f=f):\n    f(1)\nfrom a import f\n",
+            &[],
+        ),
+        ("def g(f=f):\n    f(1)\nfrom a import f\n", &[]),
+        (
+            "from a import f\ng = lambda f=f: f(1)\nfrom b import f\n",
+            &[2],
+        ),
+        (
+            "class C:\n    from a import f\n    def g(self, *, f: T = f):\n        f(1)\nfrom b import f\n",
+            &[4],
+        ),
     ] {
         assert_python("a.f(...)", source, lines);
     }

@@ -67,8 +67,8 @@ struct Tracked {
 #[derive(Clone)]
 enum Binding<'a> {
     Other(&'a str),
-    /// The parameter of `def f(name=name)`, which may be what the name is outside.
-    Default(&'a str),
+    /// The parameter of `def f(name=name)`, and what the name may be where that is written.
+    Default(&'a str, Values),
     Import(Rc<str>, Import),
     Star(Arc<str>, AstNodeId),
 }
@@ -76,7 +76,7 @@ enum Binding<'a> {
 impl Binding<'_> {
     fn name(&self) -> Option<&str> {
         match self {
-            Self::Other(name) | Self::Default(name) => Some(name),
+            Self::Other(name) | Self::Default(name, _) => Some(name),
             Self::Import(name, _) => Some(name),
             Self::Star(..) => None,
         }
@@ -318,7 +318,7 @@ impl<'a> Resolver<'a> {
     /// Which names a binding sets, and to what.
     fn apply(&mut self, binding: &Binding<'a>, mut set: impl FnMut(usize, Values)) {
         match binding {
-            Binding::Other(name) | Binding::Default(name) => {
+            Binding::Other(name) | Binding::Default(name, _) => {
                 if let Some(&at) = self.index.get(*name) {
                     set(at, OTHER | LAST);
                 }
@@ -529,7 +529,7 @@ impl<'a> Resolver<'a> {
                 continue;
             };
             let outside = match parameter {
-                Binding::Default(_) => self.lookup(at),
+                Binding::Default(_, values) => *values,
                 _ => 0,
             };
             scope.now.set(at, OTHER | LAST | outside);
@@ -778,7 +778,8 @@ impl<'a> Resolver<'a> {
                     .last()
                     .is_some_and(|&value| ast.node_text(value) == text)
                 {
-                    names.push(Binding::Default(text));
+                    let values = self.index.get(text).map_or(0, |&at| self.lookup(at));
+                    names.push(Binding::Default(text, values));
                 }
             }
         }
@@ -1070,7 +1071,7 @@ impl<'a> Resolver<'a> {
         for binding in bindings {
             match binding {
                 Binding::Other("__all__") => lists += 1,
-                Binding::Other(name) | Binding::Default(name) => {
+                Binding::Other(name) | Binding::Default(name, _) => {
                     exports.defined.insert(name.into());
                 }
                 Binding::Star(module, _) => {
