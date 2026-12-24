@@ -2327,6 +2327,22 @@ fn a_name_with_too_many_meanings_is_reported() {
     assert!(codes(&files).contains(&limit("main.py")));
 }
 
+/// A name with more imports than are followed is not the last one that was.
+#[test]
+fn one_import_too_many_is_not_the_import_before_it() {
+    let imports: String = (0..62).map(|at| format!("from m{at} import f\n")).collect();
+    let source = format!("{imports}f(1)\n");
+    let report = scan(
+        &[("a.py", &source)],
+        &rule("python", pattern("m60.f(...)")),
+        &[],
+    );
+    assert!(places(&report).is_empty());
+    let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+    let is_limit = |note: &Value| note["code"] == "IMPORTED_NAME_BUDGET_EXCEEDED";
+    assert!(diagnostics.iter().any(is_limit));
+}
+
 /// In C++ one file can make every name mean very much.
 #[test]
 fn a_cpp_file_with_too_many_names_is_reported() {

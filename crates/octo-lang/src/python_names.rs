@@ -468,8 +468,13 @@ impl<'a> Resolver<'a> {
             }
             Binding::Import(_, import) => {
                 let at = at??;
-                place(&mut self.tracked[at].imports, import, MAX_IMPORTS)
-                    .map(|number| Change::Name(at, Values::named(2 << number)))
+                let number = place(&mut self.tracked[at].imports, import, MAX_IMPORTS);
+                // One import too many is something else, and not what the name was before.
+                self.exceeded |= number.is_none();
+                Some(Change::Name(
+                    at,
+                    Values::named(number.map_or(OTHER, |number| 2 << number)),
+                ))
             }
             Binding::Star(module, statement) => {
                 let star = (*statement, Arc::clone(module));
