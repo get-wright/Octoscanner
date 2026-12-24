@@ -1127,43 +1127,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             {
                 continue;
             }
-            // Pointer dereference write `*p = val`: update both aliased local (if unambiguous
-            // in this straight-line block) and `p` itself.
-            if self.ast.node(target).kind == AstNodeKind::UnaryOp
-                && self.ast.op_text(target) == "*"
-                && let Some(&inner) = self.ast.child_ids(target).first()
-                && let Some(ptr_lval) = self.lower_lval(inner, false)
-            {
-                if ptr_lval.offsets.is_empty()
-                    && let VarBase::Local(ptr_sym) = ptr_lval.base
-                    && let Some(&pointee) = self.ptr_aliases.get(&ptr_sym)
-                {
-                    let pointee_lval =
-                        Lval::local(pointee, Some(target), self.ast.origin_span(target));
-                    self.emit(
-                        Some(id),
-                        origin,
-                        true,
-                        false,
-                        IlInstrKind::Assign {
-                            dst: pointee_lval,
-                            src: src.clone(),
-                        },
-                    );
-                } else {
-                    self.written_through
-                        .extend(crate::chain::written_through(self.ast, target, &ptr_lval));
-                }
-                self.emit(
-                    Some(id),
-                    origin,
-                    true,
-                    false,
-                    IlInstrKind::Assign { dst: ptr_lval, src },
-                );
+            let Some(src) = self.lower_deref_write(id, target, src) else {
                 continue;
-            }
-
+            };
             if let Some(dst) = self.lower_lval(target, is_short_decl) {
                 self.update_ptr_alias(&dst, addr_target);
                 self.emit(
@@ -1175,6 +1141,47 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 );
             }
         }
+    }
+
+    /// Lowers the pointer dereference write `*p = src` in the statement `id`: updates both the
+    /// aliased local (if unambiguous in this straight-line block) and `p` itself. Gives `src` back
+    /// if `target` is something else.
+    fn lower_deref_write(&mut self, id: AstNodeId, target: AstNodeId, src: Rval) -> Option<Rval> {
+        let origin = self.ast.origin_span(id);
+        if self.ast.node(target).kind == AstNodeKind::UnaryOp
+            && self.ast.op_text(target) == "*"
+            && let Some(&inner) = self.ast.child_ids(target).first()
+            && let Some(ptr_lval) = self.lower_lval(inner, false)
+        {
+            if ptr_lval.offsets.is_empty()
+                && let VarBase::Local(ptr_sym) = ptr_lval.base
+                && let Some(&pointee) = self.ptr_aliases.get(&ptr_sym)
+            {
+                let pointee_lval = Lval::local(pointee, Some(target), self.ast.origin_span(target));
+                self.emit(
+                    Some(id),
+                    origin,
+                    true,
+                    false,
+                    IlInstrKind::Assign {
+                        dst: pointee_lval,
+                        src: src.clone(),
+                    },
+                );
+            } else {
+                self.written_through
+                    .extend(crate::chain::written_through(self.ast, target, &ptr_lval));
+            }
+            self.emit(
+                Some(id),
+                origin,
+                true,
+                false,
+                IlInstrKind::Assign { dst: ptr_lval, src },
+            );
+            return None;
+        }
+        Some(src)
     }
 
     fn extract_addr_of_local(&self, node: AstNodeId) -> Option<SymbolId> {
@@ -1211,17 +1218,22 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
             return;
         }
-        if kids.len() < 2 {
+        // Both sides are parsed as lists, which have one item here.
+        let item = |&list: &AstNodeId| match self.ast.child_ids(list) {
+            &[only] if self.ast.node(list).kind == AstNodeKind::Container => only,
+            _ => list,
+        };
+        let &[target, value, ..] = &kids.iter().map(item).collect::<Vec<_>>()[..] else {
             return;
-        }
-        let lhs_rv = self.lower_expr(kids[0], false);
-        let rhs_rv = self.lower_expr(kids[1], false);
-        if let Some(dst) = self.lower_lval(kids[0], false) {
-            let combined = Rval::new(
-                Some(id),
-                origin,
-                RvalKind::Binary(Box::new(lhs_rv), Box::new(rhs_rv)),
-            );
+        };
+        let lhs_rv = self.lower_expr(target, false);
+        let rhs_rv = self.lower_expr(value, false);
+        let operands = RvalKind::Binary(Box::new(lhs_rv), Box::new(rhs_rv));
+        let combined = Rval::new(Some(id), origin, operands);
+        let Some(combined) = self.lower_deref_write(id, target, combined) else {
+            return;
+        };
+        if let Some(dst) = self.lower_lval(target, false) {
             self.emit(
                 Some(id),
                 origin,
@@ -1774,7 +1786,39 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 base.origin = origin;
                 Some(base)
             }
+            // `(*p).f` is `p.f`.
+            AstNodeKind::UnaryOp if self.ast.op_text(id) == "*" => {
+                self.lower_lval(*self.ast.child_ids(id).first()?, false)
+            }
             _ => None,
+        }
+    }
+
+    /// Lowers what the predeclared `copy(dst, src)` does: it writes elements of `dst` and keeps
+    /// the others.
+    fn lower_builtin_copy(&mut self, call: AstNodeId, src: Option<Rval>) {
+        let &[callee, dst, _] = self.ast.child_ids(call) else {
+            return;
+        };
+        if self.ast.node(callee).kind != AstNodeKind::Identifier
+            || self.ast.node_text(callee) != "copy"
+            || self.resolver.lookup(callee).is_some()
+        {
+            return;
+        }
+        // `b[2:]` shares its elements with `b`.
+        let mut whole = dst;
+        while self.ast.node(whole).kind == AstNodeKind::Slice
+            && let Some(&operand) = self.ast.child_ids(whole).first()
+        {
+            whole = operand;
+        }
+        if let Some(src) = src
+            && let Some(mut element) = self.lower_lval(whole, false)
+        {
+            element.offsets.push(LvalOffset::DynamicIndex);
+            let assign = IlInstrKind::Assign { dst: element, src };
+            self.emit(None, self.ast.origin_span(call), false, true, assign);
         }
     }
 
@@ -2003,6 +2047,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     }
                     args.push(self.lower_expr(arg_node, false));
                 }
+                let copied = args.get(1).cloned();
                 let tmp = self.fresh_temp();
                 let dst_lval = Lval::temp(tmp, Some(id), origin);
                 self.emit(
@@ -2018,6 +2063,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         kwargs: Vec::new(),
                     })),
                 );
+                self.lower_builtin_copy(id, copied);
                 Rval::new(Some(id), origin, RvalKind::Var(dst_lval))
             }
             AstNodeKind::Container => {

@@ -3287,3 +3287,80 @@ fn a_header_included_through_a_parent_directory_is_analyzed_in_that_language() {
     let rules = taint_rule("cpp", &["src()"], &[], false);
     assert_eq!(scan(&rules, &files, &[]).findings(), lines("run.h", &[1]));
 }
+
+/// In `code`, a line with `reached` has a sink that a tainted value reaches, and no other has.
+fn assert_reached(language: &str, file: &str, code: &str) {
+    let marked = (1..).zip(code.lines());
+    let marked: Vec<u64> = marked
+        .filter(|(_, line)| line.contains("reached"))
+        .map(|(number, _)| number)
+        .collect();
+    let rules = taint_rule(language, &["src()"], &["clean(...)"], false);
+    let out = scan(&rules, &[(file, code)], &[]);
+    assert_eq!(out.findings(), lines(file, &marked), "{code}");
+}
+
+#[test]
+fn go_compound_assignment_adds_to_the_variable() {
+    for body in [
+        "q := \"a\"\nq += src()\nsink(q) // reached",
+        "q := src()\nq += \"a\"\nsink(q) // reached",
+        "q := \"a\"\nq += clean(src())\nsink(q)",
+        "s := T{}\ns.a += src()\nsink(s.a) // reached\nsink(s.b)",
+        "m := map[string]string{}\nm[\"a\"] += src()\nsink(m[\"a\"]) // reached",
+        "q, n := \"a\", 1\nn += 2\nq += \"b\"\nsink(q)\nsink(n)",
+    ] {
+        assert_reached(
+            "go",
+            "a.go",
+            &format!("package m\nfunc f() {{\n{body}\n}}\n"),
+        );
+    }
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc add(p *string, v string) { *p += v }\nfunc f() {\n\tq, r := \"\", \"\"\n\
+         \tadd(&q, src())\n\tadd(&r, \"a\")\n\tsink(q) // reached\n\tsink(r)\n}\n",
+    );
+}
+
+#[test]
+fn go_writes_through_an_explicit_dereference_reach_the_variable() {
+    for body in [
+        "p := &T{}\n(*p).a = src()\nsink(p.a) // reached\nsink(p.b)",
+        "p := &T{}\n(*p).a += src()\nsink(p.a) // reached",
+        "m := &map[string]string{}\n(*m)[\"a\"] = src()\nsink((*m)[\"a\"]) // reached",
+        "p := &T{}\n(*p).a = src()\n(*p).a = \"\"\nsink(p.a)",
+    ] {
+        assert_reached(
+            "go",
+            "a.go",
+            &format!("package m\nfunc f() {{\n{body}\n}}\n"),
+        );
+    }
+}
+
+#[test]
+fn go_copy_adds_to_the_destination() {
+    for body in [
+        "b := make([]byte, 9)\ncopy(b, src())\nsink(b) // reached",
+        "b := make([]byte, 9)\nn := copy(b[2:], src())\nsink(b) // reached\nuse(n)",
+        "b := src()\ncopy(b, \"a\")\nsink(b) // reached",
+        "b := make([]byte, 9)\ncopy(b, clean(src()))\nsink(b)",
+        "s := T{}\ncopy(s.a, src())\nsink(s.a) // reached\nsink(s.b)",
+        "copy := func(b, s []byte) {}\nb := make([]byte, 9)\ncopy(b, src())\nsink(b)",
+        "b := make([]byte, 9)\nx.copy(b, src())\nsink(b)",
+    ] {
+        assert_reached(
+            "go",
+            "a.go",
+            &format!("package m\nfunc f() {{\n{body}\n}}\n"),
+        );
+    }
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc put(b []byte, v string) { copy(b, v) }\nfunc f() {\n\tb := make([]byte, 9)\n\
+         \tput(b, src())\n\tsink(b) // reached\n}\n",
+    );
+}
