@@ -2632,17 +2632,13 @@ pub fn solve_taint_flows_incremental(
         }
         let mut needs_solve = dirty_files.contains(&meta.file);
         if !needs_solve {
-            let same_params = cache
-                .prev_param_names
-                .get(&key)
-                .is_some_and(|p| p == &meta.param_names);
             let same_calls = cache
                 .prev_call_targets
                 .get(&key)
                 .unwrap_or(&empty_call_targets)
                 == cur_call_targets.get(&key).unwrap_or(&empty_call_targets);
             let same_cyclic = cache.prev_is_cyclic.get(&key) == cur_is_cyclic.get(&key);
-            if !same_params || !same_calls || !same_cyclic {
+            if !same_calls || !same_cyclic {
                 needs_solve = true;
             }
         }
@@ -2785,10 +2781,12 @@ pub fn solve_taint_flows_incremental(
             let new_td = trace_data.get(&fid).cloned().unwrap_or_default();
 
             // A caller may be skipped only if everything it could show is unchanged, or is moved
-            // along by `file_span_remaps` when its turn comes. What it shows of this function is
-            // in the summary and the trace data.
+            // along by `file_span_remaps` when its turn comes. It reads the summary and the trace
+            // data of this function, and the names of the parameters to bind keyword arguments.
+            // Still open: which of two equally long traces it prefers can depend on their places.
             let mut propagate_to_callers = true;
             if cache.initialized
+                && cache.prev_param_names.get(&key) == Some(&model.func(fid).param_names)
                 && let Some(old_sum) = old_summaries.get(&fid)
                 && old_sum == &new_sum
             {

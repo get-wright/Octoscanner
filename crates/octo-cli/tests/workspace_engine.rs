@@ -2490,6 +2490,57 @@ fn a_renamed_captured_variable_is_shown_to_callers_in_other_files() {
     );
 }
 
+/// Keyword arguments find their parameter by its name, which the summary of the function does not
+/// hold: swapping two names changes what reaches the sink, and nothing else.
+#[test]
+fn a_renamed_parameter_is_noticed_by_callers_in_other_files() {
+    for (project, functions) in [
+        ("a call", "def main():\n    helper.run(a=src(), b=1)\n"),
+        (
+            "a recursion",
+            "def walk(p):\n    walk(p)\n    helper.run(a=p, b=1)\ndef main():\n    walk(src())\n",
+        ),
+    ] {
+        let main = &format!("import helper\n{functions}");
+        assert_batches_match_cold(
+            project,
+            &[
+                ("main.py", main),
+                ("helper.py", "def run(a, b):\n    sink(a)\n"),
+            ],
+            &[
+                (
+                    "swapped",
+                    &[("helper.py", "def run(b, a):\n    sink(b)\n")],
+                    &[],
+                ),
+                (
+                    "another name",
+                    &[("helper.py", "def run(x, b):\n    sink(x)\n")],
+                    &[],
+                ),
+                (
+                    "the other name",
+                    &[("helper.py", "def run(a, x):\n    sink(a)\n")],
+                    &[2],
+                ),
+            ],
+        );
+        assert_batches_match_cold(
+            project,
+            &[
+                ("main.py", main),
+                ("helper.py", "def run(x, b):\n    sink(x)\n"),
+            ],
+            &[(
+                "now it fits",
+                &[("helper.py", "def run(a, b):\n    sink(a)\n")],
+                &[2],
+            )],
+        );
+    }
+}
+
 /// Two functions that call each other, and a sink in another file that moves. These languages are
 /// solved again as a whole after an edit.
 #[test]
