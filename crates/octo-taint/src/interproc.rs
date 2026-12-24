@@ -21,12 +21,12 @@ use crate::path::{
 use crate::solver::{TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
-    BasicBlockId, ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileCfgs, FileId,
-    FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode, IncompleteSiteKey,
-    Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch, RuleId, Rval, RvalKind, Terminator,
-    TraceStepKind, VarBase,
+    BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
+    FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode,
+    IncompleteSiteKey, Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch, RuleId, Rval,
+    RvalKind, TempId, Terminator, TraceStepKind, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
@@ -68,6 +68,8 @@ pub struct FunctionSummary {
     /// The captured variables, by their place in [`Nesting::captures`](octo_core::Nesting), that
     /// hold a pointer the function writes through. Other writes to a whole captured variable replace the value it holds.
     pub captures_written_through: BTreeSet<u32>,
+    /// The declared parameters given to unknown code that may keep them where the function does not see it.
+    pub handed_over: BTreeSet<ParamRef>,
 }
 
 impl FunctionSummary {
@@ -102,6 +104,9 @@ impl FunctionSummary {
         }
         for &idx in &other.captures_written_through {
             changed |= self.captures_written_through.insert(idx);
+        }
+        for &param in &other.handed_over {
+            changed |= self.handed_over.insert(param);
         }
         changed
     }
@@ -2242,6 +2247,7 @@ fn remap_summary_fids(
         param_to_param_mutation: summary.param_to_param_mutation.clone(),
         internal_source_to_param_mutation: summary.internal_source_to_param_mutation.clone(),
         captures_written_through: summary.captures_written_through.clone(),
+        handed_over: summary.handed_over.clone(),
     })
 }
 
@@ -3326,6 +3332,7 @@ fn analyze_function_summary(
             .is_some_and(|summary| summary.uses_param(param))
     });
     let endless = blocks_without_exit(cfg);
+    let read_temps = read_temps(cfg);
 
     let mut succs: Vec<Vec<BasicBlockId>> = vec![Vec::new(); n];
     for &(from, to, _) in &cfg.edges {
@@ -3366,6 +3373,7 @@ fn analyze_function_summary(
         cfgs: solve_env.cfgs,
         inner_runs: &inner_runs,
         endless: &endless,
+        read_temps: &read_temps,
         model,
         specs,
         summaries,
@@ -3548,6 +3556,17 @@ fn analyze_function_summary(
         findings: findings.into_values().collect(),
         incomplete,
     }
+}
+
+/// The temporaries whose value `cfg` uses.
+fn read_temps(cfg: &FunctionCfg) -> FxHashSet<TempId> {
+    let mut read = FxHashSet::default();
+    cfg.for_each_read(|_, lval| {
+        if let VarBase::Temp(temp) = lval.base {
+            read.insert(temp);
+        }
+    });
+    read
 }
 
 /// The blocks from which `cfg`, an inner function, never returns. What it writes to a captured
@@ -3735,6 +3754,7 @@ struct InterprocTransferCtx<'a> {
     cfgs: &'a BTreeMap<FuncId, &'a FunctionCfg>,
     inner_runs: &'a InnerRuns<'a>,
     /// The blocks from which the function never returns, if it captures variables.
+    read_temps: &'a FxHashSet<TempId>,
     endless: &'a BTreeSet<BasicBlockId>,
     model: &'a ProgramModel,
     specs: &'a BoundTaintSpecs,
@@ -3866,6 +3886,29 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
             }
         }
+    }
+
+    /// Notes that unknown code gets `given` and may keep it.
+    fn note_handed_over(&mut self, given: &SymTaintSet) {
+        let params = given.origins.keys().filter_map(|origin| match origin {
+            SymOrigin::Param {
+                param: param @ ParamRef::Declared(_),
+                ..
+            } => Some(*param),
+            _ => None,
+        });
+        self.summary.handed_over.extend(params);
+    }
+
+    /// Whether an unknown `call` may put its arguments where only it knows: it gets the address of
+    /// something, or nothing uses its result.
+    fn may_keep_arguments(&self, call: &CallInstr) -> bool {
+        let is_address = |arg: &Rval| matches!(&arg.kind, RvalKind::Unary(_));
+        let is_read = |dst: &Lval| match dst.base {
+            VarBase::Temp(temp) => self.read_temps.contains(&temp),
+            _ => true,
+        };
+        call.args.iter().any(is_address) || !call.dst.as_ref().is_some_and(is_read)
     }
 
     fn eval_rval(&mut self, rv: &Rval, env: &SymEnv) -> SymShape {
@@ -4320,6 +4363,8 @@ impl<'a> InterprocTransferCtx<'a> {
                         };
 
                         let mut joined_ret = SymShape::bot();
+                        // What unknown code in the body got may be in the result.
+                        let mut kept = SymShape::bot();
                         for target_fid in targets {
                             let Some(tsum) = self.summaries.get(&target_fid) else {
                                 continue;
@@ -4357,6 +4402,20 @@ impl<'a> InterprocTransferCtx<'a> {
                             };
                             let ttd = self.trace_data_map.get(&target_fid);
                             let mut target_ret = SymShape::bot();
+
+                            for &param in &tsum.handed_over {
+                                if let Some(given) = actuals.get(param) {
+                                    let given = given.flatten_all(self.depth_exceeded);
+                                    self.note_handed_over(&given);
+                                    let given = given.with_step(
+                                        &call_step,
+                                        self.max_trace_hops,
+                                        self.trace_truncated,
+                                    );
+                                    let given = SymShape::from_set(given);
+                                    kept.join(&given, self.max_shape_depth, self.depth_exceeded);
+                                }
+                            }
 
                             // 1. param -> return (skipped for FireAndForget calls such as `go f(x)`)
                             if binding.returns {
@@ -4713,6 +4772,9 @@ impl<'a> InterprocTransferCtx<'a> {
                             joined_ret.join(&target_ret, self.max_shape_depth, self.depth_exceeded);
                         }
 
+                        if self.cfg.nesting.runs.contains_key(&instr.id) {
+                            joined_ret.join(&kept, self.max_shape_depth, self.depth_exceeded);
+                        }
                         if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
                             let function = env.value(VarBase::Local(var));
                             let returned = function.read_shape(
@@ -4791,6 +4853,11 @@ impl<'a> InterprocTransferCtx<'a> {
                         src_shape.join(ash, self.max_shape_depth, self.depth_exceeded);
                     }
                     self.fill_buffer(&buffer, src_shape, env);
+                }
+
+                if call_model.is_none() && self.may_keep_arguments(call) {
+                    let given = arg_shape.flatten_all(self.depth_exceeded);
+                    self.note_handed_over(&given);
                 }
 
                 let mut ret_shape = if call_model.is_some_and(|m| !m.return_propagates) {

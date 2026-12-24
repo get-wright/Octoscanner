@@ -778,3 +778,22 @@ fn a_cpp_pointer_captured_by_value_points_to_the_same_object() {
         check_cpp(body);
     }
 }
+
+#[test]
+fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
+    for body in [
+        "q := func(s string) string { var b B; b.Write(s); return b.String() }\nsink(q(src())) // reached",
+        "q := func(s string) T { var t T; parse(s, &t); return t }\nsink(q(src())) // reached",
+        "q := func(s string) string { var b B; b.Write(s); return b.String() }\nsink(q(\"a\"))",
+        // The result of the unknown call shows where the value went.
+        "q := func(s string) string { return clean(upper(s)) }\nsink(q(src()))",
+        "q := func(s string) string { t := upper(s); use(t); return \"a\" }\nsink(q(src())) // reached",
+        "q := func(s string) string { if len(s) > 2 { return \"a\" }; return \"b\" }\nsink(q(src()))",
+        "q := func(s string) string { var b B; b.Write(clean(s)); return b.String() }\nsink(q(src()))",
+    ] {
+        check_go(body);
+    }
+    check_cpp(
+        "auto q = [](std::string s) { std::vector<std::string> v; v.push_back(s); return v; };\nsink(q(src())); // reached",
+    );
+}

@@ -8,8 +8,8 @@ use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::is_fn_proto;
 use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallTarget, ContainerKind, FileSymbols,
-    FunctionCfg, IlInstrKind, LanguageId, Lval, NormalizedAst, Rval, SymbolId, Terminator, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
+    LanguageId, Lval, NormalizedAst, SymbolId, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,7 +48,7 @@ pub(crate) fn record_cfg_facts(
             .collect();
         cfg.whole_args = whole_args(cfg, ast, symbols);
         let mut reads: Vec<AstNodeId> = Vec::new();
-        for_each_read(cfg, |rv, _| reads.extend(rv.origin_ast));
+        cfg.for_each_read(|rv, _| reads.extend(rv.origin_ast));
         for mut node in reads {
             while let Some(base) = chain_base(ast, node) {
                 if cfg
@@ -146,7 +146,7 @@ fn whole_args(
         }
     }
     let span = ast.node(root).span;
-    for_each_read(cfg, |rv, lval| {
+    cfg.for_each_read(|rv, lval| {
         let (VarBase::Local(var), Some(arg)) = (lval.base, rv.origin_ast) else {
             return;
         };
@@ -227,7 +227,7 @@ fn record_unfollowed(cfgs: &mut [FunctionCfg]) {
     let mut unfollowed: Vec<(usize, VarBase, ByteSpan)> = Vec::new();
     for (reader, cfg) in cfgs.iter().enumerate() {
         let captures = &cfg.nesting.captures;
-        for_each_read(cfg, |rv, lval| {
+        cfg.for_each_read(|rv, lval| {
             let is_followed = captures
                 .iter()
                 .any(|var| VarBase::Local(var.symbol) == lval.base);
@@ -255,35 +255,6 @@ fn definitions(cfg: &FunctionCfg) -> BTreeSet<VarBase> {
         }
     }
     out
-}
-
-/// Calls `visit` with every variable read in `cfg`.
-pub(crate) fn for_each_read(cfg: &FunctionCfg, mut visit: impl FnMut(&Rval, &Lval)) {
-    for bb in &cfg.blocks {
-        for instr in &bb.instrs {
-            match &instr.kind {
-                IlInstrKind::Assign { src, .. } => src.for_each_var(&mut visit),
-                IlInstrKind::Call(call) => {
-                    if let CallTarget::Dynamic(rv) = &call.callee {
-                        rv.for_each_var(&mut visit);
-                    }
-                    let kwargs = call.kwargs.iter().map(|(_, v)| v);
-                    for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
-                        rv.for_each_var(&mut visit);
-                    }
-                }
-                IlInstrKind::Opaque { inputs, .. } => {
-                    inputs.iter().for_each(|rv| rv.for_each_var(&mut visit));
-                }
-            }
-        }
-        match &bb.terminator {
-            Terminator::Branch { cond: rv, .. }
-            | Terminator::Return(Some(rv))
-            | Terminator::Throw(Some(rv)) => rv.for_each_var(&mut visit),
-            _ => {}
-        }
-    }
 }
 
 /// The expression `node` reads through, when `node` is a field, subscript or dereference.

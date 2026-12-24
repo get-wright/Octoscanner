@@ -429,7 +429,7 @@ fn find_captures(
                 }
             }
         };
-        crate::chain::for_each_read(cfg, |_, lval| visit(lval.base, lval.origin));
+        cfg.for_each_read(|_, lval| visit(lval.base, lval.origin));
         for instr in cfg.blocks.iter().flat_map(|block| &block.instrs) {
             if let Some(dst) = instr.dst() {
                 visit(dst.base, dst.origin);

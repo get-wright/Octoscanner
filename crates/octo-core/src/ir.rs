@@ -367,6 +367,35 @@ impl FunctionCfg {
         &self.blocks[id.0 as usize]
     }
 
+    /// Calls `visit` with every variable read in the function.
+    pub fn for_each_read<'a>(&'a self, mut visit: impl FnMut(&'a Rval, &'a Lval)) {
+        for bb in &self.blocks {
+            for instr in &bb.instrs {
+                match &instr.kind {
+                    IlInstrKind::Assign { src, .. } => src.for_each_var(&mut visit),
+                    IlInstrKind::Call(call) => {
+                        if let CallTarget::Dynamic(rv) = &call.callee {
+                            rv.for_each_var(&mut visit);
+                        }
+                        let kwargs = call.kwargs.iter().map(|(_, v)| v);
+                        for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
+                            rv.for_each_var(&mut visit);
+                        }
+                    }
+                    IlInstrKind::Opaque { inputs, .. } => {
+                        inputs.iter().for_each(|rv| rv.for_each_var(&mut visit));
+                    }
+                }
+            }
+            match &bb.terminator {
+                Terminator::Branch { cond: rv, .. }
+                | Terminator::Return(Some(rv))
+                | Terminator::Throw(Some(rv)) => rv.for_each_var(&mut visit),
+                _ => {}
+            }
+        }
+    }
+
     /// The declared parameters and the captured variables.
     pub fn all_params(&self) -> impl Iterator<Item = (ParamRef, SymbolId)> {
         let declared = (0..)
