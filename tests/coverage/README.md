@@ -42,7 +42,8 @@ def main():
 
 The answer is what the language does, never what the scanner does. Go programs, and programs with a
 rule of their own, may use names that they do not declare; those stand for code outside the scan. A Go
-function that nothing calls counts as called by such code.
+function that nothing calls counts as called by such code, with clean arguments, in any order, and on
+the same object as other functions.
 
 ## Run
 
@@ -62,13 +63,23 @@ Put it in the file of its theme, with one sink on a line. Add a line or a second
 similar and must not be reported. Then check the answer:
 
 ```sh
-python3 scripts/check_coverage_answers.py try-   # needs gcc and g++ with C++20
+python3 scripts/check_coverage_answers.py try-                      # needs gcc and g++ with C++20
+python3 scripts/check_coverage_answers.py --go /path/to/bin/go go/   # needs Go, tried with 1.27
 ```
 
-This runs Python, C and C++ programs and sees where the value of `src()` arrives. A Python program
-starts with its top level and then `main()`, if there is one; C and C++ programs need a `main`. Every
-sink has to be reached. Go answers are not run: they are taken from the rules of the language.
-Answers in `rules.txt` follow from what the rule says.
+This runs the programs and sees where the value of `src()` arrives. Every sink has to be reached.
+
+- A Python program starts with its top level and then `main()`, if there is one.
+- C and C++ programs need a `main`.
+- A Go program needs none: `scripts/coverage_go` calls what nothing in the program calls, and declares
+  the missing names. It does so 16 times with different arguments, and a line counts as reached by the
+  value if that happens once. In Go, `src(...)` is a string and `nsrc(...)` an int. A generic function
+  needs a caller in the program.
+- Go files that a build constraint leaves out on this system are listed, not run.
+
+Answers in `rules.txt` are not run: they follow from what the rule says. The Python programs there have
+to parse, and the Go ones to compile once the missing names are declared. The C and C++ ones need not
+compile, because they leave out headers and types.
 
 Some C++ programs call `src(0)`, because the scanner reads `A a(src());` as a declaration of a function.
 That gap has its own program, `string-constructed-from-call`.
