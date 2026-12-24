@@ -678,6 +678,51 @@ fn a_name_passed_on_by_a_project_module_keeps_its_meaning() {
     );
 }
 
+/// Two names that only may be the same: enough for a rule to match, but not for a sanitizer to
+/// clean or for `pattern-not` to leave a place out.
+#[test]
+fn names_that_may_be_the_same_hide_no_finding() {
+    let same = "from lib import f as a, f as b\n";
+    let maybe = "from lib import f as a, f as b\nif x:\n    a = own\n";
+    let modules = "import lib as a, lib as b\nif x:\n    a = own\n";
+    let imports = "from lib import f as b\nif x:\n    from lib import f as a\nelse:\n    from other import f as a\n";
+    let method = taint("src()", "sink(...)", Some("$X.clean($X, ...)"));
+    let mut joined = taint("src()", "sink(...)", None);
+    joined["pattern-sanitizers"] = json!([{"patterns": [
+        pattern("$F($X, ...)"), pattern("$F($Y, $X, ...)"),
+    ]}]);
+    let twice = taint("src()", "sink(...)", Some("clean($X, $X, ...)"));
+    let except = json!({"patterns": [
+        pattern("g($A, $B)"), {"pattern-not": "g($X, $X)"},
+    ]});
+    for (body, imports, code, found) in [
+        (&twice, same, "sink(clean(a, b, src()))", false),
+        (&twice, maybe, "sink(clean(a, b, src()))", true),
+        (&twice, maybe, "sink(clean(a, a, src()))", false),
+        (&twice, maybe, "sink(clean(k(a), k(b), src()))", true),
+        (&twice, modules, "sink(clean(a.h, b.h, src()))", true),
+        (&twice, imports, "sink(clean(a, b, src()))", true),
+        (&joined, same, "sink(clean(a, b, src()))", false),
+        (&joined, maybe, "sink(clean(a, b, src()))", true),
+        (&except, same, "g(a, b)", false),
+        (&except, maybe, "g(a, b)", true),
+        (&except, maybe, "g(b, b)", false),
+        (&pattern("g($X, $X)"), maybe, "g(a, b)", true),
+        (&pattern("g($X, $X)"), maybe, "g(a, c)", false),
+    ] {
+        let source = format!("{imports}{code}\n");
+        let line = source.lines().count() as u64;
+        let expected: &[u64] = if found { &[line] } else { &[] };
+        assert_lines("python", body.clone(), &source, expected);
+    }
+    // The module in `$X.clean` comes from the name of the function.
+    let source = "import lib as a\nfrom lib import clean\nsink(clean(a, src()))\n";
+    assert_lines("python", method.clone(), source, &[]);
+    let source =
+        "import lib as a\nfrom lib import clean\nif x:\n    a = own\nsink(clean(a, src()))\n";
+    assert_lines("python", method, source, &[5]);
+}
+
 /// A rule that is only the name of the module, as opposed to one of what is in it.
 #[test]
 fn a_module_passed_on_by_a_project_module_is_found_alone() {

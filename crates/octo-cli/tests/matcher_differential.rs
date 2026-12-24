@@ -845,6 +845,25 @@ from a import *
 }
 
 #[test]
+fn names_that_may_be_the_same_have_parity() {
+    let source = "from lib import f as a, f as b, clean\nimport lib as m\nif x:\n    a = own\n    m = own\ng(a, b)\ng(b, b)\ng(k(a), k(b))\ng(m.f, b)\nclean(m, 1)\ng(a, c)\n";
+    for body in [
+        "pattern: g($X, $X)",
+        "pattern: $X.clean($X, ...)",
+        "patterns:\n- pattern: g($A, $B)\n- pattern-not: g($X, $X)",
+        "patterns:\n- pattern: g($X, $Y)\n- pattern: g($Y, $X)\n- pattern-not: g($X, $X)",
+        "mode: taint\npattern-sources: [{pattern: 'g($X, $X)'}]\npattern-sinks: [{pattern: '$X.clean($X, ...)'}]\npattern-sanitizers: [{pattern: 'g($X, $X)'}, {pattern: '$X.clean($X, ...)'}]",
+    ] {
+        let body: String = body.lines().map(|line| format!("    {line}\n")).collect();
+        let yaml = format!(
+            "rules:\n  - id: r\n    message: m\n    severity: ERROR\n    languages: [python]\n{body}"
+        );
+        let rules = compile_yaml("same.yaml", &yaml);
+        assert_full_parity(&yaml, &rules, source, FileId(0));
+    }
+}
+
+#[test]
 fn go_imports_match_inside_grouped_declarations() {
     let go = LanguageId::Go;
     let src = r#"package m
