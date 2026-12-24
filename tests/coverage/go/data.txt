@@ -1636,6 +1636,81 @@ func f() {
 }
 
 
+=== pointer-moved-after-both-ways
+package m
+
+type holder struct{ pp **string }
+
+func (h *holder) move(q *string) { *h.pp = q }
+
+func byOther(isOn bool) {
+	x, y := src(), "ok"
+	var p *string
+	h := &holder{pp: &p}
+	if isOn {
+		p = &x
+	} else {
+		p = &x
+	}
+	h.move(&y)
+	*p = "ok"
+	sink(x) //~ report
+	sink(y)
+}
+
+func byCase(isOn bool) {
+	x, y := src(), "ok"
+	ch := make(chan *string, 1)
+	ch <- &y
+	p := &x
+	if isOn {
+		p = &x
+	}
+	select {
+	case p = <-ch:
+	}
+	*p = "ok"
+	sink(x) //~ report
+}
+
+func byCaseWithoutIf() {
+	x, y := src(), "ok"
+	ch := make(chan *string, 1)
+	ch <- &y
+	p := &x
+	select {
+	case p = <-ch:
+	}
+	*p = "ok"
+	sink(x) //~ report
+}
+
+func ownName() {
+	x, y := src(), "ok"
+	ch := make(chan *string, 1)
+	ch <- &y
+	p := &x
+	select {
+	case p := <-ch:
+		_ = p
+	}
+	*p = "ok"
+	sink(x)
+}
+
+func bySameStatement(isOn bool) {
+	x, y := src(), src()
+	p := &x
+	pp := &p
+	if !isOn {
+		p = &y
+	}
+	*pp, *p = &x, "ok"
+	sink(x) //~ report
+	sink(y) //~ report
+}
+
+
 === pointer-same-target-on-both-ways
 package m
 

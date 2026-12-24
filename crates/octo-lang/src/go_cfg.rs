@@ -585,7 +585,33 @@ enum Target {
         place: Option<Lval>,
         levels: usize,
         others: Vec<(VarBase, usize)>,
+        /// Whether the place surely is the one variable in `others`.
+        is_only: bool,
     },
+}
+
+impl Target {
+    /// The variables that are assigned as a whole through a pointer to them.
+    fn moved_pointers(&self) -> Vec<SymbolId> {
+        let Self::Place {
+            place,
+            levels,
+            others,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let Some(place) = place.as_ref().filter(|place| place.offsets.is_empty()) else {
+            return Vec::new();
+        };
+        let bases = others.iter().copied().chain([(place.base, *levels)]);
+        let pointers = bases.filter_map(|(var, levels)| match var {
+            VarBase::Local(pointer) if levels == 0 => Some(pointer),
+            _ => None,
+        });
+        pointers.collect()
+    }
 }
 
 /// Where a value is in the code.
@@ -794,14 +820,28 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn switch_to_loop(&mut self, bb: BasicBlockId, nodes: &[AstNodeId]) {
         self.switch_to(bb);
         let mut moved = self.assigned_in(nodes);
-        for pointer in self.pointers.certain() {
-            let name = &self.resolver.symbols.symbol(pointer).name;
-            if self.addressed.contains(name.as_str()) || self.is_shared(VarBase::Local(pointer)) {
-                moved.insert(pointer);
-            }
-        }
+        let certain = self.pointers.certain();
+        moved.extend(certain.filter(|&pointer| self.may_move_unseen(pointer)));
         self.pointers = std::mem::take(&mut self.pointers).doubted_of(&moved);
         self.add_assigned_by(nodes);
+    }
+
+    /// Follows that `id`, whose code is not followed, may have assigned pointers.
+    fn doubt_assigned_in(&mut self, id: AstNodeId) {
+        let nodes = subtree(self.ast, id);
+        self.resolver.hidden = own_names(self.ast, &[id]);
+        for pointer in self.assigned_in(&nodes) {
+            self.doubt(pointer);
+        }
+        self.add_assigned_by(&nodes);
+        self.resolver.hidden.clear();
+    }
+
+    /// Whether something may move `pointer` without naming it: other code has its address, or uses it
+    /// as well.
+    fn may_move_unseen(&self, pointer: SymbolId) -> bool {
+        let name = &self.resolver.symbols.symbol(pointer).name;
+        self.addressed.contains(name.as_str()) || self.is_shared(VarBase::Local(pointer))
     }
 
     /// The variables that `nodes` assign by name.
@@ -867,7 +907,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// Follows that `bb` can start with what `pointers` tells.
     fn leave_pointers(&mut self, bb: BasicBlockId, pointers: Pointers) {
         let pointers = match self.pointers_at.remove(&bb) {
-            Some(others) => others.joined(pointers),
+            Some(others) => {
+                let mut joined = others.joined(pointers);
+                let movable = joined
+                    .certain()
+                    .filter(|&pointer| self.may_move_unseen(pointer));
+                for pointer in movable.collect::<Vec<_>>() {
+                    joined.set_uncertain(pointer);
+                }
+                joined
+            }
             None => pointers,
         };
         self.pointers_at.insert(bb, pointers);
@@ -1416,6 +1465,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         dst: None,
                     },
                 );
+                self.doubt_assigned_in(id);
             }
             _ => {
                 let _ = self.lower_expr(id, true);
@@ -1546,7 +1596,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         };
         let nodes = self.list_items(lhs);
         let mut targets: Vec<Target> = nodes.iter().map(|&node| self.lower_target(node)).collect();
-        let assigned = self.local_vars(&nodes);
+        let mut moved = self.local_vars(&nodes);
+        moved.extend(targets.iter().flat_map(Target::moved_pointers));
         for target in &mut targets {
             if let Target::Place {
                 place: Some(place),
@@ -1554,10 +1605,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 ..
             } = target
                 && let VarBase::Local(pointer) = place.base
-                && assigned.contains(&pointer)
+                && moved.contains(&pointer)
                 && !others.is_empty()
             {
-                // In `p, *p = q, v`, the write goes to where `p` pointed before.
+                // In `p, *p = q, v` and `*pp, *p = q, v`, the write goes to where `p` pointed before.
                 let old = Lval::local(pointer, None, place.origin);
                 let old = self.stage(Rval::new(None, place.origin, RvalKind::Var(old)));
                 place.base = place_of(&old).map_or(place.base, |old| old.base);
@@ -1605,10 +1656,15 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         if let Some(place) = &place {
             self.add_destinations(place.base, levels, &mut others);
         }
+        let is_only = levels == 1
+            && place
+                .as_ref()
+                .is_some_and(|place| self.pointers.only_target(place.base).is_some());
         Target::Place {
             place,
             levels,
             others,
+            is_only,
         }
     }
 
@@ -1647,13 +1703,14 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         is_short_decl: bool,
         points_to: PointsTo,
     ) {
-        let (place, levels, others) = match target {
-            Target::Name(name) => (self.lower_lval(name, is_short_decl), 0, Vec::new()),
+        let (place, levels, others, is_only) = match target {
+            Target::Name(name) => (self.lower_lval(name, is_short_decl), 0, Vec::new(), false),
             Target::Place {
                 place,
                 levels,
                 others,
-            } => (place, levels, others),
+                is_only,
+            } => (place, levels, others, is_only),
         };
         let Some(dst) = place else {
             return;
@@ -1681,11 +1738,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         let (base, offsets) = (dst.base, dst.offsets.clone());
-        let is_only_target = levels == 1 && self.pointers.only_target(base).is_some();
         let kind = IlInstrKind::Assign { dst, src };
         let first = self.push_instr(Some(id), origin, true, false, kind);
         for (var, _) in others {
-            if is_only_target {
+            if is_only {
                 self.copy_silently(var, base, &offsets);
             } else {
                 self.add_silently(var, base, &offsets);
@@ -2948,6 +3004,18 @@ fn own_names(ast: &NormalizedAst, nodes: &[AstNodeId]) -> FxHashSet<AstNodeId> {
     own
 }
 
+/// Whether `id` is the `p := <-ch` of a `case` in `select`, whose operator is not in the tree.
+fn is_received_name(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let &[name, value, ..] = ast.child_ids(id) else {
+        return false;
+    };
+    let between = ByteSpan {
+        start: ast.node(name).span.end,
+        end: ast.node(value).span.start,
+    };
+    matches!(ast.node(id).kind, AstNodeKind::Opaque(_)) && ast.slice(between).trim() == ":="
+}
+
 /// Adds the names in `id` that stand for a variable in `declared`, to which it adds what `id`
 /// declares for the code after it.
 fn add_own_names<'a>(
@@ -2970,7 +3038,10 @@ fn add_own_names<'a>(
         AstNodeKind::Parameter | AstNodeKind::Declaration if kids.first().is_some_and(is_name) => {
             kids.split_at(kids.len() - 1)
         }
-        _ if node.detail == AstNodeDetail::VarDecl || ast.op_text(id) == ":=" => {
+        _ if node.detail == AstNodeDetail::VarDecl
+            || ast.op_text(id) == ":="
+            || is_received_name(ast, id) =>
+        {
             kids.split_at(kids.len().min(1))
         }
         _ => (&[][..], kids),
