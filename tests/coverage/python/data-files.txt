@@ -1,0 +1,271 @@
+Reading data that others wrote: unsafe deserialization, documents and database rows, with rules that
+use the real names.
+
+=== data-cache-with-pickle
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $CONNECTION.recv(...)
+  - pattern: $REDIS.get(...)
+pattern-sinks:
+  - pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: marshal.loads(...)
+--- a.py
+import hashlib
+import json
+import pickle
+
+
+class Cache:
+    prefix = "app:"
+
+    def __init__(self, redis):
+        self.redis = redis
+
+    def key(self, name):
+        return self.prefix + hashlib.sha256(name.encode()).hexdigest()
+
+    def read(self, name):
+        data = self.redis.get(self.key(name))
+        if data is None:
+            return None
+        return pickle.loads(data) #~ report
+
+    def read_json(self, name):
+        data = self.redis.get(self.key(name))
+        if data is None:
+            return None
+        return json.loads(data)
+
+    def write(self, name, value):
+        data = pickle.dumps(value)
+        assert pickle.loads(data) == value
+        self.redis.set(self.key(name), data)
+
+=== data-messages-from-socket
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $CONNECTION.recv(...)
+pattern-sinks:
+  - pattern: pickle.loads(...)
+--- a.py
+import pickle
+import socket
+import struct
+
+HEADER = struct.Struct("!I")
+
+
+def receive_exactly(connection, count):
+    parts = []
+    while count:
+        part = connection.recv(count)
+        if not part:
+            raise ConnectionError("closed")
+        parts.append(part)
+        count -= len(part)
+    return b"".join(parts)
+
+
+def receive_message(connection):
+    (length,) = HEADER.unpack(receive_exactly(connection, HEADER.size))
+    return receive_exactly(connection, length)
+
+
+def serve(port):
+    with socket.create_server(("", port)) as server:
+        while True:
+            connection, address = server.accept()
+            with connection:
+                message = receive_message(connection)
+                print(address, pickle.loads(message)) #~ report
+                print(address, pickle.loads(pickle.dumps(len(message)))) #~ clean, gap #18
+
+=== data-yaml-loader-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $PATH.read_text(...)
+pattern-sinks:
+  - patterns:
+      - pattern: yaml.load($DATA, ...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load($DATA, yaml.SafeLoader)
+      - focus-metavariable: $DATA
+--- a.py
+from pathlib import Path
+
+import yaml
+
+
+class Settings:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+
+    def text(self, name):
+        path = self.folder / f"{name}.yaml"
+        return path.read_text(encoding="utf-8")
+
+    def load(self, name):
+        return yaml.load(self.text(name), Loader=yaml.Loader) #~ report
+
+    def load_safely(self, name):
+        return yaml.load(self.text(name), Loader=yaml.SafeLoader)
+
+    def load_by_position(self, name):
+        text = self.text(name)
+        return yaml.load(text, yaml.SafeLoader)
+
+    def load_constant(self):
+        return yaml.load("debug: true", Loader=yaml.Loader)
+
+=== data-csv-rows-into-sql
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: csv.DictReader(...)
+  - pattern: csv.reader(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $DB.execute($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.py
+import csv
+import sqlite3
+
+
+def import_prices(path, db):
+    with open(path, newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            name, price = row["name"], row["price"]
+            db.execute(f"INSERT INTO price VALUES ('{name}', {price})") #~ report
+
+
+def import_stock(path, db):
+    with open(path, newline="", encoding="utf-8") as file:
+        rows = csv.reader(file)
+        header = next(rows)
+        for name, count in rows:
+            db.execute("INSERT INTO stock VALUES (?, ?)", (name, count))
+        db.execute("CREATE TABLE seen (" + ", ".join(header) + ")") #~ report
+
+
+def main():
+    db = sqlite3.connect("shop.db")
+    import_prices("prices.csv", db)
+    import_stock("stock.csv", db)
+
+
+if __name__ == "__main__":
+    main()
+
+=== data-xml-attributes
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $ELEMENT.get(...)
+  - pattern: $ELEMENT.findtext(...)
+pattern-sinks:
+  - pattern: importlib.import_module(...)
+--- a.py
+import importlib
+import xml.etree.ElementTree as ElementTree
+
+BUILT_IN = {"gzip": "app.gzip_plugin", "log": "app.log_plugin"}
+
+
+def load_plugins(path):
+    plugins = []
+    for element in ElementTree.parse(path).getroot().iter("plugin"):
+        module = element.get("module")
+        if module:
+            plugins.append(importlib.import_module(module)) #~ report
+            continue
+        name = element.findtext("name", default="")
+        if name in BUILT_IN:
+            plugins.append(importlib.import_module(BUILT_IN[name]))
+    return plugins
+
+=== data-second-order-query
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $CURSOR.fetchone()
+  - pattern: $CURSOR.fetchall()
+pattern-sinks:
+  - patterns:
+      - pattern: $CURSOR.execute($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.py
+import sqlite3
+
+
+class UserStore:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+
+    def saved_filter(self, user_id):
+        cursor = self.db.cursor()
+        cursor.execute("SELECT filter FROM user WHERE id = ?", (user_id,))
+        row = cursor.fetchone()
+        return row[0] if row else "1 = 1"
+
+    def documents(self, user_id):
+        condition = self.saved_filter(user_id)
+        cursor = self.db.cursor()
+        cursor.execute("SELECT * FROM document WHERE " + condition) #~ report
+        return cursor.fetchall()
+
+    def count(self, user_id):
+        condition = self.saved_filter(user_id)
+        cursor = self.db.cursor()
+        cursor.execute("SELECT count(*) FROM document WHERE ? <> ''", (condition,))
+        (count,) = cursor.fetchone()
+        return count
+
+=== data-template-from-folder
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: sys.stdin.read()
+  - patterns:
+      - pattern-inside: |
+          for $LINE in sys.stdin:
+              ...
+      - pattern: $LINE
+pattern-sinks:
+  - pattern: jinja2.Template(...)
+  - pattern: $ENVIRONMENT.from_string(...)
+--- a.py
+import sys
+
+import jinja2
+
+
+def render_page(text):
+    environment = jinja2.Environment(autoescape=True)
+    template = environment.from_string(text) #~ report
+    return template.render(title="page")
+
+
+def render_values(text):
+    environment = jinja2.Environment(autoescape=True)
+    template = environment.from_string("<p>{{ text }}</p>")
+    return template.render(text=text)
+
+
+def render_lines():
+    pages = []
+    for line in sys.stdin:
+        pages.append(jinja2.Template(line).render()) #~ report
+        pages.append(jinja2.Template("{{ line }}").render(line=line))
+    return pages
+
+
+if __name__ == "__main__":
+    page = sys.stdin.read()
+    print(render_page(page))
+    print(render_values(page))

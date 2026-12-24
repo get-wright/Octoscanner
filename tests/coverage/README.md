@@ -4,8 +4,9 @@ Small programs with a known right answer, for what the scanner finds today and f
 `crates/octo-cli/tests/coverage_programs.rs` scans each one with the `octoscanner` binary, in a scan
 of its own, and compares the reported lines with the answers.
 
-There is a folder for each language and a file for each theme. `rules.txt` is about what a rule
-matches; every other file is about following taint.
+There is a folder for each language and a file for each theme. `rules.txt` and `audit.txt` are about
+what a rule matches; the other files are about following taint. In `web.txt`, `cli.txt` and
+`data-files.txt`, longer programs have rules with the real names of libraries.
 
 ## Format
 
@@ -77,9 +78,9 @@ This runs the programs and sees where the value of `src()` arrives. Every sink h
   needs a caller in the program.
 - Go files that a build constraint leaves out on this system are listed, not run.
 
-Answers in `rules.txt` are not run: they follow from what the rule says. The Python programs there have
-to parse, and the Go ones to compile once the missing names are declared. The C and C++ ones need not
-compile, because they leave out headers and types.
+Programs with a rule of their own are not run: their answers follow from what the rule says. The
+Python ones have to parse, and the Go ones to compile once the missing names are declared. The C and
+C++ ones need not compile, because they leave out headers and types.
 
 Some C++ programs call `src(0)`, because the scanner reads `A a(src());` as a declaration of a function.
 That gap has its own program, `string-constructed-from-call`.

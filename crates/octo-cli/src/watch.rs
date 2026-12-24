@@ -5,16 +5,17 @@ use crate::engine::{
     CacheConfig, EngineConfig, EngineUpdateError, RevisionAbort, RevisionResult, WatchEvent,
     WorkspaceEngine, WorkspaceSource,
 };
+use crate::ignore_files::IgnoreRules;
 use crate::scan::{
     DiscoveryError, DiscoveryOptions, OutputFormat, OutputWriteError, ScanConfig,
     ValidatedScanConfig, check_go_metadata, discover_checked_targets, discover_targets,
     install_cancel_handler, language_for_path, normalize_slashes, read_bounded_utf8,
-    resolve_explicit_python_roots, validate_scan_config, write_output_atomic,
+    resolve_explicit_python_roots, validate_scan_config, warn_of_unused_ignore_files,
+    write_output_atomic,
 };
 use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
 use globset::GlobSet;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::{Match, WalkBuilder};
+use ignore::WalkBuilder;
 use octo_core::{
     LanguageId, ScanReport, render_human, render_json, render_json_compact, render_sarif,
     render_sarif_compact,
@@ -150,159 +151,40 @@ struct CachedIgnoreMatcher {
     /// Canonicalized watch root; ignore evaluation walks top-down strictly below this path
     /// (`depth >= 1`) so ancestor rules matching `probe_root` itself never prune files inside it.
     probe_root: PathBuf,
-    /// Per-directory `.octoscannerignore` matchers. As in `scan`, a match in any of them
-    /// takes precedence over every `.gitignore`.
-    octo_matchers: FxHashMap<PathBuf, Gitignore>,
-    /// Per-directory `.gitignore` matchers (empty when gitignore handling is disabled).
-    git_matchers: FxHashMap<PathBuf, Gitignore>,
-    /// Repo-level `.git/info/exclude` matcher paired with its canonicalized repo root (when enabled).
-    git_exclude: Option<(PathBuf, Gitignore)>,
-    /// Global gitignore matcher (when enabled).
-    git_global: Option<Gitignore>,
+    rules: IgnoreRules,
 }
 
 impl CachedIgnoreMatcher {
     fn build(probe_root: &Path, no_gitignore: bool) -> Self {
-        let canon_root = fs::canonicalize(probe_root).unwrap_or_else(|_| probe_root.to_path_buf());
-        let mut octo_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
-        let mut git_matchers: FxHashMap<PathBuf, Gitignore> = FxHashMap::default();
-        let mut index_dir = |dir: &Path| {
-            if let Some(gi) = compile_ignore_file(dir, ".octoscannerignore") {
-                octo_matchers.insert(dir.to_path_buf(), gi);
-            }
-            if !no_gitignore && let Some(gi) = compile_ignore_file(dir, ".gitignore") {
-                git_matchers.insert(dir.to_path_buf(), gi);
-            }
-        };
-        let mut git_exclude: Option<(PathBuf, Gitignore)> = None;
-
-        // Index ignore files in `canon_root` and its enclosing repository ancestors so
-        // repo-level rules apply to files inside `canon_root` (without testing `canon_root` itself).
-        for ancestor in canon_root.ancestors() {
-            let canon_anc = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
-            index_dir(&canon_anc);
-            if !no_gitignore && git_exclude.is_none() {
-                let exclude_file = canon_anc.join(".git").join("info").join("exclude");
-                if exclude_file.is_file() {
-                    let mut builder = GitignoreBuilder::new(&canon_anc);
-                    let _ = builder.add(&exclude_file);
-                    if let Ok(gi) = builder.build() {
-                        git_exclude = Some((canon_anc, gi));
-                    }
-                }
-            }
+        let probe_root = fs::canonicalize(probe_root).unwrap_or_else(|_| probe_root.to_path_buf());
+        let mut rules = IgnoreRules::new(&probe_root, no_gitignore);
+        let mut builder = WalkBuilder::new(&probe_root);
+        builder
+            .standard_filters(false)
+            .hidden(false)
+            .filter_entry(|entry| {
+                entry.file_type().is_some_and(|ft| ft.is_dir()) && entry.file_name() != ".git"
+            });
+        for entry in builder.build().flatten().filter(|entry| entry.depth() > 0) {
+            rules.add_folder(entry.path());
         }
-
-        // Walk subdirectories under `canon_root` once to index nested `.gitignore` / `.octoscannerignore`.
-        if canon_root.is_dir() {
-            let mut builder = WalkBuilder::new(&canon_root);
-            builder
-                .standard_filters(false)
-                .hidden(false)
-                .ignore(false)
-                .parents(false)
-                .git_ignore(false)
-                .git_global(false)
-                .git_exclude(false)
-                .require_git(false)
-                .filter_entry(|entry| {
-                    if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                        return entry.file_name() != ".git";
-                    }
-                    true
-                });
-            for entry in builder.build().flatten() {
-                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    let dir = entry.path();
-                    if dir != canon_root {
-                        let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                        index_dir(&canon_dir);
-                    }
-                }
-            }
-        }
-
-        let git_global = if no_gitignore {
-            None
-        } else {
-            let (gi, _) = Gitignore::global();
-            (!gi.is_empty()).then_some(gi)
-        };
-
-        Self {
-            probe_root: canon_root,
-            octo_matchers,
-            git_matchers,
-            git_exclude,
-            git_global,
-        }
+        Self { probe_root, rules }
     }
 
     fn is_ignored(&self, target: &Path, is_dir: bool) -> bool {
-        // Walk top-down strictly below `probe_root` (`depth >= 1`) so:
+        // Top-down and strictly below `probe_root` (`depth >= 1`), as the walk of `scan`:
         // 1. Ancestor ignore rules matching `probe_root` itself never prune watched files.
-        // 2. An ignored intermediate directory (e.g. `build/\n!build/keep.py`) prunes descendants,
-        //    matching `ignore::WalkBuilder` semantics.
-        let Ok(rel) = target.strip_prefix(&self.probe_root) else {
-            return self.match_single(target, is_dir).is_ignore();
+        // 2. An ignored intermediate directory (e.g. `build/\n!build/keep.py`) prunes descendants.
+        let Ok(below_root) = target.strip_prefix(&self.probe_root) else {
+            return self.rules.is_ignored(target, is_dir);
         };
-        let mut cur = self.probe_root.clone();
-        let comps: Vec<_> = rel.components().collect();
-        for (idx, comp) in comps.iter().enumerate() {
-            cur.push(comp);
-            let cur_is_dir = if idx + 1 < comps.len() { true } else { is_dir };
-            match self.match_single(&cur, cur_is_dir) {
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => {
-                    if idx + 1 == comps.len() {
-                        return false;
-                    }
-                }
-                Match::None => {}
-            }
-        }
-        false
+        let depth = below_root.components().count();
+        let mut path = self.probe_root.clone();
+        below_root.components().enumerate().any(|(i, name)| {
+            path.push(name);
+            self.rules.is_ignored(&path, is_dir || i + 1 < depth)
+        })
     }
-
-    fn match_single(&self, path: &Path, is_dir: bool) -> Match<&ignore::gitignore::Glob> {
-        for matchers in [&self.octo_matchers, &self.git_matchers] {
-            let mut cur = path.parent();
-            while let Some(dir) = cur {
-                if let Some(gi) = matchers.get(dir) {
-                    let m = gi.matched(path, is_dir);
-                    if !m.is_none() {
-                        return m;
-                    }
-                }
-                cur = dir.parent();
-            }
-        }
-        if let Some((repo_root, gi)) = &self.git_exclude
-            && path.starts_with(repo_root)
-        {
-            let m = gi.matched(path, is_dir);
-            if !m.is_none() {
-                return m;
-            }
-        }
-        if let Some(gi) = &self.git_global {
-            let m = gi.matched(path, is_dir);
-            if !m.is_none() {
-                return m;
-            }
-        }
-        Match::None
-    }
-}
-
-fn compile_ignore_file(dir: &Path, name: &str) -> Option<Gitignore> {
-    let file = dir.join(name);
-    if !file.is_file() {
-        return None;
-    }
-    let mut builder = GitignoreBuilder::new(dir);
-    let _ = builder.add(&file);
-    builder.build().ok()
 }
 
 struct FsWorkspaceSource {
@@ -318,6 +200,8 @@ struct FsWorkspaceSource {
     single_file_roots: BTreeSet<PathBuf>,
     /// Default exclusions found by the last successful discovery.
     skipped: Mutex<Vec<String>>,
+    /// The ignore files that the user was last told about.
+    unused_ignore_files: Mutex<BTreeSet<String>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -352,6 +236,7 @@ impl FsWorkspaceSource {
             ignore_matcher: Mutex::new(None),
             single_file_roots,
             skipped: Mutex::new(Vec::new()),
+            unused_ignore_files: Mutex::new(BTreeSet::new()),
             cancel,
         }
     }
@@ -389,6 +274,12 @@ impl FsWorkspaceSource {
         }
         if let Ok(mut guard) = self.skipped.lock() {
             *guard = discovery.skipped_paths;
+        }
+        if let Ok(mut guard) = self.unused_ignore_files.lock()
+            && *guard != discovery.unused_ignore_files
+        {
+            warn_of_unused_ignore_files(&discovery.unused_ignore_files);
+            *guard = discovery.unused_ignore_files;
         }
         Ok(list)
     }
