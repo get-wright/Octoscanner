@@ -13,6 +13,7 @@ use crate::cpp_cfg::{
 use crate::header_lookup::{
     Fitting, Guess, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude,
 };
+use octo_core::limits::MAX_BUILD_FILE_BYTES;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
@@ -25,6 +26,7 @@ use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Parsed C preprocessor flags (`-I`/`-isystem`/`-iquote`, `-D`, `-U`) resolved against a base dir.
@@ -419,7 +421,7 @@ pub fn load_c_build_metadata(
     meta.cli_defines = cli_defines.to_vec();
 
     if let Some(explicit_path) = explicit_compile_commands {
-        match fs::read_to_string(explicit_path) {
+        match read_build_file(explicit_path) {
             Ok(content) => match parse_compile_commands_json(&content) {
                 Ok(entries) => {
                     register_entries(&mut meta, entries);
@@ -461,7 +463,7 @@ pub fn load_c_build_metadata(
     for (rel, is_json_db) in candidates {
         if probe.exists(rel) {
             let full = join_rel(probe_root, rel);
-            match fs::read_to_string(&full) {
+            match read_build_file(&full) {
                 Ok(content) => {
                     if is_json_db {
                         match parse_compile_commands_json(&content) {
@@ -497,6 +499,27 @@ pub fn load_c_build_metadata(
         || !meta.cli_include_dirs.is_empty()
         || !meta.cli_defines.is_empty();
     meta
+}
+
+/// Reads a build file. The scanned project decides what is found under its name, so this neither
+/// waits for a pipe nor reads without an end.
+pub fn read_build_file(path: &Path) -> io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let too_large = || io::Error::other(format!("larger than {MAX_BUILD_FILE_BYTES} bytes"));
+    if meta.len() > MAX_BUILD_FILE_BYTES {
+        return Err(too_large());
+    }
+    // The size can be wrong, as it is for files that the system makes up.
+    let mut content = String::new();
+    let mut file = fs::File::open(path)?.take(MAX_BUILD_FILE_BYTES + 1);
+    file.read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_BUILD_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(content)
 }
 
 /// The folder that a `-I` path means: relative to the current folder or, if there is no such folder

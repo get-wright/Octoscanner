@@ -1267,3 +1267,59 @@ fn a_header_that_a_build_option_includes_is_analyzed_once() {
     assert_eq!(places, ["a.c", "part.h"], "{json}");
     assert_eq!(json["completeness"]["complete"], true, "{json}");
 }
+
+/// The scanned project decides what is found under the name of a build file.
+#[cfg(unix)]
+#[test]
+fn build_files_that_are_not_ordinary_files_are_reported() {
+    for (kind, reason) in [("pipe", "not a regular file"), ("huge", "larger than")] {
+        for (name, option) in [
+            ("compile_commands.json", None),
+            ("build/compile_commands.json", None),
+            ("compile_flags.txt", None),
+            ("other.json", Some("--compile-commands")),
+            ("testdata/m/go.mod", None),
+        ] {
+            let dir = make_temp_dir("odd_build_file");
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("build")).unwrap();
+            fs::create_dir_all(proj.join("testdata/m")).unwrap();
+            fs::write(proj.join("a.c"), "int main(void) { return 0; }\n").unwrap();
+            fs::write(proj.join("a.go"), "package m\n").unwrap();
+            fs::write(proj.join("go.work"), "go 1.22\n\nuse ./testdata/m\n").unwrap();
+            let odd = proj.join(name);
+            if kind == "pipe" {
+                assert!(Command::new("mkfifo").arg(&odd).status().unwrap().success());
+            } else {
+                // Takes no room on the disk.
+                fs::File::create(&odd).unwrap().set_len(1 << 30).unwrap();
+            }
+            let rules = write_cmdi_rule(&dir);
+            let text = fs::read_to_string(&rules).unwrap();
+            fs::write(&rules, text.replace("[c]", "[c, go]")).unwrap();
+
+            let mut child = Command::new(bin_path())
+                .args(["scan", "--format", "json", "--rules"])
+                .arg(&rules)
+                .args(option.map(|flag| [Path::new(flag), &odd]).iter().flatten())
+                .arg(&proj)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed().as_secs() > 20 {
+                    child.kill().unwrap();
+                    panic!("{kind} {name}: still running");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let output = child.wait_with_output().unwrap();
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(3), "{kind} {name}: {json}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(reason), "{kind} {name}: {stderr}");
+        }
+    }
+}
