@@ -1163,3 +1163,107 @@ fn many_headers_and_entries_do_not_slow_the_scan_down() {
     let elapsed = start.elapsed();
     assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
 }
+
+/// `-include` and `-imacros` name files that count as included before the first line.
+#[test]
+fn files_included_by_build_options_are_used() {
+    let dir = make_temp_dir("forced_includes");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::create_dir_all(proj.join("inc")).unwrap();
+    let main = |body: &str| format!("int main(int argc, char **argv) {{ {body} }}\n");
+    fs::write(proj.join("src/a.c"), main("return RUN(argv[1]);")).unwrap();
+    // The folder of the build comes before the include folders, and that of the file does not count.
+    fs::write(proj.join("conf.h"), "#define RUN(x) system(x)\n").unwrap();
+    fs::write(proj.join("inc/conf.h"), "#define RUN(x) puts(x)\n").unwrap();
+    fs::write(proj.join("src/conf.h"), "#define RUN(x) puts(x)\n").unwrap();
+    fs::write(proj.join("inc/far.h"), "#define RUN(x) system(x)\n").unwrap();
+    // Only its macros count with `-imacros`. As text, it would end the function that follows.
+    fs::write(
+        proj.join("text.inc"),
+        "#define RUN2(x) system(x)\nint broken(void) { return 0;\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("uses.h"),
+        "#ifdef RUN2\n#define RUN(x) RUN2(x)\n#endif\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("defs.h"),
+        "#ifdef ON\n#define RUN(x) system(x)\n#else\n#define RUN(x) puts(x)\n#endif\n",
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    for (options, finds) in [
+        (&["-include", "conf.h", "-Iinc"][..], true),
+        (&["-include", "far.h", "-Iinc"], true),
+        (&["-Xclang", "-include", "-Xclang", "conf.h"], true),
+        (&["-imacros", "conf.h"], true),
+        // `-imacros` files come first, wherever they are written.
+        (&["-include", "uses.h", "-imacros", "text.inc"], true),
+        // All `-D` and `-U` count before.
+        (&["-include", "defs.h", "-DON"], true),
+        (&["-DON", "-include", "defs.h", "-UON"], false),
+        (&["-include-pch", "conf.h"], false),
+    ] {
+        let mut arguments = vec!["cc"];
+        arguments.extend(options);
+        arguments.extend(["-c", "src/a.c"]);
+        let db = serde_json::json!([{
+            "directory": proj.to_string_lossy(), "file": "src/a.c", "arguments": arguments
+        }]);
+        fs::write(proj.join("compile_commands.json"), db.to_string()).unwrap();
+        let (code, json, stderr) = run_scan_json(&rules, &proj, &[]);
+        assert_eq!(code, i32::from(finds), "{options:?}: {stderr}\n{json}");
+    }
+
+    // Also from `compile_flags.txt`, and a file that is not there is reported.
+    fs::remove_file(proj.join("compile_commands.json")).unwrap();
+    fs::write(proj.join("compile_flags.txt"), "-include\nconf.h\n").unwrap();
+    let (code, _, stderr) = run_scan_json(&rules, &proj, &[]);
+    assert_eq!(code, 1, "{stderr}");
+    fs::write(proj.join("compile_flags.txt"), "-include\nnowhere.h\n").unwrap();
+    let (_, json, _) = run_scan_json(&rules, &proj.join("."), &[]);
+    let diagnostics = json["completeness"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "MISSING_HEADER"),
+        "{json}"
+    );
+}
+
+/// A header is also analyzed on its own, with the options that it borrows. It can be the file
+/// that they include, or be included by it.
+#[test]
+fn a_header_that_a_build_option_includes_is_analyzed_once() {
+    let dir = make_temp_dir("forced_include_of_itself");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("pch.h"),
+        "#include \"part.h\"\n#define RUN(x) system(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("part.h"),
+        "static int part(void) { return system(getenv(\"X\")); }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("a.c"),
+        "int a(void) { return RUN(getenv(\"Y\")); }\n",
+    )
+    .unwrap();
+    let db = serde_json::json!([{
+        "directory": proj.to_string_lossy(), "file": "a.c",
+        "arguments": ["cc", "-include", "pch.h", "-c", "a.c"]
+    }]);
+    fs::write(proj.join("compile_commands.json"), db.to_string()).unwrap();
+    let (code, json, stderr) = run_scan_json(&write_cmdi_rule(&dir), &proj, &[]);
+    assert_eq!(code, 1, "{stderr}");
+    let places: Vec<&str> = (json["findings"].as_array().unwrap().iter())
+        .map(|f| f["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(places, ["a.c", "part.h"], "{json}");
+    assert_eq!(json["completeness"]["complete"], true, "{json}");
+}

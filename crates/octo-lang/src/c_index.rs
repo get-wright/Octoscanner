@@ -5,7 +5,7 @@
 //! Never invokes an external compiler or preprocessor.
 
 use crate::c_cfg::find_fn_declarator;
-use crate::c_preproc::PreprocConfig;
+use crate::c_preproc::{ForcedInclude, PreprocConfig};
 use crate::cpp_cfg::{
     extract_declarator_ident, find_func_def_header, is_fn_proto, record_using_declaration,
     short_cpp_name,
@@ -33,6 +33,7 @@ pub struct CFlagSet {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<(String, Option<String>)>,
     pub undefines: Vec<String>,
+    pub forced_includes: Vec<ForcedInclude>,
 }
 
 /// One parsed entry from a Clang JSON Compilation Database (`compile_commands.json`).
@@ -124,6 +125,7 @@ impl CBuildMetadata {
             include_dirs,
             defines: defines_map.into_iter().collect(),
             undefines: undefines_set.into_iter().collect(),
+            forced_includes: base_flags.forced_includes.clone(),
             ..PreprocConfig::default()
         }
     }
@@ -262,6 +264,9 @@ pub fn parse_c_compiler_flags(args: &[String], base_dir: &Path) -> CFlagSet {
     let mut include_dirs: Vec<PathBuf> = Vec::new();
     let mut defines_map: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut undefines_set: BTreeSet<String> = BTreeSet::new();
+    let mut forced_includes: Vec<ForcedInclude> = Vec::new();
+    // Clang's own way to pass the next argument on, which CMake uses for precompiled headers.
+    let args: Vec<&String> = args.iter().filter(|arg| *arg != "-Xclang").collect();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -296,6 +301,16 @@ pub fn parse_c_compiler_flags(args: &[String], base_dir: &Path) -> CFlagSet {
             include_dirs.push(resolve_against(base_dir, rest));
             i += 1;
             continue;
+        } else if matches!(arg, "-include" | "-imacros") {
+            if let Some(name) = args.get(i + 1) {
+                forced_includes.push(ForcedInclude {
+                    name: name.to_string(),
+                    dir: base_dir.to_path_buf(),
+                    only_macros: arg == "-imacros",
+                });
+                i += 2;
+                continue;
+            }
         } else if arg == "-D" {
             if let Some(spec) = args.get(i + 1)
                 && let Ok((name, val)) = parse_define_flag(spec)
@@ -342,6 +357,7 @@ pub fn parse_c_compiler_flags(args: &[String], base_dir: &Path) -> CFlagSet {
         include_dirs,
         defines: defines_map.into_iter().collect(),
         undefines: undefines_set.into_iter().collect(),
+        forced_includes,
     }
 }
 
@@ -529,7 +545,8 @@ fn register_entries(meta: &mut CBuildMetadata, entries: Vec<CompileCommandEntry>
     meta.flags_of_all = merge_flags(&all);
 }
 
-/// The include dirs of all `entries`, and the defines and undefines on which they do not disagree.
+/// The include dirs of all `entries`, the defines and undefines on which they do not disagree, and
+/// the forced includes that they have in common.
 fn merge_flags(entries: &[&CompileCommandEntry]) -> CFlagSet {
     let include_dirs = unique_paths(entries.iter().flat_map(|e| &e.flags.include_dirs));
     // Track consistent macro definitions (`Some(val)` = consistent, `None` = conflicting across TUs).
@@ -566,10 +583,19 @@ fn merge_flags(entries: &[&CompileCommandEntry]) -> CFlagSet {
         .filter(|u| !def_states.contains_key(u))
         .collect();
 
+    let mut forced_includes = (entries.first())
+        .map(|entry| entry.flags.forced_includes.clone())
+        .unwrap_or_default();
+    forced_includes.retain(|file| {
+        let mut others = entries.iter();
+        others.all(|entry| entry.flags.forced_includes.contains(file))
+    });
+
     CFlagSet {
         include_dirs,
         defines,
         undefines,
+        forced_includes,
     }
 }
 
