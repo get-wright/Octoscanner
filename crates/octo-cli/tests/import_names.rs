@@ -1257,6 +1257,69 @@ fn a_cpp_name_is_found_through_using_and_aliases() {
     assert_lines("cpp", clean, source, &[4]);
 }
 
+/// A rule for any name on the way to where a function is declared finds it, as in Python.
+#[test]
+fn a_cpp_name_that_is_passed_on_keeps_every_name() {
+    for (header, call, names) in [
+        (
+            "namespace a { using lib::f; }\nusing a::f;",
+            "f(1);",
+            &["a::f", "lib::f"][..],
+        ),
+        (
+            "namespace a { using ::f; }\nusing a::f;",
+            "f(1);",
+            &["a::f", "f"],
+        ),
+        (
+            "namespace a { namespace b { using lib::f; } }\nnamespace x = a;",
+            "x::b::f(1);",
+            &["a::b::f", "lib::f"],
+        ),
+        (
+            "namespace a { namespace b = lib; }\nnamespace z = a::b;",
+            "z::f(1);",
+            &["a::b::f", "lib::f"],
+        ),
+        (
+            "namespace a { using lib::f; }\nnamespace b { using a::f; }",
+            "b::f(1);",
+            &["b::f", "a::f", "lib::f"],
+        ),
+    ] {
+        let source = format!("{header}\nvoid g() {{\n  {call}\n}}\n");
+        for name in names {
+            assert_cpp(&format!("{name}(...)"), &source, &[4]);
+        }
+        assert_cpp("other::f(...)", &source, &[]);
+        let clean = taint("src()", "sink(...)", Some(&format!("{}(...)", names[0])));
+        let source = source.replace(call, &format!("sink({});", call.replace("(1);", "(src())")));
+        assert_lines("cpp", clean, &source, &[]);
+    }
+}
+
+/// A namespace can take a name from another one and add an overload of its own.
+#[test]
+fn a_cpp_overload_next_to_a_using_is_still_called() {
+    for path in ["app::io", "app"] {
+        let (open, close) = match path {
+            "app" => ("namespace app {", "}"),
+            _ => ("namespace app { namespace io {", "} }"),
+        };
+        let source = format!(
+            "{open} using std::write;\nchar *write(char *x) {{ sink(x); return x; }} {close}\nvoid g() {{\n  {path}::write(src());\n}}\n"
+        );
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[2]);
+        // It may be either, so a rule finds it, but it does not clean.
+        assert_cpp("std::write(...)", &source, &[4]);
+        let clean = taint("src()", "sink(...)", Some("std::write(...)"));
+        let source = source
+            .replace("  app", "  sink(app")
+            .replace("src());", "src()));");
+        assert_lines("cpp", clean, &source, &[2, 4]);
+    }
+}
+
 #[test]
 fn a_cpp_template_parameter_ends_with_its_template() {
     let body = "string s;";

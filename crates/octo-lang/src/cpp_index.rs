@@ -46,7 +46,9 @@ pub struct CppClassSummary {
 #[derive(Clone, Debug)]
 pub struct CppCallHint {
     pub instr: IlNodeId,
-    pub callee_name: Option<String>,
+    /// The names of the function called; several if a namespace passes it on from another. None if
+    /// it is a value.
+    pub callee_names: Vec<String>,
     pub is_ctor: bool,
     pub is_dtor: bool,
     pub is_method: bool,
@@ -133,14 +135,16 @@ pub fn lower_cpp_file_and_extract_summary(
     (lowered.file_cfgs, summary)
 }
 
-/// What `ns::f` stands for if `ns` is another name for a namespace.
-fn full_path(ast: &NormalizedAst, callee: AstNodeId) -> Option<String> {
-    let mut names = ast.names.of(callee);
-    let (Some(only), None) = (names.next(), names.next()) else {
-        return None;
-    };
-    let is_path = ast.node(callee).kind == AstNodeKind::Attribute;
-    (is_path && only.certain).then(|| ast.names.text(only.name).replace('.', "::"))
+/// What `ns::f` stands for if `ns` is another name for a namespace, or passes `f` on.
+fn full_paths(ast: &NormalizedAst, callee: AstNodeId) -> Vec<String> {
+    if ast.node(callee).kind != AstNodeKind::Attribute {
+        return Vec::new();
+    }
+    let names = ast.names.of(callee);
+    let names = names.filter(|name| name.certain && !name.or_own);
+    names
+        .map(|found| ast.names.text(found.name).replace('.', "::"))
+        .collect()
 }
 
 fn extract_summary_from_lowered(
@@ -184,14 +188,18 @@ fn extract_summary_from_lowered(
                 if cfg.nesting.runs.contains_key(&instr.id) {
                     continue;
                 }
-                let callee_name = match &call.callee {
+                let callee_names = match &call.callee {
                     CallTarget::Direct {
                         name, origin_ast, ..
                     } => {
-                        let full = origin_ast.and_then(|callee| full_path(ast, callee));
-                        Some(full.unwrap_or_else(|| name.clone()))
+                        let mut names =
+                            origin_ast.map_or_else(Vec::new, |callee| full_paths(ast, callee));
+                        if names.is_empty() {
+                            names.push(name.clone());
+                        }
+                        names
                     }
-                    CallTarget::Dynamic(_) => None,
+                    CallTarget::Dynamic(_) => Vec::new(),
                     CallTarget::Inner { .. } => continue,
                 };
                 let kind = meta
@@ -211,7 +219,7 @@ fn extract_summary_from_lowered(
 
                 calls.push(CppCallHint {
                     instr: instr.id,
-                    callee_name,
+                    callee_names,
                     is_ctor,
                     is_dtor,
                     is_method,
@@ -855,7 +863,17 @@ pub fn build_cpp_program_model_from_summaries(
             }
             for call in &f.calls {
                 let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
-                let Some(ref raw_callee) = call.callee_name else {
+                let is_defined = |name: &&String| {
+                    strip_template_args(name)
+                        .rsplit_once("::")
+                        .is_some_and(|(scope, short)| {
+                            let key = (scope.to_string(), short.to_string());
+                            free_by_ns_name.contains_key(&key)
+                                || methods_by_class_name.contains_key(&key)
+                        })
+                };
+                let names = &call.callee_names;
+                let Some(raw_callee) = names.iter().find(is_defined).or(names.first()) else {
                     // Dynamic / indirect call (function pointer, member pointer, callable expr):
                     // never silently skip (ADR 0002).
                     if !summary
@@ -1450,10 +1468,11 @@ pub(crate) fn is_builtin_type_word(word: &str) -> bool {
 /// Whether an unresolved call is a C or C++ library function whose effect is known: it only
 /// returns a value derived from its receiver and arguments.
 fn is_known_library_call(call: &CppCallHint) -> bool {
-    let Some(name) = call.callee_name.as_deref() else {
-        return false;
-    };
-    let name = strip_template_args(name);
+    let mut names = call.callee_names.iter();
+    names.any(|name| is_known_library_name(call, strip_template_args(name)))
+}
+
+fn is_known_library_name(call: &CppCallHint, name: &str) -> bool {
     if call.is_method {
         let on_std_type = call
             .receiver_type
