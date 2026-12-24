@@ -758,6 +758,9 @@ fn names_that_may_be_the_same_hide_no_finding() {
         ("g($X, $X, html.escape)", "g($A, $B, html.escape)", &[]),
         ("g($X, $X, $Y)", "g($X, $X, $Y)", &[]),
         ("html.escape($X)", "html.escape(lib.f)", &[]),
+        // Two ways to say that `a` is the import.
+        ("g(lib.f, $X, $Y)", "g($X, $X, $Y)", &[]),
+        ("g($X, $X, $Y)", "g(lib.f, lib.f, $Y)", &[]),
         ("$F(lib.f)", "html.escape($X)", &[7]),
     ] {
         let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});

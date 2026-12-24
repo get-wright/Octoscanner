@@ -65,6 +65,22 @@ impl From<bool> for Same {
 /// part, that a name there is the import it may be.
 pub(crate) type Doubt = (AstNodeId, AstNodeId);
 
+/// What is taken for granted where two parts of the code that may be the same count as that: each
+/// is the import it may be.
+pub(crate) fn doubts_between(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Vec<Doubt> {
+    let meant = [a, b].map(|id| (id, meant_names(ast, id)));
+    let one_import = meant.iter().all(|(_, meant)| meant.origins().count() == 1);
+    let unsure = meant
+        .iter()
+        .filter(|(_, meant)| one_import && !meant.surely);
+    let doubts: Vec<Doubt> = unsure.map(|&(id, _)| (id, id)).collect();
+    if doubts.is_empty() {
+        // Which of its imports a name is depends on the other one.
+        return vec![(a, b)];
+    }
+    doubts
+}
+
 /// Whether a match with these `doubts` also takes `doubt` for granted, there or at another use of
 /// the same names.
 pub(crate) fn is_doubted(ast: &NormalizedAst, doubts: &[Doubt], doubt: Doubt) -> bool {

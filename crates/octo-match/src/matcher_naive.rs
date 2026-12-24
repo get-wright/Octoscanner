@@ -1,7 +1,7 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
 use crate::names::{
-    Binding, Doubt, Same, bindings_equal, imported_matches, is_doubted, same_import,
+    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
 };
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
@@ -922,16 +922,22 @@ fn children_equal(
 /// Whether two bindings of one metavariable agree, perhaps with more `doubts`.
 fn agree(ast: &NormalizedAst, a: Binding, b: Binding, doubts: &mut Vec<Doubt>) -> bool {
     match bindings_equal(ast, a, b) {
-        Some(same) => holds(same, a.node, b.node, doubts),
+        Some(same) => holds(ast, same, a.node, b.node, doubts),
         None => nodes_equal(ast, a.node, b.node, doubts),
     }
 }
 
-/// Whether two parts of the code that are the `same` may count as that, perhaps with one more of
+/// Whether two parts of the code that are the `same` may count as that, perhaps with more
 /// `doubts`.
-fn holds(same: Same, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
+fn holds(
+    ast: &NormalizedAst,
+    same: Same,
+    a: AstNodeId,
+    b: AstNodeId,
+    doubts: &mut Vec<Doubt>,
+) -> bool {
     if same == Same::Perhaps {
-        doubts.push((a.min(b), a.max(b)));
+        doubts.extend(doubts_between(ast, a, b));
     }
     same != Same::No
 }
@@ -952,7 +958,7 @@ fn nodes_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec
         return true;
     }
     doubts.truncate(known);
-    holds(imported, a, b, doubts)
+    holds(ast, imported, a, b, doubts)
 }
 
 fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
