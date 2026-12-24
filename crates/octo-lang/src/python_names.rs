@@ -715,7 +715,11 @@ impl<'a> Resolver<'a> {
                 };
                 self.walk_all(values);
                 if !(node.kind == AstNodeKind::Assign && self.is_annotation(id)) {
+                    let kept = self.kept(*target, values);
                     self.assign(*target);
+                    for (at, value) in kept {
+                        self.scope().now.add(at, value);
+                    }
                 }
             }
             AstNodeKind::AugAssign => {
@@ -794,6 +798,37 @@ impl<'a> Resolver<'a> {
             }
             _ => self.walk_all(children),
         }
+    }
+
+    /// What the names in `target` are now, for those that `values` may give back: after
+    /// `f = wrap(f)` or `f = f or g`, `f` may still be what it was.
+    fn kept(&mut self, target: AstNodeId, values: &[AstNodeId]) -> Vec<(usize, Values)> {
+        let mut names = Vec::new();
+        self.targets(Some(target), &mut names);
+        let known = names.iter().filter_map(|binding| {
+            let name = binding.name()?;
+            let at = *self.index.get(name)?;
+            let is_kept = values.iter().any(|&value| self.may_give(value, name));
+            is_kept.then_some(at)
+        });
+        let known: Vec<usize> = known.collect();
+        let now = &self.scope().now;
+        known.into_iter().map(|at| (at, now.get(at))).collect()
+    }
+
+    /// Whether `value` may be what `name` is. A call may give back what it gets.
+    fn may_give(&self, value: AstNodeId, name: &str) -> bool {
+        let children = self.ast.child_ids(value);
+        let parts = match self.ast.node(value).kind {
+            AstNodeKind::Identifier => return self.ast.node_text(value) == name,
+            AstNodeKind::Attribute
+            | AstNodeKind::Subscript
+            | AstNodeKind::Lambda
+            | AstNodeKind::Comprehension => return false,
+            AstNodeKind::Call | AstNodeKind::KeywordArg => children.get(1..).unwrap_or_default(),
+            _ => children,
+        };
+        parts.iter().any(|&part| self.may_give(part, name))
     }
 
     /// Walks what a target reads, then binds the names it writes.

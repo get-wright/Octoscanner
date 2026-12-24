@@ -2081,6 +2081,19 @@ fn a_python_call_and_a_rule_agree_on_what_a_name_means() {
                 "def f(c):\n    from m import g\n    (g := k) if c else (g := k)\n    sink(g())\n",
                 &[],
             ),
+            // What is made from the import may still be it.
+            (
+                "def f():\n    from m import g\n    g = wrap(g)\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f(c):\n    from m import g\n    g = c or g\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f():\n    from m import g\n    g = k(g=1)\n    sink(g())\n",
+                &[],
+            ),
             // What an outer function imports, its inner functions see.
             (
                 "def f():\n    from m import g\n    reg(lambda: sink(g()))\n",

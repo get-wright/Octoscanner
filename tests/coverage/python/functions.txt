@@ -988,6 +988,17 @@ def run(x, call=show):
 def main():
     run(src())
 
+=== default-value-that-may-be-given-back
+def show(x):
+    sink(x) #~ report
+def same(f):
+    return f
+def run(x, call=show):
+    call = same(call)
+    call(x)
+def main():
+    run(src())
+
 === default-value-that-is-deleted-or-replaced-in-finally
 def show(x):
     sink(x)
