@@ -968,6 +968,32 @@ def use():
         ),
         (
             "\
+g = None
+
+def set_it(v):
+    global g
+    g = v
+
+def use():
+    sink(g)
+
+set_it(src())
+",
+            "g = v",
+        ),
+        // The variable hides the function of the module.
+        (
+            "\
+def handler(x):
+    sink(x)
+
+def f(handler):
+    handler(src())
+",
+            "handler(src())",
+        ),
+        (
+            "\
 g = src()
 
 def use():

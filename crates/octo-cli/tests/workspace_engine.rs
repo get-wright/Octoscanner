@@ -2815,6 +2815,61 @@ fn captured_variables_match_cold_scan_across_edits() {
     }
 }
 
+/// Edits inside a Python function that change which states of a variable are seen, or which
+/// function a name means.
+#[test]
+fn small_python_statements_match_cold_scan_across_edits() {
+    let edits: Edits = &[
+        (
+            "a handler sees the value",
+            "def f(d):\n    try:\n        x = d\n        g()\n        x = ''\n    except E:\n        sink(x)\n",
+            1,
+        ),
+        (
+            "it is replaced before anything is raised",
+            "def f(d):\n    try:\n        x = d\n        x = ''\n        g()\n    except E:\n        sink(x)\n",
+            0,
+        ),
+        (
+            "a finally sees it",
+            "def f(d):\n    try:\n        x = d\n        return\n    finally:\n        sink(x)\n",
+            1,
+        ),
+        (
+            "a function",
+            "def g(x):\n    sink(x)\ndef f(d):\n    g(d)\n",
+            1,
+        ),
+        (
+            "a variable hides it",
+            "def g(x):\n    sink(x)\ndef f(d):\n    g = h\n    g(d)\n",
+            0,
+        ),
+        (
+            "`global` shows it",
+            "def g(x):\n    sink(x)\ndef f(d):\n    global g\n    g(d)\n    g = h\n",
+            1,
+        ),
+        (
+            "a method of the same name",
+            "def g(x):\n    sink(x)\ndef f(d):\n    h().g(d)\n",
+            0,
+        ),
+        (
+            "a second target",
+            "def f(d):\n    a = b = d\n    sink(b)\n",
+            1,
+        ),
+        (
+            "a continued line",
+            "def f(d):\n    sink('' + \\\n        d)\n",
+            1,
+        ),
+    ];
+    let user = ("user.py", "from inner import f\ndef k():\n    f(src())\n");
+    assert_edits_match_cold("python", "inner.py", user, edits);
+}
+
 /// Functions kept in module variables, bodies of classes in functions, and C++ pointers that a
 /// lambda copies.
 #[test]
