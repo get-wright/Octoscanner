@@ -399,6 +399,89 @@ int main(int argc, char **argv) {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Every sink is reached in one way of defining the macros. `safe` stands for the paired calls that
+/// no way reaches with the input.
+#[test]
+fn branches_that_go_on_with_an_if_from_before_are_all_analyzed() {
+    let dir = make_temp_dir("joined_ifdef");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("main.c"),
+        r#"int main(int argc, char **argv) {
+    char *safe = argv[1];
+    if (argc == 2) {
+        return 1;
+#if defined(A)
+    } else if (argc == 3) {
+        system(argv[1]);
+        return 2;
+#elif defined(B)
+    } else {
+        safe = "x";
+        system(argv[1]);
+        system(safe);
+        return 3;
+#else
+    } else {
+        safe = "y";
+        system(argv[1]);
+        system(safe);
+        return 4;
+#endif
+    }
+    int most;
+#ifdef A
+    most = limit(argc,
+#else
+    most = limit(9,
+#endif
+        8);
+    if (argc < most)
+        system(argv[1]);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let lines = |json: &Value| -> Vec<u64> {
+        let findings = json["findings"].as_array().unwrap();
+        findings
+            .iter()
+            .map(|f| f["start_line"].as_u64().unwrap())
+            .collect()
+    };
+
+    let (_, json, _) = run_scan_json(&rules, &proj, &[]);
+    assert_eq!(lines(&json), [7, 12, 18, 31]);
+    // The conditions are unknown, and of the split call only the last form is analyzed.
+    assert_eq!(
+        json["completeness"]["summary"],
+        serde_json::json!({
+            "degradation": {},
+            "precision_gap": {
+                "AMBIGUOUS_PREPROCESSOR_BRANCH": 3,
+                "MISSING_BUILD_METADATA": 1,
+                "UNSUPPORTED_LANGUAGE_CONSTRUCT": 1
+            }
+        })
+    );
+
+    // With the macros known, only the lines of that way are left.
+    for (flags, expected) in [
+        ("-DA", &[7, 31][..]),
+        ("-UA\n-DB", &[12]),
+        ("-UA\n-UB", &[18]),
+    ] {
+        fs::write(proj.join("compile_flags.txt"), flags).unwrap();
+        let (_, json, _) = run_scan_json(&rules, &proj, &[]);
+        assert_eq!(lines(&json), expected, "{flags}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn direct_and_struct_field_function_pointers_resolve_cross_file_and_local_sinks() {
     let dir = make_temp_dir("fn_ptr_cross_file");

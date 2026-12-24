@@ -256,6 +256,322 @@ int main(int argc,char**v) {
     sink(p); //~ report
 }
 
+=== ifdef-around-closing-else-if
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) {
+        return 1;
+#ifndef FOO
+    } else if (argc > 0) {
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+    }
+}
+
+=== ifdef-around-closing-else
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) {
+        return 1;
+#ifndef FOO
+    } else {
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+    }
+}
+
+=== ifdef-else-in-both-branches
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) {
+        return 1;
+#ifdef FOO
+    } else {
+        return 2;
+#else
+    } else {
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+    }
+}
+
+=== ifdef-else-in-both-branches-cleans
+int main(int argc, char **v) {
+    char *p = src();
+    char *q = src();
+    if (argc > 9) {
+        return 1;
+#ifdef FOO
+    } else {
+        p = "x";
+#else
+    } else {
+        p = "y";
+#endif
+    }
+    sink(p);
+    sink(q); //~ report
+}
+
+=== ifdef-elif-around-closing-else
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) {
+        return 1;
+#if defined(FOO)
+    } else if (argc > 0) {
+        return 2;
+#elif defined(BAR)
+    } else {
+        return 3;
+#else
+    } else {
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+    }
+}
+
+=== ifdef-groups-in-one-chain
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) {
+        return 1;
+#ifdef FOO
+    } else if (argc > 8) {
+        return 2;
+#endif
+#ifndef BAR
+    } else if (argc > 7) {
+        return 3;
+#ifndef BAZ
+    } else if (argc > 0) {
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+#endif
+    } else {
+        return 4;
+    }
+}
+
+=== ifdef-branch-closes-and-starts-an-if
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) {
+        return 1;
+#ifndef FOO
+    } else if (argc > 8) {
+        return 2;
+    }
+    if (argc) { p = "x"; } else { p = "y"; }
+    sink(p);
+    p = src();
+    if (argc > 0) {
+        sink(p); //~ report
+#endif
+    }
+}
+
+=== ifdef-around-case-in-nested-group
+int main(int argc, char **v) {
+    char *p = src();
+    switch (argc) {
+    case 9:
+        return 1;
+#ifndef FOO
+#ifndef BAR
+    case 1:
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+#endif
+    }
+}
+
+=== ifdef-around-whole-switch
+int main(int argc, char **v) {
+    char *p = src();
+#ifdef FOO
+    switch (argc) {
+    case 1:
+        return 1;
+    default:
+        return 2;
+    }
+#else
+    sink(p); //~ report
+    p = "x";
+#endif
+    sink(p);
+}
+
+=== ifdef-after-case-label
+int main(int argc, char **v) {
+    char *p = src();
+    switch (argc) {
+    case 1:
+#ifdef FOO
+        return 1;
+#else
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+    }
+}
+
+=== ifdef-around-end-of-function
+static int f(char *p) {
+#ifdef FOO
+    return 1;
+}
+static int g(char *p) {
+#else
+    return 2;
+}
+static int g(char *p) {
+    sink("ok");
+#endif
+    sink(p); //~ report
+    return 3;
+}
+int main() {
+    f("x");
+    g(src());
+}
+
+=== ifdef-around-end-of-do-while
+int main(int argc, char **v) {
+    char *p = src();
+    do {
+        if (argc > 9) return 1;
+#ifndef FOO
+    } while (argc++ < 3);
+    do {
+        sink(p); //~ report
+        p = "x";
+#endif
+    } while (argc++ < 3);
+    sink(p);
+}
+
+=== ifdef-around-head-of-if
+int main(int argc, char **v) {
+    char *p = src();
+#ifdef FOO
+    if (argc > 9)
+#else
+    if (argc > 8)
+#endif
+        return 1;
+    sink(p); //~ report
+    p = "x";
+    sink(p);
+}
+
+=== ifdef-around-macro-statement
+#define NOTE(x) argc += x;
+int main(int argc, char **v) {
+    char *p = src();
+#ifdef FOO
+    return 1;
+#else
+    NOTE(1)
+#endif
+    sink(p); //~ report
+    p = "x";
+    sink(p);
+}
+
+=== ifdef-around-half-a-call
+static int less(int a, int b) { return a < b; }
+int main(int argc, char **v) {
+    char *p = src();
+    int big;
+#ifdef FOO
+    big = less(8,
+#else
+    big = less(9,
+#endif
+        argc);
+    if (big) return 1;
+    sink(p); //~ report
+    p = "x";
+    sink(p);
+}
+
+=== ifdef-around-macro-with-brace
+#define BEGIN {
+#define END }
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) BEGIN
+        return 1;
+#ifndef FOO
+    END else if (argc > 0) BEGIN
+        sink(p); //~ report
+        p = "x";
+        sink(p);
+#endif
+    END
+}
+
+=== ifdef-around-macro-that-uses-macros
+struct S { char *a; int n; };
+#define START(x) { .a = x
+#define ENTRY(x, y) START(x), .n = y }
+int main(int argc, char **v) {
+    struct S s[] = {
+        ENTRY("x", 1),
+#ifndef FOO
+        ENTRY(src(), 2),
+#endif
+    };
+    sink(s[1].a); //~ report
+    sink("ok");
+}
+
+=== ifdef-around-braces-in-text
+int main(int argc, char **v) {
+    char *p = src();
+#ifdef FOO
+    char c = '}'; /* } else { */ // }
+    const char *t = "} else {";
+    return c + t[0];
+#else
+    sink(p); //~ report
+    p = "x";
+#endif
+    sink(p);
+}
+
+=== if-0-around-closing-else
+int main(int argc, char **v) {
+    char *p = src();
+    if (argc > 9) {
+        return 1;
+#if 0
+    } else {
+        return 2;
+#else
+    } else {
+        sink(p); //~ report
+        p = "x";
+#endif
+    }
+    sink(p);
+}
+
 === ifdef-around-braces
 int main(int c, char **v) {
     char *p = src();

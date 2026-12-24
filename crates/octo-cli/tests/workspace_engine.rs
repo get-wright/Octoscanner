@@ -2396,6 +2396,52 @@ fn an_edited_buffer_write_matches_cold_scan() {
     }
 }
 
+/// Edits of an `#ifdef` that decide whether the code after it can be reached.
+#[test]
+fn an_edited_ifdef_around_an_else_matches_cold_scan() {
+    let rules_yaml = SRC_SINK_RULES.replace("python", "c");
+    let helper = |group: &str| {
+        format!(
+            "void use(char *p, int n) {{\n    if (n) {{\n        return;\n{group}\n    }}\n}}\n"
+        )
+    };
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("use.c", helper("").as_str()),
+        (
+            "main.c",
+            "void use(char *p, int n);\nvoid f(void) {\n    use(src(), 1);\n}\n",
+        ),
+    ]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    assert!(engine.last_result().report.findings.is_empty());
+
+    for (group, findings) in [
+        ("#ifdef A\n    } else {\n        sink(p);\n#endif", 1),
+        ("#ifdef A\n        sink(p);\n#endif", 0),
+        (
+            "#ifdef A\n    } else {\n        return;\n#else\n    } else {\n        sink(p);\n#endif",
+            1,
+        ),
+        ("#if 0\n    } else {\n        sink(p);\n#endif", 0),
+    ] {
+        adapter.write("use.c", helper(group));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{group}");
+        assert_matches_cold(
+            group,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
 /// Edits of whether a helper returns its argument or only the size of its type.
 #[test]
 fn an_edited_type_property_matches_cold_scan() {
