@@ -262,6 +262,15 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             "def g():\n    f = None\n    def h():\n        nonlocal f\n        from a import f\n    f(1)\n",
             &[6],
         ),
+        // `nonlocal` further in is about the same name of the outermost function.
+        (
+            "def o():\n    from a import f\n    def g():\n        nonlocal f\n        f(1)\n        class K:\n            nonlocal f\n            f = 1\n",
+            &[5],
+        ),
+        (
+            "def o():\n    from a import f\n    def g():\n        nonlocal f\n        f(1)\n        def h():\n            nonlocal f\n            f = 1\n",
+            &[5],
+        ),
         // A function runs when the module is done, not where it is written.
         (
             "from a import f\ndef g():\n    f(1)\nfrom b import f\n",
@@ -741,6 +750,13 @@ fn a_module_passed_on_by_a_project_module_is_found_alone() {
             assert_eq!(found, expected, "{body} with {module}");
         }
     }
+    // Also if it has the same name in the module that passes it on.
+    let files = [
+        ("m.py", "import lib\n"),
+        ("main.py", "import m\nsink(m.lib)\n"),
+    ];
+    let body = taint("lib", "sink(...)", None);
+    assert_places("python", body, &files, &["main.py:2"]);
 }
 
 #[test]
@@ -2190,6 +2206,20 @@ fn the_last_of_several_star_imports_counts() {
         let lines: &[u64] = if lines.is_empty() { &[] } else { &[2] };
         let through = [modules[0], modules[1], ("n.py", &*stars)];
         assert_agree("python", "a.g", &through, ("u.py", user), lines);
+    }
+    // One that may not run does not replace the others.
+    let either = "try:\n    from a import *\nexcept ImportError:\n    from b import *\n";
+    let perhaps = format!("{a}if x:\n    {b}");
+    for stars in [either, &perhaps] {
+        let user = format!("{stars}sink(g())\n");
+        let files = [modules[0], modules[1], ("u.py", &*user)];
+        let line = format!("u.py:{}", user.lines().count());
+        assert_places(
+            "python",
+            taint("src()", "sink(...)", None),
+            &files,
+            &[&line],
+        );
     }
     // Between them, the name is what the ones before bring.
     let body = pattern("b.g(...)");

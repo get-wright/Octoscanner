@@ -81,6 +81,12 @@ pub enum PyImport {
     },
 }
 
+impl PyImport {
+    fn is_star(&self) -> bool {
+        matches!(self, Self::From { name, .. } if name == "*")
+    }
+}
+
 /// Zero-offset semantic export summary for ADR 0005 Early Cutoff #1.
 ///
 /// In-body edits that do not alter imports, `__all__`, module aliases, class
@@ -484,7 +490,12 @@ impl<'a> SummaryExtractor<'a> {
             match node.kind {
                 AstNodeKind::Import => {
                     let parsed = import_statement(self.ast, id);
-                    if is_module_level {
+                    let is_star = parsed.iter().any(PyImport::is_star);
+                    let may_not_run = node.parent != Some(self.ast.root);
+                    if is_module_level && is_star && may_not_run {
+                        // The last `*` that surely runs counts, or else the first of the others.
+                        self.summary.imports.splice(..0, parsed);
+                    } else if is_module_level {
                         self.summary.imports.extend(parsed);
                     } else if let Some(fidx) = enclosing_func_idx {
                         self.summary.funcs[fidx].local_imports.extend(parsed);

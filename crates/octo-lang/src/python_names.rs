@@ -61,7 +61,7 @@ struct Tracked {
     name: Box<str>,
     /// In the order of the file. An `import *` has its statement, because the last one that has
     /// the name counts, also if an earlier one is for the same module.
-    imports: Vec<(Import, Option<AstNodeId>)>,
+    imports: Vec<(Option<AstNodeId>, Import)>,
 }
 
 #[derive(Clone)]
@@ -325,7 +325,7 @@ impl<'a> Resolver<'a> {
             }
             Binding::Import(name, import) => {
                 if let Some(&at) = self.index.get(&**name)
-                    && let Some(bit) = self.bit(at, (import.clone(), None))
+                    && let Some(bit) = self.bit(at, (None, import.clone()))
                 {
                     set(at, bit | LAST);
                 }
@@ -337,7 +337,7 @@ impl<'a> Resolver<'a> {
                     }
                     let name = self.tracked[at].name.clone();
                     let import = Import::star(Arc::clone(module), name);
-                    if let Some(bit) = self.bit(at, (import, Some(*statement))) {
+                    if let Some(bit) = self.bit(at, (Some(*statement), import)) {
                         set(at, bit);
                     }
                 }
@@ -346,7 +346,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The bit that stands for an import of a name.
-    fn bit(&mut self, at: usize, import: (Import, Option<AstNodeId>)) -> Option<Values> {
+    fn bit(&mut self, at: usize, import: (Option<AstNodeId>, Import)) -> Option<Values> {
         let imports = &mut self.tracked[at].imports;
         let number = match imports.iter().position(|known| *known == import) {
             Some(number) => number,
@@ -561,6 +561,9 @@ impl<'a> Resolver<'a> {
                 for &id in body {
                     self.outer_bindings(id, jump, &mut outer);
                 }
+                // What this function declares `nonlocal` itself belongs further out.
+                outer
+                    .retain(|binding| !binding.name().is_some_and(|name| elsewhere.contains(name)));
                 for binding in outer {
                     self.apply(&binding, |at, value| {
                         scope.ever.add(at, value);
@@ -1031,7 +1034,7 @@ impl<'a> Resolver<'a> {
 
     fn meaning(&self, at: usize, values: Values) -> Meaning {
         let mut imports: Vec<Import> = Vec::new();
-        for (number, (import, _)) in self.tracked[at].imports.iter().enumerate() {
+        for (number, (_, import)) in self.tracked[at].imports.iter().enumerate() {
             if values & (2 << number) != 0 {
                 imports.retain(|known| known != import);
                 imports.push(import.clone());
