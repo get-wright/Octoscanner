@@ -1,0 +1,646 @@
+Declarations, statements and expressions of the Go specification that no other program uses.
+
+=== constants-and-iota
+package m
+
+const (
+	low = iota + 1
+	high
+)
+
+const prefix = "user:"
+
+func name(level int, other string) string {
+	switch level {
+	case low, high:
+		return prefix + "known"
+	}
+	return prefix + other
+}
+
+func f() {
+	sink(name(3, src())) //~ report
+	sink(prefix)
+	sink(high)
+}
+
+=== variables-in-groups
+package m
+
+func pair() (string, string) { return src(), "ok" }
+
+func f() {
+	var (
+		first, second = pair()
+		third         string
+	)
+	sink(first) //~ report
+	sink(second) //~ clean, gap #22
+	sink(third)
+	third = first
+	sink(third) //~ report
+}
+
+=== new-value-of-basic-type
+package m
+
+func f() {
+	name := new(string)
+	sink(*name)
+	*name = src()
+	sink(*name) //~ report
+	other := new(string)
+	*other = "ok"
+	sink(*other)
+}
+
+=== goto-back-and-forward
+package m
+
+func f() {
+	text := "ok"
+	count := 0
+again:
+	sink(text) //~ report
+	if count < 1 {
+		count++
+		text = src()
+		goto again
+	}
+	goto end
+end:
+	sink(count)
+}
+
+=== continue-outer-loop
+package m
+
+func f() {
+	found := "none"
+rows:
+	for _, row := range [][]string{{"skip", "ok"}, {"take", src()}} {
+		for _, cell := range row {
+			if cell == "skip" {
+				continue rows
+			}
+			found = cell
+		}
+	}
+	sink(found) //~ report
+}
+
+=== loop-with-two-variables
+package m
+
+func reverse(text string) string {
+	letters := []rune(text)
+	for i, j := 0, len(letters)-1; i < j; i, j = i+1, j-1 {
+		letters[i], letters[j] = letters[j], letters[i]
+	}
+	return string(letters)
+}
+
+func f() {
+	sink(reverse(reverse(src()))) //~ report
+	sink(reverse("ok"))
+}
+
+=== loop-with-only-a-condition
+package m
+
+func f() {
+	text := "ok"
+	left := 2
+	for left > 0 {
+		left--
+		text += src()
+	}
+	sink(text) //~ report
+	sink(left)
+}
+
+=== range-over-text
+package m
+
+func f() {
+	out := ""
+	for _, letter := range src() {
+		if letter == ' ' {
+			continue
+		}
+		out += string(letter)
+	}
+	sink(out) //~ report
+	bytes := []byte{}
+	for _, b := range []byte(src()) {
+		bytes = append(bytes, b)
+	}
+	sink(string(bytes)) //~ report
+}
+
+=== range-over-number-with-variable
+package m
+
+func f() {
+	parts := []string{src(), "ok"}
+	for i := range 1 {
+		sink(parts[i]) //~ report
+		sink(i)
+	}
+}
+
+=== range-over-function
+--- go.mod
+module example.com/words
+
+go 1.23
+--- a.go
+package main
+
+func words(yield func(int, string) bool) {
+	for i, word := range []string{src(), "ok"} {
+		if !yield(i, word) {
+			return
+		}
+	}
+}
+
+func main() {
+	for i, word := range words {
+		sink(word) //~ report, gap no-issue: a function that a `range` loop runs
+		sink(i)
+	}
+}
+
+=== range-assigns-to-existing-variables
+package m
+
+func f() {
+	var key, value string
+	for key, value = range map[string]string{"ok": src()} {
+	}
+	sink(value) //~ report
+	sink(key) //~ clean, gap no-issue: the keys of a map take the taint of its values
+}
+
+=== slices-of-a-text-and-an-array
+package m
+
+func f() {
+	text := src()
+	sink(text[1:]) //~ report
+	sink(text[:len(text)-1]) //~ report
+	list := [3]string{"ok", src(), "ok"}
+	part := list[1:2:3]
+	sink(part[0]) //~ report
+}
+
+=== arrays-are-copied
+package m
+
+func change(list [2]string) {
+	list[0] = src()
+}
+
+func changeSlice(list []string) {
+	list[0] = src()
+}
+
+func f() {
+	list := [...]string{"ok", "ok"}
+	change(list)
+	sink(list[0]) //~ clean, gap no-issue: an array is copied
+	copied := list
+	copied[1] = src()
+	sink(list[1]) //~ clean, gap no-issue: an array is copied
+	sink(copied[1]) //~ report
+	changeSlice(list[:])
+	sink(list[0]) //~ report
+}
+
+=== built-in-functions
+package m
+
+func f() {
+	text := src()
+	sink(max("A", text)) //~ report
+	sink(min(text)) //~ report
+	list := []string{text, "ok"}
+	sink(len(list)) //~ clean, gap #18
+	sink(cap(list)) //~ clean, gap #18
+	clear(list)
+	sink(list[0]) //~ clean, gap no-issue: a container that is emptied with `clear`
+	values := map[string]string{"a": text}
+	delete(values, "a")
+	sink(values["a"]) //~ clean, gap not-planned: keys of a dictionary are not told apart
+}
+
+=== comparisons-and-logic
+package m
+
+func f() {
+	text := src()
+	sink(text == "x") //~ clean, gap no-issue: the result of a comparison
+	sink(len(text) > 3 && text != "") //~ clean, gap no-issue: the result of a comparison
+	sink(!(text < "b")) //~ clean, gap no-issue: the result of a comparison
+}
+
+=== bits-of-a-number
+package m
+
+func f() {
+	port := nsrc()
+	high, low := byte(port>>8), byte(port&0xff)
+	sink(int(high)<<8 | int(low)) //~ report
+	flags := uint8(0b1010)
+	flags &^= 0b0010
+	flags <<= 1
+	sink(flags)
+}
+
+=== conversions-between-named-types
+package m
+
+import "strconv"
+
+type Celsius float64
+
+type Name string
+
+func (n Name) Hello() string { return "hello " + string(n) }
+
+func f() {
+	name := Name(src())
+	sink(name.Hello()) //~ report
+	sink(Name("ok").Hello())
+	number := Celsius(nsrc())
+	sink(int(number)) //~ report
+	sink(strconv.Itoa(int(Celsius(3))))
+}
+
+=== struct-types-without-a-name
+package m
+
+func f() {
+	point := struct {
+		label string
+		x, y  int
+	}{label: "ok", x: 1}
+	point.label = src()
+	sink(point.label) //~ report
+	sink(point.x)
+	tests := []struct{ name, input string }{
+		{name: "first", input: src()},
+	}
+	for _, test := range tests {
+		sink(test.input) //~ report
+	}
+}
+
+=== struct-inside-composite-literals
+package m
+
+type address struct{ city, street string }
+
+type person struct {
+	name string
+	home address
+	old  []address
+}
+
+func f() {
+	people := map[string]*person{
+		"a": {home: address{city: "ok"}},
+	}
+	people["a"].home.street = src()
+	people["a"].old = []address{{"ok", src()}}
+	sink(people["a"].home.street) //~ report
+	sink(people["a"].old[0].street) //~ report
+	sink(people["a"].home.city)
+}
+
+=== embedded-type-of-other-struct
+package m
+
+import "strings"
+
+type base struct{ parts []string }
+
+func (b *base) Add(part string) { b.parts = append(b.parts, part) }
+
+func (b base) Text() string { return strings.Join(b.parts, " ") }
+
+type command struct {
+	base
+	folder string
+}
+
+type remote struct {
+	*command
+	host string
+}
+
+func f() {
+	r := remote{command: &command{folder: "ok"}, host: "ok"}
+	r.Add("ls")
+	r.Add(src())
+	sink(r.Text()) //~ report
+	sink(r.folder)
+}
+
+=== generic-type-with-two-parameters
+package m
+
+type Pair[K comparable, V any] struct {
+	Key   K
+	Value V
+}
+
+type Table[K comparable, V any] struct {
+	pairs []Pair[K, V]
+}
+
+func (t *Table[K, V]) Set(key K, value V) {
+	t.pairs = append(t.pairs, Pair[K, V]{Key: key, Value: value})
+}
+
+func (t *Table[K, V]) Get(key K) (value V, ok bool) {
+	for _, pair := range t.pairs {
+		if pair.Key == key {
+			return pair.Value, true
+		}
+	}
+	return value, false
+}
+
+func Map[T, R any](list []T, change func(T) R) []R {
+	result := make([]R, 0, len(list))
+	for _, item := range list {
+		result = append(result, change(item))
+	}
+	return result
+}
+
+func f() {
+	names := &Table[int, string]{}
+	names.Set(1, src())
+	name, _ := names.Get(1)
+	sink(name) //~ report
+	cities := &Table[int, string]{}
+	cities.Set(1, "ok")
+	city, _ := cities.Get(1)
+	sink(city)
+	sink(Map([]string{src()}, func(s string) string { return s + "!" })[0]) //~ report
+	sink(Map([]string{"ok"}, func(s string) string { return s + "!" })[0])
+}
+
+=== generic-constraint-with-type-set
+package m
+
+type text interface {
+	~string | ~[]byte
+}
+
+func join[T text](parts ...T) string {
+	out := ""
+	for _, part := range parts {
+		out += string(part)
+	}
+	return out
+}
+
+type id string
+
+func f() {
+	sink(join(id("a"), id(src()))) //~ report, gap #30
+	sink(join([]byte("a"), []byte("b")))
+}
+
+=== method-expression
+package m
+
+type greeter struct{ word string }
+
+func (g greeter) greet(name string) string { return g.word + name }
+
+func f() {
+	greet := greeter.greet
+	sink(greet(greeter{"hello "}, src())) //~ report
+	sink(greet(greeter{"hello "}, "ok"))
+	sink((*greeter).greet(&greeter{src()}, "ok")) //~ report
+}
+
+=== functions-as-types
+package m
+
+import "strings"
+
+type transform func(string) string
+
+func (t transform) twice(text string) string { return t(t(text)) }
+
+func chain(steps ...transform) transform {
+	return func(text string) string {
+		for _, step := range steps {
+			text = step(text)
+		}
+		return text
+	}
+}
+
+func hide(string) string { return "***" }
+
+func f() {
+	clean := chain(strings.TrimSpace, strings.ToUpper)
+	sink(clean(src())) //~ report
+	sink(transform(strings.TrimSpace).twice(src())) //~ report
+	sink(hide(src()))
+}
+
+=== closure-that-keeps-state
+package m
+
+func collector() (add func(string), all func() string) {
+	text := ""
+	add = func(part string) { text += part }
+	all = func() string { return text }
+	return add, all
+}
+
+func f() {
+	add, all := collector()
+	add(src())
+	sink(all()) //~ report, gap no-issue: functions and methods called through a variable
+	_, others := collector()
+	sink(others())
+}
+
+=== deferred-functions-in-order
+package m
+
+type page struct{ text string }
+
+func (p *page) write(text string) { p.text += text }
+
+func render(p *page, name string) {
+	p.write("<p>")
+	defer p.write("</p>")
+	defer func() { p.write(name) }()
+}
+
+func f() {
+	p := &page{}
+	render(p, src())
+	sink(p.text) //~ report
+	q := &page{}
+	render(q, "ok")
+	sink(q.text)
+}
+
+=== recovered-value
+package m
+
+import "fmt"
+
+func check(name string) (problem string) {
+	defer func() {
+		if r := recover(); r != nil {
+			problem = fmt.Sprint(r)
+		}
+	}()
+	if name != "root" {
+		panic("bad name " + name)
+	}
+	return ""
+}
+
+func f() {
+	sink(check(src())) //~ report, gap no-issue: values carried by a panic
+	sink(check("ok"))
+}
+
+=== labelled-switch-in-loop
+package m
+
+func f() {
+	result := "none"
+loop:
+	for _, part := range []string{"a", src(), "stop", "never"} {
+		switch part {
+		case "a":
+			continue
+		case "stop":
+			break loop
+		default:
+			result = part
+		}
+	}
+	sink(result) //~ report
+}
+
+=== switch-with-statement-and-conditions
+package m
+
+func describe(text string) string {
+	switch size := len(text); {
+	case size == 0:
+		return "empty"
+	case size > 1000:
+		return "long"
+	default:
+		return text
+	}
+}
+
+func f() {
+	sink(describe(src())) //~ report
+	sink(describe("ok"))
+}
+
+=== if-with-statement
+package m
+
+func find(values map[string]string, key string) string {
+	if value, ok := values[key]; !ok {
+		return "none"
+	} else if trimmed := value + ""; trimmed != "" {
+		return trimmed
+	}
+	return "empty"
+}
+
+func f() {
+	sink(find(map[string]string{"a": src()}, "a")) //~ report
+	sink(find(map[string]string{"a": "ok"}, src()))
+}
+
+=== channel-of-channels
+package m
+
+type request struct {
+	name  string
+	reply chan string
+}
+
+func serve(requests chan request) {
+	for r := range requests {
+		r.reply <- "hello " + r.name
+	}
+}
+
+func f() {
+	requests := make(chan request)
+	go serve(requests)
+	r := request{name: src(), reply: make(chan string)}
+	requests <- r
+	sink(<-r.reply) //~ report
+	close(requests)
+}
+
+=== raw-and-rune-literals
+package m
+
+func f() {
+	name := src()
+	query := `{
+	"name": "` + name + `"
+}`
+	sink(query) //~ report
+	sink(`"name"`)
+	sink("a" + string('b') + name) //~ report
+	sink("\u00e4\x41" + "\n")
+}
+
+=== blank-identifier
+package m
+
+func three() (string, string, string) { return src(), "ok", "ok" }
+
+func f() {
+	_, second, _ := three()
+	sink(second) //~ clean, gap #22
+	first, _, _ := three()
+	sink(first) //~ report
+	_ = first
+}
+
+=== pointer-to-pointer-and-swap
+package m
+
+func swap(a, b *string) { *a, *b = *b, *a }
+
+func reset(p **string) {
+	clean := "ok"
+	*p = &clean
+}
+
+func f() {
+	first, second := src(), "ok"
+	swap(&first, &second)
+	sink(second) //~ report
+	sink(first) //~ clean, gap no-issue: a helper that overwrites with a clean value
+	p := &second
+	reset(&p)
+	sink(*p) //~ clean, gap no-issue: a helper that overwrites with a clean value
+	sink(second) //~ report
+}

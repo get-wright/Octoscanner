@@ -28,7 +28,7 @@ use octo_taint::{
     BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
     TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
     compute_lost_scope, compute_relevant_funcs, solve_taint_flows, solve_taint_rule,
-    solve_taint_rule_with_bound_specs,
+    solve_taint_rule_with_bound_specs, unanalyzed_matches,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -328,7 +328,7 @@ struct CTaintFileData {
     file_id: FileId,
     cfgs: FileCfgs,
     summary: CFileIndexSummary,
-    bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    bound_specs: TuSpecs,
     rule_ids: BTreeSet<RuleId>,
     local_header_rels: FxHashMap<FileId, String>,
 }
@@ -337,7 +337,7 @@ struct CppTaintFileData {
     file_id: FileId,
     cfgs: FileCfgs,
     summary: CppFileIndexSummary,
-    bound_specs: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    bound_specs: TuSpecs,
     rule_ids: BTreeSet<RuleId>,
     local_header_rels: FxHashMap<FileId, String>,
 }
@@ -570,16 +570,20 @@ pub(crate) fn is_active_target_language(lang: LanguageId, active_langs: &[Langua
     active_langs.contains(&lang)
 }
 
+/// The rule matches of one C or C++ translation unit.
+#[derive(Clone, Default)]
+pub(crate) struct TuSpecs {
+    pub(crate) bound: BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    pub(crate) unanalyzed: Vec<IncompleteSiteKey>,
+}
+
 pub(crate) fn bind_tu_taint_specs(
     file_cfgs: &FileCfgs,
     ast: &NormalizedAst,
     raw_taint_specs: &[RawSpecMatch],
     indirect_sink_hints: &[IndirectSinkHint],
     matched_indirect_sites: &mut FxHashSet<(CallableId, IlNodeId)>,
-) -> (
-    BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
-    BTreeSet<RuleId>,
-) {
+) -> (TuSpecs, BTreeSet<RuleId>) {
     let mut rule_ids: BTreeSet<RuleId> = BTreeSet::new();
     for spec in raw_taint_specs {
         rule_ids.insert(spec.rule_id);
@@ -606,14 +610,38 @@ pub(crate) fn bind_tu_taint_specs(
             }
         }
     }
-    (bound_specs, rule_ids)
+    let specs = TuSpecs {
+        bound: bound_specs,
+        unanalyzed: unanalyzed_matches(file_cfgs, ast, raw_taint_specs),
+    };
+    (specs, rule_ids)
+}
+
+/// The matches that no translation unit takes up. A header is analyzed once for each file that
+/// includes it, and can hold code that makes sense in only some of them.
+pub(crate) fn unanalyzed_in_all<'a>(
+    units: impl Iterator<Item = &'a TuSpecs> + Clone,
+) -> impl Iterator<Item = IncompleteSiteKey> {
+    let mut lost: FxHashSet<IncompleteSiteKey> = units
+        .clone()
+        .flat_map(|unit| unit.unanalyzed.iter().copied())
+        .collect();
+    if !lost.is_empty() {
+        for (&(_, rule), bound) in units.flat_map(|unit| &unit.bound) {
+            for (file, span) in bound.places() {
+                let code = IncompleteCode::UnsupportedLanguageConstruct;
+                lost.remove(&IncompleteSiteKey::new(file, span, code, Some(rule)));
+            }
+        }
+    }
+    lost.into_iter()
 }
 
 pub(crate) fn remap_tu_headers(
     local_header_rels: &FxHashMap<FileId, String>,
     cfgs: &mut FileCfgs,
     remap_summary: impl FnOnce(&dyn Fn(FileId) -> FileId),
-    bound_specs: &mut BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
+    specs: &mut TuSpecs,
     resolve_fid: &dyn Fn(&str, FileId) -> FileId,
 ) {
     if local_header_rels.is_empty() {
@@ -629,17 +657,15 @@ pub(crate) fn remap_tu_headers(
         cfg.remap_origin_files(map_file);
     }
     remap_summary(&map_file);
-    for bound in bound_specs.values_mut() {
+    for bound in specs.bound.values_mut() {
         bound.remap_files(map_file);
+    }
+    for site in &mut specs.unanalyzed {
+        site.file = map_file(site.file);
     }
 }
 
-type PreboundFileRef<'a> = (
-    FileId,
-    &'a FileCfgs,
-    &'a BTreeMap<(CallableId, RuleId), BoundTaintSpecs>,
-    &'a BTreeSet<RuleId>,
-);
+type PreboundFileRef<'a> = (FileId, &'a FileCfgs, &'a TuSpecs, &'a BTreeSet<RuleId>);
 
 #[allow(clippy::too_many_arguments)]
 fn solve_and_materialize_prebound(
@@ -659,20 +685,25 @@ fn solve_and_materialize_prebound(
         program_model.incomplete.clone(),
         false,
     );
+    record_incomplete(
+        interproc_acc.all_incomplete,
+        unanalyzed_in_all(files.iter().map(|&(_, _, specs, _)| specs)),
+        false,
+    );
 
     let mut cfg_map: BTreeMap<FuncId, &FunctionCfg> = BTreeMap::new();
     let empty_raw_specs: BTreeMap<FileId, &[RawSpecMatch]> = BTreeMap::new();
     let mut rule_ids_set: BTreeSet<RuleId> = BTreeSet::new();
     let mut bound_by_rule: BTreeMap<RuleId, BTreeMap<FuncId, &BoundTaintSpecs>> = BTreeMap::new();
 
-    for &(file_id, cfgs, bound_specs, rids) in files {
+    for &(file_id, cfgs, specs, rids) in files {
         for &rid in rids {
             rule_ids_set.insert(rid);
         }
         for cfg in &cfgs.cfgs {
             if let Some(fid) = program_model.func_id(file_id, cfg.callable) {
                 cfg_map.insert(fid, cfg);
-                for (&(cid, rid), bs) in bound_specs {
+                for (&(cid, rid), bs) in &specs.bound {
                     if cid == cfg.callable {
                         bound_by_rule.entry(rid).or_default().insert(fid, bs);
                     }
@@ -1468,6 +1499,12 @@ pub fn run_scan_with_cfg_threshold(
 
                     if has_taint_rules {
                         let mut file_cfgs = lower_file_to_cfgs(&lowered.ast, target.file_id);
+                        let lost = unanalyzed_matches(
+                            &file_cfgs,
+                            &lowered.ast,
+                            &match_out.raw_taint_specs,
+                        );
+                        record_incomplete(&mut acc.incomplete, lost, false);
                         if target.language == LanguageId::Python {
                             let summary = extract_file_index_summary(
                                 target.file_id,

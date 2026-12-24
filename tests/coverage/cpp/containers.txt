@@ -1,0 +1,287 @@
+Containers, algorithms and values of the standard library, as real code uses them, that `library.txt`
+leaves out.
+
+=== container-vector-of-structs
+#include <string>
+#include <vector>
+
+struct Header {
+    std::string name;
+    std::string value;
+};
+
+static std::string find(const std::vector<Header> &headers, const std::string &name) {
+    for (const Header &header : headers)
+        if (header.name == name)
+            return header.value;
+    return "";
+}
+
+int main() {
+    std::vector<Header> headers;
+    headers.push_back({"Host", src()});
+    headers.emplace_back(Header{"Length", "3"});
+    sink(find(headers, "Host")); //~ report, gap #18
+    std::vector<Header> others{{"Host", "ok"}};
+    sink(find(others, "Host"));
+}
+
+=== container-sequences
+#include <array>
+#include <deque>
+#include <list>
+#include <string>
+
+int main() {
+    std::array<std::string, 2> pair{"ok", src()};
+    sink(pair[1]); //~ report
+    std::deque<std::string> waiting;
+    waiting.push_front(src());
+    sink(waiting.front()); //~ report, gap #18
+    std::list<std::string> names;
+    names.push_back(src());
+    for (const auto &name : names) {
+        sink(name); //~ report, gap #18
+    }
+    std::list<std::string> cities;
+    cities.push_back("ok");
+    sink(cities.back());
+}
+
+=== container-sets-and-maps
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+
+int main() {
+    std::set<std::string> seen;
+    seen.insert(src());
+    sink(*seen.begin()); //~ report, gap #18
+    std::unordered_map<std::string, std::string> pages;
+    pages.emplace("home", src());
+    pages.insert({"about", "ok"});
+    for (const auto &[name, page] : pages) {
+        if (name == "home") {
+            sink(page); //~ report, gap #18
+        }
+    }
+    std::map<std::string, std::string> titles{{"home", "ok"}};
+    titles.insert_or_assign("home", src());
+    sink(titles.at("home")); //~ report, gap #18
+}
+
+=== container-stack-and-queue
+#include <queue>
+#include <stack>
+#include <string>
+
+int main() {
+    std::stack<std::string> open;
+    open.push("ok");
+    open.push(src());
+    std::string top = open.top();
+    open.pop();
+    sink(top); //~ report, gap #18
+    std::priority_queue<std::pair<int, std::string>> jobs;
+    jobs.push({2, src()});
+    sink(jobs.top().second); //~ report, gap #18
+}
+
+=== container-algorithms
+#include <algorithm>
+#include <iterator>
+#include <numeric>
+#include <string>
+#include <vector>
+
+int main() {
+    std::vector<std::string> words{"ok", src()};
+    std::vector<std::string> kept;
+    std::copy_if(words.begin(), words.end(), std::back_inserter(kept),
+                 [](const std::string &word) { return word != "ok"; });
+    sink(kept[0]); //~ report, gap #18
+    std::string all = std::accumulate(words.begin(), words.end(), std::string());
+    sink(all); //~ report
+    std::sort(words.begin(), words.end());
+    sink(words[0]); //~ report
+    auto found = std::find(words.begin(), words.end(), "ok");
+    sink(static_cast<int>(found - words.begin())); //~ clean, gap no-issue: the distance between two pointers
+    words.erase(std::remove(words.begin(), words.end(), "ok"), words.end());
+    sink(words.back()); //~ report
+    std::for_each(words.begin(), words.end(), [](std::string &word) { word += "!"; });
+    sink(words.front()); //~ report
+}
+
+=== container-replaced-as-a-whole
+#include <string>
+#include <vector>
+
+int main() {
+    std::vector<std::string> words{src()};
+    words = {"ok"};
+    sink(words[0]);
+    words.assign(1, src());
+    sink(words[0]); //~ report, gap #18
+    words.clear();
+    words.push_back("ok");
+    sink(words[0]);
+    std::string text = src();
+    text.clear();
+    text += "ok";
+    sink(text); //~ clean, gap no-issue: a container that is emptied with `clear`
+}
+
+=== container-text-operations
+#include <string>
+
+int main() {
+    std::string text = src();
+    text.insert(0, "a");
+    text.push_back('z');
+    sink(text); //~ report
+    std::string line = "name=";
+    line.insert(line.size(), src());
+    sink(line); //~ report, gap #18
+    line.replace(0, 4, "NAME");
+    sink(line); //~ report, gap #18
+    std::string clean = "ok";
+    clean.replace(0, 1, src());
+    sink(clean); //~ report, gap #18
+    const auto position = line.find('=');
+    sink(line.substr(position + 1)); //~ report, gap #18
+    text.erase();
+    sink(text); //~ clean, gap no-issue: a container that is emptied with `clear`
+}
+
+=== container-numbers-and-text
+#include <charconv>
+#include <string>
+
+int main() {
+    std::string text = std::to_string(nsrc());
+    sink(std::stoi(text)); //~ report
+    sink(std::stol(text) == 4242 ? "yes" : "no");
+    int number = 0;
+    std::from_chars(text.data(), text.data() + text.size(), number);
+    sink(number); //~ report, gap #18
+    int other = 0;
+    std::from_chars("12", "12" + 2, other);
+    sink(other);
+}
+
+=== container-pairs-and-tuples
+#include <string>
+#include <tuple>
+#include <utility>
+
+static std::pair<bool, std::string> read(bool good) {
+    if (!good)
+        return {false, "nothing"};
+    return std::make_pair(true, std::string(src()));
+}
+
+int main() {
+    auto answer = read(true);
+    sink(answer.second); //~ report
+    auto [good, text] = read(true);
+    sink(text); //~ report, gap no-issue: structured bindings
+    sink(good);
+    std::tuple<int, std::string, std::string> row{1, "ok", src()};
+    sink(std::get<2>(row)); //~ report
+    sink(std::get<1>(row)); //~ clean, gap not-planned: elements of a list or tuple are not told apart
+}
+
+=== container-span-and-view
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+static std::string join(std::span<const std::string> words) {
+    std::string out;
+    for (const auto &word : words)
+        out += word;
+    return out;
+}
+
+static std::string_view after(std::string_view text, char mark) {
+    text.remove_prefix(text.find(mark) + 1);
+    return text;
+}
+
+int main() {
+    std::vector<std::string> words{"ok", src()};
+    sink(join(words)); //~ report
+    sink(join(std::span(words).first(1))); //~ clean, gap not-planned: elements of a list or tuple are not told apart
+    std::string line = std::string("name=") + src();
+    sink(std::string(after(line, '='))); //~ report
+    sink(std::string(after("a=ok", '=')));
+}
+
+=== container-ranges
+#include <ranges>
+#include <string>
+#include <vector>
+
+int main() {
+    std::vector<std::string> words{"ok", src()};
+    auto shouted = words | std::views::filter([](const std::string &word) { return word != "ok"; }) |
+                   std::views::transform([](const std::string &word) { return word + "!"; });
+    for (const std::string &word : shouted) {
+        sink(word); //~ report
+    }
+    for (int number : std::views::iota(0, 1)) {
+        sink(number);
+    }
+}
+
+=== container-any-and-variant
+#include <any>
+#include <string>
+#include <variant>
+
+int main() {
+    std::any anything = std::string(src());
+    sink(std::any_cast<std::string>(anything)); //~ report
+    anything = 3;
+    sink(std::any_cast<int>(anything));
+    std::variant<int, std::string> either = 3;
+    either = std::string(src());
+    sink(std::get<std::string>(either)); //~ report
+    either.emplace<int>(4);
+    sink(std::get<int>(either)); //~ clean, gap #18
+}
+
+=== container-regular-expressions
+#include <regex>
+#include <string>
+
+int main() {
+    const std::regex pattern("^name=(.*)$");
+    std::string line = std::string("name=") + src();
+    std::smatch match;
+    if (std::regex_match(line, match, pattern)) {
+        sink(match[1].str()); //~ report, gap #18
+    }
+    sink(std::regex_replace(line, std::regex("name"), "NAME")); //~ report
+    sink(std::regex_replace(std::string("ok"), std::regex("name"), "NAME"));
+}
+
+=== container-files-and-streams
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+int main() {
+    const auto path = std::filesystem::temp_directory_path() / "coverage-files-and-streams.txt";
+    {
+        std::ofstream out(path);
+        out << src() << '\n';
+    }
+    sink((std::filesystem::path("/srv") / src()).string()); //~ report
+    sink((std::filesystem::path("/srv") / "ok").string());
+    std::filesystem::remove(path);
+}

@@ -3375,6 +3375,389 @@ fn a_header_included_through_a_parent_directory_is_analyzed_in_that_language() {
     assert_eq!(scan(&rules, &files, &[]).findings(), lines("run.h", &[1]));
 }
 
+/// `(file name, line)` of every rule match that is reported because its code is not analyzed.
+fn unanalyzed(out: &Scan, files: &[(&str, &str)]) -> BTreeSet<(String, u64)> {
+    let diagnostics = out.report["completeness"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    diagnostics
+        .iter()
+        .filter(|d| d["code"] == "UNSUPPORTED_LANGUAGE_CONSTRUCT" && d["rule"] == "flow")
+        .map(|d| {
+            let file = d["file"].as_str().unwrap();
+            let name = file.rsplit('/').next().unwrap();
+            let (_, text) = files.iter().find(|(f, _)| f.ends_with(name)).unwrap();
+            let start = d["start_byte"].as_u64().unwrap() as usize;
+            (
+                name.to_string(),
+                text[..start].matches('\n').count() as u64 + 1,
+            )
+        })
+        .collect()
+}
+
+/// Scans one file with the sources `src()`, `secret` and `req.body`. The lines that end in `LOST`
+/// hold a match that is not analyzed, and no other line may be reported as such.
+fn assert_unanalyzed(language: &str, file: &str, code: &str) {
+    let rules = taint_rule(
+        language,
+        &["src()", "secret", "req.body"],
+        &["clean(...)"],
+        false,
+    );
+    let lost = code
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.ends_with("LOST"));
+    let lost: Vec<u64> = lost.map(|(index, _)| index as u64 + 1).collect();
+    let files = [(file, code)];
+    let out = scan(&rules, &files, &[]);
+    assert_eq!(unanalyzed(&out, &files), lines(file, &lost), "{code}");
+}
+
+#[test]
+fn matches_in_code_that_is_not_analyzed_are_reported() {
+    let python = "\
+class A:
+    x = sink(src())  # LOST
+    y = clean(1)
+def f(x=src()):  # LOST
+    sink(x)
+@route(secret)  # LOST
+def g():
+    x = src()
+    sink(x)
+";
+    assert_unanalyzed("python", "a.py", python);
+    let go = "\
+package m
+
+func f(x []T) {
+	src().x = 1 // LOST
+	x[src():][0] = 1 // LOST
+	clean(1).x = 1
+	x[0] = src()
+	sink(x)
+}
+";
+    assert_unanalyzed("go", "a.go", go);
+    let c = "\
+char *g = src(); // LOST
+void f(int *x) {
+    x[src()] = 1; // LOST
+    x[clean(1)] = 1;
+    sink(src());
+}
+";
+    assert_unanalyzed("c", "a.c", c);
+    let cpp = "\
+struct A { char *p = src(); }; // LOST
+void f() try { sink(src()); } // LOST
+catch (...) { }
+void g(int *x) { x[src()] = 1; }
+";
+    assert_unanalyzed("cpp", "a.cpp", cpp);
+}
+
+/// A match in a function literal is analyzed with it, whether or not anything calls it. It is lost
+/// where the literal itself is, and then reported once.
+#[test]
+fn matches_in_function_literals_are_analyzed_or_reported_once() {
+    let go = "\
+package m
+
+var f = func() { sink(src()) } // reached
+
+func g(x []T) {
+	_ = func() { sink(src()) } // reached
+	T{func() { sink(src()) }}.x = 1 // LOST
+	func() {
+		for {
+			break
+			sink(src())
+		}
+		return
+		sink(src())
+	}()
+	return
+	_ = func() { sink(src()) }
+}
+";
+    let python = "\
+def f():
+    lambda: sink(src())  # reached
+class A:
+    g = lambda self: sink(src())  # reached
+";
+    let cpp = "\
+auto f = [] { sink(src()); }; // reached
+void g(int *y) {
+    [] { sink(src()); }; // reached
+    auto h = [] {
+        for (int x : y) {
+            break;
+            sink(src());
+        }
+        return;
+        sink(src());
+    };
+    for (int x : y) {
+        return;
+        sink(src());
+    }
+    return;
+    auto i = [] { sink(src()); };
+}
+";
+    for (language, file, code) in [
+        ("go", "a.go", go),
+        ("python", "a.py", python),
+        ("cpp", "a.cpp", cpp),
+    ] {
+        assert_unanalyzed(language, file, code);
+        assert_reached(language, file, code);
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let out = scan(&rules, &[(file, code)], &[REPORT]);
+        let gaps = out.gaps(&[(file, code)]);
+        let of_match = gaps.iter().filter(|(_, text)| text == "sink(src())");
+        let lost = usize::from(language == "go");
+        assert_eq!(of_match.count(), lost, "{language}: {gaps:?}");
+        assert_eq!(out.gap_count("UNSUPPORTED_LANGUAGE_CONSTRUCT"), 2 * lost);
+    }
+}
+
+/// Like that of `sizeof`, which `a_name_that_is_declared_or_assigned_to_is_not_reported` has.
+#[test]
+fn an_operand_that_is_not_evaluated_is_not_reported() {
+    let code = "\
+void f(int *x) {
+    decltype(sink(src())) y;
+    bool b = noexcept(sink(src()));
+    delete sink(src()); // LOST
+}
+auto g() -> decltype(src()) { return 1; }
+void h() noexcept(noexcept(src())) {}
+decltype(auto) i() try { return src(); } catch (...) {} // LOST
+";
+    assert_unanalyzed("cpp", "a.cpp", code);
+}
+
+/// Code after a `return` or an endless loop does not run, so nothing is lost there.
+#[test]
+fn matches_in_code_that_is_never_reached_are_not_reported() {
+    let python = "\
+def f():
+    return 1
+    sink(src())
+def g():
+    while True:
+        pass
+    x = src()
+    if x:
+        sink(x)
+def h():
+    for x in y:
+        continue
+        sink(src())
+    raise E
+    class A:
+        x = src()
+";
+    assert_unanalyzed("python", "a.py", python);
+    let go = "\
+package m
+
+func f(x int) int {
+	switch x {
+	case 1:
+		return 1
+		sink(src())
+	}
+	for {
+	}
+	sink(src())
+}
+";
+    assert_unanalyzed("go", "a.go", go);
+    let c = "\
+void f(int x) {
+    if (x) {
+        return;
+        sink(src());
+    }
+    for (;;) {
+        break;
+        sink(src());
+    }
+    goto end;
+    { sink(src()); }
+end:
+    sink(src());
+}
+";
+    assert_unanalyzed("c", "a.c", c);
+    assert_unanalyzed("cpp", "a.cpp", c);
+    // The jump goes into the block, so its end is reached. C++ leaves it out nevertheless.
+    let jump = |note: &str| {
+        format!(
+            "void f(int x) {{\n    if (x) goto in;\n    return;\n    {{\n        x = 1;\nin:\n        sink(src());{note}\n    }}\n}}\n"
+        )
+    };
+    assert_unanalyzed("c", "a.c", &jump(""));
+    assert_unanalyzed("cpp", "a.cpp", &jump(" // LOST"));
+}
+
+/// A pattern that is a plain name or field also matches where the program reads no value.
+#[test]
+fn a_name_that_is_declared_or_assigned_to_is_not_reported() {
+    let python = "\
+import secret
+from m import secret as other
+def secret(): pass
+class secret: pass
+def f(secret, a: secret = 1) -> secret:
+    global secret
+    secret = 2
+    secret, b = 1, 2
+    req.body = 1
+    req.body.z = 1
+    req.body[0], b = 1, 2
+    x[secret] = 1  # LOST
+    for req.body in y: pass
+    with o as secret: pass
+    del req.body
+    g(secret=1)
+    sink(req.body.z[0])
+";
+    assert_unanalyzed("python", "a.py", python);
+    let go = "\
+package m
+
+type secret struct{ secret int }
+
+func (r T) secret(a int, secret string) {
+	var secret int
+	secret, b := 1, 2
+	req.body = 1
+	req.body[0] = 1
+	x[secret] = 1 // LOST
+	for secret, req.body = range y {
+	}
+	goto secret
+secret:
+	g()
+}
+";
+    assert_unanalyzed("go", "a.go", go);
+    let c = "\
+extern int secret;
+struct secret { int secret; };
+int f(int secret) {
+    int secret = 1;
+    secret = 2;
+    *secret = 1;
+    secret->a = 1;
+    x.secret = 1;
+    x[secret] = 1; // LOST
+    g(sizeof(secret));
+    int y = secret && 1 ? 1 : 2;
+    goto secret;
+secret:
+    return 1;
+}
+";
+    assert_unanalyzed("c", "a.c", c);
+    assert_unanalyzed("cpp", "a.cpp", c);
+}
+
+/// Whether or not the function has code that uses it.
+#[test]
+fn a_parameter_that_is_a_source_is_not_reported() {
+    let rules = "\
+rules:
+  - id: flow
+    languages: [python]
+    mode: taint
+    message: m
+    severity: ERROR
+    pattern-sources:
+      - patterns: [{pattern: 'def $F(..., $X, ...): ...'}, {focus-metavariable: $X}]
+    pattern-sinks: [{pattern: sink(...)}]
+";
+    let code = "def f(x: str, y=1):\n    sink(x)\ndef g(x: str):\n    pass\n";
+    let files = [("a.py", code)];
+    let out = scan(rules, &files, &[]);
+    assert_eq!(out.findings(), lines("a.py", &[2]));
+    assert_eq!(unanalyzed(&out, &files), BTreeSet::new());
+}
+
+#[test]
+fn a_match_in_a_part_that_does_not_parse_is_reported() {
+    let code = "\
+void f(void) {
+    sink(src());
+}
+void g(void) {
+    READ(x, struct)
+    sink(src());
+}
+} else {
+    sink(src()); // LOST
+}
+void h(void) { sink(src()); }
+";
+    let files = [("a.c", code)];
+    let out = scan(&taint_rule("c", &["src()"], &[], false), &files, &[]);
+    assert_eq!(out.findings(), lines("a.c", &[2, 6, 11]));
+    assert_eq!(unanalyzed(&out, &files), lines("a.c", &[9]));
+}
+
+/// A header is analyzed once for each file that includes it. What one of them takes up is not lost.
+#[test]
+fn a_match_in_a_header_is_reported_when_no_file_takes_it_up() {
+    let whole = "static char *global = src();\nstatic void run(void) { sink(src()); }\n";
+    let files = [
+        ("part.h", "sink(src());\n"),
+        ("whole.h", whole),
+        (
+            "one.c",
+            "#include \"whole.h\"\nvoid f(void) {\n#include \"part.h\"\n}\n",
+        ),
+        ("two.c", "#include \"whole.h\"\nint x;\n"),
+    ];
+    for (language, out) in scan_c_family(&files, &["--jobs", "2"]) {
+        assert_eq!(
+            unanalyzed(&out, &files),
+            lines("whole.h", &[1]),
+            "{language}"
+        );
+        let findings = [("part".to_string(), 1), ("whole".to_string(), 2)];
+        assert_eq!(places(&out), BTreeSet::from(findings), "{language}");
+    }
+}
+
+/// Only taint rules need the code around a match.
+#[test]
+fn a_search_match_in_code_that_is_not_analyzed_is_found_as_before() {
+    let files = [("a.py", "class A:\n    x = sink(1)\n")];
+    let rules = "\
+rules: [{id: flow, languages: [python], message: m, severity: ERROR, pattern: sink(...)}]
+";
+    let out = scan(rules, &files, &["--strict-complete"]);
+    assert_eq!((out.code, out.findings()), (1, lines("a.py", &[2])));
+    assert_eq!(out.report["completeness"]["complete"], true);
+}
+
+#[test]
+fn an_unanalyzed_match_makes_a_strict_scan_fail() {
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let files = [("a.py", "class A:\n    x = sink(1)\n")];
+    assert_eq!(scan(&rules, &files, &[]).code, 0);
+    assert_eq!(scan(&rules, &files, &["--strict-complete"]).code, 3);
+    let clean = [("a.py", "x = sink(1)\n")];
+    assert_eq!(scan(&rules, &clean, &["--strict-complete"]).code, 0);
+}
+
 /// In `code`, a line with `reached` has a sink that a tainted value reaches, and no other has.
 fn assert_reached(language: &str, file: &str, code: &str) {
     let marked = (1..).zip(code.lines());
