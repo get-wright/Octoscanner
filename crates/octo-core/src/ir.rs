@@ -224,6 +224,23 @@ impl IlInstrKind {
             kwargs: Vec::new(),
         }))
     }
+
+    /// Visits every variable this reads, with the `Rval` that reads it.
+    pub fn for_each_read<'a>(&'a self, visit: &mut impl FnMut(&'a Rval, &'a Lval)) {
+        match self {
+            Self::Assign { src, .. } => src.for_each_var(visit),
+            Self::Call(call) => {
+                if let CallTarget::Dynamic(rv) = &call.callee {
+                    rv.for_each_var(visit);
+                }
+                let kwargs = call.kwargs.iter().map(|(_, v)| v);
+                for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
+                    rv.for_each_var(visit);
+                }
+            }
+            Self::Opaque { inputs, .. } => inputs.iter().for_each(|rv| rv.for_each_var(visit)),
+        }
+    }
 }
 
 /// Heap-boxed payload of [`IlInstrKind::Call`] to keep [`IlInstr`] compact.
@@ -310,6 +327,9 @@ pub struct FunctionCfg {
     /// `chain node -> (base node, base span)` for every field, subscript and dereference read,
     /// so a spec matching a base expression still binds after the chain collapses into one [`Lval`].
     pub chain_bases: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
+    /// The chain nodes in [`Self::chain_bases`] whose value may have changed since the base was
+    /// evaluated: a sanitizer that matches the base does not clean them.
+    pub changed_since_base: FxHashSet<AstNodeId>,
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
@@ -400,21 +420,7 @@ impl FunctionCfg {
     pub fn for_each_read<'a>(&'a self, mut visit: impl FnMut(&'a Rval, &'a Lval)) {
         for bb in &self.blocks {
             for instr in &bb.instrs {
-                match &instr.kind {
-                    IlInstrKind::Assign { src, .. } => src.for_each_var(&mut visit),
-                    IlInstrKind::Call(call) => {
-                        if let CallTarget::Dynamic(rv) = &call.callee {
-                            rv.for_each_var(&mut visit);
-                        }
-                        let kwargs = call.kwargs.iter().map(|(_, v)| v);
-                        for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
-                            rv.for_each_var(&mut visit);
-                        }
-                    }
-                    IlInstrKind::Opaque { inputs, .. } => {
-                        inputs.iter().for_each(|rv| rv.for_each_var(&mut visit));
-                    }
-                }
+                instr.kind.for_each_read(&mut visit);
             }
             match &bb.terminator {
                 Terminator::Branch { cond: rv, .. }
@@ -625,8 +631,8 @@ impl FileCfgs {
                     size_of::<(AstNodeId, (AstNodeId, ByteSpan))>().saturating_add(1),
                 ));
             bytes = bytes.saturating_add(
-                cfg.whole_args
-                    .capacity()
+                (cfg.whole_args.capacity())
+                    .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));

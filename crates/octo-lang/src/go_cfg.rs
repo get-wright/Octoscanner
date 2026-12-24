@@ -10,6 +10,7 @@
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
 
 use crate::chain::{names_in, subtree, unfollowed_index};
+use crate::go_pointers::{Pointee, Pointers};
 use crate::nesting::owner;
 use crate::python_cfg::compute_temp_liveness;
 use octo_core::{
@@ -19,7 +20,7 @@ use octo_core::{
     Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo,
     TempId, Terminator, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct LoweringCtx<'a> {
@@ -580,9 +581,12 @@ struct CfgBuilder<'a, 'r> {
     break_targets: Vec<BreakTarget>,
     labels: FxHashMap<String, BasicBlockId>,
     defers: Vec<DeferredCall>,
-    /// The variable that each pointer holds the address of, after `p := &x` in this block. All that
-    /// is done through `p` is done to `x`, until [`Self::forget_pointees`].
-    ptr_aliases: BTreeMap<SymbolId, VarBase>,
+    /// What each pointer points to in this block, until [`Self::forget_pointees`].
+    pointers: Pointers,
+    /// The expressions `&x` that reads of a pointer go back to. Kept as in
+    /// [`FunctionCfg::chain_bases`] and [`FunctionCfg::changed_since_base`].
+    addresses: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
+    changed_since_address: FxHashSet<AstNodeId>,
     /// The variables that the function literals so far use.
     captured: BTreeSet<SymbolId>,
     /// A pointer that a literal captures, and what it points to.
@@ -635,7 +639,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             break_targets: Vec::new(),
             labels: FxHashMap::default(),
             defers: Vec::new(),
-            ptr_aliases: BTreeMap::new(),
+            pointers: Pointers::default(),
+            addresses: FxHashMap::default(),
+            changed_since_address: FxHashSet::default(),
             captured: BTreeSet::new(),
             unfollowed: Default::default(),
             nested_lambdas: Vec::new(),
@@ -660,7 +666,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.current_bb = bb;
         self.terminated = false;
         self.exited_via_return = false;
-        self.ptr_aliases.clear();
+        self.pointers.clear();
     }
 
     fn label_block(&mut self, name: &str) -> BasicBlockId {
@@ -738,16 +744,50 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             Vec::new()
         };
         self.update_pointers(&shared);
+        self.note_write(&kind);
         let id = self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
-        let nowhere = self.outside_of_rules();
         for pointer in shared {
-            let var = whole_var(self.last_pointed(pointer), None, nowhere);
-            let pointer = Lval::local(pointer, None, nowhere);
-            let read = |place| Box::new(Rval::new(None, nowhere, RvalKind::Var(place)));
-            let both = RvalKind::Binary(read(var.clone()), read(pointer));
-            self.assign_silently(var, Rval::new(None, nowhere, both));
+            let pointer = VarBase::Local(pointer);
+            self.add_silently(self.last_pointed(pointer), pointer);
         }
         id
+    }
+
+    /// Follows which variables behind known pointers `kind` may write to.
+    fn note_write(&mut self, kind: &IlInstrKind) {
+        if self.pointers.known().next().is_none() {
+            return;
+        }
+        let mut written = BTreeSet::new();
+        let mut may_run_code = false;
+        match kind {
+            IlInstrKind::Assign { dst, .. } => {
+                written.insert(dst.base);
+            }
+            IlInstrKind::Call(call) if matches!(call.callee, CallTarget::Inner { .. }) => {}
+            IlInstrKind::Call(_) | IlInstrKind::Opaque { .. } => {
+                kind.for_each_read(&mut |_, place| {
+                    written.insert(place.base);
+                });
+                may_run_code = true;
+            }
+        }
+        if may_run_code {
+            let shared = self.pointers.known().filter(|&(pointer, pointee)| {
+                self.is_shared(VarBase::Local(pointer)) || self.is_shared(pointee.var)
+            });
+            written.extend(shared.map(|(_, pointee)| pointee.var));
+        }
+        self.pointers.note_write(|var| written.contains(&var));
+    }
+
+    /// Adds what is in `from` to `to`.
+    fn add_silently(&mut self, to: VarBase, from: VarBase) {
+        let nowhere = self.outside_of_rules();
+        let place = |var| whole_var(var, None, nowhere);
+        let read = |var| Box::new(Rval::new(None, nowhere, RvalKind::Var(place(var))));
+        let both = RvalKind::Binary(read(to), read(from));
+        self.assign_silently(place(to), Rval::new(None, nowhere, both));
     }
 
     /// Adds an assignment that is not in the source code.
@@ -810,7 +850,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out_words,
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
-            chain_bases: Default::default(),
+            chain_bases: self.addresses,
+            changed_since_base: self.changed_since_address,
             whole_args: Default::default(),
             written_through: self.written_through,
             unfollowed: self.unfollowed,
@@ -1135,7 +1176,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let addr_target = self.addressed_var(r_node);
             let rv = match addr_target {
                 // `pp := &p` is followed, so `p` still is.
-                Some(var) => self.address_of(var, Some(r_node), self.ast.origin_span(r_node)),
+                Some(var) => self.lower_address(r_node, var),
                 None => self.lower_expr(r_node, false),
             };
             let rv = if pair_count > 1 { self.stage(rv) } else { rv };
@@ -1167,11 +1208,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         if let VarBase::Local(symbol) = dst.base
             && dst.offsets.is_empty()
         {
-            self.ptr_aliases.remove(&symbol);
             if is_through {
                 self.written_through.insert(symbol);
-            } else if let Some(var) = points_to {
-                self.ptr_aliases.insert(symbol, var);
+            } else {
+                let pointee = points_to.zip(src.origin_ast);
+                let pointee = pointee.map(|(var, address)| Pointee {
+                    var,
+                    assignment: id,
+                    address,
+                    is_changed: false,
+                });
+                self.pointers.assign(symbol, pointee);
             }
         }
         let kind = IlInstrKind::Assign { dst, src };
@@ -1187,9 +1234,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
     /// The variable that the value of `id` is known to be the address of.
     fn pointed_var(&mut self, id: AstNodeId) -> Option<VarBase> {
-        if self.ptr_aliases.is_empty() {
-            return None;
-        }
         let pointer = if self.ast.node(id).kind == AstNodeKind::Identifier {
             let (symbol, is_global) = self.resolver.resolve_read(id)?;
             (!is_global).then_some(symbol)?
@@ -1199,40 +1243,62 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 _ => return None,
             }
         };
-        self.ptr_aliases.get(&pointer).copied()
+        let pointee = self.pointers.get(pointer)?;
+        let at = |id| (id, self.ast.node(id).span);
+        let name = self.ast.child_ids(pointee.address)[0];
+        self.addresses.insert(id, at(pointee.address));
+        self.addresses.insert(pointee.address, at(name));
+        // Last, since `p, q := &x, &y` has several addresses.
+        self.addresses.insert(name, at(pointee.assignment));
+        if pointee.is_changed {
+            self.changed_since_address.insert(id);
+        }
+        Some(pointee.var)
     }
 
-    /// `&var`, as the value of a pointer.
+    /// The value of `id`, a pointer to `var`.
     fn address_of(&self, var: VarBase, id: Option<AstNodeId>, origin: OriginSpan) -> Rval {
         // What a pointer to a pointer leads to is only up to date in the last variable.
-        let var = match var {
-            VarBase::Local(symbol) => self.last_pointed(symbol),
-            _ => var,
-        };
-        let var = Rval::new(id, origin, RvalKind::Var(whole_var(var, id, origin)));
-        Rval::new(id, origin, RvalKind::Unary(Box::new(var)))
+        let var = RvalKind::Var(whole_var(self.last_pointed(var), id, origin));
+        Rval::new(
+            id,
+            origin,
+            RvalKind::Unary(Box::new(Rval::new(id, origin, var))),
+        )
     }
 
-    /// The variable at the end of `pointer`, `*pointer`, `**pointer` and so on.
-    fn last_pointed(&self, pointer: SymbolId) -> VarBase {
-        let mut var = VarBase::Local(pointer);
-        // Pointers may point to each other in a circle.
-        for _ in 0..self.ptr_aliases.len() {
-            match var {
-                VarBase::Local(symbol) if let Some(&next) = self.ptr_aliases.get(&symbol) => {
-                    var = next;
-                }
-                _ => break,
-            }
-        }
-        var
+    /// The value of the expression `&x`, where `address` is that and `var` is `x`.
+    fn lower_address(&self, address: AstNodeId, var: VarBase) -> Rval {
+        let origin = |id| self.ast.origin_span(id);
+        let name = self.ast.child_ids(address)[0];
+        let var = whole_var(self.last_pointed(var), Some(name), origin(name));
+        let var = Rval::new(Some(name), origin(name), RvalKind::Var(var));
+        Rval::new(
+            Some(address),
+            origin(address),
+            RvalKind::Unary(Box::new(var)),
+        )
     }
 
-    /// Gives each of `pointers` its value: a copy of what it points to.
+    /// The variable at the end of `var`, `*var`, `**var` and so on.
+    fn last_pointed(&self, var: VarBase) -> VarBase {
+        self.pointers.chain(var).last().unwrap_or(var)
+    }
+
+    /// Gives each of `pointers` its value: a copy of what it points to. It still has that if nothing
+    /// was written there.
     fn update_pointers(&mut self, pointers: &[SymbolId]) {
         let nowhere = self.outside_of_rules();
         for &pointer in pointers {
-            let src = self.address_of(VarBase::Local(pointer), None, nowhere);
+            let Some(pointee) = self.pointers.get(pointer).filter(|p| p.is_changed) else {
+                continue;
+            };
+            // A source that matches `&x` still holds, but a sanitizer does not.
+            let var = self.address_of(pointee.var, None, nowhere);
+            let origin = self.ast.origin_span(pointee.address);
+            let address = Rval::new(Some(pointee.address), origin, RvalKind::Literal);
+            let both = RvalKind::Binary(Box::new(var), Box::new(address));
+            let src = Rval::new(None, nowhere, both);
             self.assign_silently(Lval::local(pointer, None, nowhere), src);
         }
     }
@@ -1240,20 +1306,28 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// Stops following which variable each pointer points to. What is written to the variable from
     /// here on does not show in the pointer, nor the other way round.
     fn forget_pointees(&mut self) {
-        let pointers: Vec<SymbolId> = self.ptr_aliases.keys().copied().collect();
+        let pointers: Vec<SymbolId> = self.pointers.known().map(|(pointer, _)| pointer).collect();
         self.update_pointers(&pointers);
-        self.ptr_aliases.clear();
+        self.pointers.clear();
     }
 
-    /// The pointers in `ptr_aliases` that other functions use as well. They do not know what it
-    /// points to.
+    /// Whether other functions use `var` as well.
+    fn is_shared(&self, var: VarBase) -> bool {
+        match var {
+            VarBase::Local(symbol) => {
+                self.captured.contains(&symbol)
+                    || owner(&self.resolver.symbols, symbol) != Some(self.callable)
+            }
+            _ => true,
+        }
+    }
+
+    /// The known pointers that other functions use as well. They do not know what it points to.
     fn shared_pointers(&self) -> Vec<SymbolId> {
-        let symbols = &self.resolver.symbols;
-        let is_shared = |&symbol: &SymbolId| {
-            self.captured.contains(&symbol) || owner(symbols, symbol) != Some(self.callable)
-        };
-        let pointers = self.ptr_aliases.keys().copied();
-        pointers.filter(is_shared).collect()
+        let pointers = self.pointers.known().map(|(pointer, _)| pointer);
+        pointers
+            .filter(|&pointer| self.is_shared(VarBase::Local(pointer)))
+            .collect()
     }
 
     /// The variables that the function literal `id` may use, judged by the names in it.
@@ -2028,11 +2102,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Var(var));
                 }
                 // Whoever gets `&p` may change where `p` points to.
-                if let Some(VarBase::Local(pointer)) = self.addressed_var(id)
-                    && self.ptr_aliases.contains_key(&pointer)
-                {
+                if let Some(VarBase::Local(pointer)) = self.addressed_var(id) {
                     self.update_pointers(&[pointer]);
-                    self.ptr_aliases.remove(&pointer);
+                    self.pointers.assign(pointer, None);
                 }
                 let inner = self.lower_expr(operand, false);
                 Rval::new(Some(id), origin, RvalKind::Unary(Box::new(inner)))
@@ -2113,11 +2185,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     .push((id, self.resolver.current_scope()));
                 let captured = self.captured_by(id);
                 // In the literal, a pointer from outside and what it points to are two names.
-                for pointer in &captured {
-                    if let Some(&var) = self.ptr_aliases.get(pointer) {
-                        for var in [VarBase::Local(*pointer), var] {
-                            self.unfollowed.insert(var, origin.range);
-                        }
+                for &pointer in &captured {
+                    if let Some(pointee) = self.pointers.get(pointer) {
+                        self.unfollowed
+                            .insert(VarBase::Local(pointer), origin.range);
+                        self.unfollowed.insert(pointee.var, origin.range);
                     }
                 }
                 self.captured.extend(captured);

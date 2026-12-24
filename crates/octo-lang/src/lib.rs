@@ -15,6 +15,7 @@ mod go_cfg;
 mod go_index;
 mod go_lower;
 mod go_pattern;
+mod go_pointers;
 mod header_lookup;
 mod index;
 mod nesting;

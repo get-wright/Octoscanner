@@ -459,6 +459,186 @@ func f() {
 	sink(x) //~ report, gap not-planned: a second name for the same data
 }
 
+=== source-is-address-held-by-pointer
+--- rule
+mode: taint
+pattern-sources: [{pattern: "&x", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x, y := T{}, T{}
+	p, q := &x, &y
+	sink(p) //~ report
+	sink(p.v) //~ report
+	sink(*p) //~ report
+	sink(q)
+	sink(x)
+	p.w = "ok"
+	sink(p) //~ report
+	p = &y
+	sink(p)
+}
+
+=== source-is-address-held-after-branch
+--- rule
+mode: taint
+pattern-sources: [{pattern: "&x", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func f(isOn bool) {
+	x := T{}
+	p := &x
+	p.w = "ok"
+	if isOn {
+		sink("ok")
+	}
+	sink(p) //~ report
+	sink(x)
+}
+
+=== source-is-address-in-literal
+--- rule
+mode: taint
+pattern-sources: [{pattern: "&x", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x := T{}
+	p := &x
+	func() {
+		sink(p) //~ report
+	}()
+	sink(x) //~ clean, gap no-issue: rule on an address and a literal that uses the pointer
+}
+
+=== source-is-assignment-of-address
+--- rule
+mode: taint
+pattern-sources: [{pattern: "$P := &$X", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x, y := T{}, T{}
+	p := &x
+	var q *T
+	q = &y
+	sink(p) //~ report
+	sink(q)
+	sink(x)
+}
+
+=== sanitizer-is-address-held-by-pointer
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sanitizers: [{pattern: "&x", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func whole() {
+	x := T{v: src()}
+	p := &x
+	sink(p)
+}
+
+func field() {
+	x := T{v: src()}
+	p := &x
+	sink(p.v)
+	sink(x.v) //~ report
+}
+
+func afterBranch(isOn bool) {
+	x := T{v: src()}
+	p := &x
+	if isOn {
+		sink("ok")
+	}
+	sink(p.v)
+}
+
+func afterCall() {
+	x := T{v: src()}
+	p := &x
+	use(p)
+	sink(p.v) //~ clean, gap no-issue: sanitizer on an address, and a call that may write there
+}
+
+=== sanitizer-is-address-written-later
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sanitizers: [{pattern: "&x", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func fill(p *T) { p.v = src() }
+
+func assigned() {
+	x := T{v: src()}
+	p := &x
+	p.v = src()
+	sink(p.v) //~ report
+}
+
+func filled(isOn bool) {
+	x := T{v: src()}
+	p := &x
+	fill(p)
+	sink(p.v) //~ report
+	if isOn {
+		sink("ok")
+	}
+	sink(p.v) //~ report
+}
+
+func filledInLiteral() {
+	x := T{v: src()}
+	p := &x
+	func() { fill(p) }()
+	sink(p.v) //~ report
+}
+
+=== sanitizer-is-assignment-of-address
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sanitizers: [{pattern: "$P := &$X", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x := T{v: src()}
+	p := &x
+	sink(p.v)
+	sink(x.v) //~ report
+}
+
 === out-parameter
 package m
 
