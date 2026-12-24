@@ -2420,6 +2420,49 @@ fn a_group_in_a_condition_is_optional() {
     }
 }
 
+/// What the first build makes of a macro is asked where it is used: later it can be something else.
+#[test]
+fn the_first_build_chooses_a_name_by_its_place() {
+    let names = "#ifdef A\n#define GET get_a\n#else\n#define GET get_b\n#endif\n";
+    let code = "char *GET(void) { return getenv(\"X\"); }\n\
+                int f(void) { return system(get_a()); }\nint g(void) { return system(get_b()); }\n";
+    let plain = "#ifdef A\n#define get_b get_a\n#endif\nchar *get_b(void) { return getenv(\"X\"); }\n\
+                 #undef get_b\nint f(void) { return system(get_a()); }\nint g(void) { return system(get_b()); }\n";
+    // The header is read twice, and has another name each time.
+    let twice = "#define ONCE\n#include \"names.h\"\n#undef ONCE\n#include \"names.h\"\n";
+    let in_header = "#undef GET\n#if defined(A) == defined(ONCE)\n#define GET get_a\n#else\n\
+                     #define GET get_b\n#endif\n#ifdef ONCE\nchar *GET(void) { return getenv(\"X\"); }\n#endif\n";
+    let twice = format!("{twice}{}", &code[code.find("int f").unwrap()..]);
+    for (source, lines) in [
+        (format!("{names}{code}"), ["a.c:7", "a.c:8"]),
+        (
+            format!("{names}{code}#undef GET\n#define GET get_b\n"),
+            ["a.c:7", "a.c:8"],
+        ),
+        (
+            format!("{names}{code}#undef GET\n#define GET get_a\n"),
+            ["a.c:7", "a.c:8"],
+        ),
+        (plain.to_string(), ["a.c:6", "a.c:7"]),
+        (twice, ["a.c:5", "a.c:6"]),
+    ] {
+        let files = [
+            ("a.c", &source[..]),
+            ("names.h", in_header),
+            ("b.c", "int b;\n"),
+        ];
+        for (options, line) in [["-DA", "-UA"], ["-UA", "-DA"]].iter().zip(lines) {
+            let [first, second] = options.each_ref().map(std::slice::from_ref);
+            let entries = [("a.c", first), ("a.c", second)];
+            let (found, _) = places_and_gaps(&report_with_entries(&files, &entries));
+            assert!(
+                found.contains(&line.to_string()),
+                "{options:?} {found:?}\n{source}"
+            );
+        }
+    }
+}
+
 /// If each build finds a header, the code of one of them runs.
 #[test]
 fn one_of_the_headers_of_a_statement_runs() {

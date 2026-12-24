@@ -160,16 +160,19 @@ pub(crate) struct PreprocOutput {
     choices: Choices,
 }
 
-/// What the `#if` and `#elif` at each place came to: known if it was always the same. A place is the
-/// [`Preprocessor::visit`] of its file and the offset in it.
-type Answers = FxHashMap<(u64, u32), CondVal>;
-
-/// What one build makes of the file.
-#[derive(Clone, Debug)]
+/// What one build makes of the file, by [`Preprocessor::place`].
+#[derive(Clone, Debug, Default)]
 struct Choices {
-    answers: Answers,
-    /// The macros at its end.
-    macros: MacroTable,
+    /// What each `#if` and `#elif` came to: known if it was always the same.
+    conditions: FxHashMap<u64, CondVal>,
+    /// What each macro in the code is there. It can be something else further down.
+    macros: FxHashMap<u64, Rc<MayBe>>,
+}
+
+fn hash_of(value: impl Hash) -> u64 {
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -471,7 +474,8 @@ pub(crate) fn preprocess_c(
     let mut pp = Preprocessor {
         config,
         visit: 0,
-        answers: Answers::default(),
+        directive: 0,
+        choices: Choices::default(),
         first_build: LazyCell::new(&ask_first_build),
         orders,
         macros: FxHashMap::default(),
@@ -535,11 +539,7 @@ pub(crate) fn preprocess_c(
     for name in &config.partly_known {
         push_unique(may_be.entry(name).or_default(), &Meaning::DefinedElsewhere);
     }
-    for (name, mut meanings) in may_be {
-        let first = config.first_build.as_ref();
-        if first.is_some_and(|first| first.defines.iter().any(|define| define.0 == *name)) {
-            meanings.sort_by_key(|meaning| matches!(meaning, Meaning::Undefined));
-        }
+    for (name, meanings) in may_be {
         let may_be = MayBe {
             meanings,
             condition: None,
@@ -573,10 +573,7 @@ pub(crate) fn preprocess_c(
         included_headers: pp.included_headers,
         include_facts: facts,
         incomplete: pp.incomplete,
-        choices: Choices {
-            answers: pp.answers,
-            macros: pp.macros,
-        },
+        choices: pp.choices,
     }
 }
 
@@ -584,7 +581,9 @@ struct Preprocessor<'c> {
     config: &'c PreprocConfig,
     /// Stands for the files that are being read and where each one is included.
     visit: u64,
-    answers: Answers,
+    /// Where the last directive in the file is. Only there a macro can change.
+    directive: u32,
+    choices: Choices,
     first_build: LazyCell<Option<Choices>, &'c dyn Fn() -> Option<Choices>>,
     orders: SearchOrders<'c>,
     macros: MacroTable,
@@ -871,6 +870,7 @@ impl<'c> Preprocessor<'c> {
                     ),
                 );
 
+                self.directive = line[0].origin.range.start;
                 if dir_name == "define" {
                     self.note_macro(args);
                 }
@@ -1398,11 +1398,12 @@ impl<'c> Preprocessor<'c> {
             let Some(may_be) = self.macros.get(name).filter(|m| m.meanings.len() > 1) else {
                 continue;
             };
+            let in_order = self.first_build_first(name, may_be);
             let choices = if combinations * may_be.meanings.len() > MAX_COPIES {
                 is_limited = true;
                 vec![may_be.without_values()]
             } else {
-                may_be.meanings.iter().cloned().map(MayBe::only).collect()
+                in_order.meanings.iter().cloned().map(MayBe::only).collect()
             };
             combinations *= choices.len();
             open.push(OpenMacro {
@@ -1477,13 +1478,6 @@ impl<'c> Preprocessor<'c> {
             let mut may_be = Vec::new();
             for meaning in branches.iter().flat_map(|branch| meanings(branch, name)) {
                 push_unique(&mut may_be, meaning);
-            }
-            // Where only one can stand, the first is taken.
-            if may_be.len() > 1
-                && let Some(first) = self.first_build.as_ref()
-            {
-                let known = meanings(&first.macros, name);
-                may_be.sort_by_key(|meaning| !known.iter().any(|k| same_meaning(k, meaning)));
             }
             use Meaning::{DefinedElsewhere, Undefined};
             if let [Undefined, DefinedElsewhere] | [DefinedElsewhere, Undefined] = may_be[..] {
@@ -1742,17 +1736,14 @@ impl<'c> Preprocessor<'c> {
             path: path.to_path_buf(),
         });
 
-        let outer = self.visit;
-        self.visit = {
-            let mut hasher = FxHasher::default();
-            (outer, dir_origin.range.start, &canon).hash(&mut hasher);
-            hasher.finish()
-        };
+        let outer = (self.visit, self.directive);
+        self.visit = hash_of((outer, &canon));
+        self.directive = 0;
         self.include_stack.push(canon);
         let header_dir = path.parent();
         self.process_source(header_id, header_dir, &content_arc, include_depth + 1);
         self.include_stack.pop();
-        self.visit = outer;
+        (self.visit, self.directive) = outer;
     }
 
     /// Forgets the text so far, but not the macros.
@@ -1860,6 +1851,9 @@ impl<'c> Preprocessor<'c> {
             if may_be.meanings.len() > 1 {
                 self.record(tok.origin, IncompleteCode::AmbiguousPreprocessorBranch);
             }
+            let may_be = self.first_build_first(&tok.text, &may_be);
+            let place = self.place(&tok.text);
+            self.choices.macros.insert(place, Rc::clone(&may_be));
             let (mut alternatives, next_i) =
                 self.expand_alternatives(&may_be.meanings, tokens, i, depth, hideset);
             if alternatives.len() == 1 {
@@ -2071,20 +2065,43 @@ impl<'c> Preprocessor<'c> {
     /// The answer of the first build to an unknown condition, if the group cuts through a call or a
     /// block: its branches cannot stand next to each other.
     fn settle(&mut self, cond: CondVal, is_cut: bool, origin: OriginSpan) -> CondVal {
-        let place = (self.visit, origin.range.start);
-        let known = self.answers.entry(place).or_insert(cond);
+        let place = self.place("#if");
+        let known = self.choices.conditions.entry(place).or_insert(cond);
         if *known != cond {
             *known = CondVal::Unknown;
         }
         if is_cut
             && cond == CondVal::Unknown
             && let Some(first) = self.first_build.as_ref()
-            && let Some(&first) = first.answers.get(&place)
+            && let Some(&first) = first.conditions.get(&place)
         {
             self.record(origin, IncompleteCode::AmbiguousPreprocessorBranch);
             return first;
         }
         cond
+    }
+
+    /// Stands for a macro or a condition in the current code, the same way for each build.
+    fn place(&self, name: &str) -> u64 {
+        hash_of((self.visit, self.directive, name))
+    }
+
+    /// The same with what the first build has at the front: where only one can stand, it is taken.
+    fn first_build_first(&self, name: &str, may_be: &Rc<MayBe>) -> Rc<MayBe> {
+        if may_be.meanings.len() < 2 {
+            return Rc::clone(may_be);
+        }
+        let Some(first) = self.first_build.as_ref() else {
+            return Rc::clone(may_be);
+        };
+        let of_first = first.macros.get(&self.place(name));
+        let of_first = of_first.map_or(&[Meaning::Undefined][..], |m| &m.meanings);
+        let mut meanings = may_be.meanings.clone();
+        meanings.sort_by_key(|m| !of_first.iter().any(|first| same_meaning(first, m)));
+        Rc::new(MayBe {
+            meanings,
+            condition: may_be.condition.clone(),
+        })
     }
 
     /// Whether the code stands in the middle of an expression, where one more operand has to follow.
