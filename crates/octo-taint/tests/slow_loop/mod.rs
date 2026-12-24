@@ -158,7 +158,6 @@ impl SlowLoop {
             &self.model,
             &BTreeMap::from([(FuncId(0), &self.cfg)]),
             &BTreeMap::from([(FileId(0), self.specs.as_slice())]),
-            &BTreeMap::from([(FileId(0), "")]),
             RuleId(0),
             &LibraryModelCatalog::empty(),
             limits,
