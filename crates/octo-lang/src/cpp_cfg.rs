@@ -1145,6 +1145,7 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
     written_through: std::collections::BTreeSet<SymbolId>,
+    unreached: Vec<ByteSpan>,
     /// See [`Nesting::copied`].
     copied: BTreeMap<SymbolId, Lval>,
     /// See [`Nesting::parted`].
@@ -1211,6 +1212,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_ns: Vec::new(),
             local_using_decls: Vec::new(),
             written_through: init.reference_params,
+            unreached: Vec::new(),
             copied: BTreeMap::new(),
             parted: BTreeMap::new(),
             lambdas: Vec::new(),
@@ -1750,6 +1752,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 // Still allow labeled statements inside dead code to become reachable via goto.
                 if self.ast.node(stmt).kind == AstNodeKind::Label {
                     self.lower_stmt(stmt);
+                } else if !crate::c_cfg::contains_label(self.ast, stmt) {
+                    self.unreached.push(self.ast.node(stmt).span);
                 }
                 continue;
             }
@@ -3149,6 +3153,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 returns_unfollowed,
                 ..Default::default()
             },
+            unreached: self.unreached,
         };
         BuiltCppCfg {
             cfg,

@@ -579,6 +579,7 @@ struct CfgBuilder<'a, 'r> {
     /// Named result variables, returned by a bare `return`.
     named_results: Vec<SymbolId>,
     written_through: std::collections::BTreeSet<SymbolId>,
+    unreached: Vec<ByteSpan>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -627,6 +628,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             nested_lambdas: Vec::new(),
             named_results: Vec::new(),
             written_through: Default::default(),
+            unreached: Vec::new(),
         }
     }
 
@@ -759,6 +761,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 ..Default::default()
             },
             origin_ast: Some(self.node),
+            unreached: self.unreached,
         }
     }
 
@@ -892,6 +895,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             if self.terminated {
                 // Allow a later `label:` statement to re-open control flow (e.g., `goto target`).
                 if self.ast.node(stmt).kind != AstNodeKind::LabeledStmt {
+                    self.unreached.push(self.ast.node(stmt).span);
                     continue;
                 }
             }
@@ -1480,6 +1484,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let mut explicit_fallthrough = false;
             for &stmt in &body_stmts {
                 if self.terminated && self.ast.node(stmt).kind != AstNodeKind::LabeledStmt {
+                    self.unreached.push(self.ast.node(stmt).span);
                     continue;
                 }
                 if self.ast.node(stmt).kind == AstNodeKind::ControlJump

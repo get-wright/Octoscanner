@@ -1,0 +1,267 @@
+Rules that look for a dangerous call or setting without following taint, in the style of public rule
+sets, on code that uses it in several forms.
+
+=== audit-certificate-check-off
+--- rule
+pattern-either:
+  - pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"
+  - pattern: $CONFIG.InsecureSkipVerify = true
+--- a.go
+package client
+
+import (
+	"crypto/tls"
+	"net/http"
+)
+
+func newClient(test bool) *http.Client {
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if test {
+		config.InsecureSkipVerify = true //~ report
+	}
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: config}}
+}
+
+func newTestClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //~ report
+		},
+	}
+}
+
+func newStrictClient() *http.Client {
+	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: false}}
+	return &http.Client{Transport: transport}
+}
+
+=== audit-query-from-pieces
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: $DB.Query($A + $B, ...)
+      - pattern: $DB.Exec($A + $B, ...)
+      - pattern: $DB.Query(fmt.Sprintf(...), ...)
+      - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+  - pattern-not: $DB.Query("..." + "...", ...)
+  - pattern-not: $DB.Exec("..." + "...", ...)
+--- a.go
+package report
+
+import (
+	"database/sql"
+	"fmt"
+)
+
+func run(db *sql.DB, tx *sql.Tx, year int, table string) error {
+	if _, err := db.Query("SELECT * FROM " + table); err != nil { //~ report
+		return err
+	}
+	if _, err := db.Query("SELECT * FROM sale " + "WHERE year = 2020"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(fmt.Sprintf("DELETE FROM %s WHERE year = %d", table, year)); err != nil { //~ report
+		return err
+	}
+	_, err := db.Exec("DELETE FROM sale WHERE year = ?", year)
+	return err
+}
+
+=== audit-server-without-timeouts
+--- rule
+patterns:
+  - pattern: "http.Server{...}"
+  - pattern-not: "http.Server{..., ReadHeaderTimeout: $T, ...}"
+  - pattern-not: "http.Server{..., ReadTimeout: $T, ...}"
+--- a.go
+package main
+
+import (
+	"net/http"
+	"time"
+)
+
+func main() {
+	handler := http.NewServeMux()
+	open := &http.Server{Addr: ":8080", Handler: handler} //~ report
+	go open.ListenAndServe()
+	safe := &http.Server{
+		Addr:              ":8081",
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go safe.ListenAndServe()
+	short := http.Server{ReadTimeout: time.Second}
+	short.ListenAndServe()
+}
+
+=== audit-error-is-dropped
+--- rule
+pattern-either:
+  - pattern: $VALUE, _ := $CALL(...)
+  - pattern: _ = $FILE.Close()
+--- a.go
+package config
+
+import (
+	"os"
+	"strconv"
+)
+
+func port() int {
+	port, _ := strconv.Atoi(os.Getenv("PORT")) //~ report
+	return port
+}
+
+func size(path string) (int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	info, err := file.Stat()
+	_ = file.Close() //~ report
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+=== audit-weak-random-token
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: rand.Intn(...)
+      - pattern: rand.Int()
+      - pattern: rand.Read(...)
+  - pattern-inside: |
+      import "math/rand"
+      ...
+--- a.go
+package token
+
+import (
+	"fmt"
+	"math/rand"
+)
+
+func Make() string {
+	return fmt.Sprintf("%x-%d", rand.Int(), rand.Intn(1000)) //~ report
+}
+
+func Shuffle(names []string) {
+	rand.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+}
+--- b.go
+package token
+
+import "crypto/rand"
+
+func MakeStrong() ([]byte, error) {
+	token := make([]byte, 16)
+	_, err := rand.Read(token)
+	return token, err
+}
+
+=== audit-defer-in-loop
+--- rule
+patterns:
+  - pattern: defer $FILE.Close()
+  - pattern-inside: |
+      for ... {
+          ...
+      }
+--- a.go
+package merge
+
+import (
+	"io"
+	"os"
+)
+
+func Merge(out io.Writer, names []string) error {
+	for _, name := range names {
+		file, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		defer file.Close() //~ report
+		if _, err := io.Copy(out, file); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func Append(out io.Writer, name string) error {
+	file, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = io.Copy(out, file)
+	return err
+}
+
+=== audit-weak-hash-by-name
+--- rule
+pattern-either:
+  - pattern: md5.New()
+  - pattern: md5.Sum(...)
+  - pattern: sha1.New()
+  - pattern: sha1.Sum(...)
+--- a.go
+package sums
+
+import (
+	"crypto/md5"
+	"crypto/sha256"
+	weak "crypto/sha1"
+	"encoding/hex"
+	"io"
+)
+
+func Of(data []byte) map[string]string {
+	md := md5.Sum(data) //~ report
+	sha := weak.Sum(data) //~ report, gap #28
+	strong := sha256.Sum256(data)
+	return map[string]string{
+		"md5":    hex.EncodeToString(md[:]),
+		"sha1":   hex.EncodeToString(sha[:]),
+		"sha256": hex.EncodeToString(strong[:]),
+	}
+}
+
+func Stream(in io.Reader) ([]byte, error) {
+	hash := md5.New() //~ report
+	if _, err := io.Copy(hash, in); err != nil {
+		return nil, err
+	}
+	return hash.Sum(nil), nil
+}
+
+=== audit-listen-on-every-address
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: net.Listen($NETWORK, $ADDRESS)
+      - pattern: http.ListenAndServe($ADDRESS, ...)
+  - metavariable-regex:
+      metavariable: $ADDRESS
+      regex: "^\"(0\\.0\\.0\\.0)?:\\d+\"$"
+--- a.go
+package main
+
+import (
+	"net"
+	"net/http"
+)
+
+func main() {
+	listener, err := net.Listen("tcp", ":7000") //~ report, gap #42
+	if err != nil {
+		return
+	}
+	defer listener.Close()
+	go http.ListenAndServe("127.0.0.1:8080", nil)
+	http.ListenAndServe("0.0.0.0:8081", nil) //~ report, gap #42
+}
