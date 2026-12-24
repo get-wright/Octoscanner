@@ -2586,20 +2586,16 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 
     fn lower_declaration(&mut self, decl_id: AstNodeId) {
-        let kids = self.ast.child_ids(decl_id).to_vec();
-        let non_op: Vec<AstNodeId> = kids
-            .into_iter()
-            .filter(|&c| self.ast.node(c).kind != AstNodeKind::Operator)
-            .collect();
-        let defined = non_op.iter().copied();
+        let parts: Vec<AstNodeId> = declaration_parts(self.ast, decl_id).collect();
+        let defined = parts.iter().copied();
         self.local_classes
             .extend(defined.filter(|&kid| self.ast.node(kid).kind == AstNodeKind::ClassDef));
-        if non_op.len() < 2 {
+        if parts.len() < 2 {
             return;
         }
-        let base_type = normalize_cpp_type(self.ast.node_text(non_op[0]));
+        let base_type = normalize_cpp_type(self.ast.node_text(parts[0]));
 
-        for &item in &non_op[1..] {
+        for &item in &parts[1..] {
             let item_node = self.ast.node(item);
             let decl_type = full_decl_type(&base_type, self.ast, item);
 
@@ -3890,10 +3886,12 @@ fn declarator_inside(ast: &NormalizedAst, id: AstNodeId) -> Option<AstNodeId> {
 fn strip_array_levels<'t>(ty: &'t str, ast: &NormalizedAst, decl_id: AstNodeId) -> &'t str {
     let mut ty = ty;
     let mut cur = Some(decl_id);
-    while let Some(id) = cur
-        && ast.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclArray)
-    {
-        ty = ty.strip_suffix('*').unwrap_or(ty);
+    while let Some(id) = cur {
+        if ast.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclArray) {
+            ty = ty.strip_suffix('*').unwrap_or(ty);
+        } else if !has_attribute(ast, id) {
+            break;
+        }
         cur = declarator_inside(ast, id);
     }
     ty

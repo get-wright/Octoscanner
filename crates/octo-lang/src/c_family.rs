@@ -2,6 +2,7 @@
 //! through a pointer replaces, and what a file declares.
 
 use crate::chain::subtree;
+use crate::cpp_cfg::extract_declarator_ident;
 use crate::cpp_index::is_number_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, IncompleteCode, Lval, LvalOffset,
@@ -132,10 +133,8 @@ pub(crate) fn declared_names(
     ast: &NormalizedAst,
     id: AstNodeId,
 ) -> impl Iterator<Item = AstNodeId> {
-    declaration_parts(ast, id).skip(1).filter_map(|declarator| {
-        let mut names = subtree(ast, declarator).into_iter();
-        names.find(|&id| ast.node(id).kind == AstNodeKind::Identifier)
-    })
+    let declarators = declaration_parts(ast, id).skip(1);
+    declarators.filter_map(|declarator| extract_declarator_ident(ast, declarator, false))
 }
 
 /// The type of the variable, field or `typedef` that is declared at `name`.

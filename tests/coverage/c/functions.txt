@@ -391,3 +391,17 @@ int main() {
     whole(1, src());
     target(1, &q);
 }
+
+=== old-style-parameter-with-a-global-as-size
+int count = 1;
+void out(b, t) char b[2][count]; char *t; {
+    int p[8] = {0};
+    *(count + p) = nsrc();
+    sink(p[1]); //~ report
+    sink(count);
+    sink(t);
+}
+int main() {
+    char b[2][1] = {{0}};
+    out(b, "x");
+}

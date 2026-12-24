@@ -1335,3 +1335,29 @@ int main() {
     char k[] = "k";
     take(k);
 }
+
+=== destructor-of-variables-with-attributes
+struct Guard {
+    char *value;
+    ~Guard() { sink(value); } //~ report
+};
+struct Quiet {
+    char *value;
+    ~Quiet() { value = 0; }
+};
+int main() {
+    [[maybe_unused]] Quiet quiet[1];
+    quiet->value = src();
+    Guard behind[1] [[maybe_unused]];
+    behind->value = src();
+}
+
+=== destructor-of-a-variable-after-an-attribute
+struct Guard {
+    char *value;
+    ~Guard() { sink(value); } //~ report
+};
+int main() {
+    [[maybe_unused]] Guard before[1];
+    before->value = src();
+}
