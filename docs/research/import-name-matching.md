@@ -149,7 +149,7 @@ A name is followed through at most 32 steps from module to module, and one name 
 - **A renamed import under a metavariable**: `from a import $X` binds the name `f` in `from a import f as z`, and a later `$X(...)` then finds `f(1)` and not `z(1)`.
 - **A metavariable for a module with dots, or for a relative one**, compared with its use: after `import a.b`, the rule `import $X` followed by `$X.f(...)` does not find `a.b.f(1)`, and after `from .m import f`, `from $M import f` followed by `$M.f(...)` does not find `f(1)`. The usual `from a.b import f` is found.
 - **Several `import *` in different branches**: the last one that has the name is taken.
-- **Go names after `import . "os"`**, where `Exit` is `os.Exit`. The references miss them as well. Telling them needs every name that the package and the file's own package declare. Of 6,628 files in the packages of a Go module cache, tests left out, 5 have such an import.
+- **Go names after `import . "os"`**, where `Exit` is `os.Exit`. A sanitizer or a `pattern-not` written `os.Exit(...)` does not take effect there either. The references miss them as well. Telling them needs every name that the package and the file's own package declare. Of 6,628 files in the packages of a Go module cache, tests left out, 5 have such an import.
 - **A Go package with a file that says `package documentation`**, which the Go tools ignore, may be given that name. **Go packages in a `vendor` folder** are not scanned, so their names are guessed from the path.
 - **A rule with `...` inside a dotted name**, `a.b. ... .g(...)`, does not see that `c` is `a.b.c`.
 - **Values that hold a function**: `h = subprocess.run; h(x)`. The references miss this as well.
