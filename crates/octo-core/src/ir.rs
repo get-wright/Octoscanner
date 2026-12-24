@@ -194,9 +194,9 @@ pub enum CallTarget {
     },
 }
 
-/// The plain name of a C library function. C++ may write `std::` or `::` before it.
-pub fn c_function_name(callee: &str) -> &str {
-    let name = callee.trim_start_matches("::");
+/// `name` without the `::` and `std::` that C++ may write before it.
+pub fn without_std_prefix(name: &str) -> &str {
+    let name = name.trim_start_matches("::");
     name.strip_prefix("std::").unwrap_or(name)
 }
 

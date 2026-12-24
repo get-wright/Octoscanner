@@ -595,7 +595,9 @@ int main() {
 === project-function-with-a-c-name
 #include <string>
 void write(const std::string &to, const std::string &text) { sink(text); } //~ report, gap #32
+void read(const std::string &from, const std::string &text) { sink(text); }
 int main() {
     std::string text = src();
     write("log", text);
+    read("log", "ok");
 }

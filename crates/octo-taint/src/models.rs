@@ -3,7 +3,7 @@
 //! Unknown calls default to conservative argument/receiver-to-return propagation
 //! unless overridden by a rule **Sanitizer** or an entry in [`LibraryModelCatalog`].
 
-use octo_core::{CallInstr, CallTarget, Lval, Rval, RvalKind, c_function_name};
+use octo_core::{CallInstr, CallTarget, Lval, Rval, RvalKind, without_std_prefix};
 use std::collections::BTreeMap;
 
 /// Which argument buffer(s) a C/POSIX input call populates when matched as a taint source.
@@ -200,27 +200,26 @@ impl LibraryModelCatalog {
         catalog
     }
 
-    /// Registers or overrides a library call model by full name or method suffix.
+    /// Registers or overrides the model of a method, by full name or method suffix.
     pub fn register(&mut self, name: impl Into<String>, model: LibraryCallModel) {
         self.methods.insert(name.into(), model);
     }
 
-    /// The model of the function that `call` names, unless a function of the project has that name
-    /// and is meant. The call graph says so.
-    pub fn function_model(&self, call: &CallInstr) -> Option<LibraryCallModel> {
-        match &call.callee {
-            CallTarget::Direct { name, .. } if call.receiver.is_none() => {
-                self.functions.get(c_function_name(name)).copied()
-            }
-            _ => None,
-        }
-    }
-
-    /// Looks up a method by its full name first, then by its trailing `.method` segment.
-    pub fn method_model(&self, callee_name: &str) -> Option<LibraryCallModel> {
-        let method = callee_name.rsplit('.').next()?;
-        let full = self.methods.get(callee_name);
-        full.or_else(|| self.methods.get(method)).copied()
+    /// The model of what `call` names: a function by its plain name, or a method by its full name or
+    /// its trailing `.method` segment.
+    pub fn model_for(&self, call: &CallInstr) -> Option<LibraryCallModel> {
+        let CallTarget::Direct { name, .. } = &call.callee else {
+            return None;
+        };
+        let function = match call.receiver {
+            Some(_) => None,
+            None => self.functions.get(without_std_prefix(name)),
+        };
+        let method = name.rsplit('.').next()?;
+        function
+            .or_else(|| self.methods.get(name))
+            .or_else(|| self.methods.get(method))
+            .copied()
     }
 }
 

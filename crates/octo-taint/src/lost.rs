@@ -956,8 +956,9 @@ impl Function<'_> {
                             Some(_) if !may_be_external => None,
                             _ => Some(IncompleteCode::UnsupportedLanguageConstruct),
                         };
-                        // An unresolved call to a modeled function may mean one of the project.
-                        let is_function = self.library_models.function_model(call).is_some();
+                        // It may mean a function of the project that is not followed, whatever a
+                        // model says about the library function of that name.
+                        let is_unfit = may_be_external && targets.is_empty();
                         // A method of a string literal (`", ".join(x)`) is a builtin.
                         let on_literal = matches!(&call.callee,
                             CallTarget::Direct { name, .. } if !name.contains('.'))
@@ -967,7 +968,7 @@ impl Function<'_> {
                             );
                         if let Some(code) = unresolved
                             && !on_literal
-                            && (model.is_none() || is_function)
+                            && (model.is_none() || is_unfit)
                             && !is_covered()
                         {
                             self.gap(instr.origin.file, instr.origin.range, code, inputs);

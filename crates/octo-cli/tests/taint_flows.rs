@@ -2022,21 +2022,13 @@ void elsewhere(void) {{ sink(1); }}
     found
 }
 
-/// `code` in every way in which `language` can name the C library functions in it.
+/// `code` in every way in which `language` can name a C library function, which is marked by `@`.
 fn spellings(language: &str, code: &str) -> Vec<String> {
-    let functions = [
-        "strcpy", "stpcpy", "strncpy", "stpncpy", "strcat", "strncat", "sprintf", "snprintf",
-        "memcpy", "memmove", "strlen", "fgets", "recv", "scanf",
-    ];
     let prefixes: &[&str] = match language {
-        "cpp" => &["", "std::", "::", "::std::"],
+        "cpp" if code.contains('@') => &["", "std::", "::", "::std::"],
         _ => &[""],
     };
-    let spelled = prefixes.iter().map(|prefix| {
-        functions.iter().fold(code.to_string(), |code, function| {
-            code.replace(&format!("{function}("), &format!("{prefix}{function}("))
-        })
-    });
+    let spelled = prefixes.iter().map(|prefix| code.replace('@', prefix));
     spelled.collect()
 }
 
@@ -2045,30 +2037,30 @@ fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
     for language in ["c", "cpp"] {
         for write in [
             // Past the start, whatever the function.
-            "strcpy(s + 3, t);",
-            "stpcpy(s + strlen(s), t);",
-            "sprintf(s + 3, \"%s\", t);",
-            "snprintf(s + 3, n, \"%s\", t);",
-            "strcpy((char *)(s + n), \"x\");",
-            "strcpy(&s[3], t);",
-            "memcpy(s + 3, t, 4);",
-            "memmove(s + 3, t, n);",
+            "@strcpy(s + 3, t);",
+            "@stpcpy(s + strlen(s), t);",
+            "@sprintf(s + 3, \"%s\", t);",
+            "@snprintf(s + 3, n, \"%s\", t);",
+            "@strcpy((char *)(s + n), \"x\");",
+            "@strcpy(&s[3], t);",
+            "@memcpy(s + 3, t, 4);",
+            "@memmove(s + 3, t, n);",
             // From the start, without replacing what comes after.
-            "memcpy(s, t, 4);",
-            "memmove(s, t, n);",
-            "strncpy(s, t, n);",
-            "stpncpy(s, t, n);",
-            "strcat(s, t);",
-            "strncat(s, t, n);",
+            "@memcpy(s, t, 4);",
+            "@memmove(s, t, n);",
+            "@strncpy(s, t, n);",
+            "@stpncpy(s, t, n);",
+            "@strcat(s, t);",
+            "@strncat(s, t, n);",
             // One of the strings a pointer to pointers leads to.
-            "strcpy(*(char **)s, t);",
-            "strcpy(*(char **)s, \"x\");",
-            "strcpy(**(char ***)s, t);",
+            "@strcpy(*(char **)s, t);",
+            "@strcpy(*(char **)s, \"x\");",
+            "@strcpy(**(char ***)s, t);",
             // Behind a cast there may be a larger object than the string that is written.
-            "strcpy((char *)s, t);",
-            "sprintf((char *)&s, \"x\");",
+            "@strcpy((char *)s, t);",
+            "@sprintf((char *)&s, \"x\");",
             // Only one of the two is written.
-            "strcpy(n ? s : t, t);",
+            "@strcpy(n ? s : t, t);",
         ] {
             for write in spellings(language, write) {
                 let kept = still_tainted_after(language, &write);
@@ -2082,12 +2074,12 @@ fn a_write_to_part_of_a_buffer_keeps_the_taint_of_the_rest() {
 fn a_write_of_the_whole_buffer_removes_its_taint() {
     for language in ["c", "cpp"] {
         for write in [
-            "strcpy(s, t);",
-            "strcpy(s, \"x\");",
-            "stpcpy(s, t);",
-            "sprintf(s, \"%d\", 1);",
-            "snprintf(s, n, \"%s\", t);",
-            "strcpy(s, t); strcpy(s + 1, t);",
+            "@strcpy(s, t);",
+            "@strcpy(s, \"x\");",
+            "@stpcpy(s, t);",
+            "@sprintf(s, \"%d\", 1);",
+            "@snprintf(s, n, \"%s\", t);",
+            "@strcpy(s, t); @strcpy(s + 1, t);",
             "s = t;",
             "s = clean(s);",
         ] {
@@ -2259,18 +2251,18 @@ fn a_compound_assignment_keeps_the_taint_of_its_target() {
 #[test]
 fn a_source_read_into_part_of_a_buffer_keeps_the_taint_of_the_rest() {
     for (language, file) in [("c", "a.c"), ("cpp", "a.cpp")] {
-        let readers = spellings(language, "fgets(...) recv(...) scanf(...)");
+        let readers = spellings(language, "@fgets(...) @recv(...) @scanf(...)");
         let mut patterns: Vec<&str> = readers.iter().flat_map(|r| r.split(' ')).collect();
         patterns.push("src()");
         let rules = taint_rule(language, &patterns, &[], false);
         for (read, sources) in [
-            ("fgets(s + 3, 9, stdin);", 2),
-            ("recv(0, s + 3, 9, 0);", 2),
-            ("recv(0, s, 9, 0);", 2),
-            ("scanf(\"%s\", s + 3);", 2),
-            ("fgets(s, 9, stdin);", 1),
+            ("@fgets(s + 3, 9, stdin);", 2),
+            ("@recv(0, s + 3, 9, 0);", 2),
+            ("@recv(0, s, 9, 0);", 2),
+            ("@scanf(\"%s\", s + 3);", 2),
+            ("@fgets(s, 9, stdin);", 1),
             // `%c` writes one character, and the format is not looked at.
-            ("scanf(\"%c\", s);", 2),
+            ("@scanf(\"%c\", s);", 2),
         ] {
             for read in spellings(language, read) {
                 let code = format!(
@@ -2978,28 +2970,75 @@ fn a_call_that_may_mean_something_else_keeps_its_taint_and_follows_the_body() {
     );
 }
 
+/// The functions that have a library model are known: a call to one is no unresolved call.
+#[test]
+fn calls_to_modeled_c_functions_are_not_unresolved_gaps() {
+    for call in [
+        "@strcpy(b, x)",
+        "@stpcpy(b, x)",
+        "@sprintf(b, x)",
+        "@snprintf(b, 9, x)",
+        "@vsprintf(b, x, l)",
+        "@vsnprintf(b, 9, x, l)",
+        "@strncpy(b, x, 9)",
+        "@stpncpy(b, x, 9)",
+        "@memcpy(b, x, 9)",
+        "@memmove(b, x, 9)",
+        "@strcat(b, x)",
+        "@strncat(b, x, 9)",
+        "@fgets(b, 9, x)",
+        "@recv(x, b, 9, 0)",
+        "@scanf(x, b)",
+        "@fscanf(x, \"%s\", b)",
+    ] {
+        for language in ["c", "cpp"] {
+            for call in spellings(language, call) {
+                let file = if language == "c" { "a.c" } else { "a.cpp" };
+                let code = format!(
+                    "void f(char *b) {{ char *x = src(); {call}; }}\nvoid g() {{ sink(1); }}\n"
+                );
+                let files = [(file, code.as_str())];
+                let rules = taint_rule(language, &["src()"], &[], false);
+                let gaps = scan(&rules, &files, &[REPORT]).gaps(&files);
+                assert_eq!(gaps, BTreeSet::new(), "{language}: {call}");
+            }
+        }
+    }
+}
+
+/// Behind a function pointer the name does not say what a library function does.
+#[test]
+fn a_library_function_called_through_a_pointer_is_reported() {
+    let code = "\
+void f(void) { char b[9]; char *(*copy)(char *, const char *) = strcpy; copy(b, src()); }
+void g(void) { sink(1); }
+";
+    let files = [("a.c", code)];
+    let out = scan(&taint_rule("c", &["src()"], &[], false), &files, &[REPORT]);
+    assert_eq!(out.gaps(&files), gap_sites("a.c", &["copy(b, src())"]));
+}
+
 /// A project may have functions with the names of library functions. A call that may mean one of
 /// them and cannot be followed is reported, like a call to a function with any other name.
 #[test]
 fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
     // The argument needs a conversion, which is not modeled.
     let own = |name: &str| format!("void {name}(const std::string &to, const std::string &s) {{}}");
+    let class = "struct string { string(const Text &a, const Text &b) {} };".to_string();
     for (name, declared) in [
         ("fetch", own("fetch")),
         ("read", own("read")),
         ("strcpy", own("strcpy")),
         ("strcpy", format!("static {}", own("strcpy"))),
         ("app::read", format!("namespace app {{ {} }}", own("read"))),
+        ("string", class),
     ] {
         let call = format!("{name}(b, src())");
         let code =
             format!("{declared}\nvoid f() {{ char b[9]; {call}; }}\nvoid g() {{ sink(1); }}\n");
         let files = [("a.cpp", code.as_str())];
-        let out = scan(
-            &taint_rule("cpp", &["src()"], &[], false),
-            &files,
-            &[REPORT],
-        );
+        let out = scan(&rules, &files, &[REPORT]);
         assert_eq!(out.gaps(&files), gap_sites("a.cpp", &[&call]), "{declared}");
     }
     // Here the library function is meant: the others are out of reach.
@@ -3012,12 +3051,10 @@ fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
         own("read"),
     );
     let files = [("a.cpp", main), ("b.cpp", elsewhere.as_str())];
-    let out = scan(
-        &taint_rule("cpp", &["src()"], &[], false),
-        &files,
-        &[REPORT],
+    assert_eq!(
+        scan(&rules, &files, &[REPORT]).gaps(&files),
+        BTreeSet::new()
     );
-    assert_eq!(out.gaps(&files), BTreeSet::new());
 }
 
 /// A library function may be meant as well as the one in a header that was not found, so both are
@@ -3028,18 +3065,19 @@ fn a_header_function_with_the_name_of_a_library_function_is_followed() {
     let main = "#include \"lib/pick.h\"
 void f(void) { char b[9]; strcpy(b, src()); sink(b); }
 ";
-    let files = [("a/lib/pick.h", header), ("src/main.c", main)];
-    for (language, out) in scan_c_family(&files, &[]) {
-        let expected = [("main".to_string(), 2), ("pick".to_string(), 1)];
-        assert_eq!(places(&out), BTreeSet::from(expected), "{language}");
-    }
-    let unrelated = [("a/lib/other.h", header), ("src/main.c", main)];
-    for (language, out) in scan_c_family(&unrelated, &[]) {
-        assert_eq!(
-            places(&out),
-            BTreeSet::from([("main".to_string(), 2)]),
-            "{language}"
-        );
+    for (path, expected) in [
+        ("a/lib/pick.h", &[("main", 2), ("pick", 1)][..]),
+        ("a/lib/other.h", &[("main", 2)]),
+    ] {
+        let expected = expected
+            .iter()
+            .map(|&(stem, line)| (stem.to_string(), line));
+        let expected: BTreeSet<(String, u64)> = expected.collect();
+        for (language, out) in scan_c_family(&[(path, header), ("src/main.c", main)], &[REPORT]) {
+            assert_eq!(places(&out), expected, "{language}: {path}");
+            let gaps = out.gap_count("UNSUPPORTED_LANGUAGE_CONSTRUCT");
+            assert_eq!(gaps, 0, "{language}: {path}");
+        }
     }
 }
 

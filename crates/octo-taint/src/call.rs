@@ -3,8 +3,8 @@
 
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
-    CallInstr, CallResolution, CallSiteMeta, CallTarget, CapturedVar, FunctionCfg, IlNodeId, Lval,
-    ParamRef, Rval, RvalKind, SymbolId, VarBase,
+    CallInstr, CallResolution, CallSiteMeta, CapturedVar, FunctionCfg, IlNodeId, Lval, ParamRef,
+    Rval, RvalKind, SymbolId, VarBase,
 };
 use std::collections::BTreeMap;
 
@@ -131,13 +131,10 @@ pub(crate) fn library_model(
     instr: IlNodeId,
     call: &CallInstr,
 ) -> Option<LibraryCallModel> {
-    match &call.callee {
-        // A variable that has the name of a library function is not that function.
-        CallTarget::Direct { name, .. } if !cfg.nesting.called.contains_key(&instr) => {
-            let function = models.function_model(call);
-            function.or_else(|| models.method_model(name))
-        }
-        _ => None,
+    // A variable that has the name of a library function is not that function.
+    match cfg.nesting.called.contains_key(&instr) {
+        true => None,
+        false => models.model_for(call),
     }
 }
 

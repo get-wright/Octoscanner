@@ -23,7 +23,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan,
-    ProgramModel, c_function_name,
+    ProgramModel, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -919,6 +919,7 @@ pub fn build_cpp_program_model_from_summaries(
                     let Some(mut guess) = lookup.guess(&text, names, max_poly, candidates) else {
                         return own;
                     };
+                    // The library function of that name may be meant as well.
                     guess.certain &= !may_differ && !is_known_library_call(call);
                     Found {
                         in_reach: true,
@@ -951,7 +952,7 @@ pub fn build_cpp_program_model_from_summaries(
                             mut targets,
                             tied,
                             certain,
-                            ..
+                            in_reach,
                         } = find_targets(
                             cands,
                             &[&member],
@@ -959,7 +960,7 @@ pub fn build_cpp_program_model_from_summaries(
                             &call.arg_types,
                             &mut incomplete_set,
                         );
-                        if !targets.is_empty() {
+                        if in_reach {
                             if targets.len() > max_poly {
                                 targets.truncate(max_poly);
                                 incomplete_set.insert(IncompleteSiteKey::new(
@@ -1295,7 +1296,7 @@ pub fn build_cpp_program_model_from_summaries(
                         &call.arg_types,
                         &mut incomplete_set,
                     );
-                    if !targets.is_empty() {
+                    if in_reach {
                         if targets.len() > max_poly {
                             targets.truncate(max_poly);
                             incomplete_set.insert(IncompleteSiteKey::new(
@@ -1319,16 +1320,6 @@ pub fn build_cpp_program_model_from_summaries(
                             CallSiteMeta {
                                 caller: caller_fid,
                                 resolution,
-                                receiver_binds_self: false,
-                            },
-                        );
-                    } else if in_reach {
-                        // The call may mean one of them, whatever a library calls by that name.
-                        call_graph.insert_site(
-                            site_key,
-                            CallSiteMeta {
-                                caller: caller_fid,
-                                resolution: unknown_callee_resolution(false),
                                 receiver_binds_self: false,
                             },
                         );
@@ -1374,7 +1365,7 @@ pub fn build_cpp_program_model_from_summaries(
 /// The functions a call may mean.
 struct Found {
     targets: Vec<FuncId>,
-    /// There are functions of that name to call, even if none of them fits.
+    /// There are functions that the call may mean, even if none of them fits.
     in_reach: bool,
     tied: bool,
     /// Set when they come from headers that were guessed: whether the call surely means one.
@@ -1389,8 +1380,13 @@ fn both_certain(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     }
 }
 
+/// The resolution of a call that may mean functions of the project, of which `targets` fit.
 fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certain: Option<bool>) -> CallResolution {
     match certain {
+        _ if targets.is_empty() => CallResolution::Guessed {
+            targets,
+            certain: false,
+        },
         Some(certain) => CallResolution::Guessed { targets, certain },
         None if is_virtual || targets.len() > 1 => CallResolution::PolymorphicMayTaint(targets),
         None => CallResolution::Resolved(targets),
@@ -1400,7 +1396,7 @@ fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certain: Option<bool>) 
 /// Whether a call by this name is a conversion to a built-in or standard type, or an operator
 /// spelled like a call. None of these names can be a function of the project.
 fn is_cpp_conversion(name: &str) -> bool {
-    let name = c_function_name(name);
+    let name = without_std_prefix(name);
     is_builtin_type_word(name)
         || matches!(
             name,
@@ -1467,7 +1463,7 @@ fn is_known_library_call(call: &CppCallHint) -> bool {
     }
     is_known_c_stdlib_fn(name)
         || matches!(
-            c_function_name(name),
+            without_std_prefix(name),
             "move"
                 | "forward"
                 | "to_string"
