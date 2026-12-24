@@ -1462,6 +1462,9 @@ fn a_cpp_call_reaches_an_overload_that_is_passed_on() {
         format!(
             "{lib}namespace app {{ using lib::send; }}\nnamespace api = app;\nnamespace n {{\nnamespace app {{ void send(char *p) {{}} }}\nvoid f() {{ api::send(src()); }}\n}}\n"
         ),
+        // A nearer name for `app` that is written like it.
+        "namespace app { void send(char *p) { sink(p); } }\nnamespace n {\nnamespace app = ::app;\nvoid f() { app::send(src()); }\n}\n".to_string(),
+        "struct W { static void send(char *p) { sink(p); } };\nnamespace n {\nusing ::W;\nvoid f() { W::send(src()); }\n}\n".to_string(),
         // A `using` also brings a class to the global scope.
         "namespace x { struct W { static void send(char *p) { sink(p); } }; }\nusing x::W;\nvoid f() { ::W::send(src()); }\n".to_string(),
         "namespace x { struct W { static void send(char *p) { sink(p); } }; }\nusing namespace x;\nvoid f() { ::W::send(src()); }\n".to_string(),
