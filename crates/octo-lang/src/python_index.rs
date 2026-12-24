@@ -900,11 +900,17 @@ impl<'a> CalleeNames<'a> {
         let functions = cfgs.cfgs.iter().filter_map(|cfg| cfg.origin_ast);
         let params = functions.filter_map(|function| function_params(ast, function));
         for (param, value) in params.flat_map(|params| param_defaults(ast, params)) {
-            if let Some(symbol) = names.symbols.symbol_for_node(param)
-                && let Some(value_name) = dotted_expr_name(ast, value)
-                && names.start(value).0 == NameStart::Outer
-            {
-                names.defaults.insert(symbol, value_name);
+            let (Some(symbol), Some(value_name)) = (
+                names.symbols.symbol_for_node(param),
+                dotted_expr_name(ast, value),
+            ) else {
+                continue;
+            };
+            // In `def g(call=call)`, that of the parameter of the function around it.
+            let value = names.name(&value_name, Some(value), &FxHashSet::default());
+            let is_outer = value.start == NameStart::Outer;
+            if let Some(default) = is_outer.then_some(value.text).or(value.default) {
+                names.defaults.insert(symbol, default);
             }
         }
         names

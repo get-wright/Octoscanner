@@ -888,3 +888,15 @@ def run(x, call=show):
     inner()
 def main():
     run(src())
+
+=== default-value-that-is-a-parameter-with-a-default
+def show(x):
+    sink(x) #~ report
+def run(call=show):
+    def inner(x, call=call):
+        def innermost(x, other=call):
+            other(x)
+        innermost(x)
+    inner(src())
+def main():
+    run()
