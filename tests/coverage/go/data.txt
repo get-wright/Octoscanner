@@ -1107,6 +1107,65 @@ func f() {
 }
 
 
+=== sanitizer-is-address-in-loop
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sanitizers:
+  - pattern: "&x"
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+type T struct{ v string }
+
+func fresh(names []string) {
+	x := T{v: src()}
+	var p *T
+	for range names {
+		p = &x
+		sink(p.v)
+		x.v = src()
+	}
+}
+
+func kept(names []string) {
+	x := T{v: src()}
+	p := &x
+	for range names {
+		sink(p.v) //~ report
+		x.v = src()
+	}
+}
+
+func otherName(names []string) {
+	x := T{v: src()}
+	p := &x
+	for range names {
+		{
+			p := &x
+			sink(p.v)
+		}
+		x.v = src()
+		_ = p
+	}
+}
+
+func keptInInner(names []string) {
+	x := T{v: src()}
+	for range names {
+		p := &x
+		for range names {
+			sink(p.v) //~ report
+			x.v = src()
+		}
+	}
+}
+
+
 === source-is-address-in-one-branch
 --- rule
 mode: taint

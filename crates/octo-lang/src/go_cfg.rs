@@ -618,6 +618,8 @@ struct CfgBuilder<'a, 'r> {
     /// [`FunctionCfg::chain_bases`] and [`FunctionCfg::changed_since_base`].
     addresses: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
     changed_since_address: FxHashSet<AstNodeId>,
+    /// The reads of known pointers so far, with what each pointed to.
+    pointer_reads: Vec<(AstNodeId, Pointee)>,
     /// The start of the last `goto` to each label.
     last_gotos: FxHashMap<&'a str, u32>,
     /// The names whose address some code in the function takes.
@@ -686,6 +688,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             pointers_at: FxHashMap::default(),
             addresses: FxHashMap::default(),
             changed_since_address: FxHashSet::default(),
+            pointer_reads: Vec::new(),
             last_gotos: last_gotos(ast, header.node),
             addressed: addressed_names(ast, header.node),
             last_writes: FxHashMap::default(),
@@ -816,15 +819,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
-    /// Follows that the reads of pointers in the loop of `nodes`, which started with the
-    /// instruction `first`, also see what a later part of the loop writes.
-    fn leave_loop(&mut self, first: IlNodeId, nodes: &[AstNodeId]) {
-        for &id in nodes {
-            if self.addresses.contains_key(&id)
-                && let Some(pointer) = self.known_pointer(id)
-                && let Some(pointee) = self.pointers.get(pointer)
-                && self.is_changed_since(first, pointee.var)
-            {
+    /// Follows that a read of a pointer in a loop also sees what a later part of the loop writes,
+    /// unless each turn takes the address again. The loop started with the instruction `first` and
+    /// the pointer read number `read`.
+    fn leave_loop(&mut self, first: IlNodeId, read: usize) {
+        for &(id, pointee) in &self.pointer_reads[read..] {
+            if pointee.evaluated < first && self.is_changed_since(first, pointee.var) {
                 self.changed_since_address.insert(id);
             }
         }
@@ -1709,6 +1709,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             route.extend(assignment);
         }
         self.lead_back(&route);
+        self.pointer_reads.push((id, pointee));
         if self.is_changed_since(pointee.evaluated, pointee.var) {
             self.changed_since_address.insert(id);
         }
@@ -2360,6 +2361,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.switch_to_loop(header_bb, &nodes);
         self.resolver.hidden.clear();
         let first = IlNodeId(self.next_instr);
+        let first_read = self.pointer_reads.len();
 
         if let Some(cn) = cond_node {
             let cond_rv = self.lower_expr(cn, false);
@@ -2415,7 +2417,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         self.break_targets.pop();
-        self.leave_loop(first, &nodes);
+        self.leave_loop(first, first_read);
         self.resolver.pop_scope();
 
         let has_exit_pred = self.edges.iter().any(|&(_, to, _)| to == exit_bb);
