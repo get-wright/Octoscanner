@@ -223,6 +223,11 @@ impl IncompleteCollector {
         self.sites.extend(keys);
     }
 
+    /// Keeps only the sites `keep` accepts.
+    pub fn retain(&mut self, keep: impl FnMut(&IncompleteSiteKey) -> bool) {
+        self.sites.retain(keep);
+    }
+
     /// Merges another worker's collector into `self`.
     pub fn merge(&mut self, other: IncompleteCollector) {
         self.sites.extend(other.sites);

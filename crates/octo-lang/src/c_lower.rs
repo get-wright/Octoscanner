@@ -11,8 +11,8 @@ use crate::c_preproc::{PreprocConfig, preprocess_c};
 use crate::parser_pool::with_parser;
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind,
-    ExpansionTable, FileId, HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId,
-    LiteralKind, LoopKind, NormalizedAst, PatternHole, SpanMap,
+    ExpansionTable, FileId, HoleKind, ImportedNames, IncompleteCode, IncompleteSiteKey, JumpKind,
+    LanguageId, LiteralKind, LoopKind, NormalizedAst, PatternHole, SpanMap,
 };
 use rustc_hash::FxHashMap;
 use std::ops::ControlFlow;
@@ -140,6 +140,7 @@ fn parse_and_lower_c_buffer(
                 incomplete,
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
+                imports: None,
                 cancelled,
                 timed_out,
             }
@@ -186,6 +187,7 @@ pub(crate) fn lower_c_pattern_tree(
         root: root_id,
         span_map: None,
         expansions: None,
+        names: ImportedNames::default(),
     }
 }
 
@@ -666,10 +668,12 @@ fn lower_c_tree(
             root: root_id,
             span_map,
             expansions,
+            names: ImportedNames::default(),
         },
         incomplete,
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
+        imports: None,
         cancelled,
         timed_out,
     }

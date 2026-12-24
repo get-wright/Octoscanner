@@ -1,16 +1,17 @@
 use crate::compiled_plan::{
     AST_KIND_COUNT, CallBucketId, CallBucketPlan, CallTrieNode, CompiledFormulaPlan,
     CompiledPattern, CompiledPlan, CompiledRulePlan, DispatchSpec, PatternId, PatternRef,
-    TokenBitSet, ast_kind_index,
+    TokenBitSet, ast_kind_bit, ast_kind_index,
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::names::{Binding, bindings_equal, imported_matches, same_import};
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
-    is_loop_else, is_placeholder, is_template_name, keywords_allow, literal_nodes_match,
-    match_span, metavariable_target, statement_alternatives, string_content_matches, template_base,
-    wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
+    is_template_name, keywords_allow, literal_nodes_match, match_span, metavariable_target,
+    statement_alternatives, string_content_matches, template_base, wildcard_container_matches,
+    written_around_children,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 /// Compact binding vector indexed by dense formula-local or pattern-canonical numeric slot IDs.
-type SlotEnv = Box<[Option<AstNodeId>]>;
+type SlotEnv = Box<[Option<Binding>]>;
 
 #[derive(Clone, Debug)]
 struct CachedPatternHit {
@@ -42,7 +43,7 @@ struct MatchHit {
 
 /// Reusable mutable capture-slot array with rollback log for allocation-free backtracking.
 struct SlotScratch {
-    slots: Vec<Option<AstNodeId>>,
+    slots: Vec<Option<Binding>>,
     rollback: Vec<u16>,
 }
 
@@ -171,6 +172,16 @@ impl FileIndex {
         let mut blocks = Vec::new();
         let mut cancelled = false;
         let mut timed_out = false;
+        let mut buckets: Vec<CallBucketId> = Vec::new();
+
+        if !ast.names.is_empty() {
+            // An imported name also stands for the parts of its full name.
+            present_kinds |= ast_kind_bit(AstNodeKind::Attribute);
+            present_kinds |= ast_kind_bit(AstNodeKind::Container);
+            for token in ast.names.parts().filter_map(|part| plan.token_id(part)) {
+                present_tokens.set(token);
+            }
+        }
 
         let track_tokens = !plan.token_map.is_empty();
         let needs_calls = plan.needs_any_call_index;
@@ -224,76 +235,32 @@ impl FileIndex {
             if needs_calls && is_call_node(kind) {
                 let kids = ast.child_ids(id);
                 let args = kids.get(1..).unwrap_or(&[]);
-                if let Some(any_b) = plan.any_call_bucket {
-                    let b = any_b.0 as usize;
-                    call_buckets[b].record_call(ast, plan, &plan.call_buckets[b], id, args);
-                }
+                buckets.clear();
+                buckets.extend(plan.any_call_bucket);
                 if let Some(&callee_id) = kids.first() {
-                    let cnode = ast.node(callee_id);
-                    match cnode.kind {
-                        AstNodeKind::Identifier => {
-                            if !plan.ident_callees.is_empty()
-                                && let Some(tok) = plan.token_id(callee_name(ast, cnode.span))
-                                && let Some(&bid) = plan.ident_callees.get(&tok)
-                            {
-                                let b = bid.0 as usize;
-                                call_buckets[b].record_call(
-                                    ast,
-                                    plan,
-                                    &plan.call_buckets[b],
-                                    id,
-                                    args,
-                                );
-                            }
-                        }
-                        AstNodeKind::Attribute => {
-                            let ak = ast.child_ids(callee_id);
-                            if ak.len() == 2 {
-                                let attr_node = ast.node(ak[1]);
-                                if attr_node.kind == AstNodeKind::Identifier
-                                    && let Some(attr_tok) =
-                                        plan.token_id(callee_name(ast, attr_node.span))
-                                {
-                                    if !plan.attr_callees.is_empty()
-                                        && let Some(&bid) = plan.attr_callees.get(&attr_tok)
-                                    {
-                                        let b = bid.0 as usize;
-                                        call_buckets[b].record_call(
-                                            ast,
-                                            plan,
-                                            &plan.call_buckets[b],
-                                            id,
-                                            args,
-                                        );
-                                    }
-                                    if !plan.qualified_callees.is_empty() {
-                                        let obj_node = ast.node(ak[0]);
-                                        if obj_node.kind == AstNodeKind::Identifier
-                                            && let Some(obj_tok) =
-                                                plan.token_id(ast.slice(obj_node.span))
-                                            && let Some(&bid) =
-                                                plan.qualified_callees.get(&(obj_tok, attr_tok))
-                                        {
-                                            let b = bid.0 as usize;
-                                            call_buckets[b].record_call(
-                                                ast,
-                                                plan,
-                                                &plan.call_buckets[b],
-                                                id,
-                                                args,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    plan.callee_buckets(ast, callee_id, &mut buckets);
+                }
+                buckets.sort_unstable();
+                buckets.dedup();
+                for bucket in &buckets {
+                    let b = bucket.0 as usize;
+                    call_buckets[b].record_call(ast, plan, &plan.call_buckets[b], id, args);
                 }
             } else if needs_kinds
                 && is_matchable
                 && kidx < AST_KIND_COUNT
                 && let Some(b) = plan.kind_buckets[kidx]
+            {
+                by_kind[b as usize].push(id);
+            }
+            // `run` may be `subprocess.run`, which rules write as an attribute.
+            if needs_kinds
+                && kind == AstNodeKind::Identifier
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::Attribute)]
+                && ast
+                    .names
+                    .of(id)
+                    .any(|found| ast.names.parent(found.name).is_some())
             {
                 by_kind[b as usize].push(id);
             }
@@ -632,8 +599,8 @@ impl<'a> OptRuleMatcher<'a> {
                 if let Some(fslot) = *focus_slot {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
-                        if let Some(target_id) = m.slots.get(fslot as usize).copied().flatten() {
-                            let target_id = bound_node(target_id);
+                        if let Some(bound) = m.slots.get(fslot as usize).copied().flatten() {
+                            let target_id = bound.node;
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
                                 node: m.node,
@@ -839,6 +806,7 @@ impl<'a> OptRuleMatcher<'a> {
                     }
                     if let Some(req_tok) = *root_ident
                         && self.plan.token_id(self.ast.node_text(src_id)) != Some(req_tok)
+                        && !self.ast.names.has(src_id)
                     {
                         continue;
                     }
@@ -945,7 +913,27 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
+        for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
+            self.bind_filled(pat, &filled, cont);
+        }
         self.match_plain(pat, pat_id, src_id, cont)
+    }
+
+    fn bind_filled(
+        &mut self,
+        pat: &CompiledPattern,
+        filled: &[(u32, Binding)],
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        let Some((&(hole, bound), rest)) = filled.split_first() else {
+            cont(self);
+            return;
+        };
+        if let Some(&slot) = pat.hole_to_slot.get(hole as usize)
+            && slot != u16::MAX
+        {
+            self.bind_slot(slot, bound, &mut |this| this.bind_filled(pat, rest, cont));
+        }
     }
 
     fn match_plain(
@@ -988,7 +976,7 @@ impl<'a> OptRuleMatcher<'a> {
                         _ => return,
                     };
                     if let Some(bind_target) = metavariable_target(self.ast, src_id) {
-                        self.bind_slot(slot, bind_target, cont);
+                        self.bind_slot(slot, Binding::node(bind_target), cont);
                     }
                 }
                 HoleKind::Ellipsis | HoleKind::StatementEllipsis => {
@@ -1002,7 +990,7 @@ impl<'a> OptRuleMatcher<'a> {
                     if !string_content_matches(&pat.ast, pat_id, self.ast, src_id) {
                         return;
                     }
-                    self.bind_slot(slot, content_binding(src_id), cont);
+                    self.bind_slot(slot, Binding::content(src_id), cont);
                 }
                 HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis => {}
             }
@@ -1246,15 +1234,15 @@ impl<'a> OptRuleMatcher<'a> {
         }
     }
 
-    /// Runs `cont` with `slot` bound to `node`, if that agrees with any earlier binding.
-    fn bind_slot(&mut self, slot: u16, node: AstNodeId, cont: &mut dyn FnMut(&mut Self)) {
+    /// Runs `cont` with `slot` bound to `bound`, if that agrees with any earlier binding.
+    fn bind_slot(&mut self, slot: u16, bound: Binding, cont: &mut dyn FnMut(&mut Self)) {
         if let Some(existing) = self.scratch.slots[slot as usize] {
-            if nodes_structurally_equal(self.ast, existing, node) {
+            if same_value(self.ast, existing, bound) {
                 cont(self);
             }
         } else {
             let mark = self.scratch.mark();
-            self.scratch.slots[slot as usize] = Some(node);
+            self.scratch.slots[slot as usize] = Some(bound);
             self.scratch.rollback.push(slot);
             cont(self);
             self.scratch.rollback_to(mark);
@@ -1547,16 +1535,6 @@ impl<'a> OptRuleMatcher<'a> {
     }
 }
 
-/// The name a call bucket is keyed by: `f` for a call of `f<T>`.
-fn callee_name(ast: &NormalizedAst, span: ByteSpan) -> &str {
-    let text = ast.slice(span);
-    if is_template_name(ast, text) {
-        template_base(text)
-    } else {
-        text
-    }
-}
-
 /// Overflow-only fallback when a single callee bucket tracks > 64 distinct required keywords.
 fn call_has_exact_keywords(
     ast: &NormalizedAst,
@@ -1624,8 +1602,8 @@ fn remap_cached_hit(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -
 #[inline]
 fn merge_slots(
     ast: &NormalizedAst,
-    a: &[Option<AstNodeId>],
-    b: &[Option<AstNodeId>],
+    a: &[Option<Binding>],
+    b: &[Option<Binding>],
 ) -> Option<SlotEnv> {
     let len = a.len().max(b.len());
     let mut out = Vec::with_capacity(len);
@@ -1634,7 +1612,7 @@ fn merge_slots(
         let bv = b.get(i).copied().flatten();
         match (av, bv) {
             (Some(x), Some(y)) => {
-                if !nodes_structurally_equal(ast, x, y) {
+                if !same_value(ast, x, y) {
                     return None;
                 }
                 out.push(Some(x));
@@ -1648,11 +1626,11 @@ fn merge_slots(
 }
 
 #[inline]
-fn slots_compatible(ast: &NormalizedAst, a: &[Option<AstNodeId>], b: &[Option<AstNodeId>]) -> bool {
+fn slots_compatible(ast: &NormalizedAst, a: &[Option<Binding>], b: &[Option<Binding>]) -> bool {
     let len = a.len().min(b.len());
     for i in 0..len {
         if let (Some(x), Some(y)) = (a[i], b[i])
-            && !nodes_structurally_equal(ast, x, y)
+            && !same_value(ast, x, y)
         {
             return false;
         }
@@ -1675,13 +1653,15 @@ fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) 
             .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
 }
 
+/// Whether two bindings of one metavariable agree.
+fn same_value(ast: &NormalizedAst, a: Binding, b: Binding) -> bool {
+    bindings_equal(ast, a, b).unwrap_or_else(|| nodes_structurally_equal(ast, a.node, b.node))
+}
+
 /// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
 fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    if a == b {
+    if a == b || same_import(ast, a, b) {
         return true;
-    }
-    if let Some(equal) = content_bindings_equal(ast, a, b) {
-        return equal;
     }
     let na = ast.node(a);
     let nb = ast.node(b);

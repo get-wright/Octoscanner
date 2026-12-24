@@ -1,0 +1,1008 @@
+//! Rules match library names through imports, renames and re-exports.
+//!
+//! Every expectation is written by hand from the binding rules of the language. Where Semgrep
+//! 1.190.0 and OpenGrep 2.2.0 report something else, a comment says so and why.
+
+use octo_cli::engine::{EngineConfig, FileWatchAdapter, InMemoryWatchAdapter, WorkspaceEngine};
+use octo_core::render_json;
+use octo_match::RuleSource;
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("octo_names_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One rule as JSON, which is also YAML.
+fn rule(language: &str, body: Value) -> String {
+    let mut rule = json!({
+        "id": "r", "languages": [language], "message": "m", "severity": "ERROR"
+    });
+    let fields = body.as_object().unwrap().clone();
+    rule.as_object_mut().unwrap().extend(fields);
+    json!({ "rules": [rule] }).to_string()
+}
+
+fn pattern(text: &str) -> Value {
+    json!({ "pattern": text })
+}
+
+fn taint(source: &str, sink: &str, sanitizer: Option<&str>) -> Value {
+    let mut body = json!({
+        "mode": "taint",
+        "pattern-sources": [pattern(source)],
+        "pattern-sinks": [pattern(sink)],
+    });
+    if let Some(sanitizer) = sanitizer {
+        body["pattern-sanitizers"] = json!([pattern(sanitizer)]);
+    }
+    body
+}
+
+/// Runs the binary and returns its report.
+fn scan(files: &[(&str, &str)], rules: &str, extra: &[&str]) -> Value {
+    let dir = TempDir::new();
+    let source = dir.0.join("src");
+    for (path, text) in files {
+        let path = source.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let rule_file = dir.0.join("rules.yaml");
+    fs::write(&rule_file, rules).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
+        .args(["scan", "--format", "json", "--rules"])
+        .arg(&rule_file)
+        .args(extra)
+        .arg(&source)
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Where a report has findings, as `file:line`.
+fn places(report: &Value) -> Vec<String> {
+    let mut places: Vec<String> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("{}:{}", f["file"].as_str().unwrap(), f["start_line"]))
+        .collect();
+    places.sort();
+    places.dedup();
+    places
+}
+
+/// Asserts the lines on which `body` reports something in one file of `source`.
+fn assert_lines(language: &str, body: Value, source: &str, expected: &[u64]) {
+    let file = match language {
+        "python" => "main.py",
+        "go" => "main.go",
+        _ => "main.cc",
+    };
+    let report = scan(&[(file, source)], &rule(language, body.clone()), &[]);
+    let mut found: Vec<u64> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["start_line"].as_u64().unwrap())
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    assert_eq!(found, expected, "{body} on\n{source}");
+}
+
+fn assert_python(text: &str, source: &str, expected: &[u64]) {
+    assert_lines("python", pattern(text), source, expected);
+}
+
+#[test]
+fn a_python_name_is_found_under_every_import_form() {
+    for (source, line) in [
+        ("import a.b\na.b.c(1)\n", 2),
+        ("import a\na.b.c(1)\n", 2),
+        ("import a as z\nz.b.c(1)\n", 2),
+        ("import a.b as z\nz.c(1)\n", 2),
+        ("from a import b\nb.c(1)\n", 2),
+        ("from a import b as z\nz.c(1)\n", 2),
+        ("from a.b import c\nc(1)\n", 2),
+        ("from a.b import c as z\nz(1)\n", 2),
+        ("from a.b import (\n    x,\n    c as z,\n)\nz(1)\n", 5),
+        ("import x, a.b as z\nz.c(1)\n", 2),
+        ("from a.b import *\nc(1)\n", 2),
+        ("from a import *\nb.c(1)\n", 2),
+    ] {
+        assert_python("a.b.c(...)", source, &[line]);
+    }
+    // Another module's name is not it.
+    for source in [
+        "from x.b import c\nc(1)\n",
+        "from a import c\nc(1)\n",
+        "import a.b as z\nz.d(1)\n",
+        "import x as z\nz.b.c(1)\n",
+        "c(1)\n",
+    ] {
+        assert_python("a.b.c(...)", source, &[]);
+    }
+    // A rule that writes only `c` means whatever is called that.
+    assert_python("c(...)", "from a.b import c as z\nz(1)\n", &[]);
+}
+
+#[test]
+fn an_imported_python_name_is_found_wherever_a_name_can_be_used() {
+    for (text, source, lines) in [
+        ("foo(a.b)", "from a import b\nfoo(b)\nfoo(x=b)\n", &[2][..]),
+        ("a.b.c", "from a import b\nb.c\nb.c.d(1)\n", &[2, 3]),
+        (
+            "@a.route(...)\ndef $F(...): ...",
+            "from a import route\n@route('/')\ndef f(): pass\n",
+            &[2],
+        ),
+        (
+            "class $C(a.B): ...",
+            "from a import B\nclass C(B): pass\n",
+            &[2],
+        ),
+        (
+            "try: ...\nexcept a.E: ...",
+            "from a import E\ntry:\n    x()\nexcept E:\n    pass\n",
+            &[2],
+        ),
+        ("raise a.E(...)", "from a import E\nraise E(1)\n", &[2]),
+        (
+            "def $F($X: a.T): ...",
+            "from a import T\ndef f(x: T): pass\n",
+            &[2],
+        ),
+        ("a.d[$X]", "from a import d\nd[1]\n", &[2]),
+        (
+            "isinstance($X, a.T)",
+            "from a import T\nisinstance(x, T)\n",
+            &[2],
+        ),
+        ("$X = a.f(...)", "from a import f\ny = f(1)\n", &[2]),
+        (
+            "a.f(..., k=True)",
+            "from a import f\nf(1, k=True)\nf(1)\n",
+            &[2],
+        ),
+        ("a.C(...).m(...)", "from a import C\nC().m(1)\n", &[2]),
+        // In a statement sequence, where a bare expression is looked for inside statements.
+        ("$X = g()\na.b", "from a import b\nx = g()\ny = b\n", &[2]),
+        (
+            "$X = g()\na.f($X)",
+            "from a import f\nx = g()\ny = f(x)\n",
+            &[2],
+        ),
+        // The keyword, the attribute and the string are not the imported name.
+        ("a.b", "from a import b\nfoo(b=1)\nx.b\n'b'\n", &[]),
+    ] {
+        assert_python(text, source, lines);
+    }
+}
+
+#[test]
+fn a_name_bound_to_something_else_is_not_the_import() {
+    for (source, lines) in [
+        // Parameters, locals, loop variables and comprehensions.
+        ("from a import f\ndef g(f):\n    f(1)\n", &[][..]),
+        ("from a import f\ndef g(*f, **h):\n    f(1)\n", &[]),
+        (
+            "from a import f\nx = lambda f: f(1)\ny = lambda z: f(2)\n",
+            &[3],
+        ),
+        (
+            "from a import f\n[f(1) for f in x]\n[f(2) for y in f(3)]\n",
+            &[3],
+        ),
+        ("from a import f\nfor f in f(1):\n    f(2)\n", &[2]),
+        ("from a import f\nwith f(1) as f:\n    f(2)\n", &[2]),
+        (
+            "from a import f\ntry:\n    f(1)\nexcept E as f:\n    f(2)\n",
+            &[3],
+        ),
+        ("from a import f\nif (f := g()):\n    f(1)\n", &[]),
+        (
+            "from a import f\nmatch x:\n    case [f]:\n        f(1)\n    case 2:\n        f(2)\n",
+            &[6],
+        ),
+        // A function's own name is local to all of it. Semgrep and OpenGrep report line 3 of the
+        // second case, which raises UnboundLocalError.
+        ("from a import f\ndef g():\n    f = 1\n    f(1)\n", &[]),
+        ("from a import f\ndef g():\n    f(1)\n    f = 1\n", &[]),
+        // Rebinding ends the import. The references report line 3 here.
+        ("from a import f\nf = 3\nf(1)\n", &[]),
+        ("from a import f\nf(1)\ndef f(x): pass\nf(2)\n", &[2]),
+        ("from a import f\nf(1)\nclass f: pass\nf(2)\n", &[2]),
+        // An import inside a function is the function's. The references report line 4 as well.
+        ("def g():\n    from a import f\n    f(1)\nf(2)\n", &[3]),
+        // A class body is not a scope for its methods.
+        (
+            "from a import f\nclass A:\n    f(1)\n    def f(self):\n        f(2)\n    f(3)\n",
+            &[3, 5],
+        ),
+        (
+            "class A:\n    from a import f\n    f(1)\n    def g(self):\n        f(2)\n",
+            &[3],
+        ),
+        // `global` and `nonlocal`.
+        (
+            "def g():\n    global f\n    from a import f\ndef h():\n    f(1)\n",
+            &[5],
+        ),
+        (
+            "def g():\n    f = None\n    def h():\n        nonlocal f\n        from a import f\n    f(1)\n",
+            &[6],
+        ),
+        // A function runs when the module is done, not where it is written.
+        (
+            "from a import f\ndef g():\n    f(1)\nfrom b import f\n",
+            &[],
+        ),
+        ("from b import f\ng = lambda: f(1)\nfrom a import f\n", &[2]),
+        ("from a import f\ndef g():\n    f(1)\ndef f(x): pass\n", &[]),
+        ("def g():\n    f(1)\nfrom a import f\n", &[2]),
+    ] {
+        assert_python("a.f(...)", source, lines);
+    }
+}
+
+#[test]
+fn a_name_that_depends_on_a_branch_may_be_the_import() {
+    for (source, lines) in [
+        (
+            "if x:\n    from a import f\nelse:\n    f = None\nf(1)\n",
+            &[5][..],
+        ),
+        ("if x:\n    from a import f\nf(1)\n", &[3]),
+        // The references know only the last import of a name, and miss this.
+        (
+            "try:\n    from a import f\nexcept ImportError:\n    from b import f\nf(1)\n",
+            &[5],
+        ),
+        (
+            "try:\n    from b import f\nexcept ImportError:\n    from a import f\nf(1)\n",
+            &[5],
+        ),
+        (
+            "try:\n    from a import f\nexcept ImportError:\n    f = None\nelse:\n    f(1)\nfinally:\n    f(2)\n",
+            &[6, 8],
+        ),
+        (
+            "for x in y:\n    f(1)\n    from a import f\n    break\nf(2)\n",
+            &[2, 5],
+        ),
+        (
+            "while x:\n    if y:\n        from a import f\n        break\n    f = 1\nf(1)\n",
+            &[6],
+        ),
+        // Neither branch leaves the import in place.
+        (
+            "from a import f\nif x:\n    f = 1\nelse:\n    f = 2\nf(1)\n",
+            &[],
+        ),
+        (
+            "if x:\n    from a import f\n    raise E\nelse:\n    f = 2\nf(1)\n",
+            &[],
+        ),
+    ] {
+        assert_python("a.f(...)", source, lines);
+    }
+}
+
+#[test]
+fn a_star_import_may_bring_any_name_nothing_else_binds() {
+    for (source, lines) in [
+        ("from a import *\nf(1)\n", &[2][..]),
+        ("from a import *\nfrom b import *\nf(1)\n", &[3]),
+        ("from a import *\ndef g(f):\n    f(1)\n", &[]),
+        ("from a import *\nfrom b import f\nf(1)\n", &[]),
+        // The references report this one: they do not see that `f` is defined below the import.
+        ("from a import *\ndef f(x): pass\nf(1)\n", &[]),
+    ] {
+        assert_python("a.f(...)", source, lines);
+    }
+    // Whether `a` has an `f` is not known, so only a rule that names it is meant.
+    for text in ["a.$F(...)", "$X.f(...)", "$X.$Y"] {
+        assert_python(text, "from a import *\nf(1)\n", &[]);
+    }
+    assert_python("a.open(...)", "from a import *\nopen(1)\n", &[]);
+    assert_python("a._f(...)", "from a import *\n_f(1)\n", &[]);
+}
+
+#[test]
+fn a_python_import_rule_matches_other_forms_of_the_same_import() {
+    let source = "import a\nimport a.b\nimport a as z\nimport a.b as y\nfrom a import b\n\
+                  from a import b as q\nfrom a import c, b\nfrom a import *\nfrom a.b import c\n\
+                  from . import a\nfrom .a import b\nfrom x import a\nimport x, a\n";
+    for (text, lines) in [
+        ("import a", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 13][..]),
+        ("import a.b", &[2, 4, 5, 6, 7, 9]),
+        ("from a import b", &[2, 4, 5, 6, 7, 9]),
+        ("from a import $X", &[2, 4, 5, 6, 7, 9]),
+        ("import a.b.c", &[9]),
+        ("import x", &[12, 13]),
+        ("import $X", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+        ("import a as z", &[3]),
+        ("from a import b as $X", &[6]),
+        ("from a import *", &[8]),
+        ("from a import b, c", &[7]),
+        // Semgrep and OpenGrep also report line 9, `from a.b import c`, which is not `a.c`.
+        ("from a import c", &[7]),
+    ] {
+        assert_python(text, source, lines);
+    }
+    let inside = json!({ "patterns": [
+        { "pattern-inside": "import a\n..." }, { "pattern": "a.f(...)" }
+    ]});
+    assert_lines("python", inside, "from a import f\nf(1)\n", &[2]);
+}
+
+#[test]
+fn every_operator_compares_imported_names() {
+    let both = |rest: Value| json!({ "patterns": [pattern("$F(...)"), rest] });
+    for (body, source, lines) in [
+        // `pattern-not`, also with a metavariable for the module.
+        (
+            both(json!({ "pattern-not": "a.f(...)" })),
+            "from a import f\nf(1)\ng(1)\n",
+            &[3][..],
+        ),
+        (
+            both(json!({ "pattern-not": "$X.f(...)" })),
+            "from a import f\nf(1)\ng(1)\n",
+            &[3],
+        ),
+        // What is written still counts.
+        (
+            both(json!({ "pattern-not": "f(...)" })),
+            "from a import f\nf(1)\na.f(1)\n",
+            &[3],
+        ),
+        (
+            both(json!({ "pattern-inside": "with a.lock():\n  ..." })),
+            "from a import lock as l\nwith l():\n    g(1)\nh(1)\n",
+            &[2, 3],
+        ),
+        (
+            json!({ "patterns": [pattern("a.f($V)"), { "focus-metavariable": "$V" }] }),
+            "from a import f\nf(\n    1)\n",
+            &[3],
+        ),
+        (
+            json!({ "pattern-either": [pattern("a.f(...)"), pattern("b.f(...)")] }),
+            "from a import f\nf(1)\nfrom b import f\nf(1)\nfrom c import f\nf(1)\n",
+            &[2, 4],
+        ),
+        // Sources, sinks and sanitizers.
+        (
+            taint("flask.request.args.get(...)", "subprocess.run(...)", None),
+            "from flask import request as q\nfrom subprocess import run\nrun(q.args.get('c'))\nrun('c')\n",
+            &[3],
+        ),
+        (
+            taint("flask.request", "sink(...)", None),
+            "from flask import request\nsink(request.args['x'])\ndef f(request):\n    sink(request)\n",
+            &[2],
+        ),
+        (
+            taint("src()", "sink(...)", Some("html.escape(...)")),
+            "from html import escape\nsink(escape(src()))\nsink(src())\n",
+            &[3],
+        ),
+        // A sanitizer another function hides is none.
+        (
+            taint("src()", "sink(...)", Some("html.escape(...)")),
+            "from html import escape\ndef escape(x): return x\nsink(escape(src()))\n",
+            &[3],
+        ),
+    ] {
+        assert_lines("python", body, source, lines);
+    }
+}
+
+#[test]
+fn a_metavariable_binds_the_module_of_an_imported_name() {
+    // `$X` in `$X.run(...)` is the module, for a bare `run(...)`; it equals the module under
+    // any other name, and a focus on it reports the name that is written.
+    for (text, source, lines) in [
+        (
+            "$X.run(...)",
+            "from a import run as r\nr(1)\nrun(1)\n",
+            &[2][..],
+        ),
+        ("$X.b.run(...)", "from a.b import run\nrun(1)\n", &[2]),
+        (
+            "$X.run($X)",
+            "from a import run\nimport a as z\nrun(z)\nz.run(z)\nrun(b)\n",
+            &[3, 4],
+        ),
+        (
+            "$X.f()\n$X.g()",
+            "from a import f\nimport a as z\nf()\nz.g()\nb.g()\n",
+            &[3],
+        ),
+        (
+            "$X.f()\n$X.g()",
+            "from a import f\nfrom b import g\nf()\ng()\n",
+            &[],
+        ),
+        // `$F` binds the name inside the module, also when the code calls it something else.
+        ("a.$F()\n$F()", "from a import f as g\ng()\nf()\n", &[2]),
+        ("a.$F()\n$F()", "from a import f as g\ng()\ng()\n", &[]),
+        (
+            "$F(1)\n$F(2)",
+            "from a import f\nfrom a import f as g\nf(1)\ng(2)\n",
+            &[3],
+        ),
+        (
+            "$X.$F(...)",
+            "from a import f\nf(1)\nimport a\na(1)\n",
+            &[2],
+        ),
+        ("$F(...)", "from a import f\nf(1)\n", &[2]),
+    ] {
+        assert_python(text, source, lines);
+    }
+    let focus = json!({ "patterns": [pattern("$X.run(...)"), { "focus-metavariable": "$X" }] });
+    let source = "from a import run\nif x: run(1)\n";
+    let report = scan(&[("a.py", source)], &rule("python", focus), &[]);
+    let finding = &report["findings"][0];
+    let span = [&finding["start_byte"], &finding["end_byte"]].map(|n| n.as_u64().unwrap() as usize);
+    assert_eq!(&source[span[0]..span[1]], "run");
+}
+
+/// Asserts where one rule reports something in a project.
+fn assert_places(language: &str, body: Value, files: &[(&str, &str)], expected: &[&str]) {
+    let report = scan(files, &rule(language, body.clone()), &[]);
+    assert_eq!(places(&report), expected, "{body} on\n{files:#?}");
+}
+
+#[test]
+fn a_relative_import_is_known_by_its_place_in_the_project() {
+    let files = [
+        ("pkg/__init__.py", "from .m import f\nf(1)\n"),
+        ("pkg/m.py", "def f(x): pass\n"),
+        ("pkg/sub/__init__.py", ""),
+        (
+            "pkg/sub/u.py",
+            "from ..m import f as g\nfrom .. import m\ng(1)\nm.f(1)\n",
+        ),
+        (
+            "pkg/v.py",
+            "from . import m\nfrom .m import *\nm.f(1)\nf(1)\n",
+        ),
+        ("pkg/w.py", "from .other import f\nf(1)\n"),
+        ("app.py", "from pkg.m import f\nf(1)\n"),
+    ];
+    // Semgrep and OpenGrep find only `app.py`.
+    assert_places(
+        "python",
+        pattern("pkg.m.f(...)"),
+        &files,
+        &[
+            "app.py:2",
+            "pkg/__init__.py:2",
+            "pkg/sub/u.py:3",
+            "pkg/sub/u.py:4",
+            "pkg/v.py:3",
+            "pkg/v.py:4",
+        ],
+    );
+    // Where `m` is does not matter here, nor for a file outside any package.
+    assert_places(
+        "python",
+        pattern("$X.f(...)"),
+        &[("deep.py", "from ...m import f\nf(1)\n")],
+        &["deep.py:2"],
+    );
+    assert_places(
+        "python",
+        pattern("m.f(...)"),
+        &[("deep.py", "from ...m import f\nf(1)\n")],
+        &[],
+    );
+    // Under a source root the package starts below it.
+    let moved: Vec<(String, &str)> = files
+        .map(|(path, text)| (format!("src/{path}"), text))
+        .into();
+    let moved: Vec<(&str, &str)> = moved
+        .iter()
+        .map(|(path, text)| (path.as_str(), *text))
+        .collect();
+    let report = scan(&moved, &rule("python", pattern("pkg.m.f(...)")), &[]);
+    assert_eq!(places(&report).len(), 6);
+}
+
+#[test]
+fn a_name_passed_on_by_a_project_module_keeps_its_meaning() {
+    let run = |files: &[(&str, &str)], expected: &[&str]| {
+        assert_places("python", pattern("subprocess.run(...)"), files, expected);
+    };
+    // Through one module, two, a package, a star, `__all__` and a module object.
+    for compat in [
+        "from subprocess import run\n",
+        "from subprocess import run as run\n",
+        "from subprocess import *\n",
+        "from inner import run\n",
+        "from inner import *\n",
+        "try:\n    from subprocess32 import run\nexcept ImportError:\n    from subprocess import run\n",
+        "from inner import go as run\n__all__ = ['run']\n",
+    ] {
+        let inner = "from subprocess import run\nfrom subprocess import run as go\n";
+        for user in [
+            "from compat import run\nrun(1)\n",
+            "from compat import run as r\nr(1)\n",
+            "import compat\ncompat.run(1)\n",
+            "from compat import *\nrun(1)\n",
+        ] {
+            run(
+                &[
+                    ("compat.py", compat),
+                    ("inner.py", inner),
+                    ("user.py", user),
+                ],
+                &["user.py:2"],
+            );
+        }
+    }
+    run(
+        &[
+            ("lib/__init__.py", "from .compat import sp\n"),
+            ("lib/compat.py", "import subprocess as sp\n"),
+            (
+                "user.py",
+                "from lib import sp\nimport lib\nsp.run(1)\nlib.sp.run(1)\nlib.compat.sp.run(1)\n",
+            ),
+        ],
+        &["user.py:3", "user.py:4", "user.py:5"],
+    );
+    // The module's own `run`, another module's, and a name `*` does not take.
+    for (compat, user) in [
+        ("def run(x): pass\n", "from compat import run\nrun(1)\n"),
+        (
+            "from subprocess import run\ndef run(x): pass\n",
+            "from compat import run\nrun(1)\n",
+        ),
+        (
+            "from subprocess import run\n",
+            "from other import run\nrun(1)\n",
+        ),
+        ("from os import run\n", "from compat import run\nrun(1)\n"),
+        (
+            "from subprocess import run\n__all__ = []\n",
+            "from compat import *\nrun(1)\n",
+        ),
+        (
+            "from compat import run\n",
+            "from compat import run\nrun(1)\n",
+        ),
+    ] {
+        run(&[("compat.py", compat), ("user.py", user)], &[]);
+    }
+    // A star takes from a project module only what that has.
+    assert_places(
+        "python",
+        pattern("compat.$F(...)"),
+        &[
+            ("compat.py", "def f(x): pass\ndef _g(x): pass\n"),
+            ("user.py", "from compat import *\nf(1)\nother(1)\n"),
+        ],
+        &["user.py:2"],
+    );
+    // The name of the module passing it on still counts.
+    assert_places(
+        "python",
+        pattern("compat.run(...)"),
+        &[
+            ("compat.py", "from subprocess import run\n"),
+            ("user.py", "from compat import run\nrun(1)\n"),
+        ],
+        &["user.py:2"],
+    );
+}
+
+#[test]
+fn a_sanitizer_passed_on_by_a_project_module_is_one() {
+    let files = [
+        ("util.py", "from html import escape\ndef own(x): return x\n"),
+        (
+            "a.py",
+            "from util import escape, own\nsink(escape(src()))\nsink(own(src()))\n",
+        ),
+    ];
+    let body = taint("src()", "sink(...)", Some("html.escape(...)"));
+    assert_places("python", body, &files, &["a.py:3"]);
+}
+
+/// A workspace that is edited while it is watched. After every step the report must be what a
+/// cold scan gives, and have findings at the given places.
+struct Watched {
+    adapter: InMemoryWatchAdapter,
+    engine: WorkspaceEngine,
+    rules: String,
+}
+
+impl Watched {
+    fn new(rules: String, files: &[(&str, &str)]) -> Self {
+        let mut adapter = InMemoryWatchAdapter::new();
+        for (path, text) in files {
+            adapter.write(*path, *text);
+        }
+        adapter.drain_events();
+        let source = RuleSource {
+            file: "rules.yaml",
+            content: &rules,
+        };
+        let engine = WorkspaceEngine::initialize(EngineConfig::default(), &[source], &adapter);
+        let engine = engine.unwrap_or_else(|e| panic!("{e:?}"));
+        Self {
+            adapter,
+            engine,
+            rules,
+        }
+    }
+
+    fn edit(&mut self, edit: impl FnOnce(&mut InMemoryWatchAdapter), expected: &[&str]) {
+        edit(&mut self.adapter);
+        self.engine.poll_and_apply(&mut self.adapter);
+        self.check(expected);
+    }
+
+    fn write(&mut self, path: &str, text: &str, expected: &[&str]) {
+        self.edit(|files| files.write(path, text), expected);
+    }
+
+    fn change_rules(&mut self, rules: String, expected: &[&str]) {
+        self.rules = rules;
+        let source = RuleSource {
+            file: "rules.yaml",
+            content: &self.rules,
+        };
+        self.engine
+            .apply_rule_update(&[source], &self.adapter)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        self.check(expected);
+    }
+
+    fn check(&self, expected: &[&str]) {
+        let mut watched = Vec::new();
+        render_json(&self.engine.last_result().report, &mut watched).unwrap();
+        let watched: Value = serde_json::from_slice(&watched).unwrap();
+        let files: Vec<(&str, &str)> = self
+            .adapter
+            .files()
+            .iter()
+            .map(|(path, text)| (path.as_str(), &**text))
+            .collect();
+        let cold = scan(&files, &self.rules, &[]);
+        assert_eq!(places(&cold), expected, "cold scan of {files:#?}");
+        for part in ["findings", "completeness"] {
+            assert_eq!(watched[part], cold[part], "{part} in {files:#?}");
+        }
+    }
+}
+
+#[test]
+fn watch_follows_names_through_edits() {
+    for body in [
+        pattern("subprocess.run(...)"),
+        taint("src()", "subprocess.run(...)", None),
+    ] {
+        let user = "from compat import run\nrun(src())\n";
+        let mut files = Watched::new(
+            rule("python", body),
+            &[
+                ("compat.py", "def run(x): pass\n"),
+                ("user.py", user),
+                ("other.py", "import compat\ncompat.run(src())\n"),
+                ("inner/__init__.py", ""),
+            ],
+        );
+        files.check(&[]);
+        // A module starts to pass on a name, through another, by `*`, and stops.
+        files.write(
+            "compat.py",
+            "from subprocess import run\n",
+            &["other.py:2", "user.py:2"],
+        );
+        files.write("compat.py", "from inner.m import run\n", &[]);
+        files.write(
+            "inner/m.py",
+            "from subprocess import *\n",
+            &["other.py:2", "user.py:2"],
+        );
+        files.write(
+            "inner/m.py",
+            "from subprocess import *\n__all__ = []\n",
+            &["other.py:2", "user.py:2"],
+        );
+        files.write("compat.py", "from inner.m import *\n", &[]);
+        files.write(
+            "inner/m.py",
+            "from subprocess import run\n",
+            &["other.py:2", "user.py:2"],
+        );
+        files.edit(|files| files.delete("inner/m.py"), &[]);
+        files.write("inner/m.py", "def run(x): pass\n", &[]);
+        // The import itself is changed, renamed and removed.
+        files.write(
+            "user.py",
+            "from subprocess import run as go\ngo(src())\n",
+            &["user.py:2"],
+        );
+        files.write(
+            "user.py",
+            "from subprocess import call as go\ngo(src())\n",
+            &[],
+        );
+        files.write(
+            "user.py",
+            "import subprocess as sp\nsp.run(src())\n",
+            &["user.py:2"],
+        );
+        files.write("user.py", "sp.run(src())\n", &[]);
+        // A package takes the place of a module.
+        files.write("user.py", user, &[]);
+        files.write("compat/__init__.py", "from .m import run\n", &[]);
+        files.write(
+            "compat/m.py",
+            "from subprocess import run\n",
+            &["other.py:2", "user.py:2"],
+        );
+        files.edit(|files| files.rename("compat/m.py", "compat/n.py"), &[]);
+        files.edit(
+            |files| files.rename("compat/n.py", "compat/m.py"),
+            &["other.py:2", "user.py:2"],
+        );
+        // Both sides change at once.
+        files.edit(
+            |files| {
+                files.write("user.py", "from late import go\ngo(src())\n");
+                files.write("late.py", "from subprocess import run as go\n");
+                files.delete("other.py");
+            },
+            &["user.py:2"],
+        );
+    }
+}
+
+#[test]
+fn watch_follows_names_through_rule_edits() {
+    let two = |first: &str, second: Value| {
+        let parse = |rule: String| serde_json::from_str::<Value>(&rule).unwrap()["rules"][0].take();
+        let mut other = parse(rule("python", second));
+        other["id"] = json!("other");
+        json!({ "rules": [parse(rule("python", pattern(first))), other] }).to_string()
+    };
+    let mut files = Watched::new(
+        two("x()", pattern("y()")),
+        &[
+            ("compat.py", "from subprocess import run\n"),
+            ("user.py", "from compat import run\nrun(src())\n"),
+            ("pkg/__init__.py", ""),
+            ("pkg/m.py", "def f(x): pass\n"),
+            ("pkg/n.py", "from .m import f\nf(src())\n"),
+        ],
+    );
+    files.check(&[]);
+    files.change_rules(two("x()", pattern("subprocess.run(...)")), &["user.py:2"]);
+    files.change_rules(
+        two("pkg.m.f(...)", pattern("subprocess.run(...)")),
+        &["pkg/n.py:2", "user.py:2"],
+    );
+    files.change_rules(
+        two("pkg.m.f(...)", taint("src()", "subprocess.run(...)", None)),
+        &["pkg/n.py:2", "user.py:2"],
+    );
+    files.change_rules(
+        rule("python", taint("src()", "pkg.m.f(...)", None)),
+        &["pkg/n.py:2"],
+    );
+    files.change_rules(rule("python", pattern("y()")), &[]);
+}
+
+/// Asserts the lines of a Go file on which a pattern matches. `source` follows `package m`.
+fn assert_go(text: &str, source: &str, expected: &[u64]) {
+    let source = format!("package m\n{source}");
+    assert_lines("go", pattern(text), &source, expected);
+}
+
+#[test]
+fn a_go_package_goes_by_its_own_name() {
+    for (text, imports, uses) in [
+        ("http.Get(...)", r#"h "net/http""#, "h.Get(1)"),
+        ("http.Get(...)", r#". "net/http""#, "Get(1)"),
+        // The references do the same: a rule cannot say which `http` it means.
+        ("http.Get(...)", r#"h "example.com/http""#, "h.Get(1)"),
+        ("bar.F(...)", r#""example.com/bar/v2""#, "bar.F(1)"),
+        ("bar.F(...)", r#"b "example.com/bar/v2""#, "b.F(1)"),
+        ("yaml.F(...)", r#"y "gopkg.in/yaml.v3""#, "y.F(1)"),
+        ("sqlite3.F(...)", r#"s "example.com/go-sqlite3""#, "s.F(1)"),
+        ("http.$F(...)", r#"h "net/http""#, "h.Get(1)"),
+        ("http.StatusOK", r#"h "net/http""#, "g(h.StatusOK)"),
+        ("http.Get", r#"h "net/http""#, "f := h.Get"),
+        (
+            "http.Client{...}",
+            r#"h "net/http""#,
+            "c := &h.Client{Timeout: 1}",
+        ),
+        ("http.Client{...}", r#". "net/http""#, "c := Client{}"),
+        ("var $X http.Client", r#"h "net/http""#, "var c h.Client"),
+        ("var $X http.Client", r#". "net/http""#, "var c Client"),
+        (
+            "sha1.New().Write(...)",
+            r#"s "crypto/sha1""#,
+            "s.New().Write(1)",
+        ),
+    ] {
+        let source = format!("import {imports}\nfunc f() {{\n\t{uses}\n}}\n");
+        assert_go(text, &source, &[4]);
+    }
+    let handler = "func $F($W http.ResponseWriter, $R *http.Request) { ... }";
+    assert_go(
+        handler,
+        "import h \"net/http\"\nfunc f(w h.ResponseWriter, r *h.Request) {}\n",
+        &[3],
+    );
+    assert_go(
+        handler,
+        "import . \"net/http\"\nfunc f(w ResponseWriter, r *Request) {}\n",
+        &[3],
+    );
+    let clean = taint("src()", "sink(...)", Some("html.EscapeString(...)"));
+    let source = "package m\nimport h \"html\"\nfunc f() {\n\tsink(h.EscapeString(src()))\n\tsink(src())\n}\n";
+    assert_lines("go", clean, source, &[5]);
+}
+
+#[test]
+fn a_go_name_declared_nearer_is_not_the_package() {
+    for (body, lines) in [
+        ("func f(h T) {\n\th.Get(1)\n}", &[][..]),
+        ("func (h *T) f() {\n\th.Get(1)\n}", &[]),
+        ("func f() (h T) {\n\treturn h.Get(1)\n}", &[]),
+        // The declaration's own right side still means the package.
+        ("func f() {\n\th := h.Get(1)\n\th.Get(2)\n}", &[4]),
+        ("func f() {\n\tvar h T\n\th.Get(2)\n}", &[]),
+        (
+            "func f() {\n\tif h := g(); h.Get(1) {\n\t\th.Get(2)\n\t} else {\n\t\th.Get(3)\n\t}\n\th.Get(4)\n}",
+            &[9],
+        ),
+        (
+            "func f() {\n\t{\n\t\th := 1\n\t\th.Get(h)\n\t}\n\th.Get(1)\n}",
+            &[8],
+        ),
+        (
+            "func f() {\n\tfor _, h := range h.Get(1) {\n\t\th.Get(2)\n\t}\n\th.Get(3)\n}",
+            &[4, 7],
+        ),
+        ("func f() {\n\tfor h := 0; ; {\n\t\th.Get(2)\n\t}\n}", &[]),
+        (
+            "func f() {\n\tswitch h := x.(type) {\n\tcase int:\n\t\th.Get(2)\n\t}\n\th.Get(3)\n}",
+            &[8],
+        ),
+        (
+            "func f() {\n\tselect {\n\tcase h := <-c:\n\t\th.Get(2)\n\tcase <-c:\n\t\th.Get(3)\n\t}\n}",
+            &[8],
+        ),
+        (
+            "func f() {\n\tg := func(h T) { h.Get(1) }\n\th.Get(2)\n}",
+            &[5],
+        ),
+        ("func f() {\n\tx.h.Get(1)\n\tT{h: 1}\n\th.Get(2)\n}", &[6]),
+    ] {
+        let source = format!("import h \"net/http\"\n{body}\n");
+        assert_go("http.Get(...)", &source, lines);
+    }
+    // After a dot import, a name the file declares itself is not from the package.
+    for (body, lines) in [
+        ("func Get(x int) {}\nfunc f() {\n\tGet(1)\n}", &[][..]),
+        ("func (t T) Get(x int) {}\nfunc f() {\n\tGet(1)\n}", &[5]),
+        ("var Get = 1\nfunc f() {\n\tGet(1)\n}", &[]),
+        ("func f(Get T) {\n\tGet(1)\n}", &[]),
+        ("func f() {\n\tx.Get(1)\n\tT{Get: 1}\n}", &[]),
+    ] {
+        let source = format!("import . \"net/http\"\n{body}\n");
+        assert_go("http.Get(...)", &source, lines);
+    }
+    assert_go(
+        "http.Get",
+        "import . \"net/http\"\ntype T struct {\n\tGet int\n}\nvar x = T{Get: 1}\n",
+        &[],
+    );
+}
+
+#[test]
+fn a_go_package_of_the_project_goes_by_its_package_clause() {
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("lib/lib.go", "package real\n\nfunc F(x int) {}\n"),
+        ("lib/lib_test.go", "package real_test\n"),
+        (
+            "plain.go",
+            "package main\n\nimport \"example.com/app/lib\"\n\nfunc a() {\n\treal.F(1)\n}\n",
+        ),
+        (
+            "renamed.go",
+            "package main\n\nimport l \"example.com/app/lib\"\n\nfunc b() {\n\tl.F(1)\n}\n",
+        ),
+        (
+            "dot.go",
+            "package main\n\nimport . \"example.com/app/lib\"\n\nfunc c() {\n\tF(1)\n\tOther(1)\n\tHere(1)\n}\n",
+        ),
+        ("here.go", "package main\n\nfunc Here(x int) {}\n"),
+    ];
+    let expected = ["dot.go:6", "plain.go:6", "renamed.go:6"];
+    assert_places("go", pattern("real.$F(...)"), &files, &expected);
+    assert_places("go", pattern("lib.$F(...)"), &files, &[]);
+}
+
+#[test]
+fn watch_follows_go_package_names() {
+    let mut files = Watched::new(
+        rule("go", pattern("real.F(...)")),
+        &[
+            ("go.mod", "module example.com/app\n"),
+            ("lib/lib.go", "package lib\n\nfunc F(x int) {}\n"),
+            (
+                "a.go",
+                "package main\n\nimport l \"example.com/app/lib\"\n\nfunc b() {\n\tl.F(1)\n}\n",
+            ),
+            (
+                "b.go",
+                "package main\n\nimport . \"example.com/app/lib\"\n\nfunc c() {\n\tF(1)\n}\n",
+            ),
+        ],
+    );
+    files.check(&[]);
+    files.write(
+        "lib/lib.go",
+        "package real\n\nfunc F(x int) {}\n",
+        &["a.go:6", "b.go:6"],
+    );
+    files.write(
+        "lib/lib.go",
+        "package real\n\nfunc G(x int) {}\n",
+        &["a.go:6"],
+    );
+    files.write(
+        "lib/more.go",
+        "package real\n\nfunc F(x int) {}\n",
+        &["a.go:6", "b.go:6"],
+    );
+    files.write("c.go", "package main\n\nfunc F(x int) {}\n", &["a.go:6"]);
+    files.edit(|files| files.delete("c.go"), &["a.go:6", "b.go:6"]);
+    files.write("go.mod", "module example.com/other\n", &[]);
+    files.write("go.mod", "module example.com/app\n", &["a.go:6", "b.go:6"]);
+    files.write(
+        "a.go",
+        "package main\n\nimport l \"example.com/real\"\n\nfunc b() {\n\tl.F(1)\n}\n",
+        &["a.go:6", "b.go:6"],
+    );
+    files.change_rules(rule("go", taint("src()", "real.F(...)", None)), &[]);
+    files.write(
+        "a.go",
+        "package main\n\nimport l \"example.com/app/lib\"\n\nfunc b() {\n\tl.F(src())\n}\n",
+        &["a.go:6"],
+    );
+}

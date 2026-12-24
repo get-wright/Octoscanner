@@ -6,6 +6,7 @@ pub mod ast;
 pub mod completeness;
 pub mod ids;
 pub mod ir;
+pub mod names;
 pub mod pattern;
 pub mod program;
 pub mod report;
@@ -28,6 +29,7 @@ pub use ir::{
     LvalOffset, RawSpecMatch, Rval, RvalKind, ScopeInfo, SymbolInfo, Terminator,
     UNPACKED_ARGS_MARKER, VarBase,
 };
+pub use names::{FullName, ImportedNames, NameId, NameUse};
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,
     PatternParseError,

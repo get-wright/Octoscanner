@@ -1533,7 +1533,7 @@ fn build_program_model_with_state_inner(
 
     // 1. Determine Python import roots (explicit `--python-root` or heuristic discovery).
     let roots = resolve_python_roots(
-        summaries,
+        summaries.iter().map(|s| s.rel_path.as_str()),
         config,
         &files_by_path,
         probe,
@@ -1542,57 +1542,16 @@ fn build_program_model_with_state_inner(
     model.resolved_roots = roots.clone();
 
     // 2. Map files <-> dotted module names under the resolved roots.
-    // Packages (`pkg/__init__.py`) always shadow sibling modules (`pkg.py`) in Python.
-    let mut module_to_file: BTreeMap<String, FileId> = BTreeMap::new();
-    let mut module_is_pkg: BTreeMap<String, bool> = BTreeMap::new();
-    let mut file_to_module: FxHashMap<FileId, (String, bool)> = FxHashMap::default();
-    let insert_mod = |m2f: &mut BTreeMap<String, FileId>,
-                      mpkg: &mut BTreeMap<String, bool>,
-                      mod_name: &str,
-                      is_pkg: bool,
-                      fid: FileId| {
-        let should_insert = match mpkg.get(mod_name) {
-            None => true,
-            Some(&prev_is_pkg) => is_pkg && !prev_is_pkg,
-        };
-        if should_insert {
-            m2f.insert(mod_name.to_string(), fid);
-            mpkg.insert(mod_name.to_string(), is_pkg);
-        }
-    };
     // In path order, the order a cold scan numbers files in: a resident engine numbers a new
     // file last, and which of two files a module name means must not depend on that.
     let mut ordered_summaries: Vec<&FileIndexSummary> = summaries.to_vec();
     ordered_summaries.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-    for s in &ordered_summaries {
-        let mut assigned = false;
-        for root in &roots {
-            if let Some((mod_name, is_pkg)) = path_to_module_name(&s.rel_path, root) {
-                insert_mod(
-                    &mut module_to_file,
-                    &mut module_is_pkg,
-                    &mod_name,
-                    is_pkg,
-                    s.file_id,
-                );
-                if !assigned {
-                    file_to_module.insert(s.file_id, (mod_name, is_pkg));
-                    assigned = true;
-                }
-            }
-        }
-        if !assigned && let Some((mod_name, is_pkg)) = path_to_module_name(&s.rel_path, "") {
-            insert_mod(
-                &mut module_to_file,
-                &mut module_is_pkg,
-                &mod_name,
-                is_pkg,
-                s.file_id,
-            );
-            file_to_module.insert(s.file_id, (mod_name, is_pkg));
-        }
-    }
+    let (mut module_to_file, file_to_module) = map_modules(
+        ordered_summaries
+            .iter()
+            .map(|s| (s.rel_path.as_str(), s.file_id)),
+        &roots,
+    );
 
     // 3. Assign global FuncIds and ClassIds deterministically (sorted by path, CallableId).
 
@@ -1932,12 +1891,12 @@ struct CallResolveCtx<'a> {
 }
 
 /// Builtin exception constructors, by their naming convention.
-fn is_builtin_exception(name: &str) -> bool {
+pub(crate) fn is_builtin_exception(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
         && (name.ends_with("Error") || name.ends_with("Exception") || name.ends_with("Warning"))
 }
 
-fn is_python_builtin(name: &str) -> bool {
+pub(crate) fn is_python_builtin(name: &str) -> bool {
     matches!(
         name,
         "len"
@@ -2467,33 +2426,7 @@ impl<'a> PyResolver<'a> {
         if level == 0 {
             return module.map(str::to_string);
         }
-        let (cur_mod, is_pkg) = self.file_to_module.get(&from_file)?;
-        let mut pkg_parts: Vec<&str> = if cur_mod.is_empty() {
-            Vec::new()
-        } else {
-            cur_mod.split('.').collect()
-        };
-        // Non-package modules drop their module leaf first (level 1 = current package).
-        let pops = if *is_pkg {
-            level.saturating_sub(1)
-        } else {
-            level
-        };
-        for _ in 0..pops {
-            pkg_parts.pop();
-        }
-        if let Some(m) = module
-            && !m.is_empty()
-        {
-            for seg in m.split('.') {
-                pkg_parts.push(seg);
-            }
-        }
-        if pkg_parts.is_empty() {
-            None
-        } else {
-            Some(pkg_parts.join("."))
-        }
+        relative_module(self.file_to_module.get(&from_file)?, level, module)
     }
 
     fn locate_module_file(&mut self, mod_name: &str) -> Option<FileId> {
@@ -2795,10 +2728,83 @@ impl<'a> PyResolver<'a> {
     }
 }
 
+/// The module a relative import with `level` dots means in a file called `cur_mod`.
+pub(crate) fn relative_module(
+    (cur_mod, is_pkg): &(String, bool),
+    level: usize,
+    module: Option<&str>,
+) -> Option<String> {
+    let mut pkg_parts: Vec<&str> = if cur_mod.is_empty() {
+        Vec::new()
+    } else {
+        cur_mod.split('.').collect()
+    };
+    // Non-package modules drop their module leaf first (level 1 = current package).
+    let pops = if *is_pkg {
+        level.saturating_sub(1)
+    } else {
+        level
+    };
+    for _ in 0..pops {
+        pkg_parts.pop();
+    }
+    if let Some(m) = module
+        && !m.is_empty()
+    {
+        for seg in m.split('.') {
+            pkg_parts.push(seg);
+        }
+    }
+    if pkg_parts.is_empty() {
+        None
+    } else {
+        Some(pkg_parts.join("."))
+    }
+}
+
+/// The file each dotted module name means under `roots`, and the name of each file with whether
+/// it is a package. `files` are in path order.
+/// Packages (`pkg/__init__.py`) always shadow sibling modules (`pkg.py`) in Python.
+pub(crate) fn map_modules<'a>(
+    files: impl Iterator<Item = (&'a str, FileId)>,
+    roots: &[String],
+) -> (BTreeMap<String, FileId>, FxHashMap<FileId, (String, bool)>) {
+    let mut module_to_file: BTreeMap<String, FileId> = BTreeMap::new();
+    let mut module_is_pkg: BTreeMap<String, bool> = BTreeMap::new();
+    let mut file_to_module: FxHashMap<FileId, (String, bool)> = FxHashMap::default();
+    let mut insert_mod = |mod_name: &str, is_pkg: bool, fid: FileId| {
+        let should_insert = match module_is_pkg.get(mod_name) {
+            None => true,
+            Some(&prev_is_pkg) => is_pkg && !prev_is_pkg,
+        };
+        if should_insert {
+            module_to_file.insert(mod_name.to_string(), fid);
+            module_is_pkg.insert(mod_name.to_string(), is_pkg);
+        }
+    };
+    for (rel_path, file_id) in files {
+        let mut assigned = false;
+        for root in roots {
+            if let Some((mod_name, is_pkg)) = path_to_module_name(rel_path, root) {
+                insert_mod(&mod_name, is_pkg, file_id);
+                if !assigned {
+                    file_to_module.insert(file_id, (mod_name, is_pkg));
+                    assigned = true;
+                }
+            }
+        }
+        if !assigned && let Some((mod_name, is_pkg)) = path_to_module_name(rel_path, "") {
+            insert_mod(&mod_name, is_pkg, file_id);
+            file_to_module.insert(file_id, (mod_name, is_pkg));
+        }
+    }
+    (module_to_file, file_to_module)
+}
+
 /// Discovers Python import roots using explicit flags or reported heuristics
 /// (`pyproject.toml`, `setup.py`, `src/`, scan root).
-fn resolve_python_roots(
-    summaries: &[&FileIndexSummary],
+pub(crate) fn resolve_python_roots<'a>(
+    rel_paths: impl Iterator<Item = &'a str>,
     config: &PythonIndexConfig,
     files_by_path: &BTreeMap<String, FileId>,
     probe: &mut dyn PathExistenceProbe,
@@ -2825,8 +2831,8 @@ fn resolve_python_roots(
     // Check candidate parent directories containing `pyproject.toml` or `setup.py`.
     let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
     candidate_dirs.insert(String::new());
-    for s in summaries {
-        if let Some((dir, _)) = s.rel_path.rsplit_once('/') {
+    for rel_path in rel_paths {
+        if let Some((dir, _)) = rel_path.rsplit_once('/') {
             let mut cur = dir.to_string();
             loop {
                 candidate_dirs.insert(cur.clone());

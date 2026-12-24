@@ -829,7 +829,7 @@ fn parent_dir(rel_path: &str) -> String {
 }
 
 /// Strips a Go major-version suffix (`/v2`, `/v3`, ...) from a module path when present.
-fn strip_major_version_suffix(module_path: &str) -> Option<&str> {
+pub(crate) fn strip_major_version_suffix(module_path: &str) -> Option<&str> {
     let idx = module_path.rfind("/v")?;
     let ver = &module_path[idx + 2..];
     if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) {
@@ -1171,7 +1171,7 @@ pub fn extract_go_file_summary(
     }
 }
 
-fn extract_imports(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<GoImport>) {
+pub(crate) fn extract_imports(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<GoImport>) {
     let kids = ast.child_ids(node_id);
     // `import_declaration` or `import_spec_list`: recurse into children.
     if kids
@@ -2359,7 +2359,7 @@ struct FileImportEnv {
     cgo_aliases: BTreeSet<String>,
 }
 
-enum ImportResolveResult {
+pub(crate) enum ImportResolveResult {
     Local(String),
     MissingLocal,
     External,
@@ -2415,7 +2415,7 @@ fn match_best_module<'a, 'b>(
     best_mod
 }
 
-fn resolve_import_to_dir(
+pub(crate) fn resolve_import_to_dir(
     import_path: &str,
     from_pkg_dir: &str,
     metadata: &GoWorkspaceMetadata,

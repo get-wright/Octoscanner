@@ -7,8 +7,8 @@ use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
-    HoleKind, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind, LoopKind,
-    NormalizedAst, PatternHole,
+    HoleKind, ImportedNames, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind,
+    LoopKind, NormalizedAst, PatternHole,
 };
 use rustc_hash::FxHashMap;
 use std::ops::ControlFlow;
@@ -76,6 +76,7 @@ pub(crate) fn parse_and_lower_go(
                 incomplete,
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
+                imports: None,
                 cancelled,
                 timed_out,
             }
@@ -1103,10 +1104,12 @@ fn lower_go_tree(
             root: root_id,
             span_map: None,
             expansions: None,
+            names: ImportedNames::default(),
         },
         incomplete,
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
+        imports: None,
         cancelled,
         timed_out,
     }

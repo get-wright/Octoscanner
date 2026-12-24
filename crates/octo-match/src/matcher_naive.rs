@@ -1,11 +1,11 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::names::{Binding, bindings_equal, imported_matches, same_import};
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard,
-    is_gap, is_loop_else, is_placeholder, keywords_allow, literal_nodes_match, match_span,
-    metavariable_target, statement_alternatives, string_content_matches,
-    wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
+    literal_nodes_match, match_span, metavariable_target, statement_alternatives,
+    string_content_matches, wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -16,30 +16,30 @@ use rustc_hash::FxHashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// Metavariable binding environment stored as a compact slice of `(hole_name, AstNodeId)` pairs.
+/// Metavariable binding environment stored as a compact slice of `(hole_name, Binding)` pairs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct BindingEnv {
-    bindings: Vec<(String, AstNodeId)>,
+    bindings: Vec<(String, Binding)>,
 }
 
 impl BindingEnv {
-    fn get(&self, name: &str) -> Option<AstNodeId> {
+    fn get(&self, name: &str) -> Option<Binding> {
         self.bindings
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| *v)
     }
 
-    fn bind(&self, ast: &NormalizedAst, name: &str, node: AstNodeId) -> Option<Self> {
+    fn bind(&self, ast: &NormalizedAst, name: &str, bound: Binding) -> Option<Self> {
         if let Some(existing) = self.get(name) {
-            if nodes_structurally_equal(ast, existing, node) {
+            if same_value(ast, existing, bound) {
                 Some(self.clone())
             } else {
                 None
             }
         } else {
             let mut next = self.clone();
-            next.bindings.push((name.to_string(), node));
+            next.bindings.push((name.to_string(), bound));
             Some(next)
         }
     }
@@ -48,7 +48,7 @@ impl BindingEnv {
         let mut merged = self.clone();
         for (name, node) in &other.bindings {
             if let Some(existing) = merged.get(name) {
-                if !nodes_structurally_equal(ast, existing, *node) {
+                if !same_value(ast, existing, *node) {
                     return None;
                 }
             } else {
@@ -263,8 +263,8 @@ impl<'a> RuleMatcher<'a> {
                 if let Some(focus_name) = focus_metavariable {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
-                        if let Some(target_id) = m.env.get(focus_name) {
-                            let target_id = bound_node(target_id);
+                        if let Some(bound) = m.env.get(focus_name) {
+                            let target_id = bound.node;
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
                                 node: m.node,
@@ -395,7 +395,21 @@ impl<'a> RuleMatcher<'a> {
             };
         }
 
-        self.match_plain(pat, pat_id, src_id, env)
+        let mut out = Vec::new();
+        let holes = template_holes(pat);
+        for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &holes) {
+            let bound = filled
+                .into_iter()
+                .try_fold(env.clone(), |env, (hole, bound)| {
+                    match &pat.holes.get(hole as usize)?.kind {
+                        PatternHoleKind::Metavariable { name } => env.bind(self.ast, name, bound),
+                        _ => None,
+                    }
+                });
+            out.extend(bound);
+        }
+        out.extend(self.match_plain(pat, pat_id, src_id, env));
+        out
     }
 
     fn match_plain(
@@ -439,7 +453,7 @@ impl<'a> RuleMatcher<'a> {
                         return Vec::new();
                     };
                     metavariable_target(self.ast, src_id)
-                        .and_then(|target| env.bind(self.ast, name, target))
+                        .and_then(|target| env.bind(self.ast, name, Binding::node(target)))
                         .into_iter()
                         .collect()
                 }
@@ -452,7 +466,7 @@ impl<'a> RuleMatcher<'a> {
                     if !string_content_matches(&pat.ast, pat_id, self.ast, src_id) {
                         return Vec::new();
                     }
-                    env.bind(self.ast, name, content_binding(src_id))
+                    env.bind(self.ast, name, Binding::content(src_id))
                         .into_iter()
                         .collect()
                 }
@@ -883,13 +897,15 @@ fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) 
             .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
 }
 
+/// Whether two bindings of one metavariable agree.
+fn same_value(ast: &NormalizedAst, a: Binding, b: Binding) -> bool {
+    bindings_equal(ast, a, b).unwrap_or_else(|| nodes_structurally_equal(ast, a.node, b.node))
+}
+
 /// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
 fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    if a == b {
+    if a == b || same_import(ast, a, b) {
         return true;
-    }
-    if let Some(equal) = content_bindings_equal(ast, a, b) {
-        return equal;
     }
     let na = ast.node(a);
     let nb = ast.node(b);

@@ -1,5 +1,6 @@
 use crate::completeness::IncompleteCode;
 use crate::ids::{AstNodeId, FileId, LanguageId};
+use crate::names::ImportedNames;
 use crate::span::{ByteSpan, ExpansionTable, OriginSpan, SpanMap};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -237,6 +238,8 @@ pub struct NormalizedAst {
     pub span_map: Option<Arc<SpanMap>>,
     /// Optional macro expansion provenance table referenced by [`OriginSpan::expansion`].
     pub expansions: Option<Arc<ExpansionTable>>,
+    /// What the names in the file mean according to its imports. Empty for a rule pattern.
+    pub names: ImportedNames,
 }
 
 impl NormalizedAst {
@@ -253,6 +256,7 @@ impl NormalizedAst {
             root: AstNodeId(0),
             span_map: None,
             expansions: None,
+            names: ImportedNames::default(),
         }
     }
 

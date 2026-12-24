@@ -16,13 +16,16 @@ mod cpp_pattern;
 mod go_cfg;
 mod go_index;
 mod go_lower;
+mod go_names;
 mod go_pattern;
 mod header_lookup;
 mod index;
+mod names;
 mod parser_pool;
 mod python_cfg;
 mod python_index;
 mod python_lower;
+mod python_names;
 mod python_pattern;
 
 use octo_core::{
@@ -43,6 +46,8 @@ pub struct LoweredFile {
     pub incomplete: Vec<IncompleteSiteKey>,
     pub included_headers: Vec<IncludedHeader>,
     pub include_facts: IncludeFacts,
+    /// What a file of a language with modules imports and exports.
+    pub imports: Option<ImportFacts>,
     pub cancelled: bool,
     pub timed_out: bool,
 }
@@ -72,6 +77,7 @@ pub use index::{
     CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageFileSummary,
     LanguageIndexAdapter, ProgramIndex, PythonIndexAdapter,
 };
+pub use names::{ImportFacts, KnownNames, ProjectFile, TellsApart, known_names, resolve_names};
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, IndexedFileInput, PythonIndexConfig,
     PythonIndexState, build_program_model, build_program_model_from_summaries,
@@ -104,6 +110,7 @@ fn preprocess_and_lower_c_like(
             incomplete: Vec::new(),
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: true,
             timed_out: false,
         };
@@ -120,6 +127,7 @@ fn preprocess_and_lower_c_like(
             )],
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: false,
             timed_out: true,
         };
@@ -206,6 +214,7 @@ pub fn parse_and_lower_file_with_limits(
             incomplete: Vec::new(),
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: true,
             timed_out: false,
         };
@@ -222,16 +231,19 @@ pub fn parse_and_lower_file_with_limits(
             )],
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: false,
             timed_out: true,
         };
     }
-    match language {
+    let mut lowered = match language {
         LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
         LanguageId::Go => go_lower::parse_and_lower_go(file_id, text, limits),
         LanguageId::C => c_lower::parse_and_lower_c_original(file_id, text, limits),
         LanguageId::Cpp => cpp_lower::parse_and_lower_cpp_original(file_id, text, limits),
-    }
+    };
+    lowered.imports = resolve_names(&mut lowered.ast, &KnownNames::default());
+    lowered
 }
 
 /// Registry of language adapters implementing `PatternLanguageHost`.

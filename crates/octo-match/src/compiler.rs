@@ -6,7 +6,7 @@ use crate::semantics::{
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
-    ExactnessDefaults, HoleKind, IndirectArgConstraint, IndirectSinkHint, LanguageId,
+    ExactnessDefaults, FullName, HoleKind, IndirectArgConstraint, IndirectSinkHint, LanguageId,
     ParsedPattern, PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode,
     RuleId, RuleMode, Severity, TaintClauseKind,
 };
@@ -140,6 +140,17 @@ impl CompiledRuleSet {
             compiled_rules,
             plan,
         }
+    }
+
+    /// Whether some rule can tell that a name in a file means `new` and not `old`. A file whose
+    /// names change only in other ways gives the same results.
+    pub fn tells_names_apart(
+        &self,
+        language: LanguageId,
+        old: &FullName,
+        new: &[FullName],
+    ) -> bool {
+        self.plan.names.tell_apart(language, old, new)
     }
 
     /// Compares `self` (old) against `next` (new) by rule name, separating presentation-only
