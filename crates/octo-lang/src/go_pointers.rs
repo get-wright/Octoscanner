@@ -11,9 +11,9 @@ pub(crate) struct Pointee {
     pub(crate) assignment: AstNodeId,
     /// The expression `&x`.
     pub(crate) address: AstNodeId,
-    /// Whether the variable may have been written to since. The address was clean if a sanitizer
-    /// matches it, but what is there now may not be.
-    pub(crate) is_changed: bool,
+    /// Whether something may have been written to `var` since. A sanitizer that matches the address
+    /// then no longer holds. [`Pointers::is_changed`] also looks at what `var` itself points to.
+    pub(crate) is_written: bool,
 }
 
 #[derive(Default)]
@@ -54,14 +54,21 @@ impl Pointers {
         self.possible.clear();
     }
 
-    /// The variables that may be the same as `var` under another name, if `var` is a variable, or
-    /// what the pointer `var` points to.
+    /// Each pointer that may still point to a variable, with the variable.
+    pub(crate) fn possible(&self) -> impl Iterator<Item = (SymbolId, VarBase)> {
+        self.possible.iter().map(|(&pointer, &var)| (pointer, var))
+    }
+
+    /// What else to write when something is written to `var`: the pointers that may still point to
+    /// it, and the variable that it may still point to.
     pub(crate) fn other_names(&self, var: VarBase) -> Vec<VarBase> {
-        let pairs = self.possible.iter().map(|(&p, &x)| (VarBase::Local(p), x));
-        let others = pairs.filter_map(|(pointer, pointee)| match var {
-            _ if var == pointer => Some(pointee),
-            _ if var == pointee => Some(pointer),
-            _ => None,
+        let others = self.possible().filter_map(|(pointer, pointee)| {
+            let pointer = VarBase::Local(pointer);
+            match var {
+                _ if var == pointer => Some(pointee),
+                _ if var == pointee => Some(pointer),
+                _ => None,
+            }
         });
         others.collect()
     }
@@ -76,17 +83,20 @@ impl Pointers {
         std::iter::successors(Some(var), next).take(self.known.len() + 1)
     }
 
-    /// Follows that something may have been written to the variables that `is_written` tells.
-    pub(crate) fn note_write(&mut self, is_written: impl Fn(VarBase) -> bool) {
-        let changed: Vec<SymbolId> = self
-            .known()
-            .filter(|(_, pointee)| self.chain(pointee.var).any(&is_written))
-            .map(|(pointer, _)| pointer)
-            .collect();
-        for pointer in changed {
-            self.known
-                .entry(pointer)
-                .and_modify(|p| p.is_changed = true);
+    /// Whether `pointer` may lead to something else than when it was assigned.
+    pub(crate) fn is_changed(&self, pointer: SymbolId) -> bool {
+        self.chain(VarBase::Local(pointer)).any(|var| match var {
+            VarBase::Local(pointer) => self.get(pointer).is_some_and(|p| p.is_written),
+            _ => false,
+        })
+    }
+
+    /// Follows that something may have been written to what `pointers` point to.
+    pub(crate) fn mark_written<'a>(&mut self, pointers: impl Iterator<Item = &'a SymbolId>) {
+        for pointer in pointers {
+            if let Some(pointee) = self.known.get_mut(pointer) {
+                pointee.is_written = true;
+            }
         }
     }
 }

@@ -363,6 +363,29 @@ func f() {
 	sink(x.v) //~ report
 }
 
+=== assignment-target-and-its-pointer
+package m
+
+var isOn = true
+
+func same() {
+	x := "ok"
+	p := &x
+	p, *p = p, src()
+	sink(*p) //~ report, gap no-issue: a pointer and what it points to in one assignment
+}
+
+func afterBranch() {
+	x := "ok"
+	p := &x
+	if isOn {
+		sink("ok")
+	}
+	p, *p = &x, src()
+	sink(x) //~ report, gap no-issue: a pointer and what it points to in one assignment
+	sink(*p) //~ report, gap no-issue: a pointer and what it points to in one assignment
+}
+
 === switch
 package m
 

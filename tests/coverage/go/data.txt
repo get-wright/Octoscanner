@@ -735,6 +735,115 @@ func f() {
 	sink(*p) //~ report
 }
 
+=== source-is-assignment-of-address-after-branch
+--- rule
+mode: taint
+pattern-sources: [{pattern: "$P := &$X", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func f(isOn bool) {
+	x := T{}
+	p := &x
+	p.w = "ok"
+	if isOn {
+		sink("ok")
+	}
+	sink(p) //~ report
+	sink(x)
+}
+
+=== source-is-address-of-overwritten-field
+--- rule
+mode: taint
+pattern-sources: [{pattern: "&x", exact: true}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+type T struct{ v, w string }
+
+func f() {
+	x := T{}
+	p := &x
+	p.v = "ok"
+	sink(p.v) //~ clean, gap no-issue: rule on an address, and a field that is overwritten
+	sink(p.w) //~ report
+}
+
+=== address-taken-before-variable-changes
+package m
+
+type T struct{ v string }
+
+var isOn = true
+
+func load(t *T) error {
+	t.v = src()
+	return nil
+}
+
+func byFunction() {
+	var x T
+	p, err := &x, load(&x)
+	if err != nil {
+		return
+	}
+	sink(p.v) //~ report
+}
+
+func byAssignment() {
+	x, p := "ok", new(string)
+	x, p = src(), &x
+	if isOn {
+		sink("ok")
+	}
+	sink(*p) //~ report
+}
+
+func cleaned() {
+	x, p := src(), new(string)
+	x, p = "ok", &x
+	if isOn {
+		sink("ok")
+	}
+	sink(*p)
+}
+
+=== variable-changes-after-pointer-is-passed
+package m
+
+type T struct{ v string }
+
+func (t *T) load() { t.v = src() }
+
+func fill(t *T) { t.v = src() }
+
+func show(q **T) { sink("ok") }
+
+func method() {
+	x := T{}
+	p := &x
+	q := &p
+	show(q)
+	x.load()
+	sink(p.v) //~ report
+	sink((*q).v) //~ report
+}
+
+func function() {
+	x, y := T{}, T{}
+	p := &x
+	show(&p)
+	fill(&y)
+	sink(p.v)
+	fill(&x)
+	sink(p.v) //~ report
+}
+
 === out-parameter
 package m
 

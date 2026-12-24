@@ -565,11 +565,23 @@ struct BreakTarget {
 enum Target {
     /// A variable, which `:=` declares only after the value.
     Name(AstNodeId),
-    /// `is_through` if it is `*p` and only `p` itself can stand for what it points to.
+    /// `is_through` for a `*p` where it is not known what `p` points to. The value is then stored in
+    /// `p` itself, which counts as written through.
     Place {
         place: Option<Lval>,
         is_through: bool,
     },
+}
+
+/// Where a value is in the code.
+type Position = (Option<AstNodeId>, OriginSpan);
+
+/// An address `&x` that is assigned to something.
+struct Address {
+    var: VarBase,
+    node: AstNodeId,
+    /// The first instruction after the address was evaluated.
+    next_instr: u32,
 }
 
 struct CfgBuilder<'a, 'r> {
@@ -755,41 +767,37 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             Vec::new()
         };
         self.update_pointers(&shared);
-        self.note_write(&kind);
+        let pointees = self.pointers.known();
+        let pointees = pointees.filter(|(_, pointee)| self.may_write(&kind, pointee.var));
+        let written: Vec<SymbolId> = pointees.map(|(pointer, _)| pointer).collect();
+        self.pointers.mark_written(written.iter().chain(&shared));
+        let names = self.pointers.possible();
+        let names = names.filter(|&(_, var)| is_call && self.may_write(&kind, var));
+        let names: Vec<(SymbolId, VarBase)> = names.collect();
+
         let id = self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
         for pointer in shared {
             let pointer = VarBase::Local(pointer);
             self.add_silently(self.last_pointed(pointer), pointer, &[]);
         }
+        for (pointer, var) in names {
+            self.add_silently(VarBase::Local(pointer), var, &[]);
+        }
         id
     }
 
-    /// Follows which variables behind known pointers `kind` may write to.
-    fn note_write(&mut self, kind: &IlInstrKind) {
-        if self.pointers.known().next().is_none() {
-            return;
-        }
-        let mut written = BTreeSet::new();
-        let mut may_run_code = false;
+    /// Whether `kind` may write to `var`. The code that a call runs may write to what it gets, and
+    /// to what other functions use as well.
+    fn may_write(&self, kind: &IlInstrKind, var: VarBase) -> bool {
         match kind {
-            IlInstrKind::Assign { dst, .. } => {
-                written.insert(dst.base);
-            }
-            IlInstrKind::Call(call) if matches!(call.callee, CallTarget::Inner { .. }) => {}
+            IlInstrKind::Assign { dst, .. } => dst.base == var,
+            IlInstrKind::Call(call) if matches!(call.callee, CallTarget::Inner { .. }) => false,
             IlInstrKind::Call(_) | IlInstrKind::Opaque { .. } => {
-                kind.for_each_read(&mut |_, place| {
-                    written.insert(place.base);
-                });
-                may_run_code = true;
+                let mut is_read = false;
+                kind.for_each_read(&mut |_, place| is_read |= place.base == var);
+                is_read || self.is_shared(var)
             }
         }
-        if may_run_code {
-            let shared = self.pointers.known().filter(|&(pointer, pointee)| {
-                self.is_shared(VarBase::Local(pointer)) || self.is_shared(pointee.var)
-            });
-            written.extend(shared.map(|(_, pointee)| pointee.var));
-        }
-        self.pointers.note_write(|var| written.contains(&var));
     }
 
     /// Adds what is in the part `offsets` of `from` to the same part of `to`.
@@ -1141,8 +1149,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     }
 
     /// Evaluates the right side of the assignment `id`. Gives a value for each target, and the
-    /// variable whose address the value is.
-    fn lower_assigned(&mut self, id: AstNodeId) -> Vec<(Rval, Option<VarBase>)> {
+    /// address if the value is one.
+    fn lower_assigned(&mut self, id: AstNodeId) -> Vec<(Rval, Option<Address>)> {
         let &[lhs, rhs, ..] = self.ast.child_ids(id) else {
             return Vec::new();
         };
@@ -1190,16 +1198,21 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         // Case 2: Parallel assignment `a, b := e1, e2` or single `a := e1`.
         // Eagerly evaluate all RHS expressions into temps before writing any LHS (handles `a, b = b, a`).
         let pair_count = lhs_items.len().min(rhs_items.len());
-        let mut staged: Vec<(Rval, Option<VarBase>)> = Vec::with_capacity(pair_count);
+        let mut staged: Vec<(Rval, Option<Address>)> = Vec::with_capacity(pair_count);
         for &r_node in &rhs_items {
-            let addr_target = self.addressed_var(r_node);
-            let rv = match addr_target {
+            let addressed = self.addressed_var(r_node);
+            let rv = match addressed {
                 // `pp := &p` is followed, so `p` still is.
                 Some(var) => self.lower_address(r_node, var),
                 None => self.lower_expr(r_node, false),
             };
             let rv = if pair_count > 1 { self.stage(rv) } else { rv };
-            staged.push((rv, addr_target));
+            let address = addressed.map(|var| Address {
+                var,
+                node: r_node,
+                next_instr: self.next_instr,
+            });
+            staged.push((rv, address));
         }
 
         staged
@@ -1207,12 +1220,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
     /// Evaluates the left side of the assignment `id`.
     fn lower_targets(&mut self, id: AstNodeId) -> Vec<Target> {
-        let targets = self.ast.child_ids(id).first();
-        let targets = targets.map_or(Vec::new(), |&lhs| self.list_items(lhs));
-        targets
-            .into_iter()
-            .map(|id| self.lower_target(id))
-            .collect()
+        let Some(&lhs) = self.ast.child_ids(id).first() else {
+            return Vec::new();
+        };
+        let targets = self.list_items(lhs).into_iter();
+        targets.map(|target| self.lower_target(target)).collect()
     }
 
     /// Assigns `values` to the `targets` of the assignment `id`.
@@ -1220,13 +1232,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         &mut self,
         id: AstNodeId,
         targets: Vec<Target>,
-        values: Vec<(Rval, Option<VarBase>)>,
+        values: Vec<(Rval, Option<Address>)>,
     ) {
         let is_short_decl =
             self.ast.op_text(id) == ":=" || self.ast.node(id).detail == AstNodeDetail::VarDecl;
         let origin = self.ast.origin_span(id);
-        for (target, (src, addr_target)) in targets.into_iter().zip(values) {
-            self.assign_to((id, origin), target, src, is_short_decl, addr_target);
+        for (target, (src, address)) in targets.into_iter().zip(values) {
+            self.assign_to((id, origin), target, src, is_short_decl, address);
         }
     }
 
@@ -1237,20 +1249,20 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         let is_through = self
             .deref_operand(id)
-            .is_some_and(|pointer| self.pointed_var(pointer).is_none());
+            .is_some_and(|pointer| self.known_pointer(pointer).is_none());
         let place = self.lower_lval(id, false);
         Target::Place { place, is_through }
     }
 
-    /// Assigns `src` to `target` in the statement `id`, which a trace shows at `origin`. `points_to`
-    /// is the variable whose address `src` is.
+    /// Assigns `src` to `target` in the statement `id`, which a trace shows at `origin`. `address` is
+    /// what `src` is, if it is one.
     fn assign_to(
         &mut self,
         (id, origin): (AstNodeId, OriginSpan),
         target: Target,
         src: Rval,
         is_short_decl: bool,
-        points_to: Option<VarBase>,
+        address: Option<Address>,
     ) {
         let (place, is_through) = match target {
             Target::Name(name) => (self.lower_lval(name, is_short_decl), false),
@@ -1265,12 +1277,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             if is_through {
                 self.written_through.insert(symbol);
             } else {
-                let pointee = points_to.zip(src.origin_ast);
-                let pointee = pointee.map(|(var, address)| Pointee {
-                    var,
+                let pointee = address.map(|address| Pointee {
+                    var: address.var,
                     assignment: id,
-                    address,
-                    is_changed: false,
+                    address: address.node,
+                    is_written: self.is_written_since(address.next_instr, address.var),
                 });
                 self.pointers.assign(symbol, pointee);
             }
@@ -1290,17 +1301,33 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.ast.child_ids(id).first().copied().filter(|_| is_deref)
     }
 
-    /// The variable that the value of `id` is known to be the address of.
-    fn pointed_var(&mut self, id: AstNodeId) -> Option<VarBase> {
-        let pointer = if self.ast.node(id).kind == AstNodeKind::Identifier {
+    /// Whether an instruction of this block from `first_instr` on may have written to `var`.
+    fn is_written_since(&self, first_instr: u32, var: VarBase) -> bool {
+        let instrs = self.blocks[self.current_bb.0 as usize].instrs.iter().rev();
+        instrs
+            .take_while(|instr| instr.id.0 >= first_instr)
+            .any(|instr| self.may_write(&instr.kind, var))
+    }
+
+    /// The variable that `id` reads, `p` or `*pp`, if it is known what that points to.
+    fn known_pointer(&mut self, id: AstNodeId) -> Option<SymbolId> {
+        let var = if self.ast.node(id).kind == AstNodeKind::Identifier {
             let (symbol, is_global) = self.resolver.resolve_read(id)?;
-            (!is_global).then_some(symbol)?
+            (!is_global).then_some(VarBase::Local(symbol))?
         } else {
-            match self.pointed_var(self.deref_operand(id)?)? {
-                VarBase::Local(symbol) => symbol,
-                _ => return None,
-            }
+            let outer = self.known_pointer(self.deref_operand(id)?)?;
+            self.pointers.get(outer)?.var
         };
+        match var {
+            VarBase::Local(symbol) => self.pointers.get(symbol).map(|_| symbol),
+            _ => None,
+        }
+    }
+
+    /// What the pointer `id` points to, if that is known. From here on, a rule that matches the
+    /// address in the pointer has its effect on `id`.
+    fn follow_pointer(&mut self, id: AstNodeId) -> Option<VarBase> {
+        let pointer = self.known_pointer(id)?;
         let pointee = self.pointers.get(pointer)?;
         let at = |id| (id, self.ast.node(id).span);
         let name = self.ast.child_ids(pointee.address)[0];
@@ -1308,34 +1335,28 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.addresses.insert(pointee.address, at(name));
         // Last, since `p, q := &x, &y` has several addresses.
         self.addresses.insert(name, at(pointee.assignment));
-        if pointee.is_changed {
+        if self.pointers.is_changed(pointer) {
             self.changed_since_address.insert(id);
         }
         Some(pointee.var)
     }
 
-    /// The value of `id`, a pointer to `var`.
-    fn address_of(&self, var: VarBase, id: Option<AstNodeId>, origin: OriginSpan) -> Rval {
+    /// The address of `var` as the value of the expression at `whole`, which names `var` at `name`.
+    fn address_of(&self, var: VarBase, whole: Position, name: Position) -> Rval {
         // What a pointer to a pointer leads to is only up to date in the last variable.
-        let var = RvalKind::Var(whole_var(self.last_pointed(var), id, origin));
-        Rval::new(
-            id,
-            origin,
-            RvalKind::Unary(Box::new(Rval::new(id, origin, var))),
-        )
+        let var = whole_var(self.last_pointed(var), name.0, name.1);
+        let var = Rval::new(name.0, name.1, RvalKind::Var(var));
+        Rval::new(whole.0, whole.1, RvalKind::Unary(Box::new(var)))
     }
 
     /// The value of the expression `&x`, where `address` is that and `var` is `x`.
     fn lower_address(&self, address: AstNodeId, var: VarBase) -> Rval {
-        let origin = |id| self.ast.origin_span(id);
         let name = self.ast.child_ids(address)[0];
-        let var = whole_var(self.last_pointed(var), Some(name), origin(name));
-        let var = Rval::new(Some(name), origin(name), RvalKind::Var(var));
-        Rval::new(
-            Some(address),
-            origin(address),
-            RvalKind::Unary(Box::new(var)),
-        )
+        self.address_of(var, self.position(address), self.position(name))
+    }
+
+    fn position(&self, id: AstNodeId) -> Position {
+        (Some(id), self.ast.origin_span(id))
     }
 
     /// Follows that the code at `origin` gets the address of `var`. If that is a pointer itself, it
@@ -1359,22 +1380,29 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.pointers.chain(var).last().unwrap_or(var)
     }
 
-    /// Gives each of `pointers` its value: a copy of what it points to. It still has that if nothing
-    /// was written there.
+    /// Gives each of `pointers` its value, a copy of what it points to, unless it still has that.
     fn update_pointers(&mut self, pointers: &[SymbolId]) {
-        let nowhere = self.outside_of_rules();
+        let nowhere = (None, self.outside_of_rules());
         for &pointer in pointers {
-            let Some(pointee) = self.pointers.get(pointer).filter(|p| p.is_changed) else {
+            let Some(pointee) = self.pointers.get(pointer) else {
                 continue;
             };
-            // A source that matches `&x` still holds, but a sanitizer does not.
-            let var = self.address_of(pointee.var, None, nowhere);
-            let origin = self.ast.origin_span(pointee.address);
-            let address = Rval::new(Some(pointee.address), origin, RvalKind::Literal);
-            let both = RvalKind::Binary(Box::new(var), Box::new(address));
-            let src = Rval::new(None, nowhere, both);
-            self.assign_silently(Lval::local(pointer, None, nowhere), src);
+            if !self.pointers.is_changed(pointer) {
+                continue;
+            }
+            let var = self.address_of(pointee.var, nowhere, nowhere);
+            let both = RvalKind::Binary(Box::new(var), Box::new(self.rules_on(pointee.address)));
+            let src = Rval::new(None, nowhere.1, both);
+            self.assign_silently(Lval::local(pointer, None, nowhere.1), src);
         }
+    }
+
+    /// A clean `&x` at the place of `address`: it has only the taint of sources that match there.
+    fn rules_on(&self, address: AstNodeId) -> Rval {
+        let (name, name_origin) = self.position(self.ast.child_ids(address)[0]);
+        let name = Rval::new(name, name_origin, RvalKind::Literal);
+        let (address, origin) = self.position(address);
+        Rval::new(address, origin, RvalKind::Unary(Box::new(name)))
     }
 
     /// Stops following which variable each pointer points to. What is written to the variable from
@@ -2012,7 +2040,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// The place that a field or element of `id` is in. A pointer that is not known to point to a
     /// certain variable stands for what it points to.
     fn lower_place(&mut self, id: AstNodeId) -> Option<Lval> {
-        match self.pointed_var(id) {
+        match self.follow_pointer(id) {
             Some(var) => Some(whole_var(var, Some(id), self.ast.origin_span(id))),
             None => self.lower_lval(id, false),
         }
@@ -2108,9 +2136,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn lower_expr(&mut self, id: AstNodeId, as_stmt_step: bool) -> Rval {
         let node = self.ast.node(id);
         let origin = self.ast.origin_span(id);
-        if let Some(var) = self.pointed_var(id) {
+        if let Some(var) = self.follow_pointer(id) {
             self.hand_out(var, origin);
-            return self.address_of(var, Some(id), origin);
+            return self.address_of(var, self.position(id), self.position(id));
         }
         match node.kind {
             AstNodeKind::Literal => Rval::new(Some(id), origin, RvalKind::Literal),
@@ -2180,7 +2208,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 };
                 if self.deref_operand(id).is_some()
-                    && let Some(var) = self.pointed_var(operand)
+                    && let Some(var) = self.follow_pointer(operand)
                 {
                     let var = whole_var(var, Some(id), origin);
                     return Rval::new(Some(id), origin, RvalKind::Var(var));
