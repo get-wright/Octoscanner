@@ -10,12 +10,12 @@
 
 use crate::ParseLimits;
 use crate::go_index::{GoImportAlias, extract_imports, strip_major_version_suffix};
-use crate::names::{Import, ImportTargets, Meaning, name_hash};
+use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName, ImportedNames,
+    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
     ImportedNamesBuilder, NormalizedAst,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -24,8 +24,8 @@ use std::sync::Arc;
 pub struct GoImports {
     pub(crate) uses: BTreeSet<Import>,
     pub(crate) package: Box<str>,
-    /// Hashes of the capitalized names declared at the top level. Sorted.
-    pub(crate) declared: Vec<u64>,
+    /// The capitalized names declared at the top level.
+    pub(crate) declared: BTreeSet<Box<str>>,
 }
 
 /// The name an import stands for as far as its path tells.
@@ -64,13 +64,13 @@ pub(crate) fn resolve(
     ast: &NormalizedAst,
     targets: &ImportTargets,
     limits: &ParseLimits<'_>,
-) -> Option<(ImportedNames, GoImports)> {
+) -> Option<ResolvedNames> {
     let mut resolver = Resolver {
         ast,
         targets,
         renamed: FxHashMap::default(),
         dots: Vec::new(),
-        declared: FxHashSet::default(),
+        declared: BTreeSet::new(),
         local: Vec::new(),
         names: ImportedNamesBuilder::default(),
         uses: BTreeSet::new(),
@@ -118,18 +118,15 @@ pub(crate) fn resolve(
             resolver.walk(id);
         }
     }
-    let mut declared: Vec<u64> = resolver
-        .declared
-        .iter()
-        .map(|name| name_hash(name))
-        .collect();
-    declared.sort_unstable();
-    let facts = GoImports {
-        uses: resolver.uses,
-        package: package.into(),
-        declared,
-    };
-    Some((resolver.names.finish(), facts))
+    Some(ResolvedNames {
+        names: resolver.names.finish(),
+        facts: Some(ImportFacts::Go(GoImports {
+            uses: resolver.uses,
+            package: package.into(),
+            declared: resolver.declared,
+        })),
+        exceeded: false,
+    })
 }
 
 struct Resolver<'a> {
@@ -139,7 +136,7 @@ struct Resolver<'a> {
     renamed: FxHashMap<String, Import>,
     /// The paths of dot imports.
     dots: Vec<Arc<str>>,
-    declared: FxHashSet<&'a str>,
+    declared: BTreeSet<Box<str>>,
     /// Names declared in the blocks around the current node, innermost last.
     local: Vec<&'a str>,
     names: ImportedNamesBuilder,
@@ -154,7 +151,7 @@ impl<'a> Resolver<'a> {
     fn declare_top(&mut self, id: AstNodeId) {
         let name = self.ast.node_text(id);
         if self.ast.node(id).kind == AstNodeKind::Identifier && is_exported(name) {
-            self.declared.insert(name);
+            self.declared.insert(name.into());
         }
     }
 
@@ -393,7 +390,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn record(&mut self, id: AstNodeId, import: Import) {
-        for name in Meaning::of(import.clone()).names("", self.targets, name_alone) {
+        for name in Meaning::of(import.clone()).names(self.targets, name_alone) {
             let name = self.names.intern(&name);
             self.names.insert(id, name);
         }

@@ -87,17 +87,16 @@ impl Meaning {
         self.own || self.imports.iter().any(|import| !import.star)
     }
 
-    /// The names that `meaning.attributes` has. `alone` tells them for an import of which the
-    /// project says nothing.
+    /// The names it stands for. `alone` tells them for an import of which the project says
+    /// nothing.
     pub(crate) fn names(
         &self,
-        attributes: &str,
         targets: &ImportTargets,
         alone: impl Fn(&Import) -> Option<FullName>,
     ) -> Vec<FullName> {
-        match targets.get(self, attributes) {
+        match targets.get(self, "") {
             Some(names) => names.to_vec(),
-            None => self.names_alone(attributes, alone),
+            None => self.names_alone("", alone),
         }
     }
 
@@ -117,25 +116,6 @@ impl Meaning {
                 ..name
             })
             .collect()
-    }
-}
-
-/// What a file's names were found to mean, each with the attributes read from it.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct UsedImports {
-    names: BTreeMap<Meaning, BTreeSet<Box<str>>>,
-}
-
-impl UsedImports {
-    pub(crate) fn add(&mut self, meaning: &Meaning, attributes: &str) {
-        if !self.names.contains_key(meaning) {
-            self.names.insert(meaning.clone(), BTreeSet::new());
-        }
-        if let Some(known) = self.names.get_mut(meaning)
-            && !known.contains(attributes)
-        {
-            known.insert(attributes.into());
-        }
     }
 }
 
@@ -186,44 +166,22 @@ pub(crate) fn resolve(
     targets: &ImportTargets,
     limits: &ParseLimits<'_>,
 ) -> Option<ResolvedNames> {
-    let (names, facts, exceeded) = match ast.language {
-        LanguageId::Python => {
-            let found = python_names::resolve(ast, targets, limits)?;
-            let facts = ImportFacts::Python(found.imports);
-            (found.names, Some(facts), found.exceeded)
-        }
-        LanguageId::Go => {
-            let (names, imports) = go_names::resolve(ast, targets, limits)?;
-            (names, Some(ImportFacts::Go(imports)), false)
-        }
-        LanguageId::Cpp => (cpp_names::resolve(ast, limits)?, None, false),
-        LanguageId::C => (ImportedNames::default(), None, false),
+    let names = match ast.language {
+        LanguageId::Python => return python_names::resolve(ast, targets, limits),
+        LanguageId::Go => return go_names::resolve(ast, targets, limits),
+        LanguageId::Cpp => cpp_names::resolve(ast, limits)?,
+        LanguageId::C => ImportedNames::default(),
     };
     Some(ResolvedNames {
         names,
-        facts,
-        exceeded,
+        facts: None,
+        exceeded: false,
     })
-}
-
-/// Only the hashes of names that are looked up, never listed, are kept.
-pub(crate) fn name_hash(name: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = rustc_hash::FxHasher::default();
-    name.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// Returns the rules of a language whose results may differ in a file in which something no
 /// longer has one of these names, or has it now.
 pub type RulesThatTell<'a> = dyn Fn(LanguageId, &BTreeSet<&str>) -> Vec<RuleId> + Sync + 'a;
-
-/// A file as following its imports needs it.
-pub struct ProjectFile<'a> {
-    pub file: FileId,
-    pub rel_path: &'a str,
-    pub facts: &'a ImportFacts,
-}
 
 /// What following the imports of a project's files into its other files gives.
 #[derive(Debug, Default)]
@@ -259,9 +217,10 @@ impl PathExistenceProbe for Asking<'_> {
     }
 }
 
-/// Follows what the files of a project import into its other files.
-pub fn follow_imports(
-    files: &[ProjectFile<'_>],
+/// Follows what the files of a project import into its other files. Each comes with its path and
+/// what it imports.
+pub fn follow_imports<'a>(
+    files: impl Iterator<Item = (FileId, &'a str, &'a ImportFacts)>,
     python: &PythonIndexConfig,
     go: &GoWorkspaceMetadata,
     probe: &mut dyn PathExistenceProbe,
@@ -272,6 +231,16 @@ pub fn follow_imports(
         probe,
         asked: BTreeSet::new(),
     };
+    let (mut python_files, mut go_files) = (Vec::new(), Vec::new());
+    for (file, rel_path, facts) in files {
+        match facts {
+            ImportFacts::Python(imports) => python_files.push((rel_path, file, imports)),
+            ImportFacts::Go(imports) => go_files.push((rel_path, file, imports)),
+        }
+    }
+    // In path order, so that watching and a cold scan look at them the same way.
+    python_files.sort_unstable_by_key(|&(rel_path, file, _)| (rel_path, file));
+    go_files.sort_unstable_by_key(|&(rel_path, file, _)| (rel_path, file));
     let mut followed = FollowedImports::default();
     let mut add = |(file, found): (FileId, Following)| {
         if found.exceeded {
@@ -281,10 +250,10 @@ pub fn follow_imports(
             followed.files.insert(file, found.file);
         }
     };
-    follow_python(files, python, &mut probe, rules_that_tell, pool)
+    follow_python(&python_files, python, &mut probe, rules_that_tell, pool)
         .into_iter()
         .for_each(&mut add);
-    follow_go(files, go, &mut probe, rules_that_tell)
+    follow_go(&go_files, go, &mut probe, rules_that_tell)
         .into_iter()
         .for_each(&mut add);
     followed.asked = probe.asked;
@@ -340,34 +309,23 @@ struct GoPackage<'a> {
 
 impl GoPackage<'_> {
     fn declares(&self, name: &str) -> bool {
-        let hash = name_hash(name);
-        let mut files = self.files.iter();
-        files.any(|file| file.declared.binary_search(&hash).is_ok())
+        self.files.iter().any(|file| file.declared.contains(name))
     }
 }
 
 fn follow_go(
-    files: &[ProjectFile<'_>],
+    files: &[(&str, FileId, &GoImports)],
     metadata: &GoWorkspaceMetadata,
     probe: &mut dyn PathExistenceProbe,
     rules_that_tell: &RulesThatTell<'_>,
 ) -> Vec<(FileId, Following)> {
-    let mut go: Vec<(&str, FileId, &GoImports)> = files
-        .iter()
-        .filter_map(|file| match file.facts {
-            ImportFacts::Go(imports) => Some((file.rel_path, file.file, imports)),
-            ImportFacts::Python(_) => None,
-        })
-        .collect();
-    // In path order, so that watching and a cold scan read a directory the same way.
-    go.sort_unstable_by_key(|&(rel_path, file, _)| (rel_path, file));
     let dir_of = |rel_path: &'_ str| rel_path.rfind('/').unwrap_or(0);
     // `m_test` in the directory of `m` is a package of its own, which nothing imports.
     let is_test = |rel_path: &str, imports: &GoImports| {
         rel_path.ends_with("_test.go") && imports.package.ends_with("_test")
     };
     let mut packages: BTreeMap<(&str, bool), GoPackage<'_>> = BTreeMap::new();
-    for &(rel_path, _, imports) in &go {
+    for &(rel_path, _, imports) in files {
         let at = (&rel_path[..dir_of(rel_path)], is_test(rel_path, imports));
         let package = packages.entry(at).or_default();
         if package.name.is_empty() {
@@ -378,7 +336,7 @@ fn follow_go(
     let dirs = packages.keys().filter(|(_, is_test)| !is_test);
     let dirs: BTreeSet<String> = dirs.map(|(dir, _)| dir.to_string()).collect();
     let mut probed = BTreeSet::new();
-    let mut follow = |(rel_path, file, imports): (&str, FileId, &GoImports)| {
+    let follow = |&(rel_path, file, imports): &(&str, FileId, &GoImports)| {
         let dir = &rel_path[..dir_of(rel_path)];
         let mut found = Following::default();
         for import in &imports.uses {
@@ -403,34 +361,26 @@ fn follow_go(
         }
         (file, found.finish(LanguageId::Go, rules_that_tell))
     };
-    go.into_iter().map(&mut follow).collect()
+    files.iter().map(follow).collect()
 }
 
 fn follow_python(
-    files: &[ProjectFile<'_>],
+    files: &[(&str, FileId, &PythonImports)],
     config: &PythonIndexConfig,
     probe: &mut dyn PathExistenceProbe,
     rules_that_tell: &RulesThatTell<'_>,
     pool: Option<&rayon::ThreadPool>,
 ) -> Vec<(FileId, Following)> {
-    let mut python: Vec<(&str, FileId, &PythonImports)> = files
-        .iter()
-        .filter_map(|file| match file.facts {
-            ImportFacts::Python(imports) => Some((file.rel_path, file.file, imports)),
-            ImportFacts::Go(_) => None,
-        })
-        .collect();
-    python.sort_unstable_by_key(|&(rel_path, file, _)| (rel_path, file));
-    let by_path = python
+    let by_path = files
         .iter()
         .map(|&(rel_path, file, _)| (rel_path.to_string(), file))
         .collect();
-    let paths = python.iter().map(|&(rel_path, _, _)| rel_path);
+    let paths = files.iter().map(|&(rel_path, _, _)| rel_path);
     let roots = resolve_python_roots(paths, config, &by_path, probe, &mut BTreeSet::new());
-    let files = python.iter().map(|&(rel_path, file, _)| (rel_path, file));
+    let places = files.iter().map(|&(rel_path, file, _)| (rel_path, file));
     let project = PythonProject {
-        modules: PythonModules::new(files, roots),
-        exports: python
+        modules: PythonModules::new(places, roots),
+        exports: files
             .iter()
             .map(|&(_, file, imports)| (file, &imports.exports))
             .collect(),
@@ -440,8 +390,8 @@ fn follow_python(
         (file, found.finish(LanguageId::Python, rules_that_tell))
     };
     match pool {
-        Some(pool) => pool.install(|| python.par_iter().map(follow).collect()),
-        None => python.iter().map(follow).collect(),
+        Some(pool) => pool.install(|| files.par_iter().map(follow).collect()),
+        None => files.iter().map(follow).collect(),
     }
 }
 
@@ -456,7 +406,7 @@ const MAX_STEPS: usize = 32;
 impl PythonProject<'_> {
     fn follow_file(&self, file: FileId, imports: &PythonImports) -> Following {
         let mut found = Following::default();
-        for (meaning, used) in &imports.uses.names {
+        for (meaning, used) in &imports.uses {
             for attributes in used {
                 // The longest name, then what each attribute is read from.
                 let mut attributes = &**attributes;
@@ -607,9 +557,9 @@ impl PythonProject<'_> {
                 (module, rest) = (inner, after);
                 continue;
             };
-            let meaning = match exports.imports(attribute) {
+            let meaning = match exports.imported.get(attribute) {
                 Some(meaning) => meaning.clone(),
-                None if exports.defines(attribute) => return,
+                None if exports.defined.contains(attribute) => return,
                 None if inner.is_some() => {
                     (module, rest) = (inner, after);
                     continue;
@@ -662,10 +612,10 @@ impl PythonProject<'_> {
     /// Whether `from m import *` takes `name` from the module in `file`.
     fn exported(&self, file: FileId, name: &str, seen: &mut Vec<FileId>) -> Exported {
         let exports = self.exports[&file];
-        let has = exports.imports(name).is_some_and(|meaning| {
+        let has = exports.imported.get(name).is_some_and(|meaning| {
             // What only a `*` may bring to the module is asked for below.
             meaning.is_explicit()
-        }) || exports.defines(name);
+        }) || exports.defined.contains(name);
         match &exports.all {
             DunderAll::Listed(names) if names.iter().any(|listed| **listed == *name) => {
                 Exported::Yes

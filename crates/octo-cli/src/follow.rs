@@ -8,7 +8,7 @@
 
 use octo_core::{FileId, LanguageId, NormalizedAst, PathExistenceProbe, RuleId};
 use octo_lang::{
-    FollowedFile, FollowedImports, GoWorkspaceMetadata, ImportFacts, ParseLimits, ProjectFile,
+    FollowedFile, FollowedImports, GoWorkspaceMetadata, ImportFacts, ParseLimits,
     PythonIndexConfig, follow_imports, parse_and_lower_file_in_project,
 };
 use octo_match::{CompiledRuleSet, FileMatchOutput, MatchLimits, match_file_with_control};
@@ -25,13 +25,6 @@ pub(crate) fn follow_project<'a>(
     compiled: &CompiledRuleSet,
     pool: Option<&rayon::ThreadPool>,
 ) -> FollowedImports {
-    let files: Vec<ProjectFile<'_>> = files
-        .map(|(file, rel_path, facts)| ProjectFile {
-            file,
-            rel_path,
-            facts,
-        })
-        .collect();
     let python = PythonIndexConfig {
         explicit_roots: python_roots.to_vec(),
         ..PythonIndexConfig::default()
@@ -39,7 +32,7 @@ pub(crate) fn follow_project<'a>(
     let rules_that_tell = |language: LanguageId, changed: &BTreeSet<&str>| {
         compiled.rules_that_tell(language, changed)
     };
-    follow_imports(&files, &python, go, probe, &rules_that_tell, pool)
+    follow_imports(files, &python, go, probe, &rules_that_tell, pool)
 }
 
 /// The rules that any of `files` needs, compiled together once.

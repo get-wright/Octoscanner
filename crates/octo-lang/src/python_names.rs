@@ -7,32 +7,34 @@
 //! name.
 
 use crate::ParseLimits;
-use crate::names::{Import, ImportTargets, Meaning, UsedImports, name_hash};
+use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames};
 use crate::python_index::{PyImport, import_statement};
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName, ImportedNames,
+    AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
     ImportedNamesBuilder, JumpKind, LiteralKind, NameUse, NormalizedAst, string_literal_parts,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// What a module makes available and uses of others, without positions.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PythonImports {
-    pub(crate) uses: UsedImports,
+    /// What the names in it were found to mean, each with the attributes read from it.
+    pub(crate) uses: BTreeMap<Meaning, BTreeSet<Box<str>>>,
     pub(crate) exports: PythonExports,
 }
 
 /// The names a module has at its top level.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PythonExports {
-    /// Names bound by an import, with everything they may be. Sorted by name.
-    pub(crate) imported: Vec<(Box<str>, Meaning)>,
+    /// Names bound by an import, with everything they may be.
+    pub(crate) imported: BTreeMap<Box<str>, Meaning>,
     /// The modules of `from m import *`, in order.
     pub(crate) stars: Vec<Arc<str>>,
-    /// Hashes of the names bound in another way. Sorted.
-    pub(crate) defined: Vec<u64>,
+    /// The names bound in another way.
+    pub(crate) defined: BTreeSet<Box<str>>,
     pub(crate) all: DunderAll,
 }
 
@@ -44,20 +46,6 @@ pub(crate) enum DunderAll {
     Listed(Vec<Box<str>>),
     /// Built in a way that is not followed.
     Unknown,
-}
-
-impl PythonExports {
-    pub(crate) fn imports(&self, name: &str) -> Option<&Meaning> {
-        let at = self
-            .imported
-            .binary_search_by(|(known, _)| (**known).cmp(name))
-            .ok()?;
-        Some(&self.imported[at].1)
-    }
-
-    pub(crate) fn defines(&self, name: &str) -> bool {
-        self.defined.binary_search(&name_hash(name)).is_ok()
-    }
 }
 
 /// What a name may be: [`OTHER`], and a bit for each of its imports. No bits: not bound.
@@ -99,47 +87,28 @@ enum ScopeKind {
     Comprehension,
 }
 
-/// What each name may be at one place. Only names that are bound are kept, in order, so that a
-/// small function in a file with many names stays small.
+/// What each name may be at one place. Only names that are bound are kept.
 #[derive(Clone, Default)]
-struct State(Vec<(usize, Values)>);
+struct State(BTreeMap<usize, Values>);
 
 impl State {
     fn get(&self, at: usize) -> Values {
-        let found = self.0.binary_search_by_key(&at, |&(name, _)| name);
-        found.map_or(0, |found| self.0[found].1)
+        self.0.get(&at).copied().unwrap_or(0)
     }
 
     fn set(&mut self, at: usize, value: Values) {
-        match self.0.binary_search_by_key(&at, |&(name, _)| name) {
-            Ok(found) => self.0[found].1 = value,
-            Err(place) => self.0.insert(place, (at, value)),
-        }
+        self.0.insert(at, value);
     }
 
     fn add(&mut self, at: usize, value: Values) {
-        self.set(at, self.get(at) | value);
+        *self.0.entry(at).or_default() |= value;
     }
 
     /// Adds what the names may be on another way to the same place.
     fn join(&mut self, other: &State) {
-        if self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| a.0 == b.0) {
-            for (own, other) in self.0.iter_mut().zip(&other.0) {
-                own.1 |= other.1;
-            }
-            return;
+        for (&at, &value) in &other.0 {
+            self.add(at, value);
         }
-        let own = std::mem::take(&mut self.0);
-        let mut others = other.0.iter().copied().peekable();
-        for (at, value) in own {
-            while let Some(before) = others.next_if(|&(other, _)| other < at) {
-                self.0.push(before);
-            }
-            let same = others.next_if(|&(other, _)| other == at);
-            self.0
-                .push((at, value | same.map_or(0, |(_, value)| value)));
-        }
-        self.0.extend(others);
     }
 }
 
@@ -173,7 +142,7 @@ struct Resolver<'a> {
     /// Functions to follow when the module's own statements are done.
     later: Vec<Later<'a>>,
     names: ImportedNamesBuilder,
-    uses: UsedImports,
+    uses: BTreeMap<Meaning, BTreeSet<Box<str>>>,
     /// The names behind what an identifier was found to be, as the same comes up often.
     found: FxHashMap<(usize, Values), Rc<FoundNames>>,
     /// Whether the file has a `global` or `nonlocal` statement at all.
@@ -186,20 +155,12 @@ struct Resolver<'a> {
 
 type FoundNames = (Meaning, Vec<NameUse>);
 
-/// What [`resolve`] found out.
-pub(crate) struct Resolved {
-    pub(crate) names: ImportedNames,
-    pub(crate) imports: PythonImports,
-    /// Some names have more meanings than were followed.
-    pub(crate) exceeded: bool,
-}
-
 /// `None` if the time for the file ran out.
 pub(crate) fn resolve(
     ast: &NormalizedAst,
     targets: &ImportTargets,
     limits: &ParseLimits<'_>,
-) -> Option<Resolved> {
+) -> Option<ResolvedNames> {
     let mut resolver = Resolver {
         ast,
         targets,
@@ -210,7 +171,7 @@ pub(crate) fn resolve(
         scopes: Vec::new(),
         later: Vec::new(),
         names: ImportedNamesBuilder::default(),
-        uses: UsedImports::default(),
+        uses: BTreeMap::new(),
         found: FxHashMap::default(),
         declares_outer: false,
         exceeded: false,
@@ -235,9 +196,9 @@ pub(crate) fn resolve(
         return None;
     }
     let uses = std::mem::take(&mut resolver.uses);
-    Some(Resolved {
+    Some(ResolvedNames {
         names: resolver.names.finish(),
-        imports: PythonImports { uses, exports },
+        facts: Some(ImportFacts::Python(PythonImports { uses, exports })),
         exceeded: resolver.exceeded,
     })
 }
@@ -1006,7 +967,7 @@ impl<'a> Resolver<'a> {
             Some(found) => Rc::clone(found),
             None => {
                 let meaning = self.meaning(at, values);
-                let names = meaning.names("", self.targets, name_alone);
+                let names = meaning.names(self.targets, name_alone);
                 let names = names.iter().map(|name| self.names.intern(name));
                 let found = Rc::new((meaning, names.collect()));
                 self.found.insert((at, values), Rc::clone(&found));
@@ -1035,7 +996,14 @@ impl<'a> Resolver<'a> {
             }
             inner = outer;
         }
-        self.uses.add(meaning, &attributes);
+        if !self.uses.contains_key(meaning) {
+            self.uses.insert(meaning.clone(), BTreeSet::new());
+        }
+        if let Some(known) = self.uses.get_mut(meaning)
+            && !known.contains(&*attributes)
+        {
+            known.insert(attributes.into());
+        }
     }
 
     fn meaning(&self, at: usize, values: Values) -> Meaning {
@@ -1058,10 +1026,9 @@ impl<'a> Resolver<'a> {
             if meaning.imports.iter().any(|import| !import.star)
                 || (meaning.own && !meaning.imports.is_empty())
             {
-                exports.imported.push((tracked.name.clone(), meaning));
+                exports.imported.insert(tracked.name.clone(), meaning);
             }
         }
-        exports.imported.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
     /// The other names of the module's top level, `__all__` and `import *`.
@@ -1078,7 +1045,9 @@ impl<'a> Resolver<'a> {
         for binding in bindings {
             match binding {
                 Binding::Other("__all__") => lists += 1,
-                Binding::Other(name) => exports.defined.push(name_hash(name)),
+                Binding::Other(name) => {
+                    exports.defined.insert(name.into());
+                }
                 Binding::Star(module) => {
                     exports.stars.retain(|known| *known != module);
                     exports.stars.push(module);
@@ -1086,8 +1055,6 @@ impl<'a> Resolver<'a> {
                 Binding::Import(..) => {}
             }
         }
-        exports.defined.sort_unstable();
-        exports.defined.dedup();
         if lists > 0 {
             let listed = body.iter().find_map(|&id| match *ast.child_ids(id) {
                 [target, .., value]

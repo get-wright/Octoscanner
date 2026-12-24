@@ -79,8 +79,7 @@ pub use index::{
     ProgramIndex, PythonIndexAdapter,
 };
 pub use names::{
-    FollowedFile, FollowedImports, ImportFacts, ImportTargets, ProjectFile, RulesThatTell,
-    follow_imports,
+    FollowedFile, FollowedImports, ImportFacts, ImportTargets, RulesThatTell, follow_imports,
 };
 pub use python_index::{
     FileExportSummary, FileIndexSummary, FsPathProbe, PythonIndexConfig, PythonIndexState,
