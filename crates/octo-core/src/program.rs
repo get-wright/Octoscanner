@@ -108,6 +108,18 @@ impl From<SelfArg> for SelfArgs {
     }
 }
 
+impl From<Vec<SelfArg>> for SelfArgs {
+    fn from(of_each: Vec<SelfArg>) -> Self {
+        match of_each[..] {
+            [] => Self::All(SelfArg::None),
+            [first, ref others @ ..] if others.iter().all(|&other| other == first) => {
+                Self::All(first)
+            }
+            _ => Self::Each(of_each.into()),
+        }
+    }
+}
+
 /// Metadata attached to a resolved call site inside [`CallGraph`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallSiteMeta {

@@ -19,7 +19,7 @@ use octo_core::{
     CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta,
     FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId,
     NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SelfArg,
-    SymbolId, VarBase,
+    SelfArgs, SymbolId, VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1422,14 +1422,13 @@ fn resolve_file_calls_with_resolver(
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let is_guess = (call.receiver_var).is_some_and(|var| guessed_vars.contains(&var));
             let inner = inner.remove(&site_key).map(|site| site.resolution);
-            let (resolution, receiver_binds_self) =
-                resolve_call(&call_ctx, call, is_guess, inner, resolver);
+            let (resolution, self_args) = resolve_call(&call_ctx, call, is_guess, inner, resolver);
             out_sites.push((
                 site_key,
                 CallSiteMeta {
                     caller: caller_fid,
                     resolution,
-                    self_args: SelfArg::bound_if(receiver_binds_self).into(),
+                    self_args,
                 },
             ));
         }
@@ -1909,7 +1908,7 @@ fn resolve_call(
     is_guess: bool,
     inner: Option<CallResolution>,
     resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
+) -> (CallResolution, SelfArgs) {
     let callees = leads_of(ctx, call, &call.callee_name, inner.is_some(), resolver);
     let created = leads_of(ctx, call, &call.receiver_dotted, false, resolver);
     let mut found = Vec::new();
@@ -1924,18 +1923,18 @@ fn resolve_call(
             ));
         }
     }
-    found.extend(inner.map(|inner| (inner, false)));
+    found.extend(inner.map(|inner| (inner, SelfArg::None)));
     let names = [&call.callee_name, &call.receiver_dotted];
     let is_guess = is_guess
         || names
             .into_iter()
             .flatten()
             .any(|name| name.default.is_some());
-    let (mut resolution, binds_self) = if !is_guess && found.iter().all(|other| *other == found[0])
-    {
-        found.swap_remove(0)
+    let (mut resolution, self_args) = if !is_guess && found.iter().all(|other| *other == found[0]) {
+        let (resolution, self_arg) = found.swap_remove(0);
+        (resolution, self_arg.into())
     } else {
-        join_resolutions(call, is_guess, &found, resolver)
+        join_resolutions(is_guess, &found)
     };
     if let Some(targets) = resolution.targets_mut()
         && targets.len() > ctx.max_poly
@@ -1944,7 +1943,7 @@ fn resolve_call(
         let code = IncompleteCode::PolymorphicTargetBudgetExceeded;
         report(call, code, resolver);
     }
-    (resolution, binds_self)
+    (resolution, self_args)
 }
 
 /// What `name`, one of those of `call`, may stand for, each with the name as written there.
@@ -1977,25 +1976,16 @@ fn leads_of<'c>(
 
 /// Makes one of what a call does in different cases.
 fn join_resolutions(
-    call: &PyCallHint,
     is_guess: bool,
-    found: &[(CallResolution, bool)],
-    resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
-    // A call site has either only targets that get a `self` or only others. The last import decides.
-    let has_targets = |found: &&(CallResolution, bool)| !found.0.targets().is_empty();
-    let binds_self = found.iter().rfind(has_targets).is_some_and(|found| found.1);
-    let (fitting, others): (Vec<_>, Vec<_>) = found
-        .iter()
-        .filter(has_targets)
-        .partition(|found| found.1 == binds_self);
-    if !others.is_empty() {
-        report(call, IncompleteCode::UnsupportedLanguageConstruct, resolver);
-    }
-    let targets = fitting.iter().flat_map(|found| found.0.targets());
-    let targets: BTreeSet<FuncId> = targets.copied().collect();
-    let targets: Vec<FuncId> = targets.into_iter().collect();
-    let is_project_code = |(resolution, _): &(CallResolution, bool)| {
+    found: &[(CallResolution, SelfArg)],
+) -> (CallResolution, SelfArgs) {
+    let targets = found.iter().flat_map(|(resolution, self_arg)| {
+        let targets = resolution.targets().iter();
+        targets.map(move |&target| (target, *self_arg))
+    });
+    let targets: BTreeSet<(FuncId, SelfArg)> = targets.collect();
+    let (targets, self_args): (Vec<FuncId>, Vec<SelfArg>) = targets.into_iter().unzip();
+    let is_project_code = |(resolution, _): &(CallResolution, SelfArg)| {
         !resolution.targets().is_empty() && !matches!(resolution, CallResolution::Guessed { .. })
     };
     let resolution = if targets.is_empty() {
@@ -2008,7 +1998,7 @@ fn join_resolutions(
             certain: false,
         }
     };
-    (resolution, binds_self)
+    (resolution, self_args.into())
 }
 
 fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>) {
@@ -2021,9 +2011,9 @@ fn lost_call(
     call: &PyCallHint,
     code: IncompleteCode,
     resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
+) -> (CallResolution, SelfArg) {
     report(call, code, resolver);
-    (CallResolution::Unresolved(code), false)
+    (CallResolution::Unresolved(code), SelfArg::None)
 }
 
 /// What a call runs if the name of the callee, and of what is called to get its object, stand for
@@ -2034,7 +2024,7 @@ fn resolve_call_site(
     callee: Option<&(&str, Lead)>,
     created: Option<&(&str, Lead)>,
     resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
+) -> (CallResolution, SelfArg) {
     let dynamic = IncompleteCode::DynamicDispatchOrReflection;
     let unsupported = IncompleteCode::UnsupportedLanguageConstruct;
     let Some((name, lead)) = callee.filter(|_| !call.is_dynamic) else {
@@ -2058,7 +2048,7 @@ fn resolve_call_site(
                 Some(&function) => CallResolution::Resolved(vec![function]),
                 None => CallResolution::Unresolved(unsupported),
             };
-            return (resolution, false);
+            return (resolution, SelfArg::None);
         }
         if let Some(entity) = &lead.target {
             return entity_to_call_resolution(ctx, call, entity, resolver);
@@ -2072,9 +2062,9 @@ fn resolve_call_site(
             }
             // A builtin's behaviour is known: it resolves to no project code, not to a lost call.
             Origin::Other(_) if is_builtin || is_builtin_exception(name) => {
-                (CallResolution::Resolved(Vec::new()), false)
+                (CallResolution::Resolved(Vec::new()), SelfArg::None)
             }
-            _ => (CallResolution::Unresolved(unsupported), false),
+            _ => (CallResolution::Unresolved(unsupported), SelfArg::None),
         };
     }
 
@@ -2085,7 +2075,7 @@ fn resolve_call_site(
     {
         let methods = ctx.methods(class, method, 1);
         if !methods.is_empty() {
-            return (CallResolution::Resolved(methods), true);
+            return (CallResolution::Resolved(methods), SelfArg::Bound);
         }
     }
 
@@ -2103,7 +2093,7 @@ fn resolve_call_site(
         if methods.is_empty() {
             return lost_call(call, dynamic, resolver);
         }
-        return (CallResolution::Resolved(methods), true);
+        return (CallResolution::Resolved(methods), SelfArg::Bound);
     }
 
     // 4. Method call on a locally known receiver variable (`obj.method(...)`, `self.method(...)`).
@@ -2118,10 +2108,10 @@ fn resolve_call_site(
         let methods: BTreeSet<FuncId> = methods.collect();
         let targets: Vec<FuncId> = methods.into_iter().collect();
         if targets.len() == 1 {
-            return (CallResolution::Resolved(targets), true);
+            return (CallResolution::Resolved(targets), SelfArg::Bound);
         }
         if targets.len() > 1 {
-            return (CallResolution::PolymorphicMayTaint(targets), true);
+            return (CallResolution::PolymorphicMayTaint(targets), SelfArg::Bound);
         }
     }
 
@@ -2136,7 +2126,7 @@ fn resolve_call_site(
     if is_direct_unknown_receiver || matches_project_method {
         report(call, dynamic, resolver);
     }
-    (CallResolution::Unresolved(dynamic), false)
+    (CallResolution::Unresolved(dynamic), SelfArg::None)
 }
 
 fn entity_to_call_resolution(
@@ -2144,20 +2134,19 @@ fn entity_to_call_resolution(
     call: &PyCallHint,
     entity: &ResolvedEntity,
     resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
+) -> (CallResolution, SelfArg) {
     match entity {
         ResolvedEntity::Func(fid) | ResolvedEntity::Lambda(fid, true) => {
-            (CallResolution::Resolved(vec![*fid]), false)
+            (CallResolution::Resolved(vec![*fid]), SelfArg::None)
         }
         ResolvedEntity::Lambda(fid, false) => {
             let targets = vec![*fid];
             let certain = false;
-            (CallResolution::Guessed { targets, certain }, false)
+            (CallResolution::Guessed { targets, certain }, SelfArg::None)
         }
         ResolvedEntity::Class(class) => {
             let constructors = ctx.methods(*class, "__init__", 0);
-            let binds_self = !constructors.is_empty();
-            (CallResolution::Resolved(constructors), binds_self)
+            (CallResolution::Resolved(constructors), SelfArg::Bound)
         }
         // A direct class attribute call does NOT bind `self`.
         ResolvedEntity::ClassAttribute(class, name) => {
@@ -2165,7 +2154,7 @@ fn entity_to_call_resolution(
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
-            (CallResolution::Resolved(methods), false)
+            (CallResolution::Resolved(methods), SelfArg::None)
         }
         ResolvedEntity::ModuleGetAttr
         | ResolvedEntity::DynamicReflection

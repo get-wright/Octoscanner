@@ -1513,10 +1513,15 @@ def save(x):
 === import-of-a-class-or-a-function
 --- a.py
 try:
-    from m import show
+    from m import show, make
 except ImportError:
-    from n import show
+    from n import show, make
 show(src())
+made = make(src())
+if isinstance(made, str):
+    sink(made) #~ report
+else:
+    sink(made.text) #~ report
 try:
     from n import save
 except ImportError:
@@ -1526,23 +1531,28 @@ try:
     from m import late
 except ImportError:
     def late(x):
-        pass
+        sink(x) #~ report
 late(src())
 --- m.py
-class late:
-    def __init__(self, x):
-        sink(x) #~ report
 class show:
     def __init__(self, x):
-        pass
+        sink(x) #~ report
+class make:
+    def __init__(self, x):
+        self.text = x
 class save:
+    def __init__(self, x):
+        sink(x) #~ report
+class late:
     def __init__(self, x):
         sink(x) #~ report
 --- n.py
 def show(x):
     sink(x) #~ report
+def make(x):
+    return x
 def save(x):
-    pass
+    sink(x) #~ report
 
 === call-while-the-module-still-loads
 --- a.py
