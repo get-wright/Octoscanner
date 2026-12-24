@@ -1577,6 +1577,89 @@ func f() {
 }
 
 
+=== pointer-with-goto
+package m
+
+func forward(isOn bool) {
+	x, y := "k", "k"
+	p := &x
+	if isOn {
+		goto write
+	}
+	x = "j"
+write:
+	*p = src()
+	sink(x) //~ report
+	sink(y)
+	p = &y
+	_ = p
+}
+
+func enteredBelow() {
+	x, y, count := "k", "k", 0
+	p := &x
+	goto check
+write:
+	*p = src()
+	p = &y
+check:
+	if count++; count < 3 {
+		goto write
+	}
+	sink(x) //~ report
+	sink(y) //~ report
+}
+
+func fromLoop() {
+	x, y, z, count := "k", "k", "k", 0
+	p := &x
+again:
+	*p = src()
+	for range 2 {
+		if count++; count == 2 {
+			goto again
+		}
+		p = &y
+	}
+	sink(y) //~ report
+	sink(z)
+	p = &z
+	_ = p
+}
+
+func shadowed() {
+	x, y, count := "k", "k", 0
+	p := &x
+again:
+	*p = src()
+	if count++; count < 2 {
+		p := &y
+		_ = p
+		goto again
+	}
+	sink(x) //~ report
+	sink(y)
+}
+
+func oneAfterTheOther() {
+	x, y, count := "k", "k", 0
+	p := &x
+one:
+	*p = src()
+	if count++; count < 2 {
+		goto one
+	}
+two:
+	if count++; count < 5 {
+		p = &y
+		goto two
+	}
+	sink(x) //~ report
+	sink(y)
+	_ = p
+}
+
+
 === out-parameter
 package m
 

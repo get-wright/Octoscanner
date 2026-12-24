@@ -618,6 +618,8 @@ struct CfgBuilder<'a, 'r> {
     /// [`FunctionCfg::chain_bases`] and [`FunctionCfg::changed_since_base`].
     addresses: FxHashMap<AstNodeId, (AstNodeId, ByteSpan)>,
     changed_since_address: FxHashSet<AstNodeId>,
+    /// The start of the last `goto` to each label.
+    last_gotos: FxHashMap<&'a str, u32>,
     /// The names whose address some code in the function takes.
     addressed: FxHashSet<&'a str>,
     /// The last instruction that may have written to each variable, and the last call, which may
@@ -684,6 +686,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             pointers_at: FxHashMap::default(),
             addresses: FxHashMap::default(),
             changed_since_address: FxHashSet::default(),
+            last_gotos: last_gotos(ast, header.node),
             addressed: addressed_names(ast, header.node),
             last_writes: FxHashMap::default(),
             last_call: None,
@@ -716,15 +719,52 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.pointers = self.pointers_at.remove(&bb).unwrap_or_default();
     }
 
-    /// Starts lowering `bb`, a label. A `goto` may jump back to it from any later place.
-    fn switch_to_label(&mut self, bb: BasicBlockId) {
+    /// Starts lowering `bb`, the block of the statement `label`.
+    fn switch_to_label(&mut self, bb: BasicBlockId, label: AstNodeId) {
         self.switch_to(bb);
-        let nodes = subtree(self.ast, self.node);
-        let goto = AstNodeDetail::Jump(JumpKind::Goto);
-        if nodes.iter().any(|&id| self.ast.node(id).detail == goto) {
-            self.pointers = std::mem::take(&mut self.pointers).doubted();
-            self.add_assigned_by(&nodes);
+        let repeated = self.repeated_from(label);
+        if repeated.is_empty() {
+            return;
         }
+        let mut pointers = std::mem::take(&mut self.pointers);
+        // A jump to a later label in between also leads here.
+        for name in repeated.iter().filter_map(|&id| self.label_of(id)) {
+            let bb = self.labels.get(name);
+            if let Some(others) = bb.and_then(|bb| self.pointers_at.get(bb)) {
+                pointers = pointers.joined(others.clone());
+            }
+        }
+        self.pointers = pointers.doubted();
+        let nodes = repeated.iter().flat_map(|&id| subtree(self.ast, id));
+        let nodes: Vec<_> = nodes.collect();
+        self.resolver.hidden = own_names(self.ast, &repeated);
+        self.add_assigned_by(&nodes);
+        self.resolver.hidden.clear();
+    }
+
+    /// The statements that may run again after a `goto` back to `label`: from there to the last one
+    /// of the same block that jumps to one of them. A `goto` cannot jump into another block.
+    fn repeated_from(&self, label: AstNodeId) -> Vec<AstNodeId> {
+        let block = self.ast.node(label).parent;
+        let statements = block.map_or(&[][..], |block| self.ast.child_ids(block));
+        let from_label = statements.iter().skip_while(|&&id| id != label);
+        let last_jump = |id| self.label_of(id).and_then(|name| self.last_gotos.get(name));
+        let mut end = last_jump(label).copied().unwrap_or_default();
+        let mut repeated = Vec::new();
+        for &id in from_label {
+            if self.ast.node(id).span.start > end {
+                break;
+            }
+            end = last_jump(id).copied().unwrap_or_default().max(end);
+            repeated.push(id);
+        }
+        repeated
+    }
+
+    fn label_of(&self, id: AstNodeId) -> Option<&'a str> {
+        let is_label = self.ast.node(id).kind == AstNodeKind::LabeledStmt;
+        let name = self.ast.child_ids(id).first().filter(|_| is_label);
+        name.map(|&name| self.ast.node_text(name))
     }
 
     /// Starts lowering `bb`, the start of a loop that consists of `nodes`.
@@ -1313,7 +1353,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     if !self.terminated {
                         self.terminate_goto(lbl_bb, EdgeKind::Normal);
                     }
-                    self.switch_to_label(lbl_bb);
+                    self.switch_to_label(lbl_bb, id);
                 }
                 if let Some(inner) = target_stmt {
                     self.lower_stmt(inner, lbl);
@@ -2820,6 +2860,25 @@ fn add_pointers_to(first: VarBase, same: &mut BTreeSet<VarBase>, pointers_to: &S
         }
     }
     same.remove(&first);
+}
+
+/// The start of the last `goto` to each label in the function `id`, without those of its literals.
+fn last_gotos(ast: &NormalizedAst, id: AstNodeId) -> FxHashMap<&str, u32> {
+    let mut last = FxHashMap::default();
+    let mut open = ast.child_ids(id).to_vec();
+    while let Some(id) = open.pop() {
+        let node = ast.node(id);
+        let kids = ast.child_ids(id);
+        if node.kind == AstNodeKind::Lambda {
+            continue;
+        }
+        if let (AstNodeDetail::Jump(JumpKind::Goto), Some(&label)) = (node.detail, kids.first()) {
+            let start = last.entry(ast.node_text(label)).or_default();
+            *start = node.span.start.max(*start);
+        }
+        open.extend(kids);
+    }
+    last
 }
 
 /// The names of variables whose address is taken in `id`.
