@@ -5,6 +5,7 @@ use crate::cpp_names;
 use crate::go_index::{GoWorkspaceMetadata, ImportResolveResult, resolve_import_to_dir};
 use crate::go_names::{self, GoImports};
 use crate::python_index::{PythonIndexConfig, map_modules, relative_module, resolve_python_roots};
+use crate::python_modules::RootKind;
 use crate::python_names::{self, DunderAll, PythonExports, PythonImports};
 use octo_core::{FileId, FullName, ImportedNames, LanguageId, NormalizedAst, PathExistenceProbe};
 use rayon::prelude::*;
@@ -213,6 +214,11 @@ fn known_python_names(
         probe,
         &mut BTreeSet::new(),
     );
+    let roots: Vec<String> = roots
+        .into_iter()
+        .filter(|root| root.kind != RootKind::Own)
+        .map(|root| root.dir)
+        .collect();
     let (modules, places) = map_modules(
         python.iter().map(|&(rel_path, file, _)| (rel_path, file)),
         &roots,

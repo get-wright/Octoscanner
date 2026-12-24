@@ -2378,11 +2378,14 @@ fn is_in_dir(pkg_dir: &str, base_dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// The module with the longest path that `import_path` is in. `None` if two modules of the
+/// repository share that path, as copies of one example do: nothing says which is meant.
 fn match_best_module<'a, 'b>(
     modules: impl Iterator<Item = &'a GoModule>,
     import_path: &'b str,
 ) -> Option<(&'a GoModule, &'b str)> {
     let mut best_mod: Option<(&GoModule, &str)> = None;
+    let mut shared = false;
     for m in modules {
         let rest = if import_path == m.module_path {
             Some("")
@@ -2407,12 +2410,13 @@ fn match_best_module<'a, 'b>(
                 None => best_mod = Some((m, suffix)),
                 Some((prev, _)) if m.module_path.len() > prev.module_path.len() => {
                     best_mod = Some((m, suffix));
+                    shared = false;
                 }
-                _ => {}
+                Some((prev, _)) => shared |= m.module_path == prev.module_path,
             }
         }
     }
-    best_mod
+    best_mod.filter(|_| !shared)
 }
 
 pub(crate) fn resolve_import_to_dir(
@@ -2448,7 +2452,21 @@ pub(crate) fn resolve_import_to_dir(
         return ImportResolveResult::MissingLocal;
     }
 
-    // 2. Check go.mod replace directives (prioritizing modules listed in active go.work `use`).
+    // 2. Check go.mod replace directives (prioritizing the module of the importing file, then
+    //    modules listed in active go.work `use`).
+    let home = metadata
+        .modules
+        .iter()
+        .filter(|m| is_in_dir(from_pkg_dir, &m.dir))
+        .max_by_key(|m| m.dir.len());
+    if let Some(dir) = match_best_replace(home.iter().flat_map(|m| m.replaces.iter()), import_path)
+    {
+        if pkg_dirs.contains(&dir) {
+            return ImportResolveResult::Local(dir);
+        }
+        probe_dir(&dir, probe, probed_missing);
+        return ImportResolveResult::MissingLocal;
+    }
     if !active_use_dirs.is_empty()
         && let Some(dir) = match_best_replace(
             metadata
@@ -2476,9 +2494,17 @@ pub(crate) fn resolve_import_to_dir(
         return ImportResolveResult::MissingLocal;
     }
 
-    // 3. Match longest module path prefix: prioritize active go.work `use` member modules first,
-    //    then fall back to all discovered go.mod modules.
-    let best_mod = if !active_use_dirs.is_empty() {
+    // 3. Match longest module path prefix: the module of the importing file first, then active
+    //    go.work `use` member modules, then all discovered go.mod modules.
+    let best = match_best_module(metadata.modules.iter(), import_path);
+    let own = match_best_module(home.into_iter(), import_path);
+    // A module nested in this one has a longer path.
+    let own = own.filter(|(home, _)| {
+        best.is_none_or(|(best, _)| best.module_path.len() <= home.module_path.len())
+    });
+    let best_mod = if own.is_some() {
+        own
+    } else if !active_use_dirs.is_empty() {
         match_best_module(
             metadata
                 .modules
@@ -2486,9 +2512,9 @@ pub(crate) fn resolve_import_to_dir(
                 .filter(|m| active_use_dirs.contains(m.dir.as_str())),
             import_path,
         )
-        .or_else(|| match_best_module(metadata.modules.iter(), import_path))
+        .or(best)
     } else {
-        match_best_module(metadata.modules.iter(), import_path)
+        best
     };
 
     if let Some((m, suffix)) = best_mod {

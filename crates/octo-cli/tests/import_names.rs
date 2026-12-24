@@ -935,6 +935,30 @@ fn a_go_name_declared_nearer_is_not_the_package() {
 }
 
 #[test]
+fn another_go_package_is_not_the_one_a_rule_names() {
+    for import in [r#"h "net/url""#, r#". "net/url""#, r#"http "net/url""#] {
+        let source = format!("import {import}\nfunc f() {{\n\th.Get(1)\n\tGet(1)\n}}\n");
+        assert_go("http.Get(...)", &source, &[]);
+    }
+}
+
+/// Two modules of one repository may have the same path, as example projects do.
+#[test]
+fn a_go_import_is_looked_up_from_the_module_of_its_file() {
+    let main = "package main\n\nimport l \"example.com/app/lib\"\n\nfunc f() { l.F(1) }\n";
+    let files = [
+        ("a/go.mod", "module example.com/app\n"),
+        ("a/lib/lib.go", "package one\n\nfunc F(x int) {}\n"),
+        ("a/main.go", main),
+        ("b/go.mod", "module example.com/app\n"),
+        ("b/lib/lib.go", "package two\n\nfunc F(x int) {}\n"),
+        ("b/main.go", main),
+    ];
+    assert_places("go", pattern("one.F(...)"), &files, &["a/main.go:5"]);
+    assert_places("go", pattern("two.F(...)"), &files, &["b/main.go:5"]);
+}
+
+#[test]
 fn a_go_package_of_the_project_goes_by_its_package_clause() {
     let files = [
         ("go.mod", "module example.com/app\n"),
@@ -1131,4 +1155,30 @@ fn a_cpp_name_declared_nearer_is_not_the_library_s() {
     let source = "void f() {\n  using namespace std;\n  getenv(1);\n}\nvoid g() { getenv(1); }\n";
     assert_cpp("std::getenv(...)", source, &[3]);
     assert_cpp("std::$F(...)", source, &[]);
+}
+
+/// Python looks next to the importing file, or in the root that file is under.
+#[test]
+fn a_call_reaches_the_module_next_to_the_caller() {
+    let app = "from utils import h\nsink(h(src()))\n";
+    let flows = taint("src()", "sink(...)", None);
+    for projects in [
+        &[][..],
+        &[("s1/pyproject.toml", ""), ("s2/pyproject.toml", "")],
+    ] {
+        let files = [
+            ("s1/utils.py", "def h(x): return 1\n"),
+            ("s1/app.py", app),
+            ("s2/utils.py", "def h(x): return x\n"),
+            ("s2/app.py", app),
+        ];
+        let files = [&files[..], projects].concat();
+        assert_places("python", flows.clone(), &files, &["s2/app.py:2"]);
+    }
+    // A folder nobody says is a root still counts if it alone has the module.
+    let files = [
+        ("lib/utils.py", "def h(x): return x\n"),
+        ("app/main.py", app),
+    ];
+    assert_places("python", flows, &files, &["app/main.py:2"]);
 }

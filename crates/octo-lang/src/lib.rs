@@ -26,6 +26,7 @@ mod parser_pool;
 mod python_cfg;
 mod python_index;
 mod python_lower;
+mod python_modules;
 mod python_names;
 mod python_pattern;
 
