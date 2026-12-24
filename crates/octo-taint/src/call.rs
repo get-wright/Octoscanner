@@ -4,7 +4,7 @@
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
     CallInstr, CallResolution, CallSiteMeta, CallTarget, CapturedVar, FunctionCfg, IlNodeId, Lval,
-    ParamRef, Rval, RvalKind, SymbolId, VarBase,
+    ParamRef, Rval, RvalKind, SecondNames, SymbolId, VarBase,
 };
 use std::collections::BTreeMap;
 
@@ -50,6 +50,8 @@ pub(crate) struct Binding<'a> {
     pub(crate) captures: &'a [CapturedVar],
     /// See [`Nesting::copied`](octo_core::Nesting::copied).
     copied: &'a BTreeMap<SymbolId, Lval>,
+    /// See [`FunctionCfg::second_names`].
+    second_names: Option<&'a SecondNames>,
     /// The keyword arguments that match no parameter. Positional arguments beyond the last
     /// parameter are in `params`.
     pub(crate) unmatched: Vec<Input>,
@@ -65,7 +67,7 @@ impl<'a> Binding<'a> {
         site: &CallSiteMeta,
         param_names: &[String],
         captures: &'a [CapturedVar],
-        copied: &'a BTreeMap<SymbolId, Lval>,
+        (cfg, instr): (&'a FunctionCfg, IlNodeId),
     ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
         let constructs = site.receiver_binds_self && call.receiver.is_none();
@@ -91,7 +93,8 @@ impl<'a> Binding<'a> {
         Self {
             params,
             captures,
-            copied,
+            copied: &cfg.nesting.copied,
+            second_names: cfg.second_names.get(&instr),
             unmatched,
             constructs,
             returns: !matches!(site.resolution, CallResolution::FireAndForget(_)),
@@ -105,7 +108,7 @@ impl<'a> Binding<'a> {
         call: &CallInstr,
         param: ParamRef,
         place: fn(&Rval) -> Option<Lval>,
-    ) -> impl Iterator<Item = Lval> + use<> {
+    ) -> impl Iterator<Item = Lval> + use<'a> {
         let (written, original) = match param {
             ParamRef::Declared(idx) => {
                 let mut inputs = self.params.get(idx as usize).into_iter().flatten().rev();
@@ -119,7 +122,20 @@ impl<'a> Binding<'a> {
                 None => (None, None),
             },
         };
+        let second_names = self.second_names;
         let places = written.into_iter().chain(original);
+        let places = places.flat_map(move |place| {
+            let others = second_names.and_then(|names| names.get(&place.base));
+            let others: Vec<Lval> = others
+                .into_iter()
+                .flatten()
+                .map(|&base| Lval {
+                    base,
+                    ..place.clone()
+                })
+                .collect();
+            std::iter::once(place).chain(others)
+        });
         places.filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
     }
 }

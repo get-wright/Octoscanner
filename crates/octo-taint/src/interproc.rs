@@ -4360,7 +4360,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                 site_meta,
                                 &meta.param_names,
                                 captures,
-                                &self.cfg.nesting.copied,
+                                (self.cfg, instr.id),
                             );
                             let passed = |input: &Input| match *input {
                                 Input::Receiver => recv_shape.as_ref(),

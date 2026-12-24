@@ -853,7 +853,7 @@ impl Function<'_> {
                                 site,
                                 &meta.param_names,
                                 captures,
-                                &self.cfg.nesting.copied,
+                                (self.cfg, instr.id),
                             );
                             let declared: Vec<Origins> = binding
                                 .params

@@ -520,7 +520,7 @@ func f() {
 	func() {
 		sink(p) //~ report
 	}()
-	sink(x) //~ clean, gap no-issue: rule on an address and a literal that uses the pointer
+	sink(x)
 }
 
 === source-is-assignment-of-address
@@ -1064,7 +1064,150 @@ func f(isOn bool) {
 		p = &x
 	}
 	sink(p) //~ report
-	sink(y) //~ clean, gap no-issue: rule on an address, and a pointer to one of two variables
+	sink(y)
+}
+
+=== pointer-in-named-result
+package m
+
+type T struct{ v string }
+
+func filled() (r *T) {
+	var x T
+	r = &x
+	r.v = src()
+	return
+}
+
+func otherReturned() (r *string) {
+	y := src()
+	r = &y
+	defer func() { use(r) }()
+	x := "ok"
+	return &x
+}
+
+func use(p *string) {}
+
+func f() {
+	sink(filled().v) //~ report
+	sink(*otherReturned())
+}
+
+=== write-through-pointer-after-loop
+package m
+
+func use(s string) {}
+
+func f() {
+	x := src()
+	p := &x
+	for i := 0; i < 2; i++ {
+		use("ok")
+	}
+	*p = "ok"
+	use(x)
+	sink(*p)
+}
+
+func maybeNil(isOn bool) {
+	x := src()
+	p := &x
+	if isOn {
+		p = new(string)
+	}
+	*p = "ok"
+	sink(*p)
+	sink(x) //~ report
+}
+
+=== call-gets-pointer-to-one-of-two
+package m
+
+type T struct{ v string }
+
+func look(t *T) {}
+
+func fill(t *T) { t.v = src() }
+
+func only(isOn bool) {
+	x, y := T{v: src()}, T{v: "ok"}
+	p := &x
+	if isOn {
+		p = &y
+	}
+	look(p)
+	sink(y.v)
+	sink(p.v) //~ report
+}
+
+func written(isOn bool) {
+	x, y := T{}, T{}
+	p, q := &x, &y
+	if isOn {
+		p = &y
+	}
+	fill(p)
+	sink(x.v) //~ report
+	sink(y.v) //~ report
+	sink(q.v) //~ report
+}
+
+=== literal-passes-pointer-on
+package m
+
+func look(s *string) {}
+
+func fill(s *string) { *s = src() }
+
+func only() {
+	x := src()
+	p := &x
+	defer func() { look(p) }()
+	x = "ok"
+	sink(x)
+	sink(*p)
+}
+
+func written() {
+	x := "ok"
+	p := &x
+	func() { fill(p) }()
+	sink(x) //~ report
+}
+
+func ownVariable() {
+	x := src()
+	p := &x
+	defer func() {
+		p := "ok"
+		look(&p)
+	}()
+	*p = "ok"
+	sink(x)
+	sink(*p)
+}
+
+=== literal-moves-pointer
+package m
+
+func f() {
+	x, y := "ok", "ok"
+	p := &y
+	func() { p = &x }()
+	*p = src()
+	sink(x) //~ report
+}
+
+func pointerToPointer() {
+	x, y := "ok", src()
+	p, q := &y, &x
+	pp := &q
+	func() { pp = &p }()
+	*pp = &x
+	*p = "ok"
+	sink(y) //~ report
+	sink(x)
 }
 
 === out-parameter

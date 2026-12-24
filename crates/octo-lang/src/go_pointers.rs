@@ -104,7 +104,8 @@ impl Pointers {
         self
     }
 
-    /// What holds where a way with `self` and a way with `other` meet.
+    /// What holds where a way with `self` and a way with `other` meet. A pointer that both know to
+    /// point to the same counts from the earlier of its two places, so that no write is missed.
     pub(crate) fn joined(self, other: Self) -> Self {
         let mut agreed = Vec::new();
         for (&pointer, one) in &self.known {

@@ -303,6 +303,9 @@ pub struct BasicBlock {
     pub terminator: Terminator,
 }
 
+/// See [`FunctionCfg::second_names`].
+pub type SecondNames = BTreeMap<VarBase, BTreeSet<VarBase>>;
+
 /// Per-callable control-flow graph of linearized 3-address `IlInstr`s (Public IR Seam #2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionCfg {
@@ -330,6 +333,9 @@ pub struct FunctionCfg {
     /// The chain nodes in [`Self::chain_bases`] whose value may have changed since the base was
     /// evaluated: a sanitizer that matches the base does not clean them.
     pub changed_since_base: FxHashSet<AstNodeId>,
+    /// For a call, the other names of the places that it may write to, such as a pointer to `x` for
+    /// `x`: what the call writes to a variable, it also writes to these.
+    pub second_names: FxHashMap<IlNodeId, SecondNames>,
     /// Symbols whose writes reach the caller when they are parameters: C++ reference parameters
     /// and pointers assigned through (`*p = v`).
     pub written_through: BTreeSet<SymbolId>,
@@ -635,6 +641,9 @@ impl FileCfgs {
                     .saturating_add(cfg.changed_since_base.capacity())
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
+            for names in cfg.second_names.values().flat_map(BTreeMap::values) {
+                bytes = bytes.saturating_add(names.len().saturating_mul(16).saturating_add(64));
+            }
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
             bytes = bytes.saturating_add(cfg.unfollowed.len().saturating_mul(32));
             for var in &cfg.nesting.captures {
