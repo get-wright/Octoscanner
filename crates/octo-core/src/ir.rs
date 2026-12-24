@@ -137,6 +137,24 @@ impl Rval {
     }
 }
 
+impl Rval {
+    /// Calls `visit` with every variable read in the expression.
+    pub fn for_each_var<'a>(&'a self, visit: &mut impl FnMut(&'a Rval, &'a Lval)) {
+        match &self.kind {
+            RvalKind::Var(lval) => visit(self, lval),
+            RvalKind::Literal => {}
+            RvalKind::Unary(inner) => inner.for_each_var(visit),
+            RvalKind::Binary(left, right) => {
+                left.for_each_var(visit);
+                right.for_each_var(visit);
+            }
+            RvalKind::Container(items) | RvalKind::Format(items) => {
+                items.iter().for_each(|item| item.for_each_var(visit));
+            }
+        }
+    }
+}
+
 /// Side-effect-free expression payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RvalKind {
@@ -166,6 +184,28 @@ pub enum CallTarget {
     },
     /// Dynamically computed callee expression.
     Dynamic(Box<Rval>),
+    /// Creates the inner function defined at this node: the result is the function's value. What
+    /// [`Nesting::runs`] says about the instruction is what may run at any time from here on.
+    /// Without a result, a call before it created the function and has already run it.
+    Inner {
+        func: AstNodeId,
+        /// Whether something may run the function that does not show in the lowered code.
+        escapes: bool,
+    },
+}
+
+impl IlInstrKind {
+    /// Creates the inner function defined at `func` and stores it in `dst`. See
+    /// [`CallTarget::Inner`].
+    pub fn inner_function(dst: Lval, func: AstNodeId, escapes: bool) -> Self {
+        Self::Call(Box::new(CallInstr {
+            dst: Some(dst),
+            callee: CallTarget::Inner { func, escapes },
+            receiver: None,
+            args: Vec::new(),
+            kwargs: Vec::new(),
+        }))
+    }
 }
 
 /// Heap-boxed payload of [`IlInstrKind::Call`] to keep [`IlInstr`] compact.
@@ -259,12 +299,76 @@ pub struct FunctionCfg {
     /// have moved from where it first pointed. A write that goes there and ends the value leaves
     /// nothing of the old one.
     pub whole_args: FxHashSet<AstNodeId>,
-    /// Variables of this callable that another callable in the file reads without defining
-    /// (closures, module globals), with the span of one such read.
-    pub captured: BTreeMap<VarBase, ByteSpan>,
+    /// Variables of this callable that no flow is followed through, with the place that shows it:
+    /// another callable in the file reads a module variable, or a pointer to the variable.
+    pub unfollowed: BTreeMap<VarBase, ByteSpan>,
     /// Statements left out because control never reaches them, such as those after a `return`.
     /// The spans are those of the AST nodes.
     pub unreached: Vec<ByteSpan>,
+    pub nesting: Nesting,
+}
+
+/// What links a callable to the functions around and inside it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Nesting {
+    /// The variables of the functions around this one that it uses, or that an inner function
+    /// uses which it creates or calls. They act as further parameters passed by reference
+    /// ([`ParamRef::Captured`]), and go by the same [`SymbolId`] in every function of the file.
+    pub captures: Vec<CapturedVar>,
+    /// Those of `captures` that an inner function created elsewhere, which may run at any time,
+    /// uses as well. It may see a value that is replaced before this function ends.
+    pub shared: BTreeSet<SymbolId>,
+    /// The inner functions of the file that a call may run.
+    pub runs: BTreeMap<IlNodeId, Vec<CallableId>>,
+    /// The variable a call by name goes through, if it is not known what that holds, or if the
+    /// function in it captures variables that no longer exist where it is called. What the call
+    /// returns comes from the value of the variable.
+    pub called: BTreeMap<IlNodeId, SymbolId>,
+    /// The copies that inner functions of this one capture and cannot change, each with what was
+    /// copied. If such a function writes to one, the copy is a pointer, and what is written goes
+    /// to the object that both point to.
+    pub copied: BTreeMap<SymbolId, Lval>,
+    /// Variables that may point to the same object as a variable of another function, from a place
+    /// in the code on. What this function writes to the object after that is not followed.
+    pub parted: BTreeMap<SymbolId, ByteSpan>,
+    /// Whether what is passed to this function is expected in its result where the body gives it
+    /// to unknown code: it is a function literal, or a Python function with `nonlocal`.
+    pub returns_unfollowed: bool,
+}
+
+/// A parameter of a function: a declared one, or a variable it captures, which acts as one.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum ParamRef {
+    /// By its place in [`FunctionCfg::params`].
+    Declared(u32),
+    /// By its place in [`Nesting::captures`].
+    Captured(u32),
+}
+
+impl From<u32> for ParamRef {
+    fn from(declared: u32) -> Self {
+        Self::Declared(declared)
+    }
+}
+
+/// A variable of an enclosing function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedVar {
+    pub symbol: SymbolId,
+    pub name: String,
+    /// Where the inner function first uses it.
+    pub origin: OriginSpan,
+}
+
+impl IlInstr {
+    /// Where the instruction puts its result.
+    pub fn dst(&self) -> Option<&Lval> {
+        match &self.kind {
+            IlInstrKind::Assign { dst, .. } => Some(dst),
+            IlInstrKind::Call(call) => call.dst.as_ref(),
+            IlInstrKind::Opaque { dst, .. } => dst.as_ref(),
+        }
+    }
 }
 
 impl FunctionCfg {
@@ -272,6 +376,44 @@ impl FunctionCfg {
     #[inline]
     pub fn block(&self, id: BasicBlockId) -> &BasicBlock {
         &self.blocks[id.0 as usize]
+    }
+
+    /// Calls `visit` with every variable read in the function.
+    pub fn for_each_read<'a>(&'a self, mut visit: impl FnMut(&'a Rval, &'a Lval)) {
+        for bb in &self.blocks {
+            for instr in &bb.instrs {
+                match &instr.kind {
+                    IlInstrKind::Assign { src, .. } => src.for_each_var(&mut visit),
+                    IlInstrKind::Call(call) => {
+                        if let CallTarget::Dynamic(rv) = &call.callee {
+                            rv.for_each_var(&mut visit);
+                        }
+                        let kwargs = call.kwargs.iter().map(|(_, v)| v);
+                        for rv in call.receiver.iter().chain(&call.args).chain(kwargs) {
+                            rv.for_each_var(&mut visit);
+                        }
+                    }
+                    IlInstrKind::Opaque { inputs, .. } => {
+                        inputs.iter().for_each(|rv| rv.for_each_var(&mut visit));
+                    }
+                }
+            }
+            match &bb.terminator {
+                Terminator::Branch { cond: rv, .. }
+                | Terminator::Return(Some(rv))
+                | Terminator::Throw(Some(rv)) => rv.for_each_var(&mut visit),
+                _ => {}
+            }
+        }
+    }
+
+    /// The declared parameters and the captured variables.
+    pub fn all_params(&self) -> impl Iterator<Item = (ParamRef, SymbolId)> {
+        let declared = (0..)
+            .map(ParamRef::Declared)
+            .zip(self.params.iter().copied());
+        let captured = self.nesting.captures.iter().map(|var| var.symbol);
+        declared.chain((0..).map(ParamRef::Captured).zip(captured))
     }
 
     /// Returns the backward temporary liveness bitset for basic block index `bb_idx`,
@@ -290,6 +432,12 @@ impl FunctionCfg {
     /// canonical project [`FileId`]s while preserving `self.file` as the owning TU [`FileId`].
     pub fn remap_origin_files(&mut self, map_file: impl Fn(FileId) -> FileId) {
         self.origin.file = map_file(self.origin.file);
+        for var in &mut self.nesting.captures {
+            var.origin.file = map_file(var.origin.file);
+        }
+        for place in self.nesting.copied.values_mut() {
+            place.origin.file = map_file(place.origin.file);
+        }
         for bb in &mut self.blocks {
             for instr in &mut bb.instrs {
                 instr.origin.file = map_file(instr.origin.file);
@@ -307,6 +455,7 @@ impl FunctionCfg {
                                 origin.file = map_file(origin.file);
                             }
                             CallTarget::Dynamic(rv) => remap_rval_files(rv, &map_file),
+                            CallTarget::Inner { .. } => {}
                         }
                         if let Some(r) = &mut call.receiver {
                             remap_rval_files(r, &map_file);
@@ -463,7 +612,17 @@ impl FileCfgs {
                     .saturating_mul(size_of::<AstNodeId>().saturating_add(1)),
             );
             bytes = bytes.saturating_add(cfg.written_through.len().saturating_mul(16));
-            bytes = bytes.saturating_add(cfg.captured.len().saturating_mul(32));
+            bytes = bytes.saturating_add(cfg.unfollowed.len().saturating_mul(32));
+            for var in &cfg.nesting.captures {
+                bytes = bytes
+                    .saturating_add(size_of::<CapturedVar>())
+                    .saturating_add(var.name.capacity());
+            }
+            bytes = bytes.saturating_add(cfg.nesting.runs.len().saturating_mul(64));
+            bytes = bytes.saturating_add(cfg.nesting.called.len().saturating_mul(16));
+            let copied = cfg.nesting.copied.len().saturating_mul(size_of::<Lval>());
+            bytes = bytes.saturating_add(copied);
+            bytes = bytes.saturating_add(cfg.nesting.parted.len().saturating_mul(16));
             bytes = bytes.saturating_add(
                 cfg.unreached
                     .capacity()
@@ -541,6 +700,7 @@ fn il_instr_extra_heap_bytes(instr: &IlInstr) -> usize {
                         .saturating_add(size_of::<Rval>())
                         .saturating_add(rval_extra_heap_bytes(rv));
                 }
+                CallTarget::Inner { .. } => {}
             }
             if let Some(r) = &call.receiver {
                 bytes = bytes.saturating_add(rval_extra_heap_bytes(r));

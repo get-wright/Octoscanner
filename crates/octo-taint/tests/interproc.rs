@@ -80,7 +80,8 @@ fn mk_cfg(
         chain_bases: Default::default(),
         whole_args: Default::default(),
         written_through: Default::default(),
-        captured: Default::default(),
+        unfollowed: Default::default(),
+        nesting: Default::default(),
         unreached: Vec::new(),
         origin_ast: None,
     }
@@ -1495,7 +1496,8 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         chain_bases: Default::default(),
         whole_args: Default::default(),
         written_through: Default::default(),
-        captured: Default::default(),
+        unfollowed: Default::default(),
+        nesting: Default::default(),
         unreached: Vec::new(),
         origin_ast: None,
     };

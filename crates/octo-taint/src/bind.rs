@@ -745,16 +745,13 @@ pub fn unanalyzed_matches(
 
 /// Whether the program uses a value at `id`. A name, a field, an element or a literal can also
 /// stand where there is none: in a declaration, a type or an import, or as what is assigned to.
-/// Every other expression has a value, except in `sizeof` and the like, which run nothing.
+/// Every other expression has a value, except in an operand that is not evaluated.
 fn has_value(ast: &NormalizedAst, mut id: AstNodeId) -> bool {
     use AstNodeKind as Kind;
     use ContainerKind::{Dict, DictSplat, List, ListSplat, Pair, Set, Tuple};
     let parent_of = |id: &AstNodeId| ast.node(*id).parent;
     let is_subscript = |id: AstNodeId| ast.node(id).kind == Kind::Subscript;
-    // The only unary operators without an operator token.
-    let is_sizeof =
-        |id: AstNodeId| ast.node(id).kind == Kind::UnaryOp && ast.op_text(id).is_empty();
-    if std::iter::successors(Some(id), parent_of).any(is_sizeof) {
+    if std::iter::successors(Some(id), parent_of).any(|id| is_not_evaluated(ast, id)) {
         return false;
     }
     match ast.node(id).kind {
@@ -803,6 +800,20 @@ fn has_value(ast: &NormalizedAst, mut id: AstNodeId) -> bool {
         id = parent;
     }
     false
+}
+
+/// Whether `id` is `sizeof` and the like, or `decltype` or `noexcept` in C++. They run nothing.
+fn is_not_evaluated(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let starts_with = |keyword| {
+        ast.language == LanguageId::Cpp && ast.node_text(id).split('(').next() == Some(keyword)
+    };
+    match ast.node(id).kind {
+        // The only unary operators without an operator token.
+        AstNodeKind::UnaryOp => ast.op_text(id).is_empty(),
+        AstNodeKind::Call | AstNodeKind::Container => starts_with("noexcept"),
+        AstNodeKind::Opaque(_) => starts_with("decltype"),
+        _ => false,
+    }
 }
 
 /// Binds sources and sanitizers that match a base expression of a chain read (`event` or

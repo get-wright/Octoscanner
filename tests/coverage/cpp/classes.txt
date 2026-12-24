@@ -785,7 +785,7 @@ int main() {
 === class-in-function
 int main() {
     struct L {
-        static void f(const char *p) { sink(p); } //~ report, gap #19
+        static void f(const char *p) { sink(p); } //~ report
     };
     L::f(src());
 }

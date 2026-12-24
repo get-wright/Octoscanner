@@ -662,7 +662,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             chain_bases: Default::default(),
             whole_args: Default::default(),
             written_through: self.written_through,
-            captured: Default::default(),
+            unfollowed: Default::default(),
+            nesting: Default::default(),
             unreached: self.unreached,
         }
     }

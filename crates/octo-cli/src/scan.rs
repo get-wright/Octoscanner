@@ -19,7 +19,8 @@ use octo_lang::{
     extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
     lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
     parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod, parse_go_work,
-    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, resolve_include_dir,
+    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, read_build_file,
+    resolve_include_dir,
 };
 use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
 use octo_taint::{
@@ -578,7 +579,7 @@ pub(crate) fn bind_tu_taint_specs(
     ast: &NormalizedAst,
     raw_taint_specs: &[RawSpecMatch],
     indirect_sink_hints: &[IndirectSinkHint],
-    matched_indirect_sites: &mut FxHashSet<IlNodeId>,
+    matched_indirect_sites: &mut FxHashSet<(CallableId, IlNodeId)>,
 ) -> (TuSpecs, BTreeSet<RuleId>) {
     let mut rule_ids: BTreeSet<RuleId> = BTreeSet::new();
     for spec in raw_taint_specs {
@@ -594,13 +595,13 @@ pub(crate) fn bind_tu_taint_specs(
                 bind_taint_specs_resolved(cfg, ast, raw_taint_specs, rid, indirect_sink_hints);
             if !bound.is_empty() {
                 for &site in bound.sinks.keys() {
-                    matched_indirect_sites.insert(site);
+                    matched_indirect_sites.insert((cfg.callable, site));
                 }
                 for &site in bound.sources.keys() {
-                    matched_indirect_sites.insert(site);
+                    matched_indirect_sites.insert((cfg.callable, site));
                 }
                 for &site in &bound.sanitizers {
-                    matched_indirect_sites.insert(site);
+                    matched_indirect_sites.insert((cfg.callable, site));
                 }
                 bound_specs.insert((cfg.callable, rid), bound);
             }
@@ -1079,6 +1080,11 @@ pub fn run_scan_with_cfg_threshold(
     } else {
         octo_lang::CBuildMetadata::fallback(discovery.probe_root.clone())
     };
+    let is_database_unmatched = c_build_metadata.is_database_unmatched(
+        (discovery.targets.iter())
+            .filter(|t| is_c_family(t.language))
+            .map(|t| t.abs_path.as_path()),
+    );
     let rule_descriptors: Vec<RuleDescriptor> = rule_meta
         .iter()
         .map(|r| RuleDescriptor {
@@ -1636,6 +1642,7 @@ pub fn run_scan_with_cfg_threshold(
     for (err_path, err_msg) in c_build_metadata
         .metadata_errors
         .iter()
+        .chain(&c_build_metadata.unmatched_error(is_database_unmatched))
         .chain(&go_load.errors)
     {
         eprintln!("warning: {err_msg}");
@@ -1890,7 +1897,7 @@ pub fn run_scan_with_cfg_threshold(
             .collect();
         let c_index_config = CIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
-            has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
+            has_build_metadata_or_overrides: c_build_metadata.has_options(is_database_unmatched),
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut c_probe = FsPathProbe::new(probe_root.clone());
@@ -1937,7 +1944,7 @@ pub fn run_scan_with_cfg_threshold(
             .collect();
         let cpp_index_config = CppIndexConfig {
             max_polymorphic_targets: config.max_polymorphic_targets,
-            has_build_metadata_or_overrides: c_build_metadata.has_metadata_or_overrides,
+            has_build_metadata_or_overrides: c_build_metadata.has_options(is_database_unmatched),
             probed_missing_paths: c_build_metadata.probed_missing_paths.clone(),
         };
         let mut cpp_probe = FsPathProbe::new(probe_root);
@@ -2126,8 +2133,8 @@ pub(crate) fn discover_checked_targets(
     active_langs: &[LanguageId],
     opts: &DiscoveryOptions<'_>,
 ) -> Result<DiscoveryOutput, DiscoveryError> {
-    let discovery = discover_targets(&config.paths, active_langs, opts)?;
-    let root = &discovery.probe_root;
+    let roots = resolve_roots(&config.paths, opts.cancel)?;
+    let root = &roots.probe_root;
     for path in &config.paths {
         if path.is_file() && language_for_path(path).is_none() {
             return Err(DiscoveryError::Fatal(format!(
@@ -2153,7 +2160,15 @@ pub(crate) fn discover_checked_targets(
             )));
         }
     }
-    Ok(discovery)
+    walk_roots(roots, active_langs, opts)
+}
+
+/// The paths to scan, checked but not searched yet.
+struct ResolvedRoots {
+    /// Each path as given, its real path, and whether it is a folder.
+    roots: Vec<(PathBuf, PathBuf, bool)>,
+    common_root: Option<PathBuf>,
+    probe_root: PathBuf,
 }
 
 pub(crate) fn discover_targets(
@@ -2161,22 +2176,15 @@ pub(crate) fn discover_targets(
     active_langs: &[LanguageId],
     opts: &DiscoveryOptions<'_>,
 ) -> Result<DiscoveryOutput, DiscoveryError> {
-    let DiscoveryOptions {
-        include_set,
-        exclude_set,
-        no_gitignore,
-        include_tests,
-        scan_deadline,
-        cancel,
-    } = *opts;
+    walk_roots(resolve_roots(roots, opts.cancel)?, active_langs, opts)
+}
+
+fn resolve_roots(roots: &[PathBuf], cancel: &AtomicBool) -> Result<ResolvedRoots, DiscoveryError> {
     // Validate & canonicalize all roots up front to compute a collision-free common ancestor for multi-root scans.
     let mut resolved_roots: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(roots.len());
     for root in roots {
         if cancel.load(Ordering::Relaxed) {
             return Err(DiscoveryError::Cancelled);
-        }
-        if scan_deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(DiscoveryError::ScanTimedOut);
         }
         let meta = fs::metadata(root)
             .map_err(|err| format!("failed to access target path `{}`: {err}", root.display()))?;
@@ -2210,6 +2218,42 @@ pub(crate) fn discover_targets(
     } else {
         None
     };
+
+    let probe_root = if resolved_roots.len() == 1 {
+        let (_, canon, is_dir) = &resolved_roots[0];
+        if *is_dir {
+            canon.clone()
+        } else {
+            canon.parent().unwrap_or(canon.as_path()).to_path_buf()
+        }
+    } else {
+        common_root.clone().unwrap_or_else(|| PathBuf::from("."))
+    };
+    Ok(ResolvedRoots {
+        roots: resolved_roots,
+        common_root,
+        probe_root,
+    })
+}
+
+fn walk_roots(
+    resolved: ResolvedRoots,
+    active_langs: &[LanguageId],
+    opts: &DiscoveryOptions<'_>,
+) -> Result<DiscoveryOutput, DiscoveryError> {
+    let DiscoveryOptions {
+        include_set,
+        exclude_set,
+        no_gitignore,
+        include_tests,
+        scan_deadline,
+        cancel,
+    } = *opts;
+    let ResolvedRoots {
+        roots: resolved_roots,
+        common_root,
+        probe_root,
+    } = resolved;
 
     let mut registry = TargetRegistry {
         active_set: active_langs.iter().copied().collect(),
@@ -2317,19 +2361,6 @@ pub(crate) fn discover_targets(
         })
         .collect();
 
-    let probe_root = if resolved_roots.len() == 1 {
-        let (_, canon, is_dir) = &resolved_roots[0];
-        if *is_dir {
-            canon.clone()
-        } else {
-            canon.parent().unwrap_or(canon.as_path()).to_path_buf()
-        }
-    } else {
-        registry
-            .common_root
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("."))
-    };
     let header_base_dir = if let Some(ref common) = registry.common_root {
         Some(common.clone())
     } else if resolved_roots.len() == 1 {
@@ -3081,7 +3112,7 @@ pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> Go
             .and_then(|p| p.strip_prefix(probe_root).ok())
             .map(|p| normalize_rel_path(&normalize_slashes(p)))
             .unwrap_or_default();
-        let content = fs::read_to_string(&path).map_err(|err| err.to_string());
+        let content = read_build_file(&path).map_err(|err| err.to_string());
         load.add(path, &rel_dir, content.as_deref().map_err(String::clone));
     }
 
@@ -3097,7 +3128,7 @@ pub(crate) fn discover_go_metadata(probe_root: &Path, include_tests: bool) -> Go
         if load.errors.iter().any(|(path, _)| *path == mod_path) {
             continue;
         }
-        let content = fs::read_to_string(&mod_path).map_err(|err| err.to_string());
+        let content = read_build_file(&mod_path).map_err(|err| err.to_string());
         load.add(
             mod_path,
             &use_dir,

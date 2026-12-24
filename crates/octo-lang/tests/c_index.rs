@@ -145,7 +145,7 @@ fn load_c_build_metadata_auto_discovers_and_records_probed_missing_paths() {
     let dir = make_temp_dir("meta_discover");
     let mut probe = RecordingProbe::new([]);
     let fallback = load_c_build_metadata(&dir, None, &[], &[], &mut probe);
-    assert!(!fallback.has_metadata_or_overrides);
+    assert!(!fallback.has_options(false));
     assert!(fallback.metadata_errors.is_empty());
     assert!(
         fallback
@@ -198,7 +198,7 @@ fn load_c_build_metadata_auto_discovers_and_records_probed_missing_paths() {
         &[("OVERRIDE_ME".to_string(), Some("1".to_string()))],
         &mut probe3,
     );
-    assert!(loaded.has_metadata_or_overrides);
+    assert!(loaded.has_options(false));
     assert!(loaded.metadata_errors.is_empty());
     assert!(
         loaded

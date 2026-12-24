@@ -459,7 +459,7 @@ package m
 
 type A struct{}
 
-func (a A) Run(s string) { sink(s) } //~ report, gap #19
+func (a A) Run(s string) { sink(s) } //~ report
 
 func g() {
 	run(func(a *A) { a.Run(src()) })
@@ -470,7 +470,7 @@ package m
 
 type A struct{}
 
-func (a A) Run(s string) { sink(s) } //~ report, gap #19
+func (a A) Run(s string) { sink(s) } //~ report
 
 func g(a *A) {
 	run(func() { a.Run(src()) })

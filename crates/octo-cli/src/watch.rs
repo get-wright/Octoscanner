@@ -20,7 +20,8 @@ use octo_core::{
     render_sarif_compact,
 };
 use octo_lang::{
-    FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag, resolve_include_dir,
+    FsPathProbe, load_c_build_metadata, normalize_rel_path, parse_define_flag, read_build_file,
+    resolve_include_dir,
 };
 use octo_match::RuleSource;
 use rustc_hash::FxHashMap;
@@ -710,7 +711,7 @@ fn validate_metadata_files(
             continue;
         }
         match name {
-            "go.mod" | "go.work" => match fs::read_to_string(path) {
+            "go.mod" | "go.work" => match read_build_file(path) {
                 Ok(content) => {
                     if let Err(msg) = check_go_metadata(name, &content) {
                         eprintln!(
@@ -725,7 +726,7 @@ fn validate_metadata_files(
                     all_ok = false;
                 }
             },
-            "compile_flags.txt" => match fs::read_to_string(path) {
+            "compile_flags.txt" => match read_build_file(path) {
                 Ok(content) => {
                     if let Err(msg) = validate_compile_flags(&content) {
                         eprintln!(

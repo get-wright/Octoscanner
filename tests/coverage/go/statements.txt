@@ -48,7 +48,7 @@ func f() {
 	d := src()
 	q := "a"
 	q += d
-	sink(q) //~ report, gap #22
+	sink(q) //~ report
 }
 
 === plus-assign-clean-is-clean
@@ -78,7 +78,7 @@ type T struct{ v string }
 func f() {
 	t := T{}
 	t.v += src()
-	sink(t.v) //~ report, gap #22
+	sink(t.v) //~ report
 }
 
 === plus-assign-to-element
@@ -87,7 +87,7 @@ package m
 func f() {
 	m := map[string]string{}
 	m["a"] += src()
-	sink(m["a"]) //~ report, gap #22
+	sink(m["a"]) //~ report
 }
 
 === plus-assign-through-pointer
@@ -98,7 +98,7 @@ func g(q *string, d string) { *q += d }
 func f() {
 	q := ""
 	g(&q, src())
-	sink(q) //~ report, gap #22
+	sink(q) //~ report
 }
 
 === or-assign
@@ -107,7 +107,7 @@ package m
 func f() {
 	q := 0
 	q |= nsrc()
-	sink(q) //~ report, gap #22
+	sink(q) //~ report
 }
 
 === switch
@@ -436,7 +436,7 @@ package m
 
 func f() {
 	d := src()
-	defer func(s string) { sink(s) }(d) //~ report, gap #19
+	defer func(s string) { sink(s) }(d) //~ report
 }
 
 === defer-function-literal

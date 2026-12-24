@@ -85,12 +85,12 @@ int main() {
 int main() {
     std::ostringstream o;
     o << "a" << src() << 1;
-    sink(o.str()); //~ report, gap no-issue: overloaded operators
+    sink(o.str()); //~ report
     std::stringstream p;
     p << src();
     std::string t;
     p >> t;
-    sink(t); //~ report, gap no-issue: overloaded operators
+    sink(t); //~ report
 }
 
 === string-view
@@ -173,10 +173,10 @@ int main() {
     sink(o.value()); //~ report
     sink(o.value_or("x")); //~ report
     if (auto p = g()) {
-        sink(*p); //~ report, gap #26
+        sink(*p); //~ report
     }
     if (auto p = g(); p) {
-        sink(*p); //~ report, gap #26
+        sink(*p); //~ report
     }
     sink(o->c_str()); //~ report
 }

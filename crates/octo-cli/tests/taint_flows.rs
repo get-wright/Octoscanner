@@ -955,28 +955,6 @@ def c():
         ),
         (
             "\
-def a():
-    x = src()
-    def inner():
-        sink(x)
-    inner()
-",
-            "x",
-        ),
-        (
-            "\
-def a(x):
-    def inner():
-        sink(x)
-    inner()
-
-def b():
-    a(src())
-",
-            "x",
-        ),
-        (
-            "\
 g = None
 
 def set_it():
@@ -3385,14 +3363,96 @@ void f(int *x) {
 }
 ";
     assert_unanalyzed("c", "a.c", c);
-    assert_unanalyzed("cpp", "a.cpp", c);
     let cpp = "\
 struct A { char *p = src(); }; // LOST
 void f() try { sink(src()); } // LOST
 catch (...) { }
-void g() { sink(src()); }
+void g(int *x) { x[src()] = 1; }
 ";
     assert_unanalyzed("cpp", "a.cpp", cpp);
+}
+
+/// A match in a function literal is analyzed with it, whether or not anything calls it. It is lost
+/// where the literal itself is, and then reported once.
+#[test]
+fn matches_in_function_literals_are_analyzed_or_reported_once() {
+    let go = "\
+package m
+
+var f = func() { sink(src()) } // reached
+
+func g(x []T) {
+	_ = func() { sink(src()) } // reached
+	T{func() { sink(src()) }}.x = 1 // LOST
+	func() {
+		for {
+			break
+			sink(src())
+		}
+		return
+		sink(src())
+	}()
+	return
+	_ = func() { sink(src()) }
+}
+";
+    let python = "\
+def f():
+    lambda: sink(src())  # reached
+class A:
+    g = lambda self: sink(src())  # reached
+";
+    let cpp = "\
+auto f = [] { sink(src()); }; // reached
+void g(int *y) {
+    [] { sink(src()); }; // reached
+    auto h = [] {
+        for (int x : y) {
+            break;
+            sink(src());
+        }
+        return;
+        sink(src());
+    };
+    for (int x : y) {
+        return;
+        sink(src());
+    }
+    return;
+    auto i = [] { sink(src()); };
+}
+";
+    for (language, file, code) in [
+        ("go", "a.go", go),
+        ("python", "a.py", python),
+        ("cpp", "a.cpp", cpp),
+    ] {
+        assert_unanalyzed(language, file, code);
+        assert_reached(language, file, code);
+        let rules = taint_rule(language, &["src()"], &[], false);
+        let out = scan(&rules, &[(file, code)], &[REPORT]);
+        let gaps = out.gaps(&[(file, code)]);
+        let of_match = gaps.iter().filter(|(_, text)| text == "sink(src())");
+        let lost = usize::from(language == "go");
+        assert_eq!(of_match.count(), lost, "{language}: {gaps:?}");
+        assert_eq!(out.gap_count("UNSUPPORTED_LANGUAGE_CONSTRUCT"), 2 * lost);
+    }
+}
+
+/// Like that of `sizeof`, which `a_name_that_is_declared_or_assigned_to_is_not_reported` has.
+#[test]
+fn an_operand_that_is_not_evaluated_is_not_reported() {
+    let code = "\
+void f(int *x) {
+    decltype(sink(src())) y;
+    bool b = noexcept(sink(src()));
+    delete sink(src()); // LOST
+}
+auto g() -> decltype(src()) { return 1; }
+void h() noexcept(noexcept(src())) {}
+decltype(auto) i() try { return src(); } catch (...) {} // LOST
+";
+    assert_unanalyzed("cpp", "a.cpp", code);
 }
 
 /// Code after a `return` or an endless loop does not run, so nothing is lost there.
@@ -3609,4 +3669,176 @@ fn an_unanalyzed_match_makes_a_strict_scan_fail() {
     assert_eq!(scan(&rules, &files, &["--strict-complete"]).code, 3);
     let clean = [("a.py", "x = sink(1)\n")];
     assert_eq!(scan(&rules, &clean, &["--strict-complete"]).code, 0);
+}
+
+/// In `code`, a line with `reached` has a sink that a tainted value reaches, and no other has.
+fn assert_reached(language: &str, file: &str, code: &str) {
+    let marked = (1..).zip(code.lines());
+    let marked: Vec<u64> = marked
+        .filter(|(_, line)| line.contains("reached"))
+        .map(|(number, _)| number)
+        .collect();
+    let rules = taint_rule(language, &["src()"], &["clean(...)"], false);
+    let out = scan(&rules, &[(file, code)], &[]);
+    assert_eq!(out.findings(), lines(file, &marked), "{code}");
+}
+
+#[test]
+fn go_compound_assignment_adds_to_the_variable() {
+    for body in [
+        "q := \"a\"\nq += src()\nsink(q) // reached",
+        "q := src()\nq += \"a\"\nsink(q) // reached",
+        "q := \"a\"\nq += clean(src())\nsink(q)",
+        "s := T{}\ns.a += src()\nsink(s.a) // reached\nsink(s.b)",
+        "m := map[string]string{}\nm[\"a\"] += src()\nsink(m[\"a\"]) // reached",
+        "q, n := \"a\", 1\nn += 2\nq += \"b\"\nsink(q)\nsink(n)",
+    ] {
+        assert_reached(
+            "go",
+            "a.go",
+            &format!("package m\nfunc f() {{\n{body}\n}}\n"),
+        );
+    }
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc add(p *string, v string) { *p += v }\nfunc f() {\n\tq, r := \"\", \"\"\n\
+         \tadd(&q, src())\n\tadd(&r, \"a\")\n\tsink(q) // reached\n\tsink(r)\n}\n",
+    );
+}
+
+#[test]
+fn go_writes_through_an_explicit_dereference_reach_the_variable() {
+    for body in [
+        "p := &T{}\n(*p).a = src()\nsink(p.a) // reached\nsink(p.b)",
+        "p := &T{}\n(*p).a += src()\nsink(p.a) // reached",
+        "m := &map[string]string{}\n(*m)[\"a\"] = src()\nsink((*m)[\"a\"]) // reached",
+        "p := &T{}\n(*p).a = src()\n(*p).a = \"\"\nsink(p.a)",
+    ] {
+        assert_reached(
+            "go",
+            "a.go",
+            &format!("package m\nfunc f() {{\n{body}\n}}\n"),
+        );
+    }
+}
+
+#[test]
+fn go_copy_adds_to_the_destination() {
+    for body in [
+        "b := make([]byte, 9)\ncopy(b, src())\nsink(b) // reached",
+        "b := make([]byte, 9)\nn := copy(b[2:], src())\nsink(b) // reached\nuse(n)",
+        "b := src()\ncopy(b, \"a\")\nsink(b) // reached",
+        "b := make([]byte, 9)\ncopy(b, clean(src()))\nsink(b)",
+        "s := T{}\ncopy(s.a, src())\nsink(s.a) // reached\nsink(s.b)",
+        "copy := func(b, s []byte) {}\nb := make([]byte, 9)\ncopy(b, src())\nsink(b)",
+        "b := make([]byte, 9)\nx.copy(b, src())\nsink(b)",
+        "b := make([]byte, 9)\nfunc() { copy(b, src()) }()\nsink(b) // reached",
+        "b := make([]byte, 9)\nrun(func() { copy(b, src()) })\nsink(b) // reached",
+        "copy := get()\nb := make([]byte, 9)\ncopy(b, src())\nsink(b)",
+    ] {
+        assert_reached(
+            "go",
+            "a.go",
+            &format!("package m\nfunc f() {{\n{body}\n}}\n"),
+        );
+    }
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc put(b []byte, v string) { copy(b, v) }\nfunc f() {\n\tb := make([]byte, 9)\n\
+         \tput(b, src())\n\tsink(b) // reached\n}\n",
+    );
+    // A function of the package has the name.
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc copy(s, d string) error { return nil }\nfunc f() {\n\tb := \"k\"\n\
+         \tcopy(b, src())\n\tsink(b)\n}\n",
+    );
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc len(s string) string { return \"a\" }\nfunc f() { sink(len(src())) }\n",
+    );
+}
+
+#[test]
+fn cpp_range_loops_and_declarations_in_conditions_keep_taint() {
+    for body in [
+        "std::string s = src(), r;\nfor (char c : s) { r += c; }\nsink(r); // reached",
+        "std::string s = src(), r;\nfor (char c : s) r += c;\nsink(r); // reached",
+        "for (auto &s : get(src())) { sink(s); } // reached",
+        "for (const std::string &s : list) { sink(s); }",
+        "std::map<int, std::string> m = src();\nfor (auto &[k, v] : m) { sink(v); } // reached",
+        "std::map<int, std::string> m = src();\nfor (auto [k, v] : m) { v = \"\"; sink(v); }",
+        "std::string l[2];\nfor (auto &s : l) { s = src(); }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto s : l) { s = src(); }\nsink(l[0]);",
+        // However the body is left.
+        "std::string l[2];\nfor (auto &s : l) { s = src(); break; }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { if (x) { s = src(); break; } }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { s = src(); continue; }\nsink(l[0]); // reached",
+        "std::string l[2];\ntry { for (auto &s : l) { s = src(); throw 1; } } catch (...) {}\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { for (;;) { s = src(); break; } break; }\nsink(l[0]); // reached",
+        "std::string l[2];\nfor (auto &s : l) { s = clean(src()); break; }\nsink(l[0]);",
+        "std::string l[2];\nauto g = [&] { for (auto &s : l) { s = src(); return; } };\ng();\nsink(l[0]); // reached",
+        // Only what cannot be assigned is `const`.
+        "std::vector<constraint> l;\nfor (constraint &s : l) s.v = src();\nsink(l[0].v); // reached",
+        "std::vector<const char *> l;\nfor (const char *&s : l) s = src();\nsink(l[0]); // reached",
+        "std::vector<A<const T>> l;\nfor (A<const T> &s : l) s.v = src();\nsink(l[0].v); // reached",
+        // With an initialiser.
+        "std::string l[2];\nfor (int n = 1; auto &s : l) { s = src(); }\nsink(l[0]); // reached",
+        "for (std::string p = src(); auto &s : l) { sink(p); } // reached",
+        // A pointer element.
+        "std::vector<T *> l;\nfor (T *p : l) p->v = src();\nsink(l[0]->v); // reached",
+        "std::vector<T *> l;\nfor (const auto &p : l) { p->v = src(); break; }\nsink(l[0]->v); // reached",
+        "std::vector<T *> l;\nfor (auto p : l) { p = src(); }\nsink(l[0]);",
+        "if (char *p = src()) { sink(p); } // reached",
+        "if (char *p = get(); p) { sink(p); } else { sink(p); }",
+        "if (auto p = src(); ok(p)) { sink(p); } // reached",
+        "if (auto p = src()) { use(p); }\nelse {\nsink(p); // reached\n}",
+        "std::string p;\nif (auto p = src()) { use(p); }\nsink(p);",
+        "while (char *p = src()) { sink(p); } // reached",
+        "switch (auto p = src(); p[0]) { case 1: sink(p); } // reached",
+        "switch (int p = src()) { case 1: sink(p); } // reached",
+    ] {
+        assert_reached("cpp", "a.cc", &format!("void f() {{\n{body}\n}}\n"));
+    }
+    let code = "std::string join(std::vector<std::string> v) {\n\tstd::string r;\n\t\
+                for (auto &s : v) { if (s.empty()) continue; r += s; }\n\treturn r;\n}\n\
+                void f() { sink(join(src())); }\n";
+    let out = scan(
+        &taint_rule("cpp", &["src()"], &[], false),
+        &[("a.cc", code)],
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.cc", &[6]));
+    assert_eq!(out.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 0);
+}
+
+#[test]
+fn cpp_shift_statements_move_taint_through_streams() {
+    for body in [
+        "std::ostringstream o;\no << \"a\" << src() << 1;\nsink(o.str()); // reached",
+        "std::ostringstream o;\no << \"a\" << clean(src());\nsink(o.str());",
+        "std::ostringstream o;\no << src();\no << \"a\";\nsink(o.str()); // reached",
+        "std::string s = src(), a, b, c;\nstd::istringstream i(s);\ni >> a >> b;\nsink(b); // reached\nsink(c);",
+        "int n = src(), m = 1;\nint k = m << n;\nsink(m);\nsink(k); // reached",
+    ] {
+        assert_reached("cpp", "a.cc", &format!("void f() {{\n{body}\n}}\n"));
+    }
+}
+
+#[test]
+fn an_unknown_call_is_reported_whatever_other_functions_call() {
+    // Both calls are the first of their function.
+    let code = "void a(void) { src(); }\nvoid b(char *(*g)(void)) { g(); }\n";
+    for (language, file) in [("c", "a.c"), ("cpp", "a.cc")] {
+        let out = scan(
+            &taint_rule(language, &["src()"], &[], false),
+            &[(file, code)],
+            &[],
+        );
+        assert_eq!(out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION"), 1, "{file}");
+    }
 }
