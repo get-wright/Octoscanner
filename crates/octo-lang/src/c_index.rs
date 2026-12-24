@@ -483,12 +483,12 @@ pub fn load_c_build_metadata(
     meta
 }
 
-/// The folder that a `-I` path means: relative to the current folder or, if it does not exist
+/// The folder that a `-I` path means: relative to the current folder or, if there is no such folder
 /// there, to the scanned one.
 pub fn resolve_include_dir(dir: &Path, probe_root: &Path) -> PathBuf {
     let from_cwd = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let from_root = probe_root.join(dir);
-    if !from_cwd.exists() && from_root.exists() {
+    if !from_cwd.is_dir() && from_root.is_dir() {
         from_root
     } else {
         from_cwd
