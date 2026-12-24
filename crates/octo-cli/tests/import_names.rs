@@ -1844,6 +1844,96 @@ fn a_named_root_comes_before_the_folder_of_the_file() {
     }
 }
 
+/// Python looks for the first part of a name alone. A package with an `__init__.py` comes before
+/// folders without one, whatever the order of the named roots, and holds all the rest.
+#[test]
+fn a_package_with_an_init_file_comes_before_a_plain_folder() {
+    let roots = ["--python-root", "r1", "--python-root", "r2"];
+    let (right, wrong) = ("def g(): return src()\n", "def g(): return 1\n");
+    for (files, module, roots, expected) in [
+        (
+            vec![
+                ("r1/p/m.py", wrong),
+                ("r2/p/m.py", right),
+                ("r2/p/__init__.py", ""),
+            ],
+            "p.m",
+            &roots[..],
+            true,
+        ),
+        (
+            vec![
+                ("r1/p/m.py", right),
+                ("r2/p/m.py", wrong),
+                ("r2/p/__init__.py", ""),
+            ],
+            "p.m",
+            &roots,
+            false,
+        ),
+        // It does not matter which folder below has an `__init__.py`.
+        (
+            vec![
+                ("r1/p/q/__init__.py", ""),
+                ("r1/p/q/m.py", wrong),
+                ("r2/p/__init__.py", ""),
+                ("r2/p/q/m.py", right),
+            ],
+            "p.q.m",
+            &roots,
+            true,
+        ),
+        // Folders without one share a name, and then the next part is looked for in the same way.
+        (
+            vec![
+                ("r1/p/q/m.py", wrong),
+                ("r2/p/q/__init__.py", ""),
+                ("r2/p/q/m.py", right),
+            ],
+            "p.q.m",
+            &roots,
+            true,
+        ),
+        // The package may add the other folder to itself.
+        (
+            vec![("r1/p/m.py", right), ("r2/p/__init__.py", "")],
+            "p.m",
+            &roots,
+            true,
+        ),
+        // Roots that are not named are perhaps not used together.
+        (
+            vec![
+                ("app/p/m.py", right),
+                ("b/p/__init__.py", ""),
+                ("b/p/m.py", wrong),
+                ("b/pyproject.toml", ""),
+                ("app/pyproject.toml", ""),
+            ],
+            "p.m",
+            &[],
+            true,
+        ),
+    ] {
+        let main = format!("from {module} import g\nsink(g())\n");
+        let expected: &[&str] = if expected { &["app/main.py:2"] } else { &[] };
+        let mut files = files;
+        files.push(("app/main.py", &main));
+        let report = scan(
+            &files,
+            &rule("python", taint("src()", "sink(...)", None)),
+            roots,
+        );
+        assert_eq!(places(&report), expected, "{files:#?}");
+        // A rule follows the name to the same module.
+        let from = |text: &str| text.replace("def g(): return src()", "from api import g");
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, from(t))).collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, &**t)).collect();
+        let report = scan(&files, &rule("python", pattern("api.g(...)")), roots);
+        assert_eq!(places(&report), expected, "{files:#?}");
+    }
+}
+
 #[test]
 fn a_package_without_an_init_file_passes_names_on() {
     let run = "from subprocess import run\n";
