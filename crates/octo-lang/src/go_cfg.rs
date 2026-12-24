@@ -313,13 +313,21 @@ fn collect_go_params(
             out.push(resolver.define_anonymous_param(scope, child));
             continue;
         }
-        for &name_node in &pkids[..pkids.len() - 1] {
+        let (names, param_type) = pkids.split_at(pkids.len() - 1);
+        let type_text = ast.node_text(param_type[0]);
+        let is_reference = ["*", "[]", "map["]
+            .iter()
+            .any(|start| type_text.starts_with(start));
+        for &name_node in names {
             if ast.node(name_node).kind == AstNodeKind::Identifier {
                 if ast.node_text(name_node) == "_" {
                     out.push(resolver.define_anonymous_param(scope, name_node));
                 } else {
                     let sym = resolver.define_local(scope, name_node);
                     out.push(sym);
+                    if is_reference {
+                        resolver.reference_params.insert(sym);
+                    }
                 }
             }
         }
@@ -364,6 +372,8 @@ struct SymbolResolver<'a> {
     imports: FxHashMap<String, String>,
     /// Names that stand for variables of a function literal or a loop whose scopes do not exist yet.
     hidden: FxHashSet<AstNodeId>,
+    /// The parameters whose type is a pointer, slice or map.
+    reference_params: FxHashSet<SymbolId>,
 }
 
 impl<'a> SymbolResolver<'a> {
@@ -376,6 +386,7 @@ impl<'a> SymbolResolver<'a> {
             pkg_scope: ScopeId(0),
             imports: crate::go_index::named_imports(ast),
             hidden: FxHashSet::default(),
+            reference_params: FxHashSet::default(),
         }
     }
 
@@ -612,11 +623,6 @@ enum Target {
 }
 
 impl Target {
-    /// Whether it is behind a pointer of which no target is known.
-    fn is_through_unknown(&self) -> bool {
-        matches!(self, Self::Place { levels: 1.., others, .. } if others.is_empty())
-    }
-
     /// The variables that are assigned as a whole through a pointer to them.
     fn moved_pointers(&self) -> Vec<SymbolId> {
         let Self::Place {
@@ -1668,8 +1674,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let first = IlNodeId(self.next_instr);
         let is_parallel = targets.len() > 1;
         let mut pairs: Vec<_> = targets.into_iter().zip(values).collect();
-        // In `p, p.v = q, v`, the write goes to where `p` pointed before.
-        pairs.sort_by_key(|(target, _)| !target.is_through_unknown());
+        // In `p, p.v = q, v`, the write goes to where `p` pointed before, so `p` is moved last. If `p`
+        // is a struct, `p.v` is a part of what it gets.
+        pairs.sort_by_key(|(target, _)| self.moves_reference(target));
         for (target, (src, points_to)) in pairs {
             self.assign_to((id, origin), target, src, is_short_decl, points_to);
         }
@@ -1677,6 +1684,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             // In `*p, q = v, p`, what `q` gets was read before the write.
             self.update_possible(first, &[], None);
         }
+    }
+
+    /// Whether an assignment to `target` makes a parameter refer to something else.
+    fn moves_reference(&self, target: &Target) -> bool {
+        let assigned = match target {
+            Target::Name(name) => self.local_vars(&[*name]).into_iter().collect(),
+            Target::Place { .. } => target.moved_pointers(),
+        };
+        let mut assigned = assigned.iter();
+        assigned.any(|var| self.resolver.reference_params.contains(var))
     }
 
     /// Evaluates what is assigned to, without what is stored there.
