@@ -2419,3 +2419,34 @@ fn a_group_in_a_condition_is_optional() {
         }
     }
 }
+
+/// If each build finds a header, the code of one of them runs.
+#[test]
+fn one_of_the_headers_of_a_statement_runs() {
+    let source =
+        "int f(void) {\nchar *p = getenv(\"X\");\n#include \"body.inc\"\nreturn system(p);\n}\n";
+    let clear = |name: &str| format!("p = \"{name}\";\n");
+    let dirs = ["a", "b", "c", "d", "e"];
+    for (count, other, expected) in [
+        (2, clear("b"), 0),
+        (3, clear("b"), 0),
+        (2, "puts(\"\");\n".to_string(), 1),
+        // One of them is not read.
+        (5, clear("b"), 1),
+    ] {
+        let mut files = vec![("a.c".to_string(), source.to_string())];
+        files.push(("b/body.inc".to_string(), other));
+        for dir in dirs.iter().filter(|dir| **dir != "b") {
+            files.push((format!("{dir}/body.inc"), clear(dir)));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (&n[..], &t[..])).collect();
+        let options: Vec<[String; 1]> = dirs[..count]
+            .iter()
+            .map(|dir| [format!("-I{dir}")])
+            .collect();
+        let options: Vec<[&str; 1]> = options.iter().map(|[o]| [&o[..]]).collect();
+        let entries: Vec<(&str, &[&str])> = options.iter().map(|o| ("a.c", &o[..])).collect();
+        let (found, _) = scan_with_entries(&files, &entries);
+        assert_eq!(found.len(), expected, "{count} {files:?}");
+    }
+}

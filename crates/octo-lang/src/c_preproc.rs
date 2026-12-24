@@ -1592,10 +1592,12 @@ impl<'c> Preprocessor<'c> {
                 is_limited = true;
                 break;
             }
-            let border = if done == 0 {
-                Border::Start
-            } else {
-                Border::Elif
+            let is_last = done + 1 == ways.followed.len();
+            let border = match done {
+                0 => Border::Start,
+                // One of them runs, unless there are more.
+                _ if is_last && !ways.is_limited => Border::Else,
+                _ => Border::Elif,
             };
             self.emit_border(shape, border, origin);
             self.enter_branch(&mut branches, None);
