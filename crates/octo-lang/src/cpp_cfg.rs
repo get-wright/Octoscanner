@@ -3254,6 +3254,28 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 }
 
+/// Whether the parameter of `x(...)` can only be a type: `int`, `const T`, `T *` or `T name`. `a * b`
+/// may also be a product.
+fn is_only_a_type(ast: &NormalizedAst, param: AstNodeId) -> bool {
+    let kind = |id: AstNodeId| ast.node(id).kind;
+    let kids = ast.child_ids(param).iter().copied();
+    let (qualifiers, parts): (Vec<_>, Vec<_>) =
+        kids.partition(|&kid| kind(kid) == AstNodeKind::Operator);
+    let is_declared = |id| match ast.node(id).detail {
+        AstNodeDetail::Container(ContainerKind::DeclPointer) => {
+            extract_declarator_ident(ast, id, false).is_none()
+        }
+        _ => kind(id) == AstNodeKind::Identifier,
+    };
+    let mut words = parts
+        .first()
+        .map_or("", |&ty| ast.node_text(ty))
+        .split_whitespace();
+    !qualifiers.is_empty()
+        || words.all(is_builtin_type_word)
+        || parts.get(1).is_some_and(|&id| is_declared(id))
+}
+
 /// Whether the variable `item` is declared as `x(a)`, `x{a}` or `x = {a}`.
 fn is_constructor_form(ast: &NormalizedAst, item: AstNodeId) -> bool {
     let has = |id, kind| ast.node(id).detail == AstNodeDetail::Container(kind);
@@ -3262,7 +3284,11 @@ fn is_constructor_form(ast: &NormalizedAst, item: AstNodeId) -> bool {
             let between = ast.node(name).span.end as usize..ast.node(value).span.start as usize;
             has(value, ContainerKind::List) || !ast.text[between].contains('=')
         }
-        _ => has(item, ContainerKind::DeclFn),
+        (_, &[_, params]) => {
+            let mut params = ast.child_ids(params).iter();
+            has(item, ContainerKind::DeclFn) && !params.any(|&param| is_only_a_type(ast, param))
+        }
+        _ => false,
     }
 }
 

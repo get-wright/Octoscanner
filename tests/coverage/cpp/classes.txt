@@ -1409,3 +1409,19 @@ int main() {
     sink(b.v);
     sink(c.v); //~ report
 }
+
+=== prototype-in-a-function
+struct Row { char *v; };
+Row build(char *p) { sink(p); return Row(); } //~ report
+Row other(const char *p, int n) { sink(p); return Row(); } //~ report
+Row named(char *p) { sink(p); return Row(); } //~ report
+int main() {
+    Row local, build(char *);
+    build(src());
+    Row other(const char *, int);
+    other(src(), 1);
+    typedef char *str;
+    Row named(str p);
+    named(src());
+    sink(local.v);
+}
