@@ -11,8 +11,6 @@ mod c_preproc;
 mod chain;
 mod cpp_cfg;
 mod cpp_index;
-mod cpp_lower;
-mod cpp_pattern;
 mod go_cfg;
 mod go_index;
 mod go_lower;
@@ -20,6 +18,7 @@ mod go_pattern;
 mod header_lookup;
 mod index;
 mod parser_pool;
+mod pattern_rewrite;
 mod python_cfg;
 mod python_index;
 mod python_lower;
@@ -124,12 +123,7 @@ fn preprocess_and_lower_c_like(
             timed_out: true,
         };
     }
-    match lang {
-        LanguageId::Cpp => {
-            cpp_lower::preprocess_and_lower_cpp(file_id, file_path, &text, preproc, limits)
-        }
-        _ => c_lower::preprocess_and_lower_c(file_id, file_path, &text, preproc, limits),
-    }
+    c_lower::preprocess_and_lower(lang, file_id, file_path, &text, preproc, limits)
 }
 
 /// Runs the bounded C/C++ preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
@@ -229,8 +223,9 @@ pub fn parse_and_lower_file_with_limits(
     match language {
         LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
         LanguageId::Go => go_lower::parse_and_lower_go(file_id, text, limits),
-        LanguageId::C => c_lower::parse_and_lower_c_original(file_id, text, limits),
-        LanguageId::Cpp => cpp_lower::parse_and_lower_cpp_original(file_id, text, limits),
+        LanguageId::C | LanguageId::Cpp => {
+            c_lower::parse_and_lower_original(language, file_id, text, limits)
+        }
     }
 }
 
@@ -268,8 +263,7 @@ impl PatternLanguageHost for LanguageRegistry {
         match language {
             LanguageId::Python => python_pattern::parse_python_pattern(source),
             LanguageId::Go => go_pattern::parse_go_pattern(source),
-            LanguageId::C => c_pattern::parse_c_pattern(source),
-            LanguageId::Cpp => cpp_pattern::parse_cpp_pattern(source),
+            LanguageId::C | LanguageId::Cpp => c_pattern::parse_c_family_pattern(language, source),
         }
     }
 }
