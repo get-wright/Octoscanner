@@ -1739,12 +1739,12 @@ struct CallResolveCtx<'a> {
 }
 
 /// Builtin exception constructors, by their naming convention.
-pub(crate) fn is_builtin_exception(name: &str) -> bool {
+fn is_builtin_exception(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
         && (name.ends_with("Error") || name.ends_with("Exception") || name.ends_with("Warning"))
 }
 
-pub(crate) fn is_python_builtin(name: &str) -> bool {
+fn is_python_builtin(name: &str) -> bool {
     matches!(
         name,
         "len"
@@ -2310,32 +2310,7 @@ impl<'a> PyResolver<'a> {
                         .and_then(|m| m.get(&prefix).cloned())
                 });
             if let Some(b) = binding {
-                let head = match b {
-                    ModuleBinding::ModuleRef(target_mod) => {
-                        if target_mod == "importlib" || target_mod.starts_with("importlib.") {
-                            return Some(ResolvedEntity::DynamicReflection);
-                        }
-                        self.imported_module(file, 0, Some(&target_mod))?
-                            .file
-                            .map(ResolvedEntity::Module)
-                    }
-                    ModuleBinding::FromRef {
-                        level,
-                        module,
-                        attr,
-                    } => {
-                        if level == 0
-                            && (module.as_deref() == Some("importlib")
-                                || module
-                                    .as_deref()
-                                    .is_some_and(|m| m.starts_with("importlib.")))
-                        {
-                            return Some(ResolvedEntity::DynamicReflection);
-                        }
-                        let target = self.imported_module(file, level, module.as_deref())?;
-                        self.resolve_in_module(target, &attr, depth + 1)
-                    }
-                }?;
+                let head = self.resolve_binding(file, b, depth + 1)?;
                 return self.follow_tail(head, tail, depth + 1);
             }
         }
@@ -2343,6 +2318,38 @@ impl<'a> PyResolver<'a> {
         // Not in direct imports — resolve the first segment as local def/alias/wildcard export.
         let head = self.resolve_attr_in_file(file, parts[0], depth + 1)?;
         self.follow_tail(head, &parts[1..], depth + 1)
+    }
+
+    /// What a name that `file` imports is.
+    fn resolve_binding(
+        &mut self,
+        file: FileId,
+        binding: ModuleBinding,
+        depth: u32,
+    ) -> Option<ResolvedEntity> {
+        let is_importlib = |name: &str| name == "importlib" || name.starts_with("importlib.");
+        match binding {
+            ModuleBinding::ModuleRef(module) if is_importlib(&module) => {
+                Some(ResolvedEntity::DynamicReflection)
+            }
+            ModuleBinding::ModuleRef(module) => {
+                let module = self.imported_module(file, 0, Some(&module))?;
+                module.file.map(ResolvedEntity::Module)
+            }
+            ModuleBinding::FromRef {
+                level: 0, module, ..
+            } if module.as_deref().is_some_and(is_importlib) => {
+                Some(ResolvedEntity::DynamicReflection)
+            }
+            ModuleBinding::FromRef {
+                level,
+                module,
+                attr,
+            } => {
+                let module = self.imported_module(file, level, module.as_deref())?;
+                self.resolve_in_module(module, &attr, depth)
+            }
+        }
     }
 
     fn follow_tail(
@@ -2409,33 +2416,7 @@ impl<'a> PyResolver<'a> {
             .get(&file)
             .and_then(|m| m.get(name).cloned())
         {
-            match binding {
-                ModuleBinding::ModuleRef(target_mod) => {
-                    if target_mod == "importlib" || target_mod.starts_with("importlib.") {
-                        return Some(ResolvedEntity::DynamicReflection);
-                    }
-                    return self
-                        .imported_module(file, 0, Some(&target_mod))?
-                        .file
-                        .map(ResolvedEntity::Module);
-                }
-                ModuleBinding::FromRef {
-                    level,
-                    module,
-                    attr,
-                } => {
-                    if level == 0
-                        && (module.as_deref() == Some("importlib")
-                            || module
-                                .as_deref()
-                                .is_some_and(|m| m.starts_with("importlib.")))
-                    {
-                        return Some(ResolvedEntity::DynamicReflection);
-                    }
-                    let target = self.imported_module(file, level, module.as_deref())?;
-                    return self.resolve_in_module(target, &attr, depth + 1);
-                }
-            }
+            return self.resolve_binding(file, binding, depth + 1);
         }
 
         // Wildcard imports `from m import *` honoring static `__all__`!
