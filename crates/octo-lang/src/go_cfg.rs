@@ -612,6 +612,11 @@ enum Target {
 }
 
 impl Target {
+    /// Whether it is behind a pointer of which no target is known.
+    fn is_through_unknown(&self) -> bool {
+        matches!(self, Self::Place { levels: 1.., others, .. } if others.is_empty())
+    }
+
     /// The variables that are assigned as a whole through a pointer to them.
     fn moved_pointers(&self) -> Vec<SymbolId> {
         let Self::Place {
@@ -1635,7 +1640,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let origin = self.ast.origin_span(id);
         let first = IlNodeId(self.next_instr);
         let is_parallel = targets.len() > 1;
-        for (target, (src, points_to)) in targets.into_iter().zip(values) {
+        let mut pairs: Vec<_> = targets.into_iter().zip(values).collect();
+        // In `p, p.v = q, v`, the write goes to where `p` pointed before.
+        pairs.sort_by_key(|(target, _)| !target.is_through_unknown());
+        for (target, (src, points_to)) in pairs {
             self.assign_to((id, origin), target, src, is_short_decl, points_to);
         }
         if is_parallel {

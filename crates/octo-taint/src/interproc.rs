@@ -24,7 +24,7 @@ use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
     FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode,
     IncompleteSiteKey, Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch, RuleId, Rval,
-    RvalKind, TempId, Terminator, TraceStepKind, VarBase, is_result_number,
+    RvalKind, SymbolId, TempId, Terminator, TraceStepKind, VarBase, is_result_number,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
@@ -3879,66 +3879,87 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     fn record_param_mutations(&mut self, env: &SymEnv) {
-        let func_meta = self.model.func(self.func_id);
         for (param, sym) in self.cfg.all_params() {
-            // Value-receiver methods (e.g. Go `func (r Req) Set(v string)`) mutate only a
-            // local copy of param 0 and must not propagate mutations back to the caller.
-            if param == ParamRef::Declared(0)
-                && func_meta.is_method
-                && !func_meta.is_pointer_receiver
-            {
-                continue;
-            }
-            let Some(shape) = env.get(&VarBase::Local(sym)) else {
-                continue;
-            };
-            let mut paths = Vec::new();
-            let mut prefix = Vec::new();
-            shape.collect_paths(
-                &mut prefix,
-                self.max_shape_depth,
-                self.depth_exceeded,
-                &mut paths,
-            );
-            for (dst_off, taint_set) in paths {
-                if dst_off.is_empty() {
-                    let is_written_through = self.written_through.contains(&VarBase::Local(sym));
-                    match param {
-                        // A plain reassignment of a parameter stays local; only field, container
-                        // and write-through mutations reach the caller.
-                        ParamRef::Declared(_) if !is_written_through => continue,
-                        ParamRef::Captured(idx) if is_written_through => {
-                            self.summary.captures_written_through.insert(idx);
-                        }
-                        _ => {}
+            self.record_mutations_of(param, sym, env);
+        }
+    }
+
+    /// Records what was written through `var` before an assignment moves it, if it is a parameter
+    /// that may still point where the caller made it point: the caller sees that. An assignment that
+    /// itself writes through `var` replaces it.
+    fn record_before_move(&mut self, var: SymbolId, env: &SymEnv) {
+        let base = VarBase::Local(var);
+        let Some(idx) = self.cfg.params.iter().position(|&param| param == var) else {
+            return;
+        };
+        let param = ParamRef::Declared(idx as u32);
+        let unmoved = SymOrigin::Param {
+            param,
+            offsets: Vec::new(),
+        };
+        let is_unmoved = matches!(env.get(&base),
+            Some(SymShape::Obj { own, .. }) if own.origins.contains_key(&unmoved));
+        if is_unmoved && !self.written_through.contains(&base) {
+            self.record_mutations_of(param, var, env);
+        }
+    }
+
+    fn record_mutations_of(&mut self, param: ParamRef, sym: SymbolId, env: &SymEnv) {
+        // Value-receiver methods (e.g. Go `func (r Req) Set(v string)`) mutate only a
+        // local copy of param 0 and must not propagate mutations back to the caller.
+        let func_meta = self.model.func(self.func_id);
+        if param == ParamRef::Declared(0) && func_meta.is_method && !func_meta.is_pointer_receiver {
+            return;
+        }
+        let Some(shape) = env.get(&VarBase::Local(sym)) else {
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut prefix = Vec::new();
+        shape.collect_paths(
+            &mut prefix,
+            self.max_shape_depth,
+            self.depth_exceeded,
+            &mut paths,
+        );
+        for (dst_off, taint_set) in paths {
+            if dst_off.is_empty() {
+                let is_written_through = self.written_through.contains(&VarBase::Local(sym));
+                match param {
+                    // A plain reassignment of a parameter stays local; only field, container
+                    // and write-through mutations reach the caller.
+                    ParamRef::Declared(_) if !is_written_through => continue,
+                    ParamRef::Captured(idx) if is_written_through => {
+                        self.summary.captures_written_through.insert(idx);
                     }
+                    _ => {}
                 }
-                let mut_path = AccessPath::new(param, dst_off);
-                for (origin, trace) in taint_set.into_ordered() {
-                    match origin {
-                        SymOrigin::Param { param, offsets } => {
-                            // Ignore self-referential inherited field reads like `param0.f` -> `param0.f`.
-                            if param == mut_path.param && offsets == mut_path.offsets {
-                                continue;
-                            }
-                            let src_path = AccessPath::new(param, offsets);
-                            self.summary
-                                .param_to_param_mutation
-                                .entry(mut_path.clone())
-                                .or_default()
-                                .insert(src_path);
+            }
+            let mut_path = AccessPath::new(param, dst_off);
+            for (origin, trace) in taint_set.into_ordered() {
+                match origin {
+                    SymOrigin::Param { param, offsets } => {
+                        // Ignore self-referential inherited field reads like `param0.f` -> `param0.f`.
+                        if param == mut_path.param && offsets == mut_path.offsets {
+                            continue;
                         }
-                        SymOrigin::Source { file, span } => {
-                            let sid = self.local_td.intern_source(file, span);
-                            self.summary
-                                .internal_source_to_param_mutation
-                                .insert((mut_path.clone(), sid));
-                            upsert_shortest_trace(
-                                &mut self.local_td.internal_src_mut_traces,
-                                (mut_path.clone(), sid),
-                                trace.to_vec(),
-                            );
-                        }
+                        let src_path = AccessPath::new(param, offsets);
+                        self.summary
+                            .param_to_param_mutation
+                            .entry(mut_path.clone())
+                            .or_default()
+                            .insert(src_path);
+                    }
+                    SymOrigin::Source { file, span } => {
+                        let sid = self.local_td.intern_source(file, span);
+                        self.summary
+                            .internal_source_to_param_mutation
+                            .insert((mut_path.clone(), sid));
+                        upsert_shortest_trace(
+                            &mut self.local_td.internal_src_mut_traces,
+                            (mut_path.clone(), sid),
+                            trace.to_vec(),
+                        );
                     }
                 }
             }
@@ -4417,6 +4438,11 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
 
+                if let VarBase::Local(var) = dst.base
+                    && dst.offsets.is_empty()
+                {
+                    self.record_before_move(var, env);
+                }
                 let entry = env.entry(dst.base).or_insert_with(SymShape::bot);
                 entry.write(&dst.offsets, val, self.max_shape_depth, self.depth_exceeded);
             }

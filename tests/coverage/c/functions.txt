@@ -166,7 +166,7 @@ static void g(struct N *n) {
 int main() {
     struct N n = {0, 0};
     g(&n);
-    sink(n.v); //~ report, gap no-issue: a pointer parameter that is written and then moved
+    sink(n.v); //~ report
 }
 
 === pointer-parameter-written-then-moved
@@ -191,7 +191,7 @@ static void g(struct N *n) {
 int main() {
     struct N n = {0, 0};
     g(&n);
-    sink(n.v); //~ report, gap no-issue: a pointer parameter that is written and then moved
+    sink(n.v); //~ report
 }
 
 === function-pointer-local

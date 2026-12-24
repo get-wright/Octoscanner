@@ -2026,6 +2026,88 @@ func inLiteral() {
 }
 
 
+=== parameter-moved-after-write
+package m
+
+type node struct {
+	v, w string
+	next *node
+}
+
+var other node
+
+func walk(n *node) {
+	for n != nil {
+		n.v = src()
+		n = n.next
+	}
+}
+
+func inOne(n *node) {
+	n, n.v = &other, src()
+	_ = n
+}
+
+func toParameter(n, into *node) {
+	n.v = src()
+	n = into
+	n.w = "ok"
+}
+
+func (n *node) last() *node {
+	n.v = src()
+	for n.next != nil {
+		n = n.next
+	}
+	return n
+}
+
+func cleaned(n *node) {
+	n.v = src()
+	n.v = "ok"
+	n = n.next
+	_ = n
+}
+
+func copied(n node) {
+	n.v = src()
+	n = other
+	_ = n
+}
+
+func f() {
+	a, b, c, d := &node{}, &node{}, &node{}, &node{}
+	walk(a)
+	inOne(b)
+	toParameter(c, d)
+	sink(a.v) //~ report
+	sink(a.w)
+	sink(b.v) //~ report
+	sink(c.v) //~ report
+	sink(d.v)
+	sink(other.v)
+	g, h, i := &node{}, &node{}, node{}
+	g.last()
+	cleaned(h)
+	copied(i)
+	sink(g.v) //~ report
+	sink(h.v)
+	sink(i.v) //~ clean, gap no-issue: a struct passed by value
+}
+
+func inLiteral() {
+	x, y := node{}, node{}
+	for range 2 {
+		func(n *node) {
+			sink(x.v) //~ report
+			n, n.v = &y, src()
+			_ = n
+		}(&x)
+	}
+	sink(y.v)
+}
+
+
 === pointer-with-goto
 package m
 
