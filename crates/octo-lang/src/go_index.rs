@@ -107,7 +107,7 @@ impl Default for GoIndexConfig {
         Self {
             target: GoTargetConfig::host_default(),
             metadata: GoWorkspaceMetadata::default(),
-            max_polymorphic_targets: 32,
+            max_polymorphic_targets: octo_core::limits::MAX_POLYMORPHIC_TARGETS,
         }
     }
 }

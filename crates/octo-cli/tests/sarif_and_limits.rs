@@ -619,3 +619,74 @@ rules:
         .collect();
     assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
 }
+
+const EXPERT_LIMITS: [&str; 8] = [
+    "--max-syntax-depth",
+    "--max-syntax-nodes",
+    "--max-match-states",
+    "--max-cfg-iters",
+    "--max-scc-rounds",
+    "--max-shape-depth",
+    "--max-polymorphic-targets",
+    "--max-trace-hops",
+];
+
+#[test]
+fn short_help_leaves_out_the_expert_limits() {
+    let help = |args: &[&str]| {
+        let output = Command::new(bin()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for command in ["scan", "watch"] {
+        let short = help(&[command, "-h"]);
+        let long = help(&[command, "--help"]);
+        let (everyday, expert) = long
+            .split_once("Advanced limits:")
+            .expect("the full help has a group for the limits");
+        for flag in EXPERT_LIMITS {
+            assert!(!short.contains(flag), "{command} -h lists {flag}");
+            assert!(!everyday.contains(flag), "{command}: {flag} is not grouped");
+            assert!(expert.contains(flag), "{command} --help lacks {flag}");
+        }
+        for flag in ["--max-file-bytes", "--file-timeout", "--timeout", "--jobs"] {
+            assert!(short.contains(flag), "{command} -h lacks {flag}");
+            assert!(everyday.contains(flag), "{command}: {flag} is grouped");
+        }
+    }
+}
+
+#[test]
+fn every_limit_rejects_zero() {
+    let dir = TempDir::new("zero_limits");
+    let rule = dir.write(
+        "rule.yaml",
+        "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: ERROR\n    pattern: sink(...)\n",
+    );
+    let target = dir.write("a.py", "sink(1)\n");
+    for command in ["scan", "watch"] {
+        for flag in EXPERT_LIMITS.iter().chain(&["--max-file-bytes", "--jobs"]) {
+            let mut child = Command::new(bin())
+                .args([command, "--rules"])
+                .arg(&rule)
+                .args([flag, "0"])
+                .arg(&target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // A watch that accepts the value would run until it is stopped.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{command} {flag} 0");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).trim(),
+                format!("error: {flag} must be at least 1"),
+            );
+        }
+    }
+}

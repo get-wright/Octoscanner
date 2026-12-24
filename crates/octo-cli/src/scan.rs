@@ -911,26 +911,24 @@ pub(crate) struct ValidatedScanConfig {
 }
 
 pub(crate) fn validate_scan_config(config: &ScanConfig) -> Result<ValidatedScanConfig, String> {
-    if config.jobs == 0 {
-        return Err("--jobs must be at least 1".to_string());
-    }
-    if config.max_syntax_nodes == 0 {
-        return Err("--max-syntax-nodes must be at least 1".to_string());
-    }
-    if config.max_cfg_iters == 0 {
-        return Err("--max-cfg-iters must be at least 1".to_string());
-    }
-    if config.max_scc_rounds == 0 {
-        return Err("--max-scc-rounds must be at least 1".to_string());
-    }
-    if config.max_shape_depth == 0 {
-        return Err("--max-shape-depth must be at least 1".to_string());
-    }
-    if config.max_polymorphic_targets == 0 {
-        return Err("--max-polymorphic-targets must be at least 1".to_string());
-    }
-    if config.max_trace_hops == 0 {
-        return Err("--max-trace-hops must be at least 1".to_string());
+    for (flag, is_zero) in [
+        ("--jobs", config.jobs == 0),
+        ("--max-file-bytes", config.max_file_bytes == 0),
+        ("--max-syntax-depth", config.max_syntax_depth == 0),
+        ("--max-syntax-nodes", config.max_syntax_nodes == 0),
+        ("--max-match-states", config.max_match_states == 0),
+        ("--max-cfg-iters", config.max_cfg_iters == 0),
+        ("--max-scc-rounds", config.max_scc_rounds == 0),
+        ("--max-shape-depth", config.max_shape_depth == 0),
+        (
+            "--max-polymorphic-targets",
+            config.max_polymorphic_targets == 0,
+        ),
+        ("--max-trace-hops", config.max_trace_hops == 0),
+    ] {
+        if is_zero {
+            return Err(format!("{flag} must be at least 1"));
+        }
     }
     let file_timeout = parse_positive_timeout(config.file_timeout, "--file-timeout")?;
     let scan_deadline = match config.timeout {

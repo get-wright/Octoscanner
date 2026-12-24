@@ -165,9 +165,9 @@ pub fn preprocess_and_lower_c_file(
 /// Resource limits and cooperative cancellation controls for parsing and lowering.
 #[derive(Copy, Clone, Debug)]
 pub struct ParseLimits<'a> {
-    /// Maximum AST nesting depth allowed during lowering (default `256`).
+    /// Maximum AST nesting depth allowed during lowering.
     pub max_syntax_depth: u32,
-    /// Maximum lowered AST nodes allowed per file (default `250_000`).
+    /// Maximum lowered AST nodes allowed per file.
     pub max_syntax_nodes: u32,
     /// Optional soft wall-clock deadline checked during parsing and lowering.
     pub deadline: Option<Instant>,
@@ -178,8 +178,8 @@ pub struct ParseLimits<'a> {
 impl Default for ParseLimits<'_> {
     fn default() -> Self {
         Self {
-            max_syntax_depth: 256,
-            max_syntax_nodes: 250_000,
+            max_syntax_depth: octo_core::limits::MAX_SYNTAX_DEPTH,
+            max_syntax_nodes: octo_core::limits::MAX_SYNTAX_NODES,
             deadline: None,
             cancel: None,
         }

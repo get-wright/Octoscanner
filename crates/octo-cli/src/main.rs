@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use octo_cli::scan::{OutputFormat, ScanConfig, run_scan};
 use octo_cli::watch::{WatchConfig, discover_rule_files, run_watch};
+use octo_core::limits;
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
 use std::fs;
@@ -44,6 +45,9 @@ struct WatchArgs {
     debounce_ms: u64,
 }
 
+/// Help group for the limits that only the full help lists.
+const ADVANCED_LIMITS: &str = "Advanced limits";
+
 #[derive(clap::Args, Debug)]
 struct ScanArgs {
     /// Path to a YAML rule file or directory containing `.yaml`/`.yml` files (repeatable).
@@ -85,19 +89,19 @@ struct ScanArgs {
     #[arg(long = "report-lost-taint")]
     report_lost_taint: bool,
     /// Maximum source file size in bytes before skipping with `FILE_SIZE_LIMIT_EXCEEDED`.
-    #[arg(long = "max-file-bytes", default_value_t = 2_097_152)]
+    #[arg(long = "max-file-bytes", default_value_t = limits::MAX_FILE_BYTES)]
     max_file_bytes: u64,
     /// Maximum AST nesting depth allowed during lowering.
-    #[arg(long = "max-syntax-depth", default_value_t = 256)]
+    #[arg(long = "max-syntax-depth", default_value_t = limits::MAX_SYNTAX_DEPTH, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_syntax_depth: u32,
     /// Maximum lowered AST nodes allowed per file.
-    #[arg(long = "max-syntax-nodes", default_value_t = 250_000)]
+    #[arg(long = "max-syntax-nodes", default_value_t = limits::MAX_SYNTAX_NODES, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_syntax_nodes: u32,
     /// Maximum matcher backtracking states allowed per `(file, rule)`.
-    #[arg(long = "max-match-states", default_value_t = 200_000)]
+    #[arg(long = "max-match-states", default_value_t = limits::MAX_MATCH_STATES, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_match_states: u64,
     /// Maximum intraprocedural CFG fixpoint iterations per basic block.
-    #[arg(long = "max-cfg-iters", default_value_t = 100)]
+    #[arg(long = "max-cfg-iters", default_value_t = limits::MAX_CFG_ITERS, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_cfg_iters: u32,
     /// Explicit Python import source root (repeatable).
     #[arg(long = "python-root")]
@@ -118,16 +122,16 @@ struct ScanArgs {
     #[arg(short = 'D', long = "define")]
     defines: Vec<String>,
     /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs.
-    #[arg(long = "max-scc-rounds", default_value_t = 16)]
+    #[arg(long = "max-scc-rounds", default_value_t = limits::MAX_SCC_ROUNDS, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_scc_rounds: u32,
     /// Maximum recursive field/container taint shape depth.
-    #[arg(long = "max-shape-depth", default_value_t = 8)]
+    #[arg(long = "max-shape-depth", default_value_t = limits::MAX_SHAPE_DEPTH, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_shape_depth: u32,
     /// Maximum targets joined at a polymorphic call site.
-    #[arg(long = "max-polymorphic-targets", default_value_t = 32)]
+    #[arg(long = "max-polymorphic-targets", default_value_t = limits::MAX_POLYMORPHIC_TARGETS, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_polymorphic_targets: u32,
     /// Maximum trace hops retained per taint origin.
-    #[arg(long = "max-trace-hops", default_value_t = 32)]
+    #[arg(long = "max-trace-hops", default_value_t = limits::MAX_TRACE_HOPS, help_heading = ADVANCED_LIMITS, hide_short_help = true)]
     max_trace_hops: u32,
     /// Per-file soft timeout in seconds (supports fractional values).
     #[arg(long = "file-timeout", default_value_t = 30.0)]
