@@ -1,0 +1,184 @@
+Calls into the standard library.
+
+=== json-unmarshal
+package m
+
+import "encoding/json"
+
+type T struct{ V string }
+
+func f() {
+	var v T
+	json.Unmarshal([]byte(`{"V": "`+src()+`"}`), &v)
+	sink(v.V) //~ report, gap #18
+}
+
+=== json-marshal
+package m
+
+import "encoding/json"
+
+type T struct{ V string }
+
+func f() {
+	b, _ := json.Marshal(T{V: src()})
+	sink(b) //~ report
+}
+
+=== sscanf
+package m
+
+import "fmt"
+
+func f() {
+	var s string
+	fmt.Sscanf(src(), "%s", &s)
+	sink(s) //~ report, gap #18
+}
+
+=== read-into-buffer
+package m
+
+import "strings"
+
+func f() {
+	b := make([]byte, 9)
+	r := strings.NewReader(src())
+	n, _ := r.Read(b)
+	sink(b[:n]) //~ report, gap #18
+}
+
+=== read-all
+package m
+
+import (
+	"io"
+	"strings"
+)
+
+func f() {
+	b, err := io.ReadAll(io.LimitReader(strings.NewReader(src()), 9))
+	_ = err
+	sink(string(b)) //~ report
+}
+
+=== string-builder
+package m
+
+import "strings"
+
+func f() {
+	var b strings.Builder
+	b.WriteString(src())
+	sink(b.String()) //~ report, gap #18
+}
+
+=== scanner
+package m
+
+import (
+	"bufio"
+	"strings"
+)
+
+func f() {
+	s := bufio.NewScanner(strings.NewReader(src()))
+	for s.Scan() {
+		sink(s.Text()) //~ report
+	}
+}
+
+=== url-values-set
+package m
+
+import "net/url"
+
+func f() {
+	v := url.Values{}
+	v.Set("a", src())
+	sink(v.Encode()) //~ report, gap #18
+}
+
+=== context-value
+package m
+
+import "context"
+
+func f() {
+	ctx := context.WithValue(context.Background(), k, src())
+	sink(ctx.Value(k).(string)) //~ report
+}
+
+=== sync-map
+package m
+
+import "sync"
+
+func f() {
+	var m sync.Map
+	m.Store("a", src())
+	v, _ := m.Load("a")
+	sink(v) //~ report, gap #18
+}
+
+=== strings-cut
+package m
+
+import "strings"
+
+func f() {
+	a, _, ok := strings.Cut(src(), ":")
+	_ = ok
+	sink(a) //~ report
+}
+
+=== walk-callback
+package m
+
+import (
+	"os"
+	"path/filepath"
+)
+
+func f() {
+	filepath.Walk(src(), func(p string, i os.FileInfo, err error) error {
+		sink(p) //~ report, gap #18
+		return nil
+	})
+}
+
+=== handler-literal
+package m
+
+import (
+	"net/http"
+	"net/http/httptest"
+)
+
+func f() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		d := src(r)
+		sink(d) //~ report
+	})
+	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+}
+
+=== errors-as
+package m
+
+import "errors"
+
+type E struct{ m string }
+
+func (e *E) Error() string { return e.m }
+
+func g() error { return &E{m: src()} }
+
+func f() {
+	err := g()
+	var e *E
+	if errors.As(err, &e) {
+		sink(e.m) //~ report, gap #18
+	}
+}

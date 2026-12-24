@@ -1,0 +1,518 @@
+Calls, arguments, generators, coroutines, decorators and inner functions.
+
+=== recursion
+def f(n, x):
+    if n == 0:
+        sink(x) #~ report
+        return x
+    return f(n - 1, x)
+def main():
+    sink(f(3, src())) #~ report
+
+=== positional-only-parameter
+def f(a, /, b):
+    sink(a) #~ report
+def main():
+    f(src(), "ok")
+
+=== keyword-only-parameter
+def f(a, *, k):
+    sink(k) #~ report
+    sink(a)
+def main():
+    f("ok", k=src())
+
+=== keywords-out-of-order
+def f(a, b):
+    sink(a) #~ report
+    sink(b)
+def main():
+    f(b="ok", a=src())
+
+=== default-value-is-tainted
+D = src()
+def f(x=D):
+    sink(x) #~ report, gap #47
+def main():
+    f()
+
+=== value-and-error-pair
+def v(x):
+    if not x:
+        return None, "err"
+    return x, None
+def main():
+    a, err = v(src())
+    if err:
+        return
+    sink(a) #~ report
+
+=== call-with-star-tuple
+def f(a, b):
+    sink(b) #~ report, gap #30
+    sink(a) #~ clean, gap #30
+def main():
+    t = ("ok", src())
+    f(*t)
+
+=== call-with-star-star-dict
+def f(a=None, b=None):
+    sink(b) #~ report, gap #30
+    sink(a) #~ clean, gap #30
+def main():
+    d = {"b": src()}
+    f(**d)
+
+=== varargs-parameter
+def f(*args):
+    sink(args[0]) #~ report
+def g(*args):
+    for a in args:
+        sink(a) #~ report, gap #30
+def main():
+    f(src())
+    g("ok", src())
+
+=== varargs-joined
+def f(*parts):
+    return "/".join(parts)
+def main():
+    sink(f("a", src())) #~ report, gap #30
+    sink(f(src(), "a")) #~ report
+
+=== varargs-log-wrapper
+def log(fmt, *args):
+    sink(fmt % args) #~ report
+def main():
+    log("%s %s", "a", src())
+    log("%s", src())
+
+=== kwargs-read-by-key
+def f(**kw):
+    sink(kw["x"]) #~ report, gap #30
+    sink(kw.get("x")) #~ report, gap #30
+def main():
+    f(x=src())
+
+=== varargs-and-kwargs-forwarded
+def g(a, b=None):
+    sink(a) #~ report
+    sink(b) #~ report, gap #30
+def f(*args, **kwargs):
+    return g(*args, **kwargs)
+def main():
+    f("ok", b=src())
+    f(src())
+
+=== kwargs-ignored-is-clean
+def f(a, **kw):
+    return a
+def main():
+    sink(f("ok", b=src()))
+
+=== generator-in-for
+def g():
+    yield src()
+def main():
+    for v in g():
+        sink(v) #~ report, gap #31
+
+=== generator-argument-yielded
+def g(xs):
+    for x in xs:
+        yield x + "!"
+def main():
+    for v in g([src()]):
+        sink(v) #~ report, gap #31
+    sink(list(g([src()]))[0]) #~ report, gap #31
+    sink("".join(g([src()]))) #~ report, gap #31
+
+=== generator-next
+def g():
+    yield src()
+def main():
+    sink(next(g())) #~ report, gap #31
+
+=== generator-yield-from
+def g():
+    yield src()
+def h():
+    yield from g()
+def main():
+    for v in h():
+        sink(v) #~ report, gap #31
+
+=== generator-yield-from-result
+def g():
+    yield 1
+    return src()
+def h():
+    r = yield from g()
+    sink(r) #~ report
+def main():
+    list(h())
+
+=== generator-send
+def g():
+    x = yield
+    sink(x) #~ report, gap #31
+    yield
+def main():
+    i = g()
+    next(i)
+    i.send(src())
+
+=== generator-method
+class A:
+    def items(self):
+        yield src()
+    def go(self):
+        for i in self.items():
+            sink(i) #~ report, gap #31
+def main():
+    A().go()
+
+=== generator-body-sinks
+def g(x):
+    sink(x) #~ report
+    yield 1
+def main():
+    for _ in g(src()):
+        pass
+
+=== generator-yields-constant-is-clean
+def g(x):
+    yield "ok"
+def main():
+    for v in g(src()):
+        sink(v)
+
+=== contextmanager-yields-source
+import contextlib
+@contextlib.contextmanager
+def cm():
+    yield src()
+def main():
+    with cm() as v:
+        sink(v) #~ report, gap #31
+
+=== async-contextmanager
+from contextlib import asynccontextmanager
+@asynccontextmanager
+async def cm(x):
+    yield x
+async def main():
+    async with cm(src()) as v:
+        sink(v) #~ report, gap #31
+
+=== await-returns-taint
+async def g():
+    return src()
+async def main():
+    sink(await g()) #~ report
+
+=== await-passes-argument
+async def g(x):
+    sink(x) #~ report
+async def main():
+    await g(src())
+
+=== async-generator
+async def g():
+    yield src()
+async def main():
+    async for v in g():
+        sink(v) #~ report, gap #31
+
+=== gather-results
+import asyncio
+async def g(x):
+    return x
+async def main():
+    a, b = await asyncio.gather(g(src()), g("ok"))
+    sink(a) #~ report
+
+=== create-task
+import asyncio
+async def g(x):
+    sink(x) #~ report
+async def main():
+    t = asyncio.create_task(g(src()))
+    await t
+
+=== run-in-thread
+import asyncio
+def f(x):
+    sink(x) #~ report, gap #18
+    return x
+async def main():
+    r = await asyncio.to_thread(f, src())
+    sink(r) #~ report
+    r = await asyncio.get_running_loop().run_in_executor(None, f, src())
+    sink(r) #~ report
+
+=== executor-submit
+from concurrent.futures import ThreadPoolExecutor
+def f(x):
+    sink(x) #~ report, gap #18
+def g(x):
+    return x
+def main():
+    with ThreadPoolExecutor() as e:
+        e.submit(f, src()).result()
+        sink(e.submit(g, src()).result()) #~ report
+
+=== partial
+import functools
+def f(a, b):
+    sink(a) #~ report, gap #18
+    sink(b) #~ report, gap #18
+def main():
+    p = functools.partial(f, src())
+    p("ok")
+    q = functools.partial(f, "ok")
+    q(src())
+
+=== map-calls-sinking-function
+def f(x):
+    sink(x) #~ report, gap #18
+def main():
+    list(map(f, [src()]))
+
+=== map-filter-sorted
+def f(x):
+    return x
+def main():
+    sink(list(map(f, [src()]))[0]) #~ report
+    for x in map(str, [src()]):
+        sink(x) #~ report
+    for x in filter(None, [src()]):
+        sink(x) #~ report
+    for x in sorted([src()]):
+        sink(x) #~ report
+    for x in reversed([src()]):
+        sink(x) #~ report
+    for x in map(lambda q: q + "a", [src()]):
+        sink(x) #~ report
+    sink(max([src()])) #~ report
+    sink(tuple([src()])[0]) #~ report
+    sink(next(iter([src()]))) #~ report
+
+=== decorator-plain
+import functools
+def deco(f):
+    @functools.wraps(f)
+    def w(*a, **k):
+        return f(*a, **k)
+    return w
+@deco
+def h(x):
+    sink(x) #~ report
+@deco
+def g():
+    return src()
+def main():
+    h(src())
+    sink(g()) #~ report
+
+=== decorator-injects-source
+def deco(f):
+    def w():
+        return f(src())
+    return w
+@deco
+def h(x):
+    sink(x) #~ report, gap no-issue: what a decorator does to the arguments
+def main():
+    h()
+
+=== decorator-sinks-argument
+def deco(f):
+    def w(x):
+        sink(x) #~ report, gap no-issue: what a decorator does to the arguments
+        return f(x)
+    return w
+@deco
+def h(x):
+    return x
+def main():
+    h(src())
+
+=== decorator-argument-call
+def d(x):
+    sink(x) #~ report, gap no-issue: calls in class bodies and decorator arguments
+    return lambda f: f
+@d(src())
+def g():
+    pass
+def main():
+    pass
+
+=== inner-function-called
+def main():
+    def g(x):
+        return x
+    def h(x):
+        sink(x) #~ report
+    sink(g(src())) #~ report
+    h(src())
+
+=== lambda-called
+def main():
+    f = lambda x: x + "a"
+    sink(f(src())) #~ report
+    g = lambda x: sink(x) #~ report
+    g(src())
+
+=== inner-function-with-nonlocal
+def main():
+    n = 0
+    def f(x):
+        nonlocal n
+        n += 1
+        sink(x) #~ report
+    f(src())
+
+=== inner-function-default-argument
+def main():
+    s = src()
+    def g(x=s):
+        sink(x) #~ report
+    g()
+
+=== inner-function-returned
+def mk():
+    def inner(x):
+        sink(x) #~ report, gap no-issue: functions and methods called through a variable
+    return inner
+def main():
+    mk()(src())
+    f = mk()
+    f(src())
+
+=== function-in-variable
+def f(x):
+    sink(x) #~ report, gap no-issue: functions and methods called through a variable
+def main():
+    g = f
+    g(src())
+
+=== bound-method-in-variable
+class A:
+    def cb(self, v):
+        sink(v) #~ report, gap no-issue: functions and methods called through a variable
+    def go(self, v):
+        f = self.cb
+        f(v)
+def main():
+    A().go(src())
+
+=== function-passed-as-argument
+def f(x):
+    sink(x) #~ report, gap not-planned: functions kept in tables, fields or parameters
+def ap(fn, x):
+    fn(x)
+def main():
+    ap(f, src())
+
+=== function-in-dict
+def go(p): sink(p) #~ report, gap not-planned: functions kept in tables, fields or parameters
+def no(p): sink("x")
+T = {"a": go, "b": no}
+def main():
+    T["a"](src())
+    T["b"]("ok")
+
+=== function-in-field
+def go(p): sink(p) #~ report, gap not-planned: functions kept in tables, fields or parameters
+class C:
+    run = None
+    def __init__(self, f): self.f = f
+    def call(self): self.f(src())
+def main():
+    C(go).call()
+
+=== function-defined-per-branch
+import sys
+if sys.version_info[0] == 3:
+    def f(x):
+        sink(x) #~ report, gap no-issue: a name defined or imported in two branches
+else:
+    def f(x):
+        pass
+def main():
+    f(src())
+
+=== function-with-global-statement
+N = 0
+def f(x):
+    global N
+    N += 1
+    sink(x) #~ report, gap #24
+def g(x):
+    global N
+    N += 1
+    return x
+def main():
+    f(src())
+    sink(g(src())) #~ report
+
+=== method-on-result-named-like-function
+def ext():
+    import types
+    return types.SimpleNamespace(get=lambda x: x)
+def get(q):
+    return "fixed"
+def main():
+    r = ext().get(src())
+    sink(r) #~ report, gap #24
+
+=== method-on-result-named-like-sinking-function
+class E:
+    def run(self, x):
+        return x
+def mk():
+    return E()
+def run(q):
+    sink(q) #~ clean, gap #24
+def main():
+    mk().run(src())
+    run("ok")
+
+=== join-named-like-imported-function
+--- a.py
+import os.path as osp
+from b import join
+def main():
+    r = ",".join([src()])
+    sink(r) #~ report, gap #24
+    sink("".strip().join([src()])) #~ report, gap #24
+--- b.py
+def join(x):
+    return "a"
+
+=== local-hides-module-function
+def handler(q):
+    return "x"
+def main():
+    handler = str
+    sink(handler(src())) #~ report, gap #24
+
+=== method-named-like-inner-function
+def main():
+    def strip(x):
+        return "n"
+    sink(src().strip()) #~ report
+    sink(str(src()).strip()) #~ report
+
+=== method-named-like-module-function
+def save(x):
+    sink(x)
+class A:
+    def save(self, x):
+        return x
+    def go(self, x):
+        self.save(x)
+def main():
+    A().go(src())
+    save("ok")

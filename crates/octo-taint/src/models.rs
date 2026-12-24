@@ -64,12 +64,6 @@ pub struct LibraryModelCatalog {
     functions: BTreeMap<String, LibraryCallModel>,
 }
 
-impl Default for LibraryModelCatalog {
-    fn default() -> Self {
-        Self::default_python()
-    }
-}
-
 impl LibraryModelCatalog {
     /// Creates an empty catalog (pure conservative arg/receiver-to-return propagation).
     pub fn empty() -> Self {

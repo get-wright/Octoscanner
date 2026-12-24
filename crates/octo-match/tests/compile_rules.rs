@@ -1,7 +1,6 @@
 use octo_core::{
     ByteSpan, ExactnessDefaults, FileId, LanguageId, NormalizedAst, ParsedPattern,
-    PatternFragmentKind, PatternLanguageHost, PatternParseError, RuleConfigErrorCode,
-    TaintClauseKind,
+    PatternLanguageHost, PatternParseError, RuleConfigErrorCode, TaintClauseKind,
 };
 use octo_match::{RuleSource, compile_rules};
 use std::collections::BTreeSet;
@@ -10,10 +9,6 @@ use std::sync::Arc;
 struct StubHost;
 
 impl PatternLanguageHost for StubHost {
-    fn supports_language(&self, language: LanguageId) -> bool {
-        matches!(language, LanguageId::Python)
-    }
-
     fn parse_pattern(
         &self,
         language: LanguageId,
@@ -48,8 +43,6 @@ impl PatternLanguageHost for StubHost {
         }
         Ok(ParsedPattern {
             language,
-            fragment: PatternFragmentKind::Expression,
-            source: source.to_string(),
             ast: NormalizedAst::empty(FileId(0), language, Arc::from(source)),
             holes: Vec::new(),
             bound_metavars: bound.into_iter().collect(),

@@ -621,7 +621,6 @@ pub(crate) fn inner_call_sites(
             caller,
             resolution,
             receiver_binds_self: false,
-            origin: call.origin,
         };
         (CallSiteKey::new(file, callable, call.instr), meta)
     })

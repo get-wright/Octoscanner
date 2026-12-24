@@ -1,0 +1,477 @@
+Which method a call leads to.
+
+=== interface-parameter
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func g(r R) { r.Run(src()) }
+
+=== interface-variable
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func g() {
+	var r R
+	r = A{}
+	r.Run(src())
+}
+
+=== interface-field
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+type S struct{ r R }
+
+func (s *S) g() { s.r.Run(src()) }
+
+=== interface-from-constructor
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func New() R {
+	return A{}
+}
+
+func g() { r := New(); r.Run(src()) }
+
+=== interface-from-slice
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g(rs []R) {
+	for _, r := range rs {
+		r.Run(src())
+	}
+}
+
+=== interface-embedded-in-struct
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+type S struct{ R }
+
+func (s *S) g() { s.Run(src()) }
+
+=== interface-embedded-by-name
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+type S struct{ R }
+
+func (s *S) g() { s.R.Run(src()) }
+
+=== interface-decorator
+package m
+
+type I interface{ q(d string) }
+type B struct{}
+
+func (b *B) q(d string) { sink(d) } //~ report, gap #35
+
+type S struct{ I }
+
+func (s *S) q(d string) { s.I.q(d) }
+
+func h(s *S) { s.q(src()) }
+
+=== constructor-with-error
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func New() (*A, error) {
+	return &A{}, nil
+}
+
+func g() {
+	r, err := New()
+	if err != nil {
+		return
+	}
+	r.Run(src())
+}
+
+=== constructor-chained
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func New() *A {
+	return &A{}
+}
+
+func g() { New().Run(src()) }
+
+=== literal-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g() {
+	(&A{}).Run(src())
+}
+
+=== new-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g() { r := new(A); r.Run(src()) }
+
+=== declared-variable
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func g() { var r A; r.Run(src()) }
+
+=== second-result-receiver
+package m
+
+type T struct{}
+
+func (t *T) Do(s string) { sink(s) } //~ report, gap #35
+
+func mk() (error, *T) { return nil, nil }
+
+func f() {
+	e, t := mk()
+	_ = e
+	t.Do(src())
+}
+
+=== method-result-with-error
+package m
+
+type T struct{}
+
+func (t *T) Do(s string) { sink(s) } //~ report, gap #35
+
+type S struct{}
+
+func (s *S) mk() (*T, error) { return nil, nil }
+
+func f(s *S) {
+	t, err := s.mk()
+	_ = err
+	t.Do(src())
+}
+
+=== method-result-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+type S struct{ a *A }
+
+func (s *S) Get() *A { return s.a }
+
+func g(s *S) { a := s.Get(); a.Run(src()) }
+
+=== parallel-assignment-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g() {
+	n, a := 1, &A{}
+	_ = n
+	a.Run(src())
+}
+
+=== package-variable-typed
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+var a A
+
+func g() { a.Run(src()) }
+
+=== package-variable-typed-with-value
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+var a *A = &A{}
+
+func g() { a.Run(src()) }
+
+=== package-variable-from-constructor
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func New() *A {
+	return &A{}
+}
+
+var a = New()
+
+func g() { a.Run(src()) }
+
+=== package-variable-from-literal
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+var a = &A{}
+
+func g() { a.Run(src()) }
+
+=== slice-element-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g(as []*A) { as[0].Run(src()) }
+
+=== slice-range-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g(as []*A) {
+	for _, a := range as {
+		a.Run(src())
+	}
+}
+
+=== map-value-receiver
+package m
+
+type T struct{}
+
+func (t *T) Do(s string) { sink(s) } //~ report, gap #35
+
+func f(m map[string]*T) {
+	t := m["a"]
+	t.Do(src())
+}
+
+=== channel-element-receiver
+package m
+
+type T struct{}
+
+func (t *T) Do(s string) { sink(s) } //~ report, gap #35
+
+func f(c chan *T) {
+	for t := range c {
+		t.Do(src())
+	}
+}
+
+=== generic-result-receiver
+package m
+
+type T struct{ v string }
+
+func (t *T) Do(s string) { sink(s) } //~ report, gap #35
+
+func (t *T) Get() string { return t.v }
+
+type B[X any] struct{ x X }
+
+func (b *B[X]) Get() X { return b.x }
+
+func f(b *B[*T]) {
+	t := b.Get()
+	t.Do(src())
+}
+
+=== same-method-name-on-other-type-is-clean
+package m
+
+type T struct{}
+
+func (t *T) Do(s string) { sink(s) }
+
+type S struct{}
+
+func (s *S) Do(x string) {}
+
+func g(t *T) { t.Do("ok") }
+
+func f(ts []*S) {
+	for _, t := range ts {
+		t.Do(src())
+	}
+}
+
+=== receiver-name-reused-in-block
+package m
+
+type S struct{}
+
+func (s *S) run(x string) { sink(x) } //~ report
+
+type Q struct{}
+
+func (q *Q) run(x string) {}
+
+func f(x bool) {
+	s := &Q{}
+	_ = s
+	{
+		s := &S{}
+		s.run(src())
+	}
+}
+
+=== field-of-field-receiver
+package m
+
+type a struct{}
+
+func (x *a) Run(s string) { sink(s) } //~ report
+
+type S struct{ r *a }
+type Q struct{ s S }
+
+func f(q *Q) {
+	q.s.r.Run(src())
+}
+
+=== asserted-receiver
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func g(x interface{}) { r := x.(R); r.Run(src()) }
+
+=== asserted-receiver-inline
+package m
+
+type R interface{ Run(s string) }
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g(x interface{}) { x.(R).Run(src()) }
+
+=== type-switch-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+func g(x interface{}) {
+	switch v := x.(type) {
+	case *A:
+		v.Run(src())
+	}
+}
+
+=== alias-type-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report, gap #35
+
+type B = A
+
+func g(b B) { b.Run(src()) }
+
+=== promoted-method
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+type S struct{ *A }
+
+func g(s *S) { s.Run(src()) }
+
+=== embedded-field-by-name
+package m
+
+type B struct{}
+
+func (b *B) q(d string) { sink(d) } //~ report, gap #35
+
+type S struct{ *B }
+
+func (s *S) h() { s.B.q(src()) }
+
+=== literal-parameter-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func g() {
+	run(func(a *A) { a.Run(src()) })
+}
+
+=== captured-variable-as-receiver
+package m
+
+type A struct{}
+
+func (a A) Run(s string) { sink(s) } //~ report
+
+func g(a *A) {
+	run(func() { a.Run(src()) })
+}

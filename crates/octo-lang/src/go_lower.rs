@@ -1102,7 +1102,6 @@ fn lower_go_tree(
             children: children_buf,
             root: root_id,
             span_map: None,
-            expansions: None,
         },
         incomplete,
         included_headers: Vec::new(),
@@ -1119,7 +1118,6 @@ fn node_span(node: Node<'_>) -> ByteSpan {
 
 fn classify_go_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
     Some(match kind {
-        "source_file" => (AstNodeKind::Module, AstNodeDetail::None),
         "block" => (AstNodeKind::Block, AstNodeDetail::None),
         "package_clause" | "var_declaration" | "const_declaration" | "type_declaration" => {
             (AstNodeKind::Declaration, AstNodeDetail::None)

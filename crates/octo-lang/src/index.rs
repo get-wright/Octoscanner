@@ -22,20 +22,7 @@ pub enum IndexedFileSummary {
     Cpp(CppFileIndexSummary),
 }
 
-impl IndexedFileSummary {
-    /// Returns the source language of this summary.
-    pub fn language(&self) -> LanguageId {
-        match self {
-            Self::Python(_) => LanguageId::Python,
-            Self::Go(_) => LanguageId::Go,
-            Self::C(_) => LanguageId::C,
-            Self::Cpp(_) => LanguageId::Cpp,
-        }
-    }
-}
-
-/// Alias retained for callers referring to [`IndexedFileSummary`] as `LanguageFileSummary`.
-pub type LanguageFileSummary = IndexedFileSummary;
+impl IndexedFileSummary {}
 
 /// Per-language adapter producing an immutable [`ProgramModel`] from lightweight file summaries.
 pub trait LanguageIndexAdapter {
@@ -136,7 +123,7 @@ impl LanguageIndexAdapter for CIndexAdapter {
     fn build_model(
         &self,
         summaries: &[IndexedFileSummary],
-        probe: &mut dyn PathExistenceProbe,
+        _probe: &mut dyn PathExistenceProbe,
     ) -> ProgramModel {
         let c_summaries: Vec<CFileIndexSummary> = summaries
             .iter()
@@ -145,7 +132,7 @@ impl LanguageIndexAdapter for CIndexAdapter {
                 _ => None,
             })
             .collect();
-        build_c_program_model_from_summaries(&c_summaries, &self.config, probe)
+        build_c_program_model_from_summaries(&c_summaries, &self.config)
     }
 }
 
@@ -169,7 +156,7 @@ impl LanguageIndexAdapter for CppIndexAdapter {
     fn build_model(
         &self,
         summaries: &[IndexedFileSummary],
-        probe: &mut dyn PathExistenceProbe,
+        _probe: &mut dyn PathExistenceProbe,
     ) -> ProgramModel {
         let cpp_summaries: Vec<CppFileIndexSummary> = summaries
             .iter()
@@ -178,7 +165,7 @@ impl LanguageIndexAdapter for CppIndexAdapter {
                 _ => None,
             })
             .collect();
-        build_cpp_program_model_from_summaries(&cpp_summaries, &self.config, probe)
+        build_cpp_program_model_from_summaries(&cpp_summaries, &self.config)
     }
 }
 
@@ -226,15 +213,5 @@ impl ProgramIndex {
             }
         }
         ProgramModel::default()
-    }
-
-    /// Alias for [`Self::build_program_model`] accepting [`IndexedFileSummary`] slices.
-    pub fn build_model(
-        &self,
-        language: LanguageId,
-        summaries: &[IndexedFileSummary],
-        probe: &mut dyn PathExistenceProbe,
-    ) -> ProgramModel {
-        self.build_program_model(language, summaries, probe)
     }
 }

@@ -1,0 +1,829 @@
+Fields, methods, inheritance, and which method a call leads to.
+
+=== field-set-in-init
+class A:
+    def __init__(self, x):
+        self.x = x
+        self.y = "ok"
+    def run(self):
+        sink(self.x) #~ report
+    def safe(self):
+        sink(self.y)
+def main():
+    a = A(src())
+    a.run()
+    a.safe()
+
+=== field-set-by-method
+class A:
+    def load(self):
+        self.x = src()
+    def use(self):
+        sink(self.x) #~ report
+def main():
+    a = A()
+    a.load()
+    a.use()
+
+=== field-set-by-helper
+def fill(o, v):
+    o.v = v
+class A:
+    def __init__(self, v):
+        fill(self, v)
+    def go(self):
+        sink(self.v) #~ report
+def main():
+    A(src()).go()
+
+=== field-hides-class-attribute
+class A:
+    x = ""
+    def load(self):
+        self.x = src()
+def main():
+    a = A()
+    a.load()
+    sink(a.x) #~ report
+
+=== field-with-private-name
+class A:
+    __slots__ = ("__x",)
+    def __init__(self, x):
+        self.__x = x
+    def go(self):
+        sink(self.__x) #~ report
+def main():
+    A(src()).go()
+
+=== dataclass-fields
+from dataclasses import dataclass
+@dataclass
+class P:
+    a: str
+    b: str
+    def run(self):
+        sink(self.a) #~ report
+    def safe(self):
+        sink(self.b) #~ clean, gap no-issue: one tainted argument taints every field of the new object
+def main():
+    p = P(src(), "ok")
+    sink(p.a) #~ report
+    sink(p.b) #~ clean, gap no-issue: one tainted argument taints every field of the new object
+    p.run()
+    p.safe()
+
+=== named-tuple
+from typing import NamedTuple
+class P(NamedTuple):
+    a: str
+    b: str
+def main():
+    p = P(src(), "ok")
+    sink(p.a) #~ report
+    x, y = p
+    sink(x) #~ report
+    sink(p[0]) #~ report
+
+=== dataclass-post-init-sets-field
+from dataclasses import dataclass, field
+@dataclass
+class A:
+    x: str
+    y: str = field(init=False)
+    def __post_init__(self):
+        self.y = "q" + self.x
+def main():
+    sink(A(src()).y) #~ report
+
+=== dataclass-post-init-sinks
+from dataclasses import dataclass
+@dataclass
+class A:
+    x: str
+    def __post_init__(self):
+        sink(self.x) #~ report, gap no-issue: special methods called by the language
+def main():
+    A(src())
+
+=== inherited-init
+class B:
+    def __init__(self, x):
+        self.x = x
+class A(B):
+    def run(self):
+        sink(self.x) #~ report
+def main():
+    a = A(src())
+    a.run()
+
+=== super-init
+class B:
+    def __init__(self, x):
+        self.x = x
+class A(B):
+    def __init__(self, x):
+        super().__init__(x)
+        self.z = 1
+    def run(self):
+        sink(self.x) #~ report, gap #25
+def main():
+    a = A(src())
+    a.run()
+
+=== super-with-arguments
+class B:
+    def __init__(self, x):
+        self.x = x
+class A(B):
+    def __init__(self, x):
+        super(A, self).__init__(x)
+def main():
+    sink(A(src()).x) #~ report, gap #25
+
+=== super-init-two-levels
+class A:
+    def __init__(self, n):
+        self.n = n
+class B(A):
+    def __init__(self, n):
+        super().__init__(n)
+class C(B):
+    def __init__(self, n):
+        super().__init__(n)
+    def go(self):
+        sink(self.n) #~ report, gap #25
+def main():
+    C(src()).go()
+
+=== super-init-outside-the-scan
+import argparse
+class F(argparse.Namespace):
+    def __init__(self, a, post=None):
+        self.a = a
+        super().__init__(post=post)
+def main():
+    f = F("x", src())
+    sink(f.post) #~ report, gap not-planned: a base class outside the scan, which #25 only reports
+    sink(str(f)) #~ report, gap not-planned: a base class outside the scan, which #25 only reports
+
+=== super-method-argument
+class B:
+    def q(self, x):
+        sink(x) #~ report
+class A(B):
+    def q(self, x):
+        super().q(x)
+def main():
+    A().q(src())
+
+=== super-method-reads-field
+class B:
+    def q(self):
+        sink(self.x) #~ report, gap #25
+class A(B):
+    def __init__(self):
+        self.x = src()
+    def q(self):
+        super().q()
+def main():
+    A().q()
+
+=== super-method-returns-field
+class B:
+    def q(self):
+        return self.x
+class A(B):
+    def q(self):
+        return super().q() + "1"
+def main():
+    a = A()
+    a.x = src()
+    sink(a.q()) #~ report, gap #25
+
+=== super-in-a-diamond
+class A:
+    def q(self, x):
+        sink(x) #~ report
+class B(A):
+    def q(self, x):
+        super().q(x)
+class C(A):
+    def q(self, x):
+        super().q(x)
+class D(B, C):
+    pass
+def main():
+    D().q(src())
+
+=== super-init-ignores-argument-is-clean
+class B:
+    def __init__(self, x):
+        self.x = "ok"
+class A(B):
+    def __init__(self, x):
+        super().__init__(x)
+def main():
+    sink(A(src()).x)
+
+=== base-init-by-name
+class B:
+    def __init__(self, x):
+        self.x = x
+class A(B):
+    def __init__(self, x):
+        B.__init__(self, x)
+def main():
+    sink(A(src()).x) #~ report
+
+=== class-and-static-methods
+class A:
+    @classmethod
+    def mk(cls, x):
+        return x
+    @staticmethod
+    def st(x):
+        return x
+def main():
+    sink(A.mk(src())) #~ report, gap #25
+    sink(A.st(src())) #~ report
+    sink(A().mk(src())) #~ report
+    sink(A().st(src())) #~ report, gap #25
+
+=== classmethod-factory
+class A:
+    def __init__(self, x):
+        self.x = x
+    @classmethod
+    def make(cls, x):
+        return cls(x)
+    def run(self):
+        sink(self.x) #~ report, gap #25
+def main():
+    a = A.make(src())
+    sink(a.x) #~ report
+    a.run()
+
+=== classmethod-through-instance
+class A:
+    @classmethod
+    def c(cls, x):
+        sink(x) #~ report
+    @classmethod
+    def d(cls, x):
+        cls.c(x)
+    def go(self, x):
+        self.c(x)
+def main():
+    A.d(src())
+    A().go(src())
+
+=== static-method-through-self
+class A:
+    @staticmethod
+    def s(x):
+        return x
+    def go(self, x):
+        sink(self.s(x)) #~ report, gap #25
+        sink(A.s(x)) #~ report
+def main():
+    A().go(src())
+
+=== static-method-second-parameter
+class A:
+    @staticmethod
+    def s(x, y):
+        sink(x) #~ report, gap #25
+        sink(y) #~ clean, gap #25
+def main():
+    A().s(src(), "ok")
+
+=== classmethod-ignores-argument-is-clean
+class A:
+    @classmethod
+    def c(cls, x, y):
+        return y
+def main():
+    sink(A.c(src(), "ok"))
+
+=== override-called-from-base
+class B:
+    def go(self, x):
+        self.handle(x)
+    def handle(self, x):
+        pass
+class A(B):
+    def handle(self, x):
+        sink(x) #~ report, gap #37
+def main():
+    A().go(src())
+
+=== override-called-from-base-init
+class Base:
+    def __init__(self):
+        self.setup()
+class C(Base):
+    def setup(self):
+        self.q = src()
+def main():
+    sink(C().q) #~ report, gap #37
+
+=== abstract-base-parameter
+import abc
+class Base(abc.ABC):
+    @abc.abstractmethod
+    def q(self, x): ...
+class Impl(Base):
+    def q(self, x):
+        sink(x) #~ report, gap #37
+def go(b: Base, x):
+    b.q(x)
+def main():
+    go(Impl(), src())
+
+=== protocol-parameter
+from typing import Protocol
+class Base(Protocol):
+    def q(self, x): ...
+class Impl:
+    def q(self, x):
+        sink(x) #~ report, gap #37
+def go(b: Base, x):
+    b.q(x)
+def main():
+    go(Impl(), src())
+
+=== mixin-calls-sibling-method
+class M:
+    def go(self):
+        sink(self.get()) #~ report, gap #37
+class A:
+    def get(self):
+        return src()
+class C(M, A):
+    pass
+def main():
+    C().go()
+
+=== mixin-method
+class M:
+    def get(self):
+        return src()
+class A:
+    pass
+class C(M, A):
+    def go(self):
+        sink(self.get()) #~ report
+def main():
+    C().go()
+
+=== property
+class A:
+    def __init__(self, x):
+        self._x = x
+    @property
+    def x(self):
+        return self._x
+def main():
+    a = A(src())
+    sink(a.x) #~ report, gap #37
+
+=== property-setter
+class A:
+    @property
+    def x(self):
+        return self._x
+    @x.setter
+    def x(self, v):
+        self._x = v
+def main():
+    a = A()
+    a.x = src()
+    sink(a.x) #~ report
+    sink(a._x) #~ report, gap #37
+
+=== property-setter-keeps-getter
+class A:
+    def __init__(self):
+        self._x = src()
+    @property
+    def x(self):
+        return self._x
+    @x.setter
+    def x(self, v):
+        self._x = v
+def main():
+    sink(A().x) #~ report, gap #37
+
+=== cached-property
+import functools
+class A:
+    @functools.cached_property
+    def x(self):
+        return src()
+def main():
+    a = A()
+    sink(a.x) #~ report, gap #37
+
+=== object-in-field
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+class Svc:
+    def __init__(self):
+        self.repo = Repo()
+    def go(self, x):
+        self.repo.q(x)
+def main():
+    Svc().go(src())
+
+=== object-in-field-annotated
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+class Svc:
+    def __init__(self, repo: Repo):
+        self.repo = repo
+    def go(self, x):
+        self.repo.q(x)
+def main():
+    s = Svc(Repo())
+    s.go(src())
+
+=== object-in-class-attribute
+class R:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+class A:
+    r = R()
+    def run(self, x):
+        self.r.q(x)
+def main():
+    A().run(src())
+
+=== object-in-field-carries-taint
+class R:
+    def __init__(self, p):
+        self.p = p
+    def out(self):
+        return self.p
+class A:
+    def __init__(self, p):
+        self.r = R(p)
+    def run(self):
+        sink(self.r.out()) #~ report
+        sink(self.r.p) #~ report
+def main():
+    A(src()).run()
+
+=== object-in-field-of-parameter
+class A:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+class S:
+    def __init__(self):
+        self.a = A()
+def f(s: S, x):
+    s.a.q(x)
+def main():
+    f(S(), src())
+
+=== receiver-annotated-parameter
+class Repo:
+    def q(self, x):
+        sink(x) #~ report
+def go(r: Repo, x):
+    r.q(x)
+def main():
+    go(Repo(), src())
+
+=== receiver-optional-annotation
+from typing import Optional
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def go(r: Optional[Repo], x):
+    r.q(x)
+def main():
+    go(Repo(), src())
+
+=== receiver-union-annotation
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def go(r: Repo | None, x):
+    r.q(x)
+def main():
+    go(Repo(), src())
+
+=== receiver-quoted-annotation
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def go(r: "Repo", x):
+    r.q(x)
+def main():
+    go(Repo(), src())
+
+=== receiver-annotated-local
+class A:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def mk(): return A()
+def main():
+    r: A = mk()
+    r.q(src())
+
+=== receiver-returned-by-function
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def get():
+    return Repo()
+def main():
+    r = get()
+    r.q(src())
+
+=== receiver-returned-by-method
+class A:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+class S:
+    def db(self):
+        return A()
+    def go(self):
+        self.db().q(src())
+def main():
+    S().go()
+
+=== receiver-from-classmethod
+class A:
+    @classmethod
+    def make(cls):
+        return cls()
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def main():
+    a = A.make()
+    a.q(src())
+
+=== receiver-or-default
+class A:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def f(r=None):
+    r = r or A()
+    r.q(src())
+def main():
+    f()
+
+=== receiver-if-none-default
+class A:
+    def q(self, x):
+        sink(x) #~ report
+def f(r=None):
+    if r is None:
+        r = A()
+    r.q(src())
+def main():
+    f()
+
+=== receiver-of-two-classes
+class A:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+class B:
+    def q(self, x):
+        sink(x) #~ report, gap #36
+def go(first):
+    r = A() if first else B()
+    r.q(src())
+def main():
+    go(True)
+    go(False)
+
+=== receiver-from-with
+class Repo:
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        pass
+    def q(self, x):
+        sink(x) #~ report
+def main():
+    with Repo() as r:
+        r.q(src())
+
+=== receiver-from-list
+class Repo:
+    def q(self, x):
+        sink(x) #~ report, gap no-issue: objects taken out of a container
+def main():
+    for r in [Repo()]:
+        r.q(src())
+
+=== builder-chained
+class B:
+    def __init__(self):
+        self.s = ""
+    def add(self, x):
+        self.s += x
+        return self
+    def build(self):
+        return self.s
+def main():
+    sink(B().add("a").add(src()).build()) #~ report, gap #36
+    b = B()
+    b.add(src())
+    sink(b.build()) #~ report
+
+=== nested-class
+class A:
+    class B:
+        def q(self, x):
+            sink(x) #~ report, gap no-issue: classes inside a class or function
+def main():
+    A.B().q(src())
+
+=== class-in-function
+def main():
+    class B:
+        def q(self, x):
+            sink(x) #~ report, gap no-issue: classes inside a class or function
+    B().q(src())
+
+=== method-alias-in-class
+class A:
+    def q(self, x):
+        sink(x) #~ report, gap no-issue: functions and methods called through a variable
+    r = q
+def main():
+    A().r(src())
+
+=== base-with-type-argument
+from typing import Generic, TypeVar
+T = TypeVar("T")
+class A(Generic[T]):
+    def q(self, x):
+        sink(x) #~ report, gap no-issue: a base class with type arguments
+class B(A[int]):
+    pass
+def main():
+    B().q(src())
+
+=== mixin-after-unknown-base
+import threading
+class M:
+    def q(self, x):
+        sink(x) #~ report
+class D(threading.Thread, M):
+    pass
+def main():
+    D().q(src())
+
+=== exception-subclass-without-init
+class A(Exception):
+    pass
+def main():
+    e = A(src())
+    sink(str(e)) #~ report
+    sink(e.args[0]) #~ report
+
+=== field-of-a-field
+class In:
+    pass
+class A:
+    def __init__(self):
+        self.i = In()
+def main():
+    a = A()
+    a.i.v = src()
+    sink(a.i.v) #~ report
+    b = a.i
+    sink(b.v) #~ report
+
+=== object-filled-by-function
+class O: pass
+def fill(o):
+    o.v = src()
+def main():
+    o = O()
+    fill(o)
+    sink(o.v) #~ report
+
+=== dunder-call-sinks
+class A:
+    def __call__(self, x):
+        sink(x) #~ report, gap no-issue: special methods called by the language
+def main():
+    a = A()
+    a(src())
+
+=== dunder-call-returns-field
+class A:
+    def __init__(self, p):
+        self.p = p
+    def __call__(self, x):
+        return self.p + x
+def main():
+    a = A(src())
+    sink(a("k")) #~ report, gap no-issue: special methods called by the language
+
+=== dunder-enter-returns-self
+class A:
+    def __init__(self, x):
+        self.x = x
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        pass
+def main():
+    with A(src()) as a:
+        sink(a.x) #~ report
+
+=== dunder-enter-returns-source
+class A:
+    def __enter__(self):
+        return src()
+    def __exit__(self, *a):
+        pass
+def main():
+    with A() as a:
+        sink(a) #~ report, gap no-issue: special methods called by the language
+
+=== dunder-next
+class A:
+    def __iter__(self):
+        self.n = 0
+        return self
+    def __next__(self):
+        if self.n:
+            raise StopIteration
+        self.n = 1
+        return src()
+def main():
+    for v in A():
+        sink(v) #~ report, gap no-issue: special methods called by the language
+
+=== dunder-getitem-returns-source
+class A:
+    def __getitem__(self, k):
+        return src()
+def main():
+    a = A()
+    sink(a["x"]) #~ report, gap no-issue: special methods called by the language
+
+=== dunder-add-str-eq
+class A:
+    def __init__(self, x):
+        self.x = x
+    def __add__(self, o):
+        return self.x + o
+    def __str__(self):
+        return self.x
+    def __eq__(self, o):
+        sink(self.x) #~ report, gap no-issue: special methods called by the language
+        return True
+def main():
+    a = A(src())
+    sink(a + "k") #~ report
+    sink(str(a)) #~ report
+    sink(f"{a}") #~ report
+    a == 3
+
+=== dunder-new-sets-field
+class A:
+    def __new__(cls, x):
+        o = super().__new__(cls)
+        o.x = x
+        return o
+def main():
+    sink(A(src()).x) #~ report
+
+=== setattr-from-kwargs
+class A:
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+def main():
+    sink(A(q=src()).q) #~ report, gap not-planned: reflection
+
+=== getattr-with-constant-name
+class A:
+    pass
+def main():
+    a = A()
+    a.x = src()
+    sink(getattr(a, "x")) #~ report
+    sink(getattr(a, "x", None)) #~ report
+    setattr(a, "y", src())
+    sink(a.y) #~ report, gap not-planned: reflection
+
+=== getattr-dispatch
+class A:
+    def do_x(self, v):
+        sink(v) #~ report, gap not-planned: reflection
+    def go(self, n, v):
+        getattr(self, "do_" + n)(v)
+def main():
+    A().go("x", src())

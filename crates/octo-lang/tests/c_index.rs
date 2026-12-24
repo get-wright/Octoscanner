@@ -6,10 +6,10 @@ use octo_core::{
     CallResolution, FileId, IncompleteClass, IncompleteCode, LanguageId, PathExistenceProbe,
 };
 use octo_lang::{
-    CIndexAdapter, CIndexConfig, IndexedFileInput, LanguageFileSummary, ParseLimits, PreprocConfig,
-    ProgramIndex, build_c_program_model, extract_c_file_index_summary, load_c_build_metadata,
-    lower_file_to_cfgs, parse_compile_commands_json, parse_compile_flags_txt, parse_define_flag,
-    preprocess_and_lower_c_file, split_shell_command,
+    CIndexAdapter, CIndexConfig, IncludeFacts, IndexedFileSummary, ParseLimits, PreprocConfig,
+    ProgramIndex, build_c_program_model_from_summaries, extract_c_file_index_summary,
+    load_c_build_metadata, lower_file_to_cfgs, parse_compile_commands_json,
+    parse_compile_flags_txt, parse_define_flag, preprocess_and_lower_c_file, split_shell_command,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -274,33 +274,14 @@ void entry(const char *x) {
     let cm = lower_file_to_cfgs(&lm.ast, FileId(2));
 
     let inputs = vec![
-        IndexedFileInput {
-            file_id: FileId(0),
-            rel_path: "a.c",
-            language: LanguageId::C,
-            ast: &la.ast,
-            cfgs: &ca,
-        },
-        IndexedFileInput {
-            file_id: FileId(1),
-            rel_path: "b.c",
-            language: LanguageId::C,
-            ast: &lb.ast,
-            cfgs: &cb,
-        },
-        IndexedFileInput {
-            file_id: FileId(2),
-            rel_path: "main.c",
-            language: LanguageId::C,
-            ast: &lm.ast,
-            cfgs: &cm,
-        },
+        extract_c_file_index_summary(FileId(0), "a.c", &la.ast, &ca, &IncludeFacts::default()),
+        extract_c_file_index_summary(FileId(1), "b.c", &lb.ast, &cb, &IncludeFacts::default()),
+        extract_c_file_index_summary(FileId(2), "main.c", &lm.ast, &cm, &IncludeFacts::default()),
     ];
 
-    let mut probe = RecordingProbe::new([]);
-    let model = build_c_program_model(&inputs, &CIndexConfig::default(), &mut probe);
+    let model = build_c_program_model_from_summaries(&inputs, &CIndexConfig::default());
 
-    // Missing build metadata recorded + probed_missing_paths populated.
+    // Missing build metadata recorded.
     assert!(
         model
             .incomplete
@@ -308,7 +289,6 @@ void entry(const char *x) {
             .any(|k| k.code == IncompleteCode::MissingBuildMetadata
                 && k.code.class() == IncompleteClass::PrecisionTierGap)
     );
-    assert!(model.probed_missing_paths.contains("compile_commands.json"));
 
     let find_func = |file: FileId, name: &str| {
         model
@@ -403,14 +383,13 @@ void opaque_field(struct Ops *o, const char *x) {
 
     let cfg = CIndexConfig {
         has_build_metadata_or_overrides: true,
-        probe_build_metadata: false,
         ..CIndexConfig::default()
     };
     let index = ProgramIndex::new(vec![Box::new(CIndexAdapter::new(cfg))]);
     let mut probe = RecordingProbe::new([]);
-    let model = index.build_model(
+    let model = index.build_program_model(
         LanguageId::C,
-        &[LanguageFileSummary::C(sh), LanguageFileSummary::C(sm)],
+        &[IndexedFileSummary::C(sh), IndexedFileSummary::C(sm)],
         &mut probe,
     );
 
@@ -462,33 +441,6 @@ void opaque_field(struct Ops *o, const char *x) {
         .filter(|k| k.code == IncompleteCode::DynamicDispatchOrReflection)
         .count();
     assert_eq!(gap_count, 2, "expected 2 opaque callback diagnostics");
-}
-
-#[test]
-fn c_file_export_summary_is_zero_offset_for_adr_0005_early_cutoff() {
-    let v1 = "int run(const char *s) { return system(s); }\nstatic void helper(void) { }\n";
-    let v2 = "\n\n// comment shifting offsets\nint run(const char *s) {\n    int y = 1;\n    return y;\n}\nstatic void helper(void) {\n    int z = 2;\n}\n";
-    let v3 = "static int run(const char *s) { return system(s); }\nstatic void helper(void) { }\n";
-
-    let pp = PreprocConfig::default();
-    let lim = ParseLimits::default();
-    let mk_export = |src: &str| {
-        let l = preprocess_and_lower_c_file(FileId(0), None, Arc::from(src), &pp, &lim);
-        let c = lower_file_to_cfgs(&l.ast, FileId(0));
-        extract_c_file_index_summary(FileId(0), "a.c", &l.ast, &c, &l.include_facts)
-            .export_summary()
-    };
-
-    assert_eq!(
-        mk_export(v1),
-        mk_export(v2),
-        "in-body and whitespace edits must not alter zero-offset CFileExportSummary"
-    );
-    assert_ne!(
-        mk_export(v1),
-        mk_export(v3),
-        "changing external -> static linkage must invalidate CFileExportSummary"
-    );
 }
 
 #[test]
@@ -544,12 +496,11 @@ void dispatch(char *u) {
 
     let cfg = CIndexConfig {
         has_build_metadata_or_overrides: true,
-        probe_build_metadata: false,
         ..CIndexConfig::default()
     };
     let index = ProgramIndex::new(vec![Box::new(CIndexAdapter::new(cfg))]);
     let mut probe = RecordingProbe::new([]);
-    let model = index.build_model(LanguageId::C, &[LanguageFileSummary::C(s)], &mut probe);
+    let model = index.build_program_model(LanguageId::C, &[IndexedFileSummary::C(s)], &mut probe);
 
     let dispatch_fid = model
         .funcs

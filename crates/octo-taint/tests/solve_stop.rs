@@ -115,7 +115,6 @@ impl Functions {
                 exit: BasicBlockId(1),
                 blocks: vec![block(0, instrs), block(1, vec![])],
                 edges: vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)],
-                temp_count: 16,
                 live_out_words: 0,
                 live_out: vec![],
                 indirect_call_targets: BTreeMap::new(),
@@ -131,7 +130,6 @@ impl Functions {
                 callable: CallableId(idx),
                 name: Some(format!("f{idx}")),
                 qualified_name: Some(format!("f{idx}")),
-                class_name: None,
                 param_count: 0,
                 param_names: vec![],
                 is_method: false,
@@ -153,7 +151,6 @@ impl Functions {
             &self.model,
             &(0u32..).map(FuncId).zip(&self.cfgs).collect(),
             &BTreeMap::from([(FileId(0), self.specs.as_slice())]),
-            &BTreeMap::from([(FileId(0), "")]),
             RuleId(0),
             &LibraryModelCatalog::empty(),
             limits,
@@ -225,7 +222,6 @@ fn solve_incremental(
         model: &program.model,
         cfgs: &BTreeMap::from([(FuncId(0), &program.cfg)]),
         raw_specs_by_file: &BTreeMap::from([(FileId(0), program.specs.as_slice())]),
-        file_texts: &BTreeMap::from([(FileId(0), "")]),
         rule_id: RuleId(0),
         library_models: &LibraryModelCatalog::empty(),
         limits,
@@ -301,7 +297,7 @@ fn a_function_cut_short_is_solved_again_by_the_next_revision() {
     // Both without an earlier result and with one of the code before the edit.
     for earlier in [None, Some(SlowLoop::new(0))] {
         let prepare = || {
-            let mut cache = IncrementalRuleCache::new();
+            let mut cache = IncrementalRuleCache::default();
             if let Some(before) = &earlier {
                 let out = solve_incremental(before, &limits, &edited, &mut cache);
                 assert_ne!(out.findings, cold.findings);

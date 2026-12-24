@@ -204,8 +204,6 @@ pub(crate) struct CppCallableMeta {
     pub short_name: Option<String>,
     pub param_types: Vec<String>,
     pub is_method: bool,
-    pub is_ctor: bool,
-    pub is_dtor: bool,
     pub is_virtual: bool,
     pub is_override: bool,
     pub is_template: bool,
@@ -220,7 +218,7 @@ pub(crate) struct CppCallableMeta {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CppCallKind {
     FreeOrQualified,
-    Method { is_this_or_arrow: bool },
+    Method,
     Ctor,
     Dtor,
 }
@@ -404,16 +402,6 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
     lower_cpp_file_with_types(ast, file_id, &local_types).file_cfgs
 }
 
-/// Internal entry point lowering a C++ `NormalizedAst` with project-wide known class/type names.
-#[allow(dead_code)]
-pub(crate) fn lower_cpp_file_to_cfgs_with_types(
-    ast: &NormalizedAst,
-    file_id: FileId,
-    project_types: &CppProjectTypes,
-) -> FileCfgs {
-    lower_cpp_file_with_types(ast, file_id, project_types).file_cfgs
-}
-
 /// Internal entry point returning both [`FileCfgs`] and private [`CppCallableMeta`]s.
 pub(crate) fn lower_cpp_file_with_types(
     ast: &NormalizedAst,
@@ -423,7 +411,7 @@ pub(crate) fn lower_cpp_file_with_types(
     let mut known_types = extract_cpp_known_types(ast);
     known_types.merge(project_types);
 
-    let mut resolver = CppSymbolResolver::new(file_id, ast);
+    let mut resolver = CppSymbolResolver::new(ast);
     let mod_scope = resolver.push_scope(None, true, None);
     let mut ctx = WalkCtx {
         ns_stack: Vec::new(),
@@ -451,7 +439,6 @@ pub(crate) fn lower_cpp_file_with_types(
     crate::chain::record_cfg_facts(&mut ctx.cfgs, ast, &resolver.symbols);
     CppFileCfgs {
         file_cfgs: FileCfgs {
-            file: file_id,
             symbols: resolver.symbols,
             cfgs: ctx.cfgs,
             incomplete: ctx.incomplete,
@@ -619,7 +606,7 @@ fn lower_outer_lambdas<'a>(
     let class_name = ctx.class_name.clone();
     let mut var_types = FxHashMap::default();
     let this_sym = class_name.as_ref().map(|class| {
-        let this = resolver.define_synthetic(scope, "this", false);
+        let this = resolver.define_synthetic(scope, "this");
         var_types.insert(this, format!("{class}*"));
         this
     });
@@ -778,7 +765,6 @@ fn lower_cpp_function<'a>(
     let mut short_name = raw_name.clone();
     let mut is_method = class_name.is_some() && !is_static;
     let mut is_ctor = false;
-    let mut is_dtor = false;
 
     if let Some(ref full) = raw_name
         && let Some((scope, fn_short)) = full.rsplit_once("::")
@@ -803,7 +789,6 @@ fn lower_cpp_function<'a>(
             is_ctor = true;
             is_method = true;
         } else if sn.starts_with('~') && &sn[1..] == cls_short {
-            is_dtor = true;
             is_method = true;
         }
     }
@@ -824,7 +809,7 @@ fn lower_cpp_function<'a>(
     let mut class_fields: FxHashSet<String> = FxHashSet::default();
 
     if is_method {
-        let this_id = resolver.define_synthetic(fn_scope, "this", true);
+        let this_id = resolver.define_synthetic(fn_scope, "this");
         param_syms.push(this_id);
         let cls_ref = class_name.clone().unwrap_or_default();
         var_types.insert(this_id, format!("{cls_ref}*"));
@@ -908,8 +893,6 @@ fn lower_cpp_function<'a>(
         short_name,
         param_types,
         is_method,
-        is_ctor,
-        is_dtor,
         is_virtual,
         is_override,
         is_template: ctx.is_template,
@@ -944,13 +927,10 @@ struct CppSymbolResolver<'a> {
 }
 
 impl<'a> CppSymbolResolver<'a> {
-    fn new(file: FileId, ast: &'a NormalizedAst) -> Self {
+    fn new(ast: &'a NormalizedAst) -> Self {
         Self {
             ast,
-            symbols: FileSymbols {
-                file,
-                ..FileSymbols::default()
-            },
+            symbols: FileSymbols::default(),
             scope_bindings: Vec::new(),
             aliases: FxHashMap::default(),
             pointers: None,
@@ -973,7 +953,6 @@ impl<'a> CppSymbolResolver<'a> {
     ) -> ScopeId {
         let id = ScopeId(self.symbols.scopes.len() as u32);
         self.symbols.scopes.push(ScopeInfo {
-            id,
             parent,
             is_module,
             callable,
@@ -982,16 +961,14 @@ impl<'a> CppSymbolResolver<'a> {
         id
     }
 
-    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId, is_param: bool) -> SymbolId {
+    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId) -> SymbolId {
         let name = self.ast.node_text(ident_node).to_string();
         let is_global = self.symbols.scopes[scope.0 as usize].is_module;
         let sym = SymbolId(self.next_sym);
         self.next_sym += 1;
         self.symbols.symbols.push(SymbolInfo {
-            id: sym,
             name: name.clone(),
             scope,
-            is_param,
             is_global,
             def_span: self.ast.node(ident_node).span,
         });
@@ -1000,15 +977,13 @@ impl<'a> CppSymbolResolver<'a> {
         sym
     }
 
-    fn define_synthetic(&mut self, scope: ScopeId, name: &str, is_param: bool) -> SymbolId {
+    fn define_synthetic(&mut self, scope: ScopeId, name: &str) -> SymbolId {
         let is_global = self.symbols.scopes[scope.0 as usize].is_module;
         let sym = SymbolId(self.next_sym);
         self.next_sym += 1;
         self.symbols.symbols.push(SymbolInfo {
-            id: sym,
             name: name.to_string(),
             scope,
-            is_param,
             is_global,
             def_span: ByteSpan::new(0, 0),
         });
@@ -1029,9 +1004,9 @@ impl<'a> CppSymbolResolver<'a> {
             .filter(|&p| ast.node(p).kind == AstNodeKind::Parameter)
             .map(|p| {
                 let sym = if let Some(ident) = extract_declarator_ident(ast, p, true) {
-                    self.define_local(scope, ident, true)
+                    self.define_local(scope, ident)
                 } else {
-                    self.define_synthetic(scope, "_arg", true)
+                    self.define_synthetic(scope, "_arg")
                 };
                 (
                     sym,
@@ -1486,7 +1461,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 self.resolver.bind(copies, name, sym);
                 return sym;
             }
-            let alias = self.resolver.define_synthetic(copies, name, false);
+            let alias = self.resolver.define_synthetic(copies, name);
             self.resolver.aliases.insert(alias, place.clone());
             return alias;
         }
@@ -1568,7 +1543,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         value: Rval,
         types: &mut FxHashMap<SymbolId, String>,
     ) -> SymbolId {
-        let copy = self.resolver.define_synthetic(copies, name, false);
+        let copy = self.resolver.define_synthetic(copies, name);
         if let RvalKind::Var(Lval {
             base: VarBase::Local(sym),
             offsets,
@@ -1909,11 +1884,6 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     self.emit_unreachable();
                 }
             }
-            AstNodeKind::Delete => {
-                for &k in self.ast.child_ids(id).to_vec().iter() {
-                    let _ = self.lower_expr(k);
-                }
-            }
             AstNodeKind::Opaque(code) => {
                 self.incomplete.push(IncompleteSiteKey::new(
                     origin.file,
@@ -2033,7 +2003,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                             if self.ast.node(p).kind == AstNodeKind::Parameter
                                 && let Some(ident) = extract_declarator_ident(self.ast, p, true)
                             {
-                                let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                                let sym = self.resolver.define_local(self.cur_scope, ident);
                                 if let Some(ty) = extract_param_type(self.ast, p) {
                                     self.var_types.insert(sym, ty);
                                 }
@@ -2323,7 +2293,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 let element_type = full_decl_type(&element_type, self.ast, decl_id);
                 let mut written = Vec::new();
                 for ident in declared_idents(self.ast, decl_id) {
-                    let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                    let sym = self.resolver.define_local(self.cur_scope, ident);
                     let elem_lv = Lval::local(sym, Some(ident), self.ast.origin_span(ident));
                     let name = self.ast.node_text(ident);
                     if let Some(place) = &place
@@ -2460,9 +2430,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             if (is_known_cpp_stdlib_ctor(norm_type) || arg_exprs.iter().any(is_variable))
                 && let Some(ident_node) = var_ident
             {
-                let sym = self
-                    .resolver
-                    .define_local(self.cur_scope, ident_node, false);
+                let sym = self.resolver.define_local(self.cur_scope, ident_node);
                 self.var_types.insert(sym, var_type.clone());
                 let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
                 let mut arg_types = Vec::with_capacity(arg_exprs.len());
@@ -2501,9 +2469,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let Some(ident_node) = var_ident else {
             return;
         };
-        let sym = self
-            .resolver
-            .define_local(self.cur_scope, ident_node, false);
+        let sym = self.resolver.define_local(self.cur_scope, ident_node);
         self.var_types.insert(sym, var_type.clone());
 
         let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
@@ -2563,12 +2529,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let origin = self.ast.origin_span(item);
         let decl_type = full_decl_type(base_type, self.ast, lhs);
         // A variable is visible in its own initialiser.
-        let declared = extract_declarator_ident(self.ast, lhs, false).map(|ident| {
-            (
-                ident,
-                self.resolver.define_local(self.cur_scope, ident, false),
-            )
-        });
+        let declared = extract_declarator_ident(self.ast, lhs, false)
+            .map(|ident| (ident, self.resolver.define_local(self.cur_scope, ident)));
         let rhs_rv = self.lower_expr(rhs);
         if let Some((ident, sym)) = declared {
             if is_reference_declarator(self.ast, lhs) {
@@ -2622,7 +2584,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             } else if !is_fn_proto(self.ast, item)
                 && let Some(ident) = extract_declarator_ident(self.ast, item, false)
             {
-                let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                let sym = self.resolver.define_local(self.cur_scope, ident);
                 self.var_types.insert(sym, decl_type.clone());
                 self.destroy_at_scope_end(sym, &decl_type, item);
             }
@@ -2947,10 +2909,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let method_node = ak[1];
                     let method_name =
                         strip_template_args(self.ast.node_text(method_node).trim()).to_string();
-                    let op = self.ast.op_text(callee_node).trim();
                     let recv_rv = self.lower_expr(obj_node);
                     let rtype = self.infer_expr_type(obj_node);
-                    let is_arrow = op == "->";
                     (
                         CallTarget::Direct {
                             name: method_name,
@@ -2959,9 +2919,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                         },
                         Some(recv_rv),
                         rtype,
-                        CppCallKind::Method {
-                            is_this_or_arrow: is_arrow,
-                        },
+                        CppCallKind::Method,
                     )
                 } else {
                     let rv = self.lower_expr(callee_node);
@@ -3006,9 +2964,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                         },
                         Some(this_rv),
                         self.class_name.clone(),
-                        CppCallKind::Method {
-                            is_this_or_arrow: true,
-                        },
+                        CppCallKind::Method,
                     )
                 } else if !clean.contains("::")
                     && self.resolver.lookup(self.cur_scope, &clean).is_some()
@@ -3165,7 +3121,6 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             exit,
             blocks: self.blocks,
             edges: self.edges,
-            temp_count: self.next_temp,
             live_out_words,
             live_out,
             indirect_call_targets: BTreeMap::new(),
@@ -3470,7 +3425,7 @@ fn collect_global_decl<'a>(
             && let Some(ident) = extract_declarator_ident(ast, t, false)
         {
             let name = ast.node_text(ident).trim().to_string();
-            resolver.define_local(scope, ident, false);
+            resolver.define_local(scope, ident);
             global_var_types.insert(name, full_decl_type(&base_ty, ast, t));
         }
     }

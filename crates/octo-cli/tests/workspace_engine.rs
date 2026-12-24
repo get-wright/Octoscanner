@@ -4,16 +4,19 @@
 //! (findings, exact UTF-8 byte spans, line/column spans, stitched traces, completeness
 //! summaries/diagnostics, and ADR 0003 exit classification) against cold `octoscanner scan`.
 
+mod memory_workspace;
+
+use memory_workspace::{InMemoryWatchAdapter, PollAndApply};
 use octo_cli::engine::{
-    CacheConfig, EngineConfig, EngineUpdateError, FileWatchAdapter, InMemoryWatchAdapter,
-    RevisionAbort, WatchEvent, WorkspaceEngine, WorkspaceSource,
+    CacheConfig, EngineConfig, EngineUpdateError, RevisionAbort, WatchEvent, WorkspaceEngine,
+    WorkspaceSource,
 };
 use octo_core::{ExitCode, ScanReport, render_json};
 use octo_match::RuleSource;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -668,7 +671,7 @@ rules:
 }
 
 #[test]
-fn invalid_metadata_edit_recovers_cleanly_on_valid_root() {
+fn an_explicit_python_root_matches_cold_scan() {
     // `custom_src` has `__init__.py`, so heuristic non-package root discovery does not treat it as
     // an import root automatically; `entry.py` can only resolve `from sink_mod import run` once
     // `--python-root custom_src` is configured.
@@ -683,7 +686,7 @@ fn invalid_metadata_edit_recovers_cleanly_on_valid_root() {
             "from sink_mod import run\ndef main():\n    u = get_user_input()\n    run(u)\n",
         ),
     ]);
-    let mut engine = WorkspaceEngine::initialize(
+    let engine = WorkspaceEngine::initialize(
         EngineConfig::default(),
         &[RuleSource {
             file: "rules.yaml",
@@ -702,14 +705,19 @@ fn invalid_metadata_edit_recovers_cleanly_on_valid_root() {
         &[],
     );
 
-    let err = engine.apply_metadata_update(vec!["../escape".to_string()], &adapter);
-    assert!(matches!(err, Err(EngineUpdateError::InvalidMetadata(_))));
-    assert_eq!(engine.last_result().stats.invalid_metadata_rejections, 1);
-    assert_eq!(engine.last_result().report.findings.len(), 0);
-
-    let r_ok = engine
-        .apply_metadata_update(vec!["custom_src".to_string()], &adapter)
-        .unwrap();
+    let engine = WorkspaceEngine::initialize(
+        EngineConfig {
+            python_roots: vec!["custom_src".to_string()],
+            ..EngineConfig::default()
+        },
+        &[RuleSource {
+            file: "rules.yaml",
+            content: MULTI_RULES,
+        }],
+        &adapter,
+    )
+    .unwrap();
+    let r_ok = engine.last_result();
     assert_eq!(r_ok.report.findings.len(), 1);
     assert_matches_cold(
         "with-python-root",
@@ -1790,6 +1798,10 @@ impl WorkspaceSource for LockableSource {
     fn path_exists(&self, rel_path: &str) -> bool {
         self.files.path_exists(rel_path)
     }
+
+    fn root_dir(&self) -> &Path {
+        self.files.root_dir()
+    }
 }
 
 /// Cold scan of the same workspace with the locked files made unreadable on disk.
@@ -1971,7 +1983,6 @@ rules:
 #[test]
 fn header_language_follows_includers_across_edits() {
     let header = "static void h(char *b) {\n    gets(b);\n    sink(src());\n}\n";
-    let initial = InMemoryWatchAdapter::from_files([("shared.h", header)]);
     let rules = [RuleSource {
         file: "rules.yaml",
         content: C_AND_CPP_RULES,
@@ -1981,7 +1992,7 @@ fn header_language_follows_includers_across_edits() {
         ..EngineConfig::default()
     };
     for config in [EngineConfig::default(), config] {
-        let mut adapter = initial.clone();
+        let mut adapter = InMemoryWatchAdapter::from_files([("shared.h", header)]);
         let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
         let check = |label: &str, engine: &WorkspaceEngine, adapter: &InMemoryWatchAdapter| {
             let result = engine.last_result();

@@ -1,0 +1,636 @@
+Modules, imports and build constraints. The scan is for linux on amd64.
+
+=== imported-function
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() { lib.Run(src()) }
+--- lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== imported-function-returns-source
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() {
+	sink(lib.Get()) //~ report
+}
+--- lib/l.go
+package lib
+
+func Get() string { return src() }
+
+=== imported-with-alias
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import l "ex.com/app/lib"
+
+func f() { l.Run(src()) }
+--- lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== imported-with-dot
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import . "ex.com/app/lib"
+
+func f() { Run(src()) }
+--- lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== imported-clean-argument-is-clean
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() {
+	s := src()
+	_ = s
+	lib.Run("ok")
+}
+--- lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s)
+}
+
+=== same-function-name-in-two-packages
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import (
+	"ex.com/app/a"
+	"ex.com/app/b"
+)
+
+func f() {
+	a.Run("ok")
+	b.Run(src())
+}
+--- a/a.go
+package a
+
+func Run(s string) {
+	sink(s)
+}
+--- b/b.go
+package b
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== imported-constructor
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() {
+	t := lib.New(src())
+	sink(t.Val()) //~ report
+}
+--- lib/l.go
+package lib
+
+type T struct{ v string }
+
+func New(s string) *T { return &T{v: s} }
+
+func (t *T) Val() string { return t.v }
+
+=== imported-constructor-chained
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() { lib.New("ok").Do(src()) }
+--- lib/l.go
+package lib
+
+type T struct{ V string }
+
+func New(s string) *T { return &T{V: s} }
+
+func (t *T) Do(s string) {
+	sink(s) //~ report, gap #35
+}
+
+=== imported-variable-method
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() { lib.Default.Do(src()) }
+--- lib/l.go
+package lib
+
+type T struct{ V string }
+
+func New(s string) *T { return &T{V: s} }
+
+func (t *T) Do(s string) {
+	sink(s) //~ report, gap #35
+}
+
+var Default = New("ok")
+
+=== imported-type-in-field
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+type S struct{ t *lib.T }
+
+func (s *S) f() { s.t.Do(src()) }
+--- lib/l.go
+package lib
+
+type T struct{ V string }
+
+func New(s string) *T { return &T{V: s} }
+
+func (t *T) Do(s string) {
+	sink(s) //~ report
+}
+
+=== imported-type-embedded
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+type S struct{ *lib.T }
+
+func (s *S) f() { s.Do(src()) }
+--- lib/l.go
+package lib
+
+type T struct{ V string }
+
+func New(s string) *T { return &T{V: s} }
+
+func (t *T) Do(s string) {
+	sink(s) //~ report
+}
+
+=== imported-interface
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+type A struct{}
+
+func (A) Do(s string) {
+	sink(s) //~ report
+}
+
+func f(i lib.I) { i.Do(src()) }
+--- lib/l.go
+package lib
+
+type I interface{ Do(s string) }
+
+=== imported-interface-embedded
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+type A struct{ lib.I }
+
+type B struct{}
+
+func (B) Do(s string) {
+	sink(s) //~ report, gap #35
+}
+
+func f(a *A) { a.Do(src()) }
+--- lib/l.go
+package lib
+
+type I interface{ Do(s string) }
+
+=== imported-function-in-variable
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() {
+	h := lib.Run
+	h(src())
+}
+--- lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report, gap no-issue: functions and methods called through a variable
+}
+
+=== package-named-unlike-folder
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() { other.Run(src()) }
+--- lib/l.go
+package other
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== module-version-two
+--- go.mod
+module ex.com/app/v2
+
+go 1.22
+--- main.go
+package main
+
+import "ex.com/app/v2/lib"
+
+func f() { lib.Run(src()) }
+--- lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== module-replaced
+--- go.mod
+module ex.com/app
+
+go 1.22
+
+require ex.com/other v1.0.0
+
+replace ex.com/other => ./other
+--- main.go
+package main
+
+import "ex.com/other/lib"
+
+func f() { lib.Run(src()) }
+--- other/go.mod
+module ex.com/other
+
+go 1.22
+--- other/lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== module-workspace
+--- go.work
+go 1.22
+
+use (
+	./app
+	./other
+)
+--- app/go.mod
+module ex.com/app
+
+go 1.22
+--- app/main.go
+package main
+
+import "ex.com/other/lib"
+
+func f() { lib.Run(src()) }
+--- other/go.mod
+module ex.com/other
+
+go 1.22
+--- other/lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== module-in-subfolder
+--- svc/go.mod
+module ex.com/app
+
+go 1.22
+--- svc/main.go
+package main
+
+import "ex.com/app/lib"
+
+func f() { lib.Run(src()) }
+--- svc/lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+
+=== method-in-other-file
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- a.go
+package main
+
+type T struct{}
+
+func f(t *T) { t.Do(src()) }
+--- b.go
+package main
+
+func (t *T) Do(s string) {
+	sink(s) //~ report
+}
+
+=== struct-in-other-file
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- a.go
+package main
+
+func f(s *S) { s.t.Do(src()) }
+--- b.go
+package main
+
+type S struct{ t I }
+
+type I interface{ Do(s string) }
+--- c.go
+package main
+
+type T struct{}
+
+func (t *T) Do(s string) {
+	sink(s) //~ report
+}
+
+=== build-tag-not-windows
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+func f() { run(src()) }
+--- run.go
+//go:build !windows
+
+package main
+
+func run(s string) {
+	sink(s) //~ report
+}
+
+=== build-tag-windows-is-skipped
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+func f() { run(src()) }
+--- run.go
+//go:build !windows
+
+package main
+
+func run(s string) {
+	sink(s) //~ report
+}
+--- run_other.go
+//go:build windows
+
+package main
+
+func run(s string) {
+	sink(s)
+}
+
+=== build-file-per-system
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+func f() { run(src()) }
+--- run_linux.go
+package main
+
+func run(s string) {
+	sink(s) //~ report
+}
+--- run_windows.go
+package main
+
+func run(s string) {
+	sink(s)
+}
+
+=== build-tag-custom-is-off
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+func f() { run(src()) }
+--- run.go
+//go:build !fake
+
+package main
+
+func run(s string) {
+	sink(s) //~ report
+}
+--- run_fake.go
+//go:build fake
+
+package main
+
+func run(s string) {
+	sink(s)
+}
+
+=== build-tag-ignore
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+func f() { run(src()) }
+--- run.go
+package main
+
+func run(s string) {
+	sink(s) //~ report
+}
+--- gen.go
+//go:build ignore
+
+package main
+
+func main() { sink(src()) }
+
+=== build-tag-after-comment
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- main.go
+package main
+
+func f() { run(src()) }
+--- run.go
+// Copyright: nobody.
+
+//go:build linux
+
+package main
+
+func run(s string) {
+	sink(s) //~ report
+}
+
+=== external-test-package
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- lib/l.go
+package lib
+
+func Run(s string) {
+	sink(s) //~ report
+}
+--- lib/l_test.go
+package lib_test
+
+import (
+	"testing"
+
+	"ex.com/app/lib"
+)
+
+func TestRun(t *testing.T) { lib.Run(src()) }
+
+=== several-programs
+--- go.mod
+module ex.com/app
+
+go 1.22
+--- cmd/a/main.go
+package main
+
+func run(s string) {
+	sink(s) //~ report
+}
+
+func main() { run(src()) }
+--- cmd/b/main.go
+package main
+
+func run(s string) { sink(s) }
+
+func main() { run("ok") }

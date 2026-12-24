@@ -23,7 +23,6 @@ fn func_meta(id: u32, file: u32, callable: u32, name: &str, params: usize) -> Fu
         callable: CallableId(callable),
         name: Some(name.to_string()),
         qualified_name: Some(name.to_string()),
-        class_name: None,
         param_count: params,
         param_names: (0..params).map(|i| format!("p{i}")).collect(),
         is_method: false,
@@ -75,7 +74,6 @@ fn mk_cfg(
         exit: BasicBlockId(1),
         blocks: vec![bb0, bb1],
         edges: vec![(BasicBlockId(0), BasicBlockId(1), EdgeKind::Normal)],
-        temp_count: 16,
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
@@ -240,7 +238,6 @@ fn context_sensitivity_does_not_poison_clean_call() {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
             receiver_binds_self: false,
-            origin: orig(1, 10, 15),
         },
     );
     cg.insert_site(
@@ -249,7 +246,6 @@ fn context_sensitivity_does_not_poison_clean_call() {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
             receiver_binds_self: false,
-            origin: orig(1, 40, 45),
         },
     );
     let model = ProgramModel {
@@ -264,19 +260,11 @@ fn context_sensitivity_does_not_poison_clean_call() {
         spec(0, TaintClauseKind::Sink, true, 50, 57),
     ];
     let raw_specs = BTreeMap::from([(FileId(1), specs_f1.as_slice())]);
-    let texts = BTreeMap::from([
-        (FileId(0), "def id(x): return x"),
-        (
-            FileId(1),
-            "src()     id(a)     sink(b)   c=0   id(c)     sink(d)   ",
-        ),
-    ]);
 
     let out = solve_taint_rule(
         &model,
         &cfgs,
         &raw_specs,
-        &texts,
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &TaintLimits::default(),
@@ -474,7 +462,6 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
             receiver_binds_self: false,
-            origin: orig(1, 20, 33),
         },
     );
     cg.insert_site(
@@ -483,7 +470,6 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(1)]),
             receiver_binds_self: false,
-            origin: orig(1, 45, 60),
         },
     );
     let model = ProgramModel {
@@ -507,13 +493,11 @@ fn field_sensitivity_and_receiver_mutation_across_calls() {
         spec(0, TaintClauseKind::Sink, true, 80, 94),
     ];
     let raw_specs = BTreeMap::from([(FileId(1), specs_f1.as_slice())]);
-    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), "")]);
 
     let out = solve_taint_rule(
         &model,
         &cfgs,
         &raw_specs,
-        &texts,
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &TaintLimits::default(),
@@ -669,7 +653,6 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
             receiver_binds_self: false,
-            origin: orig(2, 10, 23),
         },
     );
     cg.insert_site(
@@ -678,7 +661,6 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
             caller: FuncId(2),
             resolution: CallResolution::PolymorphicMayTaint(vec![FuncId(0), FuncId(1)]),
             receiver_binds_self: false,
-            origin: orig(2, 40, 47),
         },
     );
     let model = ProgramModel {
@@ -705,13 +687,11 @@ fn cross_file_sanitization_and_polymorphic_may_taint() {
         (FileId(0), specs_f0.as_slice()),
         (FileId(2), specs_f2.as_slice()),
     ]);
-    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), ""), (FileId(2), "")]);
 
     let out = solve_taint_rule(
         &model,
         &cfgs,
         &raw_specs,
-        &texts,
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &TaintLimits::default(),
@@ -808,7 +788,6 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
             caller: FuncId(0),
             resolution: CallResolution::Resolved(vec![FuncId(1)]),
             receiver_binds_self: false,
-            origin: orig(0, 5, 9),
         },
     );
     cg.insert_site(
@@ -817,7 +796,6 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(2)]),
             receiver_binds_self: false,
-            origin: orig(1, 5, 9),
         },
     );
     cg.insert_site(
@@ -826,7 +804,6 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
             caller: FuncId(2),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
             receiver_binds_self: false,
-            origin: orig(2, 5, 9),
         },
     );
     let model = ProgramModel {
@@ -843,13 +820,11 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
 
     let cfgs = BTreeMap::from([(FuncId(0), &f_a), (FuncId(1), &f_b), (FuncId(2), &f_c)]);
     let raw_specs = BTreeMap::new();
-    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), ""), (FileId(2), "")]);
 
     let ok = solve_taint_rule(
         &model,
         &cfgs,
         &raw_specs,
-        &texts,
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &TaintLimits::default(),
@@ -868,7 +843,6 @@ fn tarjan_scc_mutual_recursion_converges_and_reports_bound_exhaustion() {
         &model,
         &cfgs,
         &raw_specs,
-        &texts,
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &tight,
@@ -921,7 +895,6 @@ fn function_summary_is_span_decoupled_for_adr_0005_early_cutoff() {
         &m1,
         &BTreeMap::from([(FuncId(0), &f1)]),
         &BTreeMap::new(),
-        &BTreeMap::from([(FileId(0), "")]),
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &TaintLimits::default(),
@@ -930,7 +903,6 @@ fn function_summary_is_span_decoupled_for_adr_0005_early_cutoff() {
         &m2,
         &BTreeMap::from([(FuncId(0), &f2)]),
         &BTreeMap::new(),
-        &BTreeMap::from([(FileId(0), "")]),
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &TaintLimits::default(),
@@ -1049,7 +1021,6 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
                 caller: FuncId(1),
                 resolution: CallResolution::Resolved(vec![FuncId(0)]),
                 receiver_binds_self: false,
-                origin: orig(1, 10, 22),
             },
         );
         let model = ProgramModel {
@@ -1073,7 +1044,6 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
         ];
         let specs1 = vec![spec(0, TaintClauseKind::Sink, true, 30, 40)];
         let sm = octo_taint::FileSpanMap::from_file_cfgs(&octo_core::FileCfgs {
-            file: FileId(0),
             symbols: octo_core::FileSymbols::default(),
             cfgs: vec![f_callee.clone()],
             incomplete: vec![],
@@ -1086,7 +1056,6 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
     let mut cache = IncrementalRuleCache::default();
     let lib = LibraryModelCatalog::empty();
     let limits = TaintLimits::default();
-    let texts = BTreeMap::from([(FileId(0), ""), (FileId(1), "")]);
 
     let (out1, _) = solve_taint_flows_incremental(
         &IncrementalSolveInput {
@@ -1096,7 +1065,6 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
                 (FileId(0), s0_1.as_slice()),
                 (FileId(1), s1_1.as_slice()),
             ]),
-            file_texts: &texts,
             rule_id: RuleId(0),
             library_models: &lib,
             limits: &limits,
@@ -1118,7 +1086,6 @@ fn whitespace_shift_with_multiple_internal_sources_preserves_summary_and_early_c
                 (FileId(0), s0_2.as_slice()),
                 (FileId(1), s1_2.as_slice()),
             ]),
-            file_texts: &texts,
             rule_id: RuleId(0),
             library_models: &lib,
             limits: &limits,
@@ -1260,7 +1227,6 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
             caller: FuncId(3),
             resolution: CallResolution::PolymorphicMayTaint(vec![FuncId(0), FuncId(1), FuncId(2)]),
             receiver_binds_self: false,
-            origin: orig(1, 20, 28),
         },
     );
     let model = ProgramModel {
@@ -1295,7 +1261,6 @@ fn enforces_polymorphic_shape_depth_and_trace_hop_bounds() {
         &model,
         &cfgs,
         &BTreeMap::from([(FileId(1), specs_f1.as_slice())]),
-        &BTreeMap::from([(FileId(0), ""), (FileId(1), "")]),
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &limits,
@@ -1440,7 +1405,6 @@ fn pass_through_call_preserves_field_sensitivity() {
             caller: FuncId(1),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
             receiver_binds_self: false,
-            origin: orig(1, 35, 42),
         },
     );
     let model = ProgramModel {
@@ -1458,7 +1422,6 @@ fn pass_through_call_preserves_field_sensitivity() {
         &model,
         &cfgs,
         &BTreeMap::from([(FileId(1), specs_f1.as_slice())]),
-        &BTreeMap::from([(FileId(0), ""), (FileId(1), "")]),
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &TaintLimits::default(),
@@ -1526,7 +1489,6 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
             (BasicBlockId(1), BasicBlockId(3), EdgeKind::Normal),
             (BasicBlockId(2), BasicBlockId(3), EdgeKind::Normal),
         ],
-        temp_count: 4,
         live_out_words: 0,
         live_out: Vec::new(),
         indirect_call_targets: BTreeMap::new(),
@@ -1544,7 +1506,6 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
             caller: FuncId(0),
             resolution: CallResolution::Resolved(vec![FuncId(0)]),
             receiver_binds_self: false,
-            origin: orig(0, 5, 18),
         },
     );
     let model = ProgramModel {
@@ -1564,7 +1525,6 @@ fn recursive_field_read_is_widened_and_converges_without_degradation() {
         &model,
         &BTreeMap::from([(FuncId(0), &f_walk)]),
         &BTreeMap::new(),
-        &BTreeMap::from([(FileId(0), "")]),
         RuleId(0),
         &LibraryModelCatalog::empty(),
         &limits,
@@ -1656,7 +1616,6 @@ fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
                     caller: FuncId(caller),
                     resolution: CallResolution::Resolved(vec![FuncId(callee)]),
                     receiver_binds_self: false,
-                    origin: orig(0, 10 * at, 10 * at + 5),
                 },
             );
         }
@@ -1689,7 +1648,6 @@ fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
             ]),
             &BTreeMap::from([(FuncId(0), &sink), (FuncId(2), &source)]),
             &BTreeMap::new(),
-            &BTreeMap::from([(FileId(0), "")]),
             RuleId(0),
             &LibraryModelCatalog::empty(),
             &TaintLimits::default(),

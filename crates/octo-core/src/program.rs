@@ -43,8 +43,9 @@ pub enum CallResolution {
     /// into callee sinks and direct side effects while ignoring return values.
     FireAndForget(Vec<FuncId>),
     /// Targets found through an `#include` that was not found, by a guess of which scanned file it
-    /// means, or through a variable that may hold something else. Unless the guess is `certain`, the call may also go to code outside the project, and
-    /// then behaves like an unresolved one as well.
+    /// means, or through a variable that may hold something else. Unless the guess is `certain`,
+    /// the call may also go to code outside the project, and then behaves like an unresolved one
+    /// as well.
     Guessed { targets: Vec<FuncId>, certain: bool },
     /// Unresolved call carrying an ADR 0003 completeness code (no repo-wide name-only spraying).
     Unresolved(IncompleteCode),
@@ -75,7 +76,6 @@ pub struct CallSiteMeta {
     pub resolution: CallResolution,
     /// When `true`, the call site's `receiver` expression binds to formal parameter `0` (`self`).
     pub receiver_binds_self: bool,
-    pub origin: OriginSpan,
 }
 
 /// Project-wide callable metadata stored inside [`ProgramModel`].
@@ -86,7 +86,6 @@ pub struct FuncMeta {
     pub callable: CallableId,
     pub name: Option<String>,
     pub qualified_name: Option<String>,
-    pub class_name: Option<String>,
     pub param_count: usize,
     /// Formal parameter names in positional order (for keyword-argument binding).
     pub param_names: Vec<String>,

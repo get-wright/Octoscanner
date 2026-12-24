@@ -1,23 +1,23 @@
 //! Limits and trace steps shared by the taint solver and its callers.
 
-use octo_core::{ByteSpan, FileId, TraceStepKind};
+use octo_core::{ByteSpan, FileId, TraceStepKind, limits};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Resource limits controlling taint solving.
 #[derive(Copy, Clone, Debug)]
 pub struct TaintLimits<'a> {
-    /// Maximum times any basic block may be processed during CFG fixpoint (default `100`). The
+    /// Maximum times any basic block may be processed during CFG fixpoint. The
     /// fixpoint has this many for each of the two orders it may try, and as many again for better
     /// traces of the taint it has found.
     pub max_cfg_iters: u32,
-    /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs (default `16`).
+    /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs.
     pub max_scc_rounds: u32,
-    /// Maximum recursive field/container taint shape depth (default `8`).
+    /// Maximum recursive field/container taint shape depth.
     pub max_shape_depth: u32,
-    /// Maximum targets joined at a polymorphic call site (default `32`).
+    /// Maximum targets joined at a polymorphic call site.
     pub max_polymorphic_targets: u32,
-    /// Maximum trace steps retained per taint origin (default `32`).
+    /// Maximum trace steps retained per taint origin.
     pub max_trace_hops: u32,
     /// Instant after which the cross-file solve stops, keeping what it found (default none).
     pub deadline: Option<Instant>,
@@ -39,11 +39,11 @@ impl TaintLimits<'_> {
 impl Default for TaintLimits<'_> {
     fn default() -> Self {
         Self {
-            max_cfg_iters: 100,
-            max_scc_rounds: 16,
-            max_shape_depth: 8,
-            max_polymorphic_targets: 32,
-            max_trace_hops: 32,
+            max_cfg_iters: limits::MAX_CFG_ITERS,
+            max_scc_rounds: limits::MAX_SCC_ROUNDS,
+            max_shape_depth: limits::MAX_SHAPE_DEPTH,
+            max_polymorphic_targets: limits::MAX_POLYMORPHIC_TARGETS,
+            max_trace_hops: limits::MAX_TRACE_HOPS,
             deadline: None,
             cancel: None,
             find_lost_taint: false,

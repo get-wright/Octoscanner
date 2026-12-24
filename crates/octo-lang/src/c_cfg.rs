@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 /// Lowers every `function_definition` in a C `NormalizedAst` (plus file-scope globals)
 /// into immutable [`FileSymbols`] and per-callable [`FunctionCfg`]s.
 pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
-    let mut resolver = CSymbolResolver::new(file_id, ast);
+    let mut resolver = CSymbolResolver::new(ast);
     let mod_scope = resolver.push_scope(None, true, None);
     let root_children = ast.child_ids(ast.root).to_vec();
 
@@ -82,7 +82,6 @@ pub fn lower_file_to_cfgs(ast: &NormalizedAst, file_id: FileId) -> FileCfgs {
 
     crate::chain::record_cfg_facts(&mut cfgs, ast, &resolver.symbols);
     FileCfgs {
-        file: file_id,
         symbols: resolver.symbols,
         cfgs,
         incomplete,
@@ -123,7 +122,7 @@ fn lower_c_function<'a>(
             if ast.node(p).kind == AstNodeKind::Parameter
                 && let Some(ident) = extract_declarator_ident(ast, p, true)
             {
-                let sym = resolver.define_local(fn_scope, ident, true);
+                let sym = resolver.define_local(fn_scope, ident);
                 param_syms.push(sym);
             }
         }
@@ -313,7 +312,7 @@ fn collect_decl_symbols(
                 && let Some(ident) = extract_declarator_ident(ast, lhs, false)
             {
                 let var_name = ast.node_text(ident).to_string();
-                let sym = resolver.define_local(scope, ident, false);
+                let sym = resolver.define_local(scope, ident);
                 global_vars.insert(var_name);
                 if let Some(&rhs) = ak.get(1)
                     && let Some(target) = extract_fn_ptr_init_target(ast, rhs)
@@ -334,7 +333,7 @@ fn collect_decl_symbols(
             continue;
         } else if let Some(ident) = extract_declarator_ident(ast, item, false) {
             let var_name = ast.node_text(ident).to_string();
-            resolver.define_local(scope, ident, false);
+            resolver.define_local(scope, ident);
             global_vars.insert(var_name);
         }
     }
@@ -352,13 +351,10 @@ struct CSymbolResolver<'a> {
 }
 
 impl<'a> CSymbolResolver<'a> {
-    fn new(file_id: FileId, ast: &'a NormalizedAst) -> Self {
+    fn new(ast: &'a NormalizedAst) -> Self {
         Self {
             ast,
-            symbols: FileSymbols {
-                file: file_id,
-                ..FileSymbols::default()
-            },
+            symbols: FileSymbols::default(),
             frames: Vec::new(),
             module_scope: ScopeId(0),
         }
@@ -375,7 +371,6 @@ impl<'a> CSymbolResolver<'a> {
             self.module_scope = id;
         }
         self.symbols.scopes.push(ScopeInfo {
-            id,
             parent,
             is_module,
             callable,
@@ -386,7 +381,7 @@ impl<'a> CSymbolResolver<'a> {
         id
     }
 
-    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId, is_param: bool) -> SymbolId {
+    fn define_local(&mut self, scope: ScopeId, ident_node: AstNodeId) -> SymbolId {
         let name = self.ast.node_text(ident_node).to_string();
         let def_span = self.ast.node(ident_node).span;
         let frame = &mut self.frames[scope.0 as usize];
@@ -397,10 +392,8 @@ impl<'a> CSymbolResolver<'a> {
         let id = SymbolId(self.symbols.symbols.len() as u32);
         let is_module = self.symbols.scopes[scope.0 as usize].is_module;
         self.symbols.symbols.push(SymbolInfo {
-            id,
             name: name.clone(),
             scope,
-            is_param,
             is_global: is_module,
             def_span,
         });
@@ -438,7 +431,7 @@ impl<'a> CSymbolResolver<'a> {
             }
             cur = self.symbols.scopes[sc.0 as usize].parent;
         }
-        let sym = self.define_local(self.module_scope, ident_node, false);
+        let sym = self.define_local(self.module_scope, ident_node);
         (sym, VarBase::Global(sym))
     }
 }
@@ -661,7 +654,6 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             exit: self.exit_bb,
             blocks: self.blocks,
             edges: self.edges,
-            temp_count: self.next_temp_id,
             live_out_words,
             live_out,
             indirect_call_targets: self.indirect_call_targets,
@@ -868,7 +860,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     let Some(ident) = extract_declarator_ident(self.ast, ak[0], false) else {
                         continue;
                     };
-                    let sym = self.resolver.define_local(self.scope, ident, false);
+                    let sym = self.resolver.define_local(self.scope, ident);
                     let dst = Lval::local(sym, Some(ident), self.node_origin(ident));
                     let rhs_node = ak[1];
                     self.track_assignment_side_effects(&dst, rhs_node);
@@ -886,7 +878,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             {
                 // Prototype declaration — ignore.
             } else if let Some(ident) = extract_declarator_ident(self.ast, item, false) {
-                self.resolver.define_local(self.scope, ident, false);
+                self.resolver.define_local(self.scope, ident);
             }
         }
     }

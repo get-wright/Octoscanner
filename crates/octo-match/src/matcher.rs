@@ -17,7 +17,7 @@ pub struct MatchLimits {
 impl Default for MatchLimits {
     fn default() -> Self {
         Self {
-            max_states: 200_000,
+            max_states: octo_core::limits::MAX_MATCH_STATES,
         }
     }
 }

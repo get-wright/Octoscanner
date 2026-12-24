@@ -1,0 +1,285 @@
+Expressions, conditions, loops, references and exceptions inside one function.
+
+=== auto-variables
+int main() {
+    auto p = src();
+    sink(p); //~ report
+    const auto *q = p;
+    sink(q); //~ report
+    auto &&r = p;
+    sink(r); //~ report
+}
+
+=== reference-read
+int main() {
+    std::string s = src();
+    const std::string &r = s;
+    sink(r); //~ report
+    auto &q = s;
+    sink(q); //~ report
+}
+
+=== named-casts
+int main() {
+    char *p = src();
+    sink(const_cast<const char *>(p)); //~ report
+    void *v = p;
+    sink(static_cast<char *>(v)); //~ report
+    sink(reinterpret_cast<char *>(v)); //~ report
+}
+
+=== raw-string
+int main() {
+    std::string s = R"(a)" + std::string(src());
+    sink(s); //~ report
+}
+
+=== new-and-delete
+int main() {
+    std::string *p = new std::string(src());
+    sink(*p); //~ report
+    sink(p->c_str()); //~ report
+    delete p;
+    char *b = new char[64];
+    strcpy(b, src());
+    sink(b); //~ report
+    delete[] b;
+}
+
+=== copy-function-with-terminator
+static void cp(char *d, const char *s) {
+    while (*s) {
+        *d = *s;
+        d++;
+        s++;
+    }
+    *d = '\0';
+}
+int main() {
+    char b[64];
+    cp(b, src());
+    sink(b); //~ report
+}
+
+=== pointer-overwritten-through-pointer-is-clean
+int main() {
+    char *p = src();
+    char **q = &p;
+    *q = "x";
+    sink(p); //~ clean, gap not-planned: a second name for the same data
+}
+
+=== if-declares
+int main() {
+    if (char *p = src()) {
+        sink(p); //~ report
+    }
+}
+
+=== if-with-initializer
+int main() {
+    if (auto p = src(); p) {
+        sink(p); //~ report
+    }
+}
+
+=== if-declaration-calls
+int snk(const char *p) {
+    sink(p); //~ report
+    return 1;
+}
+int main() {
+    if (int rc = snk(src())) {
+        return rc - 1;
+    }
+}
+
+=== if-declares-clean-value
+int main() {
+    if (int rc = 1) {
+        char *p = src();
+        sink(p); //~ report
+    }
+}
+
+=== switch-with-initializer
+int main() {
+    switch (auto p = src(); p[0]) {
+    default:
+        sink(p); //~ report
+    }
+}
+
+=== switch-with-clean-initializer
+int main() {
+    char *p = src();
+    switch (int n = 1; n) {
+    case 1:
+        sink(p); //~ report
+    }
+}
+
+=== while-declares
+int n;
+char *nx(int) { return n++ ? 0 : src(); }
+int main() {
+    while (char *p = nx(1)) {
+        sink(p); //~ report
+    }
+}
+
+=== for-declares-pointer
+int main() {
+    for (const char *p = src(); *p; ++p) {
+        sink(p); //~ report
+        break;
+    }
+}
+
+=== range-for-copies
+#include <vector>
+int main() {
+    std::vector<std::string> v = {src()};
+    for (auto s : v) {
+        sink(s); //~ report
+    }
+}
+
+=== range-for-const-reference
+#include <vector>
+int main() {
+    std::vector<std::string> v = {src()};
+    for (const auto &s : v) {
+        sink(s); //~ report
+    }
+}
+
+=== range-for-over-call
+#include <vector>
+std::vector<std::string> g() {
+    return {src()};
+}
+int main() {
+    for (const auto &s : g()) {
+        sink(s); //~ report
+    }
+    for (const std::string &s : {std::string(src())}) {
+        sink(s); //~ report
+    }
+}
+
+=== range-for-over-characters
+int main() {
+    std::string v = src();
+    std::string o;
+    for (char c : v) {
+        o += c;
+    }
+    sink(o); //~ report
+}
+
+=== range-for-sets-variable
+#include <vector>
+int main() {
+    std::vector<int> v = {1};
+    std::string t;
+    for (int i : v) {
+        t = src();
+    }
+    sink(t); //~ report
+}
+
+=== range-for-over-clean-is-clean
+#include <vector>
+int main() {
+    std::string t = src();
+    std::vector<std::string> v = {"a"};
+    for (auto &s : v) {
+        sink(s);
+    }
+}
+
+=== for-by-index
+#include <vector>
+int main() {
+    std::vector<std::string> v = {src()};
+    for (size_t i = 0; i < v.size(); i++) {
+        sink(v[i]); //~ report
+        std::string s = v[i];
+        sink(s); //~ report
+    }
+}
+
+=== structured-binding-of-struct
+struct A { std::string v; int n; };
+A mk() {
+    return {src(), 1};
+}
+int main() {
+    auto [v, n] = mk();
+    sink(v); //~ report, gap no-issue: structured bindings
+    auto &[a, b] = *new A(mk());
+    sink(a); //~ report, gap no-issue: structured bindings
+}
+
+=== structured-binding-of-pair
+#include <utility>
+std::pair<std::string, int> mk() {
+    return {src(), 1};
+}
+int main() {
+    auto [v, n] = mk();
+    sink(v); //~ report, gap no-issue: structured bindings
+}
+
+=== structured-binding-in-range-for
+#include <map>
+int main() {
+    std::map<std::string, std::string> m;
+    m["a"] = src();
+    for (auto &[k, v] : m) {
+        sink(v); //~ report
+    }
+    for (const auto &kv : m) {
+        sink(kv.second); //~ report
+    }
+}
+
+=== try-body
+int main() {
+    try {
+        char *p = src();
+        sink(p); //~ report
+    } catch (...) { }
+}
+
+=== catch-body
+int main() {
+    try { throw 1; } catch (int) {
+        char *p = src();
+        sink(p); //~ report
+    }
+}
+
+=== function-try-block
+void f(char *p) try { sink(p); } catch (...) { } //~ report, gap no-issue: functions whose body is a `try` block
+int main() {
+    f(src());
+}
+
+=== exception-carries-value
+#include <stdexcept>
+int main() {
+    try { throw std::runtime_error(src()); } catch (const std::exception &e) {
+        sink(e.what()); //~ report, gap no-issue: values carried by an exception
+    }
+}
+
+=== exception-field
+struct E { std::string v; };
+void f() {
+    throw E{src()};
+}
+int main() {
+    try { f(); } catch (E &e) { sink(e.v); } //~ report, gap no-issue: values carried by an exception
+}

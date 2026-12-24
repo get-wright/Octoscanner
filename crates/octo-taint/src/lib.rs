@@ -14,7 +14,6 @@ mod trace;
 
 pub use bind::{
     BoundSink, BoundSource, BoundTaintSpecs, RvalKey, bind_taint_specs, bind_taint_specs_resolved,
-    bind_taint_specs_with_ast, bind_taint_specs_with_hints,
 };
 pub use interproc::{
     AccessPath, CallableSpanTable, FileSpanMap, FunctionSummary, IncrementalRuleCache,
