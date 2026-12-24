@@ -1,0 +1,153 @@
+Rules that look for dangerous calls without following taint, in the style of public rule sets.
+
+=== audit-unbounded-copies
+--- rule
+pattern-either:
+  - pattern: strcpy(...)
+  - pattern: std::strcpy(...)
+  - pattern: std::sprintf(...)
+  - pattern: std::strcat(...)
+--- a.cc
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+class Label {
+public:
+    explicit Label(const std::string &text) {
+        std::strcpy(text_, text.c_str()); //~ report
+    }
+
+    void number(int value) {
+        std::snprintf(text_, sizeof text_, "%d", value);
+        char suffix[4];
+        std::sprintf(suffix, "%d", value % 10); //~ report
+        std::strncat(text_, suffix, sizeof text_ - std::strlen(text_) - 1);
+    }
+
+    void copy(const Label &other) { strcpy(text_, other.text_); } //~ report
+
+private:
+    char text_[32] = "";
+};
+
+=== audit-array-deleted-as-one
+--- rule
+patterns:
+  - pattern: |
+      $P = new $TYPE[$SIZE];
+      ...
+      delete $P;
+--- a.cc
+void fill(char *to, int size) {
+    char *block = nullptr;
+    block = new char[size]; //~ report
+    to[0] = block[0];
+    delete block;
+}
+
+void fill_correctly(char *to, int size) {
+    char *block = nullptr;
+    block = new char[size]; //~ clean, gap no-issue: `delete` and `delete[]` are not told apart
+    to[0] = block[0];
+    delete[] block;
+}
+
+=== audit-exception-caught-by-value
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: |
+          try { ... } catch (...) { }
+      - pattern: throw new $TYPE(...);
+--- a.cc
+#include <stdexcept>
+#include <string>
+
+int number(const std::string &text) {
+    try { //~ report
+        return std::stoi(text);
+    } catch (...) {
+    }
+    if (text.empty())
+        throw new std::runtime_error("no text"); //~ report
+    try {
+        return std::stoi(text.substr(1));
+    } catch (const std::invalid_argument &error) {
+        throw std::runtime_error(error.what());
+    }
+}
+
+=== audit-weak-random-numbers
+--- rule
+pattern-either:
+  - pattern: std::rand()
+  - pattern: rand()
+  - pattern: std::srand(...)
+  - pattern: std::mt19937 $GENERATOR(time(...));
+--- a.cc
+#include <cstdlib>
+#include <ctime>
+#include <random>
+#include <string>
+
+std::string token(int length) {
+    std::string out;
+    std::srand(std::time(nullptr)); //~ report
+    for (int i = 0; i < length; ++i)
+        out += static_cast<char>('a' + std::rand() % 26); //~ report
+    return out;
+}
+
+int roll() {
+    std::random_device device;
+    std::mt19937 generator(device());
+    return std::uniform_int_distribution<int>(1, 6)(generator);
+}
+
+int roll_badly() {
+    std::mt19937 generator(time(nullptr)); //~ report
+    return generator() % 6 + 1;
+}
+
+=== audit-unsafe-cast-of-input
+--- rule
+pattern: reinterpret_cast<$TYPE>($BUFFER.data())
+--- a.cc
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+struct Packet {
+    std::uint32_t size;
+    std::uint32_t kind;
+};
+
+const Packet *view(const std::vector<char> &buffer) {
+    return reinterpret_cast<const Packet *>(buffer.data()); //~ report
+}
+
+Packet copy(const std::vector<char> &buffer) {
+    Packet packet{};
+    std::memcpy(&packet, buffer.data(), sizeof packet);
+    return packet;
+}
+
+=== audit-pointer-kept-after-its-text
+--- rule
+patterns:
+  - pattern: $P = $TEXT.c_str();
+  - pattern-not: $P = $TEXT.c_str() + $N;
+--- a.cc
+#include <string>
+
+struct Request {
+    const char *path = nullptr;
+    std::string kept;
+
+    void set(const std::string &base, const std::string &name) {
+        std::string full = base + name;
+        path = full.c_str(); //~ report
+        kept = full;
+    }
+};

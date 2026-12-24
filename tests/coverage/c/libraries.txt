@@ -1,0 +1,646 @@
+Libraries in C as projects write them: an object that is made, used and freed, containers, callbacks,
+values with a type tag, and modules with a state of their own.
+
+=== library-store-over-two-files
+--- a.c
+#include "store.h"
+
+int main(void) {
+    struct store *store = store_open("main");
+    if (store == NULL)
+        return 1;
+    store_put(store, "user", src());
+    sink(store_get(store, "user")); //~ report
+    sink(store_name(store));
+    store_close(store);
+    return 0;
+}
+--- store.h
+#ifndef STORE_H
+#define STORE_H
+
+struct store;
+
+struct store *store_open(const char *name);
+int store_put(struct store *store, const char *key, const char *value);
+const char *store_get(const struct store *store, const char *key);
+const char *store_name(const struct store *store);
+void store_close(struct store *store);
+
+#endif
+--- store.c
+#include "store.h"
+
+#define SLOTS 16
+
+struct entry {
+    char *key;
+    char *value;
+    struct entry *next;
+};
+
+struct store {
+    char *name;
+    struct entry *slots[SLOTS];
+};
+
+static unsigned hash(const char *key) {
+    unsigned value = 5381;
+    while (*key)
+        value = value * 33 + (unsigned char)*key++;
+    return value % SLOTS;
+}
+
+struct store *store_open(const char *name) {
+    struct store *store = calloc(1, sizeof *store);
+    if (store != NULL)
+        store->name = strdup(name);
+    return store;
+}
+
+int store_put(struct store *store, const char *key, const char *value) {
+    unsigned slot = hash(key);
+    struct entry *entry = malloc(sizeof *entry);
+    if (entry == NULL)
+        return -1;
+    entry->key = strdup(key);
+    entry->value = strdup(value);
+    entry->next = store->slots[slot];
+    store->slots[slot] = entry;
+    return 0;
+}
+
+const char *store_get(const struct store *store, const char *key) {
+    const struct entry *entry;
+    for (entry = store->slots[hash(key)]; entry != NULL; entry = entry->next) {
+        if (strcmp(entry->key, key) == 0)
+            return entry->value;
+    }
+    return NULL;
+}
+
+const char *store_name(const struct store *store) {
+    return store->name;
+}
+
+void store_close(struct store *store) {
+    for (int slot = 0; slot < SLOTS; slot++) {
+        struct entry *entry = store->slots[slot];
+        while (entry != NULL) {
+            struct entry *next = entry->next;
+            free(entry->key);
+            free(entry->value);
+            free(entry);
+            entry = next;
+        }
+    }
+    free(store->name);
+    free(store);
+}
+
+=== library-queue-of-jobs
+struct job {
+    char *command;
+    int priority;
+    struct job *next;
+};
+
+struct queue {
+    struct job *first, *last;
+};
+
+static void queue_push(struct queue *queue, const char *command, int priority) {
+    struct job *job = malloc(sizeof *job);
+    job->command = strdup(command);
+    job->priority = priority;
+    job->next = NULL;
+    if (queue->last != NULL)
+        queue->last->next = job;
+    else
+        queue->first = job;
+    queue->last = job;
+}
+
+static struct job *queue_pop(struct queue *queue) {
+    struct job *job = queue->first;
+    if (job != NULL) {
+        queue->first = job->next;
+        if (queue->first == NULL)
+            queue->last = NULL;
+    }
+    return job;
+}
+
+int main(void) {
+    struct queue urgent = {NULL, NULL}, normal = {NULL, NULL};
+    queue_push(&urgent, src(), 9);
+    queue_push(&normal, "sync", 1);
+    struct job *job;
+    while ((job = queue_pop(&urgent)) != NULL) {
+        sink(job->command); //~ report
+        sink(job->priority);
+        free(job);
+    }
+    while ((job = queue_pop(&normal)) != NULL) {
+        sink(job->command);
+        free(job);
+    }
+    return 0;
+}
+
+=== library-callback-with-user-data
+typedef void (*line_handler)(void *data, const char *line);
+
+struct collected {
+    char text[64];
+    int count;
+};
+
+static void collect(void *data, const char *line) {
+    struct collected *collected = data;
+    snprintf(collected->text, sizeof collected->text, "%s", line);
+    collected->count++;
+}
+
+static void count_only(void *data, const char *line) {
+    struct collected *collected = data;
+    if (line[0] != '\0')
+        collected->count++;
+}
+
+static void each_line(const char *text, line_handler handler, void *data) {
+    char line[64];
+    snprintf(line, sizeof line, "%s", text);
+    handler(data, line);
+}
+
+int main(void) {
+    struct collected lines = {"", 0}, counted = {"", 0};
+    each_line(src(), collect, &lines);
+    each_line(src(), count_only, &counted);
+    sink(lines.text); //~ report, gap not-planned: functions kept in tables, fields or parameters
+    sink(counted.text);
+    return 0;
+}
+
+=== library-value-with-type-tag
+enum kind { KIND_NUMBER, KIND_TEXT, KIND_LIST };
+
+struct value {
+    enum kind kind;
+    union {
+        double number;
+        char *text;
+        struct {
+            struct value **items;
+            int count;
+        } list;
+    } as;
+};
+
+static struct value *new_value(enum kind kind) {
+    struct value *value = calloc(1, sizeof *value);
+    value->kind = kind;
+    return value;
+}
+
+static struct value *new_text(const char *text) {
+    struct value *value = new_value(KIND_TEXT);
+    value->as.text = strdup(text);
+    return value;
+}
+
+static void list_add(struct value *list, struct value *item) {
+    list->as.list.items = realloc(list->as.list.items, (list->as.list.count + 1) * sizeof item);
+    list->as.list.items[list->as.list.count++] = item;
+}
+
+static void print_value(const struct value *value) {
+    switch (value->kind) {
+    case KIND_NUMBER:
+        printf("%g", value->as.number);
+        break;
+    case KIND_TEXT:
+        sink(value->as.text); //~ report
+        break;
+    case KIND_LIST:
+        for (int i = 0; i < value->as.list.count; i++)
+            print_value(value->as.list.items[i]);
+        break;
+    }
+}
+
+int main(void) {
+    struct value *list = new_value(KIND_LIST);
+    list_add(list, new_value(KIND_NUMBER));
+    list_add(list, new_text(src()));
+    print_value(list);
+    return 0;
+}
+
+=== library-last-error-of-module
+--- a.c
+#include "device.h"
+
+int main(void) {
+    struct device device;
+    if (device_open(&device, src()) < 0) {
+        sink(device_error()); //~ report, gap #48
+    }
+    if (device_open(&device, "") < 0) {
+        sink(device_error());
+    }
+    return 0;
+}
+--- device.h
+#pragma once
+
+struct device {
+    int handle;
+};
+
+int device_open(struct device *device, const char *path);
+const char *device_error(void);
+--- device.c
+#include "device.h"
+
+static char last_error[128];
+
+static int fail(const char *what, const char *path) {
+    snprintf(last_error, sizeof last_error, "%s: %s", what, path);
+    return -1;
+}
+
+int device_open(struct device *device, const char *path) {
+    if (path[0] == '\0')
+        return fail("no name", "");
+    if (path[0] != '/')
+        return fail("not a full path", path);
+    device->handle = 3;
+    return 0;
+}
+
+const char *device_error(void) {
+    return last_error;
+}
+
+=== library-reference-counted-text
+struct text {
+    int users;
+    size_t length;
+    char data[];
+};
+
+static struct text *text_new(const char *from) {
+    size_t length = strlen(from);
+    struct text *text = malloc(sizeof *text + length + 1);
+    text->users = 1;
+    text->length = length;
+    memcpy(text->data, from, length + 1);
+    return text;
+}
+
+static struct text *text_keep(struct text *text) {
+    text->users++;
+    return text;
+}
+
+static void text_drop(struct text *text) {
+    if (--text->users == 0)
+        free(text);
+}
+
+struct person {
+    struct text *name;
+    struct text *city;
+};
+
+int main(void) {
+    struct text *name = text_new(src());
+    struct text *city = text_new("Hue");
+    struct person person = {.name = text_keep(name), .city = text_keep(city)};
+    text_drop(name);
+    text_drop(city);
+    sink(person.name->data); //~ report
+    sink(person.city->data); //~ clean, gap no-issue: one tainted value taints the whole initializer
+    text_drop(person.name);
+    text_drop(person.city);
+    return 0;
+}
+
+=== library-iterator-over-pairs
+struct pairs {
+    const char *names[4];
+    const char *values[4];
+    int count;
+};
+
+struct pairs_iterator {
+    const struct pairs *pairs;
+    int position;
+};
+
+static void pairs_add(struct pairs *pairs, const char *name, const char *value) {
+    pairs->names[pairs->count] = name;
+    pairs->values[pairs->count] = value;
+    pairs->count++;
+}
+
+static struct pairs_iterator pairs_begin(const struct pairs *pairs) {
+    struct pairs_iterator iterator = {pairs, 0};
+    return iterator;
+}
+
+static int pairs_next(struct pairs_iterator *iterator, const char **name, const char **value) {
+    if (iterator->position >= iterator->pairs->count)
+        return 0;
+    *name = iterator->pairs->names[iterator->position];
+    *value = iterator->pairs->values[iterator->position];
+    iterator->position++;
+    return 1;
+}
+
+int main(void) {
+    struct pairs headers = {.count = 0};
+    pairs_add(&headers, "Host", src());
+    struct pairs_iterator iterator = pairs_begin(&headers);
+    const char *name, *value;
+    while (pairs_next(&iterator, &name, &value)) {
+        sink(value); //~ report, gap not-planned: a second name for the same data
+        sink(name);
+    }
+    return 0;
+}
+
+=== library-arena-for-small-objects
+struct arena {
+    char *memory;
+    size_t used, size;
+};
+
+static void arena_init(struct arena *arena, size_t size) {
+    arena->memory = malloc(size);
+    arena->used = 0;
+    arena->size = size;
+}
+
+static void *arena_take(struct arena *arena, size_t size) {
+    size = (size + 7) & ~(size_t)7;
+    if (arena->used + size > arena->size)
+        return NULL;
+    void *start = arena->memory + arena->used;
+    arena->used += size;
+    return start;
+}
+
+static char *arena_text(struct arena *arena, const char *text) {
+    char *copy = arena_take(arena, strlen(text) + 1);
+    if (copy != NULL)
+        strcpy(copy, text);
+    return copy;
+}
+
+int main(void) {
+    struct arena arena;
+    arena_init(&arena, 256);
+    char *name = arena_text(&arena, src());
+    char *city = arena_text(&arena, "Da Nang");
+    sink(name); //~ report
+    sink(city); //~ clean, gap no-issue: two parts of one buffer are not told apart
+    free(arena.memory);
+    return 0;
+}
+
+=== library-tree-of-names
+struct node {
+    char name[32];
+    char note[32];
+    struct node *left, *right;
+};
+
+static struct node *insert(struct node *node, const char *name, const char *note) {
+    if (node == NULL) {
+        node = calloc(1, sizeof *node);
+        strncpy(node->name, name, sizeof node->name - 1);
+        strncpy(node->note, note, sizeof node->note - 1);
+        return node;
+    }
+    int order = strcmp(name, node->name);
+    if (order < 0)
+        node->left = insert(node->left, name, note);
+    else if (order > 0)
+        node->right = insert(node->right, name, note);
+    return node;
+}
+
+static void walk(const struct node *node) {
+    if (node == NULL)
+        return;
+    walk(node->left);
+    sink(node->note); //~ report
+    sink(node->name); //~ clean, gap no-issue: a tree that is built by recursion
+    walk(node->right);
+}
+
+int main(void) {
+    struct node *root = NULL;
+    root = insert(root, "m", "middle");
+    root = insert(root, "c", src());
+    root = insert(root, "x", "last");
+    walk(root);
+    return 0;
+}
+
+=== library-options-with-defaults
+struct options {
+    const char *host;
+    const char *path;
+    int port;
+    unsigned verbose : 1;
+};
+
+#define DEFAULT_OPTIONS { .host = "localhost", .path = "/", .port = 80 }
+
+static struct options with_path(struct options options, const char *path) {
+    options.path = path;
+    return options;
+}
+
+static void request(const struct options *options) {
+    char line[128];
+    snprintf(line, sizeof line, "GET %s HTTP/1.1", options->path);
+    sink(line); //~ report
+    snprintf(line, sizeof line, "Host: %s:%d", options->host, options->port);
+    sink(line);
+}
+
+int main(void) {
+    struct options options = DEFAULT_OPTIONS;
+    struct options changed = with_path(options, src());
+    request(&options);
+    request(&changed);
+    return 0;
+}
+
+=== library-two-implementations
+struct writer;
+
+struct writer_methods {
+    void (*write)(struct writer *writer, const char *text);
+    void (*close)(struct writer *writer);
+};
+
+struct writer {
+    const struct writer_methods *methods;
+    int lines;
+};
+
+static void console_write(struct writer *writer, const char *text) {
+    sink(text); //~ report, gap not-planned: functions kept in tables, fields or parameters
+    writer->lines++;
+}
+
+static void null_write(struct writer *writer, const char *text) {
+    writer->lines += text != NULL;
+    sink(writer->lines);
+}
+
+static void nothing(struct writer *writer) {
+    writer->lines = 0;
+}
+
+static const struct writer_methods console_methods = {console_write, nothing};
+static const struct writer_methods null_methods = {.write = null_write, .close = nothing};
+
+static void write_line(struct writer *writer, const char *text) {
+    writer->methods->write(writer, text);
+}
+
+int main(void) {
+    struct writer console = {&console_methods, 0}, null = {&null_methods, 0};
+    write_line(&console, src());
+    write_line(&null, src());
+    console.methods->close(&console);
+    return 0;
+}
+
+=== library-parser-with-states
+enum state { IN_NAME, IN_VALUE, DONE };
+
+struct parser {
+    enum state state;
+    char name[32], value[32];
+    size_t used;
+};
+
+static void parser_put(struct parser *parser, char c) {
+    switch (parser->state) {
+    case IN_NAME:
+        if (c == ':') {
+            parser->name[parser->used] = '\0';
+            parser->used = 0;
+            parser->state = IN_VALUE;
+        } else if (parser->used < sizeof parser->name - 1) {
+            parser->name[parser->used++] = c;
+        }
+        break;
+    case IN_VALUE:
+        if (c == '\n') {
+            parser->value[parser->used] = '\0';
+            parser->state = DONE;
+        } else if (parser->used < sizeof parser->value - 1) {
+            parser->value[parser->used++] = c;
+        }
+        break;
+    case DONE:
+        break;
+    }
+}
+
+static void parser_run(struct parser *parser, const char *text) {
+    while (*text != '\0' && parser->state != DONE)
+        parser_put(parser, *text++);
+}
+
+int main(void) {
+    struct parser parser = {IN_NAME, "", "", 0};
+    parser_run(&parser, "Host:");
+    parser_run(&parser, src());
+    parser_run(&parser, "\n");
+    sink(parser.value); //~ report
+    sink((int)parser.used);
+    return 0;
+}
+
+=== library-goto-cleanup
+struct reader {
+    char *line;
+    char *path;
+};
+
+static int reader_open(struct reader *reader, const char *path) {
+    int status = -1;
+    reader->line = NULL;
+    reader->path = strdup(path);
+    if (reader->path == NULL)
+        goto out;
+    reader->line = malloc(64);
+    if (reader->line == NULL)
+        goto free_path;
+    snprintf(reader->line, 64, "line of %s", reader->path);
+    status = 0;
+    goto out;
+
+free_path:
+    free(reader->path);
+    reader->path = NULL;
+out:
+    return status;
+}
+
+int main(void) {
+    struct reader reader, fixed;
+    if (reader_open(&reader, src()) == 0) {
+        sink(reader.line); //~ report
+    }
+    if (reader_open(&fixed, "/etc/hosts") == 0) {
+        sink(fixed.line);
+    }
+    return 0;
+}
+
+=== library-table-of-commands
+struct command {
+    const char *name;
+    int (*run)(const char *argument);
+};
+
+static int show(const char *argument) {
+    sink(argument); //~ report, gap not-planned: functions kept in tables, fields or parameters
+    return 0;
+}
+
+static int measure(const char *argument) {
+    sink((int)strlen(argument));
+    return 0;
+}
+
+static const struct command commands[] = {
+    {"show", show},
+    {"measure", measure},
+    {NULL, NULL},
+};
+
+static int dispatch(const char *name, const char *argument) {
+    for (const struct command *command = commands; command->name != NULL; command++) {
+        if (strcmp(command->name, name) == 0)
+            return command->run(argument);
+    }
+    return -1;
+}
+
+int main(void) {
+    dispatch("show", src());
+    dispatch("measure", src());
+    return 0;
+}

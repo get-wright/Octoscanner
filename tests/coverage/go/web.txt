@@ -1,0 +1,742 @@
+Web services as projects write them, with rules for injection that use the real names of the packages.
+
+=== web-search-handler-builds-sql
+--- rule
+mode: taint
+pattern-sources:
+  - pattern-either:
+      - pattern: $R.URL.Query().Get(...)
+      - pattern: $R.FormValue(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: $DB.Query($SQL, ...)
+          - pattern: $DB.QueryContext($CTX, $SQL, ...)
+          - pattern: $DB.Exec($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.go
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+)
+
+type server struct {
+	db    *sql.DB
+	limit int
+}
+
+func (s *server) searchProducts(w http.ResponseWriter, r *http.Request) {
+	term := strings.TrimSpace(r.URL.Query().Get("q"))
+	if term == "" {
+		http.Error(w, "no search term", http.StatusBadRequest)
+		return
+	}
+	query := fmt.Sprintf("SELECT name FROM product WHERE name LIKE '%%%s%%' LIMIT %d", term, s.limit)
+	rows, err := s.db.QueryContext(r.Context(), query) //~ report
+	if err != nil {
+		log.Printf("search: %v", err)
+		http.Error(w, "search failed", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+	writeNames(w, rows)
+}
+
+func (s *server) searchCustomers(w http.ResponseWriter, r *http.Request) {
+	term := strings.TrimSpace(r.URL.Query().Get("q"))
+	if term == "" {
+		http.Error(w, "no search term", http.StatusBadRequest)
+		return
+	}
+	rows, err := s.db.QueryContext(r.Context(), "SELECT name FROM customer WHERE name LIKE ? LIMIT ?", "%"+term+"%", s.limit)
+	if err != nil {
+		http.Error(w, "search failed", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+	writeNames(w, rows)
+}
+
+func writeNames(w http.ResponseWriter, rows *sql.Rows) {
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			continue
+		}
+		names = append(names, name)
+	}
+	json.NewEncoder(w).Encode(names)
+}
+
+func main() {
+	db, err := sql.Open("sqlite", "shop.db")
+	if err != nil {
+		log.Fatal(err)
+	}
+	s := &server{db: db, limit: 20}
+	http.HandleFunc("/products", s.searchProducts)
+	http.HandleFunc("/customers", s.searchCustomers)
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+
+=== web-sort-column-from-map
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.FormValue(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $DB.Query($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.go
+package orders
+
+import (
+	"database/sql"
+	"net/http"
+)
+
+var columns = map[string]string{
+	"date":  "created_at",
+	"total": "total_cents",
+}
+
+type Handler struct {
+	DB *sql.DB
+}
+
+func (h Handler) List(w http.ResponseWriter, r *http.Request) {
+	column, ok := columns[r.FormValue("sort")]
+	if !ok {
+		column = "id"
+	}
+	rows, err := h.DB.Query("SELECT id FROM orders ORDER BY " + column)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	rows.Close()
+}
+
+func (h Handler) Export(w http.ResponseWriter, r *http.Request) {
+	column := r.FormValue("sort")
+	if column == "" {
+		column = columns["date"]
+	}
+	rows, err := h.DB.Query("SELECT id FROM orders ORDER BY " + column) //~ report
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	rows.Close()
+}
+
+=== web-number-is-parsed-first
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.PathValue(...)
+pattern-sanitizers:
+  - pattern: strconv.Atoi(...)
+  - pattern: strconv.ParseInt(...)
+pattern-sinks:
+  - patterns:
+      - pattern: $DB.QueryRow($SQL, ...)
+      - focus-metavariable: $SQL
+--- a.go
+package invoices
+
+import (
+	"database/sql"
+	"fmt"
+	"net/http"
+	"strconv"
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func (s *Store) title(id int) (string, error) {
+	var title string
+	err := s.db.QueryRow(fmt.Sprintf("SELECT title FROM invoice WHERE id = %d", id)).Scan(&title)
+	return title, err
+}
+
+func (s *Store) note(id string) (string, error) {
+	var note string
+	err := s.db.QueryRow(fmt.Sprintf("SELECT note FROM invoice WHERE id = %s", id)).Scan(&note) //~ report
+	return note, err
+}
+
+func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	title, err := s.title(id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	note, err := s.note(r.PathValue("id"))
+	if err != nil {
+		note = "no note"
+	}
+	fmt.Fprintf(w, "%s: %s", title, note)
+}
+
+=== web-download-from-folder
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.URL.Path
+pattern-sanitizers:
+  - pattern: filepath.Base(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: os.Open($PATH)
+          - pattern: os.ReadFile($PATH)
+          - pattern: http.ServeFile($W, $R, $PATH)
+      - focus-metavariable: $PATH
+--- a.go
+package files
+
+import (
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const root = "/srv/reports"
+
+func Report(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/reports/")
+	path := root + "/" + name
+	if info, err := os.Stat(path); err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, path) //~ report
+}
+
+func Summary(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.URL.Path)
+	path := filepath.Join(root, name+".txt")
+	text, err := os.ReadFile(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Write(text)
+}
+
+func Logo(w http.ResponseWriter, r *http.Request) {
+	file, err := os.Open(filepath.Join(root, "logo.svg"))
+	if err != nil {
+		http.Error(w, r.URL.Path, http.StatusNotFound)
+		return
+	}
+	defer file.Close()
+	file.WriteTo(w)
+}
+
+=== web-server-side-request
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: |
+          func $HANDLER($W http.ResponseWriter, $R *http.Request) {
+              ...
+          }
+      - pattern: $R.Header.Get(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: http.Get($URL)
+          - pattern: http.NewRequest($METHOD, $URL, ...)
+          - pattern: http.NewRequestWithContext($CTX, $METHOD, $URL, ...)
+      - focus-metavariable: $URL
+--- a.go
+package proxy
+
+import (
+	"io"
+	"net/http"
+	"time"
+)
+
+const statusPage = "https://status.example.com/"
+
+var client = &http.Client{Timeout: 5 * time.Second}
+
+func Forward(w http.ResponseWriter, r *http.Request) {
+	target := r.Header.Get("X-Target")
+	if target == "" {
+		target = statusPage
+	}
+	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil) //~ report
+	if err != nil {
+		http.Error(w, "bad target", http.StatusBadRequest)
+		return
+	}
+	copyAnswer(w, request)
+}
+
+func Status(w http.ResponseWriter, r *http.Request) {
+	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, statusPage, nil)
+	if err != nil {
+		http.Error(w, "bad target", http.StatusBadRequest)
+		return
+	}
+	request.Header.Set("X-Request-Id", r.Header.Get("X-Request-Id"))
+	copyAnswer(w, request)
+}
+
+func copyAnswer(w http.ResponseWriter, request *http.Request) {
+	answer, err := client.Do(request)
+	if err != nil {
+		http.Error(w, "no answer", http.StatusBadGateway)
+		return
+	}
+	defer answer.Body.Close()
+	w.WriteHeader(answer.StatusCode)
+	io.Copy(w, answer.Body)
+}
+
+=== web-body-decoded-into-struct
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.Body
+pattern-sinks:
+  - patterns:
+      - pattern: exec.Command("sh", "-c", $SCRIPT, ...)
+      - focus-metavariable: $SCRIPT
+--- a.go
+package jobs
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"os/exec"
+)
+
+type job struct {
+	Command string `json:"command"`
+	Folder  string `json:"folder"`
+}
+
+func Run(w http.ResponseWriter, r *http.Request) {
+	var j job
+	if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	out, err := exec.Command("sh", "-c", j.Command).CombinedOutput() //~ report, gap #18
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	w.Write(out)
+}
+
+func RunText(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err != nil {
+		http.Error(w, "too long", http.StatusRequestEntityTooLarge)
+		return
+	}
+	out, _ := exec.Command("sh", "-c", string(body)).Output() //~ report
+	w.Write(out)
+}
+
+func Sync(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	out, _ := exec.Command("sh", "-c", "sync && df -h").Output()
+	w.Write(out)
+}
+
+=== web-middleware-puts-user-in-context
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.Header.Get("X-User")
+pattern-sinks:
+  - patterns:
+      - pattern: $DB.ExecContext($CTX, $SQL, ...)
+      - focus-metavariable: $SQL
+--- a.go
+package account
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+)
+
+type contextKey string
+
+const userKey contextKey = "user"
+
+type Service struct {
+	db *sql.DB
+}
+
+func WithUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := r.Header.Get("X-User")
+		if user == "" {
+			http.Error(w, "who are you?", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(r.Context(), userKey, user)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func userFrom(ctx context.Context) string {
+	user, _ := ctx.Value(userKey).(string)
+	return user
+}
+
+func (s *Service) Close(w http.ResponseWriter, r *http.Request) {
+	user := userFrom(r.Context())
+	_, err := s.db.ExecContext(r.Context(), "DELETE FROM account WHERE name = '"+user+"'") //~ report, gap #18
+	if err != nil {
+		http.Error(w, "not closed", http.StatusInternalServerError)
+	}
+}
+
+func (s *Service) Lock(w http.ResponseWriter, r *http.Request) {
+	_, err := s.db.ExecContext(r.Context(), "UPDATE account SET locked = 1 WHERE name = ?", userFrom(r.Context()))
+	if err != nil {
+		http.Error(w, "not locked", http.StatusInternalServerError)
+	}
+}
+
+func Routes(s *Service) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("POST /close", WithUser(http.HandlerFunc(s.Close)))
+	mux.Handle("POST /lock", WithUser(http.HandlerFunc(s.Lock)))
+	return mux
+}
+
+=== web-page-with-trusted-html
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.URL.Query()
+pattern-sanitizers:
+  - pattern: html.EscapeString(...)
+  - pattern: template.HTMLEscapeString(...)
+pattern-sinks:
+  - pattern: template.HTML(...)
+  - patterns:
+      - pattern: fmt.Fprintf($W, $FORMAT, ..., $VALUE, ...)
+      - pattern-inside: |
+          func $HANDLER($W http.ResponseWriter, ...) {
+              ...
+          }
+      - focus-metavariable: $VALUE
+--- a.go
+package pages
+
+import (
+	"fmt"
+	"html"
+	"html/template"
+	"net/http"
+	"os"
+)
+
+var page = template.Must(template.New("page").Parse("<h1>{{.Title}}</h1>{{.Body}}"))
+
+type view struct {
+	Title string
+	Body  template.HTML
+}
+
+func Show(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	body := template.HTML("<p>" + query.Get("text") + "</p>") //~ report
+	page.Execute(w, view{Title: query.Get("title"), Body: body})
+}
+
+func ShowEscaped(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	body := template.HTML("<p>" + html.EscapeString(query.Get("text")) + "</p>")
+	page.Execute(w, view{Title: query.Get("title"), Body: body})
+}
+
+func Echo(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	fmt.Fprintf(os.Stderr, "echo for %s\n", name)
+	fmt.Fprintf(w, "<p>%s</p>", name) //~ report
+	fmt.Fprintf(w, "<p>%s</p>", template.HTMLEscapeString(name))
+}
+
+=== web-framework-with-own-context
+--- rule
+mode: taint
+pattern-sources:
+  - pattern-either:
+      - pattern: $C.Param(...)
+      - pattern: $C.Query(...)
+      - pattern: $C.ShouldBindJSON(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern: $DB.Raw($SQL, ...)
+          - pattern: $DB.Where($SQL, ...)
+      - focus-metavariable: $SQL
+--- go.mod
+module example.com/films
+
+go 1.22
+
+require (
+	github.com/gin-gonic/gin v1.10.0
+	gorm.io/gorm v1.25.0
+)
+--- a.go
+package main
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+type Film struct {
+	ID    uint
+	Title string
+}
+
+type FilmAPI struct {
+	db *gorm.DB
+}
+
+func (a *FilmAPI) byTitle(c *gin.Context) {
+	var films []Film
+	title := c.Query("title")
+	if err := a.db.Where("title = '" + title + "'").Find(&films).Error; err != nil { //~ report
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, films)
+}
+
+func (a *FilmAPI) byYear(c *gin.Context) {
+	var films []Film
+	year := c.Param("year")
+	if err := a.db.Where("year = ?", year).Find(&films).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, films)
+}
+
+func main() {
+	api := &FilmAPI{db: open()}
+	router := gin.Default()
+	router.GET("/films", api.byTitle)
+	router.GET("/films/:year", api.byYear)
+	router.Run()
+}
+--- open.go
+package main
+
+import "gorm.io/gorm"
+
+func open() *gorm.DB {
+	db, err := gorm.Open(nil, &gorm.Config{})
+	if err != nil {
+		panic(err)
+	}
+	return db
+}
+
+=== web-form-checked-in-other-file
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.PostFormValue(...)
+pattern-sinks:
+  - patterns:
+      - pattern: smtp.SendMail($ADDR, $AUTH, $FROM, $TO, $MESSAGE)
+      - focus-metavariable: $MESSAGE
+--- go.mod
+module example.com/contact
+
+go 1.22
+--- a.go
+package main
+
+import (
+	"net/http"
+
+	"example.com/contact/form"
+	"example.com/contact/mail"
+)
+
+func send(w http.ResponseWriter, r *http.Request) {
+	message, err := form.Read(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	if err := mail.Send(message); err != nil {
+		http.Error(w, "not sent", http.StatusBadGateway)
+		return
+	}
+	mail.SendReceipt(message)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	http.HandleFunc("POST /contact", send)
+	http.ListenAndServe("localhost:8080", nil)
+}
+--- form/form.go
+package form
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+)
+
+type Message struct {
+	From    string
+	Subject string
+	Text    string
+}
+
+var ErrNoText = errors.New("the text is missing")
+
+func Read(r *http.Request) (*Message, error) {
+	m := &Message{
+		From:    r.PostFormValue("from"),
+		Subject: r.PostFormValue("subject"),
+		Text:    r.PostFormValue("text"),
+	}
+	if strings.TrimSpace(m.Text) == "" {
+		return nil, ErrNoText
+	}
+	return m, nil
+}
+--- mail/mail.go
+package mail
+
+import (
+	"net/smtp"
+
+	"example.com/contact/form"
+)
+
+const (
+	server = "localhost:25"
+	office = "office@example.com"
+)
+
+func Send(m *form.Message) error {
+	text := "Subject: " + m.Subject + "\r\n\r\n" + m.Text
+	return smtp.SendMail(server, nil, office, []string{office}, []byte(text)) //~ report
+}
+
+func SendReceipt(m *form.Message) error {
+	text := "Subject: Thank you\r\n\r\nWe read every message."
+	return smtp.SendMail(server, nil, office, []string{m.From}, []byte(text))
+}
+
+=== web-cookie-becomes-command
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.Cookie(...)
+pattern-sinks:
+  - pattern: exec.Command(...)
+  - pattern: exec.CommandContext(...)
+--- a.go
+package theme
+
+import (
+	"net/http"
+	"os/exec"
+)
+
+func themeName(r *http.Request) string {
+	cookie, err := r.Cookie("theme")
+	if err != nil {
+		return "light"
+	}
+	return cookie.Value
+}
+
+func Build(w http.ResponseWriter, r *http.Request) {
+	name := themeName(r)
+	command := exec.CommandContext(r.Context(), "make-theme", "--name="+name) //~ report
+	command.Dir = "/srv/themes"
+	if err := command.Run(); err != nil {
+		http.Error(w, "not built", http.StatusInternalServerError)
+	}
+}
+
+func Clean(w http.ResponseWriter, r *http.Request) {
+	if themeName(r) == "none" {
+		return
+	}
+	if err := exec.Command("make-theme", "--clean").Run(); err != nil {
+		http.Error(w, "not cleaned", http.StatusInternalServerError)
+	}
+}
+
+=== web-redirect-to-known-pages
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: $R.FormValue(...)
+pattern-sinks:
+  - patterns:
+      - pattern: http.Redirect($W, $R, $URL, $CODE)
+      - focus-metavariable: $URL
+--- a.go
+package login
+
+import "net/http"
+
+var startPages = []string{"/", "/account", "/orders"}
+
+func knownPage(wanted string) string {
+	for _, page := range startPages {
+		if page == wanted {
+			return page
+		}
+	}
+	return "/"
+}
+
+func Login(w http.ResponseWriter, r *http.Request) {
+	next := r.FormValue("next")
+	switch {
+	case next == "":
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	case r.FormValue("safe") != "":
+		http.Redirect(w, r, knownPage(next), http.StatusSeeOther)
+	default:
+		http.Redirect(w, r, next, http.StatusSeeOther) //~ report
+	}
+}

@@ -2676,6 +2676,115 @@ fn a_file_included_through_a_macro_is_noticed_when_it_appears() {
     );
 }
 
+/// Matches in code that is not analyzed, across edits of the code and of the rules.
+#[test]
+fn unanalyzed_matches_match_cold_scan_across_edits() {
+    // A fragment that only `use.c` gives a function, and a match that no file takes up.
+    let whole = "static char *g = src();\nstatic void h(void) { sink(src()); }\n";
+    let c_use = "#include \"whole.h\"\nvoid f(void) {\n#include \"part.h\"\n}\n";
+    let c_files = [("whole.h", whole), ("part.h", "sink(src());\n")];
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    // Language, edited file, other files, its two contents, and how many matches are lost with each.
+    type Case<'a> = (&'a str, &'a str, Files<'a>, &'a str, &'a str, [usize; 2]);
+    let cases: [Case<'_>; 4] = [
+        (
+            "python",
+            "a.py",
+            &[("b.py", "class B:\n    y = sink(1)\n")],
+            "def f():\n    sink(src())\n",
+            "class A:\n    x = sink(src())\ndef f():\n    sink(src())\n",
+            [1, 3],
+        ),
+        (
+            "go",
+            "a.go",
+            &[("go.mod", "module m\n\ngo 1.22\n")],
+            "package m\n\nfunc f() {\n\tsink(src())\n}\n",
+            "package m\n\nfunc f() {\n\tsrc().x = 1\n\tsink(src())\n}\n",
+            [0, 1],
+        ),
+        (
+            "c",
+            "use.c",
+            &c_files,
+            c_use,
+            "#include \"whole.h\"\n",
+            [1, 3],
+        ),
+        (
+            "cpp",
+            "use.cpp",
+            &c_files,
+            c_use,
+            "#include \"whole.h\"\n",
+            [1, 3],
+        ),
+    ];
+    for (language, path, others, before, after, lost) in cases {
+        for cache in [CacheConfig::default().max_bytes, 0] {
+            let one = SRC_SINK_RULES.replace("python", language);
+            // The same rule under another number, next to one that matches elsewhere.
+            let first = one.replace("src-to-sink", "first").replace("src()", "g()");
+            let two = format!("{first}{}", one.trim_start().trim_start_matches("rules:\n"));
+            let swapped = format!("{one}{}", first.trim_start().trim_start_matches("rules:\n"));
+            let none = one
+                .replace("sink(...)", "other(...)")
+                .replace("src()", "g()");
+            let mut adapter = InMemoryWatchAdapter::from_files(others.iter().copied());
+            adapter.write(path, before);
+            let source = |content| {
+                [RuleSource {
+                    file: "rules.yaml",
+                    content,
+                }]
+            };
+            let config = EngineConfig {
+                cache: CacheConfig { max_bytes: cache },
+                ..EngineConfig::default()
+            };
+            let mut engine = WorkspaceEngine::initialize(config, &source(&one), &adapter).unwrap();
+            let check = |label: &str, engine: &WorkspaceEngine, adapter: &_, rules: &str| {
+                let label = format!("{language}, cache {cache}: {label}");
+                let result = engine.last_result();
+                let args = &[];
+                assert_matches_cold(
+                    &label,
+                    &result.report,
+                    result.exit_code,
+                    adapter,
+                    rules,
+                    args,
+                );
+                let gaps = &result.report.completeness.diagnostics;
+                gaps.iter()
+                    .filter(|gap| gap.rule.as_deref() == Some("src-to-sink"))
+                    .count()
+            };
+            assert_eq!(check("start", &engine, &adapter, &one), lost[0]);
+            for (label, content, count) in [("add", after, lost[1]), ("remove", before, lost[0])] {
+                adapter.write(path, content);
+                engine.poll_and_apply(&mut adapter);
+                assert_eq!(check(label, &engine, &adapter, &one), count);
+            }
+            for (label, rules, count) in [
+                ("add a rule", &two, lost[0]),
+                ("put it last", &swapped, lost[0]),
+                ("edit the patterns", &none, 0),
+                ("edit them back", &one, lost[0]),
+            ] {
+                engine.apply_rule_update(&source(rules), &adapter).unwrap();
+                assert_eq!(check(label, &engine, &adapter, rules), count);
+                // The other files are not parsed again.
+                adapter.write(path, format!("{before}\n"));
+                engine.poll_and_apply(&mut adapter);
+                assert_eq!(check(label, &engine, &adapter, rules), count);
+                adapter.write(path, before);
+                engine.poll_and_apply(&mut adapter);
+            }
+        }
+    }
+}
+
 /// Edits of one file, each with the code and the number of findings it has together with the file
 /// that uses it.
 type Edits<'a> = &'a [(&'a str, &'a str, usize)];

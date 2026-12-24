@@ -8,11 +8,11 @@
 
 use crate::c_lower::type_property_inputs;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
-    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
-    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
-    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
-    SymbolInfo, TempId, Terminator, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
+    CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
+    LoopKind, Lval, LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
+    SymbolId, SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -476,6 +476,7 @@ struct CCfgBuilder<'a, 'r> {
     addr_of: FxHashMap<VarBase, Lval>,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
     written_through: std::collections::BTreeSet<SymbolId>,
+    unreached: Vec<ByteSpan>,
 }
 
 impl<'a, 'r> CCfgBuilder<'a, 'r> {
@@ -529,6 +530,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             addr_of: FxHashMap::default(),
             indirect_call_targets: BTreeMap::new(),
             written_through: Default::default(),
+            unreached: Vec::new(),
         }
     }
 
@@ -662,6 +664,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             written_through: self.written_through,
             unfollowed: Default::default(),
             nesting: Default::default(),
+            unreached: self.unreached,
         }
     }
 
@@ -674,6 +677,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     self.lower_stmt(stmt);
                 } else if contains_label(self.ast, stmt) {
                     self.lower_reachable_labels_in(stmt);
+                } else {
+                    self.unreached.push(self.ast.node(stmt).span);
                 }
                 continue;
             }
@@ -694,6 +699,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     self.lower_stmt(k);
                 } else if contains_label(self.ast, k) {
                     self.lower_reachable_labels_in(k);
+                } else {
+                    self.unreached.push(self.ast.node(k).span);
                 }
             } else {
                 self.lower_stmt(k);
@@ -1586,7 +1593,7 @@ fn starts_with_label(ast: &NormalizedAst, id: AstNodeId) -> bool {
     false
 }
 
-fn contains_label(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn contains_label(ast: &NormalizedAst, id: AstNodeId) -> bool {
     if ast.node(id).kind == AstNodeKind::Label {
         return true;
     }
