@@ -68,7 +68,8 @@ If none of these settles it, the module is unknown and the name keeps the meanin
 
 **Only the rules that care run again.** While matching a file, the scanner also notes what the file imports and passes on: names only, no positions. When all files are done it follows these notes through the project. For each file where a name turns out to mean something else than was assumed, it asks which rules could tell the difference, and runs those again on that file. A rule can tell if
 
-- a dotted name in it matches one meaning and not the other, or
+- a dotted name in it matches one meaning and not the other,
+- it reports what a metavariable in such a name stands for (`focus-metavariable`), and another name matches as well, or
 - it uses a metavariable twice, and two names of the file were the same before and are not now, or the reverse.
 
 All other rules find the same with either meaning. A rule's result therefore never depends on which other rules are loaded. Nothing is kept in memory for the other files, and taint analysis of a file is redone only if a taint rule is among those run again. If the words of the file and its new names already show that none of these rules can match, the file is not parsed again either.
