@@ -1496,7 +1496,7 @@ pub fn run_scan_with_cfg_threshold(
                         }
                     }
                 } else {
-                    let lowered = parse_and_lower_file_with_limits(
+                    let mut lowered = parse_and_lower_file_with_limits(
                         target.file_id,
                         target.language,
                         Arc::clone(&text),
@@ -1506,12 +1506,11 @@ pub fn run_scan_with_cfg_threshold(
                         acc.cancelled = true;
                         return acc;
                     }
-                    record_incomplete(&mut acc.incomplete, lowered.incomplete, bounded_by_scan);
+                    let incomplete = std::mem::take(&mut lowered.incomplete);
+                    record_incomplete(&mut acc.incomplete, incomplete, bounded_by_scan);
                     if lowered.timed_out {
                         return acc;
                     }
-                    let imports = lowered.imports.map(|facts| (target.file_id, facts));
-                    acc.imports.extend(imports);
 
                     let match_out = match_file_with_mode(
                         &compiled,
@@ -1541,7 +1540,7 @@ pub fn run_scan_with_cfg_threshold(
                             let summary = extract_file_index_summary(
                                 target.file_id,
                                 &target.rel_path,
-                                &lowered.ast,
+                                &lowered,
                                 &file_cfgs,
                             );
                             file_cfgs.drop_symbols();
@@ -1587,6 +1586,8 @@ pub fn run_scan_with_cfg_threshold(
                         }
                     }
 
+                    let imports = lowered.imports.map(|facts| (target.file_id, facts));
+                    acc.imports.extend(imports);
                     // Drop lowered AST immediately after matching, CFG lowering, and summary extraction
                     // to bound batch RSS (ADR 0005).
                     drop(lowered.ast);

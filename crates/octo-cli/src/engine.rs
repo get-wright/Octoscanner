@@ -2370,7 +2370,7 @@ impl WorkspaceEngine {
                 let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
                 let specs = &match_out.raw_taint_specs;
                 match_incomplete.extend(unanalyzed_matches(&cfgs, &lowered.ast, specs));
-                let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
+                let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
                 cfgs.drop_symbols();
                 if rule_subset.is_none()
                     && let Some(specs_map) = raw_specs.as_deref()
@@ -2658,7 +2658,7 @@ impl WorkspaceEngine {
                 let mut extracted_go = None;
                 if needs_py_summary && !lowered.timed_out {
                     let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                    let summary = extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
+                    let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
                     cfgs.drop_symbols();
                     let sm = FileSpanMap::from_file_cfgs(&cfgs);
                     extracted_py = Some((summary, sm, Arc::new(cfgs)));
@@ -2774,8 +2774,7 @@ impl WorkspaceEngine {
                         }
                     } else {
                         let mut cfgs = lower_file_to_cfgs(&lowered.ast, fid);
-                        let summary =
-                            extract_file_index_summary(fid, &rel_path, &lowered.ast, &cfgs);
+                        let summary = extract_file_index_summary(fid, &rel_path, &lowered, &cfgs);
                         cfgs.drop_symbols();
                         let sm = FileSpanMap::from_file_cfgs(&cfgs);
                         drop(lowered.ast);

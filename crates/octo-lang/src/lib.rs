@@ -31,6 +31,7 @@ mod python_lower;
 mod python_modules;
 mod python_names;
 mod python_pattern;
+mod python_resolve;
 
 use octo_core::{
     ByteSpan, FileCfgs, FileId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
