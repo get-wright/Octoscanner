@@ -1510,6 +1510,40 @@ if len("ok") > 100:
 def save(x):
     pass
 
+=== import-of-a-class-or-a-function
+--- a.py
+try:
+    from m import show
+except ImportError:
+    from n import show
+show(src())
+try:
+    from n import save
+except ImportError:
+    from m import save
+save(src())
+try:
+    from m import late
+except ImportError:
+    def late(x):
+        pass
+late(src())
+--- m.py
+class late:
+    def __init__(self, x):
+        sink(x) #~ report
+class show:
+    def __init__(self, x):
+        pass
+class save:
+    def __init__(self, x):
+        sink(x) #~ report
+--- n.py
+def show(x):
+    sink(x) #~ report
+def save(x):
+    pass
+
 === call-while-the-module-still-loads
 --- a.py
 from m import show

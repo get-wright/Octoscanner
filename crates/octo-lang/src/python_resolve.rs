@@ -177,7 +177,7 @@ impl<'a> PyResolver<'a> {
         leads.collect()
     }
 
-    /// Where `path` in `file` leads if this is what its first name means.
+    /// Where `path` in `file` leads if this is what its first name means; imports come last.
     fn meant(
         &mut self,
         file: FileId,
@@ -187,22 +187,22 @@ impl<'a> PyResolver<'a> {
         way: &mut Way,
     ) -> Vec<Lead> {
         let (_, attributes) = split_first(path);
-        let (mut found, is_on_every_way) = self.brought(file, path, &meaning.imports, way);
+        let (of_stars, is_on_every_way) = self.brought(file, path, &meaning.imports, way);
+        let with_origin = |origin| move |target| Lead { origin, target };
         let mut leads = Vec::new();
         if !(meaning.replaced && is_on_every_way) {
+            let own = match other {
+                Other::Module if meaning.own => self.bound(file, path, way),
+                Other::Local if meaning.own => vec![None],
+                _ => Found::new(),
+            };
+            leads.extend(own.into_iter().map(with_origin(Origin::Other(other))));
             for import in meaning.imports.iter().filter(|import| !import.is_star()) {
                 let imported = self.imported(file, import, attributes, way).into_iter();
-                let origin = Origin::Import;
-                leads.extend(imported.map(|target| Lead { origin, target }));
-            }
-            match other {
-                Other::Module if meaning.own => found.extend(self.bound(file, path, way)),
-                Other::Local if meaning.own => found.push(None),
-                _ => {}
+                leads.extend(imported.map(with_origin(Origin::Import)));
             }
         }
-        let origin = Origin::Other(other);
-        leads.extend(found.into_iter().map(|target| Lead { origin, target }));
+        leads.extend(of_stars.into_iter().map(with_origin(Origin::Other(other))));
         leads
     }
 

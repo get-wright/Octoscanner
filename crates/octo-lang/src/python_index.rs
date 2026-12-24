@@ -1908,7 +1908,7 @@ fn resolve_call(
 ) -> (CallResolution, bool) {
     let callees = leads_of(ctx, call, &call.callee_name, inner.is_some(), resolver);
     let created = leads_of(ctx, call, &call.receiver_dotted, false, resolver);
-    let mut found: Vec<_> = inner.into_iter().map(|inner| (inner, false)).collect();
+    let mut found = Vec::new();
     for callee in &callees {
         for created in &created {
             found.push(resolve_call_site(
@@ -1920,6 +1920,7 @@ fn resolve_call(
             ));
         }
     }
+    found.extend(inner.map(|inner| (inner, false)));
     let names = [&call.callee_name, &call.receiver_dotted];
     let is_guess = is_guess
         || names
@@ -1951,12 +1952,13 @@ fn leads_of<'c>(
         leads.retain(|lead| lead.origin != Origin::Other(Other::Local));
     }
     let with_text = |name: &'c DottedName| move |lead| Some((name.text.as_str(), lead));
-    let mut leads: Vec<_> = leads.into_iter().map(with_text(name)).collect();
-    if let Some(default) = default {
-        let of_default = resolver.leads(ctx.file, default).into_iter();
-        leads.extend(of_default.map(with_text(default)));
-    }
-    leads
+    let of_default = default.iter().flat_map(|default| {
+        let leads = resolver.leads(ctx.file, default).into_iter();
+        leads.map(with_text(default))
+    });
+    of_default
+        .chain(leads.into_iter().map(with_text(name)))
+        .collect()
 }
 
 /// Makes one of what a call does in different cases.
@@ -1966,10 +1968,9 @@ fn join_resolutions(
     found: &[(CallResolution, bool)],
     resolver: &mut PyResolver<'_>,
 ) -> (CallResolution, bool) {
-    // A call site has either only targets that get a `self` or only others. What the name is bound
-    // to comes first.
+    // A call site has either only targets that get a `self` or only others. The last import decides.
     let has_targets = |found: &&(CallResolution, bool)| !found.0.targets().is_empty();
-    let binds_self = found.iter().find(has_targets).is_some_and(|found| found.1);
+    let binds_self = found.iter().rfind(has_targets).is_some_and(|found| found.1);
     let (fitting, others): (Vec<_>, Vec<_>) = found
         .iter()
         .filter(has_targets)
