@@ -334,6 +334,7 @@ pub(crate) fn resolve(
     resolver.track();
     let mut exports = PythonExports::default();
     let body = ast.child_ids(ast.root);
+    resolver.define(body, &mut exports);
     if !resolver.tracked.is_empty() || !resolver.statements.is_empty() {
         resolver.enter(ScopeKind::Module, body, &[]);
         resolver.walk_all(body);
@@ -344,7 +345,6 @@ pub(crate) fn resolve(
             resolver.walk_body(&function.body, &function.parameters);
         }
     }
-    resolver.define(body, &mut exports);
     if resolver.interrupted {
         return None;
     }
@@ -1482,6 +1482,10 @@ impl<'a> Resolver<'a> {
         exports.stars = self.star_imports(self.scopes[0].now.others, "");
         for (at, tracked) in self.tracked.iter().enumerate() {
             let values = self.lookup(at);
+            // The file may bind a name and delete it again.
+            if values.named & OTHER == 0 {
+                exports.defined.remove(&tracked.name);
+            }
             if !values.is_bound() && !exports.stars.is_empty() {
                 exports.deleted.insert(tracked.name.clone());
             }
