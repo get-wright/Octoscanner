@@ -1670,7 +1670,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             AstNodeKind::ExprStmt => {
                 let kids = self.ast.child_ids(id).to_vec();
                 for k in kids {
-                    self.lower_expr(k);
+                    let value = self.lower_expr(k);
+                    self.lower_shift(k, value);
                 }
             }
             AstNodeKind::Assign | AstNodeKind::AugAssign => {
@@ -1939,6 +1940,35 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
 
         self.cur_bb = after_bb;
+    }
+
+    /// Lowers what the statement `a << b << c` or `a >> b >> c` with this `value` changes. Nothing
+    /// uses the result, so the operator is one that writes to `a`, or from `a` to the others.
+    fn lower_shift(&mut self, id: AstNodeId, value: Rval) {
+        let ast = self.ast;
+        let op = |id: AstNodeId| ast.op_text(id).trim();
+        let mut first = id;
+        let mut operands = Vec::new();
+        while ast.node(first).kind == AstNodeKind::BinaryOp
+            && op(first) == op(id)
+            && let &[left, right] = ast.child_ids(first)
+        {
+            operands.push(right);
+            first = left;
+        }
+        let (targets, src) = match op(id) {
+            _ if operands.is_empty() => return,
+            "<<" => (vec![first], value),
+            ">>" => (operands, self.lower_expr(first)),
+            _ => return,
+        };
+        for target in targets {
+            if let Some(dst) = self.lower_lval(target) {
+                let src = src.clone();
+                let write = IlInstrKind::Assign { dst, src };
+                self.push_instr(Some(id), ast.origin_span(id), write);
+            }
+        }
     }
 
     fn in_new_scope(&mut self, lower: impl FnOnce(&mut Self)) {

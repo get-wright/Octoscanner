@@ -3398,3 +3398,16 @@ fn cpp_range_loops_and_declarations_in_conditions_keep_taint() {
     assert_eq!(out.findings(), lines("a.cc", &[6]));
     assert_eq!(out.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 0);
 }
+
+#[test]
+fn cpp_shift_statements_move_taint_through_streams() {
+    for body in [
+        "std::ostringstream o;\no << \"a\" << src() << 1;\nsink(o.str()); // reached",
+        "std::ostringstream o;\no << \"a\" << clean(src());\nsink(o.str());",
+        "std::ostringstream o;\no << src();\no << \"a\";\nsink(o.str()); // reached",
+        "std::string s = src(), a, b, c;\nstd::istringstream i(s);\ni >> a >> b;\nsink(b); // reached\nsink(c);",
+        "int n = src(), m = 1;\nint k = m << n;\nsink(m);\nsink(k); // reached",
+    ] {
+        assert_reached("cpp", "a.cc", &format!("void f() {{\n{body}\n}}\n"));
+    }
+}
