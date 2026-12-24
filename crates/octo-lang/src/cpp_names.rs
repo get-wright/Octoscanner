@@ -12,7 +12,8 @@
 //! `typedef`, which name a type without importing it.
 
 use crate::ParseLimits;
-use crate::cpp_cfg::{is_linkage_spec, is_template_decl, strip_template_args};
+use crate::c_family::is_linkage_spec;
+use crate::cpp_cfg::{is_template_decl, strip_template_args};
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNames,
@@ -320,7 +321,7 @@ impl<'a> Resolver<'a> {
                 self.walk_all(rest);
                 self.around.pop();
             }
-            AstNodeDetail::Container(ContainerKind::Other) if is_linkage_spec(ast, id) => {
+            _ if is_linkage_spec(ast, id) => {
                 for &child in children {
                     match ast.node(child).kind {
                         AstNodeKind::Block => self.walk_all(ast.child_ids(child)),
