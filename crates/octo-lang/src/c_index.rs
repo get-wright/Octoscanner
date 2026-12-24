@@ -48,6 +48,10 @@ pub struct CBuildMetadata {
     entries_by_canon: BTreeMap<PathBuf, Vec<CompileCommandEntry>>,
     entries_by_norm: BTreeMap<String, Vec<CompileCommandEntry>>,
     default_flags: CFlagSet,
+    /// What headers without an entry borrow: from the entries in their folder or, if there are
+    /// none, from all.
+    flags_of_dir: BTreeMap<PathBuf, CFlagSet>,
+    flags_of_all: CFlagSet,
     cli_include_dirs: Vec<PathBuf>,
     cli_defines: Vec<(String, Option<String>)>,
     fallback_root: PathBuf,
@@ -66,6 +70,8 @@ impl CBuildMetadata {
             entries_by_canon: BTreeMap::new(),
             entries_by_norm: BTreeMap::new(),
             default_flags: CFlagSet::default(),
+            flags_of_dir: BTreeMap::new(),
+            flags_of_all: CFlagSet::default(),
             cli_include_dirs: Vec::new(),
             cli_defines: Vec::new(),
             fallback_root,
@@ -79,31 +85,25 @@ impl CBuildMetadata {
     /// merging matching `compile_commands.json` entry (or inherited header flags / `compile_flags.txt`),
     /// fallback project root, and CLI `-I` / `-D` overrides.
     pub fn preproc_config_for(&self, file_abs: &Path) -> PreprocConfig {
-        let header_flags = if self.lookup_entry(file_abs).is_none()
-            && is_c_header_path(file_abs)
-            && !self.entries_by_canon.is_empty()
-        {
-            Some(self.inherited_header_flags(file_abs))
-        } else {
-            None
+        let base_flags = match self.lookup_entry(file_abs) {
+            Some(entry) => &entry.flags,
+            None if is_c_header_path(file_abs) && !self.entries_by_canon.is_empty() => {
+                let canon = fs::canonicalize(file_abs).unwrap_or_else(|_| file_abs.to_path_buf());
+                canon
+                    .parent()
+                    .and_then(|dir| self.flags_of_dir.get(dir))
+                    .unwrap_or(&self.flags_of_all)
+            }
+            None => &self.default_flags,
         };
-        let base_flags = self
-            .lookup_entry(file_abs)
-            .map(|e| &e.flags)
-            .or(header_flags.as_ref())
-            .unwrap_or(&self.default_flags);
 
         // CLI `-I` overrides take precedence, followed by build-DB include dirs, then fallback root.
-        let mut include_dirs = Vec::new();
-        for dir in &self.cli_include_dirs {
-            push_unique_path(&mut include_dirs, dir.clone());
-        }
-        for dir in &base_flags.include_dirs {
-            push_unique_path(&mut include_dirs, dir.clone());
-        }
-        if !self.fallback_root.as_os_str().is_empty() {
-            push_unique_path(&mut include_dirs, self.fallback_root.clone());
-        }
+        let root = Some(&self.fallback_root).filter(|root| !root.as_os_str().is_empty());
+        let include_dirs = unique_paths(
+            (self.cli_include_dirs.iter())
+                .chain(&base_flags.include_dirs)
+                .chain(root),
+        );
 
         // Apply build-DB defines/undefines first, then CLI `-D` overrides (last flag wins).
         let mut defines_map: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -125,71 +125,6 @@ impl CBuildMetadata {
             defines: defines_map.into_iter().collect(),
             undefines: undefines_set.into_iter().collect(),
             ..PreprocConfig::default()
-        }
-    }
-
-    /// Inherits shared include dirs and non-conflicting defines/undefines from `compile_commands.json`
-    /// for standalone `.h` files that have no direct TU entry (preferring same-directory TUs first).
-    fn inherited_header_flags(&self, header_abs: &Path) -> CFlagSet {
-        let canon = fs::canonicalize(header_abs).unwrap_or_else(|_| header_abs.to_path_buf());
-        let header_dir = canon.parent();
-        let same_dir: Vec<&CompileCommandEntry> = self
-            .entries_by_canon
-            .iter()
-            .filter(|(p, _)| header_dir.is_some() && p.parent() == header_dir)
-            .flat_map(|(_, es)| es.iter())
-            .collect();
-        let candidates: Vec<&CompileCommandEntry> = if !same_dir.is_empty() {
-            same_dir
-        } else {
-            self.entries_by_canon
-                .values()
-                .flat_map(|es| es.iter())
-                .collect()
-        };
-
-        let mut include_dirs = Vec::new();
-        // Track consistent macro definitions (`Some(val)` = consistent, `None` = conflicting across TUs).
-        let mut def_states: BTreeMap<String, Option<Option<String>>> = BTreeMap::new();
-        let mut all_undefs: BTreeSet<String> = BTreeSet::new();
-
-        for entry in &candidates {
-            for dir in &entry.flags.include_dirs {
-                push_unique_path(&mut include_dirs, dir.clone());
-            }
-            for u in &entry.flags.undefines {
-                all_undefs.insert(u.clone());
-            }
-            for (name, val) in &entry.flags.defines {
-                match def_states.get_mut(name) {
-                    None => {
-                        def_states.insert(name.clone(), Some(val.clone()));
-                    }
-                    Some(Some(existing)) if existing != val => {
-                        *def_states.get_mut(name).unwrap() = None;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut defines = Vec::new();
-        for (name, state) in &def_states {
-            if let Some(val) = state
-                && !all_undefs.contains(name)
-            {
-                defines.push((name.clone(), val.clone()));
-            }
-        }
-        let undefines: Vec<String> = all_undefs
-            .into_iter()
-            .filter(|u| !def_states.contains_key(u))
-            .collect();
-
-        CFlagSet {
-            include_dirs,
-            defines,
-            undefines,
         }
     }
 
@@ -333,32 +268,32 @@ pub fn parse_c_compiler_flags(args: &[String], base_dir: &Path) -> CFlagSet {
         let arg = args[i].as_str();
         if matches!(arg, "-I" | "-isystem" | "-iquote" | "--include-directory") {
             if let Some(dir) = args.get(i + 1) {
-                push_unique_path(&mut include_dirs, resolve_against(base_dir, dir));
+                include_dirs.push(resolve_against(base_dir, dir));
                 i += 2;
                 continue;
             }
         } else if let Some(rest) = arg.strip_prefix("-I")
             && !rest.is_empty()
         {
-            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            include_dirs.push(resolve_against(base_dir, rest));
             i += 1;
             continue;
         } else if let Some(rest) = arg.strip_prefix("-isystem")
             && !rest.is_empty()
         {
-            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            include_dirs.push(resolve_against(base_dir, rest));
             i += 1;
             continue;
         } else if let Some(rest) = arg.strip_prefix("-iquote")
             && !rest.is_empty()
         {
-            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            include_dirs.push(resolve_against(base_dir, rest));
             i += 1;
             continue;
         } else if let Some(rest) = arg.strip_prefix("--include-directory=")
             && !rest.is_empty()
         {
-            push_unique_path(&mut include_dirs, resolve_against(base_dir, rest));
+            include_dirs.push(resolve_against(base_dir, rest));
             i += 1;
             continue;
         } else if arg == "-D" {
@@ -462,10 +397,8 @@ pub fn load_c_build_metadata(
 ) -> CBuildMetadata {
     let mut meta = CBuildMetadata::fallback(probe_root.to_path_buf());
     for inc in cli_include_dirs {
-        push_unique_path(
-            &mut meta.cli_include_dirs,
-            resolve_include_dir(inc, probe_root),
-        );
+        meta.cli_include_dirs
+            .push(resolve_include_dir(inc, probe_root));
     }
     meta.cli_defines = cli_defines.to_vec();
 
@@ -582,6 +515,62 @@ fn register_entries(meta: &mut CBuildMetadata, entries: Vec<CompileCommandEntry>
             .push(entry.clone());
         meta.entries_by_norm.entry(norm).or_default().push(entry);
     }
+    let mut by_dir: BTreeMap<&Path, Vec<&CompileCommandEntry>> = BTreeMap::new();
+    for (file, entries) in &meta.entries_by_canon {
+        if let Some(dir) = file.parent() {
+            by_dir.entry(dir).or_default().extend(entries);
+        }
+    }
+    meta.flags_of_dir = by_dir
+        .iter()
+        .map(|(dir, entries)| (dir.to_path_buf(), merge_flags(entries)))
+        .collect();
+    let all: Vec<&CompileCommandEntry> = meta.entries_by_canon.values().flatten().collect();
+    meta.flags_of_all = merge_flags(&all);
+}
+
+/// The include dirs of all `entries`, and the defines and undefines on which they do not disagree.
+fn merge_flags(entries: &[&CompileCommandEntry]) -> CFlagSet {
+    let include_dirs = unique_paths(entries.iter().flat_map(|e| &e.flags.include_dirs));
+    // Track consistent macro definitions (`Some(val)` = consistent, `None` = conflicting across TUs).
+    let mut def_states: BTreeMap<String, Option<Option<String>>> = BTreeMap::new();
+    let mut all_undefs: BTreeSet<String> = BTreeSet::new();
+
+    for entry in entries {
+        for u in &entry.flags.undefines {
+            all_undefs.insert(u.clone());
+        }
+        for (name, val) in &entry.flags.defines {
+            match def_states.get_mut(name) {
+                None => {
+                    def_states.insert(name.clone(), Some(val.clone()));
+                }
+                Some(Some(existing)) if existing != val => {
+                    *def_states.get_mut(name).unwrap() = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut defines = Vec::new();
+    for (name, state) in &def_states {
+        if let Some(val) = state
+            && !all_undefs.contains(name)
+        {
+            defines.push((name.clone(), val.clone()));
+        }
+    }
+    let undefines: Vec<String> = all_undefs
+        .into_iter()
+        .filter(|u| !def_states.contains_key(u))
+        .collect();
+
+    CFlagSet {
+        include_dirs,
+        defines,
+        undefines,
+    }
 }
 
 fn resolve_against(base_dir: &Path, raw: &str) -> PathBuf {
@@ -603,14 +592,13 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
     full
 }
 
-fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
-    let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    if !list
-        .iter()
-        .any(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon)
-    {
-        list.push(path);
-    }
+/// `paths` without repetitions, in the order of their first mention.
+fn unique_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    let mut seen: FxHashSet<&Path> = FxHashSet::default();
+    paths
+        .filter(|path| seen.insert(path.as_path()))
+        .cloned()
+        .collect()
 }
 
 fn normalize_path_key(path: &Path) -> String {

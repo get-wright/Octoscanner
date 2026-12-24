@@ -1040,3 +1040,43 @@ int main(int argc, char **argv) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Reading the options must not take longer for each header the more entries there are.
+#[test]
+fn many_headers_and_entries_do_not_slow_the_scan_down() {
+    let dir = make_temp_dir("many_headers_db");
+    let proj = dir.join("proj");
+    fs::create_dir_all(proj.join("inc")).unwrap();
+    for i in 0..60 {
+        fs::write(proj.join(format!("inc/h{i}.h")), format!("int x{i};\n")).unwrap();
+    }
+    fs::write(
+        proj.join("a.c"),
+        "int main(int argc, char **argv) { return RUN(argv[1]); }\n",
+    )
+    .unwrap();
+    let root = proj.to_string_lossy().replace('\\', "/");
+    let entries: Vec<Value> = (0..400)
+        .map(|i| {
+            let mut args = vec!["cc".to_string(), "-DRUN=system".to_string()];
+            args.extend((0..20).map(|d| format!("-I{root}/d{}", (i * 7 + d) % 200)));
+            let file = if i == 0 {
+                "a.c".into()
+            } else {
+                format!("gone/{i}.c")
+            };
+            serde_json::json!({"directory": root, "file": file, "arguments": args})
+        })
+        .collect();
+    fs::write(
+        proj.join("compile_commands.json"),
+        serde_json::to_string(&entries).unwrap(),
+    )
+    .unwrap();
+    let rules = write_cmdi_rule(&dir);
+    let start = std::time::Instant::now();
+    let (code, _, stderr) = run_scan_raw(&rules, &proj, "json", &[]);
+    assert_eq!(code, 1, "{stderr}");
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
+}
