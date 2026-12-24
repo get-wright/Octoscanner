@@ -309,6 +309,27 @@ void f(int a, int b) {
     g(x, a * b); //~ clean, gap #27
 }
 
+=== rule-taint-source-with-the-name-of-a-library-function
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: fgets(...)
+  - pattern: "::fgets(...)"
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+int fgets(char *to) { return 0; }
+void f(char *line) {
+    int count = fgets(line);
+    sink(line); //~ clean, gap #142
+    sink(count); //~ report
+}
+void g(char *line) {
+    int count = ::fgets(line);
+    sink(line); //~ clean, gap #142
+    sink(count); //~ report
+}
+
 === rule-taint-source-fills-its-argument
 --- rule
 mode: taint

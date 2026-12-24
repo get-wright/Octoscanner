@@ -89,9 +89,6 @@ pub struct FuncMeta {
     pub param_count: usize,
     /// Formal parameter names in positional order (for keyword-argument binding).
     pub param_names: Vec<String>,
-    /// Whether the body surely writes nothing, whoever defines the names in it: it only compares
-    /// values and returns constants. Only looked at in C and C++, and `false` if in doubt.
-    pub never_writes: bool,
     pub is_method: bool,
     /// True when a method's receiver (param 0) is passed by reference/pointer so receiver field
     /// mutations propagate back to the caller (always true for Python methods; true for Go `*T`,

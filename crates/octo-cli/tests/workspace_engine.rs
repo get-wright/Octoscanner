@@ -2483,45 +2483,6 @@ void written() {
     }
 }
 
-/// Whether a source fills a buffer depends on the body of a function in another file.
-#[test]
-fn an_edited_function_that_may_fill_a_buffer_matches_cold_scan() {
-    let main = "void f() {\n    char b[9];\n    fgets(b, 9, 0);\n    sink(b);\n}\n";
-    for (language, own_file, main_file) in
-        [("c", "own.c", "main.c"), ("cpp", "own.cpp", "main.cpp")]
-    {
-        let rules_yaml = SRC_SINK_RULES
-            .replace("python", language)
-            .replace("src()", "fgets(...)");
-        let mut adapter = InMemoryWatchAdapter::from_files([(own_file, ""), (main_file, main)]);
-        let rules = [RuleSource {
-            file: "rules.yaml",
-            content: &rules_yaml,
-        }];
-        let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
-        assert_eq!(engine.last_result().report.findings.len(), 1);
-
-        for (body, findings) in [
-            ("return 0;", 0),
-            ("b[0] = 0; return 0;", 1),
-            ("return 0;", 0),
-        ] {
-            let own = format!("char *fgets(char *b, int n, int f) {{ {body} }}\n");
-            adapter.write(own_file, &own);
-            let result = engine.poll_and_apply(&mut adapter);
-            assert_eq!(result.report.findings.len(), findings, "{language}: {body}");
-            assert_matches_cold(
-                body,
-                &result.report,
-                result.exit_code,
-                &adapter,
-                &rules_yaml,
-                &["--report-lost-taint"],
-            );
-        }
-    }
-}
-
 /// Edits of an `#ifdef` that decide whether the code after it can be reached.
 #[test]
 fn an_edited_ifdef_around_an_else_matches_cold_scan() {

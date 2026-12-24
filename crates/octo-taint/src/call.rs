@@ -3,8 +3,8 @@
 
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
-    CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg, IlNodeId, Lval,
-    ParamRef, PassedByName, ProgramModel, Rval, RvalKind, SymbolId, VarBase,
+    CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
+    IlNodeId, Lval, ParamRef, PassedByName, Rval, RvalKind, SymbolId, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
@@ -129,7 +129,7 @@ impl<'a> Binding<'a> {
 /// the names of library functions, so the name of a call alone does not tell.
 pub(crate) struct LibraryCalls<'a> {
     models: &'a LibraryModelCatalog,
-    model: &'a ProgramModel,
+    call_graph: &'a CallGraph,
     cfg: &'a FunctionCfg,
     /// The variables that a function of the project with the name of a library function may move,
     /// each with the first place where it can have happened.
@@ -139,12 +139,12 @@ pub(crate) struct LibraryCalls<'a> {
 impl<'a> LibraryCalls<'a> {
     pub(crate) fn new(
         models: &'a LibraryModelCatalog,
-        model: &'a ProgramModel,
+        call_graph: &'a CallGraph,
         cfg: &'a FunctionCfg,
     ) -> Self {
         let mut library = Self {
             models,
-            model,
+            call_graph,
             cfg,
             moved: FxHashMap::default(),
         };
@@ -165,8 +165,7 @@ impl<'a> LibraryCalls<'a> {
 
     fn resolution(&self, instr: IlNodeId) -> Option<&'a CallResolution> {
         let key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr);
-        let site = self.model.call_graph.site(&key);
-        site.map(|site| &site.resolution)
+        self.call_graph.site(&key).map(|site| &site.resolution)
     }
 
     /// Where the call `instr`, which has the name of a library function, may go. One to a function
@@ -230,21 +229,18 @@ impl<'a> LibraryCalls<'a> {
             .then(|| self.written_buffer(model, &call.args[0]))?
     }
 
-    /// The buffers that `call`, a taint source, fills (`fgets(buf, n, f)`). The body of a source is
-    /// not followed, so a function or method of the project with that name fills them as well,
-    /// unless it surely writes nothing.
+    /// The buffers that `call`, a taint source, fills (`fgets(buf, n, f)`). A rule that names a
+    /// library function as a source is believed, wherever the call goes: a function of the project
+    /// with that name often wraps it, or stands in for it in the tests of another program.
     pub(crate) fn filled_by_source(
         &self,
         instr: IlNodeId,
         call: &CallInstr,
     ) -> impl Iterator<Item = WrittenBuffer> {
-        let reach = self.reach(instr);
-        let mut targets = self.resolution(instr).into_iter().flat_map(|r| r.targets());
-        let is_clean = self.cfg.nesting.called.contains_key(&instr)
-            || reach == Reach::Project && targets.all(|&id| self.model.func(id).never_writes);
-        let model = self.models.function_named(call).filter(|_| !is_clean);
+        let is_variable = self.cfg.nesting.called.contains_key(&instr);
+        let model = self.models.function_named(call).filter(|_| !is_variable);
         model.into_iter().flat_map(move |mut model| {
-            model.replaces_buffer &= reach == Reach::Library;
+            model.replaces_buffer &= self.reach(instr) == Reach::Library;
             let filled = model.source_out_args.select(&call.args).iter();
             filled.filter_map(move |arg| self.written_buffer(model, arg))
         })

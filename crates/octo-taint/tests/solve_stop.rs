@@ -133,7 +133,6 @@ impl Functions {
                 qualified_name: Some(format!("f{idx}")),
                 param_count: 0,
                 param_names: vec![],
-                never_writes: false,
                 is_method: false,
                 is_pointer_receiver: false,
                 is_decorated: false,

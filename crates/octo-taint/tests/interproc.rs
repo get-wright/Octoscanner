@@ -25,7 +25,6 @@ fn func_meta(id: u32, file: u32, callable: u32, name: &str, params: usize) -> Fu
         qualified_name: Some(name.to_string()),
         param_count: params,
         param_names: (0..params).map(|i| format!("p{i}")).collect(),
-        never_writes: false,
         is_method: false,
         is_pointer_receiver: false,
         is_decorated: false,

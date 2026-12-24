@@ -141,7 +141,6 @@ impl SlowLoop {
                 qualified_name: Some("slow".to_string()),
                 param_count: 0,
                 param_names: vec![],
-                never_writes: false,
                 is_method: false,
                 is_pointer_receiver: false,
                 is_decorated: false,

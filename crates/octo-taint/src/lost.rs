@@ -112,7 +112,6 @@ fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
                     key_of(model, target).hash(&mut hash);
                     meta.param_count.hash(&mut hash);
                     meta.param_names.hash(&mut hash);
-                    meta.never_writes.hash(&mut hash);
                 }
             }
         }
@@ -318,7 +317,7 @@ impl<'a> LostTaintPass<'a> {
                         return;
                     }
                     let specs = bound.get(&fid).copied().unwrap_or(&empty);
-                    let library = LibraryCalls::new(self.library_models, model, cfg);
+                    let library = LibraryCalls::new(self.library_models, &model.call_graph, cfg);
                     let mut function = Function {
                         model,
                         library: &library,

@@ -2022,10 +2022,6 @@ enum CallResolutionKeys {
     Unresolved(IncompleteCode),
 }
 
-/// How a call resolves, whether its receiver binds `self`, and whether
-/// [`FuncMeta::never_writes`](octo_core::FuncMeta::never_writes) holds for all its targets.
-type CallSnapshot = (CallResolutionKeys, bool, bool);
-
 /// Persistent per-rule cache enabling incremental SCC re-solving and Early Cutoff #2 (ADR 0005).
 #[derive(Clone, Debug, Default)]
 pub struct IncrementalRuleCache {
@@ -2039,7 +2035,8 @@ pub struct IncrementalRuleCache {
     fn_incomplete: BTreeMap<(FileId, CallableId), Vec<IncompleteSiteKey>>,
     scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>>,
     prev_func_keys: BTreeMap<FuncId, (FileId, CallableId)>,
-    prev_call_targets: BTreeMap<(FileId, CallableId), BTreeMap<octo_core::IlNodeId, CallSnapshot>>,
+    prev_call_targets:
+        BTreeMap<(FileId, CallableId), BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>>,
     prev_param_names: BTreeMap<(FileId, CallableId), Vec<String>>,
     prev_is_cyclic: BTreeMap<(FileId, CallableId), bool>,
     lost: LostTaintMemo,
@@ -2556,7 +2553,7 @@ pub fn solve_taint_flows_incremental(
     // Build current call-target snapshots strictly for callables in `relevant_funcs`.
     let mut cur_call_targets: BTreeMap<
         (FileId, CallableId),
-        BTreeMap<octo_core::IlNodeId, CallSnapshot>,
+        BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>,
     > = BTreeMap::new();
     let mut reverse_callers: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
     for &fid in &relevant_funcs {
@@ -2565,14 +2562,11 @@ pub fn solve_taint_flows_incremental(
         let hi = CallSiteKey::new(meta.file, meta.callable, octo_core::IlNodeId(u32::MAX));
         let mut site_map = BTreeMap::new();
         for (site_key, site_meta) in model.call_graph.sites.range(lo..=hi) {
-            let mut targets = site_meta.resolution.targets().iter();
-            let never_writes = targets.all(|&target| model.func(target).never_writes);
             site_map.insert(
                 site_key.instr,
                 (
                     translate_call_resolution(&site_meta.resolution, &cur_keys),
                     site_meta.receiver_binds_self,
-                    never_writes,
                 ),
             );
         }
@@ -3300,7 +3294,7 @@ fn analyze_function_summary(
         .iter()
         .map(|&sym| VarBase::Local(sym))
         .collect();
-    let library = LibraryCalls::new(library_models, model, cfg);
+    let library = LibraryCalls::new(library_models, &model.call_graph, cfg);
     let mut ctx = InterprocTransferCtx {
         func_id,
         cfg,

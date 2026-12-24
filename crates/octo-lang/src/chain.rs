@@ -204,53 +204,6 @@ fn calls_of(cfg: &FunctionCfg) -> impl Iterator<Item = (AstNodeId, IlNodeId, &[R
     })
 }
 
-/// What [`FuncMeta::never_writes`](octo_core::FuncMeta::never_writes) holds for the function `cfg`.
-/// Any other use of a name may write: a call, a macro that is not known, an assignment.
-pub(crate) fn never_writes(ast: &NormalizedAst, cfg: &FunctionCfg) -> bool {
-    let parts = cfg.origin_ast.map_or(&[][..], |def| ast.child_ids(def));
-    let is_block = |&&part: &&AstNodeId| ast.node(part).kind == AstNodeKind::Block;
-    let mut bodies = parts.iter().filter(is_block);
-    let (Some(&body), None) = (bodies.next(), bodies.next()) else {
-        return false;
-    };
-    // Most bodies show at once that they may write.
-    let mut pending = vec![body];
-    while let Some(id) = pending.pop() {
-        let may_write = match ast.node(id).kind {
-            AstNodeKind::Opaque(_) | AstNodeKind::PreprocDirective => true,
-            AstNodeKind::Identifier => !is_only_compared(ast, id),
-            _ => false,
-        };
-        if may_write {
-            return false;
-        }
-        pending.extend(ast.child_ids(id));
-    }
-    true
-}
-
-/// Whether `id`, or what is read through it or with it, is only an operand of a comparison or a condition.
-fn is_only_compared(ast: &NormalizedAst, id: AstNodeId) -> bool {
-    let Some(parent) = ast.node(id).parent else {
-        return false;
-    };
-    // `!p[0]--` parses as `(!p[0])--`.
-    let is_updated = || {
-        let outer = ast.node(parent).parent;
-        outer.is_some_and(|outer| ast.node(outer).kind == AstNodeKind::AugAssign)
-    };
-    match (ast.node(parent).kind, ast.op_text(parent).trim()) {
-        (AstNodeKind::Subscript | AstNodeKind::Attribute, _) | (AstNodeKind::UnaryOp, "*") => {
-            is_only_compared(ast, parent)
-        }
-        (AstNodeKind::UnaryOp, "!")
-        | (AstNodeKind::BinaryOp, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => {
-            !is_updated()
-        }
-        _ => false,
-    }
-}
-
 /// `id` and everything below it.
 pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     let mut found = vec![id];
