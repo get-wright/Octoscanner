@@ -3350,6 +3350,9 @@ fn go_copy_adds_to_the_destination() {
         "s := T{}\ncopy(s.a, src())\nsink(s.a) // reached\nsink(s.b)",
         "copy := func(b, s []byte) {}\nb := make([]byte, 9)\ncopy(b, src())\nsink(b)",
         "b := make([]byte, 9)\nx.copy(b, src())\nsink(b)",
+        "b := make([]byte, 9)\nfunc() { copy(b, src()) }()\nsink(b) // reached",
+        "b := make([]byte, 9)\nrun(func() { copy(b, src()) })\nsink(b) // reached",
+        "copy := get()\nb := make([]byte, 9)\ncopy(b, src())\nsink(b)",
     ] {
         assert_reached(
             "go",
@@ -3362,6 +3365,18 @@ fn go_copy_adds_to_the_destination() {
         "a.go",
         "package m\nfunc put(b []byte, v string) { copy(b, v) }\nfunc f() {\n\tb := make([]byte, 9)\n\
          \tput(b, src())\n\tsink(b) // reached\n}\n",
+    );
+    // A function of the package has the name.
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc copy(s, d string) error { return nil }\nfunc f() {\n\tb := \"k\"\n\
+         \tcopy(b, src())\n\tsink(b)\n}\n",
+    );
+    assert_reached(
+        "go",
+        "a.go",
+        "package m\nfunc len(s string) string { return \"a\" }\nfunc f() { sink(len(src())) }\n",
     );
 }
 

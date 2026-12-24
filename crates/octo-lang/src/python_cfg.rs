@@ -6,7 +6,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
-    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
+    LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
     SymbolInfo, TempId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
 };
 use rustc_hash::FxHashMap;
@@ -756,7 +756,20 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         id
     }
 
+    /// See [`Nesting::returns_unfollowed`](octo_core::Nesting::returns_unfollowed).
+    fn returns_unfollowed(&self) -> bool {
+        let is_lambda = |id| self.ast.node(id).kind == AstNodeKind::Lambda;
+        self.origin_ast.is_some_and(is_lambda)
+            || !self.resolver.frames[self.scope.0 as usize]
+                .nonlocals
+                .is_empty()
+    }
+
     fn finish(mut self) -> FunctionCfg {
+        let nesting = Nesting {
+            returns_unfollowed: self.returns_unfollowed(),
+            ..Default::default()
+        };
         if !self.terminated {
             self.terminate(Terminator::Return(None));
         }
@@ -782,7 +795,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             whole_args: Default::default(),
             written_through: Default::default(),
             unfollowed: Default::default(),
-            nesting: Default::default(),
+            nesting,
         }
     }
 
@@ -1491,10 +1504,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if !kids.is_empty() {
-                    // Evaluate index expressions for side effects / sources.
-                    for &idx in &kids[1..] {
-                        let _ = self.lower_expr(idx, false);
-                    }
+                    self.lower_indexes(&kids[1..]);
                     if let Some(mut base_lval) = self.lower_lval_read(kids[0]) {
                         base_lval.offsets.push(LvalOffset::DynamicIndex);
                         base_lval.origin_ast = Some(id);
@@ -1505,6 +1515,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 None
             }
             _ => None,
+        }
+    }
+
+    /// Evaluates what an element is read or written with.
+    fn lower_indexes(&mut self, indexes: &[AstNodeId]) {
+        for &index in indexes {
+            let index = self.lower_expr(index, false);
+            let at = index.origin;
+            if let Some(kind) = unfollowed_index(self.returns_unfollowed(), index) {
+                self.push_instr(None, at, false, true, kind);
+            }
         }
     }
 
@@ -1614,13 +1635,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
                 let base_rv = self.lower_expr(kids[0], false);
-                for &idx in &kids[1..] {
-                    let index = self.lower_expr(idx, false);
-                    let at = index.origin;
-                    if let Some(kind) = unfollowed_index(self.ast, self.origin_ast, index) {
-                        self.push_instr(None, at, false, true, kind);
-                    }
-                }
+                self.lower_indexes(&kids[1..]);
                 match base_rv.kind {
                     RvalKind::Var(mut lval) => {
                         lval.offsets.push(LvalOffset::DynamicIndex);

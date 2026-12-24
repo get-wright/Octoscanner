@@ -15,8 +15,8 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
     FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteSiteKey, JumpKind, Lval, LvalOffset,
-    NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
-    Terminator, VarBase,
+    Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo,
+    TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -744,6 +744,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
         let (live_out_words, live_out) =
             compute_temp_liveness(&self.blocks, &self.edges, self.next_temp);
+        let returns_unfollowed = self.is_literal();
         FunctionCfg {
             param_spans: Vec::new(),
             callable: self.callable,
@@ -763,7 +764,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             whole_args: Default::default(),
             written_through: self.written_through,
             unfollowed: self.unfollowed,
-            nesting: Default::default(),
+            nesting: Nesting {
+                returns_unfollowed,
+                ..Default::default()
+            },
             origin_ast: Some(self.node),
         }
     }
@@ -1744,6 +1748,19 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
+    fn is_literal(&self) -> bool {
+        self.ast.node(self.node).kind == AstNodeKind::Lambda
+    }
+
+    /// Evaluates what an element is read or written with.
+    fn lower_index(&mut self, index: AstNodeId) {
+        let index = self.lower_expr(index, false);
+        let at = index.origin;
+        if let Some(kind) = unfollowed_index(self.is_literal(), index) {
+            self.emit(None, at, false, true, kind);
+        }
+    }
+
     fn lower_lval(&mut self, id: AstNodeId, is_short_decl: bool) -> Option<Lval> {
         let node = self.ast.node(id);
         let origin = self.ast.origin_span(id);
@@ -1784,7 +1801,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return None;
                 }
                 let mut base = self.lower_lval(kids[0], false)?;
-                let _ = self.lower_expr(kids[1], false);
+                self.lower_index(kids[1]);
                 base.offsets.push(LvalOffset::DynamicIndex);
                 base.origin_ast = Some(id);
                 base.origin = origin;
@@ -1795,34 +1812,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.lower_lval(*self.ast.child_ids(id).first()?, false)
             }
             _ => None,
-        }
-    }
-
-    /// Lowers what the predeclared `copy(dst, src)` does: it writes elements of `dst` and keeps
-    /// the others.
-    fn lower_builtin_copy(&mut self, call: AstNodeId, src: Option<Rval>) {
-        let &[callee, dst, _] = self.ast.child_ids(call) else {
-            return;
-        };
-        if self.ast.node(callee).kind != AstNodeKind::Identifier
-            || self.ast.node_text(callee) != "copy"
-            || self.resolver.lookup(callee).is_some()
-        {
-            return;
-        }
-        // `b[2:]` shares its elements with `b`.
-        let mut whole = dst;
-        while self.ast.node(whole).kind == AstNodeKind::Slice
-            && let Some(&operand) = self.ast.child_ids(whole).first()
-        {
-            whole = operand;
-        }
-        if let Some(src) = src
-            && let Some(mut element) = self.lower_lval(whole, false)
-        {
-            element.offsets.push(LvalOffset::DynamicIndex);
-            let assign = IlInstrKind::Assign { dst: element, src };
-            self.emit(None, self.ast.origin_span(call), false, true, assign);
         }
     }
 
@@ -1959,11 +1948,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
                 let base_rv = self.lower_expr(kids[0], false);
-                let index = self.lower_expr(kids[1], false);
-                let at = index.origin;
-                if let Some(kind) = unfollowed_index(self.ast, Some(self.node), index) {
-                    self.emit(None, at, false, true, kind);
-                }
+                self.lower_index(kids[1]);
                 let mut base_lval = match base_rv.kind {
                     RvalKind::Var(lv) => lv,
                     // An unmodeled base such as `os` in `os.Args[1]`: keep the inner read
@@ -2055,7 +2040,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     }
                     args.push(self.lower_expr(arg_node, false));
                 }
-                let copied = args.get(1).cloned();
                 let tmp = self.fresh_temp();
                 let dst_lval = Lval::temp(tmp, Some(id), origin);
                 self.emit(
@@ -2071,7 +2055,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                         kwargs: Vec::new(),
                     })),
                 );
-                self.lower_builtin_copy(id, copied);
                 Rval::new(Some(id), origin, RvalKind::Var(dst_lval))
             }
             AstNodeKind::Container => {

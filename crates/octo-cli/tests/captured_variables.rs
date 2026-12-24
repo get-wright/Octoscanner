@@ -32,6 +32,15 @@ impl Drop for TempDir {
 }
 
 fn scan(language: &str, code: &str) -> Value {
+    let extension = match language {
+        "python" => "py",
+        "go" => "go",
+        _ => "cc",
+    };
+    scan_files(language, &[(&format!("a.{extension}"), code)])
+}
+
+fn scan_files(language: &str, files: &[(&str, &str)]) -> Value {
     let dir = TempDir::new();
     let rules = format!(
         "rules:\n  - id: flow\n    languages: [{language}]\n    severity: ERROR\n    message: flow\n    \
@@ -39,13 +48,11 @@ fn scan(language: &str, code: &str) -> Value {
          - pattern: clean(...)\n    pattern-sinks:\n      - pattern: sink(...)\n"
     );
     fs::write(dir.0.join("rules.yaml"), rules).unwrap();
-    let extension = match language {
-        "python" => "py",
-        "go" => "go",
-        _ => "cc",
-    };
-    let target = dir.0.join(format!("a.{extension}"));
-    fs::write(&target, code).unwrap();
+    let target = dir.0.join("code");
+    fs::create_dir(&target).unwrap();
+    for (name, code) in files {
+        fs::write(target.join(name), code).unwrap();
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_octoscanner"))
         .args(["scan", "--format", "json", "--report-lost-taint", "--rules"])
         .arg(dir.0.join("rules.yaml"))
@@ -804,8 +811,92 @@ fn a_cpp_pointer_captured_by_value_points_to_the_same_object() {
         "T t;\nauto g = [t]() mutable { t.v = src(); };\ng();\nsink(t.v);",
         "char b[9];\nauto g = [b]() mutable { strcpy(b, src()); };\ng();\nsink(b);",
         "std::string s;\nauto g = [/* & */ s]() mutable { s = src(); };\ng();\nsink(s);",
+        "T *t = make();\nrun([c = *t]{ sink(c.v); });\nt->v = src();",
+        "T *t = make();\nrun([c = *t]() mutable { c.v = src(); });\nsink(t->v);",
     ] {
         check_cpp(body);
+    }
+    for (list, field) in [("*this", "v"), ("self = *this", "self.v")] {
+        check(
+            "cpp",
+            &format!(
+                "struct S {{\n  std::string v;\n  void f() {{\n    run([{list}]{{ sink({field}); }});\n    \
+                 v = src();\n  }}\n}};\n"
+            ),
+        );
+    }
+}
+
+#[test]
+fn what_a_cpp_lambda_passes_its_pointer_to_writes_to_the_same_object() {
+    const DECLS: &str = "struct T { std::string v, w; };\n\
+         void fill(std::shared_ptr<T> t) { t->v = src(); }\n\
+         void show(std::shared_ptr<T> t) { sink(t->v); sink(t->w); }\n";
+    for (code, sinks) in [
+        // `show` has the sink that is reached.
+        (
+            "void f(std::shared_ptr<T> p) { run([p] { fill(p); }); show(p); }",
+            1,
+        ),
+        (
+            "void f(std::shared_ptr<T> p) { run([p] { fill(p); }); sink(p->v); }",
+            1,
+        ),
+        (
+            "void f(std::shared_ptr<T> p) { run([=] { fill(p); }); sink(p->w); }",
+            0,
+        ),
+        (
+            "void f(std::shared_ptr<T> p) { auto g = [q = p] { fill(q); }; sink(p->v); g(); }",
+            0,
+        ),
+        (
+            "void f(std::shared_ptr<T> p) { run([p] { p->v = src(); }); show(p); }",
+            1,
+        ),
+        // Another lambda sees it as well.
+        (
+            "void f(std::shared_ptr<T> p) { run([&] { show(p); }); run([p] { fill(p); }); }",
+            1,
+        ),
+        (
+            "using P = char*;\nvoid f(P p) { run([p] { strcpy(p, src()); }); sink(p); }",
+            1,
+        ),
+        ("void f(T t) { run([t] { fill(t); }); sink(t.v); }", 0),
+    ] {
+        let code = format!("{DECLS}{code}\n");
+        let report = scan("cpp", &code);
+        assert_eq!(
+            report["findings"].as_array().unwrap().len(),
+            sinks,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn a_cpp_object_that_two_functions_may_share_is_reported() {
+    // It depends on the type whether the lambda has the same object or a copy.
+    for body in [
+        "void f(std::optional<T> o) {\n  run([o]{ sink(o->v); });\n  o->v = src();\n}",
+        "void f(X<T> o) {\n  run([o]{ show(o); });\n  o->v = src();\n}",
+        "void put(X& t) { t.v = src(); }\nvoid f(X o) {\n  run([o]{ show(o); });\n  put(o);\n}",
+        "void f(X<T> o) {\n  run([o]() mutable { o->v = src(); });\n  sink(o->v);\n}",
+    ] {
+        let code = format!("struct T {{ std::string v; }};\n{body}\nvoid g() {{ sink(1); }}\n");
+        let report = check("cpp", &code);
+        assert!(gaps(&code, &report).contains(&"o".to_string()), "{code}");
+    }
+    // Nothing is written to it after the lambda has its copy, or it is known to be a copy.
+    for body in [
+        "void f(X<T> o) {\n  o->v = src();\n  run([o]{ use(1); });\n}",
+        "void f(X<T> o) {\n  run([o]{ use(1); });\n  o = src();\n}",
+        "void f(T o) {\n  run([o]{ use(1); });\n  o.v = src();\n}",
+    ] {
+        let code = format!("struct T {{ std::string v; }};\n{body}\nvoid g() {{ sink(1); }}\n");
+        let report = check("cpp", &code);
+        assert_eq!(gaps(&code, &report), Vec::<String>::new(), "{code}");
     }
 }
 
@@ -815,7 +906,21 @@ fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
         "q := func(s string) string { var b B; b.Write(s); return b.String() }\nsink(q(src())) // reached",
         "q := func(s string) T { var t T; parse(s, &t); return t }\nsink(q(src())) // reached",
         "q := func(s string) string { var b B; b.Write(s); return b.String() }\nsink(q(\"a\"))",
-        // The result of the unknown call shows where the value went.
+        // A literal does not have the name of its result type.
+        "q := func(s string) string { return string(s) }\nsink(q(src())) // reached",
+        // Its result is used, which says nothing about where else the value went.
+        "q := func(s string) string { var b B; if err := b.Write(s); err != nil { return \"\" }; return b.String() }\nsink(q(src())) // reached",
+        "q := func(s string) string { var b B; err := enc(b, s); use(err); return b.String() }\nsink(q(src())) // reached",
+        "q := func(r *R) string { var b B; if err := r.Write(b); err != nil { return \"\" }; return b.String() }\nsink(q(src())) // reached",
+        // Arguments that share a parameter, or have none.
+        "q := func(m string, a ...any) string { return format(m, a...) }\nsink(q(\"%s %s\", \"x\", src())) // reached",
+        // What the function itself passes on.
+        "q := func(s string) string { var b B; run(func() { b.Write(s) }); return b.String() }\nsink(q(src())) // reached",
+        "q := func(s string) string { var b B; func(t string) { b.Write(t) }(s); return b.String() }\nsink(q(src())) // reached",
+        // The key of an element that is written.
+        "q := func(s string) []string { m := map[string]bool{}; m[s] = true; return keys(m) }\nsink(q(src())) // reached",
+        "q := func(s string) []string { m := map[string]bool{}; m[clean(s)] = true; return keys(m) }\nsink(q(src()))",
+        // Nothing of the value is left behind.
         "q := func(s string) string { return clean(upper(s)) }\nsink(q(src()))",
         "q := func(s string) string { t := upper(s); use(t); return \"a\" }\nsink(q(src())) // reached",
         "q := func(s string) string { if len(s) > 2 { return \"a\" }; return \"b\" }\nsink(q(src()))",
@@ -832,7 +937,31 @@ fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
     check_cpp("auto q = [&](auto s) { return table[s]; };\nsink(q(src())); // reached");
     check_python("q = lambda s: table[s]\nsink(q(src())) # reached");
     check_python("q = lambda s: table[1]\nsink(q(src()))");
-    // A call of a named function was never a guess, unless it assigns a variable outside.
+    for (body, reached) in [
+        ("return t[s]", true),
+        ("m = {}\n    m[s] = 1\n    return m", true),
+        ("return t[clean(s)]", false),
+    ] {
+        let mark = if reached { " # reached" } else { "" };
+        check_python(&format!(
+            "n = 0\ndef q(s):\n    nonlocal n\n    n += 1\n    {body}\nsink(q(src())){mark}"
+        ));
+    }
+    check_python("q = lambda *a: \"\".join(a)\nsink(q(\"a\", src())) # reached");
+    check_python("q = lambda *a: \"\".join(a)\nsink(q(\"a\", \"b\", src())) # reached");
+    check_python("q = lambda **k: k[\"a\"]\nsink(q(a=src())) # reached");
+    for body in [
+        "auto q = [](std::string s) { T t(s); return t.v; };\nsink(q(src())); // reached",
+        "auto q = [](std::string s) { T t(s, 1); return t.v; };\nsink(q(\"a\"));",
+        "auto q = [](auto s) { std::map<std::string, int> m; m[s] = 1; return m; };\nsink(q(src())); // reached",
+        "auto q = [](auto... a) { return cat(a...); };\nsink(q(src())); // reached",
+        "auto q = [](auto... a) { return cat(a...); };\nsink(q(\"a\", src())); // reached",
+        "auto q = []<class... A>(A&&... a) { return cat(std::forward<A>(a)...); };\nsink(q(\"a\", \"b\", src())); // reached",
+        "auto q = [](auto s, auto... a) { return cat(a...); };\nsink(q(\"a\", \"b\", \"c\"));",
+    ] {
+        check_cpp(body);
+    }
+    // A call of a named function was never a guess, unless it has a variable of another function.
     check_python("def q(s):\n    log(s)\n    return \"a\"\nsink(q(src()))");
     check_python(
         "n = 0\ndef q(s):\n    nonlocal n\n    n += 1\n    b = B()\n    b.add(s)\n    return b.get()\nsink(q(src())) # reached",

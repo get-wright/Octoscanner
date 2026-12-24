@@ -1,11 +1,12 @@
 //! How a call's arguments bind to what it calls, shared by the solver and the lost-taint pass so
 //! that they follow the same values.
 
-use crate::models::{LibraryCallModel, extract_buffer_lval};
+use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
-    CallInstr, CallResolution, CallSiteMeta, CapturedVar, FunctionCfg, Lval, ParamRef, Rval,
-    RvalKind, VarBase,
+    CallInstr, CallResolution, CallSiteMeta, CallTarget, CapturedVar, FunctionCfg, IlNodeId, Lval,
+    ParamRef, Rval, RvalKind, SymbolId, VarBase,
 };
+use std::collections::BTreeMap;
 
 /// One value a call passes, by its place in the [`CallInstr`].
 #[derive(Copy, Clone, Debug)]
@@ -47,6 +48,8 @@ pub(crate) struct Binding<'a> {
     pub(crate) params: Vec<Vec<Input>>,
     /// The variables of the caller that the target captures.
     pub(crate) captures: &'a [CapturedVar],
+    /// See [`Nesting::copied`](octo_core::Nesting::copied).
+    copied: &'a BTreeMap<SymbolId, Lval>,
     /// The keyword arguments that match no parameter. Positional arguments beyond the last
     /// parameter are in `params`.
     pub(crate) unmatched: Vec<Input>,
@@ -62,6 +65,7 @@ impl<'a> Binding<'a> {
         site: &CallSiteMeta,
         param_names: &[String],
         captures: &'a [CapturedVar],
+        copied: &'a BTreeMap<SymbolId, Lval>,
     ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
         let constructs = site.receiver_binds_self && call.receiver.is_none();
@@ -87,33 +91,52 @@ impl<'a> Binding<'a> {
         Self {
             params,
             captures,
+            copied,
             unmatched,
             constructs,
             returns: !matches!(site.resolution, CallResolution::FireAndForget(_)),
         }
     }
 
-    /// Where what the target writes through `param` lands in the caller. `None` for the
-    /// `self` of a constructor, which is the result, and for a temporary.
+    /// Where what the target writes through `param` lands in the caller. Nowhere for the `self` of
+    /// a constructor, which is the result, and for a temporary.
     pub(crate) fn written_to(
         &self,
         call: &CallInstr,
         param: ParamRef,
-        place: impl Fn(&Rval) -> Option<Lval>,
-    ) -> Option<Lval> {
-        let idx = match param {
-            ParamRef::Declared(idx) => idx as usize,
-            ParamRef::Captured(idx) => {
-                let var = self.captures.get(idx as usize)?;
-                return Some(Lval::local(var.symbol, None, var.origin));
+        place: fn(&Rval) -> Option<Lval>,
+    ) -> impl Iterator<Item = Lval> + use<> {
+        let (written, original) = match param {
+            ParamRef::Declared(idx) => {
+                let mut inputs = self.params.get(idx as usize).into_iter().flatten().rev();
+                (inputs.find_map(|input| place(input.rval(call)?)), None)
             }
+            ParamRef::Captured(idx) => match self.captures.get(idx as usize) {
+                Some(var) => (
+                    Some(Lval::local(var.symbol, None, var.origin)),
+                    self.copied.get(&var.symbol).cloned(),
+                ),
+                None => (None, None),
+            },
         };
-        self.params
-            .get(idx)?
-            .iter()
-            .rev()
-            .find_map(|input| place(input.rval(call)?))
-            .filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
+        let places = written.into_iter().chain(original);
+        places.filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
+    }
+}
+
+/// The model of the library function that `call`, the instruction `instr` of `cfg`, names.
+pub(crate) fn library_model(
+    models: &LibraryModelCatalog,
+    cfg: &FunctionCfg,
+    instr: IlNodeId,
+    call: &CallInstr,
+) -> Option<LibraryCallModel> {
+    match &call.callee {
+        // A variable that has the name of a library function is not that function.
+        CallTarget::Direct { name, .. } if !cfg.nesting.called.contains_key(&instr) => {
+            models.model_for(name)
+        }
+        _ => None,
     }
 }
 

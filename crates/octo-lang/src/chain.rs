@@ -184,15 +184,11 @@ pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
 }
 
 /// An instruction that says that no flow is followed from `index`, which an element of something is
-/// read with, if the reading `function` is a literal. What calls it relies on its body alone.
-pub(crate) fn unfollowed_index(
-    ast: &NormalizedAst,
-    function: Option<AstNodeId>,
-    index: Rval,
-) -> Option<IlInstrKind> {
-    let is_literal = function.is_some_and(|id| ast.node(id).kind == AstNodeKind::Lambda);
+/// read or written with. Only a function that [returns what is not
+/// followed](octo_core::Nesting::returns_unfollowed) needs it.
+pub(crate) fn unfollowed_index(returns_unfollowed: bool, index: Rval) -> Option<IlInstrKind> {
     let is_known = matches!(index.kind, RvalKind::Literal);
-    (is_literal && !is_known).then(|| IlInstrKind::Opaque {
+    (returns_unfollowed && !is_known).then(|| IlInstrKind::Opaque {
         code: IncompleteCode::UnsupportedLanguageConstruct,
         inputs: vec![index],
         dst: None,

@@ -10,7 +10,7 @@
 use crate::bind::BoundTaintSpecs;
 use crate::call::{
     Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
-    filled_receiver,
+    filled_receiver, library_model,
 };
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
@@ -727,6 +727,12 @@ impl Function<'_> {
             return;
         }
         *env.entry(base).or_default() |= origins;
+        if let VarBase::Local(symbol) = base
+            && let Some(&span) = self.cfg.nesting.parted.get(&symbol)
+            && instr.origin.range.start >= span.start
+        {
+            self.unsupported(self.cfg.file, span, origins);
+        }
         self.record_write(base, origins, true);
         self.escape(instr, base, origins);
     }
@@ -807,10 +813,7 @@ impl Function<'_> {
                     .iter()
                     .map(|(_, value)| self.eval(value, env))
                     .collect();
-                let model = match &call.callee {
-                    CallTarget::Direct { name, .. } => self.library_models.model_for(name),
-                    CallTarget::Dynamic(_) | CallTarget::Inner { .. } => None,
-                };
+                let model = library_model(self.library_models, self.cfg, instr.id, call);
                 let result = if sanitized {
                     0
                 } else if source != 0 {
@@ -848,7 +851,13 @@ impl Function<'_> {
                         for &target in targets {
                             let meta = self.model.func(target);
                             let captures = captures_of(self.model, self.cfgs, self.func, target);
-                            let binding = Binding::new(call, site, &meta.param_names, captures);
+                            let binding = Binding::new(
+                                call,
+                                site,
+                                &meta.param_names,
+                                captures,
+                                &self.cfg.nesting.copied,
+                            );
                             let declared: Vec<Origins> = binding
                                 .params
                                 .iter()
@@ -895,9 +904,19 @@ impl Function<'_> {
                                 let origins = substitute(written, &actuals);
                                 if binding.constructs && param == ParamRef::Declared(0) {
                                     result |= origins;
-                                } else if let Some(lval) =
-                                    binding.written_to(call, param, extract_buffer_lval)
+                                    continue;
+                                }
+                                let mut places = binding
+                                    .written_to(call, param, extract_buffer_lval)
+                                    .peekable();
+                                if places.peek().is_none()
+                                    && matches!(call.callee, CallTarget::Inner { .. })
                                 {
+                                    // Whatever runs it passes the arguments.
+                                    let at = instr.origin;
+                                    self.unsupported(at.file, at.range, origins);
+                                }
+                                for lval in places {
                                     written_out |= origins;
                                     if origins != 0
                                         && matches!(param, ParamRef::Captured(_))
@@ -909,10 +928,6 @@ impl Function<'_> {
                                     } else {
                                         self.store(instr, lval.base, origins, env);
                                     }
-                                } else if matches!(call.callee, CallTarget::Inner { .. }) {
-                                    // Whatever runs it passes the arguments.
-                                    let at = instr.origin;
-                                    self.unsupported(at.file, at.range, origins);
                                 }
                             }
                         }

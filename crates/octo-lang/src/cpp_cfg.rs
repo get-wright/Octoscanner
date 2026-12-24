@@ -19,8 +19,8 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
     FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
-    LoopKind, Lval, LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
-    SymbolId, SymbolInfo, TempId, Terminator, VarBase,
+    LoopKind, Lval, LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId,
+    ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -1151,8 +1151,10 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
     written_through: std::collections::BTreeSet<SymbolId>,
-    /// Variables that a lambda has copied and that no flow is followed through afterwards.
-    unfollowed: Vec<(SymbolId, ByteSpan)>,
+    /// See [`Nesting::copied`].
+    copied: BTreeMap<SymbolId, Lval>,
+    /// See [`Nesting::parted`].
+    parted: BTreeMap<SymbolId, ByteSpan>,
     /// The lambdas in the function, each after the one it is in.
     lambdas: Vec<(FunctionCfg, CppCallableMeta)>,
     /// The classes defined in the function or its lambdas. Their methods see no variable of it.
@@ -1163,9 +1165,8 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
 struct Captured {
     /// The `this` of the lambda.
     this_sym: Option<SymbolId>,
-    /// The copies that refer to an object which also goes by another name, each with the place of
-    /// the capture. What the lambda writes to the object is not seen under that name.
-    unfollowed: Vec<(SymbolId, ByteSpan)>,
+    /// Its [`Nesting::parted`].
+    parted: BTreeMap<SymbolId, ByteSpan>,
 }
 
 impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
@@ -1216,7 +1217,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_ns: Vec::new(),
             local_using_decls: Vec::new(),
             written_through: init.reference_params,
-            unfollowed: Vec::new(),
+            copied: BTreeMap::new(),
+            parted: BTreeMap::new(),
             lambdas: Vec::new(),
             local_classes: Vec::new(),
         }
@@ -1312,7 +1314,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             self.resolver,
             self.incomplete,
         );
-        builder.unfollowed = captured.unfollowed;
+        builder.parted = captured.parted;
         if let Some(list) = list {
             builder.assign_defaults(list);
         }
@@ -1353,7 +1355,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let ast = self.ast;
         let mut captured = Captured {
             this_sym: self.this_sym,
-            unfollowed: Vec::new(),
+            parted: BTreeMap::new(),
         };
         let &[list, .., body] = ast.child_ids(lambda) else {
             return captured;
@@ -1387,7 +1389,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                         self.capture_value(
                             (lambda, copies),
                             text,
-                            value,
+                            (named, value),
                             by_reference,
                             types,
                             &mut captured,
@@ -1395,15 +1397,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     }
                 }
                 // `[y = value]`
-                (_, &[name, value]) => {
-                    let ty = self.infer_expr_type(value);
-                    let value = self.lower_expr(value);
+                (_, &[name, node]) => {
+                    let ty = self.infer_expr_type(node);
+                    let value = self.lower_expr(node);
                     let name = ast.node_text(name).trim();
                     let by_reference = text.starts_with('&');
                     let sym = self.capture_value(
                         (lambda, copies),
                         name,
-                        value,
+                        (node, value),
                         by_reference,
                         types,
                         &mut captured,
@@ -1425,38 +1427,51 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let origin = ast.origin_span(list);
                     let value =
                         Rval::new(None, origin, RvalKind::Var(Lval::local(sym, None, origin)));
-                    self.capture_value((lambda, copies), name, value, false, types, &mut captured);
+                    self.capture_value(
+                        (lambda, copies),
+                        name,
+                        (node, value),
+                        false,
+                        types,
+                        &mut captured,
+                    );
                 }
             }
         }
         captured
     }
 
-    /// Binds `name` in the scope `copies` of `lambda` to `value`.
+    /// Binds `name` in the scope `copies` of `lambda` to `value`, which `node` stands for.
     ///
     /// A copy of a pointer points to the same object, so the lambda shares it with the function
-    /// around it. If one of the two comes to point to something else, each has its own variable,
-    /// and what is written to the object they had in common is reported as not followed.
+    /// around it. If one of the two comes to point to something else, or if it is not known
+    /// whether this is a pointer, each has its own variable. What is written to the object they
+    /// may have in common is then followed out of a lambda that cannot change its copy, and
+    /// reported as not followed otherwise.
     fn capture_value(
         &mut self,
         (lambda, copies): (AstNodeId, ScopeId),
         name: &str,
-        value: Rval,
+        (node, value): (AstNodeId, Rval),
         by_reference: bool,
         types: &mut FxHashMap<SymbolId, String>,
         captured: &mut Captured,
     ) -> SymbolId {
         let function = function_around(self.ast, lambda);
-        let is_pointer = !by_reference && self.is_pointer_in(function, lambda, name, &value);
+        let is_pointer = match by_reference {
+            true => None,
+            false => self.is_pointer_in(function, lambda, name, node),
+        };
         let named = value.origin_ast.map(|node| self.ast.node_text(node).trim());
         let outer = named.unwrap_or(name);
         let place = match &value.kind {
-            RvalKind::Var(lval) if matches!(lval.base, VarBase::Local(_)) => Some(lval),
+            RvalKind::Var(lval) if matches!(lval.base, VarBase::Local(_)) => Some(lval.clone()),
             _ => None,
         };
-        if let Some(place) = place
+        if let Some(place) = &place
             && (by_reference
-                || is_pointer && !parts_with_copy(self.ast, (function, outer), (lambda, name)))
+                || is_pointer == Some(true)
+                    && !parts_with_copy(self.ast, (function, outer), (lambda, name)))
         {
             if let (VarBase::Local(sym), []) = (place.base, &place.offsets[..]) {
                 self.resolver.bind(copies, name, sym);
@@ -1466,41 +1481,66 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             self.resolver.aliases.insert(alias, place.clone());
             return alias;
         }
+        let may_point = is_pointer != Some(false);
         let origin = value.origin.range;
-        let source = place.and_then(|place| match place.base {
+        let source = place.as_ref().and_then(|place| match place.base {
             VarBase::Local(sym) => Some(sym),
             _ => None,
         });
         let copy = self.copy_capture(copies, name, value, types);
-        if by_reference || is_pointer {
-            captured.unfollowed.push((copy, origin));
+        if may_point {
+            match place {
+                Some(place) if !by_reference && !is_mutable(self.ast, lambda) => {
+                    self.copied.insert(copy, place);
+                }
+                _ => {
+                    captured.parted.insert(copy, origin);
+                }
+            }
             if let Some(source) = source {
-                self.unfollowed.push((source, origin));
+                self.parted.entry(source).or_insert(origin);
             }
         }
         copy
     }
 
-    /// Whether the captured `name`, which is set to `value`, is used as a pointer in `function`.
-    /// That is what tells a smart pointer or an iterator from a value. A lambda that is not
-    /// `mutable` cannot change its own copies either, only what they point to.
+    /// Whether `node`, which a lambda in `function` captures as `name`, is a pointer. `None` if
+    /// that is not known: what has an operator `->` may be a smart pointer or an iterator, but
+    /// also hold the object itself. With `auto` in place of a type, the use decides.
     fn is_pointer_in(
         &mut self,
         function: AstNodeId,
         lambda: AstNodeId,
         name: &str,
-        value: &Rval,
-    ) -> bool {
+        node: AstNodeId,
+    ) -> Option<bool> {
         let ast = self.ast;
         if self.resolver.pointers.as_ref().map(|(of, _)| *of) != Some(function) {
             self.resolver.pointers = Some((function, pointer_names(ast, function)));
         }
         let names = &self.resolver.pointers.as_ref().expect("set above").1;
-        let source = value.origin_ast.map(|node| ast.node_text(node).trim());
-        let is_pointer = |name: &str| names.pointers.contains(name) && !names.arrays.contains(name);
-        is_pointer(name)
-            || source.is_some_and(is_pointer)
-            || !is_mutable(ast, lambda) && writes_part_of(ast, lambda, name)
+        let source = ast.node_text(node).trim();
+        if names.arrays.contains(name) || names.arrays.contains(source) {
+            return Some(false);
+        }
+        // A lambda that is not `mutable` cannot change its own copies, only what they point to.
+        if !is_mutable(ast, lambda) && writes_part_of(ast, lambda, name) {
+            return Some(true);
+        }
+        let is_used = names.pointers.contains(name) || names.pointers.contains(source);
+        match self.infer_expr_type(node).as_deref() {
+            Some(ty) if ty.ends_with('*') => Some(true),
+            Some("auto") | None => is_used.then_some(true),
+            Some(ty) => {
+                let using = [self.base_using_ns, &self.local_using_ns].concat();
+                let is_value = is_scalar_type(ty)
+                    || !is_used
+                        && self
+                            .known_types
+                            .is_known_class_in_scope(ty, self.ns_stack, &using);
+                is_value.then_some(false)
+            }
+        }
     }
 
     fn copy_capture(
@@ -2374,40 +2414,45 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             // External/stdlib class construction like `std::ifstream ifs(p);`: emit a direct
             // call ONLY for known stdlib constructors so ordinary function prototypes like
             // `int helper(int x);` or `Widget make_widget(int x);` never become spurious calls.
-            if is_known_cpp_stdlib_ctor(norm_type) {
-                let (var_ident, arg_exprs) = extract_ctor_var_and_args(self.ast, decl_node);
-                if let Some(ident_node) = var_ident {
-                    let sym = self
-                        .resolver
-                        .define_local(self.cur_scope, ident_node, false);
-                    self.var_types.insert(sym, var_type.clone());
-                    let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
-                    let mut arg_types = Vec::with_capacity(arg_exprs.len());
-                    for a in arg_exprs {
-                        arg_types.push(self.infer_expr_type(a));
-                        arg_rvals.push(self.lower_expr(a));
-                    }
-                    let dst_lv = Lval::local(sym, Some(ident_node), origin);
-                    let instr_id = self.push_instr(
-                        Some(decl_id),
-                        origin,
-                        IlInstrKind::Call(Box::new(CallInstr {
-                            dst: Some(dst_lv),
-                            callee: CallTarget::Direct {
-                                name: norm_type.to_string(),
-                                origin_ast: Some(type_node),
-                                origin: self.ast.origin_span(type_node),
-                            },
-                            receiver: None,
-                            args: arg_rvals,
-                            kwargs: Vec::new(),
-                        })),
-                    );
-                    self.call_arg_types.insert(instr_id, arg_types);
-                    self.call_kind
-                        .insert(instr_id, CppCallKind::FreeOrQualified);
-                    return;
+            // `Widget w(x);` declares no function if `x` is a variable.
+            let (var_ident, arg_exprs) = extract_ctor_var_and_args(self.ast, decl_node);
+            let is_variable = |&arg: &AstNodeId| {
+                let name = self.ast.node_text(arg).trim();
+                self.resolver.local(self.cur_scope, name).is_some()
+            };
+            if (is_known_cpp_stdlib_ctor(norm_type) || arg_exprs.iter().any(is_variable))
+                && let Some(ident_node) = var_ident
+            {
+                let sym = self
+                    .resolver
+                    .define_local(self.cur_scope, ident_node, false);
+                self.var_types.insert(sym, var_type.clone());
+                let mut arg_rvals = Vec::with_capacity(arg_exprs.len());
+                let mut arg_types = Vec::with_capacity(arg_exprs.len());
+                for a in arg_exprs {
+                    arg_types.push(self.infer_expr_type(a));
+                    arg_rvals.push(self.lower_expr(a));
                 }
+                let dst_lv = Lval::local(sym, Some(ident_node), origin);
+                let instr_id = self.push_instr(
+                    Some(decl_id),
+                    origin,
+                    IlInstrKind::Call(Box::new(CallInstr {
+                        dst: Some(dst_lv),
+                        callee: CallTarget::Direct {
+                            name: norm_type.to_string(),
+                            origin_ast: Some(type_node),
+                            origin: self.ast.origin_span(type_node),
+                        },
+                        receiver: None,
+                        args: arg_rvals,
+                        kwargs: Vec::new(),
+                    })),
+                );
+                self.call_arg_types.insert(instr_id, arg_types);
+                self.call_kind
+                    .insert(instr_id, CppCallKind::FreeOrQualified);
+                return;
             }
             self.lower_declaration(decl_id);
             return;
@@ -2558,6 +2603,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             };
         }
         let mut rhs_rv = self.lower_expr(kids[1]);
+        if let (AstNodeKind::Subscript, &[_, index, ..]) =
+            (self.ast.node(kids[0]).kind, self.ast.child_ids(kids[0]))
+        {
+            self.lower_index(index);
+        }
         let stepped = stepped_pointer(self.ast, kids[0]);
         if let Some(dst_lv) = self.lower_lval(stepped.unwrap_or(kids[0])) {
             if self.ast.node(id).kind == AstNodeKind::AugAssign || stepped.is_some() {
@@ -2581,6 +2631,20 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             return Rval::new(Some(id), origin, RvalKind::Var(dst_lv));
         }
         rhs_rv
+    }
+
+    fn is_lambda(&self) -> bool {
+        let is_lambda = |id| self.ast.node(id).kind == AstNodeKind::Lambda;
+        self.origin_ast.is_some_and(is_lambda)
+    }
+
+    /// Evaluates what an element is read or written with.
+    fn lower_index(&mut self, index: AstNodeId) {
+        let index = self.lower_expr(index);
+        let at = index.origin;
+        if let Some(kind) = unfollowed_index(self.is_lambda(), index) {
+            self.push_instr_flags(None, at, false, true, kind);
+        }
     }
 
     fn lower_lval(&mut self, id: AstNodeId) -> Option<Lval> {
@@ -2697,12 +2761,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
-                if kids.len() >= 2 {
-                    let index = self.lower_expr(kids[1]);
-                    let at = index.origin;
-                    if let Some(kind) = unfollowed_index(self.ast, self.origin_ast, index) {
-                        self.push_instr_flags(None, at, false, true, kind);
-                    }
+                if let Some(&index) = kids.get(1) {
+                    self.lower_index(index);
                 }
                 if let Some(lv) = self.lower_lval(id) {
                     Rval::new(Some(id), origin, RvalKind::Var(lv))
@@ -3055,6 +3115,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let live_out_words = 0usize;
         let live_out = Vec::new();
         let exit = self.cur_bb;
+        let returns_unfollowed = self.is_lambda();
         let cfg = FunctionCfg {
             param_spans: Vec::new(),
             callable: self.callable,
@@ -3074,12 +3135,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             chain_bases: Default::default(),
             whole_args: Default::default(),
             written_through: self.written_through,
-            unfollowed: self
-                .unfollowed
-                .into_iter()
-                .map(|(sym, span)| (VarBase::Local(sym), span))
-                .collect(),
-            nesting: Default::default(),
+            unfollowed: Default::default(),
+            nesting: Nesting {
+                copied: self.copied,
+                parted: self.parted,
+                returns_unfollowed,
+                ..Default::default()
+            },
         };
         BuiltCppCfg {
             cfg,
@@ -3463,7 +3525,6 @@ fn find_fn_declarator_cpp(
     None
 }
 
-/// Whether a parameter is declared by reference (`T& x`, `char*& x`).
 /// The variables of a function that are used as pointers, and its arrays, which are not.
 struct PointerNames<'a> {
     pointers: FxHashSet<&'a str>,
@@ -3619,6 +3680,7 @@ fn writes_part_of(ast: &NormalizedAst, function: AstNodeId, name: &str) -> bool 
     })
 }
 
+/// Whether a variable is declared by reference (`T& x`, `char*& x`).
 fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let n = ast.node(id);
     let is_declarator = n.kind == AstNodeKind::Container
@@ -3735,17 +3797,18 @@ pub(crate) fn extract_declarator_ident(
         };
         return extract_declarator_ident(ast, target, false);
     }
-    if node.kind == AstNodeKind::Container
-        && matches!(
-            node.detail,
-            AstNodeDetail::Container(
-                ContainerKind::DeclPointer
-                    | ContainerKind::DeclArray
-                    | ContainerKind::DeclFn
-                    | ContainerKind::DeclParen
-            )
-        )
-    {
+    let is_declarator = match node.detail {
+        AstNodeDetail::Container(
+            ContainerKind::DeclPointer
+            | ContainerKind::DeclArray
+            | ContainerKind::DeclFn
+            | ContainerKind::DeclParen,
+        ) => true,
+        // A parameter pack, `T... x`.
+        AstNodeDetail::Container(ContainerKind::Other) => ast.node_text(id).starts_with("..."),
+        _ => false,
+    };
+    if node.kind == AstNodeKind::Container && is_declarator {
         for &c in ast.child_ids(id) {
             if ast.node(c).kind != AstNodeKind::Operator
                 && let Some(found) = extract_declarator_ident(ast, c, false)

@@ -1523,6 +1523,8 @@ fn extract_go_func_summary(
             .first()
             .is_some_and(|&c| ast.node(c).kind == AstNodeKind::Parameters);
 
+    // The first name in a literal is its result type.
+    let is_literal = cfg.name.is_none();
     let mut name = None;
     let mut recv_node = None;
     let mut params_node = None;
@@ -1532,7 +1534,7 @@ fn extract_go_func_summary(
 
     for &kid in kids {
         match ast.node(kid).kind {
-            AstNodeKind::Identifier if name.is_none() => {
+            AstNodeKind::Identifier if name.is_none() && !is_literal => {
                 name = Some(ast.node_text(kid).to_string());
             }
             AstNodeKind::Parameters => {
@@ -3150,13 +3152,6 @@ impl<'a> GoResolver<'a> {
         }
 
         // Case 2: Unqualified call `fn(...)`
-        if GO_BUILTINS.contains(&full_name)
-            || is_builtin_scalar_type(full_name)
-            || full_name == "any"
-        {
-            return (CallResolution::Resolved(Vec::new()), false, None);
-        }
-
         // Same-package function (including multi-file same-package calls).
         if let Some(pkg) = self.packages.get(&file.pkg_dir) {
             if let Some(&fid) = pkg.funcs.get(full_name) {
@@ -3178,6 +3173,14 @@ impl<'a> GoResolver<'a> {
                     return (CallResolution::Resolved(Vec::new()), false, None);
                 }
             }
+        }
+
+        // A name of the package or the file hides the predeclared one.
+        if GO_BUILTINS.contains(&full_name)
+            || is_builtin_scalar_type(full_name)
+            || full_name == "any"
+        {
+            return (CallResolution::Resolved(Vec::new()), false, None);
         }
 
         // Calling a function-valued parameter (`func run(cb func(string)) { cb(x) }`).

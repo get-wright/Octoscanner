@@ -304,8 +304,8 @@ pub struct FunctionCfg {
     /// have moved from where it first pointed. A write that goes there and ends the value leaves
     /// nothing of the old one.
     pub whole_args: FxHashSet<AstNodeId>,
-    /// Variables of this callable that another callable in the file reads without defining and
-    /// that no flow is followed through (module globals), with the span of one such read.
+    /// Variables of this callable that no flow is followed through, with the place that shows it:
+    /// another callable in the file reads a module variable, or a pointer to the variable.
     pub unfollowed: BTreeMap<VarBase, ByteSpan>,
     pub nesting: Nesting,
 }
@@ -326,6 +326,16 @@ pub struct Nesting {
     /// function in it captures variables that no longer exist where it is called. What the call
     /// returns comes from the value of the variable.
     pub called: BTreeMap<IlNodeId, SymbolId>,
+    /// The copies that inner functions of this one capture and cannot change, each with what was
+    /// copied. If such a function writes to one, the copy is a pointer, and what is written goes
+    /// to the object that both point to.
+    pub copied: BTreeMap<SymbolId, Lval>,
+    /// Variables that may point to the same object as a variable of another function, from a place
+    /// in the code on. What this function writes to the object after that is not followed.
+    pub parted: BTreeMap<SymbolId, ByteSpan>,
+    /// Whether what is passed to this function is expected in its result where the body gives it
+    /// to unknown code: it is a function literal, or a Python function with `nonlocal`.
+    pub returns_unfollowed: bool,
 }
 
 /// A parameter of a function: a declared one, or a variable it captures, which acts as one.

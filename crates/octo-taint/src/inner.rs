@@ -154,8 +154,11 @@ impl<'a> InnerRuns<'a> {
                 let mut may_change = false;
                 for_each_written(instr, &mut |base| may_change |= captured.contains(&base));
                 for &target in targets_of(instr) {
-                    let mut vars = captures_of(model, cfgs, func, target).iter();
-                    may_change |= vars.any(|var| captured.contains(&VarBase::Local(var.symbol)));
+                    for var in captures_of(model, cfgs, func, target) {
+                        let original = cfg.nesting.copied.get(&var.symbol).map(|place| place.base);
+                        let mut written = [VarBase::Local(var.symbol)].into_iter().chain(original);
+                        may_change |= written.any(|base| captured.contains(&base));
+                    }
                 }
                 if may_change {
                     let live =
