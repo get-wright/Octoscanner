@@ -157,6 +157,15 @@ impl CppProjectTypes {
             .or_else(|| self.class_fields.get(short_cpp_name(norm)))
     }
 
+    /// Whether a loop can go through a `class_name`, because it has a member `begin`.
+    fn is_range(&self, class_name: &str) -> bool {
+        // A method that returns a pointer is listed as a field.
+        self.methods_in_hierarchy(class_name).contains("begin")
+            || self
+                .fields_of(class_name)
+                .is_some_and(|fields| fields.contains("begin"))
+    }
+
     /// Collects all known member methods of `class_name` including inherited base class methods.
     pub(crate) fn methods_in_hierarchy(&self, class_name: &str) -> FxHashSet<String> {
         let mut methods = FxHashSet::default();
@@ -3126,7 +3135,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 
     /// The type of what a loop over `range` goes through: `T` for an array of `T`, and for a
-    /// template with the single argument `T` that is not defined in the project.
+    /// template with the single argument `T` that is not defined in the project. If `T` has its own
+    /// `begin`, the template may also be a view of a `T`, so it is not known.
     fn element_type_of(&self, range: AstNodeId) -> Option<String> {
         let ty = self.infer_expr_type(range)?;
         if let Some(element) = ty.strip_suffix('*') {
@@ -3135,7 +3145,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let (container, rest) = ty.split_once('<')?;
         let element = rest.strip_suffix('>')?.trim();
         let is_single = !element.contains(',') && !self.known_types.is_known_class(container);
-        is_single.then(|| element.to_string())
+        (is_single && !self.known_types.is_range(element)).then(|| element.to_string())
     }
 
     /// The object type built by calling `callee`: `S(..)` or `std::make_unique<S>(..)`.

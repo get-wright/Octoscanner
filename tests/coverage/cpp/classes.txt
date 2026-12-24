@@ -934,3 +934,24 @@ int main() {
     std::vector<other> o(1);
     for (auto &x : o) x.run("x");
 }
+
+=== receiver-range-for-over-a-view
+#include <ranges>
+#include <vector>
+struct Row {
+    void run(const std::string &s) { sink(s); } //~ report, gap no-issue: what a loop over a range that is a class goes through
+};
+struct Bag {
+    Row rows[2];
+    Row *begin();
+    Row *end();
+    void run(const std::string &s) { sink(s); }
+};
+Row *Bag::begin() { return rows; }
+Row *Bag::end() { return rows + 2; }
+int main() {
+    Bag bag;
+    bag.run("x");
+    std::ranges::ref_view<Bag> view(bag);
+    for (auto &row : view) row.run(src());
+}
