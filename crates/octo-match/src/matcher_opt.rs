@@ -5,7 +5,7 @@ use crate::compiled_plan::{
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
-use crate::names::{Binding, bindings_equal, imported_matches, same_import};
+use crate::names::{Binding, Doubt, Same, bindings_equal, imported_matches, same_import};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
     is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
@@ -30,8 +30,8 @@ type Slots = Box<[Option<Binding>]>;
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct SlotEnv {
     slots: Slots,
-    /// It takes a name for an import that may be the file's own instead.
-    or_own: bool,
+    /// Sorted. None if the match is sure.
+    doubts: Box<[Doubt]>,
 }
 
 #[derive(Clone, Debug)]
@@ -53,8 +53,8 @@ struct MatchHit {
 struct SlotScratch {
     slots: Vec<Option<Binding>>,
     rollback: Vec<u16>,
-    /// How many of the names matched so far may be the file's own.
-    or_own: u32,
+    /// Those of what is matched so far.
+    doubts: Vec<Doubt>,
 }
 
 impl SlotScratch {
@@ -62,7 +62,7 @@ impl SlotScratch {
         Self {
             slots: Vec::new(),
             rollback: Vec::new(),
-            or_own: 0,
+            doubts: Vec::new(),
         }
     }
 
@@ -70,7 +70,7 @@ impl SlotScratch {
         self.slots.clear();
         self.slots.resize(slot_count, None);
         self.rollback.clear();
-        self.or_own = 0;
+        self.doubts.clear();
     }
 
     #[inline]
@@ -90,7 +90,7 @@ impl SlotScratch {
     fn snapshot(&self) -> SlotEnv {
         SlotEnv {
             slots: self.slots.as_slice().into(),
-            or_own: self.or_own > 0,
+            doubts: sorted(self.doubts.clone()),
         }
     }
 }
@@ -279,6 +279,17 @@ impl FileIndex {
             {
                 by_kind[b as usize].push(id);
             }
+            // `m.alias` may be `lib`, which rules write as an identifier.
+            if needs_kinds
+                && kind == AstNodeKind::Attribute
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::Identifier)]
+                && ast
+                    .names
+                    .of(id)
+                    .any(|found| ast.names.parent(found.name).is_none())
+            {
+                by_kind[b as usize].push(id);
+            }
             // An `elif` is also a candidate for `if` rules.
             if needs_kinds
                 && ast.language == LanguageId::Python
@@ -409,7 +420,7 @@ impl<'a> OptRuleMatcher<'a> {
                     return Vec::new();
                 };
                 let mut hits = self.eval_pattern_ref(pref, *slot_count as usize);
-                hits.retain(|hit| !(surely && hit.env.or_own));
+                hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                 hits
             }
             CompiledFormulaPlan::Either {
@@ -518,7 +529,7 @@ impl<'a> OptRuleMatcher<'a> {
                         return Vec::new();
                     };
                     let mut inside_hits = self.eval_pattern_ref(iref, sc);
-                    inside_hits.retain(|hit| !(surely && hit.env.or_own));
+                    inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -571,6 +582,9 @@ impl<'a> OptRuleMatcher<'a> {
                     }
                 }
 
+                // Two patterns can each be sure of their match, but not that a name is the same.
+                matches.retain(|hit| !surely || hit.env.doubts.is_empty());
+
                 // 3. `pattern-not` exact-range exclusions via sorted binary-search join.
                 for not_refs in nots {
                     let Some(nref) = not_refs.iter().find(|p| p.language == self.ast.language)
@@ -599,9 +613,12 @@ impl<'a> OptRuleMatcher<'a> {
                             if !self.tick() {
                                 return Vec::new();
                             }
-                            // What only may be excluded stays, unless it only may match itself.
-                            let excludes = !neg.env.or_own || m.env.or_own || surely;
-                            if excludes && slots_compatible(self.ast, &m.env.slots, &neg.env.slots)
+                            // What only may be excluded stays, unless the match itself takes the
+                            // same for granted.
+                            let mut doubts = neg.env.doubts.to_vec();
+                            let is_known = |doubt: &Doubt| m.env.doubts.contains(doubt);
+                            if slots_agree(self.ast, &m.env.slots, &neg.env.slots, &mut doubts)
+                                && (surely || doubts.iter().all(is_known))
                             {
                                 excluded = true;
                                 break;
@@ -936,9 +953,12 @@ impl<'a> OptRuleMatcher<'a> {
         }
 
         for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
-            self.scratch.or_own += u32::from(filled.or_own);
+            let before = self.scratch.doubts.len();
+            self.scratch
+                .doubts
+                .extend(filled.or_own.then_some((src_id, src_id)));
             self.bind_filled(pat, &filled.holes, cont);
-            self.scratch.or_own -= u32::from(filled.or_own);
+            self.scratch.doubts.truncate(before);
         }
         self.match_plain(pat, pat_id, src_id, cont)
     }
@@ -1261,9 +1281,11 @@ impl<'a> OptRuleMatcher<'a> {
     /// Runs `cont` with `slot` bound to `bound`, if that agrees with any earlier binding.
     fn bind_slot(&mut self, slot: u16, bound: Binding, cont: &mut dyn FnMut(&mut Self)) {
         if let Some(existing) = self.scratch.slots[slot as usize] {
-            if same_value(self.ast, existing, bound) {
+            let before = self.scratch.doubts.len();
+            if agree(self.ast, existing, bound, &mut self.scratch.doubts) {
                 cont(self);
             }
+            self.scratch.doubts.truncate(before);
         } else {
             let mark = self.scratch.mark();
             self.scratch.slots[slot as usize] = Some(bound);
@@ -1619,53 +1641,41 @@ fn remap_env(env: &SlotEnv, remap: &[u16], target_slots: usize) -> SlotEnv {
     }
     SlotEnv {
         slots: slots.into_boxed_slice(),
-        or_own: env.or_own,
+        doubts: env.doubts.clone(),
     }
 }
 
+fn sorted(mut doubts: Vec<Doubt>) -> Box<[Doubt]> {
+    doubts.sort_unstable();
+    doubts.dedup();
+    doubts.into()
+}
+
 #[inline]
-fn merge_slots(
-    ast: &NormalizedAst,
-    SlotEnv { slots: a, or_own }: &SlotEnv,
-    SlotEnv {
-        slots: b,
-        or_own: other,
-    }: &SlotEnv,
-) -> Option<SlotEnv> {
-    let len = a.len().max(b.len());
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let av = a.get(i).copied().flatten();
-        let bv = b.get(i).copied().flatten();
-        match (av, bv) {
-            (Some(x), Some(y)) => {
-                if !same_value(ast, x, y) {
-                    return None;
-                }
-                out.push(Some(x));
-            }
-            (Some(x), None) => out.push(Some(x)),
-            (None, Some(y)) => out.push(Some(y)),
-            (None, None) => out.push(None),
-        }
+fn merge_slots(ast: &NormalizedAst, a: &SlotEnv, b: &SlotEnv) -> Option<SlotEnv> {
+    let mut doubts = [&*a.doubts, &*b.doubts].concat();
+    if !slots_agree(ast, &a.slots, &b.slots, &mut doubts) {
+        return None;
     }
+    let len = a.slots.len().max(b.slots.len());
+    let slot = |env: &SlotEnv, at: usize| env.slots.get(at).copied().flatten();
     Some(SlotEnv {
-        slots: out.into_boxed_slice(),
-        or_own: *or_own || *other,
+        slots: (0..len).map(|at| slot(a, at).or(slot(b, at))).collect(),
+        doubts: sorted(doubts),
     })
 }
 
-#[inline]
-fn slots_compatible(ast: &NormalizedAst, a: &[Option<Binding>], b: &[Option<Binding>]) -> bool {
-    let len = a.len().min(b.len());
-    for i in 0..len {
-        if let (Some(x), Some(y)) = (a[i], b[i])
-            && !same_value(ast, x, y)
-        {
-            return false;
-        }
-    }
-    true
+/// Whether the slots that both have agree, perhaps with more `doubts`.
+fn slots_agree(
+    ast: &NormalizedAst,
+    a: &[Option<Binding>],
+    b: &[Option<Binding>],
+    doubts: &mut Vec<Doubt>,
+) -> bool {
+    a.iter().zip(b).all(|slots| match slots {
+        (Some(a), Some(b)) => agree(ast, *a, *b, doubts),
+        _ => true,
+    })
 }
 
 #[inline]
@@ -1673,51 +1683,73 @@ fn operators_equal(a: &str, b: &str) -> bool {
     op_words(a).eq(op_words(b))
 }
 
-fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    let ca = ast.child_ids(a);
-    let cb = ast.child_ids(b);
-    ca.len() == cb.len()
-        && ca
-            .iter()
-            .zip(cb.iter())
-            .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
+fn children_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
+    let (ca, cb) = (ast.child_ids(a), ast.child_ids(b));
+    if ca.len() != cb.len() {
+        return Same::No;
+    }
+    let mut same = Same::Yes;
+    for (&x, &y) in ca.iter().zip(cb) {
+        same = same.min(nodes_equal(ast, x, y));
+        if same == Same::No {
+            break;
+        }
+    }
+    same
 }
 
-/// Whether two bindings of one metavariable agree.
-fn same_value(ast: &NormalizedAst, a: Binding, b: Binding) -> bool {
-    bindings_equal(ast, a, b).unwrap_or_else(|| nodes_structurally_equal(ast, a.node, b.node))
+/// Whether two bindings of one metavariable agree, perhaps with one more of `doubts`.
+fn agree(ast: &NormalizedAst, a: Binding, b: Binding, doubts: &mut Vec<Doubt>) -> bool {
+    let same = bindings_equal(ast, a, b).unwrap_or_else(|| nodes_equal(ast, a.node, b.node));
+    if same == Same::Perhaps {
+        doubts.push((a.node.min(b.node), a.node.max(b.node)));
+    }
+    same != Same::No
 }
 
 /// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
-fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    if a == b || same_import(ast, a, b) {
-        return true;
+fn nodes_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
+    if a == b {
+        return Same::Yes;
     }
+    match same_import(ast, a, b) {
+        Same::Yes => Same::Yes,
+        // `a` and `a` are the same, whatever the name stands for.
+        imported => imported.max(written_equal(ast, a, b)),
+    }
+}
+
+fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
     let na = ast.node(a);
     let nb = ast.node(b);
     if na.kind != nb.kind || na.detail != nb.detail {
-        return false;
+        return Same::No;
     }
     match na.kind {
-        AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
-        AstNodeKind::Literal => literal_equal(ast.language, ast.node_text(a), ast.node_text(b)),
-        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
+        AstNodeKind::Identifier => (ast.node_text(a) == ast.node_text(b)).into(),
+        AstNodeKind::Literal => {
+            literal_equal(ast.language, ast.node_text(a), ast.node_text(b)).into()
+        }
+        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)).into(),
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
         | AstNodeKind::AugAssign
-        | AstNodeKind::Attribute => {
-            ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        | AstNodeKind::Attribute
+            if ast.op_text(a) != ast.op_text(b) =>
+        {
+            Same::No
         }
         AstNodeKind::Slice
         | AstNodeKind::Yield
         | AstNodeKind::Comprehension
         | AstNodeKind::FormatString
-        | AstNodeKind::FormatInterpolation => {
-            written_around_children(ast, a) == written_around_children(ast, b)
-                && children_structurally_equal(ast, a, b)
+        | AstNodeKind::FormatInterpolation
+            if written_around_children(ast, a) != written_around_children(ast, b) =>
+        {
+            Same::No
         }
-        _ => children_structurally_equal(ast, a, b),
+        _ => children_equal(ast, a, b),
     }
 }
 

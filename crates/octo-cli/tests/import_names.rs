@@ -262,6 +262,15 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             "def g():\n    f = None\n    def h():\n        nonlocal f\n        from a import f\n    f(1)\n",
             &[6],
         ),
+        // `nonlocal` further in is about the same name of the outermost function.
+        (
+            "def o():\n    from a import f\n    def g():\n        nonlocal f\n        f(1)\n        class K:\n            nonlocal f\n            f = 1\n",
+            &[5],
+        ),
+        (
+            "def o():\n    from a import f\n    def g():\n        nonlocal f\n        f(1)\n        def h():\n            nonlocal f\n            f = 1\n",
+            &[5],
+        ),
         // A function runs when the module is done, not where it is written.
         (
             "from a import f\ndef g():\n    f(1)\nfrom b import f\n",
@@ -270,6 +279,24 @@ fn a_name_bound_to_something_else_is_not_the_import() {
         ("from b import f\ng = lambda: f(1)\nfrom a import f\n", &[2]),
         ("from a import f\ndef g():\n    f(1)\ndef f(x): pass\n", &[]),
         ("def g():\n    f(1)\nfrom a import f\n", &[2]),
+        // A default value is read where the function is written.
+        (
+            "from a import f\ndef g(f=f):\n    f(1)\nfrom b import f\n",
+            &[3],
+        ),
+        (
+            "from b import f\ndef g(f=f):\n    f(1)\nfrom a import f\n",
+            &[],
+        ),
+        ("def g(f=f):\n    f(1)\nfrom a import f\n", &[]),
+        (
+            "from a import f\ng = lambda f=f: f(1)\nfrom b import f\n",
+            &[2],
+        ),
+        (
+            "class C:\n    from a import f\n    def g(self, *, f: T = f):\n        f(1)\nfrom b import f\n",
+            &[4],
+        ),
     ] {
         assert_python("a.f(...)", source, lines);
     }
@@ -307,6 +334,32 @@ fn a_name_that_depends_on_a_branch_may_be_the_import() {
         (
             "while x:\n    if y:\n        from a import f\n        break\n    f = 1\nf(1)\n",
             &[6],
+        ),
+        // A `finally` always runs, but not all that is in it.
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    if x:\n        f = 1\nf(1)\n",
+            &[7],
+        ),
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    for x in y:\n        f = x\nf(1)\n",
+            &[7],
+        ),
+        (
+            "try:\n    g()\nfinally:\n    if x:\n        from a import f\n    else:\n        f = 1\nf(1)\n",
+            &[8],
+        ),
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    if x:\n        f = 1\n    else:\n        f = 2\nf(1)\n",
+            &[],
+        ),
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    del f\nf(1)\n",
+            &[],
+        ),
+        // After the block, the import on line 3 has not failed.
+        (
+            "from a import f\ntry:\n    from b import f\nfinally:\n    f(1)\n    if x:\n        f = 1\nf(2)\n",
+            &[5],
         ),
         // Neither branch leaves the import in place.
         (
@@ -632,6 +685,90 @@ fn a_name_passed_on_by_a_project_module_keeps_its_meaning() {
         ],
         &["user.py:2"],
     );
+}
+
+/// Two names that only may be the same: enough for a rule to match, but not for a sanitizer to
+/// clean or for `pattern-not` to leave a place out.
+#[test]
+fn names_that_may_be_the_same_hide_no_finding() {
+    let same = "from lib import f as a, f as b\n";
+    let maybe = "from lib import f as a, f as b\nif x:\n    a = own\n";
+    let modules = "import lib as a, lib as b\nif x:\n    a = own\n";
+    let imports = "from lib import f as b\nif x:\n    from lib import f as a\nelse:\n    from other import f as a\n";
+    let method = taint("src()", "sink(...)", Some("$X.clean($X, ...)"));
+    let mut joined = taint("src()", "sink(...)", None);
+    joined["pattern-sanitizers"] = json!([{"patterns": [
+        pattern("$F($X, ...)"), pattern("$F($Y, $X, ...)"),
+    ]}]);
+    let twice = taint("src()", "sink(...)", Some("clean($X, $X, ...)"));
+    let except = json!({"patterns": [
+        pattern("g($A, $B)"), {"pattern-not": "g($X, $X)"},
+    ]});
+    for (body, imports, code, found) in [
+        (&twice, same, "sink(clean(a, b, src()))", false),
+        (&twice, maybe, "sink(clean(a, b, src()))", true),
+        (&twice, maybe, "sink(clean(a, a, src()))", false),
+        (&twice, maybe, "sink(clean(k(a), k(b), src()))", true),
+        (&twice, modules, "sink(clean(a.h, b.h, src()))", true),
+        (&twice, imports, "sink(clean(a, b, src()))", true),
+        (&joined, same, "sink(clean(a, b, src()))", false),
+        (&joined, maybe, "sink(clean(a, b, src()))", true),
+        (&except, same, "g(a, b)", false),
+        (&except, maybe, "g(a, b)", true),
+        (&except, maybe, "g(b, b)", false),
+        (&pattern("g($X, $X)"), maybe, "g(a, b)", true),
+        (&pattern("g($X, $X)"), maybe, "g(a, c)", false),
+    ] {
+        let source = format!("{imports}{code}\n");
+        let line = source.lines().count() as u64;
+        let expected: &[u64] = if found { &[line] } else { &[] };
+        assert_lines("python", body.clone(), &source, expected);
+    }
+    // A doubt about one name says nothing about another one.
+    let source = "from lib import f as a, f as b\nfrom html import escape\nif x:\n    a = own\n    escape = own\ng(a, b, escape)\nescape(b)\n";
+    for (matches, except, lines) in [
+        ("g($X, $X, $Y)", "g($A, $B, html.escape)", &[6][..]),
+        ("g($X, $X, html.escape)", "g($A, $B, html.escape)", &[]),
+        ("g($X, $X, $Y)", "g($X, $X, $Y)", &[]),
+        ("html.escape($X)", "html.escape(lib.f)", &[]),
+        ("$F(lib.f)", "html.escape($X)", &[7]),
+    ] {
+        let body = json!({"patterns": [pattern(matches), {"pattern-not": except}]});
+        assert_lines("python", body, source, lines);
+    }
+    // The module in `$X.clean` comes from the name of the function.
+    let source = "import lib as a\nfrom lib import clean\nsink(clean(a, src()))\n";
+    assert_lines("python", method.clone(), source, &[]);
+    let source =
+        "import lib as a\nfrom lib import clean\nif x:\n    a = own\nsink(clean(a, src()))\n";
+    assert_lines("python", method, source, &[5]);
+}
+
+/// A rule that is only the name of the module, as opposed to one of what is in it.
+#[test]
+fn a_module_passed_on_by_a_project_module_is_found_alone() {
+    let user = "import m\nuse(m.alias)\nsink(m.alias)\nm.other\n";
+    for (body, expected) in [
+        (pattern("lib"), &["main.py:2", "main.py:3"][..]),
+        (taint("lib", "sink(...)", None), &["main.py:3"]),
+        (pattern("use(lib)"), &["main.py:2"]),
+    ] {
+        let rules = rule("python", body.clone());
+        for (module, expected) in [("lib", expected), ("json", &[])] {
+            let module = format!("import {module} as alias\nimport os as other\n");
+            let report = scan(&[("m.py", &module), ("main.py", user)], &rules, &[]);
+            let mut found = places(&report);
+            found.retain(|place| place.starts_with("main.py"));
+            assert_eq!(found, expected, "{body} with {module}");
+        }
+    }
+    // Also if it has the same name in the module that passes it on.
+    let files = [
+        ("m.py", "import lib\n"),
+        ("main.py", "import m\nsink(m.lib)\n"),
+    ];
+    let body = taint("lib", "sink(...)", None);
+    assert_places("python", body, &files, &["main.py:2"]);
 }
 
 #[test]
@@ -1091,6 +1228,21 @@ fn a_cpp_name_is_found_through_using_and_aliases() {
             "n::getenv(1);",
         ),
         (
+            "std::getenv(...)",
+            "namespace n { namespace m { using std::getenv; } }",
+            "n::m::getenv(1);",
+        ),
+        (
+            "std::filesystem::remove(...)",
+            "namespace n { namespace m { namespace fs = std::filesystem; } }",
+            "n::m::fs::remove(p);",
+        ),
+        (
+            "std::getenv(...)",
+            "namespace n { namespace m { using std::getenv; } } using n::m::getenv;",
+            "getenv(1);",
+        ),
+        (
             "app::run(...)",
             "namespace app { void run(int); }",
             "using namespace app; run(1);",
@@ -1131,6 +1283,108 @@ fn a_cpp_name_is_found_through_using_and_aliases() {
     let clean = taint("src()", "sink(...)", Some("app::clean(...)"));
     let source = "using app::clean;\nvoid f() {\n  sink(clean(src()));\n  sink(src());\n}\n";
     assert_lines("cpp", clean, source, &[4]);
+}
+
+/// A rule for any name on the way to where a function is declared finds it, as in Python.
+#[test]
+fn a_cpp_name_that_is_passed_on_keeps_every_name() {
+    for (header, call, names) in [
+        (
+            "namespace a { using lib::f; }\nusing a::f;",
+            "f(1);",
+            &["a::f", "lib::f"][..],
+        ),
+        (
+            "namespace a { using ::f; }\nusing a::f;",
+            "f(1);",
+            &["a::f", "f"],
+        ),
+        (
+            "namespace a { namespace b { using lib::f; } }\nnamespace x = a;",
+            "x::b::f(1);",
+            &["a::b::f", "lib::f"],
+        ),
+        (
+            "namespace a { namespace b = lib; }\nnamespace z = a::b;",
+            "z::f(1);",
+            &["a::b::f", "lib::f"],
+        ),
+        (
+            "namespace a { using lib::f; }\nnamespace b { using a::f; }",
+            "b::f(1);",
+            &["b::f", "a::f", "lib::f"],
+        ),
+    ] {
+        let source = format!("{header}\nvoid g() {{\n  {call}\n}}\n");
+        for name in names {
+            assert_cpp(&format!("{name}(...)"), &source, &[4]);
+        }
+        assert_cpp("other::f(...)", &source, &[]);
+        let clean = taint("src()", "sink(...)", Some(&format!("{}(...)", names[0])));
+        let source = source.replace(call, &format!("sink({});", call.replace("(1);", "(src())")));
+        assert_lines("cpp", clean, &source, &[]);
+    }
+}
+
+/// A namespace can take a name from another one and add an overload of its own.
+#[test]
+fn a_cpp_overload_next_to_a_using_is_still_called() {
+    for path in ["app::io", "app"] {
+        let (open, close) = match path {
+            "app" => ("namespace app {", "}"),
+            _ => ("namespace app { namespace io {", "} }"),
+        };
+        let source = format!(
+            "{open} using std::write;\nchar *write(char *x) {{ sink(x); return x; }} {close}\nvoid g() {{\n  {path}::write(src());\n}}\n"
+        );
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[2]);
+        // It may be either, so a rule finds it, but it does not clean.
+        assert_cpp("std::write(...)", &source, &[4]);
+        let clean = taint("src()", "sink(...)", Some("std::write(...)"));
+        let source = source
+            .replace("  app", "  sink(app")
+            .replace("src());", "src()));");
+        assert_lines("cpp", clean, &source, &[2, 4]);
+    }
+}
+
+#[test]
+fn a_cpp_template_parameter_ends_with_its_template() {
+    let body = "string s;";
+    for (template, inside) in [
+        ("template<class string> struct H { string a; };", false),
+        (
+            "template<class string = int> void h(string a) { string b; }",
+            false,
+        ),
+        ("template<int string> struct H {};", false),
+        ("template<class string> using V = K<string>;", false),
+        (
+            "template<class T> template<class string> void H<T>::h() { string b; }",
+            false,
+        ),
+        (
+            "struct K { template<class string> void h() { string b; } };",
+            false,
+        ),
+        ("template<class T> void h(T a) { string b; }", true),
+    ] {
+        for header in ["using namespace std;", "using std::string;"] {
+            let source = format!("{header}\n{template}\nvoid f() {{\n  {body}\n}}\n");
+            let lines: &[u64] = if inside { &[2, 4] } else { &[4] };
+            assert_cpp("std::string $X;", &source, lines);
+        }
+    }
+    // What the template declares is known after it.
+    for (template, lines) in [
+        ("template<class T> struct string {};", &[][..]),
+        ("template<class T> T string(T a) { return a; }", &[]),
+    ] {
+        let source = format!("using namespace std;\n{template}\nvoid f() {{\n  {body}\n}}\n");
+        assert_cpp("std::string $X;", &source, lines);
+    }
+    let own = "namespace n {\ntemplate<class T> T h(T x) {\n  return h(x);\n}\n}\nvoid f() {\n  n::h(1);\n}\n";
+    assert_cpp("n::h(...)", own, &[3, 7]);
 }
 
 #[test]
@@ -1326,6 +1580,57 @@ fn a_module_in_an_unrelated_folder_is_not_the_imported_one() {
         &["--python-root", "b"],
     );
     assert_eq!(places(&report), ["main.py:2"]);
+}
+
+/// A folder named with `--python-root` comes before any that is only found, also before the one
+/// of the file that imports.
+#[test]
+fn a_named_root_comes_before_the_folder_of_the_file() {
+    let ours = "def g(): return src()\n";
+    let other = "def g(): return 1\n";
+    let user = ("app/main.py", "from m import g\nsink(g())\n");
+    for (files, roots, expected) in [
+        (
+            [("lib/m.py", ours), ("app/m.py", other)],
+            &["lib"][..],
+            true,
+        ),
+        ([("lib/m.py", other), ("app/m.py", ours)], &["lib"], false),
+        // The one around the file, then the first.
+        (
+            [("lib/m.py", ours), ("app/m.py", other)],
+            &["lib", "app"],
+            false,
+        ),
+        ([("a/m.py", other), ("lib/m.py", ours)], &["lib", "a"], true),
+        (
+            [("a/m.py", ours), ("lib/m.py", other)],
+            &["lib", "a"],
+            false,
+        ),
+        // The folder of the file still counts if no named one has the module.
+        ([("lib/n.py", other), ("app/m.py", ours)], &["lib"], true),
+        ([("lib/m/n.py", other), ("app/m.py", ours)], &["lib"], true),
+    ] {
+        let named: Vec<&str> = roots
+            .iter()
+            .flat_map(|root| ["--python-root", root])
+            .collect();
+        let files = [files[0], files[1], user];
+        let expected: &[&str] = if expected { &["app/main.py:2"] } else { &[] };
+        let report = scan(
+            &files,
+            &rule("python", taint("src()", "sink(...)", None)),
+            &named,
+        );
+        assert_eq!(places(&report), expected, "{roots:?} {files:#?}");
+        // A rule follows the name to the same module.
+        let from = |text: &str| text.replace("def g(): return src()", "from api import g");
+        let files = files.map(|(path, text)| (path, from(text)));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, &**t)).collect();
+        let report = scan(&files, &rule("python", pattern("api.g(...)")), &named);
+        assert_eq!(places(&report), expected, "{roots:?} {files:#?}");
+    }
 }
 
 #[test]
@@ -1881,10 +2186,93 @@ fn a_cpp_call_and_a_rule_agree_on_what_a_name_means() {
             "using a::b::g;\nvoid f() { reg([g = k] { sink(g()); }); }\n",
             &[],
         ),
+        (
+            "namespace n { namespace m { using a::b::g; } }\nvoid f() { sink(n::m::g()); }\n",
+            &[3],
+        ),
     ] {
         let user = format!("namespace a {{ namespace b {{ S g() {{ return src(); }} }} }}\n{user}");
         assert_agree("cpp", "a::b::g", &[], ("a.cc", &user), lines);
     }
+}
+
+/// Of several `import *` that bring a name, the last one counts, for a call and for a rule.
+#[test]
+fn the_last_of_several_star_imports_counts() {
+    let modules = [
+        ("a.py", "def g(): return src()\n"),
+        ("b.py", "def g(): return 1\n"),
+    ];
+    let (a, b) = ("from a import *\n", "from b import *\n");
+    for (stars, lines) in [
+        (format!("{b}{a}"), &[5][..]),
+        (format!("{a}{b}"), &[]),
+        (format!("{a}{b}{a}"), &[6]),
+        (format!("{b}{a}{b}"), &[]),
+        (format!("{b}{a}{a}"), &[6]),
+    ] {
+        let user = format!("{stars}def f():\n    x = 1\n    sink(g())\n");
+        assert_agree("python", "a.g", &modules, ("u.py", &user), lines);
+        // Passed on by another module.
+        let user = "from n import g\nsink(g())\n";
+        let lines: &[u64] = if lines.is_empty() { &[] } else { &[2] };
+        let through = [modules[0], modules[1], ("n.py", &*stars)];
+        assert_agree("python", "a.g", &through, ("u.py", user), lines);
+    }
+    // One that may not run does not replace the others.
+    let either = "try:\n    from a import *\nexcept ImportError:\n    from b import *\n";
+    let perhaps = format!("{a}if x:\n    {b}");
+    for stars in [either, &perhaps] {
+        let user = format!("{stars}sink(g())\n");
+        let files = [modules[0], modules[1], ("u.py", &*user)];
+        let line = format!("u.py:{}", user.lines().count());
+        assert_places(
+            "python",
+            taint("src()", "sink(...)", None),
+            &files,
+            &[&line],
+        );
+    }
+    // Between them, the name is what the ones before bring.
+    let body = pattern("b.g(...)");
+    let user = format!("{a}{b}g(1)\n{a}g(2)\n");
+    let files = [modules[0], modules[1], ("u.py", &*user)];
+    assert_places("python", body, &files, &["u.py:3"]);
+}
+
+/// `global` in a function also decides for the functions in it, whatever the functions around it
+/// call by that name.
+#[test]
+fn a_global_name_stays_global_in_inner_functions() {
+    let user = |body: &str| {
+        format!(
+            "from m import g\ndef outer():\n    g = None\n    def middle():\n{body}    middle()\n"
+        )
+    };
+    for (body, lines) in [
+        ("        global g\n        sink(g())\n", &[6][..]),
+        (
+            "        global g\n        def inner():\n            sink(g())\n        inner()\n",
+            &[7],
+        ),
+        ("        global g\n        reg(lambda: sink(g()))\n", &[6]),
+        // Without `global`, or with an own variable, it is another one.
+        (
+            "        def inner():\n            sink(g())\n        inner()\n",
+            &[],
+        ),
+        (
+            "        global g\n        def inner(g):\n            sink(g())\n        inner(k)\n",
+            &[],
+        ),
+    ] {
+        let user = user(body);
+        let module = [("m.py", "def g(): return src()\n")];
+        assert_agree("python", "m.g", &module, ("a.py", &user), lines);
+    }
+    // What the function around it gives the name does not reach the global one.
+    let variable = "def outer():\n    v = src()\n    def middle():\n        global v\n        def inner():\n            sink(v)\n        inner()\n    middle()\nv = 1\n";
+    assert_lines("python", taint("src()", "sink(...)", None), variable, &[]);
 }
 
 /// Sources, sinks and sanitizers inside a function literal, whose names are imported outside it.

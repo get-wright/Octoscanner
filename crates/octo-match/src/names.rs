@@ -45,17 +45,37 @@ impl Binding {
     }
 }
 
+/// Whether two parts of the code are the same. The smaller answer of several counts where all are
+/// needed.
+#[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Same {
+    No,
+    /// They hold names that may stand for the same import, or for something else.
+    Perhaps,
+    Yes,
+}
+
+impl From<bool> for Same {
+    fn from(same: bool) -> Self {
+        if same { Self::Yes } else { Self::No }
+    }
+}
+
+/// What a match takes for granted: that these two parts of the code are the same or, if it is one
+/// part, that a name there is the import it may be.
+pub(crate) type Doubt = (AstNodeId, AstNodeId);
+
 /// Compares two bindings of one metavariable; `None` when both are whole nodes, whose structure
 /// decides. Rules that use one name for a string's content and for code are rejected.
-pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Option<bool> {
+pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Option<Same> {
     let content = |binding: Binding| {
         string_literal_parts(ast.language, ast.node_text(binding.node))
             .map(|parts| parts.iter().map(|p| p.body.as_ref()).collect::<String>())
     };
     match (a.what, b.what) {
-        _ if a == b => Some(true),
+        _ if a == b => Some(Same::Yes),
         (Bound::Node, Bound::Node) => None,
-        (Bound::Content, _) | (_, Bound::Content) => Some(content(a) == content(b)),
+        (Bound::Content, _) | (_, Bound::Content) => Some((content(a) == content(b)).into()),
         _ => {
             let written = |binding: Binding| match binding.what {
                 Bound::Name(name) => Some(ast.names.text(name)),
@@ -63,30 +83,55 @@ pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Opt
                 _ => written_name(ast, binding.node),
             };
             let meant = |binding: Binding| match binding.what {
-                Bound::Name(name) => vec![name],
-                Bound::LastPart(_) => Vec::new(),
+                Bound::Name(name) => Meant::surely(vec![name]),
+                Bound::LastPart(_) => Meant::surely(Vec::new()),
                 _ => meant_names(ast, binding.node),
             };
-            let others = meant(b);
             // In Python every imported name is recorded, and what is only written like one is
             // something else.
             let is_name = |binding: Binding| matches!(binding.what, Bound::Name(_));
             let by_text = ast.language != LanguageId::Python || !(is_name(a) || is_name(b));
-            Some(
-                meant(a).iter().any(|name| others.contains(name))
-                    || (by_text && written(a).is_some_and(|a| written(b) == Some(a))),
-            )
+            let as_written = by_text && written(a).is_some_and(|a| written(b) == Some(a));
+            Some(meant(a).same(&meant(b)).max(as_written.into()))
         }
     }
 }
 
 /// Whether two names in the code are imported from the same place.
-pub(crate) fn same_import(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
+pub(crate) fn same_import(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
     if ast.names.is_empty() {
-        return false;
+        return Same::No;
     }
     let others = meant_names(ast, b);
-    !others.is_empty() && meant_names(ast, a).iter().any(|name| others.contains(name))
+    if others.names.is_empty() {
+        return Same::No;
+    }
+    meant_names(ast, a).same(&others)
+}
+
+/// The imported names that something in the code may stand for.
+struct Meant {
+    names: BTreeSet<NameId>,
+    /// It stands for nothing else, such as a variable of the file.
+    surely: bool,
+}
+
+impl Meant {
+    fn surely(names: Vec<NameId>) -> Self {
+        let (names, surely) = (names.into_iter().collect(), true);
+        Self { names, surely }
+    }
+
+    fn same(&self, other: &Self) -> Same {
+        if self.names.is_disjoint(&other.names) {
+            Same::No
+        } else if self.surely && other.surely && self.names == other.names {
+            Same::Yes
+        } else {
+            // One may also be another import, as after `try` and `except ImportError`.
+            Same::Perhaps
+        }
+    }
 }
 
 /// `a.b.c` as it is written, for a node that is only a dotted name.
@@ -100,18 +145,21 @@ fn written_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
 
 /// The imported names a node stands for, including attributes read from one, or the module it
 /// names in an import statement.
-fn meant_names(ast: &NormalizedAst, id: AstNodeId) -> Vec<NameId> {
-    let mut names: Vec<NameId> = ast.names.of(id).map(|found| found.name).collect();
+fn meant_names(ast: &NormalizedAst, id: AstNodeId) -> Meant {
+    let found = ast.names.of(id);
+    let mut surely = found.clone().all(|name| name.certain && !name.or_own);
+    let mut names: BTreeSet<NameId> = found.map(|name| name.name).collect();
     let is_import = |id: AstNodeId| ast.node(id).kind == AstNodeKind::Import;
     if is_import(id) || ast.node(id).parent.is_some_and(is_import) {
         names.extend(ast.names.find(ast.node_text(id)));
     }
     if let Some((base, last)) = qualified(ast, id) {
-        for parent in meant_names(ast, base) {
-            names.extend(ast.names.child(Some(parent), ast.node_text(last)));
-        }
+        let base = meant_names(ast, base);
+        surely &= base.surely;
+        let child = |parent| ast.names.child(Some(parent), ast.node_text(last));
+        names.extend(base.names.into_iter().filter_map(child));
     }
-    names
+    Meant { names, surely }
 }
 
 /// The parts of a dotted name `a.b.c`; the node itself if it is not one.
@@ -262,7 +310,11 @@ pub(crate) fn imported_matches(
     // of what `m` is.
     let written = qualified(source, src_id).map(|(base, last)| {
         let last = source.node_text(last);
-        (meant_names(source, base), written_name(source, base), last)
+        (
+            meant_names(source, base).names,
+            written_name(source, base),
+            last,
+        )
     });
     let adds = |name: NameId| {
         let names = &source.names;

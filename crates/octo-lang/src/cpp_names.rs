@@ -53,9 +53,12 @@ struct Scope<'a> {
     path: String,
     declared: FxHashSet<&'a str>,
     /// Names that stand for another: by `using a::b` and `namespace x = a::b`.
-    aliases: FxHashMap<&'a str, String>,
+    aliases: FxHashMap<&'a str, Vec<FullName>>,
     /// The namespaces of `using namespace`.
     directives: Vec<String>,
+    /// It holds the parameters of a template and nothing else: the template itself is declared in
+    /// the scope around.
+    is_template: bool,
 }
 
 struct Resolver<'a> {
@@ -71,18 +74,34 @@ struct Resolver<'a> {
     names: ImportedNamesBuilder,
 }
 
-/// What a name was found to be.
-enum Found {
-    /// Something of this file with no other name, or nothing known.
-    Itself,
-    Named(String),
-    /// Perhaps one of these.
-    Guess(Vec<String>),
+/// How many names something can have on its way through namespaces that pass it on.
+const MAX_NAMES: usize = 32;
+
+impl Scope<'_> {
+    /// What `name` is if this scope has it: its name in a namespace, and those that it is passed
+    /// on from. None of them for a name that is only this file's.
+    fn names(&self, name: &str) -> Option<Vec<FullName>> {
+        let is_declared = self.declared.contains(name);
+        let passed_on = self.aliases.get(name);
+        if !is_declared && passed_on.is_none() {
+            return None;
+        }
+        let own = (!self.path.is_empty()).then(|| FullName::sure(format!("{}.{name}", self.path)));
+        let passed_on = passed_on.into_iter().flatten().map(|from| FullName {
+            // It may be the overload declared here.
+            or_own: from.or_own || is_declared,
+            ..from.clone()
+        });
+        Some(own.into_iter().chain(passed_on).collect())
+    }
 }
 
 impl<'a> Resolver<'a> {
+    /// The scope that declarations go to.
     fn scope(&mut self) -> &mut Scope<'a> {
-        &mut self.scopes[self.around[self.around.len() - 1]]
+        let holds_more = |at: &&usize| !self.scopes[**at].is_template;
+        let at = self.around.iter().rev().find(holds_more);
+        &mut self.scopes[at.copied().unwrap_or(0)]
     }
 
     /// The scopes around the current node, innermost first.
@@ -99,69 +118,77 @@ impl<'a> Resolver<'a> {
         });
     }
 
-    fn lookup(&self, name: &str) -> Found {
-        for scope in self.around() {
-            if let Some(target) = scope.aliases.get(name) {
-                return Found::Named(target.clone());
-            }
-            if scope.declared.contains(name) {
-                return match scope.path.as_str() {
-                    "" => Found::Itself,
-                    path => Found::Named(format!("{path}.{name}")),
-                };
-            }
+    /// The full names that `name` may have here. None if it has no other than what is written.
+    fn lookup(&self, name: &str) -> Vec<FullName> {
+        if let Some(names) = self.around().find_map(|scope| scope.names(name)) {
+            return names;
         }
-        let mut guesses: Vec<String> = Vec::new();
+        let mut guesses = Vec::new();
         for directive in self.around().flat_map(|scope| &scope.directives) {
-            if let Some(target) = self.member(directive, name) {
-                return Found::Named(target);
+            if let Some(names) = self
+                .namespace(directive)
+                .and_then(|space| space.names(name))
+            {
+                return names;
             }
             // `std` in `std::string` is `std` itself.
             if directive.split('.').next() == Some(name) {
-                return Found::Itself;
+                return Vec::new();
             }
-            guesses.push(format!("{directive}.{name}"));
+            let guess = FullName::guess(format!("{directive}.{name}"));
+            guesses.push(FullName {
+                or_own: true,
+                ..guess
+            });
         }
-        if guesses.is_empty() {
-            Found::Itself
-        } else {
-            Found::Guess(guesses)
-        }
+        guesses
     }
 
-    /// What `name` is in a namespace, as far as the file shows.
-    fn member(&self, path: &str, name: &str) -> Option<String> {
-        let space = &self.scopes[*self.by_path.get(path)?];
-        match space.aliases.get(name) {
-            Some(target) => Some(target.clone()),
-            None => space
-                .declared
-                .contains(name)
-                .then(|| format!("{path}.{name}")),
-        }
+    fn namespace(&self, path: &str) -> Option<&Scope<'a>> {
+        Some(&self.scopes[*self.by_path.get(path)?])
     }
 
-    /// The full name of `a::b::c`, written in a `using` or a namespace alias.
-    fn full_name(&self, text: &str) -> String {
+    /// The full names of `space::name`, where `spaces` are those of `space`.
+    fn members(&self, spaces: &[FullName], name: &str) -> Vec<FullName> {
+        let mut names: Vec<FullName> = Vec::new();
+        for space in spaces {
+            let known = self.namespace(&space.text).and_then(|s| s.names(name));
+            let written = || vec![FullName::sure(format!("{}.{name}", space.text))];
+            for member in known.unwrap_or_else(written) {
+                if names.iter().all(|known| known.text != member.text) {
+                    names.push(FullName {
+                        text: member.text,
+                        certain: member.certain && space.certain,
+                        or_own: member.or_own || space.or_own,
+                    });
+                }
+            }
+        }
+        // The last ones are where it comes from.
+        names.drain(..names.len().saturating_sub(MAX_NAMES));
+        names
+    }
+
+    /// The full names of `a::b::c`, written in a `using` or a namespace alias.
+    fn full_names(&self, text: &str) -> Vec<FullName> {
         let text = text.trim();
-        let parts: Vec<&str> = text
+        let mut parts = text
             .split("::")
             .map(strip_template_args)
-            .filter(|part| !part.is_empty())
-            .collect();
-        let Some((&first, rest)) = parts.split_first() else {
-            return String::new();
+            .filter(|part| !part.is_empty());
+        let Some(first) = parts.next() else {
+            return Vec::new();
         };
-        let mut name = match self.lookup(first) {
-            Found::Named(name) if !text.starts_with("::") => name,
-            // `using boost::x` after `using namespace std` is what it says.
-            _ => first.to_string(),
+        let mut names = match text.starts_with("::") {
+            true => Vec::new(),
+            false => self.lookup(first),
         };
-        for part in rest {
-            name.push('.');
-            name.push_str(part);
+        // `using boost::x` after `using namespace std` is what it says.
+        names.retain(|name| name.certain);
+        if names.is_empty() {
+            names.push(FullName::sure(first));
         }
-        name
+        parts.fold(names, |names, part| self.members(&names, part))
     }
 
     fn walk_all(&mut self, ids: &[AstNodeId]) {
@@ -263,6 +290,7 @@ impl<'a> Resolver<'a> {
                 let [parameters, rest @ ..] = children else {
                     return;
                 };
+                self.open(FxHashSet::default());
                 for &parameter in ast.child_ids(*parameters) {
                     let parts = ast.child_ids(parameter);
                     match (ast.node(parameter).kind, parts.split_first()) {
@@ -273,7 +301,9 @@ impl<'a> Resolver<'a> {
                         _ => self.walk(parameter),
                     }
                 }
+                self.scope().is_template = true;
                 self.walk_all(rest);
+                self.around.pop();
             }
             AstNodeDetail::Container(ContainerKind::Other) if is_linkage_spec(ast, id) => {
                 for &child in children {
@@ -296,15 +326,16 @@ impl<'a> Resolver<'a> {
         };
         let names = names.trim().trim_end_matches(';');
         if is_namespace(names) {
-            let name = self.full_name(names.trim_start_matches("namespace"));
-            self.scope().directives.push(name);
+            let names = self.full_names(names.trim_start_matches("namespace"));
+            let names = names.into_iter().map(|name| name.text);
+            self.scope().directives.extend(names);
             return;
         }
         for name in names.split(',') {
             let name = name.trim();
             let name = name.strip_prefix("typename ").unwrap_or(name);
             if let Some((_, short)) = name.rsplit_once("::") {
-                let full = self.full_name(name);
+                let full = self.full_names(name);
                 self.scope().aliases.insert(short.trim(), full);
             }
         }
@@ -322,7 +353,7 @@ impl<'a> Resolver<'a> {
         let Some(&block) = block else {
             // `namespace fs = std::filesystem;`
             if let (Some(name), Some((_, target))) = (name, text.split_once('=')) {
-                let target = self.full_name(target.trim_end_matches(';'));
+                let target = self.full_names(target.trim_end_matches(';'));
                 self.scope().aliases.insert(name, target);
             }
             return;
@@ -616,16 +647,8 @@ impl<'a> Resolver<'a> {
         if is_builtin_type_word(name) || matches!(name, "auto" | "void" | "this" | "nullptr") {
             return;
         }
-        match self.lookup(name) {
-            Found::Itself => {}
-            Found::Named(text) => self.record(id, FullName::sure(text)),
-            Found::Guess(names) => {
-                for text in names {
-                    let or_own = true;
-                    let guess = FullName::guess(text);
-                    self.record(id, FullName { or_own, ..guess });
-                }
-            }
+        for found in self.lookup(name) {
+            self.record(id, found);
         }
     }
 
@@ -654,28 +677,16 @@ impl<'a> Resolver<'a> {
         if !self.path_parts(id, &mut parts) || parts.len() < 2 {
             return;
         }
-        let (bases, certain) = match self.lookup(parts[0]) {
-            Found::Itself => (vec![parts[0].to_string()], true),
-            Found::Named(name) => (vec![name], true),
-            Found::Guess(names) => (names, false),
-        };
-        for base in bases {
-            // The namespace may only pass the name on.
-            let mut text = self
-                .member(&base, parts[1])
-                .unwrap_or_else(|| format!("{base}.{}", parts[1]));
-            for part in &parts[2..] {
-                text.push('.');
-                text.push_str(part);
-            }
-            if text != parts.join(".") {
-                let name = FullName {
-                    text,
-                    certain,
-                    or_own: !certain,
-                };
-                self.record(id, name);
-            }
+        let mut names = self.lookup(parts[0]);
+        if names.is_empty() {
+            names.push(FullName::sure(parts[0]));
+        }
+        for part in &parts[1..] {
+            names = self.members(&names, part);
+        }
+        let written = parts.join(".");
+        for name in names.into_iter().filter(|name| name.text != written) {
+            self.record(id, name);
         }
     }
 }

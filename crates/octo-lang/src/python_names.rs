@@ -59,24 +59,26 @@ const MAX_IMPORTS: usize = 62;
 
 struct Tracked {
     name: Box<str>,
-    imports: Vec<Import>,
+    /// In the order of the file. An `import *` has its statement, because the last one that has
+    /// the name counts, also if an earlier one is for the same module.
+    imports: Vec<(Option<AstNodeId>, Import)>,
 }
 
 #[derive(Clone)]
 enum Binding<'a> {
     Other(&'a str),
-    /// The parameter of `def f(name=name)`, which may be what the name is outside.
-    Default(&'a str),
+    /// The parameter of `def f(name=name)`, and what the name may be where that is written.
+    Default(&'a str, Values),
     Import(Rc<str>, Import),
-    Star(Arc<str>),
+    Star(Arc<str>, AstNodeId),
 }
 
 impl Binding<'_> {
     fn name(&self) -> Option<&str> {
         match self {
-            Self::Other(name) | Self::Default(name) => Some(name),
+            Self::Other(name) | Self::Default(name, _) => Some(name),
             Self::Import(name, _) => Some(name),
-            Self::Star(_) => None,
+            Self::Star(..) => None,
         }
     }
 }
@@ -106,6 +108,13 @@ impl State {
         *self.0.entry(at).or_default() |= value;
     }
 
+    /// Leaves out what the names cannot be in `other`.
+    fn keep(&mut self, other: &State) {
+        for (&at, value) in &mut self.0 {
+            *value &= other.get(at);
+        }
+    }
+
     /// Adds what the names may be on another way to the same place.
     fn join(&mut self, other: &State) {
         for (&at, &value) in &other.0 {
@@ -123,6 +132,8 @@ struct Scope {
     ever: State,
     /// Names a nested function also assigns, by `global` or `nonlocal`.
     shared: FxHashSet<usize>,
+    /// Names it declares `global`, which they are in the functions in it as well.
+    globals: FxHashSet<usize>,
 }
 
 /// A function body, its parameters and the scopes between it and the module.
@@ -237,7 +248,7 @@ fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding
         } => {
             let module = Arc::from(".".repeat(level) + module.as_deref().unwrap_or(""));
             if name == "*" {
-                return Binding::Star(module);
+                return Binding::Star(module, statement);
             }
             let local = alias.as_deref().unwrap_or(&name);
             Binding::Import(local.into(), Import::name(module, name.as_str()))
@@ -307,25 +318,26 @@ impl<'a> Resolver<'a> {
     /// Which names a binding sets, and to what.
     fn apply(&mut self, binding: &Binding<'a>, mut set: impl FnMut(usize, Values)) {
         match binding {
-            Binding::Other(name) | Binding::Default(name) => {
+            Binding::Other(name) | Binding::Default(name, _) => {
                 if let Some(&at) = self.index.get(*name) {
                     set(at, OTHER | LAST);
                 }
             }
             Binding::Import(name, import) => {
                 if let Some(&at) = self.index.get(&**name)
-                    && let Some(bit) = self.bit(at, || import.clone())
+                    && let Some(bit) = self.bit(at, (None, import.clone()))
                 {
                     set(at, bit | LAST);
                 }
             }
-            Binding::Star(module) => {
+            Binding::Star(module, statement) => {
                 for at in 0..self.tracked.len() {
                     if !self.tick() {
                         return;
                     }
                     let name = self.tracked[at].name.clone();
-                    if let Some(bit) = self.bit(at, || Import::star(Arc::clone(module), name)) {
+                    let import = Import::star(Arc::clone(module), name);
+                    if let Some(bit) = self.bit(at, (Some(*statement), import)) {
                         set(at, bit);
                     }
                 }
@@ -334,9 +346,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// The bit that stands for an import of a name.
-    fn bit(&mut self, at: usize, import: impl FnOnce() -> Import) -> Option<Values> {
+    fn bit(&mut self, at: usize, import: (Option<AstNodeId>, Import)) -> Option<Values> {
         let imports = &mut self.tracked[at].imports;
-        let import = import();
         let number = match imports.iter().position(|known| *known == import) {
             Some(number) => number,
             None if imports.len() < MAX_IMPORTS => {
@@ -465,8 +476,10 @@ impl<'a> Resolver<'a> {
     fn outer_bindings(&self, id: AstNodeId, jump: JumpKind, out: &mut Vec<Binding<'a>>) {
         let ast = self.ast;
         let children = ast.child_ids(id);
-        if ast.node(id).kind == AstNodeKind::FunctionDef
-            && let Some(&body) = children.last()
+        if matches!(
+            ast.node(id).kind,
+            AstNodeKind::FunctionDef | AstNodeKind::ClassDef
+        ) && let Some(&body) = children.last()
         {
             let declared = self.declared(body, jump);
             if !declared.is_empty() {
@@ -509,13 +522,14 @@ impl<'a> Resolver<'a> {
             now: State::default(),
             ever: State::default(),
             shared: FxHashSet::default(),
+            globals: FxHashSet::default(),
         };
         for parameter in parameters {
             let Some(&at) = parameter.name().and_then(|name| self.index.get(name)) else {
                 continue;
             };
             let outside = match parameter {
-                Binding::Default(_) => self.lookup(at),
+                Binding::Default(_, values) => *values,
                 _ => 0,
             };
             scope.now.set(at, OTHER | LAST | outside);
@@ -527,9 +541,13 @@ impl<'a> Resolver<'a> {
         }
         let mut elsewhere = FxHashSet::default();
         if self.declares_outer {
-            if kind == ScopeKind::Function {
+            if matches!(kind, ScopeKind::Function | ScopeKind::Class) {
                 for &id in body {
                     elsewhere.extend(self.declared(id, JumpKind::Global));
+                }
+                let globals = elsewhere.iter().filter_map(|&name| self.index.get(name));
+                scope.globals = globals.copied().collect();
+                for &id in body {
                     elsewhere.extend(self.declared(id, JumpKind::Nonlocal));
                 }
             }
@@ -543,6 +561,9 @@ impl<'a> Resolver<'a> {
                 for &id in body {
                     self.outer_bindings(id, jump, &mut outer);
                 }
+                // What this function declares `nonlocal` itself belongs further out.
+                outer
+                    .retain(|binding| !binding.name().is_some_and(|name| elsewhere.contains(name)));
                 for binding in outer {
                     self.apply(&binding, |at, value| {
                         scope.ever.add(at, value);
@@ -564,10 +585,14 @@ impl<'a> Resolver<'a> {
     fn lookup(&self, at: usize) -> Values {
         // Whether the scopes further out are where they were when this code was reached.
         let mut current = true;
+        let mut is_global = false;
         for (depth, scope) in self.scopes.iter().enumerate().rev() {
-            if scope.kind == ScopeKind::Class && depth + 1 != self.scopes.len() {
+            if (scope.kind == ScopeKind::Class && depth + 1 != self.scopes.len())
+                || (scope.kind != ScopeKind::Module && is_global)
+            {
                 continue;
             }
+            is_global |= scope.globals.contains(&at);
             let bound = scope.ever.get(at) != 0;
             let in_order = current || (scope.kind == ScopeKind::Module && scope.now.get(at) != 0);
             let values = if in_order && !scope.shared.contains(&at) {
@@ -588,7 +613,7 @@ impl<'a> Resolver<'a> {
     /// Binds names in order. `replace` is false if it may not come to that.
     fn bind_all(&mut self, bindings: &[Binding<'a>], replace: bool) {
         for binding in bindings {
-            let star = matches!(binding, Binding::Star(_));
+            let star = matches!(binding, Binding::Star(..));
             let mut now = std::mem::take(&mut self.scope().now);
             self.apply(binding, |at, value| match (replace, star) {
                 (true, false) => now.set(at, value),
@@ -756,7 +781,8 @@ impl<'a> Resolver<'a> {
                     .last()
                     .is_some_and(|&value| ast.node_text(value) == text)
                 {
-                    names.push(Binding::Default(text));
+                    let values = self.index.get(text).map_or(0, |&at| self.lookup(at));
+                    names.push(Binding::Default(text, values));
                 }
             }
         }
@@ -951,13 +977,16 @@ impl<'a> Resolver<'a> {
         self.scope().now = done;
         self.join(&handled);
         if let Some(last) = last {
-            let after = self.scope().now.clone();
+            // It also runs when the body fails, but then nothing after it does.
+            let mut after = self.scope().now.clone();
             self.join(&failed);
             self.walk_all(ast.child_ids(last));
-            self.scope().now = after;
             let mut names = Vec::new();
             self.bindings(last, &mut names);
-            self.bind_all(&names, true);
+            for name in &names {
+                self.apply(name, |at, value| after.add(at, value));
+            }
+            self.scope().now.keep(&after);
         }
     }
 
@@ -1004,12 +1033,15 @@ impl<'a> Resolver<'a> {
     }
 
     fn meaning(&self, at: usize, values: Values) -> Meaning {
-        let imports = self.tracked[at].imports.iter().enumerate();
+        let mut imports: Vec<Import> = Vec::new();
+        for (number, (_, import)) in self.tracked[at].imports.iter().enumerate() {
+            if values & (2 << number) != 0 {
+                imports.retain(|known| known != import);
+                imports.push(import.clone());
+            }
+        }
         Meaning {
-            imports: imports
-                .filter(|(number, _)| values & (2 << number) != 0)
-                .map(|(_, import)| import.clone())
-                .collect(),
+            imports,
             own: values & OTHER != 0,
             replaced: values & LAST == 0,
         }
@@ -1042,10 +1074,10 @@ impl<'a> Resolver<'a> {
         for binding in bindings {
             match binding {
                 Binding::Other("__all__") => lists += 1,
-                Binding::Other(name) | Binding::Default(name) => {
+                Binding::Other(name) | Binding::Default(name, _) => {
                     exports.defined.insert(name.into());
                 }
-                Binding::Star(module) => {
+                Binding::Star(module, _) => {
                     exports.stars.retain(|known| *known != module);
                     exports.stars.push(module);
                 }

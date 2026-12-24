@@ -1,7 +1,7 @@
 use crate::compiled_plan::op_words;
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
-use crate::names::{Binding, bindings_equal, imported_matches, same_import};
+use crate::names::{Binding, Doubt, Same, bindings_equal, imported_matches, same_import};
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
     is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
@@ -21,8 +21,8 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct BindingEnv {
     bindings: Vec<(String, Binding)>,
-    /// A name was taken for an import that may be the file's own instead.
-    or_own: bool,
+    /// None if the match is sure.
+    doubts: Vec<Doubt>,
 }
 
 impl BindingEnv {
@@ -35,11 +35,8 @@ impl BindingEnv {
 
     fn bind(&self, ast: &NormalizedAst, name: &str, bound: Binding) -> Option<Self> {
         if let Some(existing) = self.get(name) {
-            if same_value(ast, existing, bound) {
-                Some(self.clone())
-            } else {
-                None
-            }
+            let mut next = self.clone();
+            agree(ast, existing, bound, &mut next.doubts).then_some(next)
         } else {
             let mut next = self.clone();
             next.bindings.push((name.to_string(), bound));
@@ -49,10 +46,10 @@ impl BindingEnv {
 
     fn merge(&self, ast: &NormalizedAst, other: &BindingEnv) -> Option<Self> {
         let mut merged = self.clone();
-        merged.or_own |= other.or_own;
+        merged.doubts.extend(&other.doubts);
         for (name, node) in &other.bindings {
             if let Some(existing) = merged.get(name) {
-                if !same_value(ast, existing, *node) {
+                if !agree(ast, existing, *node, &mut merged.doubts) {
                     return None;
                 }
             } else {
@@ -140,7 +137,7 @@ impl<'a> RuleMatcher<'a> {
                     return Vec::new();
                 };
                 let mut hits = self.match_pattern(pat);
-                hits.retain(|hit| !(surely && hit.env.or_own));
+                hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                 hits
             }
             CompiledFormula::Either { alternatives } => {
@@ -206,7 +203,7 @@ impl<'a> RuleMatcher<'a> {
                         return Vec::new();
                     };
                     let mut inside_hits = self.match_pattern(pat);
-                    inside_hits.retain(|hit| !(surely && hit.env.or_own));
+                    inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -235,6 +232,9 @@ impl<'a> RuleMatcher<'a> {
                     }
                 }
 
+                // Two patterns can each be sure of their match, but not that a name is the same.
+                matches.retain(|hit| !surely || hit.env.doubts.is_empty());
+
                 // 3. `pattern-not` exact-range exclusions (NOT containing exclusions!).
                 for not_pats in nots {
                     let Some(pat) = not_pats.iter().find(|p| p.language == self.ast.language)
@@ -252,11 +252,12 @@ impl<'a> RuleMatcher<'a> {
                             if !self.tick() {
                                 return Vec::new();
                             }
-                            // What only may be excluded stays, unless it only may match itself.
-                            let excludes = !neg.env.or_own || m.env.or_own || surely;
-                            if excludes
-                                && neg.span == m.span
-                                && m.env.merge(self.ast, &neg.env).is_some()
+                            // What only may be excluded stays, unless the match itself takes the
+                            // same for granted.
+                            let is_known = |doubt: &Doubt| m.env.doubts.contains(doubt);
+                            if neg.span == m.span
+                                && let Some(both) = m.env.merge(self.ast, &neg.env)
+                                && (surely || both.doubts.iter().all(is_known))
                             {
                                 excluded = true;
                                 break;
@@ -412,7 +413,9 @@ impl<'a> RuleMatcher<'a> {
         let holes = template_holes(pat);
         for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &holes) {
             let mut start = env.clone();
-            start.or_own |= filled.or_own;
+            start
+                .doubts
+                .extend(filled.or_own.then_some((src_id, src_id)));
             let bound = filled
                 .holes
                 .into_iter()
@@ -903,51 +906,73 @@ fn operators_equal(a: &str, b: &str) -> bool {
     op_words(a).eq(op_words(b))
 }
 
-fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    let ca = ast.child_ids(a);
-    let cb = ast.child_ids(b);
-    ca.len() == cb.len()
-        && ca
-            .iter()
-            .zip(cb.iter())
-            .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
+fn children_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
+    let (ca, cb) = (ast.child_ids(a), ast.child_ids(b));
+    if ca.len() != cb.len() {
+        return Same::No;
+    }
+    let mut same = Same::Yes;
+    for (&x, &y) in ca.iter().zip(cb) {
+        same = same.min(nodes_equal(ast, x, y));
+        if same == Same::No {
+            break;
+        }
+    }
+    same
 }
 
-/// Whether two bindings of one metavariable agree.
-fn same_value(ast: &NormalizedAst, a: Binding, b: Binding) -> bool {
-    bindings_equal(ast, a, b).unwrap_or_else(|| nodes_structurally_equal(ast, a.node, b.node))
+/// Whether two bindings of one metavariable agree, perhaps with one more of `doubts`.
+fn agree(ast: &NormalizedAst, a: Binding, b: Binding, doubts: &mut Vec<Doubt>) -> bool {
+    let same = bindings_equal(ast, a, b).unwrap_or_else(|| nodes_equal(ast, a.node, b.node));
+    if same == Same::Perhaps {
+        doubts.push((a.node.min(b.node), a.node.max(b.node)));
+    }
+    same != Same::No
 }
 
 /// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
-fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    if a == b || same_import(ast, a, b) {
-        return true;
+fn nodes_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
+    if a == b {
+        return Same::Yes;
     }
+    match same_import(ast, a, b) {
+        Same::Yes => Same::Yes,
+        // `a` and `a` are the same, whatever the name stands for.
+        imported => imported.max(written_equal(ast, a, b)),
+    }
+}
+
+fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> Same {
     let na = ast.node(a);
     let nb = ast.node(b);
     if na.kind != nb.kind || na.detail != nb.detail {
-        return false;
+        return Same::No;
     }
     match na.kind {
-        AstNodeKind::Identifier => ast.node_text(a) == ast.node_text(b),
-        AstNodeKind::Literal => literal_equal(ast.language, ast.node_text(a), ast.node_text(b)),
-        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)),
+        AstNodeKind::Identifier => (ast.node_text(a) == ast.node_text(b)).into(),
+        AstNodeKind::Literal => {
+            literal_equal(ast.language, ast.node_text(a), ast.node_text(b)).into()
+        }
+        AstNodeKind::Operator => operators_equal(ast.node_text(a), ast.node_text(b)).into(),
         AstNodeKind::BinaryOp
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
         | AstNodeKind::AugAssign
-        | AstNodeKind::Attribute => {
-            ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        | AstNodeKind::Attribute
+            if ast.op_text(a) != ast.op_text(b) =>
+        {
+            Same::No
         }
         AstNodeKind::Slice
         | AstNodeKind::Yield
         | AstNodeKind::Comprehension
         | AstNodeKind::FormatString
-        | AstNodeKind::FormatInterpolation => {
-            written_around_children(ast, a) == written_around_children(ast, b)
-                && children_structurally_equal(ast, a, b)
+        | AstNodeKind::FormatInterpolation
+            if written_around_children(ast, a) != written_around_children(ast, b) =>
+        {
+            Same::No
         }
-        _ => children_structurally_equal(ast, a, b),
+        _ => children_equal(ast, a, b),
     }
 }
 
