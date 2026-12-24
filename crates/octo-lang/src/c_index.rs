@@ -555,7 +555,7 @@ pub fn read_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     }
     // The size can be wrong, as it is for files that the system makes up.
     let mut content = Vec::new();
-    let mut file = fs::File::open(path)?.take(max_bytes + 1);
+    let mut file = fs::File::open(path)?.take(max_bytes.saturating_add(1));
     file.read_to_end(&mut content)?;
     if content.len() as u64 > max_bytes {
         return Err(too_large());
