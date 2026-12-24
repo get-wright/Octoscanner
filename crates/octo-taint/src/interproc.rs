@@ -6,7 +6,7 @@
 //! `FunctionSummary` stores pure semantic transfer facts with ZERO raw byte offsets
 //! so whitespace/body-span shifts never invalidate downstream callers (ADR 0005).
 
-use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs, span_contains};
+use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::call::{
     Actuals, Binding, Input, WrittenBuffer, filled_by_source, filled_first_argument,
     filled_receiver, library_model, passed_lval,
@@ -3908,7 +3908,12 @@ impl<'a> InterprocTransferCtx<'a> {
         focus: FocusTarget,
         env: &SymEnv,
     ) -> Option<SymTaintSet> {
-        if rv.origin_ast == Some(focus.node) || rv.origin.range == focus.span {
+        // Everything that a macro adds has the range of its call.
+        let is_focus = match rv.origin_ast {
+            Some(node) => node == focus.node,
+            None => rv.origin.range == focus.span,
+        };
+        if is_focus {
             let val = self.eval_rval(rv, env);
             return Some(val.flatten_all(self.depth_exceeded));
         }
@@ -3924,10 +3929,6 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                 }
                 None
-            }
-            // Nothing inside a literal is tainted, such as the operand of a `sizeof`.
-            RvalKind::Literal if span_contains(rv.origin.range, focus.span) => {
-                Some(SymTaintSet::empty())
             }
             _ => None,
         }
