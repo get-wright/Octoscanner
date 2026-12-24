@@ -1,6 +1,6 @@
 # Captured variables: why taint stops at an inner function, and how to follow it
 
-Issue #19. Code: 9707e81. This was written before the change; section 7 was completed after it.
+Issue #19. Code: 9707e81. This was written before the change. Afterwards section 7 was added, and sections 4 and 6 were completed.
 
 ## 1. The problem
 
@@ -60,7 +60,20 @@ Each language only says two things: which function is created where, and which v
 
 Usually nobody knows. It is passed to a function outside the project, started with `go`, deferred, stored, returned, or never seen to be called. The scanner then assumes that it may run at any moment after it was created. So it is applied at its creation, and again after each later instruction that changes a variable it captured. If two inner functions share a variable, a write by one makes the other run again, until nothing changes.
 
-In one case it is known: if the variable that holds the function is only ever used to call it, or if the function literal is called on the spot, the function runs at those calls and nowhere else. There the value at the call counts.
+In one case it is known: if the variable that holds the function is only ever used to call it, or if the function literal is called on the spot, the function runs at those calls and nowhere else. There the value at the call counts. A function that nothing calls is treated as one that may run.
+
+An inner function can also leave another one behind:
+
+```go
+dir := ""
+setup := func() { register(func() { open(dir) }) }
+setup()
+dir = os.Getenv("DIR")
+```
+
+`setup` runs once, but the function it registers can still run after the last line. So the outer function also applies what its inner functions leave behind, after each later change.
+
+The value of the function itself carries what the function may return. So the result of `get()` is tainted when `get` is `func() string { return dir }`, also after `get` was returned or passed on.
 
 ### What this means for reports
 
@@ -86,6 +99,50 @@ Issue #18 lets a rule author say that a function calls the function passed to it
 ## 6. What stays unfollowed
 
 - Module-level variables of Python, and package variables of Go. They are globals, not captured variables. Lost taint still reports them.
-- The arguments of an inner function that is passed to an unknown function (issue #18).
-- Which function a variable holds when it was given several, or came in as a parameter. The captured variables are followed, but the arguments of such a call are not connected.
-- A value that an inner function puts into a captured variable and replaces before it ends. Only another thread could see it.
+- The arguments of an inner function that is passed to an unknown function (issue #18). If the function writes to such an argument, Lost taint reports it.
+- Which function a variable holds when it came in as a parameter, or out of a call, a field or a map. What the function captured is followed, but the arguments of such a call are not connected. The call is reported as unresolved.
+- A value that an inner function puts into a captured variable and replaces before it ends, and a change that another function makes while the inner one runs. Only a thread, or a call back into the outer function at that moment, could make them visible. This is not reported.
+- A Python default value when the caller passes a clean argument. The parameter may still have the default, so this can be a false finding.
+- Statements directly in the body of a Python class inside a function, such as `x = run(dir)`. Bodies of classes are not executed by the analysis, with or without a capture.
+
+## 7. Results
+
+Measured on 3ec9559 against 9707e81.
+
+### Generated programs
+
+A script writes one random program in three languages: up to three levels of inner functions that read, write, copy, hide and return shared variables, and are called, stored or passed on. The Python and C++ versions are run 150 times each with random branches and random callbacks, which gives the lines that taint can reach. The Go answers come from the Python run. These are 480 programs with 2,594 sinks.
+
+| | Lines reached | Before: missed | Now: missed | Now: false | OpenGrep, one function: missed / false | OpenGrep, one file: missed / false |
+|---|---|---|---|---|---|---|
+| Python | 936 | 279 | 2 | 9 | 148 / 4 | 105 / 23 |
+| C++ | 925 | 696 | 1 | 25 | 194 / 3 | 171 / 21 |
+| Go | 936 | 290 | 11 | 18 | 231 / 3 | 176 / 24 |
+
+- The two in Python, the one in C++ and two of those in Go need a callback that runs between two neighbouring statements (section 6). The other nine in Go pass an argument to a function that came out of a call.
+- The nine false ones in Python need an order that cannot happen: a variable is tainted in one branch and the function is created in the other, or a loop runs zero times where it always runs twice. C++ and Go have the same nine.
+- The other sixteen in C++ come from the test, which ends a callback with its block. The same lines are true in Python, where a callback can live longer.
+- The other nine in Go use a copy that keeps its value between calls, which the Python version does not. Those that were read are true in Go.
+
+### Projects
+
+| | Time | Memory | Places |
+|---|---|---|---|
+| Prometheus, taint | 2.6 s → 3.4 s | 593 → 685 MiB | 7 → 11 |
+| Django, taint | 0.75 s → 0.76 s | 346 → 355 MiB | 0 → 0 |
+| Redis, taint | 14.9 s → 15.2 s | about 1,130 MiB | 39 → 39, same output |
+| Caddy 2.8.4, broad rules | 6.6 s → 7.0 s | 601 → 952 MiB | 1,252 → 1,479, none lost |
+| Celery 5.4.0, broad rules | 0.31 s → 0.29 s | 122 → 128 MiB | 21 → 21 |
+
+The search rules give the same output as before on Prometheus, Django and Redis.
+
+The four new places in Prometheus:
+
+- `tsdb/wlog/reader_test.go:302` is the flow of the issue. `tsdb/wlog/wlog.go:460` and `tsdb/fileutil/dir_unix.go:22` come from the same directory name. All three are true.
+- `opentsdb/client.go:107` is false. The tainted value is an authentication token, and the sink uses the address from another field of the same struct literal. The scanner taints such a literal as a whole. That was so before, but the flow ended at a function literal.
+
+Of the 227 new places in Caddy, 200 have a trace that passes through an inner function. The other 27 were not explained one by one. In 18 of the 200 that were read, the step through the inner function was right every time. Eight of those 18 start at an error text, and most of them go on through a configuration object that is tainted as a whole, which is the same imprecision as in the last item above. The rules were made broad on purpose, and the memory grows with the number of findings (12,639 to 19,764).
+
+### Cost of extreme code
+
+A function with 800 inner functions over 10 shared variables takes 0.08 s. The worst case found has 1,600 inner functions in one function and a new tainted value after each of them: 4 s and 450 MiB, because each value may be seen by every inner function before it.
