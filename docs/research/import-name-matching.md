@@ -158,6 +158,7 @@ A name is followed through at most 32 steps from module to module, and one name 
 - **Values that hold a function**: `h = subprocess.run; h(x)`. The references miss this as well.
 - **C++ types that rename a type**: `using S = std::string;` and `typedef`. The references miss these as well.
 - **C++ overloads added later.** `using a::f` brings the functions declared before it. Those that `a` declares after it are taken for possible as well.
+- **C++ functions that a nearer one hides.** A function declared in a namespace hides those of the same name that a `using namespace` brings from further out. Calls in taint analysis are followed into both, so a finding in the hidden one is false.
 - **C++ alternatives chosen by `#ifdef`.** After `using a::f;` in one branch and `using b::f;` in the other, `f` counts as a pair of overloads. Neither is sure, so `f` does not clean, even if a rule names both as sanitizers.
 - **C++ headers.** A `using` or a declaration inside a header is seen in the view that taint rules use, where headers are filled in, and not by search rules, which read the file as it is written.
 - **C++ template arguments**: `std::vector<std::string>` in a rule does not match `vector<string>`. The name `vector` is resolved, but the text between the brackets is compared as written.
