@@ -9,8 +9,8 @@ use crate::python_index::{PythonIndexConfig, resolve_python_roots};
 use crate::python_modules::PythonModules;
 use crate::python_names::{self, DunderAll, PythonExports, PythonImports};
 use octo_core::{
-    FileId, FullName, ImportedNames, LanguageId, NameChange, NormalizedAst, PathExistenceProbe,
-    RuleId,
+    FileId, FullName, ImportedNames, LanguageId, NameChange, NameChanges, NormalizedAst,
+    PathExistenceProbe, RuleId,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -127,6 +127,8 @@ pub(crate) struct UsedImports {
     names: BTreeMap<Meaning, BTreeSet<Box<str>>>,
     /// The modules that import statements name.
     pub(crate) modules: BTreeSet<Import>,
+    /// See [`NameChanges::attributes`].
+    pub(crate) attributes: BTreeSet<Box<str>>,
 }
 
 impl UsedImports {
@@ -166,6 +168,12 @@ impl ImportTargets {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Every full name in it.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let names = self.0.values().flat_map(BTreeMap::values).flatten();
+        names.map(|name| name.text.as_str())
     }
 }
 
@@ -213,7 +221,7 @@ pub(crate) fn name_hash(name: &str) -> u64 {
 
 /// Returns the rules of a language whose results may differ when the names of one file change
 /// like this.
-pub type RulesThatTell<'a> = dyn Fn(LanguageId, &[NameChange]) -> Vec<RuleId> + Sync + 'a;
+pub type RulesThatTell<'a> = dyn Fn(LanguageId, &NameChanges) -> Vec<RuleId> + Sync + 'a;
 
 /// A file as following its imports needs it.
 pub struct ProjectFile<'a> {
@@ -292,23 +300,40 @@ pub fn follow_imports(
 #[derive(Default)]
 struct Following {
     file: FollowedFile,
-    changes: Vec<NameChange>,
+    changes: NameChanges,
     exceeded: bool,
 }
 
 impl Following {
-    /// Records what a name means in the project, if that differs from what the file says.
-    fn add(&mut self, meaning: &Meaning, attributes: &str, change: NameChange) {
-        if change.alone != change.in_project {
+    /// Records what a name means in the project, and whether that differs from what the file
+    /// says.
+    fn add(&mut self, meaning: &Meaning, attributes: &str, change: NameChange) -> bool {
+        let differs = change.alone != change.in_project;
+        if differs {
             let names = change.in_project.clone();
             self.file.targets.insert(meaning, attributes, names);
-            self.changes.push(change);
+            self.changes.names.push(change);
+        } else {
+            let count = attributes.split('.').filter(|part| !part.is_empty());
+            self.changes.others.push((change, count.count()));
         }
+        differs
+    }
+
+    /// Like [`Self::add`], for the module in an import statement.
+    fn add_module(&mut self, module: &Meaning, change: NameChange) {
+        if change.alone != change.in_project {
+            let names = change.in_project.clone();
+            self.file.targets.insert(module, "", names);
+        }
+        self.changes.others.push((change, 0));
     }
 
     fn finish(mut self, language: LanguageId, rules_that_tell: &RulesThatTell<'_>) -> Self {
-        if !self.changes.is_empty() {
-            self.file.rules = rules_that_tell(language, &self.changes);
+        // Not kept, since there are many in a large project.
+        let changes = std::mem::take(&mut self.changes);
+        if !self.file.targets.is_empty() {
+            self.file.rules = rules_that_tell(language, &changes);
         }
         self
     }
@@ -384,7 +409,6 @@ fn follow_go(
             let change = NameChange {
                 alone: meaning.names_alone("", go_names::name_alone),
                 in_project,
-                in_import: false,
             };
             found.add(&meaning, "", change);
         }
@@ -449,25 +473,20 @@ impl PythonProject<'_> {
                 let mut attributes = &**attributes;
                 loop {
                     let change = self.change(file, meaning, attributes, &mut found.exceeded);
-                    if change.alone == change.in_project {
-                        // Nor does the project say anything about what it is read from.
-                        break;
-                    }
-                    found.add(meaning, attributes, change);
-                    if attributes.is_empty() {
+                    // If the project says nothing about it, nor does it about what it is read
+                    // from.
+                    if !found.add(meaning, attributes, change) || attributes.is_empty() {
                         break;
                     }
                     attributes = attributes.rfind('.').map_or("", |dot| &attributes[..dot]);
                 }
             }
         }
+        found.changes.attributes = imports.uses.attributes.iter().cloned().collect();
         for module in &imports.uses.modules {
             let meaning = Meaning::of(module.clone());
-            let change = NameChange {
-                in_import: true,
-                ..self.change(file, &meaning, "", &mut found.exceeded)
-            };
-            found.add(&meaning, "", change);
+            let change = self.change(file, &meaning, "", &mut found.exceeded);
+            found.add_module(&meaning, change);
         }
         found
     }
@@ -482,7 +501,6 @@ impl PythonProject<'_> {
         NameChange {
             alone: meaning.names_alone(attributes, python_names::name_alone),
             in_project: self.names(file, meaning, attributes, exceeded),
-            in_import: false,
         }
     }
 

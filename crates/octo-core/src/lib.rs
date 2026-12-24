@@ -30,7 +30,8 @@ pub use ir::{
     UNPACKED_ARGS_MARKER, VarBase,
 };
 pub use names::{
-    FullName, ImportedNames, ImportedNamesBuilder, InternedName, NameChange, NameId, NameUse,
+    FullName, ImportedNames, ImportedNamesBuilder, InternedName, NameChange, NameChanges, NameId,
+    NameUse,
 };
 pub use pattern::{
     ParsedPattern, PatternFragmentKind, PatternHole, PatternHoleKind, PatternLanguageHost,

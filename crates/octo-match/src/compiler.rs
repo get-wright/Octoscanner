@@ -6,7 +6,7 @@ use crate::semantics::{
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
-    ExactnessDefaults, HoleKind, IndirectArgConstraint, IndirectSinkHint, LanguageId, NameChange,
+    ExactnessDefaults, HoleKind, IndirectArgConstraint, IndirectSinkHint, LanguageId, NameChanges,
     ParsedPattern, PatternHoleKind, PatternLanguageHost, RuleConfigError, RuleConfigErrorCode,
     RuleId, RuleMode, Severity, TaintClauseKind,
 };
@@ -144,8 +144,20 @@ impl CompiledRuleSet {
 
     /// The rules whose results may differ when the names in one file of `language` change like
     /// this. Every other rule finds the same before and after.
-    pub fn rules_that_tell(&self, language: LanguageId, changes: &[NameChange]) -> Vec<RuleId> {
+    pub fn rules_that_tell(&self, language: LanguageId, changes: &NameChanges) -> Vec<RuleId> {
         self.plan.names.that_tell(language, changes)
+    }
+
+    /// Whether one of `rules` could find something in a text of `language`. `words` are the
+    /// identifiers of the text and the parts of the names that are given to it.
+    pub fn may_find(
+        &self,
+        rules: &[RuleId],
+        language: LanguageId,
+        words: &FxHashSet<&str>,
+    ) -> bool {
+        self.plan
+            .may_find(language, words, |rule| rules.contains(&self.meta[rule].id))
     }
 
     /// Compares `self` (old) against `next` (new) by rule name, separating presentation-only

@@ -4001,8 +4001,20 @@ impl WorkspaceEngine {
         };
         let run = |(fid, language, run, text): (FileId, LanguageId, FollowedFile, Arc<str>)| {
             let limits = limits();
-            let (ast, found) =
-                match_again(fid, language, text, &run, &compiled, &limits, match_limits);
+            let has_taint = run.rules.iter().any(|rule| taint_rules.contains(rule));
+            // The first solve finds its way by the endpoints alone; later ones compare CFGs.
+            let keeps_cfgs =
+                has_taint && !self.taint_caches.is_empty() && !fresh_cfgs.contains_key(&fid);
+            let (ast, found) = match_again(
+                fid,
+                language,
+                text,
+                &run,
+                &compiled,
+                &limits,
+                match_limits,
+                keeps_cfgs,
+            );
             let mut specs = RuleSpecs::new();
             for spec in found.raw_taint_specs {
                 if let Some(name) = rule_name_by_id.get(&spec.rule_id) {
@@ -4010,11 +4022,8 @@ impl WorkspaceEngine {
                 }
             }
             let has_endpoints = self.files[&fid].py_rule_endpoints.is_some();
-            let has_taint = run.rules.iter().any(|rule| taint_rules.contains(rule));
-            // The first solve finds its way by the endpoints alone; later ones compare CFGs.
-            let keeps_cfgs =
-                has_taint && !self.taint_caches.is_empty() && !fresh_cfgs.contains_key(&fid);
-            let cfgs = (keeps_cfgs || (has_endpoints && !specs.is_empty())).then(|| {
+            let ast = ast.filter(|_| keeps_cfgs || (has_endpoints && !specs.is_empty()));
+            let cfgs = ast.map(|ast| {
                 let mut cfgs = lower_file_to_cfgs(&ast, fid);
                 cfgs.drop_symbols();
                 cfgs

@@ -6,7 +6,7 @@
 //! the project is known when all files are; only the rules that can tell the difference are then
 //! run again. The others find the same either way, so no rule depends on which others there are.
 
-use octo_core::{FileId, LanguageId, NormalizedAst, PathExistenceProbe, RuleId};
+use octo_core::{FileId, LanguageId, NameChanges, NormalizedAst, PathExistenceProbe, RuleId};
 use octo_lang::{
     FollowedFile, FollowedImports, GoWorkspaceMetadata, ImportFacts, ParseLimits, ProjectFile,
     PythonIndexConfig, follow_imports, parse_and_lower_file_in_project,
@@ -35,7 +35,7 @@ pub(crate) fn follow_project<'a>(
         explicit_roots: python_roots.to_vec(),
         ..PythonIndexConfig::default()
     };
-    let rules_that_tell = |language: LanguageId, changes: &[_]| -> Vec<RuleId> {
+    let rules_that_tell = |language: LanguageId, changes: &NameChanges| -> Vec<RuleId> {
         compiled.rules_that_tell(language, changes)
     };
     follow_imports(&files, &python, go, probe, &rules_that_tell, pool)
@@ -53,6 +53,8 @@ pub(crate) fn rules_to_run_again<'a>(
 
 /// Matches a file again with the names its imports have in the project. The output holds only
 /// what `followed.rules` found, out of `compiled`, and what kept the file from being read whole.
+/// Unless `needs_tree`, the file is not parsed if its words already show that none finds anything.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn match_again(
     file: FileId,
     language: LanguageId,
@@ -61,7 +63,14 @@ pub(crate) fn match_again(
     compiled: &CompiledRuleSet,
     limits: &ParseLimits<'_>,
     match_limits: &MatchLimits,
-) -> (NormalizedAst, FileMatchOutput) {
+    needs_tree: bool,
+) -> (Option<NormalizedAst>, FileMatchOutput) {
+    let names = followed.targets.names().flat_map(|name| name.split('.'));
+    let in_text = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let words: FxHashSet<&str> = in_text.chain(names).collect();
+    if !needs_tree && !compiled.may_find(&followed.rules, language, &words) {
+        return (None, FileMatchOutput::default());
+    }
     let lowered = parse_and_lower_file_in_project(file, language, text, &followed.targets, limits);
     if lowered.cancelled || lowered.timed_out {
         let stopped = FileMatchOutput {
@@ -70,7 +79,7 @@ pub(crate) fn match_again(
             timed_out: lowered.timed_out,
             ..FileMatchOutput::default()
         };
-        return (lowered.ast, stopped);
+        return (Some(lowered.ast), stopped);
     }
     let mut found = match_file_with_control(
         compiled,
@@ -88,5 +97,5 @@ pub(crate) fn match_again(
     found
         .incomplete
         .retain(|site| timed_out || site.rule.is_none_or(runs));
-    (lowered.ast, found)
+    (Some(lowered.ast), found)
 }

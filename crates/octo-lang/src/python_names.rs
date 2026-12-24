@@ -248,7 +248,8 @@ pub(crate) fn name_alone(import: &Import) -> Option<FullName> {
     // A relative import keeps its dots until its place in the project is known, so `$X.f(...)`
     // finds `f` and `pkg.m.f(...)` does not.
     let text = match (&*import.module, &*import.path) {
-        (module, "") => module.to_string(),
+        // What `.f` is read from.
+        (module, "") => module.strip_suffix('.').unwrap_or(module).to_string(),
         (module, path) if module.ends_with('.') => format!("{module}{path}"),
         (module, path) => format!("{module}.{path}"),
     };
@@ -824,9 +825,22 @@ impl<'a> Resolver<'a> {
         match node.kind {
             AstNodeKind::Identifier => self.use_name(id),
             AstNodeKind::Attribute => {
-                if let Some(&base) = children.first() {
-                    self.walk(base);
+                let &[base, attribute] = children else {
+                    return self.walk_all(children);
+                };
+                let mut first = base;
+                while ast.node(first).kind == AstNodeKind::Attribute
+                    && let Some(&inner) = ast.child_ids(first).first()
+                {
+                    first = inner;
                 }
+                let attribute = ast.node_text(attribute);
+                if ast.node(first).kind != AstNodeKind::Identifier
+                    && !self.uses.attributes.contains(attribute)
+                {
+                    self.uses.attributes.insert(attribute.into());
+                }
+                self.walk(base);
             }
             AstNodeKind::KeywordArg => {
                 self.walk_all(children.get(1..).unwrap_or_default());

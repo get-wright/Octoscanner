@@ -24,10 +24,10 @@ Something has to connect the written `run` with `subprocess.run`. Three places w
 | | On the syntax tree: replace `run` by `subprocess.run` | In a table beside the tree | In the rule: turn `subprocess.run(...)` into every form a file could use |
 |---|---|---|---|
 | Correct | A rule for `run(...)` would stop matching, and both forms must match. The tree is also what taint analysis and reports read, and it would no longer show what is written. | The tree stays as it is. A name can have several meanings, or none where a local variable hides it. | A rule cannot know that one use of `run` in a file is the import and another a parameter. |
-| Memory | Several nodes more for every use | Two small numbers for every use of an imported name, freed with the tree | A set of rules for every file |
+| Memory | Several nodes more for every use | A few small numbers for every use of an imported name, and each full name once, freed with the tree | A set of rules for every file |
 | Speed | Every later step sees more nodes | One lookup where a rule and the code differ | Rules are compiled once today. This would compile them for every file and lose the shared index that keeps 100 rules fast. |
 
-The table was chosen. ADR 0004 already asks for extra knowledge about a tree to be kept beside it.
+The table was chosen. The specification already keeps what is learned about a tree beside it. The tree leaves the parser with its table filled in, as ADR 0004 asks.
 
 ## How it works
 
@@ -39,6 +39,8 @@ After a file is parsed, one pass follows its imports and writes the table: *this
 
 - `run = None` after the import ends its meaning.
 - An import in one branch of an `if` or a `try` leaves a name that *may* be the import, and that is enough for a match. The usual `try: from a import f` / `except ImportError: from b import f` therefore matches rules for both.
+- If the other branch gives the name a value of the project's own, the table says so. See [Sure and possible names](#sure-and-possible-names).
+- `from m import *` replaces what the name was before if `m` is a module of the project that has the name. Of two such imports the later one wins.
 - The body of a function runs later than the code around it. It sees a name of the module as the module leaves it in the end, and every value that the functions around it ever give the name.
 - Class bodies, comprehensions, `lambda`, `global`, `nonlocal`, `:=`, `del`, `except ... as` and `match` have the scopes Python gives them.
 
@@ -51,12 +53,27 @@ After a file is parsed, one pass follows its imports and writes the table: *this
 Some names cannot be understood from one file:
 
 - `from .m import f` is `pkg.m.f` only once the place of the file in the project is known.
+- `from utils import f` in `s2/app.py` means `s2/utils.py`, not the `utils.py` of another program in the same repository.
 - `from compat import run` is `subprocess.run` if the project's own `compat.py` says `from subprocess import run`.
 - A Go package goes by the name in its `package` clause, which need not be the name of its directory.
 
-While matching a file, the scanner also notes what the file imports and passes on: names only, no positions. When all files are done it follows these notes through the project. Where a name turns out to mean something else than was assumed, **and a rule could tell the difference**, the file is matched once more. Usually that is a small share of the files, and nothing is kept in memory for the others. The share grows when the scanned project is itself the library that the rules name: Django passes `Value` on from `django.db.models.expressions` to `django.db.models`, and a public rule names both.
+**Which module is meant.** Python looks next to the program and then in the folders of its path. The scanner does the same, from the file that writes the import:
 
-`octoscanner watch` keeps the notes. After an edit it follows them again only if some file's notes, the set of files, the rules or the project settings changed. It then matches again the files whose answer changed. Watch and a new scan therefore use the same steps and give the same result.
+1. a folder given with `--python-root`, those around the file first;
+2. the file's own folder, if that is no package;
+3. the nearest project around the file: a folder with a `pyproject.toml` or `setup.py`, its `src`, or the scanned folder;
+4. a project elsewhere, if only one has such a module.
+
+If none of these settles it, the module is unknown and the name keeps the meaning that the import statement writes. So a `tools/json.py` does not change what `import json` means in another folder. The call graph of the taint analysis uses the same lookup. As a last step it also follows a call into a folder that no project declares, if that folder alone has the module. In Go, the `go.mod` around the importing file comes first, with its own `replace` lines. C and C++ headers that were not found were already treated this way: every file that may be meant counts.
+
+**Only the rules that care run again.** While matching a file, the scanner also notes what the file imports and passes on: names only, no positions. When all files are done it follows these notes through the project. For each file where a name turns out to mean something else than was assumed, it asks which rules could tell the difference, and runs those again on that file. A rule can tell if
+
+- a dotted name in it matches one meaning and not the other, or
+- it uses a metavariable twice, and two names of the file were the same before and are not now, or the reverse.
+
+All other rules find the same with either meaning. A rule's result therefore never depends on which other rules are loaded. Nothing is kept in memory for the other files, and taint analysis of a file is redone only if a taint rule is among those run again. If the words of the file and its new names already show that none of these rules can match, the file is not parsed again either.
+
+`octoscanner watch` keeps the notes, and follows them again after an edit. It also remembers which project files it asked for, such as `pyproject.toml`, and notices when one comes or goes. It then runs the rules again whose answer may have changed. Watch and a new scan therefore use the same steps and give the same result.
 
 ### 3. Matching
 
@@ -73,11 +90,31 @@ In `subprocess.$F(...)`, `$F` stands for `run`, also when the code calls it `r`.
 
 **The quick text filter.** Before matching, a file or a rule clause is skipped if a word that the rule needs does not occur. The words in the table count as occurring, and calls are also looked up by the names in the table.
 
+### Sure and possible names
+
+A name may be the import on one path and the project's own function on another:
+
+```python
+try:
+    from html import escape
+except ImportError:
+    def escape(x): return x
+```
+
+A search for `html.escape(...)` reports `escape(x)`, because it may be that. But a sanitizer or a `pattern-not` hides something, and hiding is only right if the name surely is the import. So:
+
+- a sanitizer matches only through names that cannot be the project's own;
+- a `pattern-not` excludes a match only through such names, unless the match itself rests on a possible name;
+- a `pattern-not` inside a sanitizer excludes already if the name is possible, since that too makes the sanitizer match less.
+
+Two alternative imports are both sure in this sense: the name is one library function or the other. In C++, a name after `using namespace std;` that nothing in the text declares is only possible, because a header that was not found may declare it.
+
 ## Decisions
 
 - **Two packages with one name.** In Go, `http.Get(...)` means a package *named* `http`, whichever path it has. A rule has no way to say which one it means, and both reference tools read it this way.
 - **Names of packages outside the project.** Their `package` clause cannot be read, so the last part of the path is taken without a version and without the usual `go-` or `-go`: `yaml` for `gopkg.in/yaml.v3`, `bar` for `example.com/bar/v2`. Go puts a version in a path from `/v2` on, so a last part `v1` is a name: `corev1 "k8s.io/api/core/v1"` is the package `v1`, as its own clause says. This matters only when the import is renamed; otherwise the code writes the real name.
-- **`import *`, `import .` and `using namespace`.** Whether `f` comes from there is known only if the module is part of the project. If not, it is a guess, and only a rule that writes the name out (`a.f(...)`) matches. `a.$F(...)` would match every unknown name in the file. The references make the same distinction.
+- **`import *`, `import .` and `using namespace`.** Whether `f` comes from there is known only if the module is part of the project. If not, it is a guess, and only a rule that writes the name out (`a.f(...)`) matches. `a.$F(...)` would match every unknown name in the file. The references make the same distinction. An unknown `import *` is not taken to bring a private name or one of Python's own, such as `print` or `ValueError`.
+- **Metavariables in imports.** `from $M import f` and `import $X` bind the whole module name, so `$M.f(...)` then finds `f(1)` after `from a.b import f`.
 - **Import statements as patterns.** Importing `a.b` in any form also imports `a`. So `import a` in a rule matches `import a.b`, `from a import b` and `from a.b import c`, and `from a import b` matches `import a.b`. A rule with an alias, a `*` or several names matches only that form.
 - **A name assigned to is not the import.** After `from a import x`, `x = 1` gives the local name a new value and leaves `a.x` alone, so a rule `a.x = $V` does not match it. The references report it.
 - **Passing on works in one direction.** If `compat` passes on `subprocess.run`, then `compat.run` matches a rule for either name. Code that imports `subprocess.run` directly does not match a rule for `compat.run`.
@@ -99,8 +136,18 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 | C++: `using namespace std;` and a function that the file defines itself | report it as `std::` | does not |
 | `from a import c` as a pattern on `from a.b import c` | report it | does not: that is `a.b.c` |
 
+## Limits
+
+A name is followed through at most 32 steps from module to module, and one name keeps at most 62 different imports in a file. Beyond that the scan reports Incomplete analysis for the file, `IMPORTED_NAME_BUDGET_EXCEEDED`. The pass also stops at `--file-timeout`, like parsing and matching.
+
 ## What is still missed
 
+- **A module of the project that is named like a library.** In a project with its own `html.py`, `from html import escape` is `html.escape`, and a rule for the library matches it. A rule may just as well name functions of the project, so the scanner cannot know which is meant.
+- **`global f; f = 1; f(1)`** in one function: `f` may still be the import there, although it no longer is.
+- **A renamed import under a metavariable**: `from a import $X` binds the name `f` in `from a import f as z`, and a later `$X(...)` then finds `f(1)` and not `z(1)`.
+- **Several `import *` in different branches**: the last one that has the name is taken.
+- **A Go package with a file that says `package documentation`**, which the Go tools ignore, may be given that name. **Go packages in a `vendor` folder** are not scanned, so their names are guessed from the path.
+- **A rule with `...` inside a dotted name**, `a.b. ... .g(...)`, does not see that `c` is `a.b.c`.
 - **Values that hold a function**: `h = subprocess.run; h(x)`. The references miss this as well.
 - **C++ types that rename a type**: `using S = std::string;` and `typedef`. The references miss these as well.
 - **C++ headers.** A `using` or a declaration inside a header is seen in the view that taint rules use, where headers are filled in, and not by search rules, which read the file as it is written.
@@ -108,4 +155,4 @@ Every import form was crossed with every kind of use and compared with OpenGrep 
 - **Names used inside the module that defines them.** In `pkg/m.py`, a call `f()` to its own function is not `pkg.m.f`.
 - **Imports made while the program runs**, such as `importlib.import_module("a")` or a change to `sys.modules`.
 
-A name whose origin is not known behaves as before: the text is compared. No diagnostic is made for that. An unknown `import *` from outside the project is ordinary code, and a warning in each such file would say nothing that a user could act on.
+A name whose origin is not known behaves as before: the text is compared. No diagnostic is made for that, only for the limits above. An unknown `import *` from outside the project is ordinary code, and a warning in each such file would say nothing that a user could act on.

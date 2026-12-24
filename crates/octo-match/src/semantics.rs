@@ -2552,8 +2552,8 @@ fn align_python_import<'a>(
 }
 
 /// Importing `a.b.c` in any form also imports `a` and `a.b`, so `import a.b`, `import a.b.c`,
-/// `from a import b` and `from a.b import c` all match `import a`, and the last three match
-/// `from a import b`. This holds for a rule that imports one name and gives it no other.
+/// `from a import b` and `from a.b import c` all match both `import a` and `from a import b`.
+/// This holds for a rule that imports one name and gives it no other.
 fn imports_across_forms<'a>(
     pattern: &NormalizedAst,
     pat_id: AstNodeId,

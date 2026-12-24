@@ -1208,6 +1208,73 @@ impl CompiledPlan {
     pub(crate) fn token_id(&self, text: &str) -> Option<u32> {
         self.token_map.get(text).copied()
     }
+
+    /// See [`crate::CompiledRuleSet::may_find`]. This is the matcher's own quick filter, asked
+    /// before the text is parsed.
+    pub(crate) fn may_find(
+        &self,
+        language: LanguageId,
+        words: &FxHashSet<&str>,
+        asked: impl Fn(usize) -> bool,
+    ) -> bool {
+        let mut present = TokenBitSet::new(self.token_words);
+        for (token, &id) in &self.token_map {
+            let is_word = token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !is_word || words.contains(token.as_str()) {
+                present.set(id);
+            }
+        }
+        let mut rules = self.rules.iter().enumerate();
+        rules.any(|(at, rule)| {
+            asked(at)
+                && match rule {
+                    CompiledRulePlan::Search { formula } => {
+                        self.formula_may_match(formula, language, &present)
+                    }
+                    CompiledRulePlan::Taint {
+                        sources,
+                        sanitizers,
+                        sinks,
+                        indirect_hints,
+                    } => {
+                        let mut clauses = sources.iter().chain(sanitizers).chain(sinks);
+                        !indirect_hints.is_empty()
+                            || clauses.any(|clause| {
+                                self.formula_may_match(&clause.formula, language, &present)
+                            })
+                    }
+                }
+        })
+    }
+
+    fn formula_may_match(
+        &self,
+        formula: &CompiledFormulaPlan,
+        language: LanguageId,
+        present: &TokenBitSet,
+    ) -> bool {
+        let one_of = |patterns: &[PatternRef]| {
+            patterns.iter().any(|pattern| {
+                let required = &self.patterns[pattern.pattern_id.0 as usize].required_tokens;
+                pattern.language == language && required.is_subset_of(present)
+            })
+        };
+        let may_match = |formula| self.formula_may_match(formula, language, present);
+        match formula {
+            CompiledFormulaPlan::Pattern { patterns, .. } => one_of(patterns),
+            CompiledFormulaPlan::Either { alternatives, .. } => {
+                alternatives.iter().any(|(formula, _)| may_match(formula))
+            }
+            CompiledFormulaPlan::Conjunction {
+                positives, insides, ..
+            } => {
+                positives.iter().all(|(formula, _)| may_match(formula))
+                    && insides.iter().all(|patterns| one_of(patterns))
+            }
+        }
+    }
 }
 
 /// The name a call bucket is keyed by: `f` for a call of `f<T>`.

@@ -1678,17 +1678,17 @@ pub fn run_scan_with_cfg_threshold(
                 &rules,
                 &limits,
                 &match_limits,
+                false,
             );
             let two_pass = match target.language {
                 LanguageId::Python => py_two_pass,
                 _ => go_two_pass,
             };
-            let endpoints = if two_pass && !output.raw_taint_specs.is_empty() {
+            let ast = ast.filter(|_| two_pass && !output.raw_taint_specs.is_empty());
+            let endpoints = ast.map_or_else(Vec::new, |ast| {
                 let cfgs = lower_file_to_cfgs(&ast, file);
                 collect_rule_endpoints(&cfgs, &output.raw_taint_specs)
-            } else {
-                Vec::new()
-            };
+            });
             Some((file, Some(text), output, endpoints, bounded_by_scan))
         };
         let again: Vec<_> = pool.install(|| {

@@ -9,10 +9,10 @@ use crate::compiler::{CompiledFormula, CompiledRule};
 use crate::semantics::{is_ellipsis_literal, is_template_name, template_base, template_matches};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, HoleKind, LanguageId,
-    NameChange, NameId, NameUse, NormalizedAst, ParsedPattern, PatternHoleKind, RuleId,
+    NameChanges, NameId, NameUse, NormalizedAst, ParsedPattern, PatternHoleKind, RuleId,
     string_literal_parts,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 
 /// What a metavariable stands for.
@@ -69,9 +69,13 @@ pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Opt
                 _ => meant_names(ast, binding.node),
             };
             let others = meant(b);
+            // In Python every imported name is recorded, and what is only written like one is
+            // something else.
+            let is_name = |binding: Binding| matches!(binding.what, Bound::Name(_));
+            let by_text = ast.language != LanguageId::Python || !(is_name(a) || is_name(b));
             Some(
                 meant(a).iter().any(|name| others.contains(name))
-                    || written(a).is_some_and(|a| written(b) == Some(a)),
+                    || (by_text && written(a).is_some_and(|a| written(b) == Some(a))),
             )
         }
     }
@@ -157,8 +161,9 @@ pub(crate) struct RuleNames {
     /// The dotted names written in rules, by language and first part; no first part when the
     /// name starts with a hole.
     names: FxHashMap<(LanguageId, Option<Box<str>>), RulesByName>,
-    /// Rules that use a metavariable twice and so compare names of the file with each other.
-    compare: Vec<(LanguageId, RuleId)>,
+    /// Metavariables that a rule uses twice, by which it compares names of the file with each
+    /// other.
+    compare: Vec<(LanguageId, RuleId, HoleUse)>,
 }
 
 /// The parts after the first; `None` for a hole.
@@ -180,11 +185,10 @@ impl RuleNames {
                 .collect(),
         };
         for formula in formulas {
-            for ((language, _), uses) in self.add_formula(rule, formula) {
-                if uses > 1 && !self.compare.contains(&(language, rule)) {
-                    self.compare.push((language, rule));
-                }
-            }
+            let uses = self.add_formula(rule, formula).into_iter();
+            let twice = uses.filter(|(_, uses)| uses.count > 1);
+            self.compare
+                .extend(twice.map(|((language, _), uses)| (language, rule, uses)));
         }
     }
 
@@ -192,8 +196,10 @@ impl RuleNames {
     fn add_formula(&mut self, rule: RuleId, formula: &CompiledFormula) -> HoleUses {
         let mut uses = HoleUses::default();
         let mut add = |more: HoleUses| {
-            for (hole, count) in more {
-                *uses.entry(hole).or_default() += count;
+            for (hole, more) in more {
+                let uses = uses.entry(hole).or_default();
+                uses.count += more.count;
+                uses.places.extend(more.places);
             }
         };
         match formula {
@@ -202,9 +208,10 @@ impl RuleNames {
             }
             CompiledFormula::Either { alternatives } => {
                 for alternative in alternatives {
-                    for (hole, count) in self.add_formula(rule, alternative) {
+                    for (hole, more) in self.add_formula(rule, alternative) {
                         let most = uses.entry(hole).or_default();
-                        *most = count.max(*most);
+                        most.count = more.count.max(most.count);
+                        most.places.extend(more.places);
                     }
                 }
             }
@@ -227,13 +234,21 @@ impl RuleNames {
     fn add_pattern(&mut self, rule: RuleId, pattern: &ParsedPattern) -> HoleUses {
         let mut uses = HoleUses::default();
         let ast = &pattern.ast;
+        let hole = |id: AstNodeId| {
+            let AstNodeKind::Hole { index, .. } = ast.node(id).kind else {
+                return None;
+            };
+            match &pattern.holes.get(index as usize)?.kind {
+                PatternHoleKind::Metavariable { name } => Some((ast.language, name.clone())),
+                _ => None,
+            }
+        };
         for at in 0..ast.nodes.len() {
             let id = AstNodeId(at as u32);
-            if let AstNodeKind::Hole { index, .. } = ast.node(id).kind
-                && let Some(hole) = pattern.holes.get(index as usize)
-                && let PatternHoleKind::Metavariable { name } = &hole.kind
-            {
-                *uses.entry((ast.language, name.clone())).or_default() += 1;
+            if let Some(hole) = hole(id) {
+                let uses = uses.entry(hole).or_default();
+                uses.count += 1;
+                uses.places.push(HolePlace::of(ast, id));
             }
             let parts = name_parts(ast, id);
             let first = ast.node(parts[0]).kind;
@@ -253,13 +268,12 @@ impl RuleNames {
     }
 
     /// The rules that may give other results when the names of a file change like this.
-    pub(crate) fn that_tell(&self, language: LanguageId, changes: &[NameChange]) -> Vec<RuleId> {
+    pub(crate) fn that_tell(&self, language: LanguageId, changes: &NameChanges) -> Vec<RuleId> {
         let mut found = BTreeSet::new();
-        if !changes.is_empty() {
-            let compare = self.compare.iter().filter(|(of, _)| *of == language);
-            found.extend(compare.map(|&(_, rule)| rule));
+        if self.compare.iter().any(|(of, ..)| *of == language) {
+            self.that_compare(language, changes, &mut found);
         }
-        for change in changes.iter().filter(|change| !change.in_import) {
+        for change in &changes.names {
             let [alone, in_project] = [&change.alone, &change.in_project].map(|names| {
                 let split = |name: &FullName| -> (Vec<Box<str>>, FullNameKind) {
                     let kind = (name.certain, name.or_own);
@@ -307,8 +321,159 @@ impl RuleNames {
     }
 }
 
-/// How often each metavariable of a language is used.
-type HoleUses = FxHashMap<(LanguageId, String), u32>;
+/// Whether two names of a file that were the same no longer are, or the reverse. The names are
+/// compared with some of their last parts taken off, and the result is how many that takes at
+/// least: 0 for whole names, 1 for what they are read from.
+fn regrouped(changes: &NameChanges) -> Option<usize> {
+    let changed = changes.names.iter().map(|change| (change, 0));
+    let others = changes
+        .others
+        .iter()
+        .map(|(name, attributes)| (name, *attributes));
+    let mut names: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
+    for (change, attributes) in changed.chain(others) {
+        let mut before = sorted(change.alone.iter().map(|name| name.text.as_str()));
+        let mut after = sorted(change.in_project.iter().map(|name| name.text.as_str()));
+        let last_parts = |names: &[&'_ str]| -> BTreeSet<String> {
+            let parts = names.iter().filter_map(|name| name.rsplit('.').next());
+            parts.map(str::to_string).collect()
+        };
+        // What `from . import f` reads from has no name of its own before.
+        let unnamed = before
+            .iter()
+            .all(|name| name.is_empty() || name.ends_with('.'));
+        if !unnamed && last_parts(&before) != last_parts(&after) {
+            return Some(0);
+        }
+        // A rule that asks for more parts than one side has tells the two apart by itself.
+        let mut taken_off: usize = 0;
+        while !before.is_empty() && !after.is_empty() {
+            let base = |name: &&'_ str| name.rfind('.');
+            let further = [&before, &after]
+                .map(|names| sorted(names.iter().filter_map(|name| Some(&name[..base(name)?]))));
+            names.push((taken_off.saturating_sub(attributes), before, after));
+            [before, after] = further;
+            taken_off += 1;
+        }
+    }
+    let deepest = names.iter().map(|&(taken_off, ..)| taken_off).max()?;
+    (0..=deepest).find(|&most| {
+        let near = || names.iter().filter(|(taken_off, ..)| *taken_off <= most);
+        let before = groups(near().map(|(_, before, _)| before));
+        before.is_none() || before != groups(near().map(|(.., after)| after))
+    })
+}
+
+fn sorted<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut names: Vec<&str> = names.collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Which of the sets have a name in common, each given by the first set it is like. `None` if
+/// two sets are like a third and not like each other.
+fn groups<'a>(sets: impl Iterator<Item = &'a Vec<&'a str>>) -> Option<Vec<usize>> {
+    fn first(like: &[usize], mut at: usize) -> usize {
+        while like[at] != at {
+            at = like[at];
+        }
+        at
+    }
+    let mut like: Vec<usize> = Vec::new();
+    let mut found: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
+    for (at, names) in sets.enumerate() {
+        like.push(at);
+        for name in names {
+            let (other, count) = found.entry(name).or_insert((at, 0));
+            *count += 1;
+            let (a, b) = (first(&like, *other), first(&like, at));
+            like[a.max(b)] = a.min(b);
+        }
+    }
+    let like: Vec<usize> = (0..like.len()).map(|at| first(&like, at)).collect();
+    let mut sizes = vec![0; like.len()];
+    like.iter().for_each(|&at| sizes[at] += 1);
+    let mut shared = vec![0; like.len()];
+    for (at, count) in found.into_values() {
+        shared[like[at]] = count.max(shared[like[at]]);
+    }
+    (sizes == shared).then_some(like)
+}
+
+impl RuleNames {
+    /// Adds the rules that may find two names of the file the same before the changes and not
+    /// after, or the reverse.
+    fn that_compare(
+        &self,
+        language: LanguageId,
+        changes: &NameChanges,
+        found: &mut BTreeSet<RuleId>,
+    ) {
+        let compare = self.compare.iter().filter(|(of, ..)| *of == language);
+        if language != LanguageId::Python {
+            return found.extend(compare.map(|&(_, rule, _)| rule));
+        }
+        let regrouped = regrouped(changes).unwrap_or(usize::MAX);
+        let all = changes
+            .names
+            .iter()
+            .chain(changes.others.iter().map(|(name, _)| name));
+        let names = all.flat_map(|change| change.alone.iter().chain(&change.in_project));
+        let words = names.flat_map(|name| name.text.split('.'));
+        let attributes = changes.attributes.iter().map(|attribute| &**attribute);
+        let words: FxHashSet<&str> = words.chain(attributes).collect();
+        for (_, rule, uses) in compare {
+            // Two places have to hold something with an imported name for this to matter.
+            let mut possible = uses.places.iter().filter(|place| {
+                let next = place.next.as_deref();
+                next.is_none_or(|next| words.contains(next))
+            });
+            let deepest = uses.places.iter().map(|place| place.taken_off).max();
+            if deepest >= Some(regrouped) && possible.nth(1).is_some() {
+                found.insert(*rule);
+            }
+        }
+    }
+}
+
+/// The uses of each metavariable of a language.
+type HoleUses = FxHashMap<(LanguageId, String), HoleUse>;
+
+#[derive(Clone, Debug, Default)]
+struct HoleUse {
+    /// How often one match uses it, at most.
+    count: usize,
+    places: Vec<HolePlace>,
+}
+
+#[derive(Clone, Debug)]
+struct HolePlace {
+    /// How many parts follow it in a dotted name.
+    taken_off: usize,
+    /// The first of them, if the rule writes it out.
+    next: Option<Box<str>>,
+}
+
+impl HolePlace {
+    fn of(pattern: &NormalizedAst, hole: AstNodeId) -> Self {
+        let mut name = hole;
+        while let Some(outer) = pattern.node(name).parent
+            && qualified(pattern, outer).is_some()
+        {
+            name = outer;
+        }
+        let parts = name_parts(pattern, name);
+        let at = parts.iter().position(|&part| part == hole).unwrap_or(0);
+        let next = parts.get(at + 1).and_then(|&next| name_part(pattern, next));
+        let taken_off = match parts.len() - 1 - at {
+            // A part in the middle is compared by its text, which any change may give another.
+            after if at > 0 && after > 0 => usize::MAX,
+            after => after,
+        };
+        Self { taken_off, next }
+    }
+}
 
 /// [`FullName::certain`] and [`FullName::or_own`].
 type FullNameKind = (bool, bool);
