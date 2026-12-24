@@ -1598,6 +1598,29 @@ fn a_focus_reports_every_module_a_name_comes_from() {
     assert_eq!(ends, [2, 4], "{report:#}");
 }
 
+/// That `m.run` is also the module `lib` gives `$X.run(...)` no second `$X`.
+#[test]
+fn a_focus_reports_what_is_written_only_once() {
+    let body = json!({ "patterns": [pattern("$X.run(...)"), { "focus-metavariable": "$X" }] });
+    let files = [
+        ("m.py", "import lib as run\n"),
+        ("main.py", "import m\nm.run(1)\n"),
+    ];
+    // The second rule has the file matched again with the names of the project.
+    for texts in [vec!["$X.run(...)"], vec!["$X.run(...)", "lib(...)"]] {
+        let mut body = body.clone();
+        if texts.len() > 1 {
+            body = json!({ "pattern-either": [body, pattern(texts[1])] });
+        }
+        let report = scan(&files, &rule("python", body), &[]);
+        let findings = report["findings"].as_array().unwrap().iter();
+        let ends: Vec<_> = findings.map(|found| found["end_col"].clone()).collect();
+        // `m.run(1)` as a whole is what `lib(...)` finds.
+        let expected = if texts.len() > 1 { vec![2, 9] } else { vec![2] };
+        assert_eq!(ends, expected, "{report:#}");
+    }
+}
+
 /// Without a taint rule nothing else looks at these files.
 #[test]
 fn watch_notices_a_new_or_removed_project_file() {

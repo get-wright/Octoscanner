@@ -546,12 +546,24 @@ pub(crate) fn imported_matches(
     if parts.len() == 1 && pattern.node(pat_id).kind != AstNodeKind::Identifier {
         return Vec::new();
     }
-    let found = source.names.of(src_id);
+    // `import http` leaves nothing to add to what is written, and neither does `m.f` that is `f`
+    // of what `m` is.
+    let written = qualified(source, src_id).map(|(base, last)| {
+        let last = source.node_text(last);
+        (meant_names(source, base), written_name(source, base), last)
+    });
+    let adds = |name: NameId| {
+        let names = &source.names;
+        match &written {
+            Some((bases, base, last)) => !names.parent(name).is_some_and(|parent| {
+                *last == names.last_part(name)
+                    && (bases.contains(&parent) || *base == Some(full_name(source, parent)))
+            }),
+            None => parts.len() > 1 || names.last_part(name) != source.node_text(src_id),
+        }
+    };
+    let found = source.names.of(src_id).filter(|found| adds(found.name));
     found
-        // `import http` leaves nothing to add to what is written.
-        .filter(|found| {
-            parts.len() > 1 || source.names.last_part(found.name) != source.node_text(src_id)
-        })
         .filter_map(|found| {
             let holes = fill(pattern, &parts, source, src_id, found, holes)?;
             let or_own = found.or_own;
