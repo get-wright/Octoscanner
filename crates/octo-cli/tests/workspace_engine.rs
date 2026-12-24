@@ -2652,7 +2652,7 @@ fn unanalyzed_matches_match_cold_scan_across_edits() {
             "a.go",
             &[("go.mod", "module m\n\ngo 1.22\n")],
             "package m\n\nfunc f() {\n\tsink(src())\n}\n",
-            "package m\n\nfunc f() {\n\tsrc().x = 1\n\tsink(src())\n}\n",
+            "package m\n\nfunc f() {\n\tvar a [src()]int\n\tsink(src())\n}\n",
             [0, 1],
         ),
         (

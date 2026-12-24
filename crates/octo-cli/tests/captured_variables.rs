@@ -436,8 +436,8 @@ fn only_what_is_not_followed_is_reported_as_incomplete() {
     let code = "def f():\n    x = src()\n    def g(t):\n        t.v = x\n    run(g)\n    sink(1)\n";
     let report = check("python", code);
     assert_eq!(gaps(code, &report), ["def g(t):\n        t.v = x"]);
-    // A pointer to a variable is not followed into a literal.
-    let code = "package m\nfunc f() {\n\tx := \"\"\n\tp := &x\n\tg := func() { *p = src() }\n\tg()\n\tsink(x)\n}\n";
+    // In a literal, a pointer from outside and the variable it points to are two names.
+    let code = "package m\nfunc f() {\n\tx := \"\"\n\tp := &x\n\tg := func() { *p = src() }\n\tg()\n\tsink(x) // reached\n}\n";
     let report = check("go", code);
     assert_eq!(gaps(code, &report), ["func() { *p = src() }"]);
     // A module variable is not a captured one.

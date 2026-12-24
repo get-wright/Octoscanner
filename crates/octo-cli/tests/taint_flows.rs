@@ -3346,8 +3346,9 @@ def g():
 package m
 
 func f(x []T) {
-	src().x = 1 // LOST
-	x[src():][0] = 1 // LOST
+	var a [src()]int // LOST
+	src().x = 1
+	x[src():][0] = 1
 	clean(1).x = 1
 	x[0] = src()
 	sink(x)
@@ -3383,7 +3384,8 @@ var f = func() { sink(src()) } // reached
 
 func g(x []T) {
 	_ = func() { sink(src()) } // reached
-	T{func() { sink(src()) }}.x = 1 // LOST
+	T{func() { sink(src()) }}.x = 1 // reached
+	var a [g(func() { sink(src()) })]int // LOST
 	func() {
 		for {
 			break

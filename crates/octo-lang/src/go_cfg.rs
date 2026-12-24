@@ -2111,7 +2111,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 self.nested_lambdas
                     .push((id, self.resolver.current_scope()));
                 let captured = self.captured_by(id);
-                // `p := &x` is not followed out of this block.
+                // In the literal, a pointer from outside and what it points to are two names.
                 for pointer in &captured {
                     if let Some(&var) = self.ptr_aliases.get(pointer) {
                         for var in [VarBase::Local(*pointer), var] {
