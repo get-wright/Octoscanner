@@ -2026,6 +2026,37 @@ func inLiteral() {
 }
 
 
+=== struct-replaced-with-field
+package m
+
+type node struct{ v, w string }
+
+func f(p node) {
+	s := node{}
+	s, s.v = node{}, src()
+	sink(s.v) //~ report
+	sink(s.w)
+	s.v, s = src(), node{}
+	sink(s.v)
+	p, p.v = node{}, src()
+	sink(p.v) //~ report
+	p, p.v = node{src(), src()}, "ok"
+	sink(p.v)
+	sink(p.w) //~ report
+}
+
+func inPointer(n *node, all []node, byName map[string]node) {
+	*n, n.v = node{}, src()
+	sink(n.v) //~ report
+	*n, n.v = node{v: src()}, "ok"
+	sink(n.v)
+	other := []node{{}}
+	all, all[0] = other, node{v: src()}
+	sink(all[0].v)
+	byName, byName["a"] = map[string]node{}, node{v: src()}
+	sink(byName["a"].v)
+}
+
 === parameter-moved-after-write
 package m
 
