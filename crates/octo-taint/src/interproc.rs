@@ -4757,33 +4757,29 @@ impl<'a> InterprocTransferCtx<'a> {
                     CallTarget::Dynamic(_) | CallTarget::Inner { .. } => None,
                 };
 
-                if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call)) {
-                    if !arg_shape.is_empty() {
-                        let entry = env.entry(recv_lval.base).or_insert_with(SymShape::bot);
-                        if recv_lval.offsets.is_empty() {
-                            entry.taint_container(
-                                &arg_shape,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                        } else {
-                            let mut sub = entry.read_shape(
-                                &recv_lval.offsets,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                            sub.taint_container(
-                                &arg_shape,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                            entry.write(
-                                &recv_lval.offsets,
-                                sub,
-                                self.max_shape_depth,
-                                self.depth_exceeded,
-                            );
-                        }
+                if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call))
+                    && !arg_shape.is_empty()
+                {
+                    let entry = env.entry(recv_lval.base).or_insert_with(SymShape::bot);
+                    if recv_lval.offsets.is_empty() {
+                        entry.taint_container(
+                            &arg_shape,
+                            self.max_shape_depth,
+                            self.depth_exceeded,
+                        );
+                    } else {
+                        let mut sub = entry.read_shape(
+                            &recv_lval.offsets,
+                            self.max_shape_depth,
+                            self.depth_exceeded,
+                        );
+                        sub.taint_container(&arg_shape, self.max_shape_depth, self.depth_exceeded);
+                        entry.write(
+                            &recv_lval.offsets,
+                            sub,
+                            self.max_shape_depth,
+                            self.depth_exceeded,
+                        );
                     }
                 }
 

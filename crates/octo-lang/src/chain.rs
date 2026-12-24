@@ -172,7 +172,7 @@ fn whole_args(
 }
 
 /// `id` and everything below it.
-fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
+pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
     let mut found = vec![id];
     let mut next = 0;
     while let Some(&id) = found.get(next) {
@@ -184,7 +184,7 @@ fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
 
 /// The variable that `p` or the declarator `*p` names. An array is not returned, as it is never
 /// assigned and cannot be moved.
-fn declared_name(ast: &NormalizedAst, mut target: AstNodeId) -> Option<&str> {
+pub(crate) fn declared_name(ast: &NormalizedAst, mut target: AstNodeId) -> Option<&str> {
     use ContainerKind::{DeclParen, DeclPointer};
     while matches!(
         ast.node(target).detail,

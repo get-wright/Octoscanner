@@ -13,13 +13,14 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use crate::c_lower::type_property_inputs;
+use crate::chain::{declared_name, subtree};
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
-    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
-    IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LoopKind, Lval,
-    LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId,
-    SymbolInfo, TempId, Terminator, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
+    CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind,
+    LoopKind, Lval, LvalOffset, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
+    SymbolId, SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -910,6 +911,10 @@ struct CppSymbolResolver<'a> {
     ast: &'a NormalizedAst,
     symbols: FileSymbols,
     scope_bindings: Vec<FxHashMap<String, SymbolId>>,
+    /// The names that stand for a part of another variable, as `r` does in `[&r = t.v]`.
+    aliases: FxHashMap<SymbolId, Lval>,
+    /// The [`pointer_names`] of the last function they were asked for.
+    pointers: Option<(AstNodeId, PointerNames<'a>)>,
     next_sym: u32,
     next_callable: u32,
 }
@@ -923,6 +928,8 @@ impl<'a> CppSymbolResolver<'a> {
                 ..FileSymbols::default()
             },
             scope_bindings: Vec::new(),
+            aliases: FxHashMap::default(),
+            pointers: None,
             next_sym: 0,
             next_callable: 0,
         }
@@ -979,7 +986,7 @@ impl<'a> CppSymbolResolver<'a> {
             scope,
             is_param,
             is_global,
-            def_span: octo_core::ByteSpan::new(0, 0),
+            def_span: ByteSpan::new(0, 0),
         });
         self.scope_bindings[scope.0 as usize].insert(name.to_string(), sym);
         sym
@@ -1020,6 +1027,12 @@ impl<'a> CppSymbolResolver<'a> {
             cur = self.symbols.scopes[s.0 as usize].parent;
         }
         None
+    }
+
+    /// The local variable that `name` means in `scope`.
+    fn local(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
+        let sym = self.lookup(scope, name)?;
+        (!self.symbols.symbol(sym).is_global).then_some(sym)
     }
 
     /// Lets `name` mean `sym` in `scope`.
@@ -1114,10 +1127,21 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     local_using_ns: Vec<String>,
     local_using_decls: Vec<String>,
     written_through: std::collections::BTreeSet<SymbolId>,
+    /// Variables that a lambda has copied and that no flow is followed through afterwards.
+    unfollowed: Vec<(SymbolId, ByteSpan)>,
     /// The lambdas in the function, each after the one it is in.
     lambdas: Vec<(FunctionCfg, CppCallableMeta)>,
     /// The classes defined in the function or its lambdas. Their methods see no variable of it.
     local_classes: Vec<AstNodeId>,
+}
+
+/// What a lambda captures.
+struct Captured {
+    /// The `this` of the lambda.
+    this_sym: Option<SymbolId>,
+    /// The copies that refer to an object which also goes by another name, each with the place of
+    /// the capture. What the lambda writes to the object is not seen under that name.
+    unfollowed: Vec<(SymbolId, ByteSpan)>,
 }
 
 impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
@@ -1168,6 +1192,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_ns: Vec::new(),
             local_using_decls: Vec::new(),
             written_through: init.reference_params,
+            unfollowed: Vec::new(),
             lambdas: Vec::new(),
             local_classes: Vec::new(),
         }
@@ -1178,14 +1203,14 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let ast = self.ast;
         let origin = ast.origin_span(id);
         let kids = ast.child_ids(id);
-        let &[list, .., body] = kids else {
+        let &[_, .., body] = kids else {
             return Rval::new(Some(id), origin, RvalKind::Literal);
         };
         // The lambda sees its copies before the variables around it. They belong to this
         // function, which sets them when it creates the lambda.
         let copies = self.resolver.push_scope(Some(self.cur_scope), false, None);
         let mut types = self.var_types.clone();
-        let this_sym = self.capture(list, body, copies, &mut types);
+        let captured = self.capture(id, copies, &mut types);
 
         let callable = self.resolver.next_callable();
         let scope = self
@@ -1221,7 +1246,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 origin_ast: Some(id),
                 params: params.iter().map(|&(sym, ..)| sym).collect(),
                 cur_scope: scope,
-                this_sym,
+                this_sym: captured.this_sym,
                 class_name: self.class_name.clone(),
                 class_fields: self.class_fields.clone(),
                 class_methods: self.class_methods.clone(),
@@ -1235,6 +1260,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             self.resolver,
             self.incomplete,
         );
+        builder.unfollowed = captured.unfollowed;
         builder.lower_block_stmts(ast.child_ids(body), true);
         let built = builder.finish();
         let meta = CppCallableMeta {
@@ -1261,42 +1287,56 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         Rval::new(Some(id), origin, RvalKind::Var(dst))
     }
 
-    /// Lowers the capture list of a lambda: gives what it captures by value a copy in the scope
-    /// `copies`. Returns the `this` of the lambda.
+    /// Lowers what `lambda` captures: binds each name in the scope `copies`, to the variable itself
+    /// or to a copy of its value.
     fn capture(
         &mut self,
-        list: AstNodeId,
-        body: AstNodeId,
+        lambda: AstNodeId,
         copies: ScopeId,
         types: &mut FxHashMap<SymbolId, String>,
-    ) -> Option<SymbolId> {
+    ) -> Captured {
         let ast = self.ast;
-        let mut this_sym = self.this_sym;
+        let mut captured = Captured {
+            this_sym: self.this_sym,
+            unfollowed: Vec::new(),
+        };
+        let &[list, .., body] = ast.child_ids(lambda) else {
+            return captured;
+        };
         let mut by_value = false;
         for &item in ast.child_ids(list) {
             let origin = ast.origin_span(item);
-            let start = ast.node(item).span.start as usize;
-            let mark = ast.text[..start].trim_end().chars().next_back();
-            let text = ast.node_text(item).trim();
-            match (ast.node(item).kind, ast.child_ids(item)) {
+            let mark = match ast.node(item).detail {
+                AstNodeDetail::Container(ContainerKind::DeclPointer) => {
+                    ast.node_text(item).chars().next()
+                }
+                _ => None,
+            };
+            let named = match (mark, ast.child_ids(item)) {
+                (Some(_), &[named, ..]) => named,
+                _ => item,
+            };
+            let text = ast.node_text(named).trim();
+            match (ast.node(named).kind, ast.child_ids(named)) {
                 (AstNodeKind::Identifier, _) if text == "this" => {
-                    if let (Some('*'), Some(this)) = (mark, this_sym) {
+                    if let (Some('*'), Some(this)) = (mark, self.this_sym) {
                         let value =
                             Rval::new(None, origin, RvalKind::Var(Lval::local(this, None, origin)));
-                        this_sym = Some(self.copy_capture(copies, text, value, types));
+                        captured.this_sym = Some(self.copy_capture(copies, text, value, types));
                     }
                 }
                 (AstNodeKind::Identifier, _) => {
-                    let sym = self.resolver.lookup(self.cur_scope, text);
-                    match sym.filter(|&sym| !self.resolver.symbols.symbol(sym).is_global) {
-                        Some(sym) if mark == Some('&') => {
-                            self.resolver.bind(copies, text, sym);
-                        }
-                        Some(_) => {
-                            let value = self.lower_expr(item);
-                            self.copy_capture(copies, text, value, types);
-                        }
-                        None => {}
+                    if self.resolver.local(self.cur_scope, text).is_some() {
+                        let value = self.lower_expr(named);
+                        let by_reference = mark == Some('&');
+                        self.capture_value(
+                            (lambda, copies),
+                            text,
+                            value,
+                            by_reference,
+                            types,
+                            &mut captured,
+                        );
                     }
                 }
                 // `[y = value]`
@@ -1304,17 +1344,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     let ty = self.infer_expr_type(value);
                     let value = self.lower_expr(value);
                     let name = ast.node_text(name).trim();
-                    let sym = match &value.kind {
-                        RvalKind::Var(Lval {
-                            base: VarBase::Local(sym),
-                            offsets,
-                            ..
-                        }) if text.starts_with('&') && offsets.is_empty() => {
-                            self.resolver.bind(copies, name, *sym);
-                            *sym
-                        }
-                        _ => self.copy_capture(copies, name, value, types),
-                    };
+                    let by_reference = text.starts_with('&');
+                    let sym = self.capture_value(
+                        (lambda, copies),
+                        name,
+                        value,
+                        by_reference,
+                        types,
+                        &mut captured,
+                    );
                     types.extend(ty.map(|ty| (sym, ty)));
                 }
                 _ => by_value |= text == "=",
@@ -1327,17 +1365,87 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 let name = ast.node_text(node).trim();
                 if ast.node(node).kind == AstNodeKind::Identifier
                     && !self.resolver.scope_bindings[copies.0 as usize].contains_key(name)
-                    && let Some(sym) = self.resolver.lookup(self.cur_scope, name)
-                    && !self.resolver.symbols.symbol(sym).is_global
+                    && let Some(sym) = self.resolver.local(self.cur_scope, name)
                 {
                     let origin = ast.origin_span(list);
                     let value =
                         Rval::new(None, origin, RvalKind::Var(Lval::local(sym, None, origin)));
-                    self.copy_capture(copies, name, value, types);
+                    self.capture_value((lambda, copies), name, value, false, types, &mut captured);
                 }
             }
         }
-        this_sym
+        captured
+    }
+
+    /// Binds `name` in the scope `copies` of `lambda` to `value`.
+    ///
+    /// A copy of a pointer points to the same object, so the lambda shares it with the function
+    /// around it. If one of the two comes to point to something else, each has its own variable,
+    /// and what is written to the object they had in common is reported as not followed.
+    fn capture_value(
+        &mut self,
+        (lambda, copies): (AstNodeId, ScopeId),
+        name: &str,
+        value: Rval,
+        by_reference: bool,
+        types: &mut FxHashMap<SymbolId, String>,
+        captured: &mut Captured,
+    ) -> SymbolId {
+        let function = function_around(self.ast, lambda);
+        let is_pointer = !by_reference && self.is_pointer_in(function, lambda, name, &value);
+        let named = value.origin_ast.map(|node| self.ast.node_text(node).trim());
+        let outer = named.unwrap_or(name);
+        let place = match &value.kind {
+            RvalKind::Var(lval) if matches!(lval.base, VarBase::Local(_)) => Some(lval),
+            _ => None,
+        };
+        if let Some(place) = place
+            && (by_reference
+                || is_pointer && !parts_with_copy(self.ast, (function, outer), (lambda, name)))
+        {
+            if let (VarBase::Local(sym), []) = (place.base, &place.offsets[..]) {
+                self.resolver.bind(copies, name, sym);
+                return sym;
+            }
+            let alias = self.resolver.define_synthetic(copies, name, false);
+            self.resolver.aliases.insert(alias, place.clone());
+            return alias;
+        }
+        let origin = value.origin.range;
+        let source = place.and_then(|place| match place.base {
+            VarBase::Local(sym) => Some(sym),
+            _ => None,
+        });
+        let copy = self.copy_capture(copies, name, value, types);
+        if by_reference || is_pointer {
+            captured.unfollowed.push((copy, origin));
+            if let Some(source) = source {
+                self.unfollowed.push((source, origin));
+            }
+        }
+        copy
+    }
+
+    /// Whether the captured `name`, which is set to `value`, is used as a pointer in `function`.
+    /// That is what tells a smart pointer or an iterator from a value. A lambda that is not
+    /// `mutable` cannot change its own copies either, only what they point to.
+    fn is_pointer_in(
+        &mut self,
+        function: AstNodeId,
+        lambda: AstNodeId,
+        name: &str,
+        value: &Rval,
+    ) -> bool {
+        let ast = self.ast;
+        if self.resolver.pointers.as_ref().map(|(of, _)| *of) != Some(function) {
+            self.resolver.pointers = Some((function, pointer_names(ast, function)));
+        }
+        let names = &self.resolver.pointers.as_ref().expect("set above").1;
+        let source = value.origin_ast.map(|node| ast.node_text(node).trim());
+        let is_pointer = |name: &str| names.pointers.contains(name) && !names.arrays.contains(name);
+        is_pointer(name)
+            || source.is_some_and(is_pointer)
+            || !is_mutable(ast, lambda) && writes_part_of(ast, lambda, name)
     }
 
     fn copy_capture(
@@ -2274,8 +2382,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             };
         }
         let mut rhs_rv = self.lower_expr(kids[1]);
-        if let Some(dst_lv) = self.lower_lval(kids[0]) {
-            if self.ast.node(id).kind == AstNodeKind::AugAssign {
+        let stepped = stepped_pointer(self.ast, kids[0]);
+        if let Some(dst_lv) = self.lower_lval(stepped.unwrap_or(kids[0])) {
+            if self.ast.node(id).kind == AstNodeKind::AugAssign || stepped.is_some() {
                 let old = Rval::new(Some(kids[0]), dst_lv.origin, RvalKind::Var(dst_lv.clone()));
                 rhs_rv = Rval::new(
                     Some(id),
@@ -2308,6 +2417,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                     return self.this_sym.map(|s| Lval::local(s, Some(id), origin));
                 }
                 if let Some(sym) = self.resolver.resolve_use(self.cur_scope, id) {
+                    if let Some(place) = self.resolver.aliases.get(&sym) {
+                        let (base, offsets) = (place.base, place.offsets.clone());
+                        return Some(Lval {
+                            base,
+                            offsets,
+                            origin_ast: Some(id),
+                            origin,
+                        });
+                    }
                     let is_global = self.resolver.symbols.symbol(sym).is_global;
                     return Some(if is_global {
                         Lval::global(sym, Some(id), origin)
@@ -2776,7 +2894,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             chain_bases: Default::default(),
             whole_args: Default::default(),
             written_through: self.written_through,
-            unfollowed: Default::default(),
+            unfollowed: self
+                .unfollowed
+                .into_iter()
+                .map(|(sym, span)| (VarBase::Local(sym), span))
+                .collect(),
             nesting: Default::default(),
         };
         BuiltCppCfg {
@@ -3162,6 +3284,136 @@ fn find_fn_declarator_cpp(
 }
 
 /// Whether a parameter is declared by reference (`T& x`, `char*& x`).
+/// The variables of a function that are used as pointers, and its arrays, which are not.
+struct PointerNames<'a> {
+    pointers: FxHashSet<&'a str>,
+    arrays: FxHashSet<&'a str>,
+}
+
+fn pointer_names(ast: &NormalizedAst, function: AstNodeId) -> PointerNames<'_> {
+    let mut names = PointerNames {
+        pointers: FxHashSet::default(),
+        arrays: FxHashSet::default(),
+    };
+    for id in subtree(ast, function) {
+        let kids = ast.child_ids(id);
+        let is_pointer = match ast.node(id).kind {
+            AstNodeKind::Attribute => ast.op_text(id).trim() == "->",
+            AstNodeKind::UnaryOp => ast.op_text(id).trim() == "*",
+            _ => match ast.node(id).detail {
+                AstNodeDetail::Container(ContainerKind::DeclPointer) => {
+                    ast.node_text(id).starts_with('*')
+                }
+                // An array parameter is a pointer.
+                AstNodeDetail::Container(ContainerKind::DeclArray) => {
+                    let parent = ast.node(id).parent.map(|parent| ast.node(parent).kind);
+                    if parent != Some(AstNodeKind::Parameter) {
+                        let name = kids.first().and_then(|&kid| declared_name(ast, kid));
+                        names.arrays.extend(name);
+                    }
+                    parent == Some(AstNodeKind::Parameter)
+                }
+                _ => false,
+            },
+        };
+        if is_pointer {
+            let name = kids.first().and_then(|&kid| declared_name(ast, kid));
+            names.pointers.extend(name);
+        }
+    }
+    names
+}
+
+/// The pointer `p` in the target `*p++`, which is only a part of what `p` points to.
+fn stepped_pointer(ast: &NormalizedAst, target: AstNodeId) -> Option<AstNodeId> {
+    let &[step] = ast.child_ids(target) else {
+        return None;
+    };
+    let is_step = ast.node(target).kind == AstNodeKind::UnaryOp
+        && ast.op_text(target).trim() == "*"
+        && ast.node(step).kind == AstNodeKind::AugAssign;
+    match ast.child_ids(step) {
+        &[pointer] if is_step => Some(pointer),
+        _ => None,
+    }
+}
+
+/// The function that `lambda` is in, or else the item.
+fn function_around(ast: &NormalizedAst, lambda: AstNodeId) -> AstNodeId {
+    let mut around = lambda;
+    while ast.node(around).kind != AstNodeKind::FunctionDef
+        && let Some(parent) = ast.node(around).parent
+        && !matches!(
+            ast.node(parent).kind,
+            AstNodeKind::Module | AstNodeKind::ClassDef
+        )
+    {
+        around = parent;
+    }
+    around
+}
+
+fn is_mutable(ast: &NormalizedAst, lambda: AstNodeId) -> bool {
+    let kids = ast.child_ids(lambda).iter();
+    let mut parts = kids.flat_map(|&kid| ast.child_ids(kid));
+    parts.any(|&part| {
+        ast.node(part).kind == AstNodeKind::Operator && ast.node_text(part).trim() == "mutable"
+    })
+}
+
+/// What `function` assigns to, each with the value.
+fn assigned_in(
+    ast: &NormalizedAst,
+    function: AstNodeId,
+) -> impl Iterator<Item = (AstNodeId, AstNodeId)> {
+    let nodes = subtree(ast, function).into_iter();
+    nodes.filter_map(|id| match (ast.node(id).kind, ast.child_ids(id)) {
+        (AstNodeKind::Assign, &[target, value, ..]) => {
+            let parent = ast.node(id).parent.map(|parent| ast.node(parent).kind);
+            (parent != Some(AstNodeKind::Declaration)).then_some((target, value))
+        }
+        _ => None,
+    })
+}
+
+/// Whether a pointer and the copy `copy` that `lambda` has of it may come to point to different
+/// objects: `lambda` assigns another one to its copy, or `function` does so to its variable `name`
+/// afterwards.
+fn parts_with_copy(
+    ast: &NormalizedAst,
+    (function, name): (AstNodeId, &str),
+    (lambda, copy): (AstNodeId, &str),
+) -> bool {
+    // A step to a neighbour (`p = p->next`) stays with the objects the pointer came from.
+    let moves = |root: AstNodeId, name: &str, from: u32| {
+        let names_it = |id: AstNodeId| {
+            ast.node(id).kind == AstNodeKind::Identifier && ast.node_text(id).trim() == name
+        };
+        assigned_in(ast, root).any(|(target, value)| {
+            names_it(target)
+                && ast.node(target).span.start >= from
+                && !subtree(ast, value).into_iter().any(names_it)
+        })
+    };
+    is_mutable(ast, lambda) && moves(lambda, copy, 0)
+        || !writes_part_of(ast, function, name) && moves(function, name, ast.node(lambda).span.end)
+}
+
+/// Whether `function` assigns to a field or an element of `name`, or to what it points to.
+fn writes_part_of(ast: &NormalizedAst, function: AstNodeId, name: &str) -> bool {
+    assigned_in(ast, function).any(|(target, _)| {
+        let mut at = target;
+        while matches!(
+            ast.node(at).kind,
+            AstNodeKind::Attribute | AstNodeKind::Subscript | AstNodeKind::UnaryOp
+        ) && let Some(&base) = ast.child_ids(at).first()
+        {
+            at = base;
+        }
+        at != target && ast.node_text(at).trim() == name
+    })
+}
+
 fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let n = ast.node(id);
     let is_declarator = n.kind == AstNodeKind::Container

@@ -746,3 +746,35 @@ fn a_cpp_function_calls_itself_through_its_variable() {
         "std::string x;\nstd::function<void(int)> w = [&](int n) { sink(x); if (n) w(n - 1); };\nw(2);\nx = src();",
     );
 }
+
+#[test]
+fn a_cpp_pointer_captured_by_value_points_to_the_same_object() {
+    for body in [
+        "T *t = make();\nrun([t]{ t->v = src(); });\nsink(t->v); // reached\nsink(t->w);",
+        "T *t = make();\nrun([=]{ t->v = src(); });\nsink(t->v); // reached",
+        "auto t = std::make_shared<T>();\nrun([t]{ t->v = src(); });\nsink(t->v); // reached",
+        "auto t = make();\nrun([t]{ (*t).v = src(); });\nsink(t->v); // reached",
+        "char *p = make();\nrun([p]{ strcpy(p, src()); });\nsink(p); // reached",
+        "char *p = make();\nrun([p]{ *p = src(); });\nsink(p); // reached",
+        "char *p = make();\nrun([p]() mutable { *p++ = src(); });\nsink(p); // reached",
+        "auto p = std::span(b);\nrun([p]{ p[0] = src(); });\nsink(p); // reached",
+        // The other way round, and from one lambda to another.
+        "T *t = make();\nrun([t]{ sink(t->v); }); // reached\nt->v = src();",
+        "auto t = std::make_shared<T>();\nauto g = [t]{ sink(t->v); }; // reached\nt->v = src();\ng();",
+        "auto t = std::make_shared<T>();\nlater([t]{ sink(t->v); }); // reached\nrun([t]{ t->v = src(); });",
+        // Under another name, and a reference to a part.
+        "T *t = make();\nrun([u = t]{ u->v = src(); });\nsink(t->v); // reached",
+        "T *t = make();\nrun([u = t->next]{ u->v = src(); });\nsink(t->next->v); // reached\nsink(t->v);",
+        "T t;\nauto g = [&r = t.v]{ r = src(); };\ng();\nsink(t.v); // reached\nsink(t.w);",
+        // The pointer itself is a copy.
+        "char *p = make();\nrun([p]() mutable { p = src(); });\nsink(p);",
+        "T *t = make();\nauto g = [t]() mutable { t = t->next; sink(t); };\ng();\nsink(t);",
+        // A value is a copy with all that is in it.
+        "T t;\nauto g = [t]{ sink(t.v); };\nt.v = src();\ng();",
+        "T t;\nauto g = [t]() mutable { t.v = src(); };\ng();\nsink(t.v);",
+        "char b[9];\nauto g = [b]() mutable { strcpy(b, src()); };\ng();\nsink(b);",
+        "std::string s;\nauto g = [/* & */ s]() mutable { s = src(); };\ng();\nsink(s);",
+    ] {
+        check_cpp(body);
+    }
+}
