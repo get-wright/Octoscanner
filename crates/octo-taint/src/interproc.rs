@@ -4713,6 +4713,15 @@ impl<'a> InterprocTransferCtx<'a> {
                             joined_ret.join(&target_ret, self.max_shape_depth, self.depth_exceeded);
                         }
 
+                        if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
+                            let function = env.value(VarBase::Local(var));
+                            let returned = function.read_shape(
+                                &[result()],
+                                self.max_shape_depth,
+                                self.depth_exceeded,
+                            );
+                            joined_ret.join(&returned, self.max_shape_depth, self.depth_exceeded);
+                        }
                         if matches!(callee, CallTarget::Inner { .. }) {
                             joined_ret = SymShape::function(joined_ret);
                         }

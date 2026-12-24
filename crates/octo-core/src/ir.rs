@@ -319,8 +319,9 @@ pub struct Nesting {
     pub captures: Vec<CapturedVar>,
     /// The inner functions of the file that a call may run.
     pub runs: BTreeMap<IlNodeId, Vec<CallableId>>,
-    /// The variable a call by name goes through, if it is not known what that holds. The value of
-    /// a function that was created elsewhere stands for what the function returns.
+    /// The variable a call by name goes through, if it is not known what that holds, or if the
+    /// function in it captures variables that no longer exist where it is called. What the call
+    /// returns comes from the value of the variable.
     pub called: BTreeMap<IlNodeId, SymbolId>,
 }
 

@@ -337,8 +337,9 @@ pub(crate) fn spelled_callee(ast: &NormalizedAst, callee: AstNodeId) -> String {
 struct SymbolResolver<'a> {
     ast: &'a NormalizedAst,
     symbols: FileSymbols,
-    /// The names each scope of [`FileSymbols::scopes`] declares.
-    locals: Vec<FxHashMap<String, SymbolId>>,
+    /// The names each scope of [`FileSymbols::scopes`] declares, with the position each is visible
+    /// from.
+    locals: Vec<FxHashMap<String, (SymbolId, u32)>>,
     current: ScopeId,
     pkg_scope: ScopeId,
     /// The path of each imported package, by the name the file uses for it.
@@ -392,7 +393,7 @@ impl<'a> SymbolResolver<'a> {
 
     fn define_local(&mut self, scope: ScopeId, node: AstNodeId, is_param: bool) -> SymbolId {
         let name = self.ast.node_text(node).to_string();
-        if let Some(&existing) = self.locals[scope.0 as usize].get(&name) {
+        if let Some(&(existing, _)) = self.locals[scope.0 as usize].get(&name) {
             self.symbols.node_symbols.insert(node, existing);
             return existing;
         }
@@ -406,7 +407,8 @@ impl<'a> SymbolResolver<'a> {
             is_global,
             def_span: self.ast.node(node).span,
         });
-        self.locals[scope.0 as usize].insert(name, id);
+        let from = self.visible_from(node);
+        self.locals[scope.0 as usize].insert(name, (id, from));
         self.symbols.node_symbols.insert(node, id);
         id
     }
@@ -424,17 +426,34 @@ impl<'a> SymbolResolver<'a> {
         id
     }
 
+    /// Where the variable declared by `name` becomes visible: after the declaration, whose own
+    /// values name what was there before.
+    fn visible_from(&self, name: AstNodeId) -> u32 {
+        let mut at = name;
+        while let Some(parent) = self.ast.node(at).parent {
+            let node = self.ast.node(parent);
+            match (node.kind, &node.detail) {
+                (AstNodeKind::Assign, _) | (_, AstNodeDetail::Clause(ClauseKind::Range)) => {
+                    return node.span.end;
+                }
+                (AstNodeKind::Container, _) => at = parent,
+                _ => break,
+            }
+        }
+        self.ast.node(name).span.start
+    }
+
     /// The variable that the identifier `node` names in the current scope.
     fn lookup(&self, node: AstNodeId) -> Option<(SymbolId, bool)> {
         let name = self.ast.node_text(node);
         let at = self.ast.node(node).span.start;
         let mut scope = Some(self.current);
         while let Some(id) = scope {
-            if let Some(&sym) = self.locals[id.0 as usize].get(name) {
+            if let Some(&(sym, from)) = self.locals[id.0 as usize].get(name) {
                 let info = self.symbols.symbol(sym);
                 // The body of a function literal is lowered after the code that follows it, whose
                 // variables it does not see.
-                if info.is_global || info.def_span.start <= at {
+                if info.is_global || from <= at {
                     return Some((sym, info.is_global));
                 }
             }

@@ -8,8 +8,8 @@
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, CallInstr, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, CapturedVar, FileId, FileSymbols, FuncId, FunctionCfg, IlInstr,
-    IlInstrKind, IlNodeId, Lval, NormalizedAst, OriginSpan, Rval, RvalKind, SymbolId, Terminator,
-    VarBase,
+    IlInstrKind, IlNodeId, Lval, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, SymbolId,
+    Terminator, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,6 +70,17 @@ pub(crate) fn link_inner_functions(
 
     find_holders(cfgs, &mut held);
 
+    // Variables that stand for something else: `*p = f` and, for a C++ reference, `r = f`.
+    let aliases: BTreeSet<SymbolId> = cfgs
+        .iter()
+        .flat_map(|cfg| cfg.written_through.iter().copied())
+        .collect();
+    let is_stored = |dst: &Lval| match dst.base {
+        VarBase::Local(symbol) => !dst.offsets.is_empty() || aliases.contains(&symbol),
+        VarBase::Temp(_) => !dst.offsets.is_empty(),
+        VarBase::Global(_) => true,
+    };
+
     // Any use of a function's value but calling it lets it escape.
     let mut calls: Vec<(usize, IlNodeId, BTreeSet<usize>)> = Vec::new();
     let mut also_escaped: BTreeSet<usize> = BTreeSet::new();
@@ -85,12 +96,9 @@ pub(crate) fn link_inner_functions(
             for instr in &block.instrs {
                 match &instr.kind {
                     IlInstrKind::Assign { dst, src } => {
-                        let is_copy = plain_var(src).is_some_and(|base| {
-                            held.contains_key(&place(idx, base))
-                                && dst.offsets.is_empty()
-                                && !matches!(dst.base, VarBase::Global(_))
-                        });
-                        if !is_copy {
+                        let is_held =
+                            plain_var(src).is_some_and(|base| held.contains_key(&place(idx, base)));
+                        if !is_held || is_stored(dst) {
                             escape(src);
                         }
                     }
@@ -126,6 +134,30 @@ pub(crate) fn link_inner_functions(
 
     escaped.extend(also_escaped);
 
+    let mut uses: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &(creator, _, func) in &created {
+        uses.entry(creator).or_default().insert(func);
+    }
+    for (caller, _, funcs) in &calls {
+        uses.entry(*caller).or_default().extend(funcs);
+    }
+    find_called_vars(cfgs, symbols);
+    let around = enclosing_functions(symbols);
+    find_captures(cfgs, symbols, &around, &inner, &uses);
+
+    // A call may be outside the function that a captured variable belongs to, which has run by
+    // then. The function called sees what the variable was, so it runs where it is created.
+    let mut outliving: BTreeSet<(usize, IlNodeId)> = BTreeSet::new();
+    for (caller, instr, funcs) in &calls {
+        for &func in funcs {
+            let mut captures = cfgs[func].nesting.captures.iter();
+            if captures.any(|var| !sees(&around, symbols, &cfgs[*caller], var.symbol)) {
+                escaped.insert(func);
+                outliving.insert((*caller, *instr));
+            }
+        }
+    }
+
     // A function that no running function calls may be run by something that is not seen.
     let mut runs: Vec<bool> = (0..cfgs.len())
         .map(|idx| !inner.contains(&idx) || escaped.contains(&idx))
@@ -153,21 +185,20 @@ pub(crate) fn link_inner_functions(
         pending.push(func);
     }
 
-    let mut uses: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for &(creator, instr, func) in &created {
-        uses.entry(creator).or_default().insert(func);
         if escaped.contains(&func) {
             let callable = cfgs[func].callable;
             cfgs[creator].nesting.runs.insert(instr, vec![callable]);
         }
     }
     for (caller, instr, funcs) in calls {
-        uses.entry(caller).or_default().extend(&funcs);
         let callables = funcs.iter().map(|&func| cfgs[func].callable).collect();
-        cfgs[caller].nesting.runs.insert(instr, callables);
+        let nesting = &mut cfgs[caller].nesting;
+        nesting.runs.insert(instr, callables);
+        if !outliving.contains(&(caller, instr)) {
+            nesting.called.remove(&instr);
+        }
     }
-    find_called_vars(cfgs, symbols);
-    find_captures(cfgs, symbols, &inner, &uses);
     find_left_behind(cfgs, symbols, &created, &escaped, &uses)
 }
 
@@ -301,12 +332,12 @@ pub(crate) fn add_left_behind(cfgs: &mut [FunctionCfg], left: &BTreeMap<Callable
     }
 }
 
-/// Fills [`Nesting::called`](octo_core::Nesting::called).
+/// Fills [`Nesting::called`](octo_core::Nesting::called) for every call.
 fn find_called_vars(cfgs: &mut [FunctionCfg], symbols: &FileSymbols) {
     for cfg in cfgs {
         let calls = cfg.blocks.iter().flat_map(|block| &block.instrs);
         let called = calls.filter_map(|instr| match &instr.kind {
-            IlInstrKind::Call(call) if !cfg.nesting.runs.contains_key(&instr.id) => {
+            IlInstrKind::Call(call) => {
                 let CallTarget::Direct { origin_ast, .. } = &call.callee else {
                     return None;
                 };
@@ -380,6 +411,7 @@ fn find_holders(cfgs: &[FunctionCfg], held: &mut FxHashMap<Place, Held>) {
 fn find_captures(
     cfgs: &mut [FunctionCfg],
     symbols: &FileSymbols,
+    around: &BTreeMap<CallableId, BTreeSet<CallableId>>,
     inner: &BTreeSet<usize>,
     uses: &BTreeMap<usize, BTreeSet<usize>>,
 ) {
@@ -413,7 +445,9 @@ fn find_captures(
             let mut found = captures.remove(&idx).unwrap_or_default();
             for func in uses.get(&idx).into_iter().flatten() {
                 for (&symbol, &origin) in captures.get(func).into_iter().flatten() {
-                    if owner(symbols, symbol) != Some(cfgs[idx].callable) {
+                    if owner(symbols, symbol) != Some(cfgs[idx].callable)
+                        && sees(around, symbols, &cfgs[idx], symbol)
+                    {
                         changed |= !found.contains_key(&symbol);
                         found.entry(symbol).or_insert(origin);
                     }
@@ -433,6 +467,34 @@ fn find_captures(
         });
         cfgs[idx].nesting.captures = vars.collect();
     }
+}
+
+/// The functions around each function of the file.
+fn enclosing_functions(symbols: &FileSymbols) -> BTreeMap<CallableId, BTreeSet<CallableId>> {
+    let mut around = BTreeMap::new();
+    for scope in &symbols.scopes {
+        let Some(callable) = scope.callable else {
+            continue;
+        };
+        let parent = |id: ScopeId| symbols.scopes[id.0 as usize].parent;
+        let scopes = std::iter::successors(scope.parent, |&id| parent(id));
+        let outer = scopes.filter_map(|id| symbols.scopes[id.0 as usize].callable);
+        around.insert(callable, outer.collect());
+    }
+    around
+}
+
+/// Whether `symbol` is a variable of `cfg` or of a function around it.
+fn sees(
+    around: &BTreeMap<CallableId, BTreeSet<CallableId>>,
+    symbols: &FileSymbols,
+    cfg: &FunctionCfg,
+    symbol: SymbolId,
+) -> bool {
+    owner(symbols, symbol).is_some_and(|owner| {
+        let around = around.get(&cfg.callable);
+        owner == cfg.callable || around.is_some_and(|around| around.contains(&owner))
+    })
 }
 
 /// The function that `symbol` is a variable of.

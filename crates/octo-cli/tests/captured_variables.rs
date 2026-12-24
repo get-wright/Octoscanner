@@ -685,3 +685,64 @@ fn a_function_is_not_tainted_by_what_it_returns() {
     check_python("g = lambda: src()\nsink(g)\nsink(g())  # reached\nsink(apply(g))  # reached");
     check_cpp("auto g = []{ return src(); };\nsink(g);\nsink(g()); // reached");
 }
+
+#[test]
+fn a_function_stored_by_another_inner_function_keeps_its_variables() {
+    for body in [
+        "var cb func()\nset := func(y string) { cb = func() { sink(y) } } // reached\nset(src())\ncb()",
+        "var cb func()\nset := func(y string) { cb = func() { sink(y) } }\nset(clean(src()))\ncb()",
+        "var cb func()\nset := func() { y := src(); cb = func() { sink(y) } } // reached\nset()\ncb()",
+        "var get func() string\nset := func(y string) { get = func() string { return y } }\nset(src())\nsink(get()) // reached",
+        "var get func() string\nset := func(y string) { get = func() string { return y } }\nset(\"\")\nsink(get())",
+    ] {
+        check_go(body);
+    }
+    check_python(
+        "cb = None\ndef set(y):\n    nonlocal cb\n    cb = lambda: sink(y)  # reached\nset(src())\ncb()",
+    );
+    check_python(
+        "cb = None\ndef set(y):\n    nonlocal cb\n    cb = lambda: y\nset(src())\nsink(cb())  # reached",
+    );
+    check_cpp(
+        "std::function<void()> cb;\nauto set = [&](std::string y) { cb = [y]{ sink(y); }; }; // reached\nset(src());\ncb();",
+    );
+}
+
+#[test]
+fn a_function_stored_through_a_pointer_or_reference_may_run_later() {
+    check(
+        "go",
+        "package m\nfunc f(t *func()) {\n\td := \"\"\n\tg := func() { sink(d) } // reached\n\t*t = g\n\tg()\n\td = src()\n}\n\
+         func h(t *func()) {\n\td := \"\"\n\tg := func() { sink(d) }\n\tt = &g\n\tk := g\n\tk()\n\td = clean(src())\n}\n",
+    );
+    check(
+        "cpp",
+        "void f(std::function<void()> &o) {\n\tstd::string d;\n\tauto g = [&]{ sink(d); }; // reached\n\to = g;\n\tg();\n\td = src();\n}\n\
+         void h() {\n\tstd::string d;\n\tauto g = [&]{ sink(d); };\n\tauto o = g;\n\to();\n\td = src();\n}\n",
+    );
+}
+
+#[test]
+fn a_go_variable_is_not_visible_in_its_own_initialiser() {
+    for body in [
+        "d := src()\n{ d := wrap(func() { sink(d) }); use(d) } // reached",
+        "d := src()\n{ var d = wrap(func() { sink(d) }); use(d) } // reached",
+        "d := src()\nif d, err := wrap(func() { sink(d) }); err != nil { use(d) } // reached",
+        "d := src()\nd, err := \"\", run(func() { sink(d) }) // reached",
+        "d := \"\"\n{ d := src() + get(func() { sink(d) }); use(d) }",
+        "d := \"\"\n{ var d = src(); run(func() { sink(d) }) } // reached",
+        "d := src()\n{ d := d; run(func() { sink(d) }) } // reached",
+    ] {
+        check_go(body);
+    }
+}
+
+#[test]
+fn a_cpp_function_calls_itself_through_its_variable() {
+    check_cpp(
+        "std::string x;\nstd::function<void(int)> w = [&](int n) { sink(x); x = src(); if (n) w(n - 1); }; // reached\nw(2);",
+    );
+    check_cpp(
+        "std::string x;\nstd::function<void(int)> w = [&](int n) { sink(x); if (n) w(n - 1); };\nw(2);\nx = src();",
+    );
+}

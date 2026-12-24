@@ -1002,7 +1002,11 @@ impl<'a> CppSymbolResolver<'a> {
                 } else {
                     self.define_synthetic(scope, "_arg", true)
                 };
-                (sym, extract_param_type(ast, p), is_reference_param(ast, p))
+                (
+                    sym,
+                    extract_param_type(ast, p),
+                    is_reference_declarator(ast, p),
+                )
             })
             .collect()
     }
@@ -2220,9 +2224,18 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 let lhs = ak[0];
                 let rhs = ak[1];
                 let decl_type = full_decl_type(&base_type, self.ast, lhs);
+                // A variable is visible in its own initialiser.
+                let declared = extract_declarator_ident(self.ast, lhs, false).map(|ident| {
+                    (
+                        ident,
+                        self.resolver.define_local(self.cur_scope, ident, false),
+                    )
+                });
                 let rhs_rv = self.lower_expr(rhs);
-                if let Some(ident) = extract_declarator_ident(self.ast, lhs, false) {
-                    let sym = self.resolver.define_local(self.cur_scope, ident, false);
+                if let Some((ident, sym)) = declared {
+                    if is_reference_declarator(self.ast, lhs) {
+                        self.written_through.insert(sym);
+                    }
                     let final_ty = if base_type == "auto" {
                         self.infer_expr_type(rhs).unwrap_or(decl_type)
                     } else {
@@ -3149,7 +3162,7 @@ fn find_fn_declarator_cpp(
 }
 
 /// Whether a parameter is declared by reference (`T& x`, `char*& x`).
-fn is_reference_param(ast: &NormalizedAst, id: AstNodeId) -> bool {
+fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let n = ast.node(id);
     let is_declarator = n.kind == AstNodeKind::Container
         && n.detail == AstNodeDetail::Container(ContainerKind::DeclPointer);
@@ -3157,7 +3170,7 @@ fn is_reference_param(ast: &NormalizedAst, id: AstNodeId) -> bool {
         || ast
             .child_ids(id)
             .iter()
-            .any(|&c| is_reference_param(ast, c))
+            .any(|&c| is_reference_declarator(ast, c))
 }
 
 pub(crate) fn extract_param_type(ast: &NormalizedAst, param_id: AstNodeId) -> Option<String> {

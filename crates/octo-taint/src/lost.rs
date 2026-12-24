@@ -894,6 +894,9 @@ impl Function<'_> {
                             );
                         }
                     }
+                    if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
+                        result |= env.value(VarBase::Local(var));
+                    }
                     let may_be_external = site.is_some_and(|s| s.resolution.may_be_external());
                     if !targets.is_empty() && !may_be_external {
                         result
@@ -932,8 +935,6 @@ impl Function<'_> {
                             result
                         } else if let CallTarget::Dynamic(callee) = &call.callee {
                             result | inputs | self.eval(callee, env)
-                        } else if let Some(&var) = self.cfg.nesting.called.get(&instr.id) {
-                            result | inputs | env.value(VarBase::Local(var))
                         } else {
                             result | inputs
                         }
