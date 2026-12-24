@@ -976,6 +976,20 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                     self.track_assignment_side_effects(dst, val);
                 }
             }
+            // `c ? f : g` calls either, if both are known.
+            AstNodeKind::Conditional => {
+                let mut targets = Vec::new();
+                for value in self.ast.child_ids(rhs_node).to_vec().into_iter().skip(1) {
+                    self.track_assignment_side_effects(dst, value);
+                    targets.push(self.fn_ptrs.remove(&fp_key));
+                }
+                if let Some(known) = targets.into_iter().collect::<Option<Vec<_>>>() {
+                    self.fn_ptrs.insert(fp_key, known.concat());
+                }
+                if dst.offsets.is_empty() {
+                    self.addr_of.remove(&dst.base);
+                }
+            }
             _ => {
                 // Strong overwrite clears any previous fn-ptr / alias binding on straight-line path.
                 self.fn_ptrs.remove(&fp_key);
