@@ -536,22 +536,28 @@ pub fn load_c_build_metadata(
     meta
 }
 
-/// Reads a build file. The scanned project decides what is found under its name, so this neither
-/// waits for a pipe nor reads without an end.
+/// Reads a build file, such as `compile_commands.json` or `go.mod`.
 pub fn read_build_file(path: &Path) -> io::Result<String> {
+    let bytes = read_regular_file(path, MAX_BUILD_FILE_BYTES)?;
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Reads a file that is found by its name. The scanned project decides what that is, so this
+/// neither waits for a pipe nor reads without an end.
+pub fn read_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
-    let too_large = || io::Error::other(format!("larger than {MAX_BUILD_FILE_BYTES} bytes"));
-    if meta.len() > MAX_BUILD_FILE_BYTES {
+    let too_large = || io::Error::other(format!("larger than {max_bytes} bytes"));
+    if meta.len() > max_bytes {
         return Err(too_large());
     }
     // The size can be wrong, as it is for files that the system makes up.
-    let mut content = String::new();
-    let mut file = fs::File::open(path)?.take(MAX_BUILD_FILE_BYTES + 1);
-    file.read_to_string(&mut content)?;
-    if content.len() as u64 > MAX_BUILD_FILE_BYTES {
+    let mut content = Vec::new();
+    let mut file = fs::File::open(path)?.take(max_bytes + 1);
+    file.read_to_end(&mut content)?;
+    if content.len() as u64 > max_bytes {
         return Err(too_large());
     }
     Ok(content)
