@@ -150,9 +150,10 @@ impl PythonModules {
         self.places.get(&file)
     }
 
-    /// The module that `import name` in `file` means: the one next to `file` or under the
-    /// nearest root around it, else one that a project elsewhere provides. `None` if there is
-    /// none, or if several projects have one and nothing says which is meant.
+    /// The module that `import name` in `file` means: one under a root the user named, else the
+    /// one next to `file` or under the nearest root around it, else one that a project elsewhere
+    /// provides. `None` if there is none, or if several projects have one and nothing says which
+    /// is meant.
     pub(crate) fn find(&self, file: FileId, name: &str) -> Option<PythonModule> {
         self.found(file, name, false)
     }
@@ -169,28 +170,33 @@ impl PythonModules {
         // A module or package anywhere comes before a plain folder.
         [true, false].into_iter().find_map(|has_file| {
             let entries = || entries.iter().filter(|e| e.file.is_some() == has_file);
-            let near = entries()
-                .filter_map(|entry| Some((self.nearness(place, entry.root)?, entry)))
-                .max_by_key(|&(near, _)| near);
+            let is_named = |entry: &&Entry| self.roots[entry.root].kind == RootKind::Explicit;
+            let nearest = |named: bool| {
+                entries()
+                    .filter(|entry| !named || is_named(entry))
+                    .filter_map(|entry| Some((self.nearness(place, entry.root)?, entry)))
+                    .max_by_key(|&(near, _)| near)
+                    .map(|(_, entry)| entry)
+            };
             let only = |kinds: std::ops::RangeInclusive<RootKind>| {
                 let mut entries =
                     entries().filter(|entry| kinds.contains(&self.roots[entry.root].kind));
                 let first = entries.next()?;
                 // One file can be under several roots.
                 let same = |entry: &Entry| has_file && entry.file == first.file;
-                (self.roots[first.root].kind == RootKind::Explicit || entries.all(same))
-                    .then_some(first)
+                entries.all(same).then_some(first)
             };
-            let entry = near
-                .map(|(_, entry)| entry)
-                .or_else(|| only(RootKind::Explicit..=RootKind::Project))
-                .or_else(|| only(RootKind::Explicit..=RootKind::Folder).filter(|_| likely))?;
+            let entry = nearest(true)
+                .or_else(|| entries().filter(is_named).min_by_key(|entry| entry.root))
+                .or_else(|| nearest(false))
+                .or_else(|| only(RootKind::Project..=RootKind::Project))
+                .or_else(|| only(RootKind::Project..=RootKind::Folder).filter(|_| likely))?;
             Some(self.module(name, entry))
         })
     }
 
     /// How close a root around a file is; `None` for a root elsewhere.
-    fn nearness(&self, place: &ModulePlace, root: usize) -> Option<(u8, usize, bool)> {
+    fn nearness(&self, place: &ModulePlace, root: usize) -> Option<(bool, usize, bool)> {
         let PythonRoot { dir, kind } = &self.roots[root];
         let around = |dir: &str| is_under(&place.dir, dir);
         // `src` belongs to the project it is in, whose tests and tools import from it.
@@ -199,12 +205,10 @@ impl PythonModules {
             _ => dir,
         };
         let own = *dir == place.dir && !place.is_package;
-        let first = match kind {
-            RootKind::Explicit => 2,
-            RootKind::Own if !own => return None,
-            _ => u8::from(own),
-        };
-        around(project).then_some((first, project.len(), project.len() < dir.len()))
+        if *kind == RootKind::Own && !own {
+            return None;
+        }
+        around(project).then_some((own, project.len(), project.len() < dir.len()))
     }
 
     /// The module in `file.attribute`, if `file` is a package.

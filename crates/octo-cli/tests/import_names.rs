@@ -1372,6 +1372,57 @@ fn a_module_in_an_unrelated_folder_is_not_the_imported_one() {
     assert_eq!(places(&report), ["main.py:2"]);
 }
 
+/// A folder named with `--python-root` comes before any that is only found, also before the one
+/// of the file that imports.
+#[test]
+fn a_named_root_comes_before_the_folder_of_the_file() {
+    let ours = "def g(): return src()\n";
+    let other = "def g(): return 1\n";
+    let user = ("app/main.py", "from m import g\nsink(g())\n");
+    for (files, roots, expected) in [
+        (
+            [("lib/m.py", ours), ("app/m.py", other)],
+            &["lib"][..],
+            true,
+        ),
+        ([("lib/m.py", other), ("app/m.py", ours)], &["lib"], false),
+        // The one around the file, then the first.
+        (
+            [("lib/m.py", ours), ("app/m.py", other)],
+            &["lib", "app"],
+            false,
+        ),
+        ([("a/m.py", other), ("lib/m.py", ours)], &["lib", "a"], true),
+        (
+            [("a/m.py", ours), ("lib/m.py", other)],
+            &["lib", "a"],
+            false,
+        ),
+        // The folder of the file still counts if no named one has the module.
+        ([("lib/n.py", other), ("app/m.py", ours)], &["lib"], true),
+        ([("lib/m/n.py", other), ("app/m.py", ours)], &["lib"], true),
+    ] {
+        let named: Vec<&str> = roots
+            .iter()
+            .flat_map(|root| ["--python-root", root])
+            .collect();
+        let files = [files[0], files[1], user];
+        let expected: &[&str] = if expected { &["app/main.py:2"] } else { &[] };
+        let report = scan(
+            &files,
+            &rule("python", taint("src()", "sink(...)", None)),
+            &named,
+        );
+        assert_eq!(places(&report), expected, "{roots:?} {files:#?}");
+        // A rule follows the name to the same module.
+        let from = |text: &str| text.replace("def g(): return src()", "from api import g");
+        let files = files.map(|(path, text)| (path, from(text)));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, &**t)).collect();
+        let report = scan(&files, &rule("python", pattern("api.g(...)")), &named);
+        assert_eq!(places(&report), expected, "{roots:?} {files:#?}");
+    }
+}
+
 #[test]
 fn a_package_without_an_init_file_passes_names_on() {
     let run = "from subprocess import run\n";
