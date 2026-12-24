@@ -25,6 +25,8 @@ pub struct PreprocConfig {
     pub defines: Vec<(String, Option<String>)>,
     /// Explicitly undefined macros (`-U NAME`), distinguished from unknown build flags.
     pub undefines: Vec<String>,
+    /// Files that count as included before the first line (`-include`, `-imacros`).
+    pub forced_includes: Vec<ForcedInclude>,
     /// Maximum nested macro expansion depth (default `32`).
     pub max_macro_depth: u32,
     /// Maximum nested `#include` depth (default `16`).
@@ -41,12 +43,23 @@ impl Default for PreprocConfig {
             include_dirs: Vec::new(),
             defines: Vec::new(),
             undefines: Vec::new(),
+            forced_includes: Vec::new(),
             max_macro_depth: 32,
             max_include_depth: 16,
             max_expanded_bytes: 4 * 1024 * 1024,
             max_expanded_tokens: 500_000,
         }
     }
+}
+
+/// A file that the build options include before the first line of the source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForcedInclude {
+    pub name: String,
+    /// The folder of the build, where the file is looked for first.
+    pub dir: PathBuf,
+    /// `-imacros`: the text of the file does not count, only its macros.
+    pub only_macros: bool,
 }
 
 /// Header file read and expanded during bounded C preprocessing.
@@ -211,6 +224,7 @@ pub(crate) fn preprocess_c(
         config,
         macros: FxHashMap::default(),
         include_stack: Vec::new(),
+        in_forced_include: false,
         next_header_file_id: root_file_id.0.saturating_add(100_000),
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
@@ -265,6 +279,18 @@ pub(crate) fn preprocess_c(
         pp.include_stack.push(canon);
     }
 
+    pp.in_forced_include = true;
+    let (macro_files, files): (Vec<_>, Vec<_>) =
+        (config.forced_includes.iter()).partition(|file| file.only_macros);
+    for file in macro_files {
+        pp.include_file(&file.name, true, Some(&file.dir), cli_origin, 0);
+    }
+    pp.drop_output();
+    for file in files {
+        pp.include_file(&file.name, true, Some(&file.dir), cli_origin, 0);
+    }
+    pp.in_forced_include = false;
+
     let base_dir = root_path.and_then(|p| p.parent());
     pp.process_source(root_file_id, base_dir, root_text, 0);
     let mut facts = pp.include_facts;
@@ -287,6 +313,8 @@ struct Preprocessor<'c> {
     config: &'c PreprocConfig,
     macros: MacroTable,
     include_stack: Vec<PathBuf>,
+    /// Whether the build options still include files, before the first line of the source.
+    in_forced_include: bool,
     next_header_file_id: u32,
     included_headers: Vec<IncludedHeader>,
     include_facts: IncludeFacts,
@@ -972,14 +1000,35 @@ impl<'c> Preprocessor<'c> {
             return;
         };
 
-        let resolved = self.resolve_header(&header_name, is_quoted, current_dir);
+        self.include_file(
+            &header_name,
+            is_quoted,
+            current_dir,
+            dir_origin,
+            include_depth,
+        );
+    }
+
+    fn include_file(
+        &mut self,
+        header_name: &str,
+        is_quoted: bool,
+        current_dir: Option<&Path>,
+        dir_origin: OriginSpan,
+        include_depth: u32,
+    ) {
+        let resolved = self.resolve_header(header_name, is_quoted, current_dir);
         let Some(path) = resolved else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
-            self.note_unresolved(header_name);
+            self.note_unresolved(header_name.to_string());
             return;
         };
 
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        // The source itself, a header analyzed on its own. It comes right after.
+        if self.in_forced_include && self.include_stack.first() == Some(&canon) {
+            return;
+        }
         if self.include_stack.contains(&canon) {
             // Benign mutually-guarded headers (e.g., A.h <-> B.h with `#ifndef GUARD`)
             // are skipped silently once GUARD is active; unguarded cycles still degrade.
@@ -995,7 +1044,7 @@ impl<'c> Preprocessor<'c> {
 
         let Ok(content) = fs::read_to_string(&path) else {
             self.record(dir_origin, IncompleteCode::MissingHeader);
-            self.note_unresolved(header_name);
+            self.note_unresolved(header_name.to_string());
             return;
         };
 
@@ -1011,6 +1060,18 @@ impl<'c> Preprocessor<'c> {
         let header_dir = path.parent();
         self.process_source(header_id, header_dir, &content_arc, include_depth + 1);
         self.include_stack.pop();
+    }
+
+    /// Forgets the text so far, but not the macros.
+    fn drop_output(&mut self) {
+        self.out_buf.clear();
+        self.span_entries.clear();
+        self.last_tok_kind = None;
+        self.last_tok_text.clear();
+        self.last_sig_text.clear();
+        self.prev_sig_text.clear();
+        self.brace_stack.clear();
+        self.at_line_start = true;
     }
 
     fn resolve_header(

@@ -52,7 +52,7 @@ pub use c_index::{
     is_c_header_path, load_c_build_metadata, parse_c_compiler_flags, parse_compile_commands_json,
     parse_compile_flags_txt, parse_define_flag, resolve_include_dir, split_shell_command,
 };
-pub use c_preproc::{IncludedHeader, PreprocConfig};
+pub use c_preproc::{ForcedInclude, IncludedHeader, PreprocConfig};
 pub use cpp_cfg::{CppProjectTypes, extract_cpp_known_types};
 pub use cpp_index::{
     CppCallHint, CppClassSummary, CppFileIndexSummary, CppFuncSummary, CppIndexConfig,
