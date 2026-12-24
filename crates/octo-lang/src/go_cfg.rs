@@ -456,6 +456,27 @@ impl<'a> SymbolResolver<'a> {
         self.ast.node(name).span.start
     }
 
+    /// The names in `nodes`, which follow each other in the current scope, that stand for variables
+    /// declared there.
+    fn own_names(&self, nodes: &[AstNodeId]) -> FxHashSet<AstNodeId> {
+        let mut names = OwnNames {
+            resolver: self,
+            declared: Vec::new(),
+            is_inner: false,
+            own: FxHashSet::default(),
+        };
+        for &id in nodes {
+            names.add(id);
+        }
+        names.own
+    }
+
+    /// Whether a `:=` at `name` uses a variable again, as [`Self::define_local`] does.
+    fn is_in_current_scope(&self, name: AstNodeId) -> bool {
+        let locals = &self.locals[self.current.0 as usize];
+        locals.contains_key(self.ast.node_text(name))
+    }
+
     /// The variable that the identifier `node` names in the current scope.
     fn lookup(&self, node: AstNodeId) -> Option<(SymbolId, bool)> {
         if self.hidden.contains(&node) {
@@ -766,7 +787,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.pointers = pointers.doubted();
         let nodes = repeated.iter().flat_map(|&id| subtree(self.ast, id));
         let nodes: Vec<_> = nodes.collect();
-        self.resolver.hidden = own_names(self.ast, &repeated);
+        self.resolver.hidden = self.resolver.own_names(&repeated);
         self.add_assigned_by(&nodes);
         self.resolver.hidden.clear();
     }
@@ -816,20 +837,23 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         labels
     }
 
-    /// Starts lowering `bb`, the start of a loop that consists of `nodes`.
-    fn switch_to_loop(&mut self, bb: BasicBlockId, nodes: &[AstNodeId]) {
+    /// Starts lowering `bb`, the start of a loop that repeats `parts`.
+    fn switch_to_loop(&mut self, bb: BasicBlockId, parts: &[AstNodeId]) {
         self.switch_to(bb);
-        let mut moved = self.assigned_in(nodes);
+        let nodes: Vec<_> = parts.iter().flat_map(|&id| subtree(self.ast, id)).collect();
+        self.resolver.hidden = self.resolver.own_names(parts);
+        let mut moved = self.assigned_in(&nodes);
         let certain = self.pointers.certain();
         moved.extend(certain.filter(|&pointer| self.may_move_unseen(pointer)));
         self.pointers = std::mem::take(&mut self.pointers).doubted_of(&moved);
-        self.add_assigned_by(nodes);
+        self.add_assigned_by(&nodes);
+        self.resolver.hidden.clear();
     }
 
     /// Follows that `id`, whose code is not followed, may have assigned pointers.
     fn doubt_assigned_in(&mut self, id: AstNodeId) {
         let nodes = subtree(self.ast, id);
-        self.resolver.hidden = own_names(self.ast, &[id]);
+        self.resolver.hidden = self.resolver.own_names(&[id]);
         for pointer in self.assigned_in(&nodes) {
             self.doubt(pointer);
         }
@@ -846,22 +870,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
 
     /// The variables that `nodes` assign by name.
     fn assigned_in(&self, nodes: &[AstNodeId]) -> BTreeSet<SymbolId> {
-        let mut targets = Vec::new();
-        for &id in nodes {
-            let node = self.ast.node(id);
-            let kids = self.ast.child_ids(id);
-            let kids = match node.kind {
-                // Such as a `case` of `select`.
-                AstNodeKind::Opaque(_) => kids,
-                AstNodeKind::Assign => &kids[..kids.len().min(1)],
-                _ if node.detail == AstNodeDetail::Clause(ClauseKind::Range) => {
-                    &kids[..kids.len().min(1)]
-                }
-                _ => continue,
-            };
-            targets.extend(kids.iter().flat_map(|&kid| self.list_items(kid)));
-        }
-        self.local_vars(&targets)
+        let assignments = nodes.iter().filter_map(|&id| assignment(self.ast, id));
+        let targets = assignments.flat_map(|assignment| self.list_items(assignment.targets));
+        self.local_vars(&targets.collect::<Vec<_>>())
     }
 
     /// Follows that `nodes`, which come later, may have run already: the pointers that they assign
@@ -1963,7 +1974,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn capture(&mut self, id: AstNodeId) {
         let origin = self.ast.origin_span(id);
         let nodes = subtree(self.ast, id);
-        self.resolver.hidden = own_names(self.ast, &[id]);
+        self.resolver.hidden = self.resolver.own_names(&[id]);
         let mut captured = self.local_vars(&nodes);
         self.pointers.add_pointees(&mut captured);
         // In the literal, a pointer from outside and what it points to are two names.
@@ -1993,20 +2004,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     }
 
     /// The pointers that `node` gives a new value if it is an assignment, each with what it then may
-    /// point to. A `:=` declares others.
+    /// point to. Those that it declares are [hidden](SymbolResolver::hidden).
     fn pointers_assigned_by(&self, node: AstNodeId) -> Vec<(SymbolId, BTreeSet<VarBase>)> {
-        let ast = self.ast;
-        let is_assignment = ast.node(node).kind == AstNodeKind::Assign
-            && ast.node(node).detail != AstNodeDetail::VarDecl
-            && ast.op_text(node) != ":=";
         let mut found = Vec::new();
-        let &[targets, values, ..] = ast.child_ids(node) else {
+        let Some(Assignment {
+            targets, values, ..
+        }) = assignment(self.ast, node)
+        else {
             return found;
         };
-        if !is_assignment {
-            return found;
-        }
-        let mut values = self.list_items(values).into_iter();
+        let values = values.map(|values| self.list_items(values));
+        let mut values = values.into_iter().flatten();
         for target in self.list_items(targets) {
             let mut vars = BTreeSet::new();
             if let Some(value) = values.next() {
@@ -2455,12 +2463,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
 
         self.terminate_goto(header_bb, EdgeKind::Normal);
-        let nodes = subtree(self.ast, id);
-        // The variables of `for i := 0; ...` exist already, others do not.
-        let is_range = range_info.is_some();
-        self.resolver.hidden = own_names(self.ast, &kids[if is_range { 0 } else { body_pos }..]);
-        self.switch_to_loop(header_bb, &nodes);
-        self.resolver.hidden.clear();
+        let mut repeated = kids;
+        if let AstNodeDetail::Container(ContainerKind::Other) = self.ast.node(repeated[0]).detail {
+            // In `init; condition; update`, the first runs only once.
+            let clauses = self.ast.child_ids(repeated[0]);
+            repeated.splice(..1, clauses.iter().skip(1).copied());
+        }
+        self.switch_to_loop(header_bb, &repeated);
         let first = IlNodeId(self.next_instr);
         let first_read = self.pointer_reads.len();
 
@@ -2994,77 +3003,102 @@ fn addressed_names(ast: &NormalizedAst, id: AstNodeId) -> FxHashSet<&str> {
     names.map(|id| ast.node_text(id)).collect()
 }
 
-/// The names in `nodes`, which follow each other, that stand for variables declared there.
-fn own_names(ast: &NormalizedAst, nodes: &[AstNodeId]) -> FxHashSet<AstNodeId> {
-    let mut own = FxHashSet::default();
-    let mut declared = Vec::new();
-    for &id in nodes {
-        add_own_names(ast, id, &mut declared, &mut own);
-    }
-    own
+/// What a statement or a part of one gives a new value. A send, `<-ch` alone and `x++` do not.
+struct Assignment {
+    targets: AstNodeId,
+    /// None if it is not in the code, such as an element in `range`.
+    values: Option<AstNodeId>,
+    /// Whether it declares its targets, except those that `:=` finds in the same scope.
+    declares: bool,
 }
 
-/// Whether `id` is the `p := <-ch` of a `case` in `select`, whose operator is not in the tree.
-fn is_received_name(ast: &NormalizedAst, id: AstNodeId) -> bool {
-    let &[name, value, ..] = ast.child_ids(id) else {
-        return false;
-    };
-    let between = ByteSpan {
-        start: ast.node(name).span.end,
-        end: ast.node(value).span.start,
-    };
-    matches!(ast.node(id).kind, AstNodeKind::Opaque(_)) && ast.slice(between).trim() == ":="
-}
-
-/// Adds the names in `id` that stand for a variable in `declared`, to which it adds what `id`
-/// declares for the code after it.
-fn add_own_names<'a>(
-    ast: &'a NormalizedAst,
-    id: AstNodeId,
-    declared: &mut Vec<&'a str>,
-    own: &mut FxHashSet<AstNodeId>,
-) {
+fn assignment(ast: &NormalizedAst, id: AstNodeId) -> Option<Assignment> {
     let node = ast.node(id);
-    let kids = ast.child_ids(id);
-    let is_name = |&id: &AstNodeId| ast.node(id).kind == AstNodeKind::Identifier;
-    let (names, others) = match node.kind {
-        AstNodeKind::Identifier => {
-            if declared.contains(&ast.node_text(id)) {
-                own.insert(id);
+    let op = ast.op_text(id);
+    let is_range = node.detail == AstNodeDetail::Clause(ClauseKind::Range);
+    let is_assignment = match node.kind {
+        AstNodeKind::Assign => true,
+        // `p = <-ch` as a `case` of `select`.
+        AstNodeKind::Opaque(_) => matches!(op, "=" | ":="),
+        _ => is_range && matches!(op, "=" | ":="),
+    };
+    let (&targets, values) = ast.child_ids(id).split_first()?;
+    is_assignment.then(|| Assignment {
+        targets,
+        values: values.last().copied().filter(|_| !is_range),
+        declares: op == ":=" || node.detail == AstNodeDetail::VarDecl,
+    })
+}
+
+/// Finds the names in code to come that stand for variables declared there.
+struct OwnNames<'r, 'a> {
+    resolver: &'r SymbolResolver<'a>,
+    declared: Vec<&'a str>,
+    /// Whether the current place is in a scope of its own, not in that of the resolver.
+    is_inner: bool,
+    own: FxHashSet<AstNodeId>,
+}
+
+impl<'a> OwnNames<'_, 'a> {
+    fn add(&mut self, id: AstNodeId) {
+        let ast = self.resolver.ast;
+        let node = ast.node(id);
+        let kids = ast.child_ids(id);
+        let assignment = assignment(ast, id).filter(|assignment| assignment.declares);
+        let (names, others) = match node.kind {
+            AstNodeKind::Identifier => {
+                if self.declared.contains(&ast.node_text(id)) {
+                    self.own.insert(id);
+                }
+                return;
             }
-            return;
+            // The last one is the type.
+            AstNodeKind::Parameter | AstNodeKind::Declaration
+                if kids
+                    .first()
+                    .is_some_and(|&id| ast.node(id).kind == AstNodeKind::Identifier) =>
+            {
+                kids.split_at(kids.len() - 1)
+            }
+            _ if assignment.is_some() => kids.split_at(1),
+            _ => (&[][..], kids),
+        };
+        let is_scope = names.is_empty() && self.is_scope(id);
+        let (around, was_inner) = (self.declared.len(), self.is_inner);
+        self.is_inner |= is_scope;
+        for &kid in others {
+            self.add(kid);
         }
-        // The last one is the type.
-        AstNodeKind::Parameter | AstNodeKind::Declaration if kids.first().is_some_and(is_name) => {
-            kids.split_at(kids.len() - 1)
+        self.is_inner = was_inner;
+        if is_scope {
+            self.declared.truncate(around);
         }
-        _ if node.detail == AstNodeDetail::VarDecl
-            || ast.op_text(id) == ":="
-            || is_received_name(ast, id) =>
-        {
-            kids.split_at(kids.len().min(1))
+        for name in names.iter().flat_map(|&name| subtree(ast, name)) {
+            if ast.node(name).kind == AstNodeKind::Identifier && !self.is_reused(name) {
+                self.declared.push(ast.node_text(name));
+                self.own.insert(name);
+            }
         }
-        _ => (&[][..], kids),
-    };
-    let around = declared.len();
-    for &kid in others {
-        add_own_names(ast, kid, declared, own);
     }
-    let is_scope = match node.kind {
-        AstNodeKind::Parameter | AstNodeKind::Declaration | AstNodeKind::Container => false,
-        // Those of a function type name nothing.
-        AstNodeKind::Parameters => {
-            node.parent.map(|id| ast.node(id).kind) != Some(AstNodeKind::Lambda)
-        }
-        _ => true,
-    };
-    if names.is_empty() && is_scope {
-        declared.truncate(around);
+
+    /// Whether `:=` assigns to `name`, since the same scope has it already.
+    fn is_reused(&self, name: AstNodeId) -> bool {
+        !self.is_inner && self.resolver.is_in_current_scope(name)
     }
-    for name in names.iter().flat_map(|&name| subtree(ast, name)) {
-        if is_name(&name) {
-            declared.push(ast.node_text(name));
-            own.insert(name);
+
+    fn is_scope(&self, id: AstNodeId) -> bool {
+        let ast = self.resolver.ast;
+        let node = ast.node(id);
+        match node.kind {
+            AstNodeKind::Parameter
+            | AstNodeKind::Declaration
+            | AstNodeKind::Container
+            | AstNodeKind::LabeledStmt => false,
+            // Those of a function type name nothing.
+            AstNodeKind::Parameters => {
+                node.parent.map(|id| ast.node(id).kind) != Some(AstNodeKind::Lambda)
+            }
+            _ => true,
         }
     }
 }

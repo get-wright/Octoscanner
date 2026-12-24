@@ -1802,6 +1802,150 @@ two:
 }
 
 
+=== pointer-in-short-declaration
+package m
+
+func reused() {
+	x, y, count := "k", "k", 0
+	p := &x
+again:
+	*p = src()
+	p, step := &x, 1
+	p = &y
+	count += step
+	if count < 3 {
+		goto again
+	}
+	sink(x) //~ report
+	sink(y) //~ report
+}
+
+func inBlock() {
+	x, y, count := "k", "k", 0
+	p := &x
+again:
+	*p = src()
+	{
+		p, step := &y, 1
+		_ = p
+		count += step
+	}
+	if count < 3 {
+		goto again
+	}
+	sink(x) //~ report
+	sink(y)
+}
+
+func afterLabel() {
+	x, y, count := "k", "k", 0
+	q := &x
+	for range 1 {
+	again:
+		*q = src()
+	second:
+		q := &y
+		q = &y
+		_ = q
+		if count++; count < 2 {
+			goto again
+		}
+		if count < 4 {
+			goto second
+		}
+	}
+	sink(x) //~ report
+	sink(y)
+}
+
+func inHeader() {
+	x, y := "k", "k"
+	p := &x
+	for p, n := &y, 0; n < 2; p, n = &x, n+1 {
+		*p = src()
+	}
+	*p = "ok"
+	sink(x)
+	sink(y) //~ report
+}
+
+=== pointer-sent-and-received
+package m
+
+func sent() {
+	x, ch := src(), make(chan *string, 1)
+	p := &x
+	ch <- p
+	*p = "k"
+	sink(x)
+}
+
+func sentInCase() {
+	x, ch := src(), make(chan *string, 1)
+	p := &x
+	for range 2 {
+		select {
+		case ch <- p:
+		default:
+		}
+	}
+	*p = "k"
+	sink(x)
+}
+
+func received() {
+	x, y, ch := src(), "ok", make(chan *string, 1)
+	ch <- &y
+	p := &x
+	p = <-ch
+	*p = "k"
+	sink(x) //~ report
+}
+
+func receivedInCase() {
+	x, y, isOpen, ch := src(), "ok", false, make(chan *string, 2)
+	ch <- &y
+	ch <- &y
+	p := &x
+	for range 2 {
+		select {
+		case p, isOpen = <-ch:
+		}
+	}
+	_ = isOpen
+	*p = "k"
+	sink(x) //~ report
+}
+
+func ownName() {
+	x, y, ch := src(), "ok", make(chan *string, 2)
+	ch <- &y
+	ch <- &y
+	p := &x
+	for range 2 {
+		select {
+		case p, isOpen := <-ch:
+			_ = isOpen
+			p = nil
+			_ = p
+		}
+	}
+	*p = "k"
+	sink(x)
+}
+
+func counted() {
+	x, n := src(), 0
+	p, q := &x, &n
+	for range 2 {
+		n++
+		*q += 2
+	}
+	*p = "k"
+	sink(x)
+}
+
+
 === pointer-with-goto
 package m
 

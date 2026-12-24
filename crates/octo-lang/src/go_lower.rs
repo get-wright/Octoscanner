@@ -678,6 +678,12 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 Some(parent),
                 detail,
             );
+            if kind_str == "receive_statement" {
+                let mut tokens = (0..node.child_count()).filter_map(|idx| node.child(idx));
+                if let Some(op) = tokens.find(|token| matches!(token.kind(), ":=" | "=")) {
+                    self.nodes[id.0 as usize].op_span = node_span(op);
+                }
+            }
             let mut kids = Vec::new();
             self.lower_children(cursor, id, depth + 1, &mut kids);
             self.set_children(id, &kids);
