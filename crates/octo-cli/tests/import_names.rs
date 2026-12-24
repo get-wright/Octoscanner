@@ -308,6 +308,32 @@ fn a_name_that_depends_on_a_branch_may_be_the_import() {
             "while x:\n    if y:\n        from a import f\n        break\n    f = 1\nf(1)\n",
             &[6],
         ),
+        // A `finally` always runs, but not all that is in it.
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    if x:\n        f = 1\nf(1)\n",
+            &[7],
+        ),
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    for x in y:\n        f = x\nf(1)\n",
+            &[7],
+        ),
+        (
+            "try:\n    g()\nfinally:\n    if x:\n        from a import f\n    else:\n        f = 1\nf(1)\n",
+            &[8],
+        ),
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    if x:\n        f = 1\n    else:\n        f = 2\nf(1)\n",
+            &[],
+        ),
+        (
+            "from a import f\ntry:\n    g()\nfinally:\n    del f\nf(1)\n",
+            &[],
+        ),
+        // After the block, the import on line 3 has not failed.
+        (
+            "from a import f\ntry:\n    from b import f\nfinally:\n    f(1)\n    if x:\n        f = 1\nf(2)\n",
+            &[5],
+        ),
         // Neither branch leaves the import in place.
         (
             "from a import f\nif x:\n    f = 1\nelse:\n    f = 2\nf(1)\n",

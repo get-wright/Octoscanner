@@ -106,6 +106,13 @@ impl State {
         *self.0.entry(at).or_default() |= value;
     }
 
+    /// Leaves out what the names cannot be in `other`.
+    fn keep(&mut self, other: &State) {
+        for (&at, value) in &mut self.0 {
+            *value &= other.get(at);
+        }
+    }
+
     /// Adds what the names may be on another way to the same place.
     fn join(&mut self, other: &State) {
         for (&at, &value) in &other.0 {
@@ -964,13 +971,16 @@ impl<'a> Resolver<'a> {
         self.scope().now = done;
         self.join(&handled);
         if let Some(last) = last {
-            let after = self.scope().now.clone();
+            // It also runs when the body fails, but then nothing after it does.
+            let mut after = self.scope().now.clone();
             self.join(&failed);
             self.walk_all(ast.child_ids(last));
-            self.scope().now = after;
             let mut names = Vec::new();
             self.bindings(last, &mut names);
-            self.bind_all(&names, true);
+            for name in &names {
+                self.apply(name, |at, value| after.add(at, value));
+            }
+            self.scope().now.keep(&after);
         }
     }
 
