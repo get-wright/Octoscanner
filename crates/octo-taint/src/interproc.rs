@@ -155,6 +155,14 @@ struct SummaryTraceData {
 }
 
 impl SummaryTraceData {
+    /// Frees what only direct callers read. Where a sink is, callers at any distance look up.
+    fn keep_only_sinks(&mut self) {
+        *self = Self {
+            sink_meta: std::mem::take(&mut self.sink_meta),
+            ..Self::default()
+        };
+    }
+
     fn intern_source(&mut self, file: FileId, span: ByteSpan) -> u32 {
         if let Some(&id) = self.source_id_by_loc.get(&(file, span)) {
             return id;
@@ -1771,7 +1779,17 @@ fn solve(
         let prebound = prebound_specs.get(&fid).copied();
         prebound.or_else(|| owned_bound_specs.get(&fid))
     };
-    for scc in &scc_order {
+    // Solving a component reads the traces of its functions and of those they call. Together they
+    // can take more memory than all the rest, so they are kept only until the last such component.
+    let read_by = |scc: &[FuncId]| -> BTreeSet<FuncId> {
+        let callees = scc.iter().flat_map(|&f| model.call_graph.callees_of(f));
+        callees.chain(scc).copied().collect()
+    };
+    let mut last_reader: BTreeMap<FuncId, usize> = BTreeMap::new();
+    for (at, scc) in scc_order.iter().enumerate() {
+        last_reader.extend(read_by(scc).into_iter().map(|fid| (fid, at)));
+    }
+    for (at, scc) in scc_order.iter().enumerate() {
         if limits.should_stop() {
             incomplete_set.extend(stopped_site(model, scc, limits));
             break;
@@ -1789,6 +1807,13 @@ fn solve(
         if solved.stopped {
             incomplete_set.extend(stopped_site(model, scc, limits));
             break;
+        }
+        for fid in read_by(scc) {
+            if last_reader.get(&fid) == Some(&at)
+                && let Some(traces) = trace_data.get_mut(&fid)
+            {
+                traces.keep_only_sinks();
+            }
         }
     }
 

@@ -1,5 +1,8 @@
 //! Parser-free unit tests at `octo-taint`'s interprocedural interface.
 
+mod allocations;
+
+use allocations::held_by;
 use octo_core::{
     BasicBlock, BasicBlockId, ByteSpan, CallGraph, CallInstr, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, EdgeKind, FileId, FuncId, FuncMeta, FunctionCfg, IlInstr,
@@ -1677,4 +1680,87 @@ fn paths_from_a_parameter_to_a_sink_are_limited_and_reported() {
             ByteSpan::new(6, 9)
         )]
     );
+}
+
+/// A long chain of calls that ends in a function with many sinks: every function on the way has a
+/// trace to each of them, and nobody reads it once the next function is solved.
+#[test]
+fn traces_are_kept_only_until_the_last_caller_is_solved() {
+    const DEPTH: u32 = 60;
+    const SINKS: u32 = 50;
+    let call = |file: u32, id: u32, name: &str, dst: Option<Lval>, args: Vec<Rval>| {
+        let (start, end) = (10 * id, 10 * id + 5);
+        let callee = CallTarget::Direct {
+            name: name.to_string(),
+            origin_ast: None,
+            origin: orig(file, start, end),
+        };
+        let call = CallInstr {
+            dst,
+            callee,
+            receiver: None,
+            args,
+            kwargs: vec![],
+        };
+        instr(id, file, start, end, IlInstrKind::Call(Box::new(call)))
+    };
+    let cfgs: Vec<FunctionCfg> = (0..=DEPTH)
+        .map(|f| {
+            let value = |id: u32| vec![var_rv(0, f, 10 * id, 10 * id + 5, vec![])];
+            let instrs = match f {
+                0 => (0..SINKS)
+                    .map(|id| call(f, id, "sink", None, value(id)))
+                    .collect(),
+                DEPTH => vec![
+                    call(
+                        f,
+                        0,
+                        "src",
+                        Some(Lval::local(SymbolId(0), None, orig(f, 0, 5))),
+                        vec![],
+                    ),
+                    call(f, 1, "next", None, value(1)),
+                ],
+                _ => vec![call(f, 1, "next", None, value(1))],
+            };
+            let params = if f == DEPTH { vec![] } else { vec![0] };
+            mk_cfg(f, 0, "f", params, instrs, None, (0, 1000))
+        })
+        .collect();
+    let mut call_graph = CallGraph::new();
+    for f in 1..=DEPTH {
+        call_graph.insert_site(
+            CallSiteKey::new(FileId(f), CallableId(0), IlNodeId(1)),
+            CallSiteMeta {
+                caller: FuncId(f),
+                resolution: CallResolution::Resolved(vec![FuncId(f - 1)]),
+                receiver_binds_self: false,
+            },
+        );
+    }
+    let model = ProgramModel {
+        funcs: (0..=DEPTH)
+            .map(|f| func_meta(f, f, 0, "f", usize::from(f != DEPTH)))
+            .collect(),
+        call_graph,
+        ..ProgramModel::default()
+    };
+    let sinks: Vec<RawSpecMatch> = (0..SINKS)
+        .map(|id| spec(0, TaintClauseKind::Sink, true, 10 * id, 10 * id + 5))
+        .collect();
+    let source = [spec(0, TaintClauseKind::Source, true, 0, 5)];
+    let (held, out) = held_by(|| {
+        solve_taint_rule(
+            &model,
+            &(0..).map(FuncId).zip(&cfgs).collect(),
+            &BTreeMap::from([(FileId(0), &sinks[..]), (FileId(DEPTH), &source[..])]),
+            RuleId(0),
+            &LibraryModelCatalog::empty(),
+            &TaintLimits::default(),
+        )
+    });
+    assert_eq!(out.findings.len(), SINKS as usize);
+    assert!(out.findings.iter().all(|f| f.trace.len() == 32));
+    let kilobytes = held / 1000;
+    assert!(kilobytes < 1500, "held {kilobytes} kB");
 }
