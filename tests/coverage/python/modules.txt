@@ -1782,3 +1782,38 @@ if len("ok") == 2:
     raise ImportError()
 def optional(x):
     return x
+
+=== function-that-an-assignment-replaces
+--- a.py
+from lib import show, keep
+from own import late, once
+try:
+    from missing import call
+except ImportError:
+    def call(x):
+        return "k"
+call = keep
+sink(call(src())) #~ report
+def save(x):
+    return x
+save = show
+save(src())
+late(src())
+once(src())
+--- own.py
+from lib import last, other
+def late(x):
+    return x
+late = last
+class once:
+    pass
+once = other
+--- lib.py
+def show(x):
+    sink(x) #~ report
+def keep(x):
+    return x
+def last(x):
+    sink(x) #~ report
+def other(x):
+    sink(x) #~ report

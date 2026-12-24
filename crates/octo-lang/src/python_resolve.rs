@@ -207,8 +207,31 @@ impl<'a> PyResolver<'a> {
         leads
     }
 
-    /// `path` in `file`, whose first name the file binds to something of its own.
+    /// `path` in `file`, whose first name the file binds to something of its own. Of a definition and
+    /// `name = other`, the order is not known here, so both count.
     fn bound(&mut self, file: FileId, path: &str, way: &mut Way) -> Found {
+        let mut found = self.defined(file, path);
+        let (name, attributes) = split_first(path);
+        if let Some(alias) = self.names[&file].aliases.get(name)
+            && alias.text != name
+        {
+            let alias = alias.with(attributes);
+            let (of_alias, _) = way.step(Step::Alias, file, path, |way| {
+                let leads = self.follow(file, &alias, way).into_iter();
+                let found = leads.map(|lead| match lead.target {
+                    // `make = A.make`: a class method would be taken for a plain function.
+                    Some(ResolvedEntity::ClassAttribute(..)) if attributes.is_empty() => None,
+                    target => target,
+                });
+                (found.collect(), true)
+            });
+            found.extend(of_alias);
+        }
+        found
+    }
+
+    /// `path` in `file`, whose first name the file binds with `def`, `class` or a lambda.
+    fn defined(&self, file: FileId, path: &str) -> Found {
         let (name, attributes) = split_first(path);
         let module = &self.names[&file];
         let only = |entity| match attributes {
@@ -230,21 +253,6 @@ impl<'a> PyResolver<'a> {
         }
         if let Some(&(lambda, is_only)) = module.lambdas.get(name) {
             return only(ResolvedEntity::Lambda(lambda, is_only));
-        }
-        if let Some(alias) = module.aliases.get(name)
-            && alias.text != name
-        {
-            let alias = alias.with(attributes);
-            let (found, _) = way.step(Step::Alias, file, path, |way| {
-                let leads = self.follow(file, &alias, way).into_iter();
-                let found = leads.map(|lead| match lead.target {
-                    // `make = A.make`: a class method would be taken for a plain function.
-                    Some(ResolvedEntity::ClassAttribute(..)) if attributes.is_empty() => None,
-                    target => target,
-                });
-                (found.collect(), true)
-            });
-            return found;
         }
         Found::new()
     }

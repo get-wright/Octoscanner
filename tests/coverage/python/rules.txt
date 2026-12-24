@@ -942,3 +942,18 @@ def returns(lock, flag):
         with lock:
             return
     show(2)
+def defines(lock):
+    from legacy import show
+    with lock:
+        def stop():
+            raise ValueError()
+        def load():
+            import legacy
+        show = print
+    show(3)
+    from legacy import show
+    with lock:
+        class Stop:
+            raise ValueError()
+        show = print
+    show(4) #~ report
