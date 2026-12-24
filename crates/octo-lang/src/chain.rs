@@ -9,7 +9,8 @@ use crate::cpp_cfg::is_fn_proto;
 use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
-    LanguageId, Lval, NormalizedAst, SymbolId, VarBase,
+    IlInstrKind, IncompleteCode, LanguageId, Lval, NormalizedAst, Rval, RvalKind, SymbolId,
+    VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,6 +181,22 @@ pub(crate) fn subtree(ast: &NormalizedAst, id: AstNodeId) -> Vec<AstNodeId> {
         next += 1;
     }
     found
+}
+
+/// An instruction that says that no flow is followed from `index`, which an element of something is
+/// read with, if the reading `function` is a literal. What calls it relies on its body alone.
+pub(crate) fn unfollowed_index(
+    ast: &NormalizedAst,
+    function: Option<AstNodeId>,
+    index: Rval,
+) -> Option<IlInstrKind> {
+    let is_literal = function.is_some_and(|id| ast.node(id).kind == AstNodeKind::Lambda);
+    let is_known = matches!(index.kind, RvalKind::Literal);
+    (is_literal && !is_known).then(|| IlInstrKind::Opaque {
+        code: IncompleteCode::UnsupportedLanguageConstruct,
+        inputs: vec![index],
+        dst: None,
+    })
 }
 
 /// The variable that `p` or the declarator `*p` names. An array is not returned, as it is never

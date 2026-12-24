@@ -9,15 +9,16 @@
 //! before return/exit), `AmbiguousCallOrCast`, and `Opaque` nodes (emitting
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
 
+use crate::chain::{subtree, unfollowed_index};
 use crate::python_cfg::compute_temp_liveness;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
-    CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
-    IlInstr, IlInstrKind, IlNodeId, IncompleteSiteKey, JumpKind, Lval, LvalOffset, NormalizedAst,
-    OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId, Terminator,
-    VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
+    CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteSiteKey, JumpKind, Lval, LvalOffset,
+    NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SymbolId, SymbolInfo, TempId,
+    Terminator, VarBase,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 struct LoweringCtx<'a> {
     ast: &'a NormalizedAst,
@@ -581,6 +582,8 @@ struct CfgBuilder<'a, 'r> {
     /// Straight-line local pointer alias map (`p -> Some(x)` when `p := &x` in this block).
     /// Cleared at block boundaries and joins to stay sound.
     ptr_aliases: FxHashMap<SymbolId, SymbolId>,
+    /// A pointer that a literal captures, and what it points to.
+    unfollowed: std::collections::BTreeMap<VarBase, ByteSpan>,
     nested_lambdas: Vec<(AstNodeId, ScopeId)>,
     /// Named result variables, returned by a bare `return`.
     named_results: Vec<SymbolId>,
@@ -629,6 +632,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             labels: FxHashMap::default(),
             defers: Vec::new(),
             ptr_aliases: FxHashMap::default(),
+            unfollowed: Default::default(),
             nested_lambdas: Vec::new(),
             named_results: Vec::new(),
             written_through: Default::default(),
@@ -758,7 +762,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             chain_bases: Default::default(),
             whole_args: Default::default(),
             written_through: self.written_through,
-            unfollowed: Default::default(),
+            unfollowed: self.unfollowed,
             nesting: Default::default(),
             origin_ast: Some(self.node),
         }
@@ -1955,7 +1959,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
                 let base_rv = self.lower_expr(kids[0], false);
-                let _idx_rv = self.lower_expr(kids[1], false);
+                let index = self.lower_expr(kids[1], false);
+                let at = index.origin;
+                if let Some(kind) = unfollowed_index(self.ast, Some(self.node), index) {
+                    self.emit(None, at, false, true, kind);
+                }
                 let mut base_lval = match base_rv.kind {
                     RvalKind::Var(lv) => lv,
                     // An unmodeled base such as `os` in `os.Args[1]`: keep the inner read
@@ -2090,6 +2098,21 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             AstNodeKind::Lambda => {
                 self.nested_lambdas
                     .push((id, self.resolver.current_scope()));
+                // `p := &x` is only followed up to here.
+                if !self.ptr_aliases.is_empty() {
+                    let names: FxHashSet<&str> = subtree(self.ast, id)
+                        .into_iter()
+                        .filter(|&node| self.ast.node(node).kind == AstNodeKind::Identifier)
+                        .map(|node| self.ast.node_text(node))
+                        .collect();
+                    for (&pointer, &pointee) in &self.ptr_aliases {
+                        if names.contains(self.resolver.symbols.symbol(pointer).name.as_str()) {
+                            for var in [pointer, pointee] {
+                                self.unfollowed.insert(VarBase::Local(var), origin.range);
+                            }
+                        }
+                    }
+                }
                 let dst = Lval::temp(self.fresh_temp(), Some(id), origin);
                 let kind = IlInstrKind::inner_function(dst.clone(), id, false);
                 self.emit(Some(id), origin, false, true, kind);

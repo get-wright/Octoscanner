@@ -429,6 +429,10 @@ fn only_what_is_not_followed_is_reported_as_incomplete() {
     let code = "def f():\n    x = src()\n    def g(t):\n        t.v = x\n    run(g)\n    sink(1)\n";
     let report = check("python", code);
     assert_eq!(gaps(code, &report), ["def g(t):\n        t.v = x"]);
+    // A pointer to a variable is not followed into a literal.
+    let code = "package m\nfunc f() {\n\tx := \"\"\n\tp := &x\n\tg := func() { *p = src() }\n\tg()\n\tsink(x)\n}\n";
+    let report = check("go", code);
+    assert_eq!(gaps(code, &report), ["func() { *p = src() }"]);
     // A module variable is not a captured one.
     let code = "x = src()\ndef f():\n    run(lambda: sink(x))\n";
     let report = check("python", code);
@@ -812,12 +816,18 @@ fn an_argument_that_the_body_gives_to_unknown_code_may_be_in_the_result() {
         "q := func(s string) string { t := upper(s); use(t); return \"a\" }\nsink(q(src())) // reached",
         "q := func(s string) string { if len(s) > 2 { return \"a\" }; return \"b\" }\nsink(q(src()))",
         "q := func(s string) string { var b B; b.Write(clean(s)); return b.String() }\nsink(q(src()))",
+        "q := func(s string) string { return table[s] }\nsink(q(src())) // reached",
+        "q := func(s string) string { return table[s] }\nsink(q(\"a\"))",
+        "q := func(s string) string { return table[clean(s)] }\nsink(q(src()))",
     ] {
         check_go(body);
     }
     check_cpp(
         "auto q = [](std::string s) { std::vector<std::string> v; v.push_back(s); return v; };\nsink(q(src())); // reached",
     );
+    check_cpp("auto q = [&](auto s) { return table[s]; };\nsink(q(src())); // reached");
+    check_python("q = lambda s: table[s]\nsink(q(src())) # reached");
+    check_python("q = lambda s: table[1]\nsink(q(src()))");
 }
 
 #[test]
@@ -839,6 +849,9 @@ fn python_and_cpp_functions_kept_outside_functions_are_called_by_name() {
         "void f(F g = [] { return src(); }) { sink(g()); } // reached",
         "void f(F g = [] { return \"a\"; }) { sink(g()); }",
         "void f() { auto h = [](F g = [] { return src(); }) { sink(g()); }; h(); } // reached",
+        "void f() { auto h = [](S s = src()) { sink(s); }; h(); } // reached",
+        "void f(S s = src()) { sink(s); } // reached",
+        "void f(S s = clean(src()), S t = \"a\", int u[3]) { sink(s + t + u); }",
     ] {
         check("cpp", body);
     }

@@ -13,7 +13,7 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use crate::c_lower::type_property_inputs;
-use crate::chain::{declared_name, subtree};
+use crate::chain::{declared_name, subtree, unfollowed_index};
 use crate::cpp_index::is_builtin_type_word;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -888,7 +888,7 @@ fn lower_cpp_function<'a>(
     }
 
     if let Some(params) = params_node {
-        builder.assign_default_lambdas(params);
+        builder.assign_defaults(params);
     }
     if let Some(body) = body_node {
         builder.lower_block_stmts(ast.child_ids(body), true);
@@ -1222,8 +1222,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         }
     }
 
-    /// Gives a parameter that may be left out of a call its default value, if that has a lambda.
-    fn assign_default_lambdas(&mut self, params: AstNodeId) {
+    /// Gives the parameters that may be left out of a call their default values.
+    fn assign_defaults(&mut self, params: AstNodeId) {
         let ast = self.ast;
         for &param in ast.child_ids(params) {
             let (Some(name), Some(&default)) = (
@@ -1232,7 +1232,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             ) else {
                 continue;
             };
-            if outermost_lambdas(ast, default).is_empty() {
+            let is_default = ast.node(default).span.start >= ast.node(name).span.end;
+            if !is_default || ast.node(default).kind == AstNodeKind::Literal {
                 continue;
             }
             let origin = ast.origin_span(param);
@@ -1313,7 +1314,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         );
         builder.unfollowed = captured.unfollowed;
         if let Some(list) = list {
-            builder.assign_default_lambdas(list);
+            builder.assign_defaults(list);
         }
         builder.lower_block_stmts(ast.child_ids(body), true);
         let built = builder.finish();
@@ -2697,7 +2698,11 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
                 if kids.len() >= 2 {
-                    let _ = self.lower_expr(kids[1]);
+                    let index = self.lower_expr(kids[1]);
+                    let at = index.origin;
+                    if let Some(kind) = unfollowed_index(self.ast, self.origin_ast, index) {
+                        self.push_instr_flags(None, at, false, true, kind);
+                    }
                 }
                 if let Some(lv) = self.lower_lval(id) {
                     Rval::new(Some(id), origin, RvalKind::Var(lv))

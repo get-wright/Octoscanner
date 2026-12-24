@@ -905,6 +905,7 @@ impl Function<'_> {
                                     {
                                         *env.entry(lval.base).or_default() |= origins;
                                         self.record_write(lval.base, origins, false);
+                                        self.escape(instr, lval.base, origins);
                                     } else {
                                         self.store(instr, lval.base, origins, env);
                                     }

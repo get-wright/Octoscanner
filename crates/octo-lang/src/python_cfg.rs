@@ -1,6 +1,7 @@
 //! Python `FileSymbols` side-table overlay and `NormalizedAst -> FunctionCfg` lowering
 //! (Public IR Seam #2 per ADR 0004).
 
+use crate::chain::unfollowed_index;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, CallInstr, CallTarget,
     CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols, FunctionCfg,
@@ -1613,9 +1614,12 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
                 let base_rv = self.lower_expr(kids[0], false);
-                let mut idx_rvs = Vec::new();
                 for &idx in &kids[1..] {
-                    idx_rvs.push(self.lower_expr(idx, false));
+                    let index = self.lower_expr(idx, false);
+                    let at = index.origin;
+                    if let Some(kind) = unfollowed_index(self.ast, self.origin_ast, index) {
+                        self.push_instr(None, at, false, true, kind);
+                    }
                 }
                 match base_rv.kind {
                     RvalKind::Var(mut lval) => {

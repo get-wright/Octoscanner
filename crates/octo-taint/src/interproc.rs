@@ -4916,6 +4916,11 @@ impl<'a> InterprocTransferCtx<'a> {
                     }
                     let entry = env.entry(d.base).or_insert_with(SymShape::bot);
                     entry.write(&d.offsets, out, self.max_shape_depth, self.depth_exceeded);
+                } else if !is_sanitized {
+                    for input in inputs {
+                        let input = self.eval_rval(input, env).flatten_all(self.depth_exceeded);
+                        self.note_handed_over(&input);
+                    }
                 }
             }
         }
