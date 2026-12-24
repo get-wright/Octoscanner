@@ -702,14 +702,14 @@ fn is_declared(statement: Statement<'_>) -> bool {
         || depth == 0 && ends_type && !is_expression && (!statement.in_value || before.text == ",")
 }
 
-/// How long the parentheses at `at` are, if there are some.
-fn parens_len(tokens: &[PpToken], at: usize) -> Option<usize> {
+/// How long the brackets or alternatives at `at` are.
+fn group_len(tokens: &[PpToken], at: usize) -> Option<usize> {
     let mut depth = 0i32;
     let len = tokens.get(at..)?.iter().position(|t| {
         depth += t.nesting();
         depth == 0
     })?;
-    (tokens[at].text == "(").then_some(len + 1)
+    Some(len + 1)
 }
 
 /// Whether the code starts with a statement that can stand in a block of its own as a whole. Not a
@@ -726,6 +726,7 @@ fn is_whole_statement(tokens: &[PpToken]) -> bool {
         Some((_, end)) => end,
         None if tokens[0].piece().is_identifier() => 1,
         None if first == "::" => 0,
+        None if tokens[0].kind == TokKind::AltOpen => group_len(tokens, 0).unwrap_or(tokens.len()),
         None => return true,
     };
     // `a::T x`, but not `a::f(x)`
@@ -736,7 +737,9 @@ fn is_whole_statement(tokens: &[PpToken]) -> bool {
         after_type += 2;
     }
     // `decltype(x) y`
-    after_type += parens_len(tokens, after_type).unwrap_or(0);
+    if tokens.get(after_type).is_some_and(|t| t.text == "(") {
+        after_type += group_len(tokens, after_type).unwrap_or(0);
+    }
     // `T x`, `T *x`, `label:`
     tokens.get(after_type).is_none_or(|next| {
         !matches!(next.text.as_str(), "*" | "&" | "&&" | "::" | "<" | ":")

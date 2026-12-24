@@ -1548,23 +1548,26 @@ fn a_header_named_by_a_macro_of_an_unknown_branch_is_read() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// With FOO and BAR, the code is `two = one`: the same condition, but not the same answer.
+/// With FOO and BAR, an `#undef` between the groups makes the code `two = one`: the same condition, but
+/// not the same answer. A `#define` before both changes nothing.
 #[test]
-fn macros_around_an_unknown_undef_choose_on_their_own() {
+fn macros_choose_together_until_their_condition_changes() {
     let dir = make_temp_dir("undef_between_groups");
     let proj = dir.join("proj");
     fs::create_dir_all(&proj).unwrap();
     let rules = write_cmdi_rule(&dir);
-    for (between, count) in [("", 0), ("#ifdef BAR\n#undef FOO\n#endif\n", 1)] {
+    let define = "#ifdef BAR\n#define FOO\n#endif\n";
+    let undef = "#ifdef BAR\n#undef FOO\n#endif\n";
+    for (before, between, count) in [("", "", 0), ("", undef, 1), (define, "", 0)] {
         let group =
             |name| format!("#ifdef FOO\n#define {name} two\n#else\n#define {name} one\n#endif\n");
         let main =
             "int main(void) { char *one = getenv(\"A\"), *two = \"x\"; TO = FROM; system(two); }\n";
-        let code = [&group("TO"), between, &group("FROM"), main].concat();
+        let code = [before, &group("TO"), between, &group("FROM"), main].concat();
         fs::write(proj.join("app.c"), code).unwrap();
         let (_, json, stderr) = run_scan_json(&rules, &proj, &[]);
         let findings = json["findings"].as_array().unwrap();
-        assert_eq!(findings.len(), count, "{between} {stderr}");
+        assert_eq!(findings.len(), count, "{before}{between} {stderr}");
     }
     let _ = fs::remove_dir_all(&dir);
 }

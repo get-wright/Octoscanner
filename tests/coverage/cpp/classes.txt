@@ -965,6 +965,25 @@ int main() {
     }
 }
 
+=== macro-type-and-value
+#ifdef FOO
+#define PTR char *
+#else
+#define PTR const char *
+#endif
+#ifdef BAR
+#define NAME one
+#else
+#define NAME two
+#endif
+int main() {
+    std::string text = src(0);
+    char *one = &text[0], *two = one;
+    PTR p = NAME;
+    sink(p); //~ report
+    for (PTR q = NAME; q; q = nullptr) sink(q); //~ report
+}
+
 === constructor-list-per-branch
 class S { std::string a_, b_; public: S(std::string x); void run(); };
 S::S(std::string x) : a_("k"),

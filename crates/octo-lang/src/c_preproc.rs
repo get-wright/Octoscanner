@@ -367,7 +367,7 @@ pub(crate) fn preprocess_c(
         emitted_tokens: 0,
         budget_exceeded: false,
         assumed_undefined: Vec::new(),
-        changed_names: FxHashSet::default(),
+        changes: FxHashMap::default(),
         incomplete: Vec::new(),
         reported_sites: FxHashSet::default(),
     };
@@ -476,8 +476,8 @@ struct Preprocessor<'c> {
     budget_exceeded: bool,
     /// Names that a condition says are no macros. A file that is not found may define them.
     assumed_undefined: Vec<String>,
-    /// Names that a `#define` or `#undef` was read for.
-    changed_names: FxHashSet<String>,
+    /// How many `#define` and `#undef` were read for a name.
+    changes: FxHashMap<String, u32>,
     incomplete: Vec<IncompleteSiteKey>,
     reported_sites: FxHashSet<IncompleteSiteKey>,
 }
@@ -728,7 +728,7 @@ impl<'c> Preprocessor<'c> {
                                 self.leave_branch(&mut frame);
                                 let tested = tested_macro(dir_name, args);
                                 let cond = self.eval_condition(tested, args, dir_origin);
-                                frame.condition += &self.condition_text(line, tested, dir_origin);
+                                frame.condition += &self.condition_text(line, tested);
                                 match cond {
                                     CondVal::False => {
                                         frame.branch_active = false;
@@ -831,7 +831,7 @@ impl<'c> Preprocessor<'c> {
                         if let Some(name_tok) = args.first()
                             && name_tok.kind == TokKind::Ident
                         {
-                            self.changed_names.insert(name_tok.text.clone());
+                            *self.changes.entry(name_tok.text.clone()).or_default() += 1;
                             let undefined = MayBe::only(Meaning::Undefined);
                             self.macros.insert(name_tok.text.clone(), undefined);
                         }
@@ -1058,7 +1058,7 @@ impl<'c> Preprocessor<'c> {
         }
         let has_token_paste = body.iter().any(|t| t.text == "##");
 
-        self.changed_names.insert(name.clone());
+        *self.changes.entry(name.clone()).or_default() += 1;
         self.define(MacroDef {
             name,
             params,
@@ -1129,7 +1129,7 @@ impl<'c> Preprocessor<'c> {
         dir_origin: OriginSpan,
     ) -> CondFrame {
         let mut frame = CondFrame {
-            condition: self.condition_text(&lines[line_idx], tested, dir_origin),
+            condition: self.condition_text(&lines[line_idx], tested),
             parent_active,
             definitely_taken: !parent_active,
             ..CondFrame::default()
@@ -1169,26 +1169,30 @@ impl<'c> Preprocessor<'c> {
     }
 
     /// The text of an unknown condition. Where the same text comes again, the condition holds in the same
-    /// builds. So it has its place in it if this file, or a header that was not found, may have changed
-    /// a name.
-    fn condition_text(
-        &self,
-        directive: &[PpToken],
-        tested: Option<MacroTest<'_>>,
-        origin: OriginSpan,
-    ) -> String {
-        let headers = self.include_facts.unresolved.len();
-        if directive
-            .iter()
-            .any(|t| self.changed_names.contains(&t.text))
-        {
-            return format!("{:?} {}\n", origin.file, origin.range.start);
-        }
+    /// builds: it counts the changes so far of each name that decides about it, and the headers that were
+    /// not found.
+    fn condition_text(&self, directive: &[PpToken], tested: Option<MacroTest<'_>>) -> String {
+        let mut names: Vec<&str> = directive.iter().map(|t| t.text.as_str()).collect();
+        let mut text = names.join(" ");
         if let Some(MacroTest { name, defined }) = tested {
-            return format!("{name} {defined} after {headers} headers\n");
+            text = format!("{name} {defined}");
+            names = vec![name];
         }
-        let words: Vec<&str> = directive.iter().map(|t| t.text.as_str()).collect();
-        format!("{} after {headers} headers\n", words.join(" "))
+        let mut seen = FxHashSet::default();
+        while let Some(name) = names.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if let Some(count) = self.changes.get(name) {
+                text += &format!(" {name} {count}");
+            }
+            for meaning in meanings(&self.macros, name) {
+                if let (Meaning::Defined(def), None) = (meaning, tested) {
+                    names.extend(def.body.iter().map(|t| t.text.as_str()));
+                }
+            }
+        }
+        text + &format!(" after {} headers\n", self.include_facts.unresolved.len())
     }
 
     /// Starts a branch that is taken if its condition, about which `tested` may tell something, holds.
