@@ -446,7 +446,7 @@ struct Ping : Message {
 
 static void show(const Message &message) {
     if (const auto *text = dynamic_cast<const Text *>(&message)) {
-        sink(text->body); //~ report, gap #32
+        sink(text->body); //~ report
     } else if (typeid(message) == typeid(Ping)) {
         sink(static_cast<const Ping &>(message).number);
     }

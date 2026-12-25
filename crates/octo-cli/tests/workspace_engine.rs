@@ -2830,8 +2830,16 @@ fn an_edited_function_with_a_library_name_matches_cold_scan() {
     let main = "void f() {\n    char b[9];\n    strcpy(b, src());\n    sink(b);\n}\n";
     let own = "char *strcpy(char *a, char *b) { return a; }";
     let hidden = "static char *strcpy(char *a, char *b) { return a; }";
-    let unfit = "void strcpy(const std::string &a, const std::string &b) {}";
-    let edits = [(own, 0, 0), (hidden, 1, 0), (unfit, 1, 1), ("", 1, 0)];
+    let unfit = "void strcpy(int a, int b) {}";
+    // Either function may be meant.
+    let converting = "void strcpy(const std::string &a, const std::string &b) {}";
+    let edits = [
+        (own, 0, 0),
+        (hidden, 1, 0),
+        (unfit, 1, 1),
+        (converting, 1, 0),
+        ("", 1, 0),
+    ];
     for (language, ext, edits) in [("c", "c", &edits[..2]), ("cpp", "cpp", &edits[..])] {
         let rules_yaml = SRC_SINK_RULES.replace("python", language);
         let (own_file, main_file) = (format!("own.{ext}"), format!("main.{ext}"));
@@ -2864,6 +2872,48 @@ fn an_edited_function_with_a_library_name_matches_cold_scan() {
                 &["--report-lost-taint"],
             );
         }
+    }
+}
+
+/// Edits of one file that decide which overload a call in another one means.
+#[test]
+fn edited_overloads_match_cold_scan() {
+    let main = "void f() {\n    f(\"x\", src());\n    D d;\n    d.g(1, src());\n}\n";
+    let converts = "void f(const std::string &a, const char *b) { sink(b); }\n";
+    let exact = "void f(const char *a, const char *b) {}\n";
+    let default = "void f(const std::string &a, const char *b, int n = 0) { sink(b); }\n";
+    let class = "struct A { void g(int n, char *b) { sink(b); } };\n";
+    let hides = "struct D : A { void g(double n, char *b) {} };\n";
+    let shows = "struct D : A { using A::g; void g(double n, char *b) {} };\n";
+    let edits = [
+        (converts.to_string(), 1),
+        (format!("{converts}{exact}"), 0),
+        (format!("{default}{exact}"), 0),
+        (default.to_string(), 1),
+        (format!("{class}{hides}"), 0),
+        (format!("{class}{shows}"), 1),
+        (format!("{class}{hides}"), 0),
+        (String::new(), 0),
+    ];
+    let rules_yaml = SRC_SINK_RULES.replace("python", "cpp");
+    let mut adapter = InMemoryWatchAdapter::from_files([("own.cpp", ""), ("main.cpp", main)]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    for (own, findings) in edits {
+        adapter.write("own.cpp", own.as_str());
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_eq!(result.report.findings.len(), findings, "{own}");
+        assert_matches_cold(
+            &own,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
     }
 }
 
