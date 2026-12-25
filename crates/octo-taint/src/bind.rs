@@ -582,8 +582,12 @@ fn bind_taint_specs_inner(
                         }
                     }
                 }
+                // A match that reaches around the function describes none of the calls in it.
+                let is_whole = span_contains(cfg_span, spec.match_span);
                 for owner in places.matched {
-                    if let RvalOwner::Instr(id) = owner {
+                    if let RvalOwner::Instr(id) = owner
+                        && is_whole
+                    {
                         bound.sink_matches.insert(id);
                     }
                 }

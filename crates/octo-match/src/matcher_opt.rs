@@ -446,14 +446,18 @@ impl<'a> OptRuleMatcher<'a> {
                 let sc = *slot_count as usize;
                 // 1. Of two positive terms, one has to match inside the other. They are joined from last
                 // to first, which only counts where two matches overlap and neither lies in the other.
-                let mut unjoined: Vec<Vec<MatchHit>> = Vec::with_capacity(positives.len());
-                for (pos_plan, remap) in positives {
+                let mut unjoined: Vec<Vec<MatchHit>> = vec![Vec::new(); positives.len()];
+                // The broad terms wait, in case that another one matches nothing.
+                let mut order: Vec<usize> = (0..positives.len()).collect();
+                order.sort_by_key(|&at| self.is_broad(&positives[at].0));
+                for at in order {
+                    let (pos_plan, remap) = &positives[at];
                     let hits = self.eval_formula(pos_plan, surely).into_iter();
                     let hits: Vec<_> = hits.map(|h| remap_hit(h, remap, sc)).collect();
                     if self.aborted() || hits.is_empty() {
                         return Vec::new();
                     }
-                    unjoined.push(hits);
+                    unjoined[at] = hits;
                 }
                 let mut matches = unjoined.pop().unwrap_or_default();
                 while let Some(mut hits) = unjoined.pop() {
@@ -546,6 +550,17 @@ impl<'a> OptRuleMatcher<'a> {
                 matches
             }
         }
+    }
+
+    /// Whether a formula may match in very many places: all but a single node with a name in it.
+    fn is_broad(&self, formula: &CompiledFormulaPlan) -> bool {
+        let CompiledFormulaPlan::Pattern { patterns, .. } = formula else {
+            return true;
+        };
+        let mut patterns = patterns
+            .iter()
+            .map(|p| &self.plan.patterns[p.pattern_id.0 as usize]);
+        patterns.any(|p| p.single_target.is_none() || p.required_tokens.is_empty())
     }
 
     /// The hits of `inner` that lie in a hit of `outer` and bind the same, once for each such hit.
