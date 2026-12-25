@@ -223,7 +223,7 @@ pattern: load($X)
 fix: safe_load($X)
 --- a.cc
 void f(int a) {
-    load(a); //~ report, gap #40
+    load(a); //~ report
 }
 
 === rule-taint-method-sink

@@ -21,6 +21,7 @@ use crate::chain::{
     declared_name, names_in, not_followed, subtree, unfollowed_index, written_through,
 };
 use crate::cpp_index::is_builtin_type_word;
+use crate::cpp_names::library_name;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
@@ -2991,11 +2992,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
         let (target, receiver, recv_type, kind) =
             if ck == AstNodeKind::Attribute && self.ast.op_text(callee_node).trim() == "::" {
-                let raw = self.ast.node_text(callee_node).trim();
-                let clean = strip_template_args(raw).to_string();
                 (
                     CallTarget::Direct {
-                        name: clean,
+                        name: library_name(self.ast, callee_node),
                         origin_ast: Some(callee_node),
                         origin: callee_origin,
                     },
@@ -3091,7 +3090,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 } else {
                     (
                         CallTarget::Direct {
-                            name: clean,
+                            name: library_name(self.ast, callee_node),
                             origin_ast: Some(callee_node),
                             origin: callee_origin,
                         },

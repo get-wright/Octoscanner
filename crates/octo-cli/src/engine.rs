@@ -4416,6 +4416,7 @@ impl WorkspaceEngine {
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             grammar_versions,
             rule_count: self.compiled.rule_count(),
+            rules_with_unapplied_fix: self.compiled.rules_with_fix(),
             rules: rule_descriptors,
         };
         let text_refs: FxHashMap<FileId, &str> = text_store

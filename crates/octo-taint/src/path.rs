@@ -3,7 +3,7 @@
 //! A path is a list of [`LvalOffset`] steps. [`LvalOffset::Repeat`] stands for one or more of its
 //! steps, so `n.next.next...cmd` is `[Repeat(next), cmd]` and stays distinct from `n.name`.
 
-use octo_core::LvalOffset;
+use octo_core::{LvalOffset, is_result_number};
 use std::collections::BTreeMap;
 
 /// Final step of a path that overflowed: everything reachable below the preceding offsets.
@@ -32,6 +32,12 @@ pub(crate) const MAYBE_RESULT_FIELD: &str = "()?";
 
 pub(crate) fn is_result(field: &str) -> bool {
     field == RESULT_FIELD || field == MAYBE_RESULT_FIELD
+}
+
+/// Whether the part `field` has what the whole gives it, whatever is written to it: what a function
+/// returns, and one of several results.
+pub(crate) fn is_beside_whole(field: &str) -> bool {
+    is_result(field) || is_result_number(field)
 }
 
 pub(crate) fn has_repeat(path: &[LvalOffset]) -> bool {
@@ -75,6 +81,19 @@ pub(crate) fn push_step(path: &mut Vec<LvalOffset>, off: &LvalOffset) {
         }
     }
     path.push(off.clone());
+}
+
+/// Whether `longer` is `path` with `step` appended by [`push_step`].
+pub(crate) fn is_step_further(
+    path: &[LvalOffset],
+    step: &LvalOffset,
+    longer: &[LvalOffset],
+) -> bool {
+    match path.last() {
+        Some(last) if is_any_depth(last) => path == longer,
+        Some(LvalOffset::Repeat(set)) if set.contains(step) => path == longer,
+        _ => longer.split_last() == Some((step, path)),
+    }
 }
 
 /// Whether every access `specific` describes is also described by `general`.
@@ -147,13 +166,11 @@ pub(crate) fn widen<'a>(
     seen: impl Iterator<Item = &'a [LvalOffset]> + Clone,
     max_depth: usize,
 ) -> Option<Vec<LvalOffset>> {
-    if new.iter().any(is_any_depth) {
-        return None;
-    }
+    let is_open = |path: &[LvalOffset]| path.last().is_some_and(is_any_depth);
     // The longest recorded path gives the smallest repeated part; its value breaks ties.
     let (old, prefix) = seen
         .clone()
-        .filter(|old| old.len() < new.len() && !old.iter().any(is_any_depth))
+        .filter(|old| old.len() < new.len() && is_open(old) == is_open(new))
         .filter_map(|old| {
             let common = old.iter().zip(new).take_while(|(a, b)| a == b).count();
             let prefix = (0..=common).rev().find(|&u| new.ends_with(&old[u..]))?;

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use octo_cli::scan::{OutputFormat, ScanConfig, run_scan};
 use octo_cli::watch::{WatchConfig, discover_rule_files, run_watch};
-use octo_core::limits;
+use octo_core::{fixes_note, limits};
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
 use std::fs;
@@ -278,6 +278,9 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
                 file_count,
                 langs.join(", ")
             );
+            if compiled.rules_with_fix() > 0 {
+                eprintln!("Note: {}", fixes_note(compiled.rules_with_fix()));
+            }
             ExitCode::SUCCESS
         }
         Err(code) => code,

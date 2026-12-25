@@ -3571,6 +3571,40 @@ fn sinks_that_share_a_path_match_cold_scan_across_edits() {
     assert_edits_match_cold("python", "helper.py", user, edits);
 }
 
+/// What a function changes in one part of an object decides what its callers find in the others.
+#[test]
+fn changed_parts_match_cold_scan_across_edits() {
+    let edits: Edits = &[
+        ("another part", "def f(q):\n    q.n.seen = 1\n", 2),
+        ("nothing", "def f(q):\n    pass\n", 2),
+        (
+            "the part",
+            "def f(q):\n    q.n.host = 1\n    sink(q.n.host)\n",
+            2,
+        ),
+        (
+            "the part in one branch",
+            "def f(q):\n    if q.a:\n        q.n.host = 1\n    sink(q.n.host)\n",
+            3,
+        ),
+        (
+            "the part in both branches",
+            "def f(q):\n    if q.a:\n        q.n.host = 1\n    else:\n        q.n.host = 2\n    sink(q.n.host)\n",
+            2,
+        ),
+        (
+            "of the next object",
+            "def f(q):\n    q = q.next\n    q.n.seen = 1\n    sink(q.n.host)\n",
+            3,
+        ),
+    ];
+    let user = (
+        "user.py",
+        "from helper import f\ndef g(q, o):\n    f(q)\n    o.n.seen = 1\n    sink(q.n.host)\n    sink(o.n.host)\n    sink(o.n.seen)\ndef start():\n    g(src(), src())\n",
+    );
+    assert_edits_match_cold("python", "helper.py", user, edits);
+}
+
 /// Captured variables tie an inner function to the one around it, so an edit to one of them
 /// changes what is found in the other, and in the files that call them.
 #[test]
