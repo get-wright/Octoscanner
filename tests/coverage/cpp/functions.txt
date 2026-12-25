@@ -48,20 +48,20 @@ int main() {
 }
 
 === literal-to-string-parameter
-void f(const std::string &a, const std::string &b) { sink(b); } //~ report, gap #32
+void f(const std::string &a, const std::string &b) { sink(b); } //~ report
 int main() {
     f("x", src());
 }
 
 === integer-to-size-parameter
-void f(size_t a, const char *b) { sink(b); } //~ report, gap #32
+void f(size_t a, const char *b) { sink(b); } //~ report
 int main() {
     f(1, src());
 }
 
 === nullptr-to-pointer-parameter
 struct S;
-void f(S *a, const char *b) { sink(b); } //~ report, gap #32
+void f(S *a, const char *b) { sink(b); } //~ report
 int main() {
     f(nullptr, src());
 }
@@ -69,7 +69,7 @@ int main() {
 === derived-to-base-pointer
 struct B {};
 struct D : B {};
-void f(B *a, const char *b) { sink(b); } //~ report, gap #32
+void f(B *a, const char *b) { sink(b); } //~ report
 int main() {
     D d;
     f(&d, src());
@@ -84,7 +84,7 @@ int main() {
 
 === string-to-string-view
 #include <string_view>
-void f(std::string_view a) { sink(std::string(a)); } //~ report, gap #32
+void f(std::string_view a) { sink(std::string(a)); } //~ report
 int main() {
     std::string s = src();
     f(s);
@@ -92,7 +92,7 @@ int main() {
 
 === typedef-of-parameter-type
 typedef std::string str_t;
-void f(const str_t &a) { sink(a); } //~ report, gap #32
+void f(const str_t &a) { sink(a); } //~ report
 int main() {
     std::string s = src();
     f(s);
@@ -101,7 +101,7 @@ int main() {
 === type-qualified-in-one-place
 namespace n {
     struct T {};
-    void f(const T &t, const char *b) { sink(b); } //~ report, gap #32
+    void f(const T &t, const char *b) { sink(b); } //~ report
 }
 int main() {
     n::T t;
@@ -117,7 +117,7 @@ int main() {
 }
 
 === default-argument
-void f(const char *b, int n = 0) { sink(b); } //~ report, gap #32
+void f(const char *b, int n = 0) { sink(b); } //~ report
 int main() {
     f(src());
 }
@@ -132,11 +132,11 @@ int main() {
 void f(const char *b, int n = 0);
 --- b.cc
 #include "f.h"
-void f(const char *b, int n) { sink(b); } //~ report, gap #32
+void f(const char *b, int n) { sink(b); } //~ report
 
 === default-argument-of-method
 struct O {
-    void f(std::string b, int n = 0) { sink(b); } //~ report, gap #32
+    void f(std::string b, int n = 0) { sink(b); } //~ report
 };
 int main() {
     O o;
@@ -146,12 +146,12 @@ int main() {
 === default-argument-is-source
 std::string g(std::string a = src()) { return a; }
 int main() {
-    sink(g()); //~ report, gap no-issue: a source in a default argument
+    sink(g()); //~ report
 }
 
 === c-variadic-declared-parameter
 #include <stdarg.h>
-void f(const char *b, ...) { sink(b); } //~ report, gap #32
+void f(const char *b, ...) { sink(b); } //~ report
 int main() {
     f(src(), 1, 2);
 }
@@ -720,12 +720,13 @@ int main() {
 
 === project-function-with-a-c-name
 #include <string>
-void write(const std::string &to, const std::string &text) { sink(text); } //~ report, gap #32
+void write(const std::string &to, const std::string &text) { sink(text); } //~ report
 void read(const std::string &from, const std::string &text) { sink(text); }
 int main() {
     std::string text = src();
     write("log", text);
     read("log", "ok");
+}
 
 === extern-c-nested
 extern "C" {
@@ -778,6 +779,165 @@ int main() {
     show(*p);
     int n = nsrc(), *q = &n;
     show("x", *q);
+}
+
+=== overload-for-a-string-or-a-char-pointer
+void f(const std::string &a, int n) { sink(a); } //~ report
+void f(const char *a, int n) { sink(a); }
+void g(const std::string &a, int n) { sink(a); }
+void g(const char *a, int n) { sink(a); } //~ report
+int main() {
+    std::string text = src();
+    char *letters = src();
+    f(text, 1);
+    f("x", 2);
+    g(letters, 1);
+    g(std::string("x"), 2);
+}
+
+=== overload-for-a-number-or-a-pointer
+void f(unsigned long n, const char *b) { sink(b); } //~ report
+void f(const void *p, const char *b) { sink(b); }
+void g(unsigned long n, const char *b) { sink(b); }
+void g(const void *p, const char *b) { sink(b); } //~ report
+int main() {
+    char place[9] = "x";
+    int n = 1;
+    f(n, src());
+    f(!place, src());
+    g(place, src());
+    g(&n, src());
+    f(place, "x");
+    g(n, "x");
+}
+
+=== overload-for-a-negated-object
+struct Mask { Mask operator!() const; };
+typedef Mask Bits;
+void f(Mask m, const char *b) { sink(b); } //~ report
+void f(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+void g(Mask m, const char *b) { sink(b); } //~ report
+void g(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+void h(Mask m, const char *b) { sink(b); }
+void h(bool n, const char *b) { sink(b); } //~ report
+int main() {
+    Mask mask;
+    Bits bits;
+    Mask *place = &mask;
+    f(!mask, src());
+    f(true, "x");
+    g(!bits, src());
+    g(true, "x");
+    h(!place, src());
+    h(mask, "x");
+}
+
+=== overload-only-reached-by-a-conversion-between-two
+void f(bool n, const char *b) { sink(b); } //~ report
+void f(const std::string &n, const char *b) { sink(b); } //~ clean, gap not-planned: which conversion C++ prefers
+int main() {
+    const char *place = "x";
+    f(place, src());
+    f(std::string("x"), "y");
+}
+
+=== overload-with-the-exact-number-of-arguments
+void f(const char *a) { sink(a); } //~ report
+void f(const char *a, const char *b, int n = 0) { sink(a); }
+void g(const char *a) { sink(a); }
+void g(const char *a, const char *b, int n = 0) { sink(a); } //~ report
+int main() {
+    f(src());
+    g(src(), "x");
+    f("x", "y");
+    g("x");
+}
+
+=== overload-whose-default-is-visible-fits-better
+struct Error { int code; };
+void put(const char *a, const Error &b) { sink(a); }
+void put(const char *a, const char *b, int level = 0) { sink(a); } //~ report
+void add(const char *a, const Error &b) { sink(a); } //~ report
+void add(const char *a, const char *b, int level = 0) { sink(a); }
+int main() {
+    put(src(), "x");
+    put("x", Error());
+    Error error;
+    add(src(), error);
+    add("x", "y", 1);
+}
+
+=== overload-with-an-ellipsis-comes-last
+void f(const char *a, ...) { sink(a); }
+void f(const char *a, int n) { sink(a); } //~ report
+void g(const char *a, ...) { sink(a); } //~ report
+void g(const char *a, int n) { sink(a); }
+int main() {
+    f(src(), 1);
+    f("x", 1, 2);
+    g(src(), 1, 2);
+    g("x", 1);
+}
+
+=== overload-with-an-ellipsis-and-a-conversion-that-does-not-exist
+struct Row { int n; };
+void f(const char *a, const Row &b) { sink(a); } //~ clean, gap not-planned: which conversion C++ prefers
+void f(const char *a, ...) { sink(a); } //~ report
+void g(const char *a, int b) { sink(a); } //~ report
+void g(const char *a, ...) { sink(a); }
+int main() {
+    f(src(), 1);
+    f("x", Row());
+    g(src(), 1);
+    g("x", 1, 2);
+}
+
+=== overload-calls-a-wider-one-of-its-name
+void put(const char *a, int n) { sink(a); } //~ report
+void put(const char *a) { put(a, 0); }
+void other(const char *a, int n) { sink(a); }
+void other(const char *a) { other("x", 0); }
+int main() {
+    put(src());
+    other(src());
+}
+
+=== parameter-pack
+template <class... T> void f(const char *a, T... more) { sink(a); } //~ report
+template <class... T> void g(const char *a, T... more) { sink(a); }
+int main() {
+    f(src(), 1, "x");
+    g("x", 1, 2);
+}
+
+=== name-of-a-library-function-and-converted-arguments
+void strcpy(const std::string &a, int b, int c = 0) { sink(a); }
+struct Text { char *name; };
+void strcpy(Text &to, const char *s) { sink(s); }
+int main() {
+    char a[99] = "", b[99] = "";
+    strcpy(a, src());
+    sink(a); //~ report
+    strcpy(b, src());
+    strcpy(b, "x");
+    sink(b);
+    strcpy(std::string("x"), 1);
+    Text text;
+    strcpy(text, "x");
+}
+
+=== overload-for-a-pointer-to-another-type
+void f(int *to, const char *a) { sink(a); }
+void f(void *to, const char *a) { sink(a); } //~ report
+void g(int *to, const char *a) { sink(a); } //~ report
+void g(void *to, const char *a) { sink(a); }
+int main() {
+    char text[8];
+    int number;
+    f(text, src());
+    f(&number, "x");
+    g(&number, src());
+    g(text, "x");
 }
 
 === parameters-with-attributes
@@ -868,4 +1028,17 @@ int main() {
     sink(p); //~ report
     *r.f = 84;
     sink(r.f); //~ report
+}
+
+=== overload-for-a-pointer-to-const
+void f(char *a, int n = 0) { sink(a); } //~ report
+void f(const char *a) {}
+void g(char *a, int n = 0) {}
+void g(const char *a) { sink(a); } //~ report
+int main() {
+    char *text = src();
+    const char *fixed = text;
+    f(text);
+    f(fixed);
+    g(fixed);
 }

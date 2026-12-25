@@ -237,7 +237,11 @@ pub(crate) struct CppCallableMeta {
     pub in_anon_namespace: bool,
     pub class_name: Option<String>,
     pub short_name: Option<String>,
+    /// With a `&` at the end if the parameter is a reference to something that may change.
     pub param_types: Vec<String>,
+    pub default_count: usize,
+    pub takes_more: bool,
+    pub is_const: bool,
     pub is_method: bool,
     pub is_virtual: bool,
     pub is_override: bool,
@@ -836,6 +840,7 @@ fn lower_cpp_function<'a>(
     // Build parameter list (with implicit `this` at param 0 for methods/ctors/dtors).
     let mut param_syms = Vec::new();
     let mut param_types = Vec::new();
+    let mut default_count = 0;
     let mut var_types: FxHashMap<SymbolId, String> = FxHashMap::default();
     let mut reference_params = std::collections::BTreeSet::new();
     let mut this_sym = None;
@@ -853,14 +858,20 @@ fn lower_cpp_function<'a>(
     }
 
     if let Some(pnode) = params_node {
-        for (sym, p_ty, is_reference) in resolver.define_params(fn_scope, pnode) {
+        for (sym, p_ty, param) in resolver.define_params(fn_scope, pnode) {
             if let Some(ref ty) = p_ty {
                 var_types.insert(sym, ty.clone());
             }
-            if is_reference {
+            let mut p_ty = p_ty.unwrap_or_default();
+            let text = param.map_or("", |param| ast.node_text(param));
+            default_count += usize::from(text.contains('='));
+            if param.is_some_and(|param| is_reference_declarator(ast, param)) {
                 reference_params.insert(sym);
+                if !text.contains("const") && !text.contains("&&") {
+                    p_ty.push('&');
+                }
             }
-            param_types.push(p_ty.unwrap_or_default());
+            param_types.push(p_ty);
             param_syms.push(sym);
         }
     }
@@ -925,6 +936,18 @@ fn lower_cpp_function<'a>(
         class_name,
         short_name,
         param_types,
+        default_count,
+        takes_more: params_node.is_some_and(|params| {
+            let last = ast.node_text(params).rsplit(',').next();
+            last.is_some_and(|last| last.contains("...") && !last.contains('='))
+        }),
+        is_const: params_node.is_some_and(|params| {
+            let after = ast
+                .node(params)
+                .parent
+                .map_or(&[][..], |id| ast.child_ids(id));
+            after.iter().any(|&part| ast.node_text(part) == "const")
+        }),
         is_method,
         is_virtual,
         is_override,
@@ -1031,13 +1054,13 @@ impl<'a> CppSymbolResolver<'a> {
         sym
     }
 
-    /// Defines the parameters listed in `params`: each with its type, and whether it is a
-    /// reference.
+    /// Defines the parameters listed in `params`: each with its type and its node, if it was
+    /// understood.
     fn define_params(
         &mut self,
         scope: ScopeId,
         params: AstNodeId,
-    ) -> Vec<(SymbolId, Option<String>, bool)> {
+    ) -> Vec<(SymbolId, Option<String>, Option<AstNodeId>)> {
         let ast = self.ast;
         let params = declared_params(ast, params).into_iter();
         params
@@ -1047,11 +1070,8 @@ impl<'a> CppSymbolResolver<'a> {
                     Some(name) => self.define_local(scope, name),
                     None => self.define_synthetic(scope, "(unnamed)"),
                 };
-                (
-                    sym,
-                    p.and_then(|p| extract_param_type(ast, p)),
-                    p.is_some_and(|p| is_reference_declarator(ast, p)),
-                )
+                let ty = p.and_then(|p| extract_param_type(ast, p));
+                (sym, ty, p)
             })
             .collect()
     }
@@ -1308,9 +1328,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let params = params.map(|params| self.resolver.define_params(scope, params));
         let params = params.unwrap_or_default();
         let mut reference_params = std::collections::BTreeSet::new();
-        for (sym, ty, is_reference) in &params {
+        for (sym, ty, param) in &params {
             types.extend(ty.clone().map(|ty| (*sym, ty)));
-            if *is_reference {
+            if param.is_some_and(|param| is_reference_declarator(ast, param)) {
                 reference_params.insert(*sym);
             }
         }
@@ -2507,7 +2527,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         class: Option<&str>,
         args: &[AstNodeId],
     ) -> Vec<Rval> {
-        let arg_types = args.iter().map(|&arg| self.infer_expr_type(arg)).collect();
+        let arg_types = args.iter().map(|&arg| self.argument_type(arg)).collect();
         let args: Vec<Rval> = args.iter().map(|&arg| self.lower_expr(arg)).collect();
         let instr_id = self.push_instr(
             Some(item),
@@ -2963,7 +2983,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let mut arg_rvals = Vec::with_capacity(arg_nodes.len());
         let mut arg_types = Vec::with_capacity(arg_nodes.len());
         for &a in arg_nodes {
-            arg_types.push(self.infer_expr_type(a));
+            arg_types.push(self.argument_type(a));
             arg_rvals.push(self.lower_expr(a));
         }
 
@@ -3143,11 +3163,26 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         })
     }
 
+    /// The type of the argument `id`. The type of `0` is `0`, as it may also stand for a pointer.
+    fn argument_type(&self, id: AstNodeId) -> Option<String> {
+        match self.ast.node_text(id).trim() {
+            "0" => Some("0".to_string()),
+            _ => self.infer_expr_type(id),
+        }
+    }
+
     fn infer_expr_type(&self, id: AstNodeId) -> Option<String> {
         let node = self.ast.node(id);
         match node.kind {
             AstNodeKind::Literal => match node.detail {
-                AstNodeDetail::Literal(octo_core::LiteralKind::String) => Some("char*".to_string()),
+                AstNodeDetail::Literal(octo_core::LiteralKind::String) => {
+                    match self.ast.node_text(id).chars().last()? {
+                        '"' => Some("char*".to_string()),
+                        '\'' => Some("char".to_string()),
+                        // `"x"s`
+                        _ => None,
+                    }
+                }
                 AstNodeDetail::Literal(octo_core::LiteralKind::Number) => {
                     let t = self.ast.node_text(id);
                     if t.contains('.') || t.contains('e') || t.contains('E') {
@@ -3176,12 +3211,16 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 let op = self.ast.op_text(id).trim();
                 let inner = self.ast.child_ids(id).first().copied()?;
                 let inner_ty = self.infer_expr_type(inner)?;
-                if op == "&" {
-                    Some(format!("{inner_ty}*"))
-                } else if op == "*" {
-                    Some(inner_ty.strip_suffix('*').unwrap_or(&inner_ty).to_string())
-                } else {
-                    Some(inner_ty)
+                match op {
+                    "&" => Some(format!("{inner_ty}*")),
+                    "*" => Some(inner_ty.strip_suffix('*').unwrap_or(&inner_ty).to_string()),
+                    // A class may have an operator `!` with another result.
+                    "!" => is_scalar_type(&inner_ty).then(|| "bool".to_string()),
+                    "" if self.ast.node_text(id).starts_with("sizeof") => {
+                        Some("size_t".to_string())
+                    }
+                    "+" | "-" | "~" => Some(inner_ty),
+                    _ => None,
                 }
             }
             AstNodeKind::Cast => {
@@ -3367,8 +3406,11 @@ fn extract_ctor_var_and_args(
                 .first()
                 .copied()
                 .and_then(|c| extract_declarator_ident(ast, c, false));
-            let args = ak.get(1).map(|&value| list_items(ast, value));
-            (ident, args.unwrap_or_default())
+            let args = match *ak.get(1..).unwrap_or_default() {
+                [value] => list_items(ast, value),
+                ref values => values.to_vec(),
+            };
+            (ident, args)
         }
         _ => (extract_declarator_ident(ast, decl_node, false), Vec::new()),
     }

@@ -347,7 +347,7 @@ void plain(int n) {
     sink(p - 3); //~ report, gap #147
     char *q = src();
     strcpy(q, n);
-    sink(q - n); //~ report, gap #147
+    sink(q - n); //~ report
 }
 void global(int n) {
     char *p = src();
@@ -356,7 +356,7 @@ void global(int n) {
     sink(p - 3); //~ report, gap #147
     char *q = src();
     ::strcpy(q, n);
-    sink(q - n); //~ report, gap #147
+    sink(q - n); //~ report
 }
 void parameter(void (*printf)(char *&)) {
     char *p = src();
