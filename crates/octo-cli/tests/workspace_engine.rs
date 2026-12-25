@@ -2886,6 +2886,31 @@ fn an_edited_buffer_write_matches_cold_scan() {
     }
 }
 
+/// Edits that decide whether a pointer surely points to one variable, so that a write through it
+/// cleans that.
+#[test]
+fn an_edited_pointer_matches_cold_scan() {
+    let code = |second: &str| {
+        let start = "void f(char *y, int c) {\n    char *x = \"x\", **p = &x;\n";
+        format!("{start}    {second}\n    *p = \"ok\";\n    sink(y);\n}}\n")
+    };
+    let [sure, one_of_two, in_a_loop] = [
+        code("p = &y;"),
+        code("if (c) p = &y;"),
+        code("while (c--) p = &y;"),
+    ];
+    let edits: Edits = &[
+        ("sure", &sure, 0),
+        ("one of two", &one_of_two, 1),
+        ("in a loop", &in_a_loop, 1),
+    ];
+    let user = (
+        "main.c",
+        "void f(char *y, int c);\nvoid g(int c) {\n    f(src(), c);\n}\n",
+    );
+    assert_edits_match_cold("c", "helper.c", user, edits);
+}
+
 /// Edits that decide whether `strcpy` is the library function or one of the project.
 #[test]
 fn an_edited_function_with_a_library_name_matches_cold_scan() {
