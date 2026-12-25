@@ -1060,3 +1060,28 @@ def after_backslash(x, call \
 def main():
     after_comment(src())
     after_backslash(src())
+
+=== parameter-rebound-after-write
+def walk(node):
+    while node:
+        node.v = src()
+        node = node.next
+
+def rebuilt(node):
+    node = Node()
+    node.v = src()
+    node = Node()
+
+class Node:
+    def __init__(self):
+        self.v = "ok"
+        self.w = "ok"
+        self.next = None
+
+def main():
+    a, b = Node(), Node()
+    walk(a)
+    rebuilt(b)
+    sink(a.v) #~ report
+    sink(a.w)
+    sink(b.v)

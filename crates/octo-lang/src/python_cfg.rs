@@ -903,6 +903,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: Default::default(),
+            changed_since_base: Default::default(),
+            second_names: Default::default(),
             whole_args: Default::default(),
             written_through: Default::default(),
             unfollowed: Default::default(),
@@ -2387,7 +2389,7 @@ fn can_raise(value: &Rval) -> bool {
     match &value.kind {
         RvalKind::Literal => false,
         RvalKind::Var(lval) => !lval.offsets.is_empty() || matches!(lval.base, VarBase::Global(_)),
-        RvalKind::Container(parts) => parts.iter().any(can_raise),
+        RvalKind::Container(parts) | RvalKind::Results(parts) => parts.iter().any(can_raise),
         RvalKind::Unary(_) | RvalKind::Binary(..) | RvalKind::Format(_) => true,
     }
 }
@@ -2544,7 +2546,7 @@ fn record_rval_temps(rv: &Rval, defs: &[u64], uses: &mut [u64]) {
             record_rval_temps(l, defs, uses);
             record_rval_temps(r, defs, uses);
         }
-        RvalKind::Container(items) | RvalKind::Format(items) => {
+        RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
             for item in items {
                 record_rval_temps(item, defs, uses);
             }

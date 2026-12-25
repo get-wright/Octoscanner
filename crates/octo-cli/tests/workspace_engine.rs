@@ -3233,7 +3233,7 @@ fn unanalyzed_matches_match_cold_scan_across_edits() {
             "a.go",
             &[("go.mod", "module m\n\ngo 1.22\n")],
             "package m\n\nfunc f() {\n\tsink(src())\n}\n",
-            "package m\n\nfunc f() {\n\tsrc().x = 1\n\tsink(src())\n}\n",
+            "package m\n\nfunc f() {\n\tvar a [src()]int\n\tsink(src())\n}\n",
             [0, 1],
         ),
         (
@@ -3860,6 +3860,47 @@ fn a_go_function_that_hides_a_builtin_matches_cold_scan() {
         "package m\nfunc k() {\n\tvar b string\n\tcopy(b, src())\n\tsink(b)\n}\n",
     );
     assert_edits_match_cold("go", "copy.go", user, edits);
+}
+
+/// Which result of a function is tainted decides what its callers in other files report.
+#[test]
+fn go_results_and_writes_through_pointers_match_cold_scan_across_edits() {
+    let edits: Edits = &[
+        (
+            "the second",
+            "package m\nfunc get(s string) (string, string) { return \"x\", s }\n",
+            1,
+        ),
+        (
+            "the first",
+            "package m\nfunc get(s string) (string, string) { return s, \"x\" }\n",
+            0,
+        ),
+        (
+            "results with names",
+            "package m\nfunc both(s string) (string, string) { return \"x\", s }\n\
+             func get(s string) (a, _ string) { defer done(); return both(s) }\n",
+            1,
+        ),
+        ("an unknown function", "package m\n", 1),
+        (
+            "written through a pointer",
+            "package m\nfunc get(s string) (string, string) {\n\
+             \tb := \"\"\n\tp := &b\n\t*p += s\n\treturn \"x\", b\n}\n",
+            1,
+        ),
+        (
+            "replaced through a pointer",
+            "package m\nfunc get(s string) (string, string) {\n\
+             \tb := s\n\tp := &b\n\t*p = \"x\"\n\treturn s, b\n}\n",
+            0,
+        ),
+    ];
+    let user = (
+        "user.go",
+        "package m\nfunc k() {\n\t_, b := get(src())\n\tsink(b)\n}\n",
+    );
+    assert_edits_match_cold("go", "get.go", user, edits);
 }
 
 #[test]

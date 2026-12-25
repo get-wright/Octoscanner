@@ -35,7 +35,7 @@ func f() {
 		third         string
 	)
 	sink(first) //~ report
-	sink(second) //~ clean, gap #22
+	sink(second)
 	sink(third)
 	third = first
 	sink(third) //~ report
@@ -618,7 +618,7 @@ func three() (string, string, string) { return src(), "ok", "ok" }
 
 func f() {
 	_, second, _ := three()
-	sink(second) //~ clean, gap #22
+	sink(second)
 	first, _, _ := three()
 	sink(first) //~ report
 	_ = first

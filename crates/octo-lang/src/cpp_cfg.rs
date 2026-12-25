@@ -3258,6 +3258,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out,
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
+            changed_since_base: Default::default(),
+            second_names: Default::default(),
             whole_args: Default::default(),
             written_through: self.written_through,
             unfollowed: Default::default(),
