@@ -2131,6 +2131,47 @@ type holder struct{ n int }
 
 func (h *holder) fill(q **string) { **q = src() }
 
+=== pointer-moved-through-a-pointer-of-the-literal
+package m
+
+type T struct{ v string }
+
+func f() {
+	x, y, z := T{v: src()}, T{v: src()}, T{v: "ok"}
+	p, q, r := &x, &y, &z
+	pp, rr := &p, &r
+	func() {
+		l := &pp
+		**l = q
+	}()
+	q.v, p.v = "ok", "ok"
+	p.v = src()
+	sink(y.v) //~ report
+	sink(r.v)
+	func() {
+		l := &z
+		m := l
+		*rr = m
+		m = q
+	}()
+	r.v = "ok"
+	sink(z.v)
+	sink(y.v) //~ report
+}
+
+func inLoop() {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	for range 2 {
+		*p = src()
+		pp := &p
+		*pp = q
+	}
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(*p) //~ report
+}
+
 === struct-replaced-with-field
 package m
 
