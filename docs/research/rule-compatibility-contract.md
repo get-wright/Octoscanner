@@ -219,7 +219,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 
 - `pattern-not` and `pattern-not-inside` with formulas in them instead of a pattern, comparison operators and those on regular expressions other than `metavariable-regex`, a list-valued focus, and regex strings (`"=~/.../"`).
 - One metavariable used both as string content and as code where the two bind together.
-- In `metavariable-regex`: other look-around, back references, named groups, possessive and atomic groups, the flags other than `i` and `s`, `[` and set operators inside `[...]`, `$` before anything else, and escapes other than `\d \w \s` with their opposites, `\b \n \r \t \f \x` and punctuation. The error names the part. `constant-propagation` is `E_RULE_SHAPE`.
+- In `metavariable-regex`: other look-around, back references, named groups, possessive and atomic groups, the flags other than `i` and `s`, `[` and set operators inside `[...]`, `{` that is not a quantifier, a quantifier after another, `$` before anything else, and escapes other than `\d \w \s` with their opposites, `\b \n \r \t \f \x` and punctuation. The error names the part. `constant-propagation` is `E_RULE_SHAPE`.
 - `...` alone, a braced block alone, and an empty statement.
 - A C++ template argument list with `...`, or with a metavariable among several arguments, or with a metavariable that the pattern also uses elsewhere.
 
