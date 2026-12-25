@@ -1,54 +1,56 @@
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::names::{
+    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
+};
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard,
-    is_gap, is_loop_else, is_placeholder, keywords_allow, literal_nodes_match, match_span,
-    metavariable_target, statement_alternatives, string_content_matches,
-    wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
+    literal_nodes_match, match_span, metavariable_target, statement_alternatives,
+    string_content_matches, wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
     IncompleteSiteKey, NormalizedAst, ParsedPattern, PatternHoleKind, RawSpecMatch, RuleId,
-    literal_equal,
+    TaintClauseKind, literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// Metavariable binding environment stored as a compact slice of `(hole_name, AstNodeId)` pairs.
+/// Metavariable binding environment stored as a compact slice of `(hole_name, Binding)` pairs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct BindingEnv {
-    bindings: Vec<(String, AstNodeId)>,
+    bindings: Vec<(String, Binding)>,
+    /// None if the match is sure.
+    doubts: Vec<Doubt>,
 }
 
 impl BindingEnv {
-    fn get(&self, name: &str) -> Option<AstNodeId> {
+    fn get(&self, name: &str) -> Option<Binding> {
         self.bindings
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| *v)
     }
 
-    fn bind(&self, ast: &NormalizedAst, name: &str, node: AstNodeId) -> Option<Self> {
+    fn bind(&self, ast: &NormalizedAst, name: &str, bound: Binding) -> Option<Self> {
         if let Some(existing) = self.get(name) {
-            if nodes_structurally_equal(ast, existing, node) {
-                Some(self.clone())
-            } else {
-                None
-            }
+            let mut next = self.clone();
+            agree(ast, existing, bound, &mut next.doubts).then_some(next)
         } else {
             let mut next = self.clone();
-            next.bindings.push((name.to_string(), node));
+            next.bindings.push((name.to_string(), bound));
             Some(next)
         }
     }
 
     fn merge(&self, ast: &NormalizedAst, other: &BindingEnv) -> Option<Self> {
         let mut merged = self.clone();
+        merged.doubts.extend(&other.doubts);
         for (name, node) in &other.bindings {
             if let Some(existing) = merged.get(name) {
-                if !nodes_structurally_equal(ast, existing, *node) {
+                if !agree(ast, existing, *node, &mut merged.doubts) {
                     return None;
                 }
             } else {
@@ -125,7 +127,8 @@ impl<'a> RuleMatcher<'a> {
         true
     }
 
-    fn eval_formula(&mut self, formula: &CompiledFormula) -> Vec<MatchHit> {
+    /// `surely` leaves out what only may match, as for a sanitizer, which then hides nothing.
+    fn eval_formula(&mut self, formula: &CompiledFormula, surely: bool) -> Vec<MatchHit> {
         if self.aborted() {
             return Vec::new();
         }
@@ -134,7 +137,9 @@ impl<'a> RuleMatcher<'a> {
                 let Some(pat) = patterns.iter().find(|p| p.language == self.ast.language) else {
                     return Vec::new();
                 };
-                self.match_pattern(pat)
+                let mut hits = self.match_pattern(pat);
+                hits.retain(|hit| !surely || hit.env.doubts.is_empty());
+                hits
             }
             CompiledFormula::Either { alternatives } => {
                 let mut out = Vec::new();
@@ -143,7 +148,7 @@ impl<'a> RuleMatcher<'a> {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
-                    out.extend(self.eval_formula(alt));
+                    out.extend(self.eval_formula(alt, surely));
                 }
                 out
             }
@@ -157,7 +162,7 @@ impl<'a> RuleMatcher<'a> {
 
                 // 1. Positive terms joined by exact span equality and compatible bindings.
                 for pos in positives {
-                    let hits = self.eval_formula(pos);
+                    let hits = self.eval_formula(pos, surely);
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -198,7 +203,8 @@ impl<'a> RuleMatcher<'a> {
                     else {
                         return Vec::new();
                     };
-                    let inside_hits = self.match_pattern(pat);
+                    let mut inside_hits = self.match_pattern(pat);
+                    inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -227,6 +233,9 @@ impl<'a> RuleMatcher<'a> {
                     }
                 }
 
+                // Two patterns can each be sure of their match, but not that a name is the same.
+                matches.retain(|hit| !surely || hit.env.doubts.is_empty());
+
                 // 3. `pattern-not` exact-range exclusions (NOT containing exclusions!).
                 for not_pats in nots {
                     let Some(pat) = not_pats.iter().find(|p| p.language == self.ast.language)
@@ -244,7 +253,14 @@ impl<'a> RuleMatcher<'a> {
                             if !self.tick() {
                                 return Vec::new();
                             }
-                            if neg.span == m.span && m.env.merge(self.ast, &neg.env).is_some() {
+                            // What only may be excluded stays, unless the match itself takes the
+                            // same for granted.
+                            let is_known =
+                                |&doubt: &Doubt| is_doubted(self.ast, &m.env.doubts, doubt);
+                            if neg.span == m.span
+                                && let Some(both) = m.env.merge(self.ast, &neg.env)
+                                && (surely || both.doubts.iter().all(is_known))
+                            {
                                 excluded = true;
                                 break;
                             }
@@ -263,8 +279,8 @@ impl<'a> RuleMatcher<'a> {
                 if let Some(focus_name) = focus_metavariable {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
-                        if let Some(target_id) = m.env.get(focus_name) {
-                            let target_id = bound_node(target_id);
+                        if let Some(bound) = m.env.get(focus_name) {
+                            let target_id = bound.node;
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
                                 node: m.node,
@@ -395,7 +411,24 @@ impl<'a> RuleMatcher<'a> {
             };
         }
 
-        self.match_plain(pat, pat_id, src_id, env)
+        let mut out = Vec::new();
+        let holes = template_holes(pat);
+        for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &holes) {
+            let mut start = env.clone();
+            start.doubts.extend(filled.doubt);
+            let bound = filled
+                .holes
+                .into_iter()
+                .try_fold(start, |env, (hole, bound)| {
+                    match &pat.holes.get(hole as usize)?.kind {
+                        PatternHoleKind::Metavariable { name } => env.bind(self.ast, name, bound),
+                        _ => None,
+                    }
+                });
+            out.extend(bound);
+        }
+        out.extend(self.match_plain(pat, pat_id, src_id, env));
+        out
     }
 
     fn match_plain(
@@ -439,7 +472,7 @@ impl<'a> RuleMatcher<'a> {
                         return Vec::new();
                     };
                     metavariable_target(self.ast, src_id)
-                        .and_then(|target| env.bind(self.ast, name, target))
+                        .and_then(|target| env.bind(self.ast, name, Binding::node(target)))
                         .into_iter()
                         .collect()
                 }
@@ -452,7 +485,7 @@ impl<'a> RuleMatcher<'a> {
                     if !string_content_matches(&pat.ast, pat_id, self.ast, src_id) {
                         return Vec::new();
                     }
-                    env.bind(self.ast, name, content_binding(src_id))
+                    env.bind(self.ast, name, Binding::content(src_id))
                         .into_iter()
                         .collect()
                 }
@@ -873,24 +906,60 @@ fn operators_equal(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
 
-fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    let ca = ast.child_ids(a);
-    let cb = ast.child_ids(b);
-    ca.len() == cb.len()
-        && ca
-            .iter()
-            .zip(cb.iter())
-            .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
+fn children_equal(
+    ast: &NormalizedAst,
+    a: AstNodeId,
+    b: AstNodeId,
+    doubts: &mut Vec<Doubt>,
+) -> bool {
+    let (ca, cb) = (ast.child_ids(a), ast.child_ids(b));
+    let mut pairs = ca.iter().zip(cb);
+    ca.len() == cb.len() && pairs.all(|(&x, &y)| nodes_equal(ast, x, y, doubts))
 }
 
-/// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
-fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
+/// Whether two bindings of one metavariable agree, perhaps with more `doubts`.
+fn agree(ast: &NormalizedAst, a: Binding, b: Binding, doubts: &mut Vec<Doubt>) -> bool {
+    match bindings_equal(ast, a, b) {
+        Some(same) => holds(ast, same, a.node, b.node, doubts),
+        None => nodes_equal(ast, a.node, b.node, doubts),
+    }
+}
+
+/// Whether two parts of the code that are the `same` may count as that, perhaps with more
+/// `doubts`.
+fn holds(
+    ast: &NormalizedAst,
+    same: Same,
+    a: AstNodeId,
+    b: AstNodeId,
+    doubts: &mut Vec<Doubt>,
+) -> bool {
+    if same == Same::Perhaps {
+        doubts.extend(doubts_between(ast, a, b));
+    }
+    same != Same::No
+}
+
+/// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers. Names
+/// inside that only may be the same are added to `doubts`.
+fn nodes_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
     if a == b {
         return true;
     }
-    if let Some(equal) = content_bindings_equal(ast, a, b) {
-        return equal;
+    let imported = same_import(ast, a, b);
+    if imported == Same::Yes {
+        return true;
     }
+    // `a` and `a` are the same, whatever the name stands for.
+    let known = doubts.len();
+    if written_equal(ast, a, b, doubts) {
+        return true;
+    }
+    doubts.truncate(known);
+    holds(ast, imported, a, b, doubts)
+}
+
+fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
     let na = ast.node(a);
     let nb = ast.node(b);
     if na.kind != nb.kind || na.detail != nb.detail {
@@ -904,18 +973,21 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
         | AstNodeKind::AugAssign
-        | AstNodeKind::Attribute => {
-            ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        | AstNodeKind::Attribute
+            if ast.op_text(a) != ast.op_text(b) =>
+        {
+            false
         }
         AstNodeKind::Slice
         | AstNodeKind::Yield
         | AstNodeKind::Comprehension
         | AstNodeKind::FormatString
-        | AstNodeKind::FormatInterpolation => {
-            written_around_children(ast, a) == written_around_children(ast, b)
-                && children_structurally_equal(ast, a, b)
+        | AstNodeKind::FormatInterpolation
+            if written_around_children(ast, a) != written_around_children(ast, b) =>
+        {
+            false
         }
-        _ => children_structurally_equal(ast, a, b),
+        _ => children_equal(ast, a, b, doubts),
     }
 }
 
@@ -969,7 +1041,7 @@ pub(crate) fn match_file_naive_with_control(
         let mut matcher = RuleMatcher::new(ast, limits.max_states, deadline, cancel);
         match compiled {
             CompiledRule::Search { formula } => {
-                let hits = matcher.eval_formula(formula);
+                let hits = matcher.eval_formula(formula, false);
                 if matcher.cancelled {
                     output.cancelled = true;
                     return output;
@@ -993,7 +1065,8 @@ pub(crate) fn match_file_naive_with_control(
             } => {
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
                     // Each taint clause evaluates in its own independent binding environment.
-                    let hits = matcher.eval_formula(&clause.formula);
+                    let surely = clause.kind == TaintClauseKind::Sanitizer;
+                    let hits = matcher.eval_formula(&clause.formula, surely);
                     if matcher.cancelled {
                         output.cancelled = true;
                         return output;

@@ -5,10 +5,12 @@
 //! `from m import *` honoring static `__all__`, direct calls, and methods on locally known
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
-use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
+use crate::nesting::{InnerCall, enclosing_functions, inner_call_sites, inner_calls};
+use crate::python_modules::{PythonModule, PythonModules, PythonRoot, RootKind};
+use crate::python_names::string_list;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
-    CallTarget, CallableId, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind, IlNodeId,
+    CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta, IlInstrKind, IlNodeId,
     IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, NormalizedAst, OriginSpan,
     PathExistenceProbe, ProgramModel, Rval, RvalKind, SymbolId, VarBase,
 };
@@ -77,6 +79,12 @@ pub enum PyImport {
         name: String,
         alias: Option<String>,
     },
+}
+
+impl PyImport {
+    fn is_star(&self) -> bool {
+        matches!(self, Self::From { name, .. } if name == "*")
+    }
 }
 
 /// Zero-offset semantic export summary for ADR 0005 Early Cutoff #1.
@@ -258,7 +266,7 @@ pub struct PyFuncSummary {
     pub is_module: bool,
     pub writes_global: bool,
     pub origin: OriginSpan,
-    /// Local imports declared inside this function body.
+    /// The imports inside this function body, after those of the functions around it.
     pub local_imports: Vec<PyImport>,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
     pub nested_funcs: BTreeMap<String, CallableId>,
@@ -300,6 +308,8 @@ pub struct PyCallHint {
     pub receiver_is_self_attr: Option<String>,
     pub receiver_dotted: Option<String>,
     pub method_name: Option<String>,
+    /// The name before the first dot is a local variable that no import gave its value.
+    pub is_own_variable: bool,
 }
 
 /// Normalizes a path string to forward slashes without leading `./` or trailing `/`.
@@ -350,7 +360,7 @@ pub fn extract_file_index_summary(
     // Module-level CFG (CallableId(0) or matching root span).
     if let Some(mod_cfg) = cfgs.cfgs.iter().find(|c| c.name.is_none()) {
         seen_funcs.insert(mod_cfg.callable);
-        let (local_bindings, calls) = extract_cfg_facts(mod_cfg, None, &[]);
+        let (local_bindings, calls) = extract_cfg_facts(mod_cfg, ast, &cfgs.symbols, None, &[]);
         summary.funcs.push(PyFuncSummary {
             callable: mod_cfg.callable,
             name: None,
@@ -388,7 +398,7 @@ pub fn extract_file_index_summary(
     for cfg in &cfgs.cfgs {
         if !seen_funcs.contains(&cfg.callable) {
             seen_funcs.insert(cfg.callable);
-            let (local_bindings, calls) = extract_cfg_facts(cfg, None, &[]);
+            let (local_bindings, calls) = extract_cfg_facts(cfg, ast, &cfgs.symbols, None, &[]);
             summary.funcs.push(PyFuncSummary {
                 callable: cfg.callable,
                 name: cfg.name.clone(),
@@ -416,7 +426,38 @@ pub fn extract_file_index_summary(
     }
 
     summary.funcs.sort_unstable_by_key(|f| f.callable);
+    link_local_imports(&mut summary.funcs, &cfgs.symbols);
     summary
+}
+
+/// Lets inner functions see what the functions around them import.
+fn link_local_imports(funcs: &mut [PyFuncSummary], symbols: &FileSymbols) {
+    let mut imports: BTreeMap<CallableId, Vec<PyImport>> = BTreeMap::new();
+    for func in funcs.iter_mut().filter(|f| !f.is_module) {
+        if func.local_imports.is_empty() {
+            continue;
+        }
+        // An import counts in its function even if the name is then given another value.
+        let names = build_local_import_map(&func.local_imports);
+        for call in &mut func.calls {
+            let first = call
+                .callee_name
+                .as_deref()
+                .and_then(|n| n.split('.').next());
+            call.is_own_variable &= !first.is_some_and(|name| names.contains_key(name));
+        }
+        imports.insert(func.callable, func.local_imports.clone());
+    }
+    if imports.is_empty() {
+        return;
+    }
+    let around = enclosing_functions(symbols);
+    for func in funcs {
+        let around = around.get(&func.callable).into_iter().flatten();
+        let outer = around.filter_map(|outer| imports.get(outer)).flatten();
+        let own = std::mem::take(&mut func.local_imports);
+        func.local_imports = outer.cloned().chain(own).collect();
+    }
 }
 
 fn captured_symbols(cfg: &octo_core::FunctionCfg) -> Vec<SymbolId> {
@@ -448,9 +489,13 @@ impl<'a> SummaryExtractor<'a> {
             let node = self.ast.node(id);
             match node.kind {
                 AstNodeKind::Import => {
-                    let text = self.ast.node_text(id);
-                    let parsed = parse_import_statement(text);
-                    if is_module_level {
+                    let parsed = import_statement(self.ast, id);
+                    let is_star = parsed.iter().any(PyImport::is_star);
+                    let may_not_run = node.parent != Some(self.ast.root);
+                    if is_module_level && is_star && may_not_run {
+                        // The last `*` that surely runs counts, or else the first of the others.
+                        self.summary.imports.splice(..0, parsed);
+                    } else if is_module_level {
                         self.summary.imports.extend(parsed);
                     } else if let Some(fidx) = enclosing_func_idx {
                         self.summary.funcs[fidx].local_imports.extend(parsed);
@@ -530,8 +575,8 @@ impl<'a> SummaryExtractor<'a> {
         }
         let name = self.ast.node_text(target);
         if name == "__all__" {
-            if let Some(exports) = extract_static_string_list(self.ast, rhs) {
-                self.summary.all_exports = Some(exports);
+            if let Some(exports) = string_list(self.ast, rhs) {
+                self.summary.all_exports = Some(exports.into_iter().map(String::from).collect());
             } else {
                 // Non-static `__all__` is outside the Python precision tier.
                 self.summary.incomplete.push(IncompleteSiteKey::new(
@@ -660,6 +705,8 @@ impl<'a> SummaryExtractor<'a> {
         let (local_bindings, calls) = match cfg {
             Some(c) => extract_cfg_facts(
                 c,
+                self.ast,
+                self.symbols_ref,
                 is_method.then_some(c.params.first().copied()).flatten(),
                 &param_type_hints,
             ),
@@ -763,48 +810,6 @@ fn extract_param_type_hints(ast: &NormalizedAst, params_node: AstNodeId) -> Vec<
     out
 }
 
-fn extract_static_string_list(ast: &NormalizedAst, node_id: AstNodeId) -> Option<Vec<String>> {
-    let node = ast.node(node_id);
-    if node.kind != AstNodeKind::Container
-        || !matches!(
-            node.detail,
-            AstNodeDetail::Container(
-                octo_core::ContainerKind::List | octo_core::ContainerKind::Tuple
-            )
-        )
-    {
-        return None;
-    }
-    let mut items = Vec::new();
-    for &child in ast.child_ids(node_id) {
-        let cn = ast.node(child);
-        if cn.kind != AstNodeKind::Literal {
-            return None;
-        }
-        let raw = ast.node_text(child).trim();
-        let unquoted = unquote_python_string(raw)?;
-        items.push(unquoted);
-    }
-    Some(items)
-}
-
-fn unquote_python_string(s: &str) -> Option<String> {
-    let trimmed = s.trim();
-    if trimmed.len() >= 6
-        && ((trimmed.starts_with("\"\"\"") && trimmed.ends_with("\"\"\""))
-            || (trimmed.starts_with("'''") && trimmed.ends_with("'''")))
-    {
-        return Some(trimmed[3..trimmed.len() - 3].to_string());
-    }
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return Some(trimmed[1..trimmed.len() - 1].to_string());
-    }
-    None
-}
-
 fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
     match ast.node(id).kind {
         AstNodeKind::Identifier => Some(ast.node_text(id).to_string()),
@@ -824,6 +829,8 @@ fn dotted_expr_name(ast: &NormalizedAst, id: AstNodeId) -> Option<String> {
 
 fn extract_cfg_facts(
     cfg: &octo_core::FunctionCfg,
+    ast: &NormalizedAst,
+    symbols: &FileSymbols,
     self_param: Option<SymbolId>,
     param_hints: &[(usize, String)],
 ) -> (Vec<LocalBindingFact>, Vec<PyCallHint>) {
@@ -917,6 +924,7 @@ fn extract_cfg_facts(
                         receiver_is_self_attr: recv_self_attr,
                         receiver_dotted,
                         method_name,
+                        is_own_variable: is_own_variable(ast, symbols, callee),
                     });
                 }
                 IlInstrKind::Assign { dst, src } => {
@@ -977,6 +985,32 @@ fn extract_cfg_facts(
     (bindings, calls)
 }
 
+/// Whether the name that a call starts with is a local variable, and not one that may have its
+/// value from an import. Rules follow names by the same table.
+fn is_own_variable(ast: &NormalizedAst, symbols: &FileSymbols, callee: &CallTarget) -> bool {
+    let CallTarget::Direct { origin_ast, .. } = callee else {
+        return false;
+    };
+    let base = |&id: &AstNodeId| match ast.node(id).kind {
+        AstNodeKind::Attribute => ast.child_ids(id).first().copied(),
+        _ => None,
+    };
+    let Some(name) = std::iter::successors(*origin_ast, base).last() else {
+        return false;
+    };
+    let Some(symbol) = symbols.symbol_for_node(name).map(|id| symbols.symbol(id)) else {
+        return false;
+    };
+    // `def f(run=run)` makes a global name a local one.
+    let after = ast.text[symbol.def_span.end as usize..].trim_start();
+    let default = after.strip_prefix('=').unwrap_or("").trim_start();
+    let is_same = default
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        == Some(&symbol.name);
+    !symbol.is_global && !ast.names.has(name) && !is_same
+}
+
 fn inspect_receiver(
     recv: &Rval,
     temp_call_callee: &FxHashMap<octo_core::TempId, (String, bool)>,
@@ -1004,108 +1038,75 @@ fn inspect_receiver(
     }
 }
 
-/// Parses a Python `import` or `from ... import ...` statement slice into [`PyImport`] entries.
-fn parse_import_statement(raw: &str) -> Vec<PyImport> {
-    let cleaned = strip_python_comments_and_parens(raw);
-    let trimmed = cleaned.trim();
-    if let Some(rest) = trimmed.strip_prefix("from ") {
-        let Some((mod_part, names_part)) = rest.split_once(" import ") else {
-            return Vec::new();
-        };
-        let mod_trim = mod_part.trim();
-        let level = mod_trim.bytes().take_while(|&b| b == b'.').count();
-        let rem = mod_trim[level..].trim();
-        let module = if rem.is_empty() {
-            None
-        } else {
-            Some(rem.to_string())
-        };
-        if level == 0 && module.as_deref() == Some("__future__") {
-            return Vec::new();
+/// What a Python `import` or `from ... import ...` statement imports; nothing for the parts of
+/// one, which are also [`AstNodeKind::Import`] nodes, and for `from __future__`.
+pub(crate) fn import_statement(ast: &NormalizedAst, id: AstNodeId) -> Vec<PyImport> {
+    let node = ast.node(id);
+    let is_part = |parent: AstNodeId| ast.node(parent).kind == AstNodeKind::Import;
+    if node.kind != AstNodeKind::Import || node.parent.is_some_and(is_part) {
+        return Vec::new();
+    }
+    let text = ast.node_text(id);
+    let starts_with = |keyword| {
+        let rest = text.strip_prefix(keyword);
+        rest.is_some_and(|rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    };
+    let children = ast.child_ids(id);
+    if starts_with("import") {
+        let entries = children.iter().map(|&entry| import_entry(ast, entry));
+        return entries
+            .map(|(module, alias)| PyImport::Module { module, alias })
+            .collect();
+    }
+    let Some((&module, entries)) = children.split_first().filter(|_| starts_with("from")) else {
+        return Vec::new();
+    };
+    let module = dotted_path(ast, module);
+    let name = module.trim_start_matches('.');
+    if module == "__future__" {
+        return Vec::new();
+    }
+    let entries = entries.iter().map(|&entry| match ast.node_text(entry) {
+        "*" => ("*".to_string(), None),
+        _ => import_entry(ast, entry),
+    });
+    entries
+        .map(|(entry, alias)| PyImport::From {
+            level: module.len() - name.len(),
+            module: (!name.is_empty()).then(|| name.to_string()),
+            name: entry,
+            alias,
+        })
+        .collect()
+}
+
+/// `name as alias`, or a name alone.
+fn import_entry(ast: &NormalizedAst, id: AstNodeId) -> (String, Option<String>) {
+    match *ast.child_ids(id) {
+        [name, alias] if ast.node(name).kind == AstNodeKind::Import => {
+            (dotted_path(ast, name), Some(ast.node_text(alias).into()))
         }
-        let mut out = Vec::new();
-        for item in names_part.split(',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if item == "*" {
-                out.push(PyImport::From {
-                    level,
-                    module: module.clone(),
-                    name: "*".to_string(),
-                    alias: None,
-                });
-            } else if let Some((orig, alias)) = split_as_clause(item) {
-                out.push(PyImport::From {
-                    level,
-                    module: module.clone(),
-                    name: orig.to_string(),
-                    alias: Some(alias.to_string()),
-                });
-            } else {
-                out.push(PyImport::From {
-                    level,
-                    module: module.clone(),
-                    name: item.to_string(),
-                    alias: None,
-                });
-            }
-        }
-        out
-    } else if let Some(rest) = trimmed.strip_prefix("import ") {
-        let mut out = Vec::new();
-        for item in rest.split(',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if let Some((orig, alias)) = split_as_clause(item) {
-                out.push(PyImport::Module {
-                    module: orig.to_string(),
-                    alias: Some(alias.to_string()),
-                });
-            } else {
-                out.push(PyImport::Module {
-                    module: item.to_string(),
-                    alias: None,
-                });
-            }
-        }
-        out
-    } else {
-        Vec::new()
+        _ => (dotted_path(ast, id), None),
     }
 }
 
-fn strip_python_comments_and_parens(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for line in s.lines() {
-        let code = match line.find('#') {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
-        for ch in code.chars() {
-            if matches!(ch, '(' | ')' | '\\' | '\r' | '\n' | '\t') {
-                out.push(' ');
-            } else {
-                out.push(ch);
+/// `a.b.c`, or `..a.b` for a relative import.
+fn dotted_path(ast: &NormalizedAst, id: AstNodeId) -> String {
+    let mut path = String::new();
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        match (ast.node(id).kind, ast.child_ids(id)) {
+            (AstNodeKind::Identifier, _) => {
+                if !path.is_empty() && !path.ends_with('.') {
+                    path.push('.');
+                }
+                path.push_str(ast.node_text(id));
             }
+            (_, []) => path.extend(ast.node_text(id).chars().filter(|&c| c == '.')),
+            (_, parts) => pending.extend(parts.iter().rev()),
         }
-        out.push(' ');
     }
-    out
-}
-
-fn split_as_clause(item: &str) -> Option<(&str, &str)> {
-    let (lhs, rhs) = item.split_once(" as ")?;
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
-    if lhs.is_empty() || rhs.is_empty() {
-        None
-    } else {
-        Some((lhs, rhs))
-    }
+    path
 }
 
 // =============================================================================
@@ -1160,9 +1161,7 @@ struct PyFileExportTable {
 #[derive(Clone, Debug)]
 pub struct PythonIndexState {
     roots: Vec<String>,
-    files_by_path: BTreeMap<String, FileId>,
-    module_to_file: BTreeMap<String, FileId>,
-    file_to_module: FxHashMap<FileId, (String, bool)>,
+    modules: PythonModules,
     file_exports: FxHashMap<FileId, PyFileExportTable>,
     file_top_classes: FxHashMap<FileId, BTreeMap<String, ClassId>>,
     file_top_funcs: FxHashMap<FileId, BTreeMap<String, FuncId>>,
@@ -1180,23 +1179,15 @@ pub struct PythonIndexState {
 
 impl PythonIndexState {
     fn resolve_file_calls_into(
-        &mut self,
+        &self,
         s: &FileIndexSummary,
         model: &mut ProgramModel,
-        probe: &mut dyn PathExistenceProbe,
         incomplete: &mut FxHashSet<IncompleteSiteKey>,
         missing_modules: &mut FxHashSet<String>,
     ) {
         let mut resolver = PyResolver {
-            roots: &self.roots,
-            files_by_path: &self.files_by_path,
-            lookup: ModuleLookup::Live {
-                module_to_file: &mut self.module_to_file,
-                missing_modules,
-                probe,
-                probed_missing_paths: &mut model.probed_missing_paths,
-            },
-            file_to_module: &self.file_to_module,
+            modules: &self.modules,
+            missing: missing_modules,
             file_exports: &self.file_exports,
             file_top_classes: &self.file_top_classes,
             file_top_funcs: &self.file_top_funcs,
@@ -1229,21 +1220,14 @@ impl PythonIndexState {
         s: &FileIndexSummary,
         local_to_func: &BTreeMap<(FileId, CallableId), FuncId>,
     ) -> ParallelCallResolutionOut {
-        let mut local_cache: FxHashMap<String, Option<FileId>> = FxHashMap::default();
-        let mut candidate_probes: FxHashSet<String> = FxHashSet::default();
+        let mut missing_modules: FxHashSet<String> = FxHashSet::default();
         let mut incomplete: FxHashSet<IncompleteSiteKey> = FxHashSet::default();
         let mut sites: Vec<(CallSiteKey, CallSiteMeta)> = Vec::new();
 
         {
             let mut resolver = PyResolver {
-                roots: &self.roots,
-                files_by_path: &self.files_by_path,
-                lookup: ModuleLookup::ReadOnly {
-                    module_to_file: &self.module_to_file,
-                    local_cache: &mut local_cache,
-                    candidate_probes: &mut candidate_probes,
-                },
-                file_to_module: &self.file_to_module,
+                modules: &self.modules,
+                missing: &mut missing_modules,
                 file_exports: &self.file_exports,
                 file_top_classes: &self.file_top_classes,
                 file_top_funcs: &self.file_top_funcs,
@@ -1266,15 +1250,10 @@ impl PythonIndexState {
             );
         }
 
-        let discovered_modules: Vec<(String, FileId)> = local_cache
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|fid| (k, fid)))
-            .collect();
         ParallelCallResolutionOut {
             sites,
             incomplete,
-            discovered_modules,
-            candidate_probes,
+            missing_modules,
         }
     }
 }
@@ -1458,10 +1437,11 @@ impl PythonIndexState {
         self.resolve_file_calls_into(
             new_summary,
             model,
-            probe,
             &mut file_incomplete,
             &mut missing_modules,
         );
+        let probed = &mut model.probed_missing_paths;
+        probe_missing_modules(&missing_modules, &self.roots, probe, probed);
 
         model.incomplete.retain(|inc| inc.file != file_id);
         model.incomplete.extend(file_incomplete);
@@ -1538,67 +1518,31 @@ fn build_program_model_with_state_inner(
     }
 
     // 1. Determine Python import roots (explicit `--python-root` or heuristic discovery).
-    let roots = resolve_python_roots(
-        summaries,
+    let python_roots = resolve_python_roots(
+        summaries.iter().map(|s| s.rel_path.as_str()),
         config,
         &files_by_path,
         probe,
         &mut model.probed_missing_paths,
     );
-    model.resolved_roots = roots.clone();
+    let roots: Vec<String> = python_roots
+        .iter()
+        .filter(|root| root.kind != RootKind::Own)
+        .map(|root| root.dir.clone())
+        .collect();
+    model.resolved_roots.clone_from(&roots);
 
     // 2. Map files <-> dotted module names under the resolved roots.
-    // Packages (`pkg/__init__.py`) always shadow sibling modules (`pkg.py`) in Python.
-    let mut module_to_file: BTreeMap<String, FileId> = BTreeMap::new();
-    let mut module_is_pkg: BTreeMap<String, bool> = BTreeMap::new();
-    let mut file_to_module: FxHashMap<FileId, (String, bool)> = FxHashMap::default();
-    let insert_mod = |m2f: &mut BTreeMap<String, FileId>,
-                      mpkg: &mut BTreeMap<String, bool>,
-                      mod_name: &str,
-                      is_pkg: bool,
-                      fid: FileId| {
-        let should_insert = match mpkg.get(mod_name) {
-            None => true,
-            Some(&prev_is_pkg) => is_pkg && !prev_is_pkg,
-        };
-        if should_insert {
-            m2f.insert(mod_name.to_string(), fid);
-            mpkg.insert(mod_name.to_string(), is_pkg);
-        }
-    };
     // In path order, the order a cold scan numbers files in: a resident engine numbers a new
     // file last, and which of two files a module name means must not depend on that.
     let mut ordered_summaries: Vec<&FileIndexSummary> = summaries.to_vec();
     ordered_summaries.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-    for s in &ordered_summaries {
-        let mut assigned = false;
-        for root in &roots {
-            if let Some((mod_name, is_pkg)) = path_to_module_name(&s.rel_path, root) {
-                insert_mod(
-                    &mut module_to_file,
-                    &mut module_is_pkg,
-                    &mod_name,
-                    is_pkg,
-                    s.file_id,
-                );
-                if !assigned {
-                    file_to_module.insert(s.file_id, (mod_name, is_pkg));
-                    assigned = true;
-                }
-            }
-        }
-        if !assigned && let Some((mod_name, is_pkg)) = path_to_module_name(&s.rel_path, "") {
-            insert_mod(
-                &mut module_to_file,
-                &mut module_is_pkg,
-                &mod_name,
-                is_pkg,
-                s.file_id,
-            );
-            file_to_module.insert(s.file_id, (mod_name, is_pkg));
-        }
-    }
+    let modules = PythonModules::new(
+        ordered_summaries
+            .iter()
+            .map(|s| (s.rel_path.as_str(), s.file_id)),
+        python_roots,
+    );
 
     // 3. Assign global FuncIds and ClassIds deterministically (sorted by path, CallableId).
 
@@ -1612,10 +1556,9 @@ fn build_program_model_with_state_inner(
     let mut file_func_class: FxHashMap<FuncId, ClassId> = FxHashMap::default();
 
     for s in &ordered_summaries {
-        let mod_name = file_to_module
-            .get(&s.file_id)
-            .map(|(m, _)| m.as_str())
-            .unwrap_or("");
+        let mod_name = modules
+            .place(s.file_id)
+            .map_or("", |place| place.name.as_str());
 
         let mut cids_for_file = Vec::with_capacity(s.classes.len());
         for (local_ci, cls) in s.classes.iter().enumerate() {
@@ -1767,15 +1710,8 @@ fn build_program_model_with_state_inner(
 
     let mut missing_modules: FxHashSet<String> = FxHashSet::default();
     let mut resolver = PyResolver {
-        roots: &roots,
-        files_by_path: &files_by_path,
-        lookup: ModuleLookup::Live {
-            module_to_file: &mut module_to_file,
-            missing_modules: &mut missing_modules,
-            probe,
-            probed_missing_paths: &mut model.probed_missing_paths,
-        },
-        file_to_module: &file_to_module,
+        modules: &modules,
+        missing: &mut missing_modules,
         file_exports: &file_exports,
         file_top_classes: &file_top_classes,
         file_top_funcs: &file_top_funcs,
@@ -1822,11 +1758,9 @@ fn build_program_model_with_state_inner(
 
     // 6. Taint-independent local receiver class binding pre-pass & CallGraph finalization.
     let max_poly = config.max_polymorphic_targets.max(1) as usize;
-    let mut state = PythonIndexState {
+    let state = PythonIndexState {
         roots,
-        files_by_path,
-        module_to_file,
-        file_to_module,
+        modules,
         file_exports,
         file_top_classes,
         file_top_funcs,
@@ -1855,36 +1789,21 @@ fn build_program_model_with_state_inner(
             Some(active_pool) => active_pool.install(run_par),
             None => run_par(),
         };
-        let mut all_candidate_probes: BTreeSet<String> = BTreeSet::new();
-        for mut out in per_file {
-            out.discovered_modules
-                .sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            for (mod_name, fid) in out.discovered_modules {
-                state.module_to_file.entry(mod_name).or_insert(fid);
-            }
+        for out in per_file {
             for (site_key, meta) in out.sites {
                 model.call_graph.insert_site(site_key, meta);
             }
             incomplete_set.extend(out.incomplete);
-            all_candidate_probes.extend(out.candidate_probes);
-        }
-        for candidate in all_candidate_probes {
-            if !probe.exists(&candidate) {
-                model.probed_missing_paths.insert(candidate);
-            }
+            missing_modules.extend(out.missing_modules);
         }
     } else {
         for s in &ordered_summaries {
-            state.resolve_file_calls_into(
-                s,
-                &mut model,
-                probe,
-                &mut incomplete_set,
-                &mut missing_modules,
-            );
+            state.resolve_file_calls_into(s, &mut model, &mut incomplete_set, &mut missing_modules);
         }
     }
 
+    let probed = &mut model.probed_missing_paths;
+    probe_missing_modules(&missing_modules, &state.roots, probe, probed);
     model.incomplete = incomplete_set.into_iter().collect();
     model.incomplete.sort_unstable();
     (model, state)
@@ -2102,6 +2021,12 @@ fn resolve_call_site(
         {
             return checked_method_resolution(ctx, call.origin.range, nfid, false, resolver);
         }
+        if call.is_own_variable {
+            return (
+                CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
+                false,
+            );
+        }
         if let Some(entity) =
             resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
         {
@@ -2159,7 +2084,9 @@ fn resolve_call_site(
     }
 
     // 3. Direct constructor-chained call `MyClass().method(...)` or module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
-    if let Some(entity) = resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
+    if !call.is_own_variable
+        && let Some(entity) =
+            resolver.resolve_dotted_in_file(file, callee_name, Some(local_imports), 0)
     {
         return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
     }
@@ -2182,8 +2109,9 @@ fn resolve_call_site(
     if let (Some(recv_dotted), Some(mname)) = (
         callee_name.rsplit_once('.').map(|(p, _)| p),
         callee_name.rsplit_once('.').map(|(_, m)| m),
-    ) && let Some(ResolvedEntity::Class(cid)) =
-        resolver.resolve_dotted_in_file(file, recv_dotted, Some(local_imports), 0)
+    ) && !call.is_own_variable
+        && let Some(ResolvedEntity::Class(cid)) =
+            resolver.resolve_dotted_in_file(file, recv_dotted, Some(local_imports), 0)
     {
         if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
             return checked_method_resolution(ctx, call.origin.range, mfid, false, resolver);
@@ -2442,29 +2370,13 @@ fn compute_c3_mro(
 struct ParallelCallResolutionOut {
     sites: Vec<(CallSiteKey, CallSiteMeta)>,
     incomplete: FxHashSet<IncompleteSiteKey>,
-    discovered_modules: Vec<(String, FileId)>,
-    candidate_probes: FxHashSet<String>,
-}
-
-enum ModuleLookup<'a> {
-    Live {
-        module_to_file: &'a mut BTreeMap<String, FileId>,
-        missing_modules: &'a mut FxHashSet<String>,
-        probe: &'a mut dyn PathExistenceProbe,
-        probed_missing_paths: &'a mut BTreeSet<String>,
-    },
-    ReadOnly {
-        module_to_file: &'a BTreeMap<String, FileId>,
-        local_cache: &'a mut FxHashMap<String, Option<FileId>>,
-        candidate_probes: &'a mut FxHashSet<String>,
-    },
+    missing_modules: FxHashSet<String>,
 }
 
 struct PyResolver<'a> {
-    roots: &'a [String],
-    files_by_path: &'a BTreeMap<String, FileId>,
-    lookup: ModuleLookup<'a>,
-    file_to_module: &'a FxHashMap<FileId, (String, bool)>,
+    modules: &'a PythonModules,
+    /// Modules that were looked for and are not in the project.
+    missing: &'a mut FxHashSet<String>,
     file_exports: &'a FxHashMap<FileId, PyFileExportTable>,
     file_top_classes: &'a FxHashMap<FileId, BTreeMap<String, ClassId>>,
     file_top_funcs: &'a FxHashMap<FileId, BTreeMap<String, FuncId>>,
@@ -2476,118 +2388,38 @@ struct PyResolver<'a> {
 const MAX_RESOLVE_DEPTH: u32 = 16;
 
 impl<'a> PyResolver<'a> {
-    fn resolve_module_name(
+    /// The module an import in `file` names.
+    fn imported_module(
         &mut self,
-        from_file: FileId,
+        file: FileId,
         level: usize,
         module: Option<&str>,
-    ) -> Option<String> {
-        if level == 0 {
-            return module.map(str::to_string);
-        }
-        let (cur_mod, is_pkg) = self.file_to_module.get(&from_file)?;
-        let mut pkg_parts: Vec<&str> = if cur_mod.is_empty() {
-            Vec::new()
-        } else {
-            cur_mod.split('.').collect()
+    ) -> Option<PythonModule> {
+        let module = module.unwrap_or("");
+        let (name, found) = match level {
+            0 => (module.to_string(), self.modules.find_likely(file, module)),
+            _ => self.modules.relative(file, level, module)?,
         };
-        // Non-package modules drop their module leaf first (level 1 = current package).
-        let pops = if *is_pkg {
-            level.saturating_sub(1)
-        } else {
-            level
-        };
-        for _ in 0..pops {
-            pkg_parts.pop();
+        if found.is_none() {
+            self.missing.insert(name);
         }
-        if let Some(m) = module
-            && !m.is_empty()
-        {
-            for seg in m.split('.') {
-                pkg_parts.push(seg);
-            }
-        }
-        if pkg_parts.is_empty() {
-            None
-        } else {
-            Some(pkg_parts.join("."))
-        }
+        found
     }
 
-    fn locate_module_file(&mut self, mod_name: &str) -> Option<FileId> {
-        if mod_name.is_empty() {
-            return None;
+    /// `module.name`, or a module of that name in the package.
+    fn resolve_in_module(
+        &mut self,
+        module: PythonModule,
+        name: &str,
+        depth: u32,
+    ) -> Option<ResolvedEntity> {
+        if let Some(file) = module.file
+            && let Some(found) = self.resolve_attr_in_file(file, name, depth)
+        {
+            return Some(found);
         }
-        match &mut self.lookup {
-            ModuleLookup::Live {
-                module_to_file,
-                missing_modules,
-                probe,
-                probed_missing_paths,
-            } => {
-                if let Some(&fid) = module_to_file.get(mod_name) {
-                    return Some(fid);
-                }
-                if missing_modules.contains(mod_name) {
-                    return None;
-                }
-                let rel = mod_name.replace('.', "/");
-                for root in self.roots {
-                    let prefix = if root.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{root}/")
-                    };
-                    // In Python, packages (`pkg/__init__.py`) shadow sibling modules (`pkg.py`).
-                    for candidate in [
-                        format!("{prefix}{rel}/__init__.py"),
-                        format!("{prefix}{rel}.py"),
-                    ] {
-                        if let Some(&fid) = self.files_by_path.get(&candidate) {
-                            module_to_file.insert(mod_name.to_string(), fid);
-                            return Some(fid);
-                        }
-                        if !probe.exists(&candidate) {
-                            probed_missing_paths.insert(candidate);
-                        }
-                    }
-                }
-                missing_modules.insert(mod_name.to_string());
-                None
-            }
-            ModuleLookup::ReadOnly {
-                module_to_file,
-                local_cache,
-                candidate_probes,
-            } => {
-                if let Some(&fid) = module_to_file.get(mod_name) {
-                    return Some(fid);
-                }
-                if let Some(&cached) = local_cache.get(mod_name) {
-                    return cached;
-                }
-                let rel = mod_name.replace('.', "/");
-                for root in self.roots {
-                    let prefix = if root.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{root}/")
-                    };
-                    for candidate in [
-                        format!("{prefix}{rel}/__init__.py"),
-                        format!("{prefix}{rel}.py"),
-                    ] {
-                        if let Some(&fid) = self.files_by_path.get(&candidate) {
-                            local_cache.insert(mod_name.to_string(), Some(fid));
-                            return Some(fid);
-                        }
-                        candidate_probes.insert(candidate);
-                    }
-                }
-                local_cache.insert(mod_name.to_string(), None);
-                None
-            }
-        }
+        let child = self.modules.child(&module, name)?;
+        child.file.map(ResolvedEntity::Module)
     }
 
     fn resolve_dotted_in_file(
@@ -2617,45 +2449,7 @@ impl<'a> PyResolver<'a> {
                         .and_then(|m| m.get(&prefix).cloned())
                 });
             if let Some(b) = binding {
-                let head = match b {
-                    ModuleBinding::ModuleRef(target_mod) => {
-                        if target_mod == "importlib" || target_mod.starts_with("importlib.") {
-                            return Some(ResolvedEntity::DynamicReflection);
-                        }
-                        self.locate_module_file(&target_mod)
-                            .map(ResolvedEntity::Module)
-                    }
-                    ModuleBinding::FromRef {
-                        level,
-                        module,
-                        attr,
-                    } => {
-                        if level == 0
-                            && (module.as_deref() == Some("importlib")
-                                || module
-                                    .as_deref()
-                                    .is_some_and(|m| m.starts_with("importlib.")))
-                        {
-                            return Some(ResolvedEntity::DynamicReflection);
-                        }
-                        let target_mod =
-                            self.resolve_module_name(file, level, module.as_deref())?;
-                        let target_file = self.locate_module_file(&target_mod)?;
-                        if let Some(ent) = self.resolve_attr_in_file(target_file, &attr, depth + 1)
-                        {
-                            Some(ent)
-                        } else {
-                            // `from pkg import submod` fallback when attr is not in `__init__.py`.
-                            let sub_mod = if target_mod.is_empty() {
-                                attr
-                            } else {
-                                format!("{target_mod}.{attr}")
-                            };
-                            self.locate_module_file(&sub_mod)
-                                .map(ResolvedEntity::Module)
-                        }
-                    }
-                }?;
+                let head = self.resolve_binding(file, b, depth + 1)?;
                 return self.follow_tail(head, tail, depth + 1);
             }
         }
@@ -2670,6 +2464,38 @@ impl<'a> PyResolver<'a> {
             return None;
         }
         self.follow_tail(head, &parts[1..], depth + 1)
+    }
+
+    /// What a name that `file` imports is.
+    fn resolve_binding(
+        &mut self,
+        file: FileId,
+        binding: ModuleBinding,
+        depth: u32,
+    ) -> Option<ResolvedEntity> {
+        let is_importlib = |name: &str| name == "importlib" || name.starts_with("importlib.");
+        match binding {
+            ModuleBinding::ModuleRef(module) if is_importlib(&module) => {
+                Some(ResolvedEntity::DynamicReflection)
+            }
+            ModuleBinding::ModuleRef(module) => {
+                let module = self.imported_module(file, 0, Some(&module))?;
+                module.file.map(ResolvedEntity::Module)
+            }
+            ModuleBinding::FromRef {
+                level: 0, module, ..
+            } if module.as_deref().is_some_and(is_importlib) => {
+                Some(ResolvedEntity::DynamicReflection)
+            }
+            ModuleBinding::FromRef {
+                level,
+                module,
+                attr,
+            } => {
+                let module = self.imported_module(file, level, module.as_deref())?;
+                self.resolve_in_module(module, &attr, depth)
+            }
+        }
     }
 
     fn follow_tail(
@@ -2688,17 +2514,7 @@ impl<'a> PyResolver<'a> {
                         cur = next;
                     } else {
                         // Try submodule `mod.seg` if `mod` is a package.
-                        let parent_mod = self
-                            .file_to_module
-                            .get(&mod_file)
-                            .map(|(m, _)| m.clone())
-                            .unwrap_or_default();
-                        let sub_mod = if parent_mod.is_empty() {
-                            seg.to_string()
-                        } else {
-                            format!("{parent_mod}.{seg}")
-                        };
-                        let sub_file = self.locate_module_file(&sub_mod)?;
+                        let sub_file = self.modules.child_of(mod_file, seg)?.file?;
                         cur = ResolvedEntity::Module(sub_file);
                     }
                 }
@@ -2749,52 +2565,15 @@ impl<'a> PyResolver<'a> {
             .get(&file)
             .and_then(|m| m.get(name).cloned())
         {
-            match binding {
-                ModuleBinding::ModuleRef(target_mod) => {
-                    if target_mod == "importlib" || target_mod.starts_with("importlib.") {
-                        return Some(ResolvedEntity::DynamicReflection);
-                    }
-                    return self
-                        .locate_module_file(&target_mod)
-                        .map(ResolvedEntity::Module);
-                }
-                ModuleBinding::FromRef {
-                    level,
-                    module,
-                    attr,
-                } => {
-                    if level == 0
-                        && (module.as_deref() == Some("importlib")
-                            || module
-                                .as_deref()
-                                .is_some_and(|m| m.starts_with("importlib.")))
-                    {
-                        return Some(ResolvedEntity::DynamicReflection);
-                    }
-                    let target_mod = self.resolve_module_name(file, level, module.as_deref())?;
-                    let target_file = self.locate_module_file(&target_mod)?;
-                    if let Some(ent) = self.resolve_attr_in_file(target_file, &attr, depth + 1) {
-                        return Some(ent);
-                    }
-                    let sub_mod = if target_mod.is_empty() {
-                        attr
-                    } else {
-                        format!("{target_mod}.{attr}")
-                    };
-                    return self
-                        .locate_module_file(&sub_mod)
-                        .map(ResolvedEntity::Module);
-                }
-            }
+            return self.resolve_binding(file, binding, depth + 1);
         }
 
         // Wildcard imports `from m import *` honoring static `__all__`!
         let wildcards = self.file_wildcards.get(&file).cloned().unwrap_or_default();
-        for (level, module) in wildcards {
-            let Some(target_mod) = self.resolve_module_name(file, level, module.as_deref()) else {
-                continue;
-            };
-            let Some(target_file) = self.locate_module_file(&target_mod) else {
+        // The last one that has the name replaces the others.
+        for (level, module) in wildcards.into_iter().rev() {
+            let target = self.imported_module(file, level, module.as_deref());
+            let Some(target_file) = target.and_then(|module| module.file) else {
                 continue;
             };
             let Some(target_exports) = self.file_exports.get(&target_file) else {
@@ -2823,23 +2602,52 @@ impl<'a> PyResolver<'a> {
     }
 }
 
+/// Notes where modules that the project lacks would have been, so that watching sees them come.
+fn probe_missing_modules(
+    modules: &FxHashSet<String>,
+    roots: &[String],
+    probe: &mut dyn PathExistenceProbe,
+    probed_missing_paths: &mut BTreeSet<String>,
+) {
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for module in modules.iter().filter(|module| !module.is_empty()) {
+        let rel = module.replace('.', "/");
+        for root in roots {
+            let prefix = if root.is_empty() {
+                String::new()
+            } else {
+                format!("{root}/")
+            };
+            candidates.insert(format!("{prefix}{rel}/__init__.py"));
+            candidates.insert(format!("{prefix}{rel}.py"));
+        }
+    }
+    for candidate in candidates {
+        if !probe.exists(&candidate) {
+            probed_missing_paths.insert(candidate);
+        }
+    }
+}
+
 /// Discovers Python import roots using explicit flags or reported heuristics
 /// (`pyproject.toml`, `setup.py`, `src/`, scan root).
-fn resolve_python_roots(
-    summaries: &[&FileIndexSummary],
+pub(crate) fn resolve_python_roots<'a>(
+    rel_paths: impl Iterator<Item = &'a str>,
     config: &PythonIndexConfig,
     files_by_path: &BTreeMap<String, FileId>,
     probe: &mut dyn PathExistenceProbe,
     probed_missing_paths: &mut BTreeSet<String>,
-) -> Vec<String> {
+) -> Vec<PythonRoot> {
     if !config.explicit_roots.is_empty() {
-        let mut out = Vec::new();
+        let mut out: Vec<PythonRoot> = Vec::new();
         for r in &config.explicit_roots {
-            let norm = normalize_rel_path(r);
-            if !out.contains(&norm) {
-                out.push(norm);
+            let dir = normalize_rel_path(r);
+            if out.iter().all(|root| root.dir != dir) {
+                let kind = RootKind::Explicit;
+                out.push(PythonRoot { dir, kind });
             }
         }
+        add_own_folders(&mut out, files_by_path);
         return out;
     }
 
@@ -2853,8 +2661,8 @@ fn resolve_python_roots(
     // Check candidate parent directories containing `pyproject.toml` or `setup.py`.
     let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
     candidate_dirs.insert(String::new());
-    for s in summaries {
-        if let Some((dir, _)) = s.rel_path.rsplit_once('/') {
+    for rel_path in rel_paths {
+        if let Some((dir, _)) = rel_path.rsplit_once('/') {
             let mut cur = dir.to_string();
             loop {
                 candidate_dirs.insert(cur.clone());
@@ -2924,15 +2732,33 @@ fn resolve_python_roots(
     if !roots.iter().any(String::is_empty) {
         roots.push(String::new());
     }
-    for anc in non_pkg_ancestors {
-        if !roots.contains(&anc) {
-            roots.push(anc);
-        }
-    }
+    non_pkg_ancestors.retain(|dir| !roots.contains(dir));
+    let root = |kind| move |dir| PythonRoot { dir, kind };
+    let projects = roots.into_iter().map(root(RootKind::Project));
+    let folders = non_pkg_ancestors.into_iter().map(root(RootKind::Folder));
+    let mut roots = projects.chain(folders).collect();
+    add_own_folders(&mut roots, files_by_path);
     roots
 }
 
-fn path_to_module_name(rel_path: &str, root: &str) -> Option<(String, bool)> {
+/// Adds the folders with programs that are no root yet.
+fn add_own_folders(roots: &mut Vec<PythonRoot>, files_by_path: &BTreeMap<String, FileId>) {
+    let known: FxHashSet<String> = roots.iter().map(|root| root.dir.clone()).collect();
+    let folders: BTreeSet<&str> = files_by_path
+        .keys()
+        .map(|path| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+        .filter(|dir| !files_by_path.contains_key(&format!("{dir}/__init__.py")))
+        .chain([""])
+        .filter(|dir| !known.contains(*dir))
+        .collect();
+    let kind = RootKind::Own;
+    roots.extend(folders.into_iter().map(|dir| PythonRoot {
+        dir: dir.to_string(),
+        kind,
+    }));
+}
+
+pub(crate) fn path_to_module_name(rel_path: &str, root: &str) -> Option<(String, bool)> {
     let norm = normalize_rel_path(rel_path);
     let root_norm = normalize_rel_path(root);
     let under_root = if root_norm.is_empty() {
@@ -2956,6 +2782,12 @@ fn path_to_module_name(rel_path: &str, root: &str) -> Option<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octo_core::LanguageId;
+
+    fn parse_import_statement(text: &str) -> Vec<PyImport> {
+        let ast = crate::parse_and_lower_file(FileId(0), LanguageId::Python, text.into()).ast;
+        import_statement(&ast, ast.child_ids(ast.root)[0])
+    }
 
     #[test]
     fn parse_import_variants() {

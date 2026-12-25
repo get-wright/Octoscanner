@@ -261,7 +261,7 @@ class Repo:
 import db
 class C:
     def q(self, x):
-        sink(x) #~ report, gap #24
+        sink(x) #~ report
 def main():
     db = C()
     db.q(src())

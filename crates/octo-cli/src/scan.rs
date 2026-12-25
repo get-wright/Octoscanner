@@ -1,3 +1,4 @@
+use crate::follow::{follow_project, match_again, rules_to_run_again};
 use crate::headers::{
     CFile, CFileFacts, c_family_languages, c_file_facts, is_c_family, is_shared_header,
 };
@@ -15,15 +16,17 @@ use octo_core::{
 use octo_lang::{
     CFileIndexSummary, CIndexConfig, CppFileIndexSummary, CppIndexConfig, FileIndexSummary,
     FsPathProbe, GoFileIndexSummary, GoIndexConfig, GoTargetConfig, GoWorkspaceMetadata,
-    IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex, PythonIndexConfig,
-    eval_go_file_build_constraint, extract_c_file_index_summary, extract_cpp_known_types,
-    extract_file_index_summary, extract_go_file_summary, load_c_build_metadata,
-    lower_cpp_file_and_extract_summary, lower_file_to_cfgs, normalize_rel_path,
-    parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod, parse_go_work,
-    preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, read_build_file,
+    ImportFacts, IndexedFileSummary, LanguageRegistry, ParseLimits, ProgramIndex,
+    PythonIndexConfig, eval_go_file_build_constraint, extract_c_file_index_summary,
+    extract_cpp_known_types, extract_file_index_summary, extract_go_file_summary,
+    load_c_build_metadata, lower_cpp_file_and_extract_summary, lower_file_to_cfgs,
+    normalize_rel_path, parse_and_lower_file_with_limits, parse_define_flag, parse_go_mod,
+    parse_go_work, preprocess_and_lower_c_file, preprocess_and_lower_cpp_file, read_build_file,
     resolve_include_dir,
 };
-use octo_match::{CompiledRuleMeta, CompiledRuleSet, MatchLimits, match_file_with_mode};
+use octo_match::{
+    CompiledRuleMeta, CompiledRuleSet, MatchLimits, StructuralMatch, match_file_with_mode,
+};
 use octo_taint::{
     BoundTaintSpecs, InterprocFinding, InterprocOutput, LibraryModelCatalog, LostTaintPass,
     TaintLimits, bind_taint_specs, bind_taint_specs_resolved, callee_first_file_batches,
@@ -359,6 +362,7 @@ struct GoTaintFileData {
 
 struct WorkerResult {
     findings: Vec<RawFinding>,
+    imports: Vec<(FileId, ImportFacts)>,
     incomplete: IncompleteCollector,
     header_incomplete: Vec<HeaderIncomplete>,
     header_abs_paths: Vec<(String, PathBuf)>,
@@ -374,6 +378,7 @@ impl WorkerResult {
     fn new() -> Self {
         Self {
             findings: Vec::new(),
+            imports: Vec::new(),
             incomplete: IncompleteCollector::new(),
             header_incomplete: Vec::new(),
             header_abs_paths: Vec::new(),
@@ -388,6 +393,7 @@ impl WorkerResult {
 
     fn merge(mut self, other: Self) -> Self {
         self.findings.extend(other.findings);
+        self.imports.extend(other.imports);
         self.incomplete.merge(other.incomplete);
         self.header_incomplete.extend(other.header_incomplete);
         self.header_abs_paths.extend(other.header_abs_paths);
@@ -398,6 +404,23 @@ impl WorkerResult {
         self.cpp_taint_files.extend(other.cpp_taint_files);
         self.cancelled |= other.cancelled;
         self
+    }
+}
+
+fn structural_finding(
+    meta: &CompiledRuleMeta,
+    found: &StructuralMatch,
+    rel_path: &str,
+) -> RawFinding {
+    RawFinding {
+        rule_id: found.rule_id,
+        rule_name: meta.rule_id.clone(),
+        severity: meta.severity,
+        message: meta.message.clone(),
+        file: found.file,
+        rel_path: rel_path.to_string(),
+        span: found.span,
+        trace: Vec::new(),
     }
 }
 
@@ -1201,7 +1224,7 @@ pub fn run_scan_with_cfg_threshold(
     let py_two_pass = has_taint_rules && py_target_count >= two_pass_threshold;
     let go_two_pass = has_taint_rules && go_target_count >= two_pass_threshold;
 
-    let worker_result = pool.install(|| {
+    let mut worker_result = pool.install(|| {
         discovery
             .targets
             .par_iter()
@@ -1487,6 +1510,8 @@ pub fn run_scan_with_cfg_threshold(
                     if lowered.timed_out {
                         return acc;
                     }
+                    let imports = lowered.imports.map(|facts| (target.file_id, facts));
+                    acc.imports.extend(imports);
 
                     let match_out = match_file_with_mode(
                         &compiled,
@@ -1578,16 +1603,8 @@ pub fn run_scan_with_cfg_threshold(
                     for m in search_findings {
                         if let Some(meta) = rule_meta_map.get(&m.rule_id) {
                             ensure_tu_text(&mut acc);
-                            acc.findings.push(RawFinding {
-                                rule_id: m.rule_id,
-                                rule_name: meta.rule_id.clone(),
-                                severity: meta.severity,
-                                message: meta.message.clone(),
-                                file: m.file,
-                                rel_path: target.rel_path.clone(),
-                                span: m.span,
-                                trace: Vec::new(),
-                            });
+                            acc.findings
+                                .push(structural_finding(meta, &m, &target.rel_path));
                         }
                     }
                 } else {
@@ -1616,6 +1633,115 @@ pub fn run_scan_with_cfg_threshold(
     if worker_result.cancelled || cancel.load(Ordering::Relaxed) {
         eprintln!("cancelled: scan interrupted by signal");
         return ExitCode::from(130);
+    }
+
+    let imports = std::mem::take(&mut worker_result.imports);
+    let followed = follow_project(
+        imports
+            .iter()
+            .map(|(file, facts)| (*file, file_paths[file].as_str(), facts)),
+        &explicit_python_roots,
+        &go_metadata,
+        &mut FsPathProbe::new(probe_root.clone()),
+        &compiled,
+        Some(&pool),
+    );
+    drop(imports);
+    for &file in &followed.exceeded {
+        worker_result.incomplete.record(IncompleteSiteKey::new(
+            file,
+            ByteSpan::new(0, 0),
+            IncompleteCode::ImportedNameBudgetExceeded,
+            None,
+        ));
+    }
+    if !followed.files.is_empty() {
+        let rules = rules_to_run_again(&compiled, followed.files.values());
+        let match_file_again = |target: &TargetFile| {
+            let file = target.file_id;
+            let names = followed.files.get(&file)?;
+            let text = read_bounded_utf8(&target.abs_path, config.max_file_bytes).ok()??;
+            let text = Arc::<str>::from(text);
+            let own_deadline = Instant::now().checked_add(file_timeout);
+            let bounded_by_scan =
+                scan_deadline.is_some_and(|scan| own_deadline.is_none_or(|own| scan <= own));
+            let limits = ParseLimits {
+                max_syntax_depth: config.max_syntax_depth,
+                max_syntax_nodes: config.max_syntax_nodes,
+                deadline: if bounded_by_scan {
+                    scan_deadline
+                } else {
+                    own_deadline
+                },
+                cancel: Some(cancel.as_ref()),
+            };
+            let (cfgs, output) = match_again(
+                file,
+                target.language,
+                Arc::clone(&text),
+                names,
+                &rules,
+                &limits,
+                &match_limits,
+            );
+            let two_pass = match target.language {
+                LanguageId::Python => py_two_pass,
+                _ => go_two_pass,
+            };
+            let cfgs = cfgs.filter(|_| two_pass);
+            let endpoints = cfgs.map_or_else(Vec::new, |cfgs| {
+                collect_rule_endpoints(&cfgs, &output.raw_taint_specs)
+            });
+            Some((file, text, output, endpoints, bounded_by_scan))
+        };
+        let again: Vec<_> = pool.install(|| {
+            let targets = discovery.targets.par_iter();
+            targets.filter_map(match_file_again).collect()
+        });
+        if cancel.load(Ordering::Relaxed) {
+            eprintln!("cancelled: scan interrupted by signal");
+            return ExitCode::from(130);
+        }
+        let replaced = |file: FileId, rule: RuleId| {
+            let names = followed.files.get(&file);
+            names.is_some_and(|names| names.rules.binary_search(&rule).is_ok())
+        };
+        worker_result
+            .findings
+            .retain(|found| !replaced(found.file, found.rule_id));
+        worker_result
+            .incomplete
+            .retain(|site| !site.rule.is_some_and(|rule| replaced(site.file, rule)));
+        let mut specs: FxHashMap<FileId, (Vec<RawSpecMatch>, Vec<_>)> = FxHashMap::default();
+        for (file, text, output, endpoints, bounded_by_scan) in again {
+            record_incomplete(
+                &mut worker_result.incomplete,
+                output.incomplete,
+                bounded_by_scan,
+            );
+            for found in &output.findings {
+                if let Some(meta) = rule_meta_map.get(&found.rule_id) {
+                    let finding = structural_finding(meta, found, &file_paths[&file]);
+                    worker_result.findings.push(finding);
+                }
+            }
+            if !output.findings.is_empty() {
+                worker_result.finding_texts.push((file, text));
+            }
+            specs.insert(file, (output.raw_taint_specs, endpoints));
+        }
+        let python = worker_result.taint_files.iter_mut();
+        let python = python.map(|d| (d.file_id, &mut d.raw_specs, &mut d.rule_endpoints));
+        let go = worker_result.go_taint_files.iter_mut();
+        let go = go.map(|d| (d.file_id, &mut d.raw_specs, &mut d.rule_endpoints));
+        for (file, raw_specs, endpoints) in python.chain(go) {
+            raw_specs.retain(|spec| !replaced(file, spec.rule_id));
+            endpoints.retain(|&(rule, ..)| !replaced(file, rule));
+            if let Some((new_specs, new_endpoints)) = specs.remove(&file) {
+                raw_specs.extend(new_specs);
+                endpoints.extend(new_endpoints);
+            }
+        }
     }
 
     // Deterministically assign canonical `FileId`s to any `#include`d headers or build metadata

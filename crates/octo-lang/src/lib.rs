@@ -13,18 +13,23 @@ mod c_preproc;
 mod chain;
 mod cpp_cfg;
 mod cpp_index;
+mod cpp_names;
 mod go_cfg;
 mod go_index;
 mod go_lower;
+mod go_names;
 mod go_pattern;
 mod header_lookup;
 mod index;
+mod names;
 mod nesting;
 mod parser_pool;
 mod pattern_rewrite;
 mod python_cfg;
 mod python_index;
 mod python_lower;
+mod python_modules;
+mod python_names;
 mod python_pattern;
 
 use octo_core::{
@@ -45,6 +50,8 @@ pub struct LoweredFile {
     pub incomplete: Vec<IncompleteSiteKey>,
     pub included_headers: Vec<IncludedHeader>,
     pub include_facts: IncludeFacts,
+    /// What a file of a language with modules imports and exports.
+    pub imports: Option<ImportFacts>,
     pub cancelled: bool,
     pub timed_out: bool,
 }
@@ -74,6 +81,9 @@ pub use header_lookup::{HeaderPaths, IncludeFacts, UnresolvedInclude, collapse_p
 pub use index::{
     CIndexAdapter, CppIndexAdapter, GoIndexAdapter, IndexedFileSummary, LanguageIndexAdapter,
     ProgramIndex, PythonIndexAdapter,
+};
+pub use names::{
+    FollowedFile, FollowedImports, ImportFacts, ImportTargets, RulesThatTell, follow_imports,
 };
 pub use nesting::InnerCall;
 pub use python_index::{
@@ -107,6 +117,7 @@ fn preprocess_and_lower_c_like(
             incomplete: Vec::new(),
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: true,
             timed_out: false,
         };
@@ -123,11 +134,16 @@ fn preprocess_and_lower_c_like(
             )],
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: false,
             timed_out: true,
         };
     }
-    c_lower::preprocess_and_lower(lang, file_id, file_path, &text, preproc, limits)
+    let lowered = c_lower::preprocess_and_lower(lang, file_id, file_path, &text, preproc, limits);
+    match lang {
+        LanguageId::Cpp => with_names(lowered, &ImportTargets::default(), limits),
+        _ => lowered,
+    }
 }
 
 /// Runs the bounded C/C++ preprocessor (`#include`, `#ifdef`/`#if`, simple `#define`) and lowers
@@ -173,6 +189,17 @@ pub struct ParseLimits<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
+impl ParseLimits<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Whether work on the file should stop.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.is_cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
 impl Default for ParseLimits<'_> {
     fn default() -> Self {
         Self {
@@ -198,12 +225,24 @@ pub fn parse_and_lower_file_with_limits(
     text: Arc<str>,
     limits: &ParseLimits<'_>,
 ) -> LoweredFile {
+    parse_and_lower_file_in_project(file_id, language, text, &ImportTargets::default(), limits)
+}
+
+/// Like [`parse_and_lower_file_with_limits`], with what the project says the imports stand for.
+pub fn parse_and_lower_file_in_project(
+    file_id: FileId,
+    language: LanguageId,
+    text: Arc<str>,
+    targets: &ImportTargets,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
     if limits.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return LoweredFile {
             ast: NormalizedAst::empty(file_id, language, text),
             incomplete: Vec::new(),
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: true,
             timed_out: false,
         };
@@ -220,17 +259,51 @@ pub fn parse_and_lower_file_with_limits(
             )],
             included_headers: Vec::new(),
             include_facts: IncludeFacts::default(),
+            imports: None,
             cancelled: false,
             timed_out: true,
         };
     }
-    match language {
+    let lowered = match language {
         LanguageId::Python => python_lower::parse_and_lower_python(file_id, text, limits),
         LanguageId::Go => go_lower::parse_and_lower_go(file_id, text, limits),
         LanguageId::C | LanguageId::Cpp => {
             c_lower::parse_and_lower_original(language, file_id, text, limits)
         }
+    };
+    with_names(lowered, targets, limits)
+}
+
+/// Fills in what the names of a parsed file mean.
+fn with_names(
+    mut lowered: LoweredFile,
+    targets: &ImportTargets,
+    limits: &ParseLimits<'_>,
+) -> LoweredFile {
+    if lowered.cancelled || lowered.timed_out {
+        return lowered;
     }
+    let code = match names::resolve(&lowered.ast, targets, limits) {
+        Some(resolved) => {
+            lowered.ast.names = resolved.names;
+            lowered.imports = resolved.facts;
+            if !resolved.exceeded {
+                return lowered;
+            }
+            IncompleteCode::ImportedNameBudgetExceeded
+        }
+        None if limits.is_cancelled() => {
+            lowered.cancelled = true;
+            return lowered;
+        }
+        None => {
+            lowered.timed_out = true;
+            IncompleteCode::FileTimeoutExceeded
+        }
+    };
+    let site = IncompleteSiteKey::new(lowered.ast.file, ByteSpan::new(0, 0), code, None);
+    lowered.incomplete.push(site);
+    lowered
 }
 
 /// Registry of language adapters implementing `PatternLanguageHost`.

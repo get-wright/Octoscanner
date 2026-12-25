@@ -22,8 +22,8 @@ def load(url):
     requests.get(url, verify=True)
     requests.get(url, verify="/etc/ssl/ca.pem")
     requests.get(url)
-    http.get(url, verify=False) #~ report, gap #28
-    get(url, verify=False) #~ report, gap #28
+    http.get(url, verify=False) #~ report
+    get(url, verify=False) #~ report
     return requests.get( #~ report
         url,
         verify=False,
@@ -54,7 +54,7 @@ def password_hash(password, salt):
 
 def checksums(data):
     return {
-        "md5": md5(data).hexdigest(), #~ report, gap #28
+        "md5": md5(data).hexdigest(), #~ report
         "named": hashlib.new("md5", data).hexdigest(), #~ report
         "sha256": sha256(data).hexdigest(),
         "named-sha256": hashlib.new("sha256", data).hexdigest(),

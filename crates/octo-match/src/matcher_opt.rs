@@ -1,21 +1,24 @@
 use crate::compiled_plan::{
     AST_KIND_COUNT, CallBucketId, CallBucketPlan, CallTrieNode, CompiledFormulaPlan,
     CompiledPattern, CompiledPlan, CompiledRulePlan, DispatchSpec, PatternId, PatternRef,
-    TokenBitSet, ast_kind_index,
+    TokenBitSet, ast_kind_bit, ast_kind_index,
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::names::{
+    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
+};
 use crate::semantics::{
-    Gap, Shape, Step, align, align_loose, bound_node, content_binding, content_bindings_equal,
-    has_statement_gap, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap,
-    is_loop_else, is_placeholder, is_template_name, keywords_allow, literal_nodes_match,
-    match_span, metavariable_target, statement_alternatives, string_content_matches, template_base,
-    wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
+    is_template_name, keywords_allow, literal_nodes_match, match_span, metavariable_target,
+    statement_alternatives, string_content_matches, template_base, wildcard_container_matches,
+    written_around_children,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
     IncompleteCode, IncompleteSiteKey, IndirectSinkHint, LanguageId, NormalizedAst, RawSpecMatch,
-    RuleId, RuleMode, literal_equal,
+    RuleId, RuleMode, TaintClauseKind, literal_equal,
 };
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
@@ -23,13 +26,21 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 /// Compact binding vector indexed by dense formula-local or pattern-canonical numeric slot IDs.
-type SlotEnv = Box<[Option<AstNodeId>]>;
+type Slots = Box<[Option<Binding>]>;
+
+/// What a match binds and how sure it is.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SlotEnv {
+    slots: Slots,
+    /// Sorted. None if the match is sure.
+    doubts: Box<[Doubt]>,
+}
 
 #[derive(Clone, Debug)]
 struct CachedPatternHit {
     node: AstNodeId,
     span: ByteSpan,
-    slots: SlotEnv,
+    env: SlotEnv,
 }
 
 #[derive(Clone, Debug)]
@@ -37,13 +48,15 @@ struct MatchHit {
     node: AstNodeId,
     span: ByteSpan,
     focus: Option<FocusTarget>,
-    slots: SlotEnv,
+    env: SlotEnv,
 }
 
 /// Reusable mutable capture-slot array with rollback log for allocation-free backtracking.
 struct SlotScratch {
-    slots: Vec<Option<AstNodeId>>,
+    slots: Vec<Option<Binding>>,
     rollback: Vec<u16>,
+    /// Those of what is matched so far.
+    doubts: Vec<Doubt>,
 }
 
 impl SlotScratch {
@@ -51,6 +64,7 @@ impl SlotScratch {
         Self {
             slots: Vec::new(),
             rollback: Vec::new(),
+            doubts: Vec::new(),
         }
     }
 
@@ -58,6 +72,7 @@ impl SlotScratch {
         self.slots.clear();
         self.slots.resize(slot_count, None);
         self.rollback.clear();
+        self.doubts.clear();
     }
 
     #[inline]
@@ -75,7 +90,10 @@ impl SlotScratch {
 
     #[inline]
     fn snapshot(&self) -> SlotEnv {
-        self.slots.as_slice().into()
+        SlotEnv {
+            slots: self.slots.as_slice().into(),
+            doubts: sorted(self.doubts.clone()),
+        }
     }
 }
 
@@ -171,6 +189,16 @@ impl FileIndex {
         let mut blocks = Vec::new();
         let mut cancelled = false;
         let mut timed_out = false;
+        let mut buckets: Vec<CallBucketId> = Vec::new();
+
+        if !ast.names.is_empty() {
+            // An imported name also stands for the parts of its full name.
+            present_kinds |= ast_kind_bit(AstNodeKind::Attribute);
+            present_kinds |= ast_kind_bit(AstNodeKind::Container);
+            for token in ast.names.parts().filter_map(|part| plan.token_id(part)) {
+                present_tokens.set(token);
+            }
+        }
 
         let track_tokens = !plan.token_map.is_empty();
         let needs_calls = plan.needs_any_call_index;
@@ -224,76 +252,43 @@ impl FileIndex {
             if needs_calls && is_call_node(kind) {
                 let kids = ast.child_ids(id);
                 let args = kids.get(1..).unwrap_or(&[]);
-                if let Some(any_b) = plan.any_call_bucket {
-                    let b = any_b.0 as usize;
-                    call_buckets[b].record_call(ast, plan, &plan.call_buckets[b], id, args);
-                }
+                buckets.clear();
+                buckets.extend(plan.any_call_bucket);
                 if let Some(&callee_id) = kids.first() {
-                    let cnode = ast.node(callee_id);
-                    match cnode.kind {
-                        AstNodeKind::Identifier => {
-                            if !plan.ident_callees.is_empty()
-                                && let Some(tok) = plan.token_id(callee_name(ast, cnode.span))
-                                && let Some(&bid) = plan.ident_callees.get(&tok)
-                            {
-                                let b = bid.0 as usize;
-                                call_buckets[b].record_call(
-                                    ast,
-                                    plan,
-                                    &plan.call_buckets[b],
-                                    id,
-                                    args,
-                                );
-                            }
-                        }
-                        AstNodeKind::Attribute => {
-                            let ak = ast.child_ids(callee_id);
-                            if ak.len() == 2 {
-                                let attr_node = ast.node(ak[1]);
-                                if attr_node.kind == AstNodeKind::Identifier
-                                    && let Some(attr_tok) =
-                                        plan.token_id(callee_name(ast, attr_node.span))
-                                {
-                                    if !plan.attr_callees.is_empty()
-                                        && let Some(&bid) = plan.attr_callees.get(&attr_tok)
-                                    {
-                                        let b = bid.0 as usize;
-                                        call_buckets[b].record_call(
-                                            ast,
-                                            plan,
-                                            &plan.call_buckets[b],
-                                            id,
-                                            args,
-                                        );
-                                    }
-                                    if !plan.qualified_callees.is_empty() {
-                                        let obj_node = ast.node(ak[0]);
-                                        if obj_node.kind == AstNodeKind::Identifier
-                                            && let Some(obj_tok) =
-                                                plan.token_id(ast.slice(obj_node.span))
-                                            && let Some(&bid) =
-                                                plan.qualified_callees.get(&(obj_tok, attr_tok))
-                                        {
-                                            let b = bid.0 as usize;
-                                            call_buckets[b].record_call(
-                                                ast,
-                                                plan,
-                                                &plan.call_buckets[b],
-                                                id,
-                                                args,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    plan.callee_buckets(ast, callee_id, &mut buckets);
+                }
+                buckets.sort_unstable();
+                buckets.dedup();
+                for bucket in &buckets {
+                    let b = bucket.0 as usize;
+                    call_buckets[b].record_call(ast, plan, &plan.call_buckets[b], id, args);
                 }
             } else if needs_kinds
                 && is_matchable
                 && kidx < AST_KIND_COUNT
                 && let Some(b) = plan.kind_buckets[kidx]
+            {
+                by_kind[b as usize].push(id);
+            }
+            // `run` may be `subprocess.run`, which rules write as an attribute.
+            if needs_kinds
+                && kind == AstNodeKind::Identifier
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::Attribute)]
+                && ast
+                    .names
+                    .of(id)
+                    .any(|found| ast.names.parent(found.name).is_some())
+            {
+                by_kind[b as usize].push(id);
+            }
+            // `m.alias` may be `lib`, which rules write as an identifier.
+            if needs_kinds
+                && kind == AstNodeKind::Attribute
+                && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::Identifier)]
+                && ast
+                    .names
+                    .of(id)
+                    .any(|found| ast.names.parent(found.name).is_none())
             {
                 by_kind[b as usize].push(id);
             }
@@ -413,7 +408,8 @@ impl<'a> OptRuleMatcher<'a> {
         true
     }
 
-    fn eval_formula(&mut self, formula: &CompiledFormulaPlan) -> Vec<MatchHit> {
+    /// `surely` leaves out what only may match, as for a sanitizer, which then hides nothing.
+    fn eval_formula(&mut self, formula: &CompiledFormulaPlan, surely: bool) -> Vec<MatchHit> {
         if self.aborted() {
             return Vec::new();
         }
@@ -425,7 +421,9 @@ impl<'a> OptRuleMatcher<'a> {
                 let Some(pref) = patterns.iter().find(|p| p.language == self.ast.language) else {
                     return Vec::new();
                 };
-                self.eval_pattern_ref(pref, *slot_count as usize)
+                let mut hits = self.eval_pattern_ref(pref, *slot_count as usize);
+                hits.retain(|hit| !surely || hit.env.doubts.is_empty());
+                hits
             }
             CompiledFormulaPlan::Either {
                 slot_count,
@@ -438,7 +436,7 @@ impl<'a> OptRuleMatcher<'a> {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
-                    let alt_hits = self.eval_formula(alt_plan);
+                    let alt_hits = self.eval_formula(alt_plan, surely);
                     for h in alt_hits {
                         out.push(remap_hit(h, remap, sc));
                     }
@@ -457,7 +455,7 @@ impl<'a> OptRuleMatcher<'a> {
 
                 // 1. Positive terms joined by sorted exact-span range join + numeric slot merge.
                 for (pos_plan, remap) in positives {
-                    let raw_hits = self.eval_formula(pos_plan);
+                    let raw_hits = self.eval_formula(pos_plan, surely);
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -496,14 +494,14 @@ impl<'a> OptRuleMatcher<'a> {
                                                 if !self.tick() {
                                                     return Vec::new();
                                                 }
-                                                if let Some(slots) =
-                                                    merge_slots(self.ast, &p.slots, &h.slots)
+                                                if let Some(env) =
+                                                    merge_slots(self.ast, &p.env, &h.env)
                                                 {
                                                     joined.push(MatchHit {
                                                         node: p.node,
                                                         span: ps,
                                                         focus: p.focus.or(h.focus),
-                                                        slots,
+                                                        env,
                                                     });
                                                 }
                                             }
@@ -533,6 +531,7 @@ impl<'a> OptRuleMatcher<'a> {
                         return Vec::new();
                     };
                     let mut inside_hits = self.eval_pattern_ref(iref, sc);
+                    inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
                     if self.aborted() {
                         return Vec::new();
                     }
@@ -568,13 +567,13 @@ impl<'a> OptRuleMatcher<'a> {
                                 return Vec::new();
                             }
                             if m.span.end <= ins.span.end
-                                && let Some(slots) = merge_slots(self.ast, &m.slots, &ins.slots)
+                                && let Some(env) = merge_slots(self.ast, &m.env, &ins.env)
                             {
                                 next.push(MatchHit {
                                     node: m.node,
                                     span: m.span,
                                     focus: m.focus,
-                                    slots,
+                                    env,
                                 });
                             }
                         }
@@ -584,6 +583,9 @@ impl<'a> OptRuleMatcher<'a> {
                         return matches;
                     }
                 }
+
+                // Two patterns can each be sure of their match, but not that a name is the same.
+                matches.retain(|hit| !surely || hit.env.doubts.is_empty());
 
                 // 3. `pattern-not` exact-range exclusions via sorted binary-search join.
                 for not_refs in nots {
@@ -613,7 +615,14 @@ impl<'a> OptRuleMatcher<'a> {
                             if !self.tick() {
                                 return Vec::new();
                             }
-                            if slots_compatible(self.ast, &m.slots, &neg.slots) {
+                            // What only may be excluded stays, unless the match itself takes the
+                            // same for granted.
+                            let mut doubts = neg.env.doubts.to_vec();
+                            let is_known =
+                                |&doubt: &Doubt| is_doubted(self.ast, &m.env.doubts, doubt);
+                            if slots_agree(self.ast, &m.env.slots, &neg.env.slots, &mut doubts)
+                                && (surely || doubts.iter().all(is_known))
+                            {
                                 excluded = true;
                                 break;
                             }
@@ -632,8 +641,8 @@ impl<'a> OptRuleMatcher<'a> {
                 if let Some(fslot) = *focus_slot {
                     let mut focused = Vec::with_capacity(matches.len());
                     for m in matches {
-                        if let Some(target_id) = m.slots.get(fslot as usize).copied().flatten() {
-                            let target_id = bound_node(target_id);
+                        if let Some(bound) = m.env.slots.get(fslot as usize).copied().flatten() {
+                            let target_id = bound.node;
                             let fspan = self.ast.node(target_id).span;
                             focused.push(MatchHit {
                                 node: m.node,
@@ -642,7 +651,7 @@ impl<'a> OptRuleMatcher<'a> {
                                     node: target_id,
                                     span: fspan,
                                 }),
-                                slots: m.slots,
+                                env: m.env,
                             });
                         }
                     }
@@ -703,12 +712,12 @@ impl<'a> OptRuleMatcher<'a> {
         let first = hits.len();
         self.match_node(pat, pat_target, src_id, &mut |this| {
             // Unordered elements can reach the same bindings in several ways.
-            let slots = this.scratch.snapshot();
-            if hits[first..].iter().all(|hit| hit.slots != slots) {
+            let env = this.scratch.snapshot();
+            if hits[first..].iter().all(|hit| hit.env != env) {
                 hits.push(CachedPatternHit {
                     node: src_id,
                     span: src_span,
-                    slots,
+                    env,
                 });
             }
         });
@@ -839,6 +848,7 @@ impl<'a> OptRuleMatcher<'a> {
                     }
                     if let Some(req_tok) = *root_ident
                         && self.plan.token_id(self.ast.node_text(src_id)) != Some(req_tok)
+                        && !self.ast.names.has(src_id)
                     {
                         continue;
                     }
@@ -907,7 +917,7 @@ impl<'a> OptRuleMatcher<'a> {
                                     hits.push(CachedPatternHit {
                                         node: first_src,
                                         span: ByteSpan::new(start_byte, end_byte),
-                                        slots: snap,
+                                        env: snap,
                                     });
                                 }
                             },
@@ -945,7 +955,30 @@ impl<'a> OptRuleMatcher<'a> {
             return;
         }
 
+        for filled in imported_matches(&pat.ast, pat_id, self.ast, src_id, &pat.template_holes) {
+            let before = self.scratch.doubts.len();
+            self.scratch.doubts.extend(filled.doubt);
+            self.bind_filled(pat, &filled.holes, cont);
+            self.scratch.doubts.truncate(before);
+        }
         self.match_plain(pat, pat_id, src_id, cont)
+    }
+
+    fn bind_filled(
+        &mut self,
+        pat: &CompiledPattern,
+        filled: &[(u32, Binding)],
+        cont: &mut dyn FnMut(&mut Self),
+    ) {
+        let Some((&(hole, bound), rest)) = filled.split_first() else {
+            cont(self);
+            return;
+        };
+        if let Some(&slot) = pat.hole_to_slot.get(hole as usize)
+            && slot != u16::MAX
+        {
+            self.bind_slot(slot, bound, &mut |this| this.bind_filled(pat, rest, cont));
+        }
     }
 
     fn match_plain(
@@ -988,7 +1021,7 @@ impl<'a> OptRuleMatcher<'a> {
                         _ => return,
                     };
                     if let Some(bind_target) = metavariable_target(self.ast, src_id) {
-                        self.bind_slot(slot, bind_target, cont);
+                        self.bind_slot(slot, Binding::node(bind_target), cont);
                     }
                 }
                 HoleKind::Ellipsis | HoleKind::StatementEllipsis => {
@@ -1002,7 +1035,7 @@ impl<'a> OptRuleMatcher<'a> {
                     if !string_content_matches(&pat.ast, pat_id, self.ast, src_id) {
                         return;
                     }
-                    self.bind_slot(slot, content_binding(src_id), cont);
+                    self.bind_slot(slot, Binding::content(src_id), cont);
                 }
                 HoleKind::ParameterEllipsis | HoleKind::ArgumentEllipsis => {}
             }
@@ -1246,15 +1279,17 @@ impl<'a> OptRuleMatcher<'a> {
         }
     }
 
-    /// Runs `cont` with `slot` bound to `node`, if that agrees with any earlier binding.
-    fn bind_slot(&mut self, slot: u16, node: AstNodeId, cont: &mut dyn FnMut(&mut Self)) {
+    /// Runs `cont` with `slot` bound to `bound`, if that agrees with any earlier binding.
+    fn bind_slot(&mut self, slot: u16, bound: Binding, cont: &mut dyn FnMut(&mut Self)) {
         if let Some(existing) = self.scratch.slots[slot as usize] {
-            if nodes_structurally_equal(self.ast, existing, node) {
+            let before = self.scratch.doubts.len();
+            if agree(self.ast, existing, bound, &mut self.scratch.doubts) {
                 cont(self);
             }
+            self.scratch.doubts.truncate(before);
         } else {
             let mark = self.scratch.mark();
-            self.scratch.slots[slot as usize] = Some(node);
+            self.scratch.slots[slot as usize] = Some(bound);
             self.scratch.rollback.push(slot);
             cont(self);
             self.scratch.rollback_to(mark);
@@ -1547,16 +1582,6 @@ impl<'a> OptRuleMatcher<'a> {
     }
 }
 
-/// The name a call bucket is keyed by: `f` for a call of `f<T>`.
-fn callee_name(ast: &NormalizedAst, span: ByteSpan) -> &str {
-    let text = ast.slice(span);
-    if is_template_name(ast, text) {
-        template_base(text)
-    } else {
-        text
-    }
-}
-
 /// Overflow-only fallback when a single callee bucket tracks > 64 distinct required keywords.
 fn call_has_exact_keywords(
     ast: &NormalizedAst,
@@ -1588,76 +1613,70 @@ fn sort_hits_by_span(hits: &mut [MatchHit]) {
 
 #[inline]
 fn remap_hit(h: MatchHit, remap: &[u16], target_slots: usize) -> MatchHit {
-    if target_slots == 0 && h.slots.is_empty() {
+    if target_slots == 0 && h.env.slots.is_empty() {
         return h;
     }
-    let mut slots = vec![None; target_slots];
-    for (src_i, &dst_i) in remap.iter().enumerate() {
-        if let Some(Some(nid)) = h.slots.get(src_i) {
-            slots[dst_i as usize] = Some(*nid);
-        }
-    }
     MatchHit {
-        node: h.node,
-        span: h.span,
-        focus: h.focus,
-        slots: slots.into_boxed_slice(),
+        env: remap_env(&h.env, remap, target_slots),
+        ..h
     }
 }
 
 #[inline]
 fn remap_cached_hit(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -> MatchHit {
-    let mut slots = vec![None; target_slots];
-    for (src_i, &dst_i) in remap.iter().enumerate() {
-        if let Some(Some(nid)) = ch.slots.get(src_i) {
-            slots[dst_i as usize] = Some(*nid);
-        }
-    }
     MatchHit {
         node: ch.node,
         span: ch.span,
         focus: None,
+        env: remap_env(&ch.env, remap, target_slots),
+    }
+}
+
+#[inline]
+fn remap_env(env: &SlotEnv, remap: &[u16], target_slots: usize) -> SlotEnv {
+    let mut slots = vec![None; target_slots];
+    for (src_i, &dst_i) in remap.iter().enumerate() {
+        if let Some(Some(nid)) = env.slots.get(src_i) {
+            slots[dst_i as usize] = Some(*nid);
+        }
+    }
+    SlotEnv {
         slots: slots.into_boxed_slice(),
+        doubts: env.doubts.clone(),
     }
 }
 
+fn sorted(mut doubts: Vec<Doubt>) -> Box<[Doubt]> {
+    doubts.sort_unstable();
+    doubts.dedup();
+    doubts.into()
+}
+
 #[inline]
-fn merge_slots(
+fn merge_slots(ast: &NormalizedAst, a: &SlotEnv, b: &SlotEnv) -> Option<SlotEnv> {
+    let mut doubts = [&*a.doubts, &*b.doubts].concat();
+    if !slots_agree(ast, &a.slots, &b.slots, &mut doubts) {
+        return None;
+    }
+    let len = a.slots.len().max(b.slots.len());
+    let slot = |env: &SlotEnv, at: usize| env.slots.get(at).copied().flatten();
+    Some(SlotEnv {
+        slots: (0..len).map(|at| slot(a, at).or(slot(b, at))).collect(),
+        doubts: sorted(doubts),
+    })
+}
+
+/// Whether the slots that both have agree, perhaps with more `doubts`.
+fn slots_agree(
     ast: &NormalizedAst,
-    a: &[Option<AstNodeId>],
-    b: &[Option<AstNodeId>],
-) -> Option<SlotEnv> {
-    let len = a.len().max(b.len());
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let av = a.get(i).copied().flatten();
-        let bv = b.get(i).copied().flatten();
-        match (av, bv) {
-            (Some(x), Some(y)) => {
-                if !nodes_structurally_equal(ast, x, y) {
-                    return None;
-                }
-                out.push(Some(x));
-            }
-            (Some(x), None) => out.push(Some(x)),
-            (None, Some(y)) => out.push(Some(y)),
-            (None, None) => out.push(None),
-        }
-    }
-    Some(out.into_boxed_slice())
-}
-
-#[inline]
-fn slots_compatible(ast: &NormalizedAst, a: &[Option<AstNodeId>], b: &[Option<AstNodeId>]) -> bool {
-    let len = a.len().min(b.len());
-    for i in 0..len {
-        if let (Some(x), Some(y)) = (a[i], b[i])
-            && !nodes_structurally_equal(ast, x, y)
-        {
-            return false;
-        }
-    }
-    true
+    a: &[Option<Binding>],
+    b: &[Option<Binding>],
+    doubts: &mut Vec<Doubt>,
+) -> bool {
+    a.iter().zip(b).all(|slots| match slots {
+        (Some(a), Some(b)) => agree(ast, *a, *b, doubts),
+        _ => true,
+    })
 }
 
 #[inline]
@@ -1665,24 +1684,60 @@ fn operators_equal(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
 
-fn children_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
-    let ca = ast.child_ids(a);
-    let cb = ast.child_ids(b);
-    ca.len() == cb.len()
-        && ca
-            .iter()
-            .zip(cb.iter())
-            .all(|(&x, &y)| nodes_structurally_equal(ast, x, y))
+fn children_equal(
+    ast: &NormalizedAst,
+    a: AstNodeId,
+    b: AstNodeId,
+    doubts: &mut Vec<Doubt>,
+) -> bool {
+    let (ca, cb) = (ast.child_ids(a), ast.child_ids(b));
+    let mut pairs = ca.iter().zip(cb);
+    ca.len() == cb.len() && pairs.all(|(&x, &y)| nodes_equal(ast, x, y, doubts))
 }
 
-/// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers.
-fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> bool {
+/// Whether two bindings of one metavariable agree, perhaps with more `doubts`.
+fn agree(ast: &NormalizedAst, a: Binding, b: Binding, doubts: &mut Vec<Doubt>) -> bool {
+    match bindings_equal(ast, a, b) {
+        Some(same) => holds(ast, same, a.node, b.node, doubts),
+        None => nodes_equal(ast, a.node, b.node, doubts),
+    }
+}
+
+/// Whether two parts of the code that are the `same` may count as that, perhaps with more
+/// `doubts`.
+fn holds(
+    ast: &NormalizedAst,
+    same: Same,
+    a: AstNodeId,
+    b: AstNodeId,
+    doubts: &mut Vec<Doubt>,
+) -> bool {
+    if same == Same::Perhaps {
+        doubts.extend(doubts_between(ast, a, b));
+    }
+    same != Same::No
+}
+
+/// Structural subtree equality ignoring whitespace, comments, spans, and parent pointers. Names
+/// inside that only may be the same are added to `doubts`.
+fn nodes_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
     if a == b {
         return true;
     }
-    if let Some(equal) = content_bindings_equal(ast, a, b) {
-        return equal;
+    let imported = same_import(ast, a, b);
+    if imported == Same::Yes {
+        return true;
     }
+    // `a` and `a` are the same, whatever the name stands for.
+    let known = doubts.len();
+    if written_equal(ast, a, b, doubts) {
+        return true;
+    }
+    doubts.truncate(known);
+    holds(ast, imported, a, b, doubts)
+}
+
+fn written_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId, doubts: &mut Vec<Doubt>) -> bool {
     let na = ast.node(a);
     let nb = ast.node(b);
     if na.kind != nb.kind || na.detail != nb.detail {
@@ -1696,18 +1751,21 @@ fn nodes_structurally_equal(ast: &NormalizedAst, a: AstNodeId, b: AstNodeId) -> 
         | AstNodeKind::UnaryOp
         | AstNodeKind::BoolOp
         | AstNodeKind::AugAssign
-        | AstNodeKind::Attribute => {
-            ast.op_text(a) == ast.op_text(b) && children_structurally_equal(ast, a, b)
+        | AstNodeKind::Attribute
+            if ast.op_text(a) != ast.op_text(b) =>
+        {
+            false
         }
         AstNodeKind::Slice
         | AstNodeKind::Yield
         | AstNodeKind::Comprehension
         | AstNodeKind::FormatString
-        | AstNodeKind::FormatInterpolation => {
-            written_around_children(ast, a) == written_around_children(ast, b)
-                && children_structurally_equal(ast, a, b)
+        | AstNodeKind::FormatInterpolation
+            if written_around_children(ast, a) != written_around_children(ast, b) =>
+        {
+            false
         }
-        _ => children_structurally_equal(ast, a, b),
+        _ => children_equal(ast, a, b, doubts),
     }
 }
 
@@ -1805,7 +1863,7 @@ pub(crate) fn match_file_opt_with_mode(
 
         match compiled_plan {
             CompiledRulePlan::Search { formula } => {
-                let hits = matcher.eval_formula(formula);
+                let hits = matcher.eval_formula(formula, false);
                 if matcher.cancelled {
                     output.cancelled = true;
                     return output;
@@ -1828,7 +1886,8 @@ pub(crate) fn match_file_opt_with_mode(
                 indirect_hints,
             } => {
                 for clause in sources.iter().chain(sanitizers.iter()).chain(sinks.iter()) {
-                    let hits = matcher.eval_formula(&clause.formula);
+                    let surely = clause.kind == TaintClauseKind::Sanitizer;
+                    let hits = matcher.eval_formula(&clause.formula, surely);
                     if matcher.cancelled {
                         output.cancelled = true;
                         return output;

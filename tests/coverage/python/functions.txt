@@ -496,7 +496,7 @@ def handler(q):
     return "x"
 def main():
     handler = str
-    sink(handler(src())) #~ report, gap #24
+    sink(handler(src())) #~ report
 
 === method-named-like-inner-function
 def main():
