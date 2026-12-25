@@ -88,6 +88,8 @@ pub enum SelfArg {
     Bound,
     /// The object that the call creates, also if it has a receiver: `module.Class()`.
     Created,
+    /// An object that the call does not show: `show = object.show; show(x)`.
+    Held,
 }
 
 impl SelfArg {

@@ -655,7 +655,7 @@ def main():
 === method-alias-in-class
 class A:
     def q(self, x):
-        sink(x) #~ report, gap no-issue: functions and methods called through a variable
+        sink(x) #~ report
     r = q
 def main():
     A().r(src())
@@ -827,3 +827,143 @@ class A:
         getattr(self, "do_" + n)(v)
 def main():
     A().go("x", src())
+
+=== method-of-an-object-that-a-variable-holds
+class Base:
+    def inherited(self, x):
+        sink(x) #~ report
+class A(Base):
+    def __init__(self, x):
+        self.text = x
+    def show(self, x):
+        sink(x) #~ report
+        sink(self.text)
+    def field(self):
+        sink(self.text) #~ report, gap no-issue: the object of a method that a variable holds
+    def other(self, x):
+        return x
+    def run(self, flag):
+        show = self.show if flag else self.other
+        show(src())
+        later = self.inherited
+        def inside():
+            later(src())
+        inside()
+class B:
+    def save(self, x):
+        sink(x) #~ report
+def main():
+    a = A("ok")
+    a.run(True)
+    a.run(False)
+    save = B().save
+    save("ok")
+    b = B()
+    save = b.save
+    save(src())
+    tainted = A(src())
+    field = tainted.field
+    field()
+
+=== class-attribute-that-holds-a-class-or-a-function
+--- a.py
+from state import State, Child
+def main():
+    State().run()
+    Child().run()
+    State.plain("ok", "ok")
+    State.wrapped(src())
+main()
+--- state.py
+from kinds import Task, plain, wrapped, last
+import kinds
+def decorate(f):
+    return f
+class State:
+    Task = Task
+    plain = plain
+    wrapped = staticmethod(wrapped)
+    static = staticmethod(kinds.other)
+    decorated = plain
+    decorated = decorate(decorated)
+    last = kinds.last
+    def run(self):
+        Task = self.Task
+        task = Task("ok")
+        task.run(src())
+        def inside():
+            other = Task(src())
+            sink(other.text) #~ report
+        inside()
+        self.Task("ok").direct(src())
+        plain = self.plain
+        plain(src())
+        self.static(src())
+        self.decorated(src())
+class Child(State):
+    def run(self):
+        self.last(src())
+--- kinds.py
+class Task:
+    def __init__(self, x):
+        self.text = x
+    def run(self, x):
+        sink(x) #~ report
+    def direct(self, x):
+        sink(x) #~ report
+def plain(owner, x):
+    sink(owner)
+    sink(x) #~ report
+def wrapped(x):
+    sink(x) #~ report
+def last(owner, x):
+    sink(owner)
+    sink(x) #~ report
+def other(x):
+    sink(x) #~ report
+
+=== class-attribute-that-a-subclass-replaces
+class Quiet:
+    def __init__(self, x):
+        self.text = "ok"
+    def run(self, x):
+        return x
+class Loud:
+    def __init__(self, x):
+        self.text = x
+    def run(self, x):
+        sink(x) #~ report
+class Base:
+    kind = Quiet
+    later = None
+    def go(self):
+        self.kind(1).run(src())
+        kind = self.kind
+        sink(kind(src()).text) #~ report
+        if self.later:
+            self.later(src())
+class Child(Base):
+    kind = Loud
+class Other:
+    kind = Quiet
+    def go(self):
+        sink(self.kind(src()).text)
+def main():
+    Base().go()
+    Child().go()
+    Other().go()
+
+=== class-attribute-with-the-name-of-a-function
+def show(owner, x):
+    sink(x)
+def other(owner, x):
+    sink(x) #~ report
+def make():
+    return None
+class A:
+    show = make() or other
+    def run(self):
+        self.show(src())
+def main():
+    show("ok", "ok")
+    A().run()

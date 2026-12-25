@@ -4,7 +4,7 @@ use crate::names::{Exported, Import, Meaning, stars_that_count};
 use crate::python_index::ClassId;
 use crate::python_modules::{PythonModule, PythonModules};
 use crate::python_names::PythonExports;
-use octo_core::{FileId, FuncId, IncompleteSiteKey};
+use octo_core::{FileId, FuncId, IncompleteSiteKey, SymbolId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,6 +22,10 @@ pub struct DottedName {
     /// The other names that assignments give `a` as its value, each with the attributes. They have
     /// no values themselves.
     pub(crate) values: Vec<DottedName>,
+    /// `a`, if it is a variable of the file.
+    pub(crate) object: Option<SymbolId>,
+    /// Whether it is written as `staticmethod(a.b.f)`.
+    pub(crate) is_static: bool,
 }
 
 /// What a name may be that is not an import.
@@ -44,6 +48,8 @@ pub(crate) enum Origin {
 pub(crate) struct Lead {
     /// The name as written where it was found.
     pub(crate) text: String,
+    /// The variable that the name starts with.
+    pub(crate) object: Option<SymbolId>,
     pub(crate) origin: Origin,
     /// `None` if the project does not have it.
     pub(crate) target: Option<ResolvedEntity>,
@@ -54,6 +60,8 @@ pub(crate) enum ResolvedEntity {
     Func(FuncId),
     /// A variable that holds a lambda, and whether it can hold nothing else.
     Lambda(FuncId, bool),
+    /// A function that belongs to the class of the object it is read from.
+    Method(FuncId),
     Class(ClassId),
     /// What is read from a class.
     ClassAttribute(ClassId, String),
@@ -164,6 +172,7 @@ impl<'a> PyResolver<'a> {
         if leads.is_empty() {
             leads.push(Lead {
                 text: name.text.clone(),
+                object: name.object,
                 origin: Origin::Other(name.other),
                 target: None,
             });
@@ -194,6 +203,7 @@ impl<'a> PyResolver<'a> {
         };
         let lead = |target| Lead {
             text: name.text.clone(),
+            object: name.object,
             origin: Origin::Other(name.other),
             target,
         };
@@ -224,6 +234,7 @@ impl<'a> PyResolver<'a> {
         let with_origin = |origin| {
             move |target| Lead {
                 text: path.to_string(),
+                object: None,
                 origin,
                 target,
             }

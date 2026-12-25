@@ -290,6 +290,17 @@ struct Shared {
     only: Option<AstNodeId>,
 }
 
+/// The `f` of `staticmethod(f)`, which is that function, but does not get the object it is read from.
+pub(crate) fn static_function(ast: &NormalizedAst, value: AstNodeId) -> Option<AstNodeId> {
+    let &[callee, function] = ast.child_ids(value) else {
+        return None;
+    };
+    let is_static = ast.node(value).kind == AstNodeKind::Call
+        && ast.node_text(callee) == "staticmethod"
+        && dotted_expr_name(ast, function).is_some();
+    is_static.then_some(function)
+}
+
 fn is_none(ast: &NormalizedAst, value: AstNodeId) -> bool {
     ast.node_text(value) == "None"
 }
@@ -660,7 +671,9 @@ impl<'a> Resolver<'a> {
             (AstNodeKind::Attribute, _) if dotted_expr_name(ast, value).is_some() => {
                 held.values.push(value);
             }
-            _ if is_none(ast, value) => held.values.push(value),
+            _ if is_none(ast, value) || static_function(ast, value).is_some() => {
+                held.values.push(value);
+            }
             (AstNodeKind::BoolOp, parts) => {
                 for &part in parts {
                     self.held(name, part, held);

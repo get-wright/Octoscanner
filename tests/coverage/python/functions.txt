@@ -400,7 +400,7 @@ def main():
 === bound-method-in-variable
 class A:
     def cb(self, v):
-        sink(v) #~ report, gap no-issue: functions and methods called through a variable
+        sink(v) #~ report
     def go(self, v):
         f = self.cb
         f(v)
