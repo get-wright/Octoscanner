@@ -214,7 +214,7 @@ patterns:
   - pattern: load(...)
 --- a.cc
 int f() {
-    return load(1); //~ report, gap #39
+    return load(1); //~ report
 }
 
 === rule-with-fix

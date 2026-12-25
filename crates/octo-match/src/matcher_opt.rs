@@ -21,7 +21,6 @@ use octo_core::{
     RuleId, RuleMode, TaintClauseKind, literal_equal,
 };
 use rustc_hash::FxHashSet;
-use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
@@ -43,13 +42,7 @@ struct CachedPatternHit {
     env: SlotEnv,
 }
 
-#[derive(Clone, Debug)]
-struct MatchHit {
-    node: AstNodeId,
-    span: ByteSpan,
-    focus: Option<FocusTarget>,
-    env: SlotEnv,
-}
+type MatchHit = crate::matcher::MatchHit<SlotEnv>;
 
 /// Reusable mutable capture-slot array with rollback log for allocation-free backtracking.
 struct SlotScratch {
@@ -453,78 +446,28 @@ impl<'a> OptRuleMatcher<'a> {
                 let sc = *slot_count as usize;
                 let mut current: Option<Vec<MatchHit>> = None;
 
-                // 1. Positive terms joined by sorted exact-span range join + numeric slot merge.
+                // 1. Of two positive terms, one has to match inside the other.
                 for (pos_plan, remap) in positives {
-                    let raw_hits = self.eval_formula(pos_plan, surely);
-                    if self.aborted() {
-                        return Vec::new();
-                    }
-                    let mut hits: Vec<MatchHit> = raw_hits
+                    let mut hits: Vec<MatchHit> = self
+                        .eval_formula(pos_plan, surely)
                         .into_iter()
                         .map(|h| remap_hit(h, remap, sc))
                         .collect();
-                    if hits.is_empty() {
+                    if let Some(mut prev) = current.take() {
+                        let mut joined = self.join_nested(&mut prev, &mut hits, |_, _| true);
+                        joined.extend(
+                            self.join_nested(&mut hits, &mut prev, |inner, outer| inner != outer),
+                        );
+                        hits = joined;
+                    }
+                    if self.aborted() || hits.is_empty() {
                         return Vec::new();
                     }
-                    current = Some(match current {
-                        None => hits,
-                        Some(mut prev) => {
-                            sort_hits_by_span(&mut prev);
-                            sort_hits_by_span(&mut hits);
-                            let mut joined = Vec::new();
-                            let mut i = 0;
-                            let mut j = 0;
-                            while i < prev.len() && j < hits.len() {
-                                let ps = prev[i].span;
-                                let hs = hits[j].span;
-                                match (ps.start, ps.end).cmp(&(hs.start, hs.end)) {
-                                    Ordering::Less => i += 1,
-                                    Ordering::Greater => j += 1,
-                                    Ordering::Equal => {
-                                        let mut i_end = i + 1;
-                                        while i_end < prev.len() && prev[i_end].span == ps {
-                                            i_end += 1;
-                                        }
-                                        let mut j_end = j + 1;
-                                        while j_end < hits.len() && hits[j_end].span == ps {
-                                            j_end += 1;
-                                        }
-                                        for p in &prev[i..i_end] {
-                                            for h in &hits[j..j_end] {
-                                                if !self.tick() {
-                                                    return Vec::new();
-                                                }
-                                                if let Some(env) =
-                                                    merge_slots(self.ast, &p.env, &h.env)
-                                                {
-                                                    joined.push(MatchHit {
-                                                        node: p.node,
-                                                        span: ps,
-                                                        focus: p.focus.or(h.focus),
-                                                        env,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                        i = i_end;
-                                        j = j_end;
-                                    }
-                                }
-                            }
-                            joined
-                        }
-                    });
-                    if current.as_ref().is_some_and(Vec::is_empty) {
-                        return Vec::new();
-                    }
+                    current = Some(hits);
                 }
-
                 let mut matches = current.unwrap_or_default();
-                if matches.is_empty() {
-                    return matches;
-                }
 
-                // 2. `pattern-inside` sorted sweep-line enclosing interval join.
+                // 2. `pattern-inside` has to match around the result.
                 for inside_refs in insides {
                     let Some(iref) = inside_refs.iter().find(|p| p.language == self.ast.language)
                     else {
@@ -532,55 +475,9 @@ impl<'a> OptRuleMatcher<'a> {
                     };
                     let mut inside_hits = self.eval_pattern_ref(iref, sc);
                     inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
-                    if self.aborted() {
+                    matches = self.join_nested(&mut matches, &mut inside_hits, |_, _| true);
+                    if self.aborted() || matches.is_empty() {
                         return Vec::new();
-                    }
-                    if inside_hits.is_empty() {
-                        return Vec::new();
-                    }
-                    sort_hits_by_span(&mut matches);
-                    sort_hits_by_span(&mut inside_hits);
-
-                    let mut next = Vec::new();
-                    let mut active: Vec<&MatchHit> = Vec::new();
-                    let mut ins_idx = 0usize;
-
-                    for m in &matches {
-                        while ins_idx < inside_hits.len()
-                            && inside_hits[ins_idx].span.start <= m.span.start
-                        {
-                            if inside_hits[ins_idx].span.end >= m.span.start {
-                                active.push(&inside_hits[ins_idx]);
-                            }
-                            ins_idx += 1;
-                        }
-                        let mut k = 0;
-                        while k < active.len() {
-                            if active[k].span.end < m.span.start {
-                                active.swap_remove(k);
-                            } else {
-                                k += 1;
-                            }
-                        }
-                        for ins in &active {
-                            if !self.tick() {
-                                return Vec::new();
-                            }
-                            if m.span.end <= ins.span.end
-                                && let Some(env) = merge_slots(self.ast, &m.env, &ins.env)
-                            {
-                                next.push(MatchHit {
-                                    node: m.node,
-                                    span: m.span,
-                                    focus: m.focus,
-                                    env,
-                                });
-                            }
-                        }
-                    }
-                    matches = next;
-                    if matches.is_empty() {
-                        return matches;
                     }
                 }
 
@@ -600,16 +497,14 @@ impl<'a> OptRuleMatcher<'a> {
                     if neg_hits.is_empty() {
                         continue;
                     }
-                    sort_hits_by_span(&mut neg_hits);
+                    sort_hits_by_range(&mut neg_hits);
 
                     let mut retained = Vec::with_capacity(matches.len());
                     for m in matches {
-                        let start_idx = neg_hits.partition_point(|n| {
-                            (n.span.start, n.span.end) < (m.span.start, m.span.end)
-                        });
+                        let start_idx = neg_hits.partition_point(|n| n.range() < m.range());
                         let mut excluded = false;
                         for neg in &neg_hits[start_idx..] {
-                            if neg.span != m.span {
+                            if neg.range() != m.range() {
                                 break;
                             }
                             if !self.tick() {
@@ -639,28 +534,54 @@ impl<'a> OptRuleMatcher<'a> {
 
                 // 4. `focus-metavariable` applied strictly after positives and exclusions.
                 if let Some(fslot) = *focus_slot {
-                    let mut focused = Vec::with_capacity(matches.len());
-                    for m in matches {
-                        if let Some(bound) = m.env.slots.get(fslot as usize).copied().flatten() {
-                            let target_id = bound.node;
-                            let fspan = self.ast.node(target_id).span;
-                            focused.push(MatchHit {
-                                node: m.node,
-                                span: m.span,
-                                focus: Some(FocusTarget {
-                                    node: target_id,
-                                    span: fspan,
-                                }),
-                                env: m.env,
-                            });
-                        }
-                    }
-                    matches = focused;
+                    let focused = matches.into_iter().filter_map(|m| {
+                        let node = m.env.slots.get(fslot as usize).copied().flatten()?.node;
+                        let span = self.ast.node(node).span;
+                        m.focused_on(FocusTarget { node, span })
+                    });
+                    matches = focused.collect();
                 }
 
                 matches
             }
         }
+    }
+
+    /// The hits of `inner` that lie in a hit of `outer` and bind the same, once for each way to
+    /// bind. `accept` gets both ranges. Sorts both lists, then sweeps over them.
+    fn join_nested(
+        &mut self,
+        inner: &mut [MatchHit],
+        outer: &mut [MatchHit],
+        accept: impl Fn(ByteSpan, ByteSpan) -> bool,
+    ) -> Vec<MatchHit> {
+        sort_hits_by_range(inner);
+        sort_hits_by_range(outer);
+        let mut joined: Vec<MatchHit> = Vec::new();
+        // Those that start before the current hit and reach it.
+        let mut active: Vec<&MatchHit> = Vec::new();
+        let mut upcoming = outer.iter().peekable();
+        for hit in &*inner {
+            let range = hit.range();
+            while let Some(around) = upcoming.next_if(|o| o.range().start <= range.start) {
+                active.push(around);
+            }
+            active.retain(|around| around.range().end >= range.start);
+            let first = joined.len();
+            for around in &active {
+                if !self.tick() {
+                    return Vec::new();
+                }
+                if around.range().contains(range)
+                    && accept(range, around.range())
+                    && let Some(env) = merge_slots(self.ast, &hit.env, &around.env)
+                    && joined[first..].iter().all(|other| other.env != env)
+                {
+                    joined.push(MatchHit { env, ..*hit });
+                }
+            }
+        }
+        joined
     }
 
     fn eval_pattern_ref(&mut self, pref: &PatternRef, target_slots: usize) -> Vec<MatchHit> {
@@ -1606,9 +1527,9 @@ fn call_has_exact_keywords(
 }
 
 #[inline]
-fn sort_hits_by_span(hits: &mut [MatchHit]) {
+fn sort_hits_by_range(hits: &mut [MatchHit]) {
     if hits.len() > 1 {
-        hits.sort_unstable_by_key(|h| (h.span.start, h.span.end));
+        hits.sort_unstable_by_key(MatchHit::range);
     }
 }
 
@@ -1870,7 +1791,7 @@ pub(crate) fn match_file_opt_with_mode(
                     return output;
                 }
                 for hit in hits {
-                    let report_span = hit.focus.map_or(hit.span, |f| f.span);
+                    let report_span = hit.range();
                     if seen.insert((meta.id, report_span)) {
                         output.findings.push(StructuralMatch {
                             rule_id: meta.id,
@@ -1894,7 +1815,7 @@ pub(crate) fn match_file_opt_with_mode(
                         return output;
                     }
                     for hit in hits {
-                        let report_span = hit.focus.map_or(hit.span, |f| f.span);
+                        let report_span = hit.range();
                         let spec = RawSpecMatch {
                             rule_id: meta.id,
                             role: clause.kind,

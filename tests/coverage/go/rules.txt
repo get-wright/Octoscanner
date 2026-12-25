@@ -375,7 +375,7 @@ patterns:
 package m
 
 func f() int {
-	return load(1) //~ report, gap #39
+	return load(1) //~ report
 }
 
 === rule-with-fix

@@ -4,8 +4,8 @@ Small programs with a known right answer, for what the scanner finds today and f
 `crates/octo-cli/tests/coverage_programs.rs` scans each one with the `octoscanner` binary, in a scan
 of its own, and compares the reported lines with the answers.
 
-There is a folder for each language and a file for each theme. `rules.txt` and `audit.txt` are about
-what a rule matches; the other files are about following taint. In `web.txt`, `cli.txt` and
+There is a folder for each language and a file for each theme. `rules.txt`, `ranges.txt` and
+`audit.txt` are about what a rule matches; the other files are about following taint. In `web.txt`, `cli.txt` and
 `data-files.txt`, longer programs have rules with the real names of libraries.
 
 ## Format

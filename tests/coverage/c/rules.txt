@@ -321,7 +321,7 @@ patterns:
   - pattern: alloca(...)
 --- a.c
 void *f(int n) {
-    return alloca(n); //~ report, gap #39
+    return alloca(n); //~ report
 }
 
 === rule-constant-of-define

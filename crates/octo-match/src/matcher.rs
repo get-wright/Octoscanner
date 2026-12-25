@@ -1,8 +1,8 @@
 use crate::compiler::CompiledRuleSet;
 use crate::matcher_opt::match_file_opt_with_mode;
 use octo_core::{
-    ByteSpan, FileId, IncompleteSiteKey, IndirectSinkHint, NormalizedAst, RawSpecMatch, RuleId,
-    RuleMode,
+    AstNodeId, ByteSpan, FileId, FocusTarget, IncompleteSiteKey, IndirectSinkHint, NormalizedAst,
+    RawSpecMatch, RuleId, RuleMode,
 };
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -28,6 +28,33 @@ pub struct StructuralMatch {
     pub rule_id: RuleId,
     pub file: FileId,
     pub span: ByteSpan,
+}
+
+/// Code that a formula matches, with what its metavariables stand for. How the matches of several
+/// formulas combine is described under "Ranges" in `docs/research/rule-compatibility-contract.md`.
+#[derive(Clone, Debug)]
+pub(crate) struct MatchHit<Env> {
+    pub(crate) node: AstNodeId,
+    pub(crate) span: ByteSpan,
+    pub(crate) focus: Option<FocusTarget>,
+    pub(crate) env: Env,
+}
+
+impl<Env> MatchHit<Env> {
+    /// The code that this match reports and that other patterns are compared with.
+    pub(crate) fn range(&self) -> ByteSpan {
+        self.focus.map_or(self.span, |focus| focus.span)
+    }
+
+    /// Narrows the range to `target`. There is no match left if the two lie apart.
+    pub(crate) fn focused_on(mut self, target: FocusTarget) -> Option<Self> {
+        if self.range().contains(target.span) {
+            self.focus = Some(target);
+        } else if !target.span.contains(self.range()) {
+            return None;
+        }
+        Some(self)
+    }
 }
 
 /// Result of matching a [`CompiledRuleSet`] against a single file's [`NormalizedAst`].
