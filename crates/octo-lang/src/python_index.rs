@@ -89,13 +89,13 @@ pub enum PyImport {
     },
 }
 
-/// The name of a class, its bases, methods and attributes, the names it always binds, and whether
-/// it is decorated.
+/// The name of a class, its bases, methods and attributes, the methods it may be without, and
+/// whether it is decorated.
 type ClassExport = (
     String,
     Vec<DottedName>,
     Vec<String>,
-    BTreeMap<String, DottedName>,
+    BTreeMap<String, PyAttribute>,
     BTreeSet<String>,
     bool,
 );
@@ -157,7 +157,7 @@ impl FileIndexSummary {
                     c.bases.clone(),
                     c.methods.keys().cloned().collect(),
                     c.attributes.clone(),
-                    c.always_bound.clone(),
+                    c.may_be_missing.clone(),
                     c.is_decorated,
                 )
             })
@@ -234,12 +234,21 @@ pub struct PyClassSummary {
     pub name: String,
     pub bases: Vec<DottedName>,
     pub methods: BTreeMap<String, CallableId>,
-    /// The names that assignments in its body bind, and what they make them another name for.
-    pub attributes: BTreeMap<String, DottedName>,
-    /// The names that its body binds on every way through it.
-    pub always_bound: BTreeSet<String>,
+    /// The names that assignments in its body bind, and what they make of them.
+    pub attributes: BTreeMap<String, PyAttribute>,
+    /// The methods whose names its body does not bind on every way through it.
+    pub may_be_missing: BTreeSet<String>,
     pub origin: OriginSpan,
     pub is_decorated: bool,
+}
+
+/// What the assignments in a class body make of one name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PyAttribute {
+    /// What they make it another name for.
+    pub values: Box<[DottedName]>,
+    /// Whether it may be something else as well.
+    pub is_own: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -614,7 +623,7 @@ impl<'a> SummaryExtractor<'a> {
             bases,
             methods: BTreeMap::new(),
             attributes,
-            always_bound,
+            may_be_missing: BTreeSet::new(),
             origin: self.ast.origin_span(class_id),
             is_decorated,
         });
@@ -626,6 +635,10 @@ impl<'a> SummaryExtractor<'a> {
             let bkids = self.ast.child_ids(b).to_vec();
             self.walk_block(&bkids, false, Some(class_idx), None, false);
         }
+        let class = &mut self.summary.classes[class_idx];
+        let names = class.methods.keys();
+        let missing = names.filter(|name| !always_bound.contains(name.as_str()));
+        class.may_be_missing = missing.cloned().collect();
     }
 
     fn handle_function_def(
@@ -960,18 +973,22 @@ impl<'a> CalleeNames<'a> {
         self.stand_for(&self.meanings.of_module)
     }
 
-    /// The same for the names that the body of `class` assigns, and those it binds on every way.
-    /// A name that an assignment may not bind may be something else.
-    fn of_class(&self, class: AstNodeId) -> (BTreeMap<String, DottedName>, BTreeSet<String>) {
+    /// The same for the names that the body of `class` assigns, and the names that it binds on
+    /// every way. A name that an assignment may not bind may be something else.
+    fn of_class(&self, class: AstNodeId) -> (BTreeMap<String, PyAttribute>, BTreeSet<Box<str>>) {
         let Some(of_class) = self.meanings.of_classes.get(&class) else {
             return Default::default();
         };
-        let mut names = self.stand_for(&of_class.assigned);
-        for (name, value) in &mut names {
-            value.is_own |= !of_class.always_assigned.contains(name.as_str());
-        }
-        let always_bound = of_class.always_bound.iter().map(|name| name.to_string());
-        (names, always_bound.collect())
+        let names = self.stand_for(&of_class.assigned).into_iter();
+        let attributes = names.map(|(name, value)| {
+            let may_be_skipped = !of_class.always_assigned.contains(name.as_str());
+            let attribute = PyAttribute {
+                values: value.values.into(),
+                is_own: value.is_own || may_be_skipped,
+            };
+            (name, attribute)
+        });
+        (attributes.collect(), of_class.always_bound.clone())
     }
 
     /// What names that other files see stand for. The variables of this file say nothing there.
@@ -1318,8 +1335,8 @@ struct GlobalClassInfo {
     /// The classes that each base may be.
     resolved_bases: Vec<Vec<ClassId>>,
     methods: BTreeMap<String, FuncId>,
-    attributes: BTreeMap<String, DottedName>,
-    always_bound: BTreeSet<String>,
+    attributes: BTreeMap<String, PyAttribute>,
+    may_be_missing: BTreeSet<String>,
     origin: OriginSpan,
 }
 
@@ -1346,7 +1363,7 @@ impl GlobalClassInfo {
 
     /// Whether the body surely decides what the name is, so that no base class is asked for it.
     fn hides(&self, name: &str) -> bool {
-        let is_defined = self.methods.contains_key(name) && self.always_bound.contains(name);
+        let is_defined = self.methods.contains_key(name) && !self.may_be_missing.contains(name);
         is_defined || self.assigns(name)
     }
 }
@@ -1765,7 +1782,7 @@ fn build_program_model_with_state_inner(
                 resolved_bases: Vec::new(),
                 methods: BTreeMap::new(),
                 attributes: cls.attributes.clone(),
-                always_bound: cls.always_bound.clone(),
+                may_be_missing: cls.may_be_missing.clone(),
                 origin: cls.origin,
             });
         }
