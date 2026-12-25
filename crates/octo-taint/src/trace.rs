@@ -9,10 +9,10 @@ use octo_core::TraceStepKind;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Trace(Option<Arc<Node>>);
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 struct Node {
     step: TaintTraceStep,
     /// Steps up to and including this one.
@@ -92,6 +92,27 @@ impl Trace {
         steps.extend(self.backwards().map(|node| node.step.clone()));
         steps.reverse();
         steps
+    }
+}
+
+impl Eq for Trace {}
+
+impl PartialEq for Trace {
+    /// Compares only the steps the two do not share, one by one: as for [`Drop`], a long list
+    /// must not overflow the stack.
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        for (a, b) in self.backwards().zip(other.backwards()) {
+            if Arc::ptr_eq(a, b) {
+                break;
+            }
+            if a.step != b.step {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -209,10 +230,12 @@ mod tests {
     }
 
     #[test]
-    fn a_very_long_trace_is_dropped_without_recursion() {
+    fn a_very_long_trace_is_compared_and_dropped_without_recursion() {
         let steps = (0..200_000).map(|at| step(at, 0)).collect();
         let long = Trace::from_steps(steps);
         let shared = long.clone();
+        let equal = Trace::from_steps(long.to_vec());
+        assert!(equal == shared);
         drop(long);
         assert_eq!(shared.to_vec().len(), 200_000);
     }
