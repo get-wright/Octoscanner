@@ -283,6 +283,29 @@ struct Site<'a> {
     callee: &'a str,
 }
 
+/// How well an argument fits a parameter, the best first.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    Exact,
+    /// One of the types is not known.
+    Unknown,
+    Converted,
+    /// It is not known whether the conversion exists.
+    Doubtful,
+}
+
+/// The functions a call may mean.
+struct Found {
+    targets: Vec<FuncId>,
+    /// There are functions that the call may mean, even if none of them fits.
+    in_reach: bool,
+    tied: bool,
+    /// Set when they come from headers that were guessed, or may not fit: whether the call surely
+    /// means one.
+    certain: Option<bool>,
+    fit: Fit,
+}
+
 /// The methods that the classes of a method call bring, before the arguments choose.
 #[derive(Default)]
 struct Gathered {
@@ -919,17 +942,6 @@ fn fitting_overloads(
     (fitting, fit)
 }
 
-/// How well an argument fits a parameter, the best first.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Fit {
-    Exact,
-    /// One of the types is not known.
-    Unknown,
-    Converted,
-    /// It is not known whether the conversion exists.
-    Doubtful,
-}
-
 fn is_number_type(ty: &str) -> bool {
     !ty.is_empty() && ty.split(' ').all(is_number_type_word)
 }
@@ -982,18 +994,6 @@ fn fit(param: &str, arg: &str, conversion: impl Fn(&str, &str) -> Fit) -> Option
     let is_temporary = is_number_type(arg) || is_pointer(arg);
     let may_be_same = is_named && fit != Fit::Doubtful;
     (!is_changed || !is_temporary || may_be_same).then_some(fit)
-}
-
-/// The functions a call may mean.
-struct Found {
-    targets: Vec<FuncId>,
-    /// There are functions that the call may mean, even if none of them fits.
-    in_reach: bool,
-    tied: bool,
-    /// Set when they come from headers that were guessed, or may not fit: whether the call surely
-    /// means one.
-    certain: Option<bool>,
-    fit: Fit,
 }
 
 /// Joins [`Found::certain`] of two sets of targets.
