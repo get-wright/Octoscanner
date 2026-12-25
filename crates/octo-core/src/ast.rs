@@ -46,7 +46,22 @@ pub enum ContainerKind {
     DeclFn,
     DeclParen,
     StructField,
+    /// A Go type that is written with punctuation, which its children do not show.
+    Type(TypeForm),
     Other,
+}
+
+/// The form of such a type: `*T`, `[]T` and `chan T` all have the one child `T`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum TypeForm {
+    Pointer,
+    Slice,
+    Array,
+    Map,
+    Channel,
+    ReceiveChannel,
+    SendChannel,
+    Function,
 }
 
 /// Typed control-jump subtype discriminator so `pass`, `break`, and `continue` never conflate.

@@ -9,7 +9,7 @@ use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, ContainerKind, FileId,
     HoleKind, ImportedNames, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId, LiteralKind,
-    LoopKind, NormalizedAst, PatternHole,
+    LoopKind, NormalizedAst, PatternHole, TypeForm,
 };
 use rustc_hash::FxHashMap;
 use std::ops::ControlFlow;
@@ -686,7 +686,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         }
 
         // Leaf string/rune/number/bool/nil/iota/identifier nodes (no child recursion).
-        if let Some((ast_kind, detail)) = classify_go_kind(kind_str) {
+        if let Some((ast_kind, detail)) = classify_go_kind(node) {
             if !self.has_node_budget(span) {
                 return;
             }
@@ -1130,8 +1130,41 @@ fn node_span(node: Node<'_>) -> ByteSpan {
     ByteSpan::new(node.start_byte() as u32, node.end_byte() as u32)
 }
 
-fn classify_go_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
-    Some(match kind {
+/// Whether a node is a container without a kind of its own. A type written in place is one.
+pub(crate) fn is_type_or_other(detail: AstNodeDetail) -> bool {
+    matches!(
+        detail,
+        AstNodeDetail::Container(ContainerKind::Other | ContainerKind::Type(_))
+    )
+}
+
+fn type_form(node: Node<'_>) -> Option<TypeForm> {
+    Some(match node.kind() {
+        "pointer_type" => TypeForm::Pointer,
+        // Semgrep and OpenGrep read `[...]T` as `[]T`.
+        "slice_type" | "implicit_length_array_type" => TypeForm::Slice,
+        "array_type" => TypeForm::Array,
+        "map_type" => TypeForm::Map,
+        "function_type" => TypeForm::Function,
+        "channel_type" => {
+            // The arrow is in front of `chan`, behind it, or not there.
+            let mut cursor = node.walk();
+            match node.children(&mut cursor).position(|c| c.kind() == "<-") {
+                Some(0) => TypeForm::ReceiveChannel,
+                Some(_) => TypeForm::SendChannel,
+                None => TypeForm::Channel,
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn classify_go_kind(node: Node<'_>) -> Option<(AstNodeKind, AstNodeDetail)> {
+    if let Some(form) = type_form(node) {
+        let detail = AstNodeDetail::Container(ContainerKind::Type(form));
+        return Some((AstNodeKind::Container, detail));
+    }
+    Some(match node.kind() {
         "block" => (AstNodeKind::Block, AstNodeDetail::None),
         "package_clause" | "var_declaration" | "const_declaration" | "type_declaration" => {
             (AstNodeKind::Declaration, AstNodeDetail::None)
@@ -1234,16 +1267,9 @@ fn classify_go_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::TypeAssertion),
         ),
-        // Go type expressions & declarations (structural, non-gap).
-        "pointer_type"
-        | "slice_type"
-        | "array_type"
-        | "implicit_length_array_type"
-        | "map_type"
-        | "struct_type"
+        // The other Go type expressions & declarations (structural, non-gap).
+        "struct_type"
         | "interface_type"
-        | "channel_type"
-        | "function_type"
         | "generic_type"
         | "qualified_type"
         | "parenthesized_type"
