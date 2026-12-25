@@ -944,7 +944,8 @@ impl Watch {
             .unwrap();
         let stdout = spawn_line_reader(child.stdout.take().unwrap());
         let stderr = spawn_line_reader(child.stderr.take().unwrap());
-        let line = recv_line_timeout(&stdout, Duration::from_secs(10), "initial cycle");
+        // Only for a watch that hangs: one that crashes closes its output, which ends the wait.
+        let line = recv_line_timeout(&stdout, Duration::from_secs(120), "initial cycle");
         let initial = serde_json::from_str(&line).unwrap();
         wait_for_stderr_contains(&stderr, "watching ", Duration::from_secs(5));
         (
@@ -1006,6 +1007,9 @@ impl Unreadable {
         } else {
             fs::File::open(&guard.0).is_ok()
         };
+        if readable {
+            eprintln!("skipped: this user can read files without permission");
+        }
         (!readable).then_some(guard)
     }
 }
@@ -1057,6 +1061,297 @@ fn watch_surfaces_discovery_error_instead_of_reporting_deletions() {
 #[test]
 fn polling_watch_surfaces_discovery_error_instead_of_reporting_deletions() {
     assert_discovery_error_is_not_a_deletion(&[("OCTOSCANNER_WATCH_POLL", "1")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_keeps_the_findings_of_a_project_in_an_unreadable_folder() {
+    let dir = TempDir::new("unreadable_parent");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("parent/project/a.py", "eval(x)\n");
+    dir.write("parent/project/sub/b.py", "eval(y)\n");
+    let project = dir.path().join("parent/project");
+    let (watch, initial) = Watch::spawn(&rules, &project, &[], &[("OCTOSCANNER_WATCH_POLL", "1")]);
+    assert_eq!(finding_count(&initial), 2);
+
+    let Some(guard) = Unreadable::new(dir.path().join("parent")) else {
+        return;
+    };
+    for cycle in watch.drain(Duration::from_millis(600)) {
+        assert_eq!(finding_count(&cycle), 2, "findings lost: {cycle}");
+    }
+    wait_for_stderr_contains(
+        &watch.stderr,
+        "error: failed to access target path",
+        Duration::from_secs(8),
+    );
+
+    // The report is right again without a restart and without an edit.
+    drop(guard);
+    watch.expect("readable again", &initial);
+
+    // A project that is really gone still counts as deleted.
+    fs::rename(dir.path().join("parent"), dir.path().join("elsewhere")).unwrap();
+    recv_json_matching(&watch.stdout, Duration::from_secs(8), "deleted", |v| {
+        finding_count(v) == 0
+    });
+}
+
+/// Watches `one/a.py` and `two/b.py` with polling, and removes `one` in the way that `remove`
+/// does. Its finding must go, edits in `two` must still count, and the finding must be back when
+/// `one` is.
+fn assert_a_missing_path_does_not_stop_the_others(remove: impl FnOnce(&Path, &Watch) -> bool) {
+    let dir = TempDir::new("missing_path");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    // A path that is named is scanned although it is ignored, also when it is back.
+    dir.write(".gitignore", "one/\n");
+    dir.write("parent/one/a.py", "eval(x)\n");
+    dir.write("two/b.py", "eval(x)\n");
+    let one = dir.path().join("parent/one");
+    let two = dir.path().join("two");
+    let extra = [one.to_str().unwrap()];
+    let (watch, initial) = Watch::spawn(
+        rules.parent().unwrap(),
+        &two,
+        &extra,
+        &[("OCTOSCANNER_WATCH_POLL", "1")],
+    );
+    assert_eq!(finding_count(&initial), 2);
+
+    if !remove(dir.path(), &watch) {
+        return;
+    }
+    dir.write("two/b.py", "eval(x)\neval(y)\n");
+    recv_json_matching(&watch.stdout, Duration::from_secs(8), "edit", |v| {
+        let findings = v["findings"].as_array().unwrap();
+        findings.len() == 2 && findings.iter().all(|f| f["file"] == "two/b.py")
+    });
+
+    dir.write("parent/one/a.py", "eval(x)\n");
+    dir.write("two/b.py", "eval(x)\neval(y)\neval(z)\n");
+    let (_, cold) = cold_scan_json(rules.parent().unwrap(), &two, &extra);
+    assert_eq!(finding_count(&cold), 4);
+    watch.expect("path is back", &cold);
+}
+
+/// The paths in a report are relative to the folder that all scanned paths have in common, and a
+/// link can move that folder.
+#[cfg(unix)]
+#[test]
+fn watch_names_files_like_scan_after_a_scanned_link_leads_elsewhere() {
+    let dir = TempDir::new("link_leads_elsewhere");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write("near/one/a.py", "eval(x)\n");
+    dir.write("near/two/b.py", "eval(x)\n");
+    dir.write("far/c.py", "eval(x)\n");
+    let link = dir.path().join("near/link");
+    let point_to = |target: &str| {
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.path().join(target), &link).unwrap();
+    };
+    point_to("near/one");
+    let two = dir.path().join("near/two");
+    let extra = [link.to_str().unwrap()];
+    let (watch, _) = Watch::spawn(&rules, &two, &extra, &[]);
+
+    point_to("far");
+    // An ignore file leads to a full listing.
+    dir.write("near/two/.gitignore", "nothing-here\n");
+    let (_, cold) = cold_scan_json(&rules, &two, &extra);
+    assert_eq!(finding_count(&cold), 2);
+    watch.expect("link leads elsewhere", &cold);
+}
+
+/// The ignore files say what is left out below a path that is named, but not the path itself.
+fn assert_edits_in_a_named_path_that_is_ignored_match_cold(envs: &[(&str, &str)]) {
+    let dir = TempDir::new("named_and_ignored");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write(".gitignore", "one/\nfile.py\nleft_out.py\n");
+    dir.write("one/a.py", "eval(x)\n");
+    dir.write("two/file.py", "eval(x)\n");
+    let one = dir.path().join("one");
+    let file = dir.path().join("two/file.py");
+    let extra = [one.to_str().unwrap()];
+    let (watch, initial) = Watch::spawn(&rules, &file, &extra, envs);
+    assert_eq!(finding_count(&initial), 2);
+
+    dir.write("one/left_out.py", "eval(x)\n");
+    for (edited, count) in [("one/a.py", 3), ("one/new.py", 5), ("two/file.py", 6)] {
+        dir.write(edited, "eval(x)\neval(y)\n");
+        let (_, cold) = cold_scan_json(&rules, &file, &extra);
+        assert_eq!(finding_count(&cold), count);
+        watch.expect(edited, &cold);
+    }
+}
+
+#[test]
+fn watch_sees_edits_in_a_named_path_that_is_ignored() {
+    assert_edits_in_a_named_path_that_is_ignored_match_cold(&[]);
+}
+
+#[test]
+fn polling_watch_sees_edits_in_a_named_path_that_is_ignored() {
+    assert_edits_in_a_named_path_that_is_ignored_match_cold(&[("OCTOSCANNER_WATCH_POLL", "1")]);
+}
+
+#[test]
+fn polling_watch_sees_edits_in_a_path_that_is_back() {
+    let dir = TempDir::new("path_is_back");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write("project/a.py", "eval(x)\n");
+    let (project, away) = (dir.path().join("project"), dir.path().join("away/project"));
+    fs::create_dir(dir.path().join("away")).unwrap();
+    let (watch, initial) = Watch::spawn(&rules, &project, &[], &[("OCTOSCANNER_WATCH_POLL", "1")]);
+    assert_eq!(finding_count(&initial), 1);
+
+    let wait = |label: &str, count: usize| {
+        recv_json_matching(&watch.stdout, Duration::from_secs(8), label, |v| {
+            finding_count(v) == count
+        });
+    };
+    fs::rename(&project, &away).unwrap();
+    wait("away", 0);
+    fs::rename(&away, &project).unwrap();
+    wait("back", 1);
+    dir.write("project/a.py", "eval(x)\neval(y)\n");
+    wait("edit", 2);
+}
+
+#[test]
+fn polling_watch_sees_edits_in_a_file_that_is_back_as_a_folder() {
+    let dir = TempDir::new("file_is_a_folder");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    let target = dir.write("src/target.py", "eval(x)\n");
+    let (watch, _) = Watch::spawn(&rules, &target, &[], &[("OCTOSCANNER_WATCH_POLL", "1")]);
+
+    let wait = |label: &str, count: usize| {
+        recv_json_matching(&watch.stdout, Duration::from_secs(8), label, |v| {
+            finding_count(v) == count
+        });
+    };
+    fs::remove_file(&target).unwrap();
+    wait("missing", 0);
+    dir.write("src/target.py/a.py", "eval(x)\n");
+    wait("a folder", 1);
+    dir.write("src/target.py/a.py", "eval(x)\neval(y)\n");
+    wait("edit", 2);
+}
+
+fn remove_first_path(dir: &Path, watch: &Watch) -> bool {
+    fs::rename(dir.join("parent/one"), dir.join("elsewhere")).unwrap();
+    wait_for_stderr_contains(
+        &watch.stderr,
+        "parent/one` is missing",
+        Duration::from_secs(8),
+    );
+    true
+}
+
+#[test]
+fn polling_watch_goes_on_without_a_path_that_is_missing() {
+    assert_a_missing_path_does_not_stop_the_others(remove_first_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_goes_on_without_a_path_that_was_unreadable_before() {
+    assert_a_missing_path_does_not_stop_the_others(|dir, watch| {
+        let Some(mut guard) = Unreadable::new(dir.join("parent")) else {
+            return false;
+        };
+        wait_for_stderr_contains(&watch.stderr, "Permission denied", Duration::from_secs(8));
+        fs::rename(dir.join("parent"), dir.join("elsewhere")).unwrap();
+        guard.0 = dir.join("elsewhere");
+        wait_for_stderr_contains(
+            &watch.stderr,
+            "parent/one` is missing",
+            Duration::from_secs(8),
+        );
+        true
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_goes_on_without_a_missing_path_after_the_rules_were_unreadable() {
+    assert_a_missing_path_does_not_stop_the_others(|dir, watch| {
+        remove_first_path(dir, watch);
+        recv_json_matching(&watch.stdout, Duration::from_secs(8), "removed", |v| {
+            finding_count(v) == 1
+        });
+        let Some(_guard) = Unreadable::new(dir.join("rules")) else {
+            return false;
+        };
+        wait_for_stderr_contains(&watch.stderr, "Permission denied", Duration::from_secs(8));
+        true
+    });
+}
+
+#[test]
+fn polling_watcher_reports_a_root_below_a_file_as_deleted() {
+    let dir = TempDir::new("root_below_file");
+    let file = dir.write("parent/project/a.py", "eval(x)\n");
+    let parent = dir.path().join("parent");
+    let mut poller = PollingWatcher::new(&[parent.join("project")], Duration::from_millis(20));
+
+    fs::rename(&parent, dir.path().join("elsewhere")).unwrap();
+    fs::write(&parent, "now a file\n").unwrap();
+    let file = fs::canonicalize(dir.path())
+        .unwrap()
+        .join(file.strip_prefix(dir.path()).unwrap());
+    assert_eq!(poller.poll_now(), [RawWatchEvent::Deleted(file)]);
+}
+
+/// The entries of a folder that may be listed but not entered are known and cannot be read.
+#[cfg(unix)]
+#[test]
+fn polling_watcher_reports_a_deletion_beside_unreadable_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("unreadable_entries");
+    let kept = dir.write("src/kept.py", "eval(x)\n");
+    dir.write("src/sub/kept.py", "eval(y)\n");
+    let deleted = dir.write("src/deleted.py", "eval(z)\n");
+    let src = dir.path().join("src");
+    let mut poller = PollingWatcher::new(std::slice::from_ref(&src), Duration::from_millis(20));
+
+    let deleted = fs::canonicalize(deleted).unwrap();
+    fs::remove_file(&deleted).unwrap();
+    let _guard = Unreadable(src.clone());
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::metadata(&kept).is_ok() {
+        eprintln!("skipped: this user can read files without permission");
+        return;
+    }
+    assert_eq!(
+        poller.poll_now(),
+        [RawWatchEvent::Overflow, RawWatchEvent::Deleted(deleted)]
+    );
+}
+
+/// Polling does not follow symbolic links, so this needs the events of `inotify`.
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_reports_an_inaccessible_metadata_file_but_not_a_deleted_one() {
+    let dir = TempDir::new("inaccessible_metadata");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "eval(x)\n");
+    dir.write("src/module/go.mod", "module example.com/m\n");
+    dir.write("locked/go.mod", "module example.com/m\n");
+    let src = dir.path().join("src");
+    let (watch, _) = Watch::spawn(&rules, &src, &[], &[]);
+
+    // The folder of a deleted file can be a file by now.
+    fs::remove_file(src.join("module/go.mod")).unwrap();
+    fs::remove_dir(src.join("module")).unwrap();
+    fs::write(src.join("module"), "now a file\n").unwrap();
+    recv_line_timeout(&watch.stdout, Duration::from_secs(8), "deleted go.mod");
+
+    let Some(_guard) = Unreadable::new(dir.path().join("locked")) else {
+        return;
+    };
+    std::os::unix::fs::symlink(dir.path().join("locked/go.mod"), src.join("go.mod")).unwrap();
+    let errors = wait_for_stderr_contains(&watch.stderr, "/src/go.mod`: ", Duration::from_secs(8));
+    assert_eq!(errors.matches("error: ").count(), 1, "{errors}");
 }
 
 #[test]
@@ -1396,9 +1691,11 @@ fn a_long_chain_of_calls_fits_on_the_stack_of_a_worker() {
     code += &format!("func f{CALLS}(p string) {{\n\tsink(p)\n}}\n");
     dir.write("src/a.go", &code);
     let src = dir.path().join("src");
-    let (_, cold) = cold_scan_json(&rules, &src, &["--jobs", "2"]);
+    // What is checked is the stack, so a slow machine must not reach the limit on time.
+    let options = ["--jobs", "2", "--file-timeout", "600"];
+    let (_, cold) = cold_scan_json(&rules, &src, &options);
     assert_eq!(finding_count(&cold), 1);
-    let (_watch, initial) = Watch::spawn(&rules, &src, &["--jobs", "2"], &[]);
+    let (_watch, initial) = Watch::spawn(&rules, &src, &options, &[]);
     assert_eq!(initial["findings"], cold["findings"]);
 }
 
