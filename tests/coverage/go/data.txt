@@ -2172,6 +2172,33 @@ func inLoop() {
 	sink(*p) //~ report
 }
 
+=== pointer-in-a-field-written-in-a-call
+package m
+
+type box struct{ p *string }
+
+func (b *box) set()   { *b.p = src() }
+func set(b *box)      { *b.p = src() }
+func clean(b *box)    { *b.p = "ok" }
+func copied(q **string) {
+	r := *q
+	*r = src()
+}
+
+func f() {
+	x, y, z, v := "ok", "ok", "ok", "ok"
+	a, b, c := box{p: &x}, box{p: &y}, box{p: &z}
+	a.set()
+	sink(x) //~ report, gap no-issue: a called function that writes through a pointer in a field
+	set(&b)
+	sink(y) //~ report, gap no-issue: a called function that writes through a pointer in a field
+	clean(&c)
+	sink(z)
+	p := &v
+	copied(&p)
+	sink(v) //~ report, gap no-issue: a called function that copies what a pointer to a pointer has
+}
+
 === struct-replaced-with-field
 package m
 
