@@ -3452,6 +3452,32 @@ fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
     );
 }
 
+/// `T a(b);` in a function declares an object unless `b` can only be a type. It is a guess, and
+/// reported, if nothing is known about `b`.
+#[test]
+fn an_object_with_an_unknown_argument_is_reported() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let cases = [
+        ("a(LIMIT)", true, true),
+        ("a(LIMIT, n)", true, false),
+        ("a(n)", true, false),
+        ("a(Row)", false, false),
+        ("a(int)", false, false),
+        ("a(Other &b)", false, false),
+    ];
+    for (declared, is_object, is_guess) in cases {
+        let code = format!(
+            "struct Row {{}};\nvoid f(int n) {{\n    Text {declared};\n    a = src();\n    sink(a);\n}}\n"
+        );
+        let files = [("a.cpp", code.as_str())];
+        let scan = scan(&rules, &files, &[]);
+        let found = lines("a.cpp", if is_object { &[5] } else { &[] });
+        let guessed: &[&str] = if is_guess { &[declared] } else { &[] };
+        assert_eq!(scan.findings(), found, "{declared}");
+        assert_eq!(scan.gaps(&files), gap_sites("a.cpp", guessed), "{declared}");
+    }
+}
+
 /// A call that needs a conversion or a default argument is followed, and only reported if several
 /// overloads remain. What lands in `...` is not followed.
 #[test]
