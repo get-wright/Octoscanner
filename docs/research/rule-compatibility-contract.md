@@ -186,12 +186,12 @@ Every match has one range of code. How the entries of a `patterns` combine, as S
 3. Three or more are combined from last to first: the last two, then their smaller range with the pattern before them, and so on. `pattern-inside` comes after all of them, wherever it is written. So the smallest range is reported, and two that lie side by side inside a third do not match. The order in the rule only matters where two ranges overlap and neither lies inside the other: for `start()`, `probe()`, `end()`, the patterns `start()` + `probe()`, `probe()` + `end()` and `probe()` match in this order, but not with `probe()` first.
 4. Each small match inside a large one is reported, and once however many large ones are around it.
 5. Each alternative of a `pattern-either` counts on its own.
-6. `pattern-inside` has to lie around the range that is left, or be the same. It is the range itself only where nothing else has to match: alone in a `patterns`, or as an alternative without a `pattern` beside it. Several of them combine like patterns do. A `patterns` or an alternative that has only `pattern-inside` lies around the others in the same way, unless a focus inside gives it a range of its own. If a `pattern-either` has both kinds, the first of its matches in the file decides whether it is combined with the patterns or after them, which only matters where ranges overlap.
+6. `pattern-inside` has to lie around the range that is left, or be the same. It is the range itself only where nothing else has to match: alone in a `patterns`, or as an alternative without a `pattern` beside it. Several of them combine like patterns do. A `patterns` or an alternative that has only `pattern-inside` lies around the others in the same way, unless a focus inside gives it a range of its own. If a `pattern-either` has both kinds, the first alternative that matches anything decides whether it is combined with the patterns or after them, which only matters where ranges overlap.
 7. `pattern-not` removes a match only when it has the same range, so it does not see the larger patterns. `pattern-not-inside` removes it when it has the same range or lies around it. Both compare the metavariables that the match has, and look at the range before the focus of their own `patterns` is applied.
 8. `focus-metavariable` leaves the smaller of the range and the code of the metavariable, and nothing where they lie apart. It is applied last. Of a `patterns` inside another one, the outer one sees only the range that is left.
 9. The range of a source, sink or sanitizer is found in the same way.
 
-Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with two known gaps: a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments, and a sink that is a single value inside a call (`$X` in `sink($A, $X)`) checks all arguments of the call, but misses a source that is written there itself.
+Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with known gaps: a decorator is not part of the range of its function or class, `...` in a class body reaches into methods, a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments, and a sink that is a single value inside a call (`$X` in `sink($A, $X)`) checks all arguments of the call, but misses a source that is written there itself.
 
 ### Rejected when rules are compiled
 
@@ -207,7 +207,7 @@ Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with two
 - Text the language parser rejects, including these forms, some of which Semgrep accepts: `<... ...>`; Go type declarations, `switch $X { ... }`, `select { ... }` and function literals with an unparenthesized result; `...` inside a `case` of a C or C++ `switch`, `{...}` initializers, compound literals and `enum` bodies.
 - `...` as lambda parameters, a case pattern, the members of an aggregate type, or a Go function name.
 
-`E_FOCUS_UNBOUND` covers a focus on a metavariable that a positive term does not bind, C++ template arguments included. `E_RULE_SHAPE`, `E_DUPLICATE_RULE_ID` and `E_UNSUPPORTED_OPTION` are as described above.
+`E_FOCUS_UNBOUND` covers a focus on a metavariable that a positive term does not bind, C++ template arguments included. A formula instead of a pattern in `pattern-inside` is `E_RULE_SHAPE`. `E_RULE_SHAPE`, `E_DUPLICATE_RULE_ID` and `E_UNSUPPORTED_OPTION` are as described above.
 
 ### Known limits
 
@@ -216,6 +216,7 @@ Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with two
 - `from a import c` does not match `from a.b import c`, and `a.x = $V` does not match `x = v` after `from a import x`; Semgrep reports both.
 - Constants are not propagated.
 - A `with` rule with two items does not match two nested `with` statements.
+- C and C++: a sink with `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
 - Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.

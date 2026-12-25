@@ -1316,3 +1316,23 @@ b()
 c()
 d()
 e()
+
+=== range-not-inside-with-a-decorator
+--- rule
+patterns:
+  - pattern: |
+      @route(...)
+      def $F(...):
+          ...
+  - pattern-not-inside: |
+      def $F(...):
+          ...
+          check(...)
+          ...
+--- a.py
+@route("/a") #~ clean, gap no-issue: a decorator is not part of the range of its function
+def a():
+    check(1)
+@route("/b") #~ report
+def b():
+    pass

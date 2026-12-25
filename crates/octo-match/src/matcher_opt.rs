@@ -550,14 +550,14 @@ impl<'a> OptRuleMatcher<'a> {
                         continue;
                     };
                     let mut around = self.eval_pattern_ref(nref, sc);
-                    let pairs = self.nested_pairs(&mut matches, &mut around);
+                    let mut excluded = vec![false; matches.len()];
+                    let ast = self.ast;
+                    self.for_nested(&mut matches, &mut around, |at, hit, neg| {
+                        excluded[at] = excludes(ast, &neg.env, &hit.env, surely);
+                        excluded[at]
+                    });
                     if self.aborted() {
                         return Vec::new();
-                    }
-                    let mut excluded = vec![false; matches.len()];
-                    for (m, neg) in pairs {
-                        excluded[m] = excluded[m]
-                            || excludes(self.ast, &around[neg].env, &matches[m].env, surely);
                     }
                     let mut excluded = excluded.into_iter();
                     matches.retain(|_| excluded.next() == Some(false));
@@ -591,49 +591,50 @@ impl<'a> OptRuleMatcher<'a> {
 
     /// The hits of `inner` that lie in a hit of `outer` and bind the same, once for each such hit.
     fn join_nested(&mut self, inner: &mut [MatchHit], outer: &mut [MatchHit]) -> Vec<MatchHit> {
-        let pairs = self.nested_pairs(inner, outer).into_iter();
-        let pairs = pairs.map(|(hit, around)| (&inner[hit], &outer[around]));
-        pairs
-            .filter(|(hit, around)| hit.may_lie_in(around))
-            .filter_map(|(hit, around)| {
-                let env = merge_slots(self.ast, &hit.env, &around.env)?;
-                Some(hit.inside(around, env))
-            })
-            .collect()
+        let ast = self.ast;
+        let mut joined = Vec::new();
+        self.for_nested(inner, outer, |_, hit, around| {
+            if hit.may_lie_in(around)
+                && let Some(env) = merge_slots(ast, &hit.env, &around.env)
+            {
+                joined.push(hit.inside(around, env));
+            }
+            false
+        });
+        joined
     }
 
-    /// Where each hit of `inner` is that lies in a hit of `outer`, and where that one is. Sorts both
-    /// lists, then sweeps over them.
-    fn nested_pairs(
+    /// Calls `visit` for each hit of `inner`, with its place, and each hit of `outer` that it lies in,
+    /// until `visit` says that this one is settled. Sorts both lists, then sweeps over them.
+    fn for_nested(
         &mut self,
         inner: &mut [MatchHit],
         outer: &mut [MatchHit],
-    ) -> Vec<(usize, usize)> {
-        let mut pairs = Vec::new();
+        mut visit: impl FnMut(usize, &MatchHit, &MatchHit) -> bool,
+    ) {
         if outer.is_empty() {
-            return pairs;
+            return;
         }
         sort_hits_by_range(inner);
         sort_hits_by_range(outer);
         // Those that start before the current hit and reach it.
-        let mut active: Vec<(usize, ByteSpan)> = Vec::new();
-        let mut upcoming = outer.iter().map(MatchHit::range).enumerate().peekable();
+        let mut active: Vec<&MatchHit> = Vec::new();
+        let mut upcoming = outer.iter().peekable();
         for (at, hit) in inner.iter().enumerate() {
             let range = hit.range();
-            while let Some(around) = upcoming.next_if(|(_, o)| o.start <= range.start) {
+            while let Some(around) = upcoming.next_if(|o| o.range().start <= range.start) {
                 active.push(around);
             }
-            active.retain(|(_, around)| around.end >= range.start);
-            for &(around, span) in &active {
+            active.retain(|around| around.range().end >= range.start);
+            for around in &active {
                 if !self.tick() {
-                    return Vec::new();
+                    return;
                 }
-                if span.contains(range) {
-                    pairs.push((at, around));
+                if around.range().contains(range) && visit(at, hit, around) {
+                    break;
                 }
             }
         }
-        pairs
     }
 
     fn eval_pattern_ref(&mut self, pref: &PatternRef, target_slots: usize) -> Vec<MatchHit> {
