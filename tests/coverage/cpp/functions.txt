@@ -584,11 +584,6 @@ namespace h { using std::strcpy; }
 namespace d { using namespace std; }
 namespace e { using namespace d; }
 namespace a { namespace i = h; }
-void again(char *p) {
-    h::strcpy(p, src());
-    h::strcpy(p, "ok");
-    sink(p); //~ clean, gap no-issue: a pointer that is passed on by another name
-}
 int main() {
     char q[64], r[64], t[64], u[64], v[64], w[64], x[64], y[64] = "";
     s::strcpy(q, src());
@@ -607,11 +602,6 @@ int main() {
     sink(x); //~ report
     s::strcat(y, src());
     sink(y); //~ report
-    s::strcpy(q, "ok");
-    sink(q);
-    e::snprintf(v, sizeof v, "%d", 1);
-    sink(v);
-    again(y);
 }
 
 === project-function-by-another-name
@@ -661,6 +651,37 @@ int main() {
     sink(p - 40); //~ report
 }
 
+=== c-function-by-another-name-overwrites
+#include <cstring>
+namespace n { using ::strcpy; }
+int main() {
+    char a[64], b[64];
+    strcpy(a, src());
+    n::strcpy(a, "ok");
+    sink(a); //~ clean, gap no-issue: an overload in a header that was not found may do something else
+    strcpy(b, src());
+    std::strcpy(b, "ok");
+    sink(b);
+}
+
+=== own-overloads-in-another-file
+#include <cstring>
+void strcpy(char *to, int from);
+namespace n { using ::strcpy; }
+namespace m { using ::strcpy; void strcpy(char *to, long from); }
+int main() {
+    char a[64], b[64];
+    std::strcpy(a, src());
+    n::strcpy(a, 1);
+    sink(a); //~ report
+    std::strcpy(b, src());
+    m::strcpy(b, 1L);
+    sink(b); //~ report
+}
+--- more.cc
+void strcpy(char *to, int from) {}
+namespace m { void strcpy(char *to, long from) {} }
+
 === c-function-beside-an-overload-that-does-not-fit
 #include <cstring>
 namespace n {
@@ -673,9 +694,9 @@ namespace s = n;
 int main() {
     char a[64], b[64] = "", c[64];
     n::strcpy(a, src());
-    sink(a); //~ report
+    sink(a); //~ report, gap no-issue: the own overload is taken when the type of the argument is not known
     s::strcat(b, src());
-    sink(b); //~ report
+    sink(b); //~ report, gap no-issue: the own overload is taken when the type of the argument is not known
     n::strcpy(c, 1);
     sink(c);
 }

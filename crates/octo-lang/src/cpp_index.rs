@@ -17,7 +17,7 @@ use crate::cpp_cfg::{
     is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
     strip_template_args, without_value,
 };
-use crate::cpp_names::{is_library_name, written_name};
+use crate::cpp_names::written_name;
 use crate::header_lookup::{Fitting, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude};
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
@@ -1287,13 +1287,8 @@ pub fn build_cpp_program_model_from_summaries(
                 // Case D: Qualified (`ns::f`, `::f`, `Widget::helper`) or unqualified free call (`f`).
                 // Of the overloads that several namespaces bring, the arguments choose.
                 let mut candidate_idxs: Vec<usize> = Vec::new();
-                // A `using ::f` beside the project's own `f` may bring a library function too.
-                let mut may_be_library = false;
                 for name in &call.callee_names {
-                    let known = functions_named(strip_template_args(name), f);
-                    may_be_library |=
-                        known.is_empty() && name.starts_with("::") && is_library_name(name);
-                    candidate_idxs.extend(known);
+                    candidate_idxs.extend(functions_named(strip_template_args(name), f));
                 }
 
                 if !candidate_idxs.is_empty() {
@@ -1340,7 +1335,6 @@ pub fn build_cpp_program_model_from_summaries(
                                 None,
                             ));
                         }
-                        let certain = if may_be_library { Some(false) } else { certain };
                         let resolution = resolution_of(targets, false, certain);
                         call_graph.insert_site(
                             site_key,

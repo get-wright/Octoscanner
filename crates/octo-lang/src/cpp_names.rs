@@ -753,19 +753,14 @@ pub(crate) fn written_name(ast: &NormalizedAst, callee: AstNodeId) -> String {
     parts.join("::")
 }
 
-/// Whether `name` can be the one of a library function: these are global or in `std`.
-pub(crate) fn is_library_name(name: &str) -> bool {
-    !without_std_prefix(name).contains("::")
-}
-
-/// The name to look up what a library function does. After `namespace s = std;`, `s::f` is
-/// `::std::f`. Any other name is what is written.
+/// The name to look up what a library function does. These are global or in `std`, so after
+/// `namespace s = std;`, `s::f` is `::std::f`. Any other name is what is written.
 pub(crate) fn library_name(ast: &NormalizedAst, callee: AstNodeId) -> String {
     let written = written_name(ast, callee);
     let meant = ast.names.of(callee).filter(|meant| meant.certain);
     let meant = meant.map(|meant| format!("::{}", ast.names.text(meant.name).replace('.', "::")));
     let mut names = std::iter::once(written.clone()).chain(meant);
-    let library = names.find(|name| is_library_name(name));
+    let library = names.find(|name| !without_std_prefix(name).contains("::"));
     library.unwrap_or(written)
 }
 

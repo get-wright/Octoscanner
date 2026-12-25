@@ -1282,6 +1282,25 @@ fn a_cpp_name_that_may_mean_another_function_too_is_still_a_library_function() {
     }
 }
 
+/// A library function that is known only by its meaning does not make a buffer clean: the project
+/// may declare an overload where the scan does not see it.
+#[test]
+fn a_cpp_call_by_another_name_removes_no_taint() {
+    for names in [
+        "#include \"missing.h\"\nnamespace n { using ::strcpy; }",
+        "void strcpy(char *, int); namespace n { using ::strcpy; }\n",
+        "namespace n { using ::strcpy; void strcpy(char *, int); }\n",
+    ] {
+        let calls = "::strcpy(b, src()); n::strcpy(b, 1); sink(b);";
+        let source = format!("{names}\nvoid f() {{ char b[9]; {calls} }}\n");
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[3]);
+    }
+    // Not a library function: `scrub` is declared, but its body is not in the scan.
+    let own = "int scrub(int); namespace n { using ::scrub; int scrub(char *) { return 0; } }";
+    let source = format!("{own}\nvoid f() {{ char *p = src(); sink(n::scrub(p)); }}\n");
+    assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[]);
+}
+
 /// What a call does is known only if its name surely is the one of a library function.
 #[test]
 fn a_cpp_call_that_is_perhaps_a_library_function_is_reported() {
