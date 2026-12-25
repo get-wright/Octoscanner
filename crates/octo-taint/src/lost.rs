@@ -139,7 +139,7 @@ impl State for OriginEnv {
     type Value = Origins;
 
     fn value(&self, var: VarBase) -> Origins {
-        self.get(var).copied().unwrap_or(0)
+        Env::value(self, var)
     }
 
     fn gained(&self, var: VarBase, before: &Origins) -> bool {
@@ -687,7 +687,7 @@ impl Function<'_> {
         }
         let origins = match &value.kind {
             RvalKind::Var(_) if self.specs.is_base_cleared(value, span) => 0,
-            RvalKind::Var(lval) => env.get(lval.base).copied().unwrap_or(0),
+            RvalKind::Var(lval) => env.value(lval.base),
             RvalKind::Literal => 0,
             RvalKind::Unary(inner) => self.eval(inner, env),
             RvalKind::Binary(left, right) => self.eval(left, env) | self.eval(right, env),
@@ -718,7 +718,7 @@ impl Function<'_> {
             && self.cfg.nesting.shared.contains(&symbol)
         {
             // What this function put there is replaced, but another may have run in between.
-            let replaced = env.get(dst.base).copied().unwrap_or(0);
+            let replaced = env.value(dst.base);
             let own = self.own_bits(symbol);
             self.unsupported(
                 dst.origin.file,

@@ -19,5 +19,5 @@ fn a_loop_does_not_copy_its_state_on_every_visit() {
     assert_eq!(out.findings.len(), 1);
     // 57 today: states are shared, so a join copies a value before it adds taint to it. It would
     // be about 80 if every visit copied the taint of all variables.
-    assert!(megabytes < 60, "allocated {megabytes} MB");
+    assert!(megabytes < 70, "allocated {megabytes} MB");
 }

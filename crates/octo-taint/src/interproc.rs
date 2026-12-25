@@ -1490,7 +1490,7 @@ impl State for SymEnv {
     type Value = SymShape;
 
     fn value(&self, var: VarBase) -> SymShape {
-        self.get(var).cloned().unwrap_or_default()
+        Env::value(self, var)
     }
 
     fn gained(&self, var: VarBase, before: &SymShape) -> bool {
@@ -4077,6 +4077,8 @@ impl<'a> InterprocTransferCtx<'a> {
             return;
         }
         let is_written_through = self.written_through.contains(&VarBase::Local(sym));
+        // Before the value is asked for: a variable that was written with something clean may have
+        // no entry, and the caller has to know that it was written.
         if let ParamRef::Captured(idx) = param
             && is_written_through
         {

@@ -15,8 +15,34 @@ fn lines(n: usize, line: &str) -> String {
     (0..n).map(|i| line.replace('#', &i.to_string())).collect()
 }
 
+struct LongFunction {
+    name: &'static str,
+    code: String,
+    /// Also runs the search for lost taint, which has states of its own.
+    finds_lost_taint: bool,
+}
+
+impl LongFunction {
+    fn new(name: &'static str, code: String) -> Self {
+        Self {
+            name,
+            code,
+            finds_lost_taint: true,
+        }
+    }
+
+    /// For many cases in a loop. The search takes minutes there, because it does not visit the
+    /// blocks in their order.
+    fn without_lost_taint(self) -> Self {
+        Self {
+            finds_lost_taint: false,
+            ..self
+        }
+    }
+}
+
 /// Scans each function in a file of its own and expects one finding.
-fn expect_findings(extension: &str, functions: &[(&str, String)]) {
+fn expect_findings(extension: &str, functions: &[LongFunction]) {
     let dir = std::env::temp_dir().join(format!(
         "octoscanner_long_functions_{}_{extension}",
         std::process::id()
@@ -29,16 +55,19 @@ fn expect_findings(extension: &str, functions: &[(&str, String)]) {
          pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}]",
     )
     .unwrap();
-    for (name, code) in functions {
+    for LongFunction {
+        name,
+        code,
+        finds_lost_taint,
+    } in functions
+    {
         let file = dir.join(format!("{name}.{extension}"));
         fs::write(&file, code).unwrap();
         let limit = format!("ulimit -v {}; exec \"$0\" \"$@\"", MEBIBYTES * 1024);
         let output = Command::new("sh")
             .args(["-c", &limit, env!("CARGO_BIN_EXE_octoscanner"), "scan"])
             .args(["--jobs", "1", "--format", "json"])
-            // The search for lost taint has states of its own. It takes minutes for many cases in
-            // a loop, because it does not visit the blocks in their order.
-            .args((*name != "cases").then_some("--report-lost-taint"))
+            .args(finds_lost_taint.then_some("--report-lost-taint"))
             .arg("--rules")
             .args([&rules, &file])
             .output()
@@ -65,18 +94,18 @@ fn long_python_functions_are_analysed() {
     expect_findings(
         "py",
         &[
-            ("clean", format!("def f(x):\n{clean}    sink(src())\n")),
-            ("tainted", format!("def f(x):\n{tainted}    sink(p0)\n")),
-            (
+            LongFunction::new("clean", format!("def f(x):\n{clean}    sink(src())\n")),
+            LongFunction::new("tainted", format!("def f(x):\n{tainted}    sink(p0)\n")),
+            LongFunction::new(
                 "looped",
                 format!("def f(x):\n    while x:\n{looped}    sink(p0)\n"),
             ),
-            (
+            LongFunction::new(
                 "cases",
                 format!(
                     "def f(x):\n    while x:\n        if x == -1:\n            pass\n{cases}    sink(p0)\n"
                 ),
-            ),
+            ).without_lost_taint(),
         ],
     );
 }
@@ -92,20 +121,21 @@ fn long_go_functions_are_analysed() {
     expect_findings(
         "go",
         &[
-            ("clean", function(format!("{clean}sink(src())\n"))),
-            ("tainted", function(format!("{tainted}sink(p0)\n"))),
-            (
+            LongFunction::new("clean", function(format!("{clean}sink(src())\n"))),
+            LongFunction::new("tainted", function(format!("{tainted}sink(p0)\n"))),
+            LongFunction::new(
                 "looped",
                 function(format!(
                     "{variables}for x != \"\" {{\n{looped}}}\nsink(p0)\n"
                 )),
             ),
-            (
+            LongFunction::new(
                 "cases",
                 function(format!(
                     "{variables}for x != \"\" {{\nswitch x {{\n{cases}}}\n}}\nsink(p0)\n"
                 )),
-            ),
+            )
+            .without_lost_taint(),
         ],
     );
 }
@@ -121,18 +151,19 @@ fn long_c_functions_are_analysed() {
     expect_findings(
         "c",
         &[
-            ("clean", function(format!("{clean}sink(src());\n"))),
-            ("tainted", function(format!("{tainted}sink(p0);\n"))),
-            (
+            LongFunction::new("clean", function(format!("{clean}sink(src());\n"))),
+            LongFunction::new("tainted", function(format!("{tainted}sink(p0);\n"))),
+            LongFunction::new(
                 "looped",
                 function(format!("{variables}while (x) {{\n{looped}}}\nsink(p0);\n")),
             ),
-            (
+            LongFunction::new(
                 "cases",
                 function(format!(
                     "{variables}while (x) {{ switch (*x) {{\n{cases}}} }}\nsink(p0);\n"
                 )),
-            ),
+            )
+            .without_lost_taint(),
         ],
     );
 }

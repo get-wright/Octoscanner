@@ -32,21 +32,28 @@ impl std::ops::BitOrAssign for Change {
     }
 }
 
-/// What a variable holds. The default is what one without an entry in the state holds.
+/// What a variable holds. The default tells nothing about it.
 pub(crate) trait Value: Clone + Default + Eq {
-    /// Whether it has no taint. It may still tell something, such as that a field was cleaned.
+    /// Whether it has no taint. It may still tell something, see [`Env`].
     fn is_clean(&self) -> bool;
     /// How many levels of parts it has.
     fn depth(&self) -> usize;
 }
 
-/// The value of every variable of which something is known. A clean one has no entry as a rule.
+/// What every variable holds. One of which nothing is known has no entry: its value is the default,
+/// and an entry never holds the default. A variable can be clean and still have an entry. After
+/// `x.f = "k"` it tells that `x.f` is clean, whatever is stored in `x` later.
 #[derive(Clone, Default)]
 pub(crate) struct Env<V>(HashTrieMap<VarBase, Rc<V>, RcK, FxBuildHasher>);
 
 impl<V: Value> Env<V> {
     pub(crate) fn get(&self, var: VarBase) -> Option<&V> {
         self.0.get(&var).map(|value| &**value)
+    }
+
+    /// What `var` holds, which is the default if it has no entry.
+    pub(crate) fn value(&self, var: VarBase) -> V {
+        self.get(var).cloned().unwrap_or_default()
     }
 
     pub(crate) fn set(&mut self, var: VarBase, value: V) {
@@ -81,9 +88,9 @@ impl<V: Value> Env<V> {
         }
     }
 
-    /// Joins the state that comes from another block into this one. `join` gets the value here and
-    /// the tainted one that comes in, and returns both joined. A clean one that comes in changes
-    /// nothing.
+    /// Joins the state that comes from another block into this one. `join` gets the value here,
+    /// or the default if there is none, and the tainted one that comes in. It returns both joined,
+    /// cut to `max_depth` levels of parts. A clean value that comes in changes nothing.
     ///
     /// The result is a copy of the larger state with what only the other has. In a loop that is the
     /// one that comes in, and all blocks share it: if each added the variables to its own state,
@@ -94,12 +101,14 @@ impl<V: Value> Env<V> {
         max_depth: usize,
         mut join: impl FnMut(&V, &V) -> (V, Change),
     ) -> Change {
-        // A join cuts what is deeper, also if the value here is the same or there is none.
+        // What is deeper has to go through `join` to be cut, also if the value here is the same or
+        // there is none.
         let fits = |value: &V| value.depth() <= max_depth;
         let is_incoming_larger = incoming.0.size() >= self.0.size();
         let larger = if is_incoming_larger { incoming } else { &*self };
         let mut joined = larger.clone();
         let mut changed = Change::None;
+        let nothing = V::default();
         let mut in_both = 0;
         for (&var, added) in &incoming.0 {
             let known = self.0.get(&var);
@@ -108,35 +117,35 @@ impl<V: Value> Env<V> {
                 // Quick for a value that both states share.
                 Some(known) if known == added && fits(added) => continue,
                 known if added.is_clean() => known.cloned(),
-                None if fits(added) => Some(Rc::clone(added)),
-                None => Some(Rc::new(join(&V::default(), added).0)),
-                Some(known) => {
-                    let (both, change) = join(known, added);
+                None if fits(added) => {
+                    changed = Change::Taint;
+                    Some(Rc::clone(added))
+                }
+                known => {
+                    let (both, change) = join(known.map_or(&nothing, |known| &**known), added);
                     changed |= change;
                     Some(Rc::new(both))
                 }
             };
-            let held = if is_incoming_larger {
+            let in_joined = if is_incoming_larger {
                 Some(added)
             } else {
                 known
             };
-            if both.as_ref() != held {
+            if both.as_ref() != in_joined {
                 match both {
                     Some(both) => joined.0.insert_mut(var, both),
                     None => _ = joined.0.remove_mut(&var),
                 }
             }
         }
+        // Skipped when the incoming state has every variable, as it mostly does in a loop.
         if is_incoming_larger && in_both < self.0.size() {
             for (&var, known) in &self.0 {
                 if !incoming.0.contains_key(&var) {
                     joined.0.insert_mut(var, Rc::clone(known));
                 }
             }
-        }
-        if joined.0.size() > self.0.size() {
-            changed = Change::Taint;
         }
         *self = joined;
         changed
@@ -187,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_variable_has_no_entry() {
+    fn a_variable_of_which_nothing_is_known_has_no_entry() {
         let mut env = env(&[(0, 0), (1, 1), (2, 2)]);
         env.set(var(1), 0);
         env.update(var(2), |value| *value = 0);
@@ -232,6 +241,41 @@ mod tests {
             assert_eq!(here.get(var(0)), Some(&1));
             assert_eq!(here.get(var(1)), None);
             assert_eq!(here.get(var(3)), Some(&CLEANED));
+        }
+    }
+
+    /// Each number is a level of parts. 0 is no taint.
+    impl Value for Vec<u8> {
+        fn is_clean(&self) -> bool {
+            self.iter().all(|&taint| taint == 0)
+        }
+
+        fn depth(&self) -> usize {
+            self.len()
+        }
+    }
+
+    #[test]
+    fn a_join_cuts_a_value_that_is_too_deep() {
+        // With the same value here and with none. Both states may be the larger one.
+        for (is_known, others) in [(true, 0), (true, 2), (false, 0), (false, 2)] {
+            let mut incoming = Env::default();
+            incoming.set(var(0), vec![1, 1, 1]);
+            let mut here = if is_known {
+                incoming.clone()
+            } else {
+                Env::default()
+            };
+            for other in 1..=others {
+                here.set(var(other), vec![1]);
+            }
+            let changed = here.join(&incoming, 2, |known, added| {
+                let both = added[..2].to_vec();
+                let change = Change::taint_if(both.iter().sum::<u8>() > known.iter().sum());
+                (both, change)
+            });
+            assert_eq!(here.value(var(0)), [1, 1]);
+            assert_eq!(changed, Change::taint_if(!is_known));
         }
     }
 
