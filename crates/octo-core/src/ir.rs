@@ -461,6 +461,13 @@ impl FunctionCfg {
         declared.chain((0..).map(ParamRef::Captured).zip(captured))
     }
 
+    /// The parameter or captured variable that `var` is.
+    pub fn param_of(&self, var: VarBase) -> Option<ParamRef> {
+        let mut params = self.all_params();
+        let found = params.find(|&(_, symbol)| VarBase::Local(symbol) == var);
+        found.map(|(param, _)| param)
+    }
+
     /// Returns the backward temporary liveness bitset for basic block index `bb_idx`,
     /// or `None` when no temporaries are tracked (`live_out_words == 0`) or out of bounds.
     #[inline]

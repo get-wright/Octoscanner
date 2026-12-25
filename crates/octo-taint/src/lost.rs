@@ -756,11 +756,7 @@ impl Function<'_> {
     /// Notes a write that the caller may see. Without `writes_through` it replaces the variable,
     /// which only shows if that is a captured one.
     fn record_write(&mut self, base: VarBase, origins: Origins, writes_through: bool) {
-        let cfg = self.cfg;
-        let VarBase::Local(symbol) = base else {
-            return;
-        };
-        let Some((param, _)) = cfg.all_params().find(|&(_, var)| var == symbol) else {
+        let Some(param) = self.cfg.param_of(base) else {
             return;
         };
         match param {
@@ -917,10 +913,7 @@ impl Function<'_> {
                             }
                             for &param in &callee.written_deeper {
                                 for place in binding.written_to(call, param, extract_buffer_lval) {
-                                    let mut params = self.cfg.all_params();
-                                    let is_place =
-                                        |&(_, var): &(_, _)| VarBase::Local(var) == place.base;
-                                    let own = params.find(is_place).map(|(param, _)| param);
+                                    let own = self.cfg.param_of(place.base);
                                     self.effects.written_deeper.extend(own);
                                 }
                             }

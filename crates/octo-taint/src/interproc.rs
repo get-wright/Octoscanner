@@ -3894,10 +3894,8 @@ impl<'a> InterprocTransferCtx<'a> {
     /// Notes that a callee writes through what `base` points to, so that the callers do as well if
     /// `base` is a parameter.
     fn note_written_deeper(&mut self, base: VarBase) {
-        let mut params = self.cfg.all_params();
-        if let Some((param, _)) = params.find(|&(_, sym)| VarBase::Local(sym) == base) {
-            self.summary.written_deeper.insert(param);
-        }
+        let param = self.cfg.param_of(base);
+        self.summary.written_deeper.extend(param);
     }
 
     fn record_param_mutations(&mut self, env: &SymEnv) {

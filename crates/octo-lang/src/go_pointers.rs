@@ -29,7 +29,7 @@ pub(crate) struct Pointee {
 pub(crate) struct PointsTo {
     pub(crate) known: Option<Pointee>,
     pub(crate) possible: BTreeSet<VarBase>,
-    /// Whether it surely is the address of an object without a name, as in `&T{}`.
+    /// Whether it surely points to something that this function made, as in `&T{}`.
     pub(crate) is_new: bool,
 }
 
@@ -46,7 +46,7 @@ pub(crate) struct Pointers {
     possible: BTreeMap<SymbolId, BTreeSet<VarBase>>,
     /// Those of `possible` that surely point to one of their variables.
     surely_one: BTreeSet<SymbolId>,
-    /// The pointers that surely point to an object that this function made and that has no name.
+    /// The pointers that surely point to something that this function made, but not to what.
     new: BTreeSet<SymbolId>,
 }
 
@@ -86,7 +86,7 @@ impl Pointers {
         self.new.remove(&pointer);
     }
 
-    /// Follows that `pointer` was assigned the address of an object without a name.
+    /// Follows that `pointer` was assigned the address of something that this function made.
     pub(crate) fn set_new(&mut self, pointer: SymbolId) {
         self.new.insert(pointer);
     }
