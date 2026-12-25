@@ -237,7 +237,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - `from a import c` does not match `from a.b import c`, and `a.x = $V` does not match `x = v` after `from a import x`; Semgrep reports both.
 - Constants are not propagated.
 - A `with` rule with two items does not match two nested `with` statements.
-- `metavariable-regex`: for a name imported from a dotted module, `$M` in `$M.run(...)` has the name of the module (`a.b`), where both tools compare the word at the use (`run`). Python's `\a`, `\b`, `\f` and `\v` in a string are not resolved. A rule can load whose expression both tools refuse, such as `\b{2}`.
+- `metavariable-regex`: for a name imported from a dotted module, `$M` in `$M.run(...)` has the name of the module (`a.b`), where both tools compare the word at the use (`run`). Python's `\a`, `\b`, `\f` and `\v` in a string are not resolved. A rule can load whose expression both tools refuse, such as `[\w-.]` or `\b{2}`.
 - C and C++: a sink with `metavariable-regex` or `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
 - Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
@@ -247,7 +247,9 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Python: a subscript inside an annotation is not searched, so `List[$T]` does not match `def f(a: List[int])`.
 - Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
 - Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.
-- Go: `var $V struct { ... }` matches nothing.
+- Go: `var $V struct { ... }` matches nothing, and neither do `...` or metavariables among the fields of `type $T struct { ... }`, or among the paths of `import ( ... )`.
+- Python: a metavariable for the text of an f-string with placeholders (`f"$S{...}..."`) matches nothing. `f"...{$X}..."` does.
+- C and C++: a call written with `;` also matches where it is part of an expression, as in `if (f(x))`.
 - C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
 - C++: `throw $X;` does not match a bare `throw;`, which Semgrep reports; write `throw;` as well.
 - C and C++: taint does not pass through `sizeof`, `alignof` or `offsetof`, and a source or sink inside the operand is ignored, because the operand is not evaluated. The same holds in C for the controlling expression of `_Generic`, and in C++ for `noexcept` and for `typeid` of a pointer or built-in type. `sizeof(int[n])` depends on `n`. The size of a variable declared as `int a[n]` also does, and its operand is evaluated, but the engine follows neither.
