@@ -9,10 +9,10 @@ use octo_core::TraceStepKind;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Trace(Option<Arc<Node>>);
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 struct Node {
     step: TaintTraceStep,
     /// Steps up to and including this one.
