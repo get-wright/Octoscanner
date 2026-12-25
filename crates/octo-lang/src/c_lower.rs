@@ -714,6 +714,16 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             let mut inner = Vec::new();
             self.lower_children(cursor, parent, depth + 1, &mut inner);
             if inner.is_empty() {
+                // `;` as the body of `parent`, which has a fixed number of parts. A syntax error
+                // already takes the place of one.
+                let kind = |id: AstNodeId| self.nodes[id.0 as usize].kind;
+                let error = AstNodeKind::Opaque(IncompleteCode::SyntaxParseError);
+                let is_body = matches!(kind(parent), AstNodeKind::If | AstNodeKind::Loop)
+                    && !out.iter().any(|&part| kind(part) == error);
+                if is_body && self.has_node_budget(span) {
+                    let detail = AstNodeDetail::Jump(JumpKind::Pass);
+                    out.push(self.push_node(AstNodeKind::ControlJump, span, Some(parent), detail));
+                }
                 return;
             }
             if inner.len() == 1 {
