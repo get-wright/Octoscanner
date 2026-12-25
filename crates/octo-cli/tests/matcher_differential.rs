@@ -3304,7 +3304,7 @@ impl Numbers {
         ];
         let mut out = String::new();
         let mut bound = Vec::new();
-        for _ in 0..1 + self.below(3) {
+        for _ in 0..self.below(4) {
             let kind = if depth == 0 { 0 } else { self.below(4) };
             if kind < 2 {
                 let pattern = self.one_of(&patterns);
@@ -3325,8 +3325,8 @@ impl Numbers {
             };
             out += &format!("{indent}- {key}:\n{inner}");
         }
-        for key in ["pattern-inside", "pattern-not"] {
-            if self.below(4) == 0 {
+        for key in ["pattern-inside", "pattern-not", "pattern-not-inside"] {
+            if self.below(4) == 0 || (out.is_empty() && key == "pattern-inside") {
                 out += &format!("{indent}- {key}: {}\n", self.one_of(&patterns));
             }
         }

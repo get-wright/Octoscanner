@@ -38,12 +38,20 @@ pub(crate) struct MatchHit<Env> {
     pub(crate) span: ByteSpan,
     pub(crate) focus: Option<FocusTarget>,
     pub(crate) env: Env,
+    /// Whether it may only lie around other matches, as that of a `pattern-inside`, and not inside
+    /// one that has a range of its own.
+    pub(crate) surrounds: bool,
 }
 
 impl<Env> MatchHit<Env> {
     /// The code that this match reports and that other patterns are compared with.
     pub(crate) fn range(&self) -> ByteSpan {
         self.focus.map_or(self.span, |focus| focus.span)
+    }
+
+    /// Whether this match can be the smaller one of the two.
+    pub(crate) fn may_lie_in(&self, around: &Self) -> bool {
+        !self.surrounds || around.surrounds
     }
 
     /// This match as one that lies in `around`, where both together bind `env`. A focus on the same
@@ -61,6 +69,7 @@ impl<Env> MatchHit<Env> {
     pub(crate) fn focused_on(mut self, target: FocusTarget) -> Option<Self> {
         if self.range().contains(target.span) {
             self.focus = Some(target);
+            self.surrounds = false;
         } else if !target.span.contains(self.range()) {
             return None;
         }

@@ -432,3 +432,599 @@ pattern-sinks:
 x = src()
 sink(x, 1)
 sink(1, x) #~ report
+
+=== range-not-inside-itself
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: load(1)
+--- a.py
+load(1)
+load(2) #~ report
+load(load(1)) #~ report
+
+=== range-not-inside-smaller
+--- rule
+patterns:
+  - pattern: wrap(...)
+  - pattern-not-inside: load(...)
+--- a.py
+wrap(load(1)) #~ report
+load(wrap(2))
+
+=== range-not-inside-sees-the-smallest
+--- rule
+patterns:
+  - pattern: return $X
+  - pattern: load(...)
+  - pattern-not-inside: wrap(...)
+--- a.py
+def f():
+    return wrap(load(1))
+def g():
+    return load(wrap(2)) #~ report
+
+=== range-not-inside-before-the-focus
+--- rule
+patterns:
+  - pattern: outer($X, $Y)
+  - pattern-not-inside: mid(...)
+  - focus-metavariable: $X
+--- a.py
+outer(mid(1), 2) #~ report
+mid(outer(1, 2))
+outer(1, 2) #~ report
+
+=== range-not-inside-after-a-nested-focus
+--- rule
+patterns:
+  - patterns:
+      - pattern: outer($X, $Y)
+      - focus-metavariable: $X
+  - pattern-not-inside: outer(1, ...)
+--- a.py
+outer(1, 2)
+outer(3, 2) #~ report
+
+=== range-several-not-inside
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: a(...)
+  - pattern-not-inside: b(...)
+--- a.py
+load(1) #~ report
+a(load(2))
+b(load(3))
+a(b(load(4)))
+c(load(5)) #~ report
+
+=== range-not-inside-shares-a-metavariable
+--- rule
+patterns:
+  - pattern: load($X)
+  - pattern-not-inside: |
+      def $F($X):
+          ...
+--- a.py
+def f(a):
+    load(a)
+    load(b) #~ report
+
+=== range-two-not-insides-same-own-metavariable
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: a($Z)
+  - pattern-not-inside: b($Z)
+--- a.py
+a(load(1))
+b(load(2))
+b(a(load(3)))
+load(4) #~ report
+
+=== range-inside-and-not-inside-share
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-inside: |
+      def $F(...):
+          ...
+  - pattern-not-inside: guard($F, ...)
+--- a.py
+def f():
+    guard(f, load(1))
+    guard(g, load(2)) #~ report
+    load(3) #~ report
+
+=== range-not-inside-after-sequence
+--- rule
+patterns:
+  - pattern: load($X)
+  - pattern-not-inside: |
+      check($X)
+      ...
+--- a.py
+def f(a, b):
+    load(a) #~ report
+    check(a)
+    load(a)
+    load(b) #~ report
+
+=== range-not-inside-sequence-with-end
+--- rule
+patterns:
+  - pattern: $F = open(...)
+  - pattern-not-inside: |
+      $F = open(...)
+      ...
+      $F.close()
+--- a.py
+def f():
+    a = open(1)
+    a.close()
+def g():
+    b = open(1) #~ report
+    c.close()
+
+=== range-not-inside-in-either
+--- rule
+pattern-either:
+  - patterns:
+      - pattern: load(...)
+      - pattern-not-inside: a(...)
+  - patterns:
+      - pattern: load(2)
+      - pattern-not-inside: b(...)
+--- a.py
+a(load(1))
+a(load(2)) #~ report
+b(load(2)) #~ report
+load(3) #~ report
+a(b(load(2)))
+
+=== range-not-inside-in-nested-patterns
+--- rule
+patterns:
+  - patterns:
+      - pattern: load(...)
+      - pattern-not-inside: a(...)
+  - pattern: b(...)
+--- a.py
+a(b(load(1)))
+b(load(2)) #~ report
+b(a(load(3)))
+a(load(b(4)))
+
+=== range-not-inside-class
+--- rule
+patterns:
+  - pattern: |
+      def $F(...):
+          ...
+  - pattern-not-inside: |
+      class $C:
+          ...
+--- a.py
+class A:
+    def f(self):
+        pass
+def g(): #~ report
+    pass
+
+=== range-inside-in-either-beside-pattern
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: outer(...)
+      - pattern-inside: mid(...)
+  - pattern: load(...)
+--- a.py
+outer(load(1)) #~ report
+mid(load(2)) #~ report
+load(mid(3))
+load(outer(4)) #~ report
+
+=== range-inside-in-either-shares-metavariable
+--- rule
+patterns:
+  - pattern: load($X)
+  - pattern-either:
+      - pattern-inside: |
+          def a($X):
+              ...
+      - pattern-inside: |
+          def b($Y, $X):
+              ...
+--- a.py
+def a(x):
+    load(x) #~ report
+    load(y)
+def b(x, y):
+    load(x)
+    load(y) #~ report
+
+=== range-inside-in-either-is-the-only-binder
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-either:
+      - pattern-inside: a($P, ...)
+      - pattern-inside: b($P, ...)
+  - pattern-not: load($P)
+--- a.py
+a(1, load(1))
+a(1, load(2)) #~ report
+b(2, load(2))
+
+=== range-inside-in-either-as-root
+--- rule
+pattern-either:
+  - pattern-inside: a(...)
+  - pattern: b(...)
+--- a.py
+a(1) #~ report
+b(2) #~ report
+
+=== range-only-two-insides
+--- rule
+patterns:
+  - pattern-inside: a(...)
+  - pattern-inside: b(...)
+--- a.py
+a(b(1)) #~ report
+b(a(1)) #~ report
+b(1)
+
+=== range-only-inside-and-focus
+--- rule
+patterns:
+  - pattern-inside: a($X, ...)
+  - focus-metavariable: $X
+--- a.py
+a(b(1), 2) #~ report
+
+=== range-only-inside-and-not-inside
+--- rule
+patterns:
+  - pattern-inside: a(...)
+  - pattern-not-inside: b(...)
+--- a.py
+a(1) #~ report
+b(a(2))
+
+=== range-patterns-of-insides-in-either
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-either:
+      - patterns:
+          - pattern-inside: a(...)
+          - pattern-inside: b(...)
+      - pattern-inside: c(...)
+--- a.py
+a(load(1))
+a(b(load(2))) #~ report
+b(a(load(3))) #~ report
+c(load(4)) #~ report
+
+=== range-patterns-with-pattern-and-inside-in-either
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-either:
+      - patterns:
+          - pattern: a(...)
+          - pattern-inside: b(...)
+      - pattern-inside: c(...)
+--- a.py
+a(load(1))
+b(a(load(2))) #~ report
+load(b(a(3))) #~ report
+c(load(4)) #~ report
+
+=== range-two-eithers-of-insides
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-either:
+      - pattern-inside: a(...)
+      - pattern-inside: b(...)
+  - pattern-either:
+      - pattern-inside: c(...)
+      - pattern-inside: d(...)
+--- a.py
+a(load(1))
+a(c(load(2))) #~ report
+d(b(load(3))) #~ report
+c(load(4))
+
+=== range-taint-source-not-inside
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: src(...)
+      - pattern-not-inside: safe(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+sink(src()) #~ report
+sink(safe(src()))
+x = safe(src())
+sink(x)
+y = src()
+sink(y) #~ report
+
+=== range-taint-source-parameter-not-inside
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: $P
+      - pattern-inside: |
+          def $F(..., $P, ...):
+              ...
+      - pattern-not-inside: |
+          def test(...):
+              ...
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(a):
+    sink(a) #~ report
+def test(a):
+    sink(a)
+
+=== range-taint-sink-not-inside
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - patterns:
+      - pattern: sink($X)
+      - pattern-not-inside: |
+          if check($X):
+              ...
+--- a.py
+def f():
+    x = src()
+    y = src()
+    if check(x):
+        sink(x)
+        sink(y) #~ report
+    sink(x) #~ report
+
+=== range-taint-sanitizer-not-inside
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sanitizers:
+  - patterns:
+      - pattern: clean(...)
+      - pattern-not-inside: broken(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+x = src()
+sink(clean(x))
+sink(broken(clean(x))) #~ report
+
+=== range-taint-sanitizer-inside-one-of-two
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sanitizers:
+  - patterns:
+      - pattern: $X
+      - pattern-either:
+          - pattern-inside: |
+              if check($X):
+                  ...
+          - pattern-inside: |
+              if other($X):
+                  ...
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    x = src()
+    if check(x):
+        sink(x)
+    if other(x):
+        sink(x)
+    if third(x):
+        sink(x) #~ report
+
+=== range-taint-sink-inside-one-of-two
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - patterns:
+      - pattern-either:
+          - pattern-inside: |
+              def a(...):
+                  ...
+          - pattern-inside: |
+              def b(...):
+                  ...
+      - pattern: sink($X)
+      - focus-metavariable: $X
+--- a.py
+def a():
+    sink(src()) #~ report
+def b():
+    sink(src()) #~ report
+def c():
+    sink(src())
+
+=== range-taint-source-only-insides-and-focus
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: |
+          def $F(..., $P, ...):
+              ...
+      - focus-metavariable: $P
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f(a):
+    sink(a) #~ report
+sink(b)
+
+=== range-mixed-either-between
+--- rule
+patterns:
+  - pattern: return $X
+  - pattern-either:
+      - pattern: outer(...)
+      - pattern-inside: mid(...)
+  - pattern: load(...)
+--- a.py
+def f():
+    return mid(load(1)) #~ report
+def g():
+    return outer(load(2)) #~ report
+def h():
+    return load(mid(3))
+
+=== range-nested-patterns-of-insides
+--- rule
+patterns:
+  - pattern: load(...)
+  - patterns:
+      - pattern-inside: a(...)
+      - pattern-inside: b(...)
+--- a.py
+a(b(load(1))) #~ report
+b(a(load(2))) #~ report
+load(a(b(3)))
+a(load(b(4)))
+
+=== range-inside-focus-then-pattern
+--- rule
+patterns:
+  - patterns:
+      - pattern-inside: a($X, ...)
+      - focus-metavariable: $X
+  - pattern: load(...)
+--- a.py
+a(load(1), 2) #~ report
+a(g(load(2)), 2) #~ report
+load(a(3, 4)) #~ report
+a(5, load(6))
+
+=== range-either-of-insides-with-not
+--- rule
+patterns:
+  - pattern-either:
+      - pattern-inside: a($X, ...)
+      - pattern-inside: b(..., $X)
+  - pattern-not: a(1, 2)
+  - pattern-not-inside: c(...)
+--- a.py
+a(1, 2)
+b(3, 4) #~ report
+c(b(5))
+
+=== range-not-inside-unbound-partly
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: load($X)
+      - pattern: read($Y)
+  - pattern-not-inside: a($X, ...)
+--- a.py
+a(1, load(1))
+a(2, load(1)) #~ report
+a(2, read(1))
+
+=== range-not-inside-imported-name
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-not-inside: lib.safe(...)
+--- a.py
+from lib import safe
+import lib as l
+safe(load(1))
+l.safe(load(2))
+lib.safe(load(3))
+other.safe(load(4)) #~ report
+
+=== range-inside-range-smaller-than-focus-then-pattern
+--- rule
+patterns:
+  - patterns:
+      - pattern-inside: a(...)
+      - pattern-inside: outer($X)
+      - focus-metavariable: $X
+  - pattern: load(...)
+--- a.py
+load(outer(g(a(1))))
+outer(g(a(load(2)))) #~ report
+outer(g(load(a(3))))
+load(outer(a(4))) #~ report
+
+=== range-two-mixed-eithers
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: a(...)
+      - pattern-inside: b(...)
+  - pattern-either:
+      - pattern: c(...)
+      - pattern-inside: d(...)
+--- a.py
+a(c(1)) #~ report
+a(d(2))
+b(c(3)) #~ report
+b(d(4)) #~ report
+c(a(5)) #~ report
+c(b(6))
+d(a(7)) #~ report
+d(b(8)) #~ report
+
+=== range-either-in-patterns-of-insides
+--- rule
+patterns:
+  - pattern: load(...)
+  - patterns:
+      - pattern-either:
+          - pattern-inside: a(...)
+          - pattern: b(...)
+      - pattern-inside: c(...)
+--- a.py
+c(a(load(1))) #~ report
+a(c(load(2))) #~ report
+c(b(load(3))) #~ report
+load(c(b(4))) #~ report
+load(c(a(5)))
+load(a(c(6)))
+
+=== range-three-kinds
+--- rule
+patterns:
+  - pattern: load(...)
+  - pattern-either:
+      - patterns:
+          - pattern: a(...)
+          - pattern-inside: b(...)
+      - patterns:
+          - pattern-inside: c(...)
+          - pattern-inside: d(...)
+  - pattern-not-inside: e(...)
+--- a.py
+b(a(load(1))) #~ report
+load(b(a(2))) #~ report
+c(d(load(3))) #~ report
+load(c(d(4)))
+e(c(d(load(5))))
+c(e(d(load(6))))

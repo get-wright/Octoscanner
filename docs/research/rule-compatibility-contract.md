@@ -153,7 +153,7 @@ This section describes the engine as built; the text above records the earlier i
 
 All languages:
 
-- `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, and one `focus-metavariable`.
+- `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, `pattern-not-inside`, and one `focus-metavariable`. `pattern-inside` may also stand under `pattern-either`, and alone in a `patterns`.
 - Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
 - Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator, for imports of Python, Go and C++ that rename a name, take it from a module, or take everything. A sanitizer or `pattern-not` applies only where the name cannot be the project's own instead. A metavariable for the module, as in `$X.run(...)`, binds the module's name. What is still missed is listed in [Matching library names through imports](import-name-matching.md).
 - A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.
@@ -185,8 +185,8 @@ Every match has one range of code. How the entries of a `patterns` combine, as S
 3. Of three patterns, each has to lie inside another in this way, and the smallest range is reported. Two that lie side by side inside the third do not match.
 4. Each small match inside a large one is reported, and once however many large ones are around it.
 5. Each alternative of a `pattern-either` counts on its own.
-6. `pattern-inside` has to lie around the range that is left, or be the same. It is never the range itself.
-7. `pattern-not` removes a match only when it has the same range, so it does not see the larger patterns.
+6. `pattern-inside` has to lie around the range that is left, or be the same. It is the range itself only where nothing else has to match: alone in a `patterns`, or as an alternative without a `pattern` beside it. Several of them combine like patterns do. A `patterns` or an alternative that has only `pattern-inside` lies around the others in the same way, unless a focus inside gives it a range of its own.
+7. `pattern-not` removes a match only when it has the same range, so it does not see the larger patterns. `pattern-not-inside` removes it when it has the same range or lies around it. Both compare the metavariables that the match has, and look at the range before the focus of their own `patterns` is applied.
 8. `focus-metavariable` leaves the smaller of the range and the code of the metavariable, and nothing where they lie apart. It is applied last. Of a `patterns` inside another one, the outer one sees only the range that is left.
 9. The range of a source, sink or sanitizer is found in the same way.
 
@@ -196,7 +196,7 @@ Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with two
 
 `E_UNSUPPORTED_OPERATOR`:
 
-- `pattern-not-inside`, regex and comparison operators, a list-valued focus, and regex strings (`"=~/.../"`).
+- `pattern-not` and `pattern-not-inside` with formulas in them instead of a pattern, regex and comparison operators, a list-valued focus, and regex strings (`"=~/.../"`).
 - One metavariable used both as string content and as code where the two bind together.
 - `...` alone, a braced block alone, and an empty statement.
 - A C++ template argument list with `...`, or with a metavariable among several arguments, or with a metavariable that the pattern also uses elsewhere.

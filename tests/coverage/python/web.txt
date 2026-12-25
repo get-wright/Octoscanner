@@ -566,7 +566,7 @@ STATUS_PAGE = "https://status.example.com/"
 
 async def fetch_title(url):
     async with httpx.AsyncClient() as client:
-        answer = await client.get(url) #~ report, gap #41
+        answer = await client.get(url) #~ report
     return answer.text.partition("<title>")[2]
 
 

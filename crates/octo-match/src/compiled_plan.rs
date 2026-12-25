@@ -35,6 +35,7 @@ pub(crate) enum CompiledFormulaPlan {
     Pattern {
         slot_count: u16,
         patterns: Vec<PatternRef>,
+        surrounds: bool,
     },
     Either {
         slot_count: u16,
@@ -45,6 +46,7 @@ pub(crate) enum CompiledFormulaPlan {
         positives: Vec<(CompiledFormulaPlan, Vec<u16>)>,
         insides: Vec<Vec<PatternRef>>,
         nots: Vec<Vec<PatternRef>>,
+        not_insides: Vec<Vec<PatternRef>>,
         focus_slot: Option<u16>,
     },
 }
@@ -852,7 +854,10 @@ impl PlanBuilder {
 
     fn compile_formula(&mut self, formula: &CompiledFormula) -> (CompiledFormulaPlan, Vec<String>) {
         match formula {
-            CompiledFormula::Pattern { patterns } => {
+            CompiledFormula::Pattern {
+                patterns,
+                surrounds,
+            } => {
                 let mut slot_names = Vec::new();
                 let mut slot_lookup: FxHashMap<String, u16> = FxHashMap::default();
                 let refs = self.intern_pattern_list(patterns, &mut slot_names, &mut slot_lookup);
@@ -860,6 +865,7 @@ impl PlanBuilder {
                     CompiledFormulaPlan::Pattern {
                         slot_count: slot_names.len() as u16,
                         patterns: refs,
+                        surrounds: *surrounds,
                     },
                     slot_names,
                 )
@@ -885,6 +891,7 @@ impl PlanBuilder {
                 positives,
                 insides,
                 nots,
+                not_insides,
                 focus_metavariable,
             } => {
                 let mut slot_names = Vec::new();
@@ -897,23 +904,13 @@ impl PlanBuilder {
                     pos_plans.push((p_plan, remap));
                 }
 
-                let mut inside_plans = Vec::with_capacity(insides.len());
-                for inside_pats in insides {
-                    inside_plans.push(self.intern_pattern_list(
-                        inside_pats,
-                        &mut slot_names,
-                        &mut slot_lookup,
-                    ));
-                }
-
-                let mut not_plans = Vec::with_capacity(nots.len());
-                for not_pats in nots {
-                    not_plans.push(self.intern_pattern_list(
-                        not_pats,
-                        &mut slot_names,
-                        &mut slot_lookup,
-                    ));
-                }
+                let [inside_plans, not_plans, not_inside_plans] =
+                    [insides, nots, not_insides].map(|lists| {
+                        let intern = |patterns: &Vec<ParsedPattern>| {
+                            self.intern_pattern_list(patterns, &mut slot_names, &mut slot_lookup)
+                        };
+                        lists.iter().map(intern).collect()
+                    });
 
                 let focus_slot = focus_metavariable
                     .as_ref()
@@ -925,6 +922,7 @@ impl PlanBuilder {
                         positives: pos_plans,
                         insides: inside_plans,
                         nots: not_plans,
+                        not_insides: not_inside_plans,
                         focus_slot,
                     },
                     slot_names,

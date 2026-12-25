@@ -208,7 +208,7 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
     out: &mut Vec<RawIndirectSinkHint<'a>>,
 ) {
     match formula {
-        CompiledFormula::Pattern { patterns } => {
+        CompiledFormula::Pattern { patterns, .. } => {
             if let Some(pat) = patterns.iter().find(|p| p.language == language)
                 && let Some((call, focus_arg_index)) = extract_direct_call_hint(pat, None)
             {
@@ -229,9 +229,10 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
             positives,
             insides,
             nots,
+            not_insides,
             focus_metavariable,
         } => {
-            if positives.len() != 1 {
+            if positives.len() != 1 || !not_insides.is_empty() {
                 return;
             }
             // Extract direct-call `pattern-not` exclusions; bail if any `pattern-not` is not a direct call
@@ -247,7 +248,7 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
                 excluded_calls.push(excl);
             }
             match &positives[0] {
-                CompiledFormula::Pattern { patterns } => {
+                CompiledFormula::Pattern { patterns, .. } => {
                     if let Some(pat) = patterns.iter().find(|p| p.language == language)
                         && let Some((call, focus_arg_index)) =
                             extract_direct_call_hint(pat, focus_metavariable.as_deref())
@@ -404,6 +405,10 @@ pub(crate) struct CompiledTaintClause {
 pub(crate) enum CompiledFormula {
     Pattern {
         patterns: Vec<ParsedPattern>,
+        /// Whether it comes from `pattern-inside`, see [`MatchHit::surrounds`].
+        ///
+        /// [`MatchHit::surrounds`]: crate::matcher::MatchHit::surrounds
+        surrounds: bool,
     },
     Either {
         alternatives: Vec<CompiledFormula>,
@@ -412,8 +417,20 @@ pub(crate) enum CompiledFormula {
         positives: Vec<CompiledFormula>,
         insides: Vec<Vec<ParsedPattern>>,
         nots: Vec<Vec<ParsedPattern>>,
+        not_insides: Vec<Vec<ParsedPattern>>,
         focus_metavariable: Option<String>,
     },
+}
+
+impl CompiledFormula {
+    /// Whether some of its matches may only lie around those of other patterns.
+    fn may_surround(&self) -> bool {
+        match self {
+            Self::Pattern { surrounds, .. } => *surrounds,
+            Self::Either { alternatives } => alternatives.iter().any(Self::may_surround),
+            Self::Conjunction { positives, .. } => positives.iter().all(Self::may_surround),
+        }
+    }
 }
 
 struct CompileCtx<'a, 'b> {
@@ -1062,7 +1079,9 @@ impl MetavariableUses {
 fn metavariable_uses(formula: &CompiledFormula) -> Result<MetavariableUses, String> {
     let mut uses = MetavariableUses::default();
     match formula {
-        CompiledFormula::Pattern { patterns } => return MetavariableUses::of_patterns(patterns),
+        CompiledFormula::Pattern { patterns, .. } => {
+            return MetavariableUses::of_patterns(patterns);
+        }
         CompiledFormula::Either { alternatives } => {
             for alternative in alternatives {
                 uses.add(metavariable_uses(alternative)?);
@@ -1072,6 +1091,7 @@ fn metavariable_uses(formula: &CompiledFormula) -> Result<MetavariableUses, Stri
             positives,
             insides,
             nots,
+            not_insides,
             ..
         } => {
             let mut together = |part: MetavariableUses| match uses.conflict(&part) {
@@ -1089,7 +1109,7 @@ fn metavariable_uses(formula: &CompiledFormula) -> Result<MetavariableUses, Stri
             }
             // Exclusions never bind together with each other.
             let mut excluded = MetavariableUses::default();
-            for patterns in nots {
+            for patterns in nots.iter().chain(not_insides) {
                 let part = MetavariableUses::of_patterns(patterns)?;
                 if let Some(name) = uses.conflict(&part) {
                     return Err(name.clone());
@@ -1230,9 +1250,14 @@ fn compile_positive_formula(
     ctx: &mut CompileCtx<'_, '_>,
 ) -> Option<(CompiledFormula, FxHashSet<String>)> {
     match key {
-        "pattern" => {
+        "pattern" | "pattern-inside" => {
             let (patterns, bound) = compile_pattern_scalar(value_node, ctx)?;
-            Some((CompiledFormula::Pattern { patterns }, bound))
+            let surrounds = key == "pattern-inside";
+            let formula = CompiledFormula::Pattern {
+                patterns,
+                surrounds,
+            };
+            Some((formula, bound))
         }
         "pattern-either" => {
             let YamlData::Sequence(items) = &value_node.data else {
@@ -1264,7 +1289,7 @@ fn compile_positive_formula(
                     continue;
                 };
                 match alt_key {
-                    "pattern" | "patterns" | "pattern-either" => {
+                    "pattern" | "patterns" | "pattern-either" | "pattern-inside" => {
                         if let Some((formula, alt_bound)) =
                             compile_positive_formula(alt_key, alt_val, ctx)
                         {
@@ -1317,6 +1342,7 @@ fn compile_conjunction(
     let mut positives = Vec::new();
     let mut insides = Vec::new();
     let mut nots = Vec::new();
+    let mut not_insides = Vec::new();
     let mut focus: Option<(String, saphyr_parser::Span)> = None;
     let mut bound: FxHashSet<String> = FxHashSet::default();
     let mut saw_positive = false;
@@ -1337,23 +1363,29 @@ fn compile_conjunction(
                 }
             }
             "pattern-inside" => {
+                saw_positive = true;
                 if let Some((patterns, inside_bound)) = compile_pattern_scalar(clause_val, ctx) {
                     bound.extend(inside_bound);
                     insides.push(patterns);
                 }
             }
-            "pattern-not" => {
+            "pattern-not" | "pattern-not-inside" => {
                 if !matches!(&clause_val.data, YamlData::Value(saphyr::Scalar::String(_))) {
                     ctx.push_error(
                         RuleConfigErrorCode::UnsupportedOperator,
                         ctx.index.location_from_span(clause_val.span),
                         ctx.index.slice_span(clause_val.span),
-                        "nested object form of `pattern-not` is not supported; pass a string pattern",
+                        format!(
+                            "nested object form of `{clause_key}` is not supported; pass a string pattern"
+                        ),
                     );
                     continue;
                 }
                 if let Some((patterns, _)) = compile_pattern_scalar(clause_val, ctx) {
-                    nots.push(patterns);
+                    match clause_key {
+                        "pattern-not" => nots.push(patterns),
+                        _ => not_insides.push(patterns),
+                    }
                 }
             }
             "focus-metavariable" => {
@@ -1408,10 +1440,21 @@ fn compile_conjunction(
             RuleConfigErrorCode::RuleShape,
             ctx.index.location_from_span(value_node.span),
             Some("patterns".to_string()),
-            "`patterns` must contain at least one positive term (`pattern`, `patterns`, or `pattern-either`)",
+            "`patterns` must contain at least one positive term (`pattern`, `patterns`, `pattern-either`, or `pattern-inside`)",
         );
         return None;
     }
+
+    // Where nothing else has to match, the smallest of those around is the match.
+    if positives.iter().all(CompiledFormula::may_surround) {
+        let surrounding = |patterns| CompiledFormula::Pattern {
+            patterns,
+            surrounds: true,
+        };
+        positives.extend(insides.drain(..).map(surrounding));
+    }
+    // The others are joined first, because what is left has to lie inside of these.
+    positives.sort_by_key(CompiledFormula::may_surround);
 
     let focus_metavariable = if let Some((mv, mv_span)) = focus {
         if !bound.contains(&mv) {
@@ -1436,6 +1479,7 @@ fn compile_conjunction(
             positives,
             insides,
             nots,
+            not_insides,
             focus_metavariable,
         },
         bound,
@@ -1763,6 +1807,7 @@ fn is_supported_but_misplaced_key(key: &str) -> bool {
             | "pattern-either"
             | "pattern-inside"
             | "pattern-not"
+            | "pattern-not-inside"
             | "focus-metavariable"
             | "pattern-sources"
             | "pattern-sanitizers"
@@ -1777,7 +1822,6 @@ fn classify_unknown_key(key: &str) -> RuleConfigErrorCode {
     match key {
         "options" | "min-version" | "max-version" => RuleConfigErrorCode::UnsupportedOption,
         "pattern-regex"
-        | "pattern-not-inside"
         | "pattern-not-regex"
         | "metavariable-regex"
         | "metavariable-pattern"

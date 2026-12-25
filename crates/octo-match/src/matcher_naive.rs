@@ -129,12 +129,16 @@ impl<'a> RuleMatcher<'a> {
             return Vec::new();
         }
         match formula {
-            CompiledFormula::Pattern { patterns } => {
+            CompiledFormula::Pattern {
+                patterns,
+                surrounds,
+            } => {
                 let Some(pat) = patterns.iter().find(|p| p.language == self.ast.language) else {
                     return Vec::new();
                 };
                 let mut hits = self.match_pattern(pat);
                 hits.retain(|hit| !surely || hit.env.doubts.is_empty());
+                hits.iter_mut().for_each(|hit| hit.surrounds = *surrounds);
                 hits
             }
             CompiledFormula::Either { alternatives } => {
@@ -152,6 +156,7 @@ impl<'a> RuleMatcher<'a> {
                 positives,
                 insides,
                 nots,
+                not_insides,
                 focus_metavariable,
             } => {
                 let mut current: Option<Vec<MatchHit>> = None;
@@ -173,6 +178,7 @@ impl<'a> RuleMatcher<'a> {
                                     }
                                     for (inner, outer) in [(p, h), (h, p)] {
                                         if outer.range().contains(inner.range())
+                                            && inner.may_lie_in(outer)
                                             && let Some(env) = inner.env.merge(self.ast, &outer.env)
                                         {
                                             joined.push(inner.inside(outer, env));
@@ -223,8 +229,10 @@ impl<'a> RuleMatcher<'a> {
                 // Two patterns can each be sure of their match, but not that a name is the same.
                 matches.retain(|hit| !surely || hit.env.doubts.is_empty());
 
-                // 3. `pattern-not` exact-range exclusions (NOT containing exclusions!).
-                for not_pats in nots {
+                // 3. `pattern-not` excludes the same range, `pattern-not-inside` what lies inside.
+                let nots = nots.iter().map(|patterns| (patterns, false));
+                let not_insides = not_insides.iter().map(|patterns| (patterns, true));
+                for (not_pats, inside) in nots.chain(not_insides) {
                     let Some(pat) = not_pats.iter().find(|p| p.language == self.ast.language)
                     else {
                         continue;
@@ -244,7 +252,8 @@ impl<'a> RuleMatcher<'a> {
                             // same for granted.
                             let is_known =
                                 |&doubt: &Doubt| is_doubted(self.ast, &m.env.doubts, doubt);
-                            if neg.range() == m.range()
+                            let is_same = neg.range() == m.range();
+                            if (is_same || inside && neg.range().contains(m.range()))
                                 && let Some(both) = m.env.merge(self.ast, &neg.env)
                                 && (surely || both.doubts.iter().all(is_known))
                             {
@@ -319,6 +328,7 @@ impl<'a> RuleMatcher<'a> {
                         node: src_id,
                         span: match_span(&pat.ast, pat_target, self.ast, src_id),
                         focus: None,
+                        surrounds: false,
                         env,
                     });
                 }
@@ -356,6 +366,7 @@ impl<'a> RuleMatcher<'a> {
                             node: src_stmts[start_si],
                             span: ByteSpan::new(start_byte, end_byte),
                             focus: None,
+                            surrounds: false,
                             env,
                         });
                     }

@@ -299,7 +299,7 @@ patterns:
       }
 --- a.c
 void f(char *b) {
-    gets(b); //~ report, gap #41
+    gets(b); //~ report
     if (b) {
         gets(b);
     }

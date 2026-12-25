@@ -495,9 +495,9 @@ patterns:
       def test(...):
           ...
 --- a.py
-load(1) #~ report, gap #41
+load(1) #~ report
 def f():
-    load(1) #~ report, gap #41
+    load(1) #~ report
 def test():
     load(1)
 
@@ -514,9 +514,9 @@ patterns:
               ...
 --- a.py
 def a():
-    load(1) #~ report, gap #41
+    load(1) #~ report
 def b():
-    load(1) #~ report, gap #41
+    load(1) #~ report
 def c():
     load(1)
 
