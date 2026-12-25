@@ -2172,6 +2172,107 @@ func inLoop() {
 	sink(*p) //~ report
 }
 
+=== pointer-moved-after-a-literal-was-made
+package m
+
+func called(isOther bool) {
+	x, y, z := "ok", "ok", "ok"
+	p, q := &x, &z
+	fill := func() { *p = src() }
+	if isOther {
+		p = &y
+	}
+	fill()
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(*q)
+}
+
+func deferred() {
+	x, y, z := "ok", "ok", "ok"
+	p := &x
+	defer func() {
+		*p = src()
+		sink(y) //~ report
+		sink(z)
+	}()
+	func() { p = &y }()
+}
+
+func movedAgain(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	fill := func() { *p = src() }
+	if isOther {
+		p = &y
+	}
+	p = &x
+	fill()
+	sink(x) //~ report
+	sink(y)
+}
+
+func twoLiterals(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	fill := func() { *p = src() }
+	if isOther {
+		p = &y
+	}
+	show := func() { println(*p) }
+	show()
+	fill()
+	sink(y) //~ report
+}
+
+func calledBefore(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	fill := func() { *p = src() }
+	fill()
+	if isOther {
+		p = &y
+	}
+	sink(x) //~ report
+	sink(y)
+}
+
+func inLoop() {
+	x, y, z := "ok", "ok", "ok"
+	p, q := &x, &z
+	fill := func() { *p = src() }
+	for range 2 {
+		fill()
+		p = &y
+	}
+	sink(y) //~ report
+	sink(*q)
+}
+
+func throughAnother(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	pp := &p
+	fill := func() { *p = src() }
+	if isOther {
+		*pp = &y
+	}
+	fill()
+	sink(y) //~ report
+}
+
+func moves(isOther bool) {
+	x, y, z := "ok", src(), "ok"
+	p := &x
+	move := func() { p = &y }
+	if isOther {
+		p = &z
+	}
+	move()
+	sink(z) //~ clean, gap no-issue: a function literal that moves a pointer, not what it points to
+	sink(*p) //~ report
+}
+
 === pointer-in-a-field-written-in-a-call
 package m
 

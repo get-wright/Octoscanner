@@ -694,6 +694,8 @@ struct CfgBuilder<'a, 'r> {
     address_args: FxHashSet<AstNodeId>,
     /// The variables that the function literals so far use.
     captured: BTreeSet<SymbolId>,
+    /// What each captured pointer may point to in every literal so far that uses it.
+    targets_in_literals: BTreeMap<SymbolId, BTreeSet<VarBase>>,
     /// Pointers that a literal assigns, each with what it then may point to.
     assigned_in_literals: BTreeMap<SymbolId, BTreeSet<VarBase>>,
     /// What the [hidden](SymbolResolver::hidden) names may point to. Those with the same text count as
@@ -763,6 +765,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             pointees: FxHashMap::default(),
             address_args: FxHashSet::default(),
             captured: BTreeSet::new(),
+            targets_in_literals: BTreeMap::new(),
             assigned_in_literals: BTreeMap::new(),
             hidden_pointers: FxHashMap::default(),
             unfollowed: Default::default(),
@@ -1081,6 +1084,14 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let pointer = VarBase::Local(pointer);
             let var = self.last_pointed(pointer);
             written.entry(pointer).or_default().insert(var);
+        }
+        // A literal itself adds what it writes to the targets that it knows.
+        for (pointer, var) in self.pointers.possible() {
+            let known = self.targets_in_literals.get(&pointer);
+            if known.is_some_and(|known| !known.contains(&var)) {
+                let pointer = VarBase::Local(pointer);
+                written.entry(pointer).or_default().insert(var);
+            }
         }
         let pointers_to = self.pointers_to_each();
         for &var in pointers_to.keys().filter(|&&var| self.is_shared(var)) {
@@ -2106,8 +2117,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
-    /// The known pointers that other functions use as well. What a literal writes through one that
-    /// was only possible when the literal was made is in the literal itself.
+    /// The known pointers that other functions use as well.
     fn shared_pointers(&self) -> Vec<SymbolId> {
         let known = self.pointers.known();
         known
@@ -2142,10 +2152,18 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         self.resolver.hidden.clear();
+        let pointers = self.pointers.for_literal(&captured);
+        for &pointer in &captured {
+            let targets = pointers.targets(VarBase::Local(pointer));
+            let known = self.targets_in_literals.entry(pointer);
+            known
+                .and_modify(|known| known.retain(|var| targets.contains(var)))
+                .or_insert(targets);
+        }
         self.nested_lambdas.push(NestedLiteral {
             node: id,
             scope: self.resolver.current_scope(),
-            pointers: self.pointers.for_literal(&captured),
+            pointers,
         });
     }
 
