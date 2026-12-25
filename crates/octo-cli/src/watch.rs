@@ -17,7 +17,7 @@ use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher, path_is_mis
 use globset::GlobSet;
 use ignore::WalkBuilder;
 use octo_core::{
-    LanguageId, ScanReport, render_human, render_json, render_json_compact, render_sarif,
+    LanguageId, ScanReport, limits, render_human, render_json, render_json_compact, render_sarif,
     render_sarif_compact,
 };
 use octo_lang::{
@@ -1088,6 +1088,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         max_syntax_nodes: config.scan.max_syntax_nodes,
         max_match_states: config.scan.max_match_states,
         max_cfg_iters: config.scan.max_cfg_iters,
+        max_function_memory: limits::MAX_FUNCTION_MEMORY,
         max_scc_rounds: config.scan.max_scc_rounds,
         max_shape_depth: config.scan.max_shape_depth,
         max_polymorphic_targets: config.scan.max_polymorphic_targets,

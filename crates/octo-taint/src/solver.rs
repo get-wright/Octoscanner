@@ -12,6 +12,9 @@ pub struct TaintLimits<'a> {
     /// fixpoint has this many for each of the two orders it may try, and as many again for better
     /// traces of the taint it has found.
     pub max_cfg_iters: u32,
+    /// Maximum bytes that the solve of one function may use. Needs the allocator
+    /// [`Counted`](octo_core::memory::Counted).
+    pub max_function_memory: usize,
     /// Maximum fixed-point rounds for cyclic/mutually recursive SCCs.
     pub max_scc_rounds: u32,
     /// Maximum recursive field/container taint shape depth.
@@ -41,6 +44,7 @@ impl Default for TaintLimits<'_> {
     fn default() -> Self {
         Self {
             max_cfg_iters: limits::MAX_CFG_ITERS,
+            max_function_memory: limits::MAX_FUNCTION_MEMORY,
             max_scc_rounds: limits::MAX_SCC_ROUNDS,
             max_shape_depth: limits::MAX_SHAPE_DEPTH,
             max_polymorphic_targets: limits::MAX_POLYMORPHIC_TARGETS,
@@ -82,7 +86,7 @@ impl<'a> FunctionLimits<'a> {
         }
         // One thread solves the function from start to end, so what others do does not count.
         let used = memory::in_use().wrapping_sub(self.memory_before);
-        if used > limits::MAX_FUNCTION_MEMORY {
+        if used > self.limits.max_function_memory as isize {
             return ControlFlow::Break(Stop::Memory);
         }
         ControlFlow::Continue(())

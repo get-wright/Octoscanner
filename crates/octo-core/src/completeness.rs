@@ -138,7 +138,7 @@ impl IncompleteCode {
             Self::SyntaxNodeBudgetExceeded => "syntax node budget exceeded",
             Self::MatchStateBudgetExceeded => "matcher state budget exceeded",
             Self::LocalFixpointBudgetExceeded => {
-                "intraprocedural taint CFG iteration budget exceeded"
+                "taint analysis of a function ended early: iteration or memory budget exceeded"
             }
             Self::SccFixpointBudgetExceeded => "interprocedural SCC round budget exceeded",
             Self::ShapeDepthBudgetExceeded => "taint path depth or count limit exceeded (folded)",

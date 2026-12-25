@@ -271,3 +271,18 @@ fn run_validate_rules(paths: &[PathBuf]) -> ExitCode {
         Err(code) => code,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use octo_core::memory;
+
+    /// Without this, no function would ever reach its limit.
+    #[test]
+    fn the_program_counts_its_memory() {
+        let before = memory::in_use();
+        let bytes = Vec::<u8>::with_capacity(1000);
+        assert_eq!(memory::in_use() - before, 1000);
+        drop(bytes);
+        assert_eq!(memory::in_use(), before);
+    }
+}

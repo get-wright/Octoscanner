@@ -16,8 +16,10 @@ pub const MAX_SYNTAX_NODES: u32 = 250_000;
 pub const MAX_MATCH_STATES: u64 = 200_000;
 /// Times any basic block may be processed during the CFG fixpoint.
 pub const MAX_CFG_ITERS: u32 = 100;
-/// Bytes that the taint analysis of one function may use for one rule.
-pub const MAX_FUNCTION_MEMORY: isize = 64 * 1024 * 1024;
+/// Bytes that the taint analysis of one function may use for one rule. With ordinary rules, the
+/// largest function in eight large projects needs 21 MiB. With a rule that has very many sources,
+/// this limit loses 12 of 10,332 findings in Prometheus, and 64 MiB would lose 621.
+pub const MAX_FUNCTION_MEMORY: usize = 256 * 1024 * 1024;
 /// Fixed-point rounds for cyclic or mutually recursive SCCs.
 pub const MAX_SCC_ROUNDS: u32 = 16;
 /// Recursive field and container taint shape depth.
