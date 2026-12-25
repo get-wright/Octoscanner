@@ -93,7 +93,7 @@ impl Pointers {
 
     /// Whether `pointer` surely points to something that this function made.
     pub(crate) fn is_to_own(&self, pointer: SymbolId) -> bool {
-        self.known.contains_key(&pointer) || self.new.contains(&pointer)
+        self.is_certain(pointer) || self.new.contains(&pointer)
     }
 
     /// Each pointer that possibly points to a variable, with the variable.
