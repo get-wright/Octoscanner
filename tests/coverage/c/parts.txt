@@ -168,3 +168,47 @@ int main(void) {
   g(&r, "x", 0);
   h(&s);
 }
+=== part-cleaned-in-a-recursion
+struct T { char *name; struct T *child; };
+struct T *clean(struct T *node, struct T *outer, int wrap) {
+  if (wrap) {
+    outer->child = node;
+    struct T *done = clean(outer, outer, 0);
+    return done->child;
+  }
+  node->name = "k";
+  return node;
+}
+int main(void) {
+  struct T n, o;
+  n.name = src(); n.child = 0; o.name = "x"; o.child = 0;
+  struct T *m = clean(&n, &o, 1);
+  sink(m->name); //~ report
+}
+=== part-written-again-in-a-loop
+struct T { char *a; };
+void f(struct T *p, struct T *q, int c) {
+  if (c) p = q; else p->a = "x";
+  for (int i = 0; i < 2; i++) p->a = q->a;
+}
+int main(void) {
+  struct T p, q;
+  p.a = "x"; q.a = src();
+  f(&p, &q, 0);
+  sink(p.a); //~ report
+}
+=== part-written-before-the-parameter-moves
+struct T { char *label; struct T *next; };
+void walk(struct T *node, char *name) {
+  node->label = name;
+  while (node) node = node->next;
+}
+int main(void) {
+  struct T n, m;
+  n.next = &m; m.next = 0; n.label = "x"; m.label = src();
+  walk(&n, "k");
+  sink(n.label);
+  sink(m.label); //~ report
+  walk(&n, src());
+  sink(n.label); //~ report
+}

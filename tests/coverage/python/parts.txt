@@ -262,3 +262,43 @@ def main():
     p = O(); p.f0 = src(); p.ok = src()
     q = O(); q.f0 = src(); q.ok = src()
     f(p, q, False)
+=== part-cleaned-in-a-recursion
+class O: pass
+def clean(node, wrap):
+    if wrap:
+        outer = O(); outer.child = node; outer.name = "x"
+        return clean(outer, False).child
+    node.name = "k"
+    return node
+def main():
+    n = O(); n.name = src()
+    m = clean(n, True)
+    sink(m.name) #~ report
+=== part-written-again-in-a-loop
+class O: pass
+def f(p, q, c):
+    if c:
+        p = q
+    else:
+        p.a = "x"
+    for i in range(2):
+        p.a = q.a
+def main():
+    p = O(); q = O()
+    q.a = src()
+    f(p, q, False)
+    sink(p.a) #~ report
+=== part-written-before-the-parameter-moves
+class O: pass
+def walk(node, name):
+    node.label = name
+    while node:
+        node = node.next
+def main():
+    n = O(); n.next = O(); n.next.next = None
+    n.next.label = src()
+    walk(n, "k")
+    sink(n.label)
+    sink(n.next.label) #~ report
+    walk(n, src())
+    sink(n.label) #~ report

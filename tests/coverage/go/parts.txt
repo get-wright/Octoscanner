@@ -256,3 +256,54 @@ func main() {
 	captured(T{v: "b"})
 	cleaned(&T{}, T{v: "b"})
 }
+=== part-cleaned-in-a-recursion
+package a
+type T struct { name string; child *T }
+func clean(node *T, wrap bool) *T {
+	if wrap {
+		outer := &T{}
+		outer.child = node
+		return clean(outer, false).child
+	}
+	node.name = "k"
+	return node
+}
+func main() {
+	n := &T{}
+	n.name = src()
+	m := clean(n, true)
+	sink(m.name) //~ report
+}
+=== part-written-again-in-a-loop
+package a
+type T struct { a string }
+func f(p, q *T, c bool) {
+	if c { p = q } else { p.a = "x" }
+	for i := 0; i < 2; i++ {
+		p.a = q.a
+	}
+}
+func main() {
+	p, q := &T{}, &T{}
+	q.a = src()
+	f(p, q, false)
+	sink(p.a) //~ report
+}
+=== part-written-before-the-parameter-moves
+package a
+type T struct { label string; next *T }
+func walk(node *T, name string) {
+	node.label = name
+	for node != nil {
+		node = node.next
+	}
+}
+func main() {
+	n := &T{next: &T{}}
+	n.next.label = src()
+	walk(n, "k")
+	sink(n.label)
+	sink(n.next.label) //~ report
+	walk(n, src())
+	sink(n.label) //~ report
+}
