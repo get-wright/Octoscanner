@@ -2459,8 +2459,13 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             return false;
         }
 
-        let is_guess = is_fn_proto(ast, item) && !arg_exprs.iter().any(|&arg| self.is_value(arg));
-        if is_guess {
+        // Of `x * y` and `new U(x)`, only the first word is an argument here.
+        let is_cut = |&arg: &AstNodeId| {
+            let whole = ast.node(arg).parent.map(|param| ast.node_text(param));
+            whole.is_some_and(|whole| whole != ast.node_text(arg))
+        };
+        let is_guess = !arg_exprs.iter().any(|&arg| self.is_value(arg));
+        if is_fn_proto(ast, item) && (is_guess || arg_exprs.iter().any(is_cut)) {
             let code = IncompleteCode::UnsupportedLanguageConstruct;
             let site = IncompleteSiteKey::new(origin.file, origin.range, code, None);
             self.incomplete.push(site);
@@ -2513,6 +2518,10 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
     /// Whether `arg` is surely no type. `U(y)` counts as a value, even if `U` is a type.
     fn is_value(&self, arg: AstNodeId) -> bool {
+        if self.ast.node(arg).kind == AstNodeKind::Subscript {
+            let array = self.ast.child_ids(arg).first();
+            return array.is_some_and(|&array| self.is_value(array));
+        }
         let name = self.ast.node_text(arg);
         let is_name = matches!(
             self.ast.node(arg).kind,
@@ -2537,15 +2546,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let (qualifiers, parts): (Vec<_>, Vec<_>) =
             kids.partition(|&kid| ast.node(kid).kind == AstNodeKind::Operator);
         let is_type = match parts[..] {
-            [part] => match (ast.node(part).kind, ast.child_ids(part)) {
-                (AstNodeKind::Identifier | AstNodeKind::Attribute, _) => self.is_type_name(part),
-                // `U()` is a function as well, and `U(y)` a parameter `y`.
-                (AstNodeKind::Call, &[callee]) => self.is_type_name(callee),
-                (AstNodeKind::Call, &[callee, arg]) => {
-                    self.is_type_name(callee) && ast.node(arg).kind == AstNodeKind::Identifier
-                }
-                (kind, _) => kind != AstNodeKind::Call,
-            },
+            [part] => self.is_type_read_as_value(part),
             // `U y`, `U *y`, `U[]` and `U (*)(int)`, but not `y[0]` or `g((y))`.
             [name, declarator] => {
                 let text = ast.node_text(declarator);
@@ -2557,6 +2558,24 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             _ => true,
         };
         !qualifiers.is_empty() || is_type
+    }
+
+    /// Whether `value` can only be a type: `U`, `U *p`, `U[2]`, or a function like `U()` and `U(V *p)`.
+    fn is_type_read_as_value(&self, value: AstNodeId) -> bool {
+        let is_type = |&arg: &AstNodeId| self.is_type_read_as_value(arg);
+        match (self.ast.node(value).kind, self.ast.child_ids(value)) {
+            (AstNodeKind::Identifier | AstNodeKind::Attribute, _) => self.is_type_name(value),
+            (AstNodeKind::BinaryOp | AstNodeKind::Subscript, &[name, ..]) => {
+                self.is_type_name(name)
+            }
+            (AstNodeKind::Call, [callee, args @ ..]) => {
+                // `U(y)` is a parameter `y`.
+                let is_name =
+                    matches!(args, [arg] if self.ast.node(*arg).kind == AstNodeKind::Identifier);
+                self.is_type_name(*callee) && (is_name || args.iter().all(is_type))
+            }
+            _ => true,
+        }
     }
 
     /// Whether the variable `item` is declared as `x(a)`, `x{a}` or `x = {a}`.

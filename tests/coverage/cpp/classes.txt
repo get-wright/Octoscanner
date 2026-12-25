@@ -1754,21 +1754,41 @@ int main() {
     sink(e.str());
 }
 
+=== call-in-an-index-of-an-argument
+#include <string_view>
+int first(const char *text) {
+    sink(text); //~ report
+    return 0;
+}
+int second(const char *text) {
+    sink(text);
+    return 0;
+}
+int main() {
+    const char *names[] = {"x"};
+    std::string_view a(names[first(src())]), b(names[second("x")]);
+}
+
 === functions-declared-in-a-function
 struct Row {
     std::string v;
 };
 typedef const char *Text;
+Row copy(Row *p) { return *p; }
 int main() {
     std::string first(const char *), second(const char *text);
     std::string third(const Row &row), fourth(Row), fifth(Row (*)(Text));
+    std::string sixth(Row(Row *p), const char *text);
     Row row;
     row.v = src();
     sink(first(src())); //~ report
     sink(second("x"));
     sink(third(row)); //~ report
     sink(fourth(Row()));
+    sink(sixth(copy, src())); //~ report
+    sink(sixth(copy, "x"));
 }
+std::string sixth(Row(Row *p), const char *text) { return text; }
 std::string first(const char *text) { return text; }
 std::string second(const char *text) { return text; }
 std::string third(const Row &row) { return row.v; }
