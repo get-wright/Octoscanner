@@ -1912,16 +1912,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// Follows that something that points to `points_to` is assigned to `pointer`.
     fn assign_pointer(&mut self, pointer: SymbolId, points_to: PointsTo) {
         self.pointers.forget(pointer);
-        if let Some(others) = self.assigned_in_literals.get(&pointer) {
-            self.pointers.set_possible(pointer, others.clone());
-            self.pointers.set_possible(pointer, points_to.vars());
-        } else if let Some(pointee) = points_to.known {
+        let in_literals = self.assigned_in_literals.get(&pointer);
+        if let Some(pointee) = points_to.known.filter(|_| in_literals.is_none()) {
             self.pointers.set_known(pointer, pointee);
-        } else {
-            self.pointers.set_possible(pointer, points_to.vars());
-            if points_to.is_new {
-                self.pointers.set_new(pointer);
-            }
+            return;
+        }
+        let mut vars = points_to.vars();
+        vars.extend(in_literals.into_iter().flatten());
+        self.pointers.set_possible(pointer, vars);
+        if points_to.is_new || points_to.known.is_some() {
+            self.pointers.set_new(pointer);
         }
     }
 
@@ -2150,10 +2150,15 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.follow_hidden(&nodes);
         for node in nodes {
             for (pointer, vars) in self.pointers_assigned_by(node) {
+                let points_to = PointsTo {
+                    known: None,
+                    possible: self.pointers.targets(VarBase::Local(pointer)),
+                    is_new: self.pointers.is_to_own(pointer),
+                };
                 self.doubt(pointer);
-                self.pointers.set_possible(pointer, vars.clone());
                 let assigned = self.assigned_in_literals.entry(pointer).or_default();
                 assigned.extend(vars);
+                self.assign_pointer(pointer, points_to);
             }
         }
         self.resolver.hidden.clear();
@@ -2176,6 +2181,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// point to. Those that it declares are [hidden](SymbolResolver::hidden).
     fn pointers_assigned_by(&self, node: AstNodeId) -> Vec<(SymbolId, BTreeSet<VarBase>)> {
         let mut found = Vec::new();
+        if let Some(VarBase::Local(pointer)) = self.addressed_var(node) {
+            // Code that gets the address may assign something else.
+            found.push((pointer, BTreeSet::new()));
+        }
         for (target, vars) in self.assigned_by(node) {
             let pointers = match self.deref_operand(target) {
                 Some(pointer) => self.possible_targets(pointer),

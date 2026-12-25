@@ -305,6 +305,32 @@ func moved(isFirst bool) {
 }
 
 
+=== pointer-with-its-address-in-a-literal-given-to-unknown-code
+package m
+
+import "encoding/json"
+
+type options struct{ Name string }
+
+func text(name string) []byte { return []byte(`{"Name": "` + name + `"}`) }
+
+func show(p **options) { println((*p).Name) }
+
+func f() {
+	var x, y options
+	p := &x
+	print := func() { show(&p) }
+	print()
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name)
+	p = &y
+	json.Unmarshal(text("ok"), p)
+	sink(y.Name)
+	json.Unmarshal(text(src()), p)
+	sink(y.Name) //~ report
+}
+
 === sscanf
 package m
 
