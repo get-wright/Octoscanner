@@ -456,7 +456,8 @@ fn find_captures(
             if let Some(&symbol) = cfg.nesting.called.get(&instr.id) {
                 visit(VarBase::Local(symbol), instr.origin);
             }
-            for (&first, others) in cfg.second_names.get(&instr.id).into_iter().flatten() {
+            let names = [&cfg.second_names, &cfg.pointees].map(|names| names.get(&instr.id));
+            for (&first, others) in names.into_iter().flatten().flatten() {
                 for &name in others.iter().chain([&first]) {
                     visit(name, instr.origin);
                 }
