@@ -52,6 +52,8 @@ pub(crate) struct Binding<'a> {
     copied: &'a BTreeMap<SymbolId, Lval>,
     /// See [`FunctionCfg::second_names`].
     second_names: Option<&'a SecondNames>,
+    /// See [`FunctionCfg::pointees`].
+    pointees: Option<&'a SecondNames>,
     /// The keyword arguments that match no parameter. Positional arguments beyond the last
     /// parameter are in `params`.
     pub(crate) unmatched: Vec<Input>,
@@ -97,6 +99,7 @@ impl<'a> Binding<'a> {
             captures,
             copied: &cfg.nesting.copied,
             second_names: cfg.second_names.get(&instr),
+            pointees: cfg.pointees.get(&instr),
             unmatched,
             constructs,
             returns: !matches!(site.resolution, CallResolution::FireAndForget(_)),
@@ -112,10 +115,7 @@ impl<'a> Binding<'a> {
         place: fn(&Rval) -> Option<Lval>,
     ) -> impl Iterator<Item = Lval> + use<'a> {
         let (written, original) = match param {
-            ParamRef::Declared(idx) => {
-                let mut inputs = self.params.get(idx as usize).into_iter().flatten().rev();
-                (inputs.find_map(|input| place(input.rval(call)?)), None)
-            }
+            ParamRef::Declared(idx) => (self.passed_to(call, idx, place), None),
             ParamRef::Captured(idx) => match self.captures.get(idx as usize) {
                 Some(var) => (
                     Some(Lval::local(var.symbol, None, var.origin)),
@@ -128,6 +128,38 @@ impl<'a> Binding<'a> {
         let places = written.into_iter().chain(original);
         let places = places.flat_map(move |place| with_second_names(place, second_names));
         places.filter(|lval| !matches!(lval.base, VarBase::Temp(_)))
+    }
+
+    /// The same if the target writes through what `param` points to, which is a pointer as well.
+    pub(crate) fn written_behind(
+        &self,
+        call: &CallInstr,
+        param: ParamRef,
+        place: fn(&Rval) -> Option<Lval>,
+    ) -> impl Iterator<Item = Lval> + use<'a> {
+        let pointer = match param {
+            ParamRef::Declared(idx) => self.passed_to(call, idx, place),
+            ParamRef::Captured(_) => None,
+        };
+        let pointees = pointer.and_then(|pointer| {
+            let pointees = self.pointees?.get(&pointer.base)?;
+            Some(pointees.iter().map(move |&base| Lval {
+                base,
+                ..pointer.clone()
+            }))
+        });
+        pointees.into_iter().flatten()
+    }
+
+    /// The place that the declared parameter number `idx` of the target gets.
+    fn passed_to(
+        &self,
+        call: &CallInstr,
+        idx: u32,
+        place: fn(&Rval) -> Option<Lval>,
+    ) -> Option<Lval> {
+        let mut inputs = self.params.get(idx as usize)?.iter().rev();
+        inputs.find_map(|input| place(input.rval(call)?))
     }
 }
 

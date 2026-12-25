@@ -77,6 +77,9 @@ pub struct FunctionSummary {
     /// hold a pointer the function writes through. Other writes to a whole captured variable
     /// replace the value it holds.
     pub captures_written_through: BTreeSet<u32>,
+    /// The parameters that the function writes through two pointers, as in `**p = v`, itself or in a
+    /// function that it calls. What it writes to them goes to what the first pointer points to.
+    pub written_deeper: BTreeSet<ParamRef>,
     /// The parameters given to unknown code that may keep them where the function does not see it.
     /// A call of a function that [returns what is not
     /// followed](octo_core::Nesting::returns_unfollowed) has them in its result.
@@ -130,6 +133,9 @@ impl FunctionSummary {
         }
         for &idx in &other.captures_written_through {
             changed |= self.captures_written_through.insert(idx);
+        }
+        for &param in &other.written_deeper {
+            changed |= self.written_deeper.insert(param);
         }
         for &param in &other.handed_over {
             changed |= self.handed_over.insert(param);
@@ -2538,6 +2544,7 @@ fn remap_summary_fids(
         param_to_param_mutation: summary.param_to_param_mutation.clone(),
         internal_source_to_param_mutation: summary.internal_source_to_param_mutation.clone(),
         captures_written_through: summary.captures_written_through.clone(),
+        written_deeper: summary.written_deeper.clone(),
         handed_over: summary.handed_over.clone(),
     })
 }
@@ -3575,7 +3582,12 @@ fn analyze_function_summary(
     let mut trace_truncated = false;
     let mut poly_exceeded: Vec<(FileId, ByteSpan)> = Vec::new();
 
-    let mut summary = FunctionSummary::default();
+    let written_deeper = cfg.all_params();
+    let written_deeper = written_deeper.filter(|(_, sym)| cfg.written_deeper.contains(sym));
+    let mut summary = FunctionSummary {
+        written_deeper: written_deeper.map(|(param, _)| param).collect(),
+        ..Default::default()
+    };
     // Continue the sink ids of the rounds before: a fact that comes back through a recursive call
     // already carries one, and must not be taken for another sink of this round.
     let mut local_td = SummaryTraceData::default();
@@ -4047,6 +4059,13 @@ impl<'a> InterprocTransferCtx<'a> {
         if offsets.is_empty() {
             self.written_through.insert(base);
         }
+    }
+
+    /// Notes that a callee writes through what `base` points to, so that the callers do as well if
+    /// `base` is a parameter.
+    fn note_written_deeper(&mut self, base: VarBase) {
+        let param = self.cfg.param_of(base);
+        self.summary.written_deeper.extend(param);
     }
 
     fn record_param_mutations(&mut self, env: &SymEnv) {
@@ -4902,6 +4921,19 @@ impl<'a> InterprocTransferCtx<'a> {
                                     tsum.captures_written_through.contains(&idx)
                                 }
                             };
+                            let written_to = |param: ParamRef| {
+                                let deeper = tsum.written_deeper.contains(&param);
+                                let deeper = deeper
+                                    .then(|| binding.written_behind(call, param, passed_lval));
+                                binding
+                                    .written_to(call, param, passed_lval)
+                                    .chain(deeper.into_iter().flatten())
+                            };
+                            for &param in &tsum.written_deeper {
+                                for place in binding.written_to(call, param, passed_lval) {
+                                    self.note_written_deeper(place.base);
+                                }
+                            }
                             for (mut_ap, src_paths) in &tsum.param_to_param_mutation {
                                 let is_ctor_self =
                                     binding.constructs && mut_ap.param == ParamRef::Declared(0);
@@ -4932,7 +4964,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                     }
                                     continue;
                                 }
-                                for dst_lv in binding.written_to(call, mut_ap.param, passed_lval) {
+                                for dst_lv in written_to(mut_ap.param) {
                                     let mut full_off = dst_lv.offsets.clone();
                                     full_off.extend(mut_ap.offsets.iter().cloned());
                                     for sp in src_paths {
@@ -5000,9 +5032,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                         );
                                         continue;
                                     }
-                                    for dst_lv in
-                                        binding.written_to(call, mut_ap.param, passed_lval)
-                                    {
+                                    for dst_lv in written_to(mut_ap.param) {
                                         let mut full_off = dst_lv.offsets.clone();
                                         full_off.extend(mut_ap.offsets.iter().cloned());
                                         if writes_through(mut_ap.param) {
