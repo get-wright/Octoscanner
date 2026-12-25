@@ -10,6 +10,7 @@ use crate::bind::{BoundSink, BoundTaintSpecs, bind_taint_specs};
 use crate::call::{
     Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver, is_modeled, passed_lval,
 };
+use crate::env::{Change, Env, Value};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::lost::{LostTaintMemo, LostTaintPass};
 use crate::models::LibraryModelCatalog;
@@ -253,28 +254,6 @@ enum SymOrigin {
     },
 }
 
-/// What joining one value into another changed, the most important change last.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
-enum Change {
-    #[default]
-    None,
-    /// Only the trace of taint that was there before.
-    Trace,
-    Taint,
-}
-
-impl Change {
-    fn taint_if(changed: bool) -> Self {
-        if changed { Self::Taint } else { Self::None }
-    }
-}
-
-impl std::ops::BitOrAssign for Change {
-    fn bitor_assign(&mut self, other: Self) {
-        *self = (*self).max(other);
-    }
-}
-
 const MAX_SYM_PARAM_PATHS_PER_PARAM: usize = 16;
 const MAX_SHAPE_NODES: usize = 32;
 /// Paths of one parameter a [`FunctionSummary`] lists for one sink. Every caller copies them, so
@@ -282,7 +261,7 @@ const MAX_SHAPE_NODES: usize = 32;
 /// ordinary code reaches: nothing is lost past it, but the paths are no longer told apart.
 const MAX_SINK_PATHS_PER_PARAM: usize = 128;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SymTaintSet {
     /// Every origin with its trace. Shared, because the state of a block is copied on every visit
     /// and differs from the one before in a few variables.
@@ -584,7 +563,7 @@ fn insert_best(origins: &mut FxHashMap<SymOrigin, Trace>, origin: SymOrigin, tra
 
 /// What of the taint of a value was written there, and not only taken over from the whole that the
 /// value is a part of.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum Written {
     #[default]
     Nothing,
@@ -632,7 +611,7 @@ impl Written {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum SymShape {
     #[default]
     Bot,
@@ -1492,17 +1471,30 @@ struct PartTaint {
     whole: SymTaintSet,
 }
 
-type SymEnv = FxHashMap<VarBase, SymShape>;
+type SymEnv = Env<SymShape>;
+
+impl Value for SymShape {
+    fn is_clean(&self) -> bool {
+        self.is_empty()
+    }
+
+    fn depth(&self) -> usize {
+        self.parts()
+            .map(|(_, part)| 1 + part.depth())
+            .max()
+            .unwrap_or(0)
+    }
+}
 
 impl State for SymEnv {
     type Value = SymShape;
 
     fn value(&self, var: VarBase) -> SymShape {
-        self.get(&var).cloned().unwrap_or_default()
+        Env::value(self, var)
     }
 
     fn gained(&self, var: VarBase, before: &SymShape) -> bool {
-        self.get(&var)
+        self.get(var)
             .is_some_and(|now| before.clone().join(now, usize::MAX, &mut false) == Change::Taint)
     }
 
@@ -1511,9 +1503,10 @@ impl State for SymEnv {
     }
 
     fn add(&mut self, to: VarBase, from: VarBase) {
-        if let Some(added) = self.get(&from).cloned() {
-            let known = self.entry(to).or_default();
-            known.join(&added, usize::MAX, &mut false);
+        if let Some(added) = self.get(from).cloned() {
+            self.update(to, |known| {
+                known.join(&added, usize::MAX, &mut false);
+            });
         }
     }
 }
@@ -3541,7 +3534,7 @@ fn analyze_function_summary(
             };
             set.insert_uncovered(origin, &Trace::new(step));
         }
-        entry_env.insert(VarBase::Local(sym), SymShape::from_set(set));
+        entry_env.set(VarBase::Local(sym), SymShape::from_set(set));
     }
     for (var, idx) in cfg.nesting.captures.iter().zip(0..) {
         let origin = SymOrigin::Param {
@@ -3555,7 +3548,7 @@ fn analyze_function_summary(
             message: format!("captured variable {}", var.name),
         };
         let set = SymTaintSet::single(origin, Trace::new(step));
-        entry_env.insert(VarBase::Local(var.symbol), SymShape::from_set(set));
+        entry_env.set(VarBase::Local(var.symbol), SymShape::from_set(set));
     }
     let inner_runs = InnerRuns::new(model, solve_env.cfgs, func_id, cfg, |target, param| {
         summaries
@@ -3687,18 +3680,17 @@ fn analyze_function_summary(
                         in_envs[si] = Some(env.clone());
                         Change::Taint
                     }
-                    Some(existing) if order.loop_header[si] => {
-                        let mut incoming = env.clone();
-                        for (var, shape) in &mut incoming {
-                            if let Some(seen) = existing.get(var) {
-                                shape.widen_from(seen, ctx.max_shape_depth);
-                            }
-                        }
-                        join_sym_env(existing, &incoming, ctx.max_shape_depth, ctx.depth_exceeded)
-                    }
-                    Some(existing) => {
-                        join_sym_env(existing, &env, ctx.max_shape_depth, ctx.depth_exceeded)
-                    }
+                    Some(existing) => existing.join(&env, ctx.max_shape_depth, |known, added| {
+                        let mut value = known.clone();
+                        let widened = order.loop_header[si].then(|| {
+                            let mut widened = added.clone();
+                            widened.widen_from(known, ctx.max_shape_depth);
+                            widened
+                        });
+                        let added = widened.as_ref().unwrap_or(added);
+                        let change = value.join(added, ctx.max_shape_depth, ctx.depth_exceeded);
+                        (value, change)
+                    }),
                 };
                 match changed {
                     Change::None => {}
@@ -3962,30 +3954,6 @@ fn block_order(entry: BasicBlockId, succs: &[Vec<BasicBlockId>]) -> BlockOrder {
     }
 }
 
-fn join_sym_env(
-    dst: &mut SymEnv,
-    src: &SymEnv,
-    max_depth: usize,
-    depth_exceeded: &mut bool,
-) -> Change {
-    let mut changed = Change::None;
-    for (&var, shape) in src {
-        if shape.is_empty() {
-            continue;
-        }
-        match dst.get_mut(&var) {
-            None => {
-                dst.insert(var, shape.clone());
-                changed = Change::Taint;
-            }
-            Some(existing) => {
-                changed |= existing.join(shape, max_depth, depth_exceeded);
-            }
-        }
-    }
-    changed
-}
-
 struct InterprocTransferCtx<'a> {
     func_id: FuncId,
     cfg: &'a FunctionCfg,
@@ -4039,18 +4007,25 @@ impl<'a> InterprocTransferCtx<'a> {
         } else if !buffer.replaced {
             return;
         }
-        let entry = env.entry(*base).or_insert_with(SymShape::bot);
         if buffer.replaced {
-            entry.write(offsets, val, self.max_shape_depth, self.depth_exceeded);
+            self.write_to(&buffer.lval, val, env);
         } else {
-            entry.add(offsets, val, self.max_shape_depth, self.depth_exceeded);
+            self.add_to(*base, offsets, val, env);
         }
     }
 
     /// Adds `added` to what `base` holds at `offsets`.
     fn add_to(&mut self, base: VarBase, offsets: &[LvalOffset], added: SymShape, env: &mut SymEnv) {
-        let entry = env.entry(base).or_insert_with(SymShape::bot);
-        entry.add(offsets, added, self.max_shape_depth, self.depth_exceeded);
+        env.update(base, |value| {
+            value.add(offsets, added, self.max_shape_depth, self.depth_exceeded);
+        });
+    }
+
+    /// Replaces what `dst` holds by `val`.
+    fn write_to(&mut self, dst: &Lval, val: SymShape, env: &mut SymEnv) {
+        env.update(dst.base, |value| {
+            value.write(&dst.offsets, val, self.max_shape_depth, self.depth_exceeded);
+        });
     }
 
     /// Notes a write to the value behind `base`, such as a callee filling a buffer the caller
@@ -4087,7 +4062,7 @@ impl<'a> InterprocTransferCtx<'a> {
             param,
             offsets: Vec::new(),
         };
-        let is_unmoved = matches!(env.get(&base),
+        let is_unmoved = matches!(env.get(base),
             Some(SymShape::Obj { own, .. }) if own.origins.contains_key(&unmoved));
         if is_unmoved && !self.written_through.contains(&base) {
             self.record_mutations_of(param, var, env);
@@ -4101,7 +4076,15 @@ impl<'a> InterprocTransferCtx<'a> {
         if param == ParamRef::Declared(0) && func_meta.is_method && !func_meta.is_pointer_receiver {
             return;
         }
-        let Some(shape) = env.get(&VarBase::Local(sym)) else {
+        let is_written_through = self.written_through.contains(&VarBase::Local(sym));
+        // Before the value is asked for: a variable that was written with something clean may have
+        // no entry, and the caller has to know that it was written.
+        if let ParamRef::Captured(idx) = param
+            && is_written_through
+        {
+            self.summary.captures_written_through.insert(idx);
+        }
+        let Some(shape) = env.get(VarBase::Local(sym)) else {
             return;
         };
         let mut paths = Vec::new();
@@ -4117,15 +4100,10 @@ impl<'a> InterprocTransferCtx<'a> {
             let dst_off = part.path;
             let mut taint_set = part.written;
             if dst_off.is_empty() {
-                let is_written_through = self.written_through.contains(&VarBase::Local(sym));
-                match param {
-                    // A plain reassignment of a parameter stays local; only field, container
-                    // and write-through mutations reach the caller.
-                    ParamRef::Declared(_) if !is_written_through => continue,
-                    ParamRef::Captured(idx) if is_written_through => {
-                        self.summary.captures_written_through.insert(idx);
-                    }
-                    _ => {}
+                // A plain reassignment of a parameter stays local; only field, container
+                // and write-through mutations reach the caller.
+                if matches!(param, ParamRef::Declared(_)) && !is_written_through {
+                    continue;
                 }
                 taint_set = part.own;
             }
@@ -4222,7 +4200,7 @@ impl<'a> InterprocTransferCtx<'a> {
         }
         let mut shape = match &rv.kind {
             RvalKind::Var(_) if self.specs.is_base_cleared(rv, rv.origin.range) => SymShape::bot(),
-            RvalKind::Var(lval) => env.get(&lval.base).map_or_else(SymShape::bot, |s| {
+            RvalKind::Var(lval) => env.get(lval.base).map_or_else(SymShape::bot, |s| {
                 s.read_shape(&lval.offsets, self.max_shape_depth, self.depth_exceeded)
             }),
             RvalKind::Literal => SymShape::bot(),
@@ -4470,7 +4448,7 @@ impl<'a> InterprocTransferCtx<'a> {
 
         // Prune dead temporary variables.
         if let Some(live_bits) = self.cfg.live_out_for_block(bb_id.0 as usize) {
-            env.retain(|base, _| match *base {
+            env.retain(|base| match base {
                 VarBase::Temp(t) => {
                     let idx = t.0 as usize;
                     let word = idx / 64;
@@ -4641,8 +4619,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 {
                     self.record_before_move(var, env);
                 }
-                let entry = env.entry(dst.base).or_insert_with(SymShape::bot);
-                entry.write(&dst.offsets, val, self.max_shape_depth, self.depth_exceeded);
+                self.write_to(dst, val, env);
             }
             IlInstrKind::Call(call) => {
                 // A result that nothing uses is not stored. It would keep what the arguments held,
@@ -4670,13 +4647,7 @@ impl<'a> InterprocTransferCtx<'a> {
 
                 if is_sanitized {
                     if let Some(d) = dst {
-                        let entry = env.entry(d.base).or_insert_with(SymShape::bot);
-                        entry.write(
-                            &d.offsets,
-                            SymShape::bot(),
-                            self.max_shape_depth,
-                            self.depth_exceeded,
-                        );
+                        self.write_to(d, SymShape::bot(), env);
                     }
                     return;
                 }
@@ -4694,8 +4665,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         self.fill_buffer(&buffer, out.clone(), env);
                     }
                     if let Some(d) = dst {
-                        let entry = env.entry(d.base).or_insert_with(SymShape::bot);
-                        entry.write(&d.offsets, out, self.max_shape_depth, self.depth_exceeded);
+                        self.write_to(d, out, env);
                     }
                     return;
                 }
@@ -5070,13 +5040,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             guessed_ret = Some(joined_ret);
                         } else {
                             if let Some(d) = dst {
-                                let entry = env.entry(d.base).or_insert_with(SymShape::bot);
-                                entry.write(
-                                    &d.offsets,
-                                    joined_ret,
-                                    self.max_shape_depth,
-                                    self.depth_exceeded,
-                                );
+                                self.write_to(d, joined_ret, env);
                             }
                             return;
                         }
@@ -5103,27 +5067,28 @@ impl<'a> InterprocTransferCtx<'a> {
                 if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call))
                     && !arg_shape.is_empty()
                 {
-                    let entry = env.entry(recv_lval.base).or_insert_with(SymShape::bot);
-                    if recv_lval.offsets.is_empty() {
-                        entry.taint_container(
-                            &arg_shape,
-                            self.max_shape_depth,
-                            self.depth_exceeded,
-                        );
-                    } else {
-                        let mut sub = entry.read_shape(
+                    env.update(recv_lval.base, |value| {
+                        if recv_lval.offsets.is_empty() {
+                            value.taint_container(
+                                &arg_shape,
+                                self.max_shape_depth,
+                                self.depth_exceeded,
+                            );
+                            return;
+                        }
+                        let mut sub = value.read_shape(
                             &recv_lval.offsets,
                             self.max_shape_depth,
                             self.depth_exceeded,
                         );
                         sub.taint_container(&arg_shape, self.max_shape_depth, self.depth_exceeded);
-                        entry.write(
+                        value.write(
                             &recv_lval.offsets,
                             sub,
                             self.max_shape_depth,
                             self.depth_exceeded,
                         );
-                    }
+                    });
                 }
 
                 let filled =
@@ -5190,13 +5155,7 @@ impl<'a> InterprocTransferCtx<'a> {
                 }
 
                 if let Some(d) = dst {
-                    let entry = env.entry(d.base).or_insert_with(SymShape::bot);
-                    entry.write(
-                        &d.offsets,
-                        ret_shape,
-                        self.max_shape_depth,
-                        self.depth_exceeded,
-                    );
+                    self.write_to(d, ret_shape, env);
                 }
             }
             IlInstrKind::Opaque { inputs, dst, .. } => {
@@ -5208,8 +5167,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             out.join(&s, self.max_shape_depth, self.depth_exceeded);
                         }
                     }
-                    let entry = env.entry(d.base).or_insert_with(SymShape::bot);
-                    entry.write(&d.offsets, out, self.max_shape_depth, self.depth_exceeded);
+                    self.write_to(d, out, env);
                 } else if !is_sanitized {
                     for input in inputs {
                         let input = self.eval_rval(input, env);

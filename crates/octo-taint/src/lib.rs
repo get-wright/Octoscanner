@@ -1,9 +1,11 @@
 //! Language-agnostic taint engine for Octoscanner.
 //!
-//! This crate depends **only** on `octo-core` (workspace crate) and `rustc-hash` (ADR 0004).
+//! This crate depends **only** on `octo-core` (workspace crate), `rustc-hash`, and `rpds` with
+//! `archery` for maps whose copies share what has not changed (ADR 0004).
 
 mod bind;
 mod call;
+mod env;
 mod inner;
 mod interproc;
 mod lost;

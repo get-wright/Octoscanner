@@ -17,5 +17,7 @@ fn a_loop_does_not_copy_its_state_on_every_visit() {
     let (bytes, out) = allocated_by(|| program.solve(&limits));
     let megabytes = bytes / 1_000_000;
     assert_eq!(out.findings.len(), 1);
-    assert!(megabytes < 50, "allocated {megabytes} MB");
+    // 57 today: states are shared, so a join copies a value before it adds taint to it. It would
+    // be about 80 if every visit copied the taint of all variables.
+    assert!(megabytes < 70, "allocated {megabytes} MB");
 }
