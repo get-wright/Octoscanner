@@ -69,6 +69,20 @@ class ReportTests(TemporaryFolderTests):
         )
         self.assertEqual(self.read("text", text)["findings"], 2)
 
+    def test_findings_in_paths_with_leading_blanks_are_told_from_trace_steps(self):
+        # As the scanner writes them. A step shows source text, which may look like a finding.
+        text = (
+            " one.py:3:5 [ERROR] flows — input reaches a call\n"
+            "  trace:\n"
+            "    source at 2:9 — input()\n"
+            '    sink at 3:5 — eval("x.py:1:2 [ERROR] flows — quoted")\n'
+            "    four.py:4:5 [ERROR] flows — input reaches a call\n"
+            "  trace:\n"
+            '    call at     four.py:5:5 — run("x.py:1:2 [ERROR] flows — quoted")\n'
+            "a — b.py:1:1 [WARNING] flows — input reaches a call\n"
+        )
+        self.assertEqual(self.read("text", text)["findings"], 3)
+
     def reports_with(self, code):
         text = ("Incomplete analysis:\n"
                 f"  Analysis degradation: 2\n    - {code}: 2 (x)\n"

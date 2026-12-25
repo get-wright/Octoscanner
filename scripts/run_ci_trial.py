@@ -63,7 +63,9 @@ cat <&3 >/dev/null &
 exec "$@" >/dev/null
 """
 
-TEXT_FINDING = re.compile(r"^\S.*:\d+:\d+ \[\w+\] .* — ".encode(), re.MULTILINE)
+# `path:line:column [SEVERITY] rule — message`, where a path may begin with blanks. A step of
+# a trace is `    kind at place — source text`, and that text may look like a finding.
+TEXT_FINDING = re.compile(r"^(?!    [a-z]+ at ).*:\d+:\d+ \[[A-Z]+\] .* — ".encode(), re.MULTILINE)
 TEXT_DEGRADATIONS = re.compile(rb"^  Analysis degradation: (\d+)$", re.MULTILINE)
 TEXT_CODE = re.compile(rb"^    - (\w+): ", re.MULTILINE)
 
