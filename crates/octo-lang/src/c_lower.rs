@@ -588,6 +588,62 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         })
     }
 
+    /// Whether `param` is the argument `f(x)` of an object declared as `T a(f(x));`, which the
+    /// grammar reads as a parameter that is a function returning `f`.
+    fn is_call_as_parameter(&self, param: Node<'_>, depth: u32) -> bool {
+        let declaration = || param.parent()?.parent()?.parent();
+        matches!(value_as_parameter(param), Some((AstNodeKind::Call, _)))
+            && self.is_value(param, depth)
+            && declaration().is_some_and(|node| self.is_ambiguous_decl_or_ctor(node))
+    }
+
+    fn is_value(&self, node: Node<'_>, depth: u32) -> bool {
+        match value_as_parameter(node) {
+            Some((AstNodeKind::Call, parts)) => {
+                let mut args = parts[1..].iter();
+                depth < self.limits.max_syntax_depth
+                    && args.all(|&arg| self.is_value(arg, depth + 1))
+            }
+            Some(_) => true,
+            // The `...` of a rule.
+            None => self
+                .hole_map
+                .is_some_and(|holes| holes.contains_key(&node_span(node))),
+        }
+    }
+
+    /// Lowers the expression that `node` is, or that the grammar reads as the parameter `node`.
+    fn lower_value(
+        &mut self,
+        node: Node<'_>,
+        parent: AstNodeId,
+        depth: u32,
+        out: &mut Vec<AstNodeId>,
+    ) {
+        let (kind, parts) = match value_as_parameter(node) {
+            Some((AstNodeKind::Identifier, parts)) => {
+                return self.lower_value(parts[0], parent, depth, out);
+            }
+            Some(value) => value,
+            None => return self.lower_current(&mut node.walk(), parent, depth, out),
+        };
+        let span = node_span(node);
+        if self.check_abort(span) || !self.has_node_budget(span) {
+            return;
+        }
+        let id = self.push_node(kind, span, Some(parent), AstNodeDetail::None);
+        if kind == AstNodeKind::BinaryOp {
+            let end = node_span(parts[1]).start;
+            self.nodes[id.0 as usize].op_span = ByteSpan::new(end - 1, end);
+        }
+        let mut kids = Vec::new();
+        for part in parts {
+            self.lower_value(part, id, depth + 1, &mut kids);
+        }
+        self.set_children(id, &kids);
+        out.push(id);
+    }
+
     fn lower_current(
         &mut self,
         cursor: &mut TreeCursor<'_>,
@@ -917,6 +973,23 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             );
             let mut kids = Vec::new();
             self.lower_children(cursor, id, depth + 1, &mut kids);
+            self.set_children(id, &kids);
+            out.push(id);
+            return;
+        }
+
+        if kind_str == "parameter_declaration" && self.is_call_as_parameter(node, depth) {
+            if !self.has_node_budget(span) {
+                return;
+            }
+            let id = self.push_node(
+                AstNodeKind::Parameter,
+                span,
+                Some(parent),
+                AstNodeDetail::None,
+            );
+            let mut kids = Vec::new();
+            self.lower_value(node, id, depth + 1, &mut kids);
             self.set_children(id, &kids);
             out.push(id);
             return;
@@ -1433,5 +1506,40 @@ fn collect_array_bounds(ast: &NormalizedAst, id: AstNodeId, out: &mut Vec<AstNod
         } else if kind == DeclArray {
             out.push(child);
         }
+    }
+}
+
+/// The expression `x`, `f(x)`, `x[i]` or `x * y` that `node` can also be if the grammar reads it as
+/// a parameter: its kind and what it is made of. Each argument of a call is a parameter again.
+fn value_as_parameter<'t>(node: Node<'t>) -> Option<(AstNodeKind, Vec<Node<'t>>)> {
+    let name = node.child_by_field_name("type")?;
+    let is_name = matches!(
+        name.kind(),
+        "type_identifier" | "qualified_identifier" | "template_type"
+    );
+    if node.kind() != "parameter_declaration" || !is_name {
+        return None;
+    }
+    let Some(declarator) = node.child_by_field_name("declarator") else {
+        return (node.named_child_count() == 1).then(|| (AstNodeKind::Identifier, vec![name]));
+    };
+    // Anything else, such as `const`, is only written for a type.
+    if node.named_child_count() != 2 || declarator.named_child_count() != 1 {
+        return None;
+    }
+    let inner = declarator.named_child(0)?;
+    match (declarator.kind(), inner.kind()) {
+        ("abstract_function_declarator", "parameter_list") => {
+            let mut cursor = inner.walk();
+            let args = inner.children(&mut cursor);
+            let args = args.filter(|arg| arg.is_named() || arg.kind() == "...");
+            let parts = std::iter::once(name).chain(args);
+            Some((AstNodeKind::Call, parts.collect()))
+        }
+        ("abstract_array_declarator", _) => Some((AstNodeKind::Subscript, vec![name, inner])),
+        ("pointer_declarator" | "reference_declarator", "identifier") => {
+            Some((AstNodeKind::BinaryOp, vec![name, inner]))
+        }
+        _ => None,
     }
 }
