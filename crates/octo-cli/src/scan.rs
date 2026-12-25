@@ -2268,12 +2268,17 @@ struct ResolvedRoots {
     probe_root: PathBuf,
 }
 
+/// Searches `roots`. `common_root` is the folder that the results are relative to, if it does not
+/// follow from `roots`.
 pub(crate) fn discover_targets(
     roots: &[PathBuf],
+    common_root: Option<PathBuf>,
     active_langs: &[LanguageId],
     opts: &DiscoveryOptions<'_>,
 ) -> Result<DiscoveryOutput, DiscoveryError> {
-    walk_roots(resolve_roots(roots, opts.cancel)?, active_langs, opts)
+    let mut resolved = resolve_roots(roots, opts.cancel)?;
+    resolved.common_root = common_root.or(resolved.common_root);
+    walk_roots(resolved, active_langs, opts)
 }
 
 pub(crate) fn warn_of_unused_ignore_files(files: &BTreeSet<String>) {
@@ -2367,7 +2372,7 @@ fn walk_roots(
         skipped: BTreeSet::new(),
     };
 
-    let single_mode = resolved_roots.len() == 1;
+    let single_mode = resolved_roots.len() == 1 && registry.common_root.is_none();
     let mut unused_ignore_files = BTreeSet::new();
 
     let check_may_go_on = || {

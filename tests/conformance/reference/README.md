@@ -62,7 +62,7 @@ The older Semgrep 1.149.0 observation in `docs/research/evidence/` used an earli
 python3 -m unittest discover -s tests/tooling -v
 ```
 
-These unit tests exercise manifest validation, focus byte offsets, duplicate findings, invalid result spans, and fail-fast version pinning without requiring either reference tool.
+These unit tests exercise manifest validation, focus byte offsets, duplicate findings, invalid result spans, fail-fast version pinning, and the line count of the Django benchmark without requiring either reference tool.
 
 `../invalid/` contains proposed Rust-scanner diagnostic expectations. They are not yet executable scanner tests and must not be reported as passing conformance checks.
 
