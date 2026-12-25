@@ -286,7 +286,9 @@ def main(argv: list[str] | None = None) -> int:
     rows = [combine(results) for results in runs]
 
     print(f"sources: {args.sources}; rules: {', '.join(map(str, args.rules))}; scan flags: {' '.join(extra) or '-'}")
-    print(f"runs per setting: {args.repeat}; memory limit: {args.memory_max or 'none'}; MiB unless said otherwise")
+    # The CPUs say what `default` workers means.
+    print(f"runs per setting: {args.repeat}; memory limit: {args.memory_max or 'none'}; "
+          f"CPUs: {len(os.sched_getaffinity(0))}; MiB unless said otherwise")
     for name, version in versions.items():
         print(f"{name}: {version}")
     if not use_cgroup:

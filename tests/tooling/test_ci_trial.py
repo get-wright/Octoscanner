@@ -183,6 +183,7 @@ else:
         self.assertEqual(code, 0, output)
         self.assertIn("NO CGROUP", output)
         self.assertIn("old 1.0", output)
+        self.assertIn("CPUs: ", output)
         self.assertIn("| old | default | json | exit 1 | - | - | - |", output)
         self.assertIn("| new | default | json | exit 1 | - | - | - |", output)
 
