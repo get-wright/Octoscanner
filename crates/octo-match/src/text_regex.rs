@@ -56,111 +56,188 @@ impl TextRegex {
     }
 }
 
-/// Rewrites an expression for the `regex` crate, which never needs exponential time. Both tools use
-/// PCRE2, with UTF-8 texts but ASCII classes. Returns what must not match, from a `(?!...)` at the
-/// start, and what has to.
+/// Turns an expression into what must not match, from a `(?!...)` at the start, and what has to.
 ///
-/// Refuses what is not known to mean the same in both. What the crate itself refuses, such as back
-/// references, is not looked at.
+/// Semgrep and OpenGrep run PCRE2, with texts in UTF-8 but ASCII classes. The `regex` crate reads
+/// some constructs differently. Each of them is rewritten or refused, as is all that is not known
+/// to mean the same. What the crate refuses itself, such as an unclosed group, is left to it.
 fn translate(source: &str) -> Result<(Option<String>, String), String> {
-    let refused = |what: &str| Err(format!("`{what}` is not supported here"));
-    let (mut out, mut unwanted) = (String::new(), None);
-    let (mut in_class, mut ignores_case, mut looks_ahead) = (false, false, false);
-    // For the whole and each open group, whether it has a `$`. Nothing may follow one, or `matches`
-    // would be wrong for `$\n`.
-    let mut groups = vec![false];
-    let mut at_end = false;
-    let from_start = source.trim_start_matches('^');
-    let mut chars = source.chars();
-    while let Some(c) = chars.next() {
-        let rest = chars.as_str();
-        match c {
-            _ if at_end && !matches!(c, ')' | '|') => return refused("$"),
-            '\\' => {
-                let escaped = chars.next().unwrap_or(' ');
-                let set = match escaped.to_ascii_lowercase() {
-                    'd' => "0-9",
-                    's' => "\\t-\\r ",
-                    // Without case, the crate would add two letters that are not ASCII.
-                    'w' if !(in_class && ignores_case) => "0-9A-Za-z_",
-                    _ => "",
-                };
-                let not = ["", "^"][usize::from(escaped.is_ascii_uppercase())];
-                match escaped {
-                    _ if in_class && !set.is_empty() => out += &format!("[{not}{set}]"),
-                    _ if !set.is_empty() => out += &format!("(?-i:[{not}{set}])"),
-                    'b' if !in_class => out += "(?-u:\\b)",
-                    'n' | 'r' | 't' | 'f' | 'x' => out.extend(['\\', escaped]),
-                    // The crate gives these two a meaning.
-                    _ if escaped.is_ascii_punctuation() && !matches!(escaped, '<' | '>') => {
-                        out.extend(['\\', escaped]);
-                    }
-                    _ => return refused(&format!("\\{escaped}")),
-                }
-                continue;
+    let parts = split(source);
+    let refused = |(at, what): Part| {
+        let place = source[..at].chars().count() + 1;
+        format!("`{what}` at character {place} is not supported")
+    };
+    let ignores_case = parts.iter().any(|(_, part)| part.starts_with("(?i"));
+    let rewrite_all = |parts: &[Part]| -> Result<String, String> {
+        let rewritten = parts.iter().enumerate().map(|(i, &(at, part))| {
+            // `TextRegex::matches` would be wrong if something could match after it, as in `$\n`.
+            if part == "$" && !is_at_end(&parts[i + 1..]) {
+                return Err(refused((at, part)));
             }
-            '[' if in_class || rest.starts_with(']') || rest.starts_with("^]") => {
-                return refused("[` or `]` without `\\` in `[...]");
-            }
-            // `&&`, `--` and `~~` combine sets in the crate.
-            '&' | '-' | '~' if in_class && rest.starts_with(c) => {
-                return refused(&format!("{c}{c}"));
-            }
-            '[' => in_class = true,
-            ']' => in_class = false,
-            _ if in_class => {}
-            '(' if rest.starts_with("?!") && rest.len() + 1 == from_start.len() => {
-                chars = rest[2..].chars();
-                looks_ahead = true;
-                groups.push(false);
-                out.clear();
-                continue;
-            }
-            '(' if rest.starts_with('?') => {
-                let known = ["?:", "?i:", "?i)", "?s)"]
-                    .into_iter()
-                    .find(|&f| rest.starts_with(f));
-                let Some(flag) = known else {
-                    return refused(&format!("({}", rest.chars().take(2).collect::<String>()));
-                };
-                ignores_case |= flag.contains('i');
-                if flag.ends_with(':') {
-                    groups.push(false);
-                }
-                chars = rest[flag.len()..].chars();
-                out = out + "(" + flag;
-                continue;
-            }
-            '(' => groups.push(false),
-            ')' => {
-                at_end = groups.pop() == Some(true);
-                if groups.is_empty() {
-                    return refused(")` without `(");
-                }
-                if looks_ahead && groups.len() == 1 {
-                    (looks_ahead, at_end) = (false, false);
-                    unwanted = Some(std::mem::take(&mut out));
-                    continue;
-                }
-                *groups.last_mut().expect("the whole is open") |= at_end;
-            }
-            '|' if unwanted.is_some() && groups.len() == 1 => return refused("|` after `(?!...)"),
-            '|' => at_end = false,
-            '$' => {
-                at_end = true;
-                *groups.last_mut().expect("the whole is open") = true;
-            }
-            // `a++` never gives back what it took in PCRE2.
-            '*' | '+' | '?' | '}' if rest.starts_with(['*', '+', '{']) => {
-                return refused(&format!("{c}{}", &rest[..1]));
-            }
-            '{' if !rest.starts_with(|c: char| c.is_ascii_digit()) => return refused("{"),
-            _ => {}
+            rewrite(part, ignores_case).map_err(|(within, what)| refused((at + within, what)))
+        });
+        rewritten.collect()
+    };
+
+    let from = usize::from(source.starts_with('^'));
+    let (unwanted, wanted) = match parts.get(from) {
+        Some((_, "(?!")) => {
+            let ahead = &parts[from + 1..];
+            let end = outside_groups(ahead, ")").ok_or("unclosed group")?;
+            (Some(&ahead[..end]), &ahead[end + 1..])
         }
-        out.push(c);
+        _ => (None, parts.as_slice()),
+    };
+    // In `(?!a)b|c` the look-ahead only belongs to `b`.
+    let weaker = unwanted.and_then(|_| outside_groups(wanted, "|"));
+    // An unopened `)` would close the group that the expression is put into.
+    if let Some(at) = weaker.or_else(|| outside_groups(wanted, ")")) {
+        return Err(refused(wanted[at]));
     }
-    match groups.as_slice() {
-        [_] => Ok((unwanted, out)),
-        _ => refused("(` without `)"),
+    Ok((unwanted.map(rewrite_all).transpose()?, rewrite_all(wanted)?))
+}
+
+/// A construct of an expression, with the byte at which it starts.
+type Part<'a> = (usize, &'a str);
+
+/// Splits an expression into characters, escapes, whole classes `[...]`, whole quantifiers such as
+/// `{2,3}?`, `)`, and `(` with what belongs to it, as in `(?i:`.
+fn split(source: &str) -> Vec<Part<'_>> {
+    let mut parts = Vec::new();
+    let mut rest = source;
+    while let Some(first) = rest.chars().next() {
+        let after = match first {
+            '[' => {
+                // A `]` at the start is a character of the class.
+                let inner = rest[1..].trim_start_matches('^');
+                let mut inner = inner.strip_prefix(']').unwrap_or(inner);
+                while !inner.is_empty() && !inner.starts_with(']') {
+                    inner = split_character(inner).1;
+                }
+                inner.strip_prefix(']').unwrap_or(inner)
+            }
+            '(' if rest.starts_with("(?") => {
+                let letters = |c: char| c.is_ascii_alphabetic();
+                split_character(rest[2..].trim_start_matches(letters)).1
+            }
+            '*' | '+' | '?' | '{' => {
+                let mut after = rest;
+                while after.starts_with(['*', '+', '?', '{']) {
+                    let braces = after.find('}').filter(|_| after.starts_with('{'));
+                    after = &after[braces.unwrap_or(0) + 1..];
+                }
+                after
+            }
+            _ => split_character(rest).1,
+        };
+        let part = &rest[..rest.len() - after.len()];
+        parts.push((source.len() - rest.len(), part));
+        rest = after;
+    }
+    parts
+}
+
+/// Splits off the first character, or the escape that it starts.
+fn split_character(text: &str) -> (&str, &str) {
+    let length = if text.starts_with('\\') { 2 } else { 1 };
+    let end = text.char_indices().nth(length);
+    text.split_at(end.map_or(text.len(), |(at, _)| at))
+}
+
+/// Rewrites one part, or returns what of it is refused and where in it.
+fn rewrite(part: &str, ignores_case: bool) -> Result<String, Part<'_>> {
+    let is_known = match part.as_bytes()[0] {
+        b'\\' => return rewrite_escape(part, false, ignores_case).ok_or((0, part)),
+        b'[' => {
+            let mut out = String::from("[");
+            let mut rest = &part[1..];
+            while !rest.is_empty() {
+                // The crate has classes in classes, and combines them with these operators.
+                let at = part.len() - rest.len();
+                let mut operators = ["[", "&&", "--", "~~"].into_iter();
+                if let Some(operator) = operators.find(|o| rest.starts_with(o)) {
+                    return Err((at, operator));
+                }
+                let (next, after) = split_character(rest);
+                out += &match next.starts_with('\\') {
+                    true => rewrite_escape(next, true, ignores_case).ok_or((at, next))?,
+                    false => next.to_string(),
+                };
+                rest = after;
+            }
+            return Ok(out);
+        }
+        // Not other look-around, back references, names, comments, or flags such as `x`.
+        b'(' => ["(", "(?:", "(?i:", "(?i)", "(?s)"].contains(&part),
+        // Not `a++`, which never gives back what it took, and not `{` as a character.
+        b'*' | b'+' | b'?' | b'{' => {
+            let lazy = part.strip_suffix('?').filter(|greedy| !greedy.is_empty());
+            let greedy = lazy.unwrap_or(part);
+            let is_count = |c: char| c.is_ascii_digit() || c == ',';
+            let counts = greedy.strip_prefix('{').and_then(|c| c.strip_suffix('}'));
+            ["*", "+", "?"].contains(&greedy)
+                || counts.is_some_and(|c| !c.starts_with(',') && c.chars().all(is_count))
+        }
+        _ => true,
+    };
+    if is_known {
+        Ok(part.to_string())
+    } else {
+        Err((0, part))
+    }
+}
+
+/// Rewrites an escape. Returns nothing if it is refused.
+fn rewrite_escape(escape: &str, in_class: bool, ignores_case: bool) -> Option<String> {
+    // In the crate, the classes hold more than ASCII.
+    let set = match escape {
+        "\\d" => "[0-9]",
+        "\\D" => "[^0-9]",
+        "\\s" => "[\\t-\\r ]",
+        "\\S" => "[^\\t-\\r ]",
+        // Without case, a class would also get two letters that are not ASCII.
+        "\\w" | "\\W" if in_class && ignores_case => return None,
+        "\\w" => "[0-9A-Za-z_]",
+        "\\W" => "[^0-9A-Za-z_]",
+        "\\b" if !in_class => return Some("(?-u:\\b)".to_string()),
+        "\\n" | "\\r" | "\\t" | "\\f" | "\\x" => return Some(escape.to_string()),
+        // These two are the start and the end of a word in the crate.
+        "\\<" | "\\>" => return None,
+        _ if escape[1..].starts_with(|c: char| c.is_ascii_punctuation()) => {
+            return Some(escape.to_string());
+        }
+        _ => return None,
+    };
+    Some(if in_class {
+        set.to_string()
+    } else {
+        format!("(?-i:{set})")
+    })
+}
+
+/// The first of `parts` that is `wanted` and in none of the groups that they open.
+fn outside_groups(parts: &[Part], wanted: &str) -> Option<usize> {
+    let mut depth = 0;
+    parts.iter().position(|&(_, part)| {
+        let is_outside = depth == 0;
+        if part == ")" {
+            depth -= 1;
+        } else if part.starts_with('(') && !part.ends_with(')') {
+            depth += 1;
+        }
+        is_outside && part == wanted
+    })
+}
+
+/// Whether nothing can match between a place and the end, if `parts` follow it.
+fn is_at_end(mut parts: &[Part]) -> bool {
+    loop {
+        parts = match parts.first() {
+            None => return true,
+            Some((_, ")")) => &parts[1..],
+            // The other alternatives do not follow it, but what comes after their group does.
+            Some((_, "|")) => &parts[outside_groups(parts, ")").unwrap_or(parts.len())..],
+            _ => return false,
+        };
     }
 }
