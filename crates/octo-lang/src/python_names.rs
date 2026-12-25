@@ -13,9 +13,9 @@
 use crate::ParseLimits;
 use crate::chain::subtree;
 use crate::names::{
-    ClassNames, Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star,
+    Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star,
 };
-use crate::python_cfg::{assignment_parts, assigns, is_annotation, is_filled_literal};
+use crate::python_cfg::{assigns, is_annotation, is_filled_literal};
 use crate::python_index::{
     PyImport, dotted_expr_name, import_statement, imported_names, named_defaults,
 };
@@ -83,6 +83,8 @@ struct Values {
 const OTHER: u64 = 1;
 /// On some way here, what binds the name comes after every `*`, which would replace it.
 const LAST: u64 = 1 << 63;
+/// On some way here, the body of the class has not bound it.
+const MISSING: u64 = 1 << 62;
 const MAX_IMPORTS: usize = 61;
 const MAX_STARS: usize = 64;
 const MAX_VALUES: usize = 64;
@@ -97,6 +99,14 @@ impl Values {
 
     fn is_bound(self) -> bool {
         self != Self::default()
+    }
+
+    /// What it may be if it is bound.
+    fn bound(self) -> Self {
+        Self {
+            named: self.named & !MISSING,
+            ..self
+        }
     }
 
     /// What it may be here or there.
@@ -159,9 +169,9 @@ impl Values {
         if !self.is_own() {
             return self;
         }
-        let is_more = before.named & !self.named != 0 || before.stars & !self.stars != 0;
+        let is_more = before.bound().named & !self.named != 0 || before.stars & !self.stars != 0;
         Self {
-            named: self.named | if is_more { OTHER } else { 0 },
+            named: self.named | before.named & MISSING | if is_more { OTHER } else { 0 },
             held: self.held | before.held,
             ..self
         }
@@ -338,6 +348,19 @@ pub(crate) fn wrapped_function(
     let is_call = ast.node(value).kind == AstNodeKind::Call;
     let is_name = dotted_expr_name(ast, function).is_some();
     (is_call && is_name).then_some((wrapper, function))
+}
+
+/// Whether `value` is written in the body of a class, and not in a function there.
+fn is_in_class_body(ast: &NormalizedAst, value: AstNodeId) -> bool {
+    let mut around = ast.node(value).parent;
+    while let Some(id) = around {
+        match ast.node(id).kind {
+            AstNodeKind::ClassDef => return true,
+            AstNodeKind::FunctionDef | AstNodeKind::Lambda => return false,
+            _ => around = ast.node(id).parent,
+        }
+    }
+    false
 }
 
 fn is_none(ast: &NormalizedAst, value: AstNodeId) -> bool {
@@ -551,9 +574,12 @@ impl<'a> Resolver<'a> {
                 }
                 AstNodeKind::ClassDef => {
                     let id = AstNodeId(at as u32);
+                    let mut names = Vec::new();
                     if let Some(&body) = ast.child_ids(id).last() {
-                        let of_class = self.read_class(body);
-                        self.meanings.of_classes.insert(id, of_class);
+                        self.bindings(body, &mut names);
+                    }
+                    for name in names.iter().filter_map(Binding::name) {
+                        self.track_name(name);
                     }
                 }
                 AstNodeKind::ControlJump => {
@@ -725,6 +751,8 @@ impl<'a> Resolver<'a> {
             _ if is_none(ast, value) || wrapped_function(ast, value).is_some() => {
                 held.values.push(value);
             }
+            // In a class body a lambda is a value, like a function that has a name.
+            (AstNodeKind::Lambda, _) if is_in_class_body(ast, value) => held.values.push(value),
             (AstNodeKind::BoolOp, parts) => {
                 for &part in parts {
                     self.held(name, part, held);
@@ -1014,6 +1042,15 @@ impl<'a> Resolver<'a> {
             }
             if let Some(change) = self.change(&binding) {
                 scope.ever.change(change, Values::or);
+                if kind == ScopeKind::Class
+                    && let Change::Name(at, _) = change
+                {
+                    let missing = Values {
+                        named: MISSING,
+                        ..Values::default()
+                    };
+                    scope.now.set(at, missing);
+                }
             }
         }
         self.scopes.push(scope);
@@ -1046,7 +1083,7 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             is_global |= scope.globals.contains(&at);
-            let (now, ever) = (scope.now.get(at), scope.ever.get(at));
+            let (now, ever) = (scope.now.get(at).bound(), scope.ever.get(at));
             if current && scope.controls.contains(&at) {
                 return Some((scope, now));
             }
@@ -1229,11 +1266,15 @@ impl<'a> Resolver<'a> {
                 self.walk_all(body);
                 let scope = self.scopes.pop();
                 let names = scope.iter().flat_map(|scope| scope.now.named.iter());
-                let held = names.filter_map(|(&at, &values)| self.held_as(at, values));
-                let held: Vec<_> = held.collect();
-                // What is known on the way through the body is more than the text alone shows.
-                let of_class = self.meanings.of_classes.entry(id).or_default();
-                of_class.assigned.extend(held);
+                let bound = names.filter(|(_, values)| values.bound().is_bound());
+                let of_class = bound.map(|(&at, &values)| {
+                    let mut held = self.held_by(at, values).unwrap_or_default();
+                    held.other |= held.values.is_empty();
+                    let may_be_missing = values.named & MISSING != 0;
+                    (self.tracked[at].name.clone(), (held, may_be_missing))
+                });
+                let of_class = of_class.collect();
+                self.meanings.of_classes.insert(id, of_class);
                 // Nothing outside sees the names of the class.
                 self.free_numbers(numbered);
                 self.assign(*name);
@@ -1245,6 +1286,14 @@ impl<'a> Resolver<'a> {
             AstNodeKind::BoolOp if children.len() == 2 && assigns(ast, id) => {
                 let otherwise = self.walk_condition(id);
                 self.join(&otherwise);
+            }
+            // `assert False` never goes on.
+            AstNodeKind::Assert
+                if let Some(&condition) = children.first()
+                    && matches!(ast.node_text(condition), "False" | "0") =>
+            {
+                self.walk_all(children);
+                self.scope().now = State::default();
             }
             AstNodeKind::Assert if assigns(ast, id) => {
                 let [condition, message @ ..] = children else {
@@ -1486,7 +1535,11 @@ impl<'a> Resolver<'a> {
             }
             _ => {
                 self.walk(id);
-                self.scope().now.clone()
+                match self.ast.node_text(id) {
+                    // As it is never false, no way goes past it.
+                    "True" | "1" => State::default(),
+                    _ => self.scope().now.clone(),
+                }
             }
         }
     }
@@ -1715,130 +1768,6 @@ impl<'a> Resolver<'a> {
             values: held.map(|(_, &value)| value).collect(),
             other: values.named & OTHER != 0,
         })
-    }
-
-    /// What the text alone shows of the names in the body of a class.
-    fn read_class(&self, body: AstNodeId) -> ClassNames {
-        let ast = self.ast;
-        let mut assigned: BTreeMap<Box<str>, Held> = BTreeMap::new();
-        let mut assignments = Vec::new();
-        self.assignments(body, &mut assignments);
-        for id in assignments {
-            let (targets, Some(value)) = assignment_parts(ast, id) else {
-                // `a: int` has no value.
-                continue;
-            };
-            let mut names = Vec::new();
-            for (_, target) in targets {
-                self.targets(Some(target), &mut names);
-            }
-            for name in names.iter().filter_map(Binding::name) {
-                let held = assigned.entry(name.into()).or_default();
-                held.other |= !is_none(ast, value);
-            }
-        }
-        let on_every_way = |by_def| {
-            let names = self.surely_bound(body, by_def).into_iter();
-            names.map(Box::from).collect()
-        };
-        ClassNames {
-            assigned,
-            always_assigned: on_every_way(false),
-            always_bound: on_every_way(true),
-        }
-    }
-
-    /// The assignment statements in a block and in the statements inside it, but not in a `def` or
-    /// `class`.
-    fn assignments(&self, id: AstNodeId, out: &mut Vec<AstNodeId>) {
-        match self.ast.node(id).kind {
-            AstNodeKind::Assign => out.push(id),
-            AstNodeKind::Block
-            | AstNodeKind::If
-            | AstNodeKind::Else
-            | AstNodeKind::Loop
-            | AstNodeKind::Try
-            | AstNodeKind::Except
-            | AstNodeKind::Finally
-            | AstNodeKind::With => {
-                for &part in self.ast.child_ids(id) {
-                    self.assignments(part, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The names that `id`, a statement or a block, binds on every way through it, by assignments
-    /// and also by `def` and `class` if `by_def`.
-    fn surely_bound(&self, id: AstNodeId, by_def: bool) -> FxHashSet<&'a str> {
-        let ast = self.ast;
-        let children = ast.child_ids(id);
-        let of_all = |parts: &[AstNodeId]| {
-            let names = parts
-                .iter()
-                .flat_map(|&part| self.surely_bound(part, by_def));
-            names.collect::<FxHashSet<_>>()
-        };
-        match ast.node(id).kind {
-            AstNodeKind::Assign if assignment_parts(ast, id).1.is_some() => {
-                let mut bindings = Vec::new();
-                self.bindings(id, &mut bindings);
-                let names = bindings.iter().filter_map(|binding| match binding {
-                    Binding::Other(name) | Binding::Value(name, _) => Some(*name),
-                    _ => None,
-                });
-                names.collect()
-            }
-            AstNodeKind::FunctionDef | AstNodeKind::ClassDef if by_def => {
-                let name = children.first().map(|&name| ast.node_text(name));
-                name.into_iter().collect()
-            }
-            AstNodeKind::Block
-            | AstNodeKind::Decorated
-            | AstNodeKind::Else
-            | AstNodeKind::Except
-            | AstNodeKind::Finally => of_all(children),
-            // With an `else`, one of the branches runs.
-            AstNodeKind::If => {
-                let [_, then, clauses @ ..] = children else {
-                    return FxHashSet::default();
-                };
-                let is_else = |&id: &AstNodeId| {
-                    ast.node(id).detail == AstNodeDetail::Clause(ClauseKind::Else)
-                };
-                if !clauses.last().is_some_and(is_else) {
-                    return FxHashSet::default();
-                }
-                let mut names = self.surely_bound(*then, by_def);
-                for &clause in clauses {
-                    let other = self.surely_bound(clause, by_def);
-                    names.retain(|name| other.contains(name));
-                }
-                names
-            }
-            // The body and its `else` run, or one of the handlers. `finally` always runs.
-            AstNodeKind::Try => {
-                let of_kind = |kind| {
-                    let parts = children.iter().copied();
-                    parts.filter(move |&part| ast.node(part).kind == kind)
-                };
-                let done = children.iter().copied().filter(|&part| {
-                    let kind = ast.node(part).kind;
-                    !matches!(kind, AstNodeKind::Except | AstNodeKind::Finally)
-                });
-                let mut names = of_all(&done.collect::<Vec<_>>());
-                for handler in of_kind(AstNodeKind::Except) {
-                    let other = self.surely_bound(handler, by_def);
-                    names.retain(|name| other.contains(name));
-                }
-                for finally in of_kind(AstNodeKind::Finally) {
-                    names.extend(self.surely_bound(finally, by_def));
-                }
-                names
-            }
-            _ => FxHashSet::default(),
-        }
     }
 
     fn held_as(&self, at: usize, values: Values) -> Option<(Box<str>, Held)> {

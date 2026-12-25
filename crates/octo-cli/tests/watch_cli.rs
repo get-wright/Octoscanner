@@ -1587,6 +1587,45 @@ fn watch_finds_sinks_inside_other_patterns_like_a_cold_scan() {
     }
 }
 
+const SRC_TO_SINK: &str = r#"rules:
+  - id: source-to-sink
+    languages: [python]
+    message: taint
+    severity: ERROR
+    mode: taint
+    pattern-sources:
+      - pattern: src()
+    pattern-sinks:
+      - pattern: sink(...)
+"#;
+
+/// What the body of a class binds decides what a call in another file runs.
+#[test]
+fn watch_follows_what_a_class_body_binds_like_a_cold_scan() {
+    let dir = TempDir::new("class_body");
+    let rules = dir.write("rules.yaml", SRC_TO_SINK);
+    let base = "class Base:\n    def show(self, v):\n        sink(v)\n";
+    let class = |body: &str| format!("{base}class A(Base):\n    {body}\n");
+    dir.write("src/a.py", "from b import A\nA().show(src())\n");
+    dir.write("src/b.py", &class("pass"));
+    let src = dir.path().join("src");
+    let (watch, first) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&first), 1);
+    for (body, findings) in [
+        ("show = None", 0),
+        ("if flag:\n        show = None", 1),
+        ("show = lambda self, v: None", 0),
+        ("show = lambda self, v: sink(v)", 1),
+        ("def show(self, v):\n        pass", 0),
+        ("show = same(Base.show)", 1),
+    ] {
+        dir.write("src/b.py", &class(body));
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{body}");
+        watch.expect(body, &cold);
+    }
+}
+
 #[test]
 fn watch_reports_malformed_go_metadata_like_scan() {
     let dir = TempDir::new("go_metadata_error");

@@ -189,19 +189,8 @@ pub struct Meanings {
     pub(crate) values: FxHashMap<AstNodeId, Held>,
     /// The same for the names of the module at its end.
     pub(crate) of_module: BTreeMap<Box<str>, Held>,
-    /// And for those of each class body.
-    pub(crate) of_classes: FxHashMap<AstNodeId, ClassNames>,
-}
-
-/// What the body of a class does with its names.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ClassNames {
-    /// Those that its assignments bind, at its end.
-    pub(crate) assigned: BTreeMap<Box<str>, Held>,
-    /// Those that assignments bind on every way through it.
-    pub(crate) always_assigned: BTreeSet<Box<str>>,
-    /// Those that it binds on every way through it, by `def` or an assignment.
-    pub(crate) always_bound: BTreeSet<Box<str>>,
+    /// And for those that each class body binds, with whether a way through it leaves them out.
+    pub(crate) of_classes: FxHashMap<AstNodeId, BTreeMap<Box<str>, (Held, bool)>>,
 }
 
 /// The values a name may hold, as names written in assignments and the like.
