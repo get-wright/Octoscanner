@@ -1,0 +1,237 @@
+# What a part of a value holds after another part of it was changed.
+
+=== part-below-changed
+struct N { char *host; char *seen; char *port; };
+struct Q { struct N *n; char *m; };
+void f(struct Q *q) {
+  q->n->seen = "k";
+  sink(q->n->host); //~ report
+  sink(q->n->seen);
+  sink(q->n->port);
+  sink(q->m);
+}
+int main(void) { struct N n; struct Q o; n.host = src(); n.port = "x"; o.n = &n; o.m = "x"; f(&o); }
+=== part-replaced-then-below-changed
+struct N { char *host; char *seen; };
+struct Q { struct N *n; };
+void f(struct Q *q, struct N *e) {
+  q->n = e;
+  q->n->seen = "k";
+  sink(q->n->host);
+}
+int main(void) { struct N n, e; struct Q o; n.host = src(); e.host = "x"; o.n = &n; f(&o, &e); }
+=== part-below-cleaned-on-one-branch
+struct A { char *b; char *c; char *d; };
+struct X { struct A a; };
+void then(struct X x, int k) {
+  if (k) x.a.b = "";
+  sink(x.a.c); //~ report
+  sink(x.a.b); //~ report
+  sink(x.a.d);
+}
+void otherwise(struct X x, int k) {
+  if (k) sink("k"); else x.a.b = "";
+  sink(x.a.c); //~ report
+  sink(x.a.b); //~ report
+  sink(x.a.d);
+}
+int main(void) {
+  struct X x;
+  x.a.b = src(); x.a.c = src(); x.a.d = "x";
+  then(x, 0); then(x, 1);
+  otherwise(x, 0); otherwise(x, 1);
+}
+=== part-default-value
+struct Q { char *g; char *h; };
+void f(struct Q *q, char *d) {
+  if (!q->g) q->g = d;
+  sink(q->g); //~ report
+  sink(q->h);
+}
+int main(void) { struct Q o; o.g = src(); o.h = "x"; f(&o, "k"); }
+=== part-set-on-both-branches
+struct Q { char *g; char *h; };
+void f(struct Q *q, char *d, int c) {
+  if (c) q->g = d; else q->g = "x";
+  sink(q->g);
+}
+int main(void) { struct Q o; o.g = src(); f(&o, "k", 1); }
+=== part-clean-on-one-branch
+struct Q { char *g; char *h; };
+void f(struct Q p, struct Q q, int k) {
+  struct Q o;
+  if (k) { o = q; o.g = "k"; } else { o = p; }
+  sink(o.g);
+  sink(o.h); //~ report
+}
+int main(void) {
+  struct Q p, q;
+  p.g = "x"; p.h = "x"; q.g = src(); q.h = src();
+  f(p, q, 0); f(p, q, 1);
+}
+=== part-element-changed
+struct X { char *a[2]; char *b[2]; };
+void f(struct X *x) {
+  x->a[0] = "k";
+  sink(x->a[1]); //~ report
+  sink(x->b[1]);
+}
+int main(void) { struct X x; x.a[1] = src(); x.b[1] = "x"; f(&x); }
+=== part-changed-in-loop
+struct N { char *host; char *seen; char *port; };
+struct Q { struct N n; char *g; };
+void f(struct Q *q, char *d) {
+  for (int i = 0; i < 2; i++) {
+    sink(q->n.host); //~ report
+    sink(q->n.port);
+    if (i == 5) q->g = d;
+    q->n.seen = "k";
+  }
+  sink(q->n.host); //~ report
+  sink(q->g); //~ report
+  sink(q->n.seen);
+}
+int main(void) { struct Q q; q.g = src(); q.n.host = src(); q.n.port = "x"; f(&q, "k"); }
+=== part-set-where-the-other-branch-taints-the-whole
+struct T { char *v; char *w; };
+void then(struct T x, struct T y, char *p, int k) {
+  if (k) x = y; else x.v = p;
+  sink(x.v); //~ report
+}
+void otherwise(struct T x, struct T y, char *p, int k) {
+  if (k) x.v = p; else x = y;
+  sink(x.v); //~ report
+}
+void clean(struct T x, struct T y, char *p, int k) {
+  if (k) { x = y; x.v = "k"; } else x.v = p;
+  sink(x.v);
+  sink(x.w); //~ report
+}
+int main(void) {
+  for (int k = 0; k < 2; k++) {
+    struct T x, y;
+    x.v = "x"; x.w = "x"; y.v = src(); y.w = src();
+    then(x, y, "k", k);
+    otherwise(x, y, "k", k);
+    clean(x, y, "k", k);
+  }
+}
+=== part-written-by-a-function-that-may-replace-the-whole
+struct T { char *data; char *other; };
+void load(struct T *o, struct T *v) {
+  if (!o) o = v; else o->data = v->data;
+}
+void load_first(struct T *o, struct T *v) {
+  if (o) o->data = v->data; else o = v;
+}
+int main(void) {
+  struct T v, o, q;
+  v.data = src(); v.other = "x"; o.data = "x"; o.other = "x"; q.data = "x"; q.other = "x";
+  load(&o, &v);
+  sink(o.data); //~ report
+  sink(o.other);
+  load_first(&q, &v);
+  sink(q.data); //~ report
+}
+=== part-replaced-in-the-returned-object
+struct Q { char *host; char *port; };
+struct Q *with_host(struct Q *q, char *host) {
+  q->host = host;
+  return q;
+}
+struct Q *maybe_with_host(struct Q *q, char *host, int k) {
+  if (k) q->host = host;
+  return q;
+}
+struct Q *cleaned(struct Q *q) {
+  q->host = "x";
+  return q;
+}
+void f(struct Q *q, char *host) {
+  struct Q *r = with_host(q, host);
+  sink(r->host);
+  sink(r->port); //~ report
+}
+void g(struct Q *q, char *host, int k) {
+  struct Q *r = maybe_with_host(q, host, k);
+  sink(r->host); //~ report
+}
+void h(struct Q *q) {
+  struct Q *r = cleaned(q);
+  sink(r->host);
+  sink(r->port); //~ report
+}
+int main(void) {
+  struct Q q, r, s;
+  q.host = src(); q.port = src(); r.host = src(); r.port = src(); s.host = src(); s.port = src();
+  f(&q, "x");
+  g(&r, "x", 0);
+  h(&s);
+}
+=== part-cleaned-in-a-recursion
+struct T { char *name; struct T *child; };
+struct T *clean(struct T *node, struct T *outer, int wrap) {
+  if (wrap) {
+    outer->child = node;
+    struct T *done = clean(outer, outer, 0);
+    return done->child;
+  }
+  node->name = "k";
+  return node;
+}
+int main(void) {
+  struct T n, o;
+  n.name = src(); n.child = 0; o.name = "x"; o.child = 0;
+  struct T *m = clean(&n, &o, 1);
+  sink(m->name); //~ report
+}
+=== part-written-again-in-a-loop
+struct T { char *a; };
+void f(struct T *p, struct T *q, int c) {
+  if (c) p = q; else p->a = "x";
+  for (int i = 0; i < 2; i++) p->a = q->a;
+}
+int main(void) {
+  struct T p, q;
+  p.a = "x"; q.a = src();
+  f(&p, &q, 0);
+  sink(p.a); //~ report
+}
+=== part-written-before-the-parameter-moves
+struct T { char *label; struct T *next; };
+void walk(struct T *node, char *name) {
+  node->label = name;
+  while (node) node = node->next;
+}
+int main(void) {
+  struct T n, m;
+  n.next = &m; m.next = 0; n.label = "x"; m.label = src();
+  walk(&n, "k");
+  sink(n.label);
+  sink(m.label); //~ report
+  walk(&n, src());
+  sink(n.label); //~ report
+}
+=== part-given-before-the-whole-is-replaced
+struct T { char *v; char *w; };
+void given(struct T *q, char *v) { q->v = v; }
+void whole(struct T *q) { struct T n; n.v = src(); n.w = "x"; *q = n; }
+void one(char *o) {
+  struct T x;
+  given(&x, o);
+  whole(&x);
+  sink(x.v); //~ report
+}
+void given_below(struct T **q, char *v) { (*q)->v = v; }
+void whole_below(struct T **q) { struct T n; n.v = src(); n.w = "x"; **q = n; }
+void two(struct T *p, char *o) {
+  struct T *q = p;
+  given_below(&q, o);
+  whole_below(&p);
+  sink(p->v); //~ report
+}
+int main(void) {
+  struct T t;
+  one("x");
+  two(&t, "x");
+}
