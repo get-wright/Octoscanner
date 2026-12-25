@@ -13,7 +13,7 @@ use crate::scan::{
     resolve_explicit_python_roots, validate_scan_config, warn_of_unused_ignore_files,
     write_output_atomic,
 };
-use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher};
+use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher, path_is_missing};
 use globset::GlobSet;
 use ignore::WalkBuilder;
 use octo_core::{
@@ -148,9 +148,6 @@ fn read_rule_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Vec<Strin
 // =============================================================================
 
 struct CachedIgnoreMatcher {
-    /// Canonicalized watch root; ignore evaluation walks top-down strictly below this path
-    /// (`depth >= 1`) so ancestor rules matching `probe_root` itself never prune files inside it.
-    probe_root: PathBuf,
     rules: IgnoreRules,
 }
 
@@ -168,18 +165,18 @@ impl CachedIgnoreMatcher {
         for entry in builder.build().flatten().filter(|entry| entry.depth() > 0) {
             rules.add_folder(entry.path());
         }
-        Self { probe_root, rules }
+        Self { rules }
     }
 
-    fn is_ignored(&self, target: &Path, is_dir: bool) -> bool {
-        // Top-down and strictly below `probe_root` (`depth >= 1`), as the walk of `scan`:
-        // 1. Ancestor ignore rules matching `probe_root` itself never prune watched files.
+    fn is_ignored(&self, root: &Path, target: &Path, is_dir: bool) -> bool {
+        // Top-down and strictly below `root` (`depth >= 1`), as the walk of `scan`:
+        // 1. Ancestor ignore rules matching `root` itself never prune watched files.
         // 2. An ignored intermediate directory (e.g. `build/\n!build/keep.py`) prunes descendants.
-        let Ok(below_root) = target.strip_prefix(&self.probe_root) else {
+        let Ok(below_root) = target.strip_prefix(root) else {
             return self.rules.is_ignored(target, is_dir);
         };
         let depth = below_root.components().count();
-        let mut path = self.probe_root.clone();
+        let mut path = root.to_path_buf();
         below_root.components().enumerate().any(|(i, name)| {
             path.push(name);
             self.rules.is_ignored(&path, is_dir || i + 1 < depth)
@@ -200,6 +197,10 @@ struct FsWorkspaceSource {
     single_file_roots: BTreeSet<PathBuf>,
     /// Default exclusions found by the last successful discovery.
     skipped: Mutex<Vec<String>>,
+    /// Whether the watcher polls.
+    polling: AtomicBool,
+    /// The roots that were missing at the last discovery.
+    missing_roots: Mutex<Vec<PathBuf>>,
     /// The ignore files that the user was last told about.
     unused_ignore_files: Mutex<BTreeSet<String>>,
     cancel: Arc<AtomicBool>,
@@ -236,12 +237,37 @@ impl FsWorkspaceSource {
             ignore_matcher: Mutex::new(None),
             single_file_roots,
             skipped: Mutex::new(Vec::new()),
+            polling: AtomicBool::new(false),
+            missing_roots: Mutex::new(Vec::new()),
             unused_ignore_files: Mutex::new(BTreeSet::new()),
             cancel,
         }
     }
 
+    /// The roots that count as empty because they are missing. Only polling notices when such a
+    /// root is back, so without it the discovery fails instead.
+    fn find_missing_roots(&self) -> Vec<PathBuf> {
+        if !self.polling.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let missing = self.roots.iter().filter(|root| path_is_missing(root));
+        missing.cloned().collect()
+    }
+
+    /// Lists all files. A root that is missing by now has none, and the user is told.
     fn discover_all(&self) -> Result<Vec<String>, String> {
+        let missing = self.find_missing_roots();
+        // The relative paths stay the same without the missing roots.
+        let common_root =
+            (!missing.is_empty() && self.roots.len() > 1).then(|| self.probe_root.clone());
+        let present = self.roots.iter().filter(|root| !missing.contains(root));
+        let present: Vec<PathBuf> = present.cloned().collect();
+        if let Ok(mut old) = self.missing_roots.lock() {
+            for root in missing.iter().filter(|root| !old.contains(root)) {
+                eprintln!("warning: target path `{}` is missing", root.display());
+            }
+            *old = missing;
+        }
         let opts = DiscoveryOptions {
             include_set: self.include_set.as_ref(),
             exclude_set: self.exclude_set.as_ref(),
@@ -250,12 +276,13 @@ impl FsWorkspaceSource {
             scan_deadline: None,
             cancel: self.cancel.as_ref(),
         };
-        let discovery =
-            discover_targets(&self.roots, &ALL_LANGUAGES, &opts).map_err(|err| match err {
+        let discovery = discover_targets(&present, common_root, &ALL_LANGUAGES, &opts).map_err(
+            |err| match err {
                 DiscoveryError::Cancelled => "cancelled".to_string(),
                 DiscoveryError::ScanTimedOut => "timed out".to_string(),
                 DiscoveryError::Fatal(msg) => msg,
-            })?;
+            },
+        )?;
 
         let mut new_r2a = FxHashMap::default();
         let mut new_a2r = FxHashMap::default();
@@ -340,12 +367,19 @@ impl FsWorkspaceSource {
         };
         let target = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
         let is_dir = meta.is_dir();
+        let roots = self.roots.iter().filter_map(|r| fs::canonicalize(r).ok());
+        let mut above: Vec<PathBuf> = roots.filter(|root| target.starts_with(root)).collect();
+        if above.is_empty() {
+            above.push(self.probe_root.clone());
+        }
 
         if let Ok(mut guard) = self.ignore_matcher.lock() {
             let matcher = guard.get_or_insert_with(|| {
                 CachedIgnoreMatcher::build(&self.probe_root, self.no_gitignore)
             });
-            return matcher.is_ignored(&target, is_dir);
+            return above
+                .iter()
+                .all(|root| matcher.is_ignored(root, &target, is_dir));
         }
         false
     }
@@ -598,7 +632,7 @@ fn validate_metadata_files(
                 affected_langs.insert(LanguageId::Cpp);
             }
         }
-        if !path.exists() {
+        if path_is_missing(path) {
             continue;
         }
         match name {
@@ -1149,6 +1183,14 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         if cancel.load(Ordering::Relaxed) {
             eprintln!("cancelled: watch interrupted by signal");
             return ExitCode::from(130);
+        }
+        fs_source
+            .polling
+            .store(os_adapter.is_polling(), Ordering::Relaxed);
+        let missing = fs_source.find_missing_roots();
+        let listed = fs_source.missing_roots.lock().is_ok_and(|m| *m == missing);
+        if !listed {
+            initial_events.push(RawWatchEvent::Overflow);
         }
         if initial_events.is_empty() {
             // A move out of the watched tree reports only `from`; nothing else wakes us.
