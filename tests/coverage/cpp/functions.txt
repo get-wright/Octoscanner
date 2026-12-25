@@ -815,7 +815,7 @@ int main() {
 struct Mask { Mask operator!() const { return *this; } };
 typedef Mask Bits;
 void f(Mask m, const char *b) { sink(b); } //~ report
-void f(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+void f(bool n, const char *b) { sink(b); }
 void g(Mask m, const char *b) { sink(b); } //~ report
 void g(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
 void h(Mask m, const char *b) { sink(b); }
@@ -861,6 +861,34 @@ int main() {
 void run(const std::string &s, unsigned n) { sink(s); } //~ report
 int main() {
     run(src(0), 1);
+}
+
+=== overload-for-a-negated-object-that-is-tested
+struct Flag { explicit operator bool() const { return true; } };
+struct Sure { bool operator!() const; };
+bool Sure::operator!() const { return false; }
+void f(bool n, const char *b) { sink(b); } //~ report
+void f(Flag x, const char *b) { sink(b); }
+void g(bool n, const char *b) { sink(b); } //~ report
+void g(Sure x, const char *b) { sink(b); }
+int main() {
+    Flag flag;
+    Sure sure;
+    f(!flag, src());
+    f(flag, "x");
+    g(!sure, src());
+    g(sure, "x");
+}
+
+=== overload-for-an-object-negated-by-a-function
+struct Mask { };
+Mask operator!(Mask m) { return m; }
+void f(Mask m, const char *b) { sink(b); } //~ report
+void f(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+int main() {
+    Mask mask;
+    f(!mask, src());
+    f(true, "x");
 }
 
 === overload-only-reached-by-a-conversion-between-two

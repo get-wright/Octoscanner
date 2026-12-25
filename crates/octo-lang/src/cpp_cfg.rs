@@ -49,6 +49,10 @@ pub struct CppProjectTypes {
     /// Where the class with a short name is defined, or `None` if there are several or if a base
     /// depends on a template parameter.
     clear_classes: FxHashMap<String, Option<OriginSpan>>,
+    /// What the operator `!` of a class returns, for the classes that declare one.
+    not_results: FxHashMap<String, String>,
+    /// The classes with an `operator bool`.
+    bool_classes: FxHashSet<String>,
 }
 
 impl CppProjectTypes {
@@ -78,6 +82,63 @@ impl CppProjectTypes {
         }
         for (name, &definition) in &other.clear_classes {
             self.add_class(name, definition);
+        }
+        let results = other.not_results.iter();
+        self.not_results
+            .extend(results.map(|(class, result)| (class.clone(), result.clone())));
+        self.bool_classes.extend(other.bool_classes.iter().cloned());
+    }
+
+    /// Records what `member` of the class with these names says about `!x` for an `x` of it.
+    fn add_member_for_not(&mut self, ast: &NormalizedAst, member: AstNodeId, names: [&str; 2]) {
+        // The body of the member may mention either operator.
+        let text = ast.node_text(member);
+        let head = text.split(['{', ';']).next().unwrap_or(text);
+        let takes_nothing = |after: &str| {
+            let parameters = after.trim_start().strip_prefix('(');
+            parameters.is_some_and(|inside| inside.trim_start().starts_with(')'))
+        };
+        if let Some((result, after)) = head.split_once("operator!")
+            && takes_nothing(after)
+        {
+            let words = result.split_whitespace().filter(|&word| word != "virtual");
+            let result = normalize_cpp_type(&words.collect::<Vec<_>>().join(" "));
+            for name in names {
+                self.not_results.insert(name.to_string(), result.clone());
+            }
+        } else if head
+            .split_once("operator bool")
+            .is_some_and(|(_, after)| takes_nothing(after))
+        {
+            self.bool_classes.extend(names.map(str::to_string));
+        }
+    }
+
+    /// The type of `!x` for an `x` of the class `ty`, if the text says it.
+    fn negated_type(&self, ty: &str) -> Option<String> {
+        if ty.starts_with("std::") {
+            return None;
+        }
+        let lineage = self.lineage(ty);
+        // Another class of the same name, or a base that is not in the scan, may say otherwise.
+        let is_clear =
+            |class: &&str| matches!(self.clear_classes.get(short_cpp_name(class)), Some(Some(_)));
+        if !lineage.iter().all(is_clear) {
+            return None;
+        }
+        let mut declared = lineage
+            .iter()
+            .filter_map(|class| entry_of(&self.not_results, class));
+        match declared.next() {
+            // A type that is not known may stand for any, such as that of a template.
+            Some(result) => {
+                (is_scalar_type(result) || self.is_known_class(result)).then(|| result.clone())
+            }
+            // Without the operator, the object is turned into a `bool` and that is negated.
+            None => lineage
+                .iter()
+                .any(|&class| self.bool_classes.contains(class))
+                .then(|| "bool".to_string()),
         }
     }
 
@@ -344,6 +405,12 @@ fn collect_known_types_walk(
                 out.class_bases.insert(qual.clone(), bases.clone());
                 if ns_stack.is_empty() {
                     out.class_bases.insert(short.clone(), bases);
+                }
+            }
+
+            if let Some(body_id) = find_class_body(ast, node_id) {
+                for &member in ast.child_ids(body_id) {
+                    out.add_member_for_not(ast, member, [&qual, &short]);
                 }
             }
 
@@ -3313,8 +3380,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 match op {
                     "&" => Some(format!("{inner_ty}*")),
                     "*" => Some(inner_ty.strip_suffix('*').unwrap_or(&inner_ty).to_string()),
+                    "!" if is_scalar_type(&inner_ty) => Some("bool".to_string()),
                     // A class may have an operator `!` with another result.
-                    "!" => is_scalar_type(&inner_ty).then(|| "bool".to_string()),
+                    "!" => self.known_types.negated_type(&inner_ty),
                     "" if self.ast.node_text(id).starts_with("sizeof") => {
                         Some("size_t".to_string())
                     }
