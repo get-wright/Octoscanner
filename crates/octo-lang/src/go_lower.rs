@@ -342,10 +342,11 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             return;
         }
 
-        // Transparent wrappers that do not add structural meaning.
+        // Transparent wrappers that do not add structural meaning. `(T)` is the type `T`.
         if matches!(
             kind_str,
             "parenthesized_expression"
+                | "parenthesized_type"
                 | "argument_list"
                 | "var_spec_list"
                 | "statement_list"
@@ -686,7 +687,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         }
 
         // Leaf string/rune/number/bool/nil/iota/identifier nodes (no child recursion).
-        if let Some((ast_kind, detail)) = classify_go_kind(node) {
+        if let Some((ast_kind, detail)) = classify_go_kind(node, kind_str) {
             if !self.has_node_budget(span) {
                 return;
             }
@@ -1130,16 +1131,17 @@ fn node_span(node: Node<'_>) -> ByteSpan {
     ByteSpan::new(node.start_byte() as u32, node.end_byte() as u32)
 }
 
-/// Whether a node is a container without a kind of its own. A type written in place is one.
-pub(crate) fn is_type_or_other(detail: AstNodeDetail) -> bool {
+/// Whether a node is a `Container` of the kind `Other` or one of a punctuated type. A reader that
+/// looks for a type written in place has to take both: `[]T` is punctuated, `p.T` is `Other`.
+pub(crate) fn is_other_or_punctuated_type(detail: AstNodeDetail) -> bool {
     matches!(
         detail,
-        AstNodeDetail::Container(ContainerKind::Other | ContainerKind::Type(_))
+        AstNodeDetail::Container(ContainerKind::Other | ContainerKind::PunctuatedType(_))
     )
 }
 
-fn type_form(node: Node<'_>) -> Option<TypeForm> {
-    Some(match node.kind() {
+fn type_form(node: Node<'_>, kind: &str) -> Option<TypeForm> {
+    Some(match kind {
         "pointer_type" => TypeForm::Pointer,
         // Semgrep and OpenGrep read `[...]T` as `[]T`.
         "slice_type" | "implicit_length_array_type" => TypeForm::Slice,
@@ -1159,12 +1161,8 @@ fn type_form(node: Node<'_>) -> Option<TypeForm> {
     })
 }
 
-fn classify_go_kind(node: Node<'_>) -> Option<(AstNodeKind, AstNodeDetail)> {
-    if let Some(form) = type_form(node) {
-        let detail = AstNodeDetail::Container(ContainerKind::Type(form));
-        return Some((AstNodeKind::Container, detail));
-    }
-    Some(match node.kind() {
+fn classify_go_kind(node: Node<'_>, kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
+    Some(match kind {
         "block" => (AstNodeKind::Block, AstNodeDetail::None),
         "package_clause" | "var_declaration" | "const_declaration" | "type_declaration" => {
             (AstNodeKind::Declaration, AstNodeDetail::None)
@@ -1272,7 +1270,6 @@ fn classify_go_kind(node: Node<'_>) -> Option<(AstNodeKind, AstNodeDetail)> {
         | "interface_type"
         | "generic_type"
         | "qualified_type"
-        | "parenthesized_type"
         | "negated_type"
         | "type_arguments"
         | "type_parameter_list"
@@ -1286,6 +1283,10 @@ fn classify_go_kind(node: Node<'_>) -> Option<(AstNodeKind, AstNodeDetail)> {
             AstNodeKind::Container,
             AstNodeDetail::Container(ContainerKind::Other),
         ),
-        _ => return None,
+        _ => {
+            let detail =
+                AstNodeDetail::Container(ContainerKind::PunctuatedType(type_form(node, kind)?));
+            (AstNodeKind::Container, detail)
+        }
     })
 }

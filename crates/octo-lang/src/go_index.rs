@@ -13,7 +13,7 @@
 //! polymorphic target budget overflow, and cgo (`import "C"` / `C.*`) calls.
 
 use crate::go_cfg::spelled_callee;
-use crate::go_lower::is_type_or_other;
+use crate::go_lower::is_other_or_punctuated_type;
 use crate::go_names::package_name;
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
@@ -1828,7 +1828,7 @@ fn go_conversion(ast: &NormalizedAst, origin_ast: Option<AstNodeId>) -> Option<G
     }
     // Indexing a literal (`[]func(){f}[0](x)`) and calling one (`func() {}()`) also start so.
     // A type lowers to a container of its form or `Other`, and a composite literal to a list.
-    let is_type = is_type_or_other(ast.node(fn_node).detail)
+    let is_type = is_other_or_punctuated_type(ast.node(fn_node).detail)
         && [
             "[",
             "map[",

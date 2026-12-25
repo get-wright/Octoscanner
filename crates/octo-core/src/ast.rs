@@ -46,12 +46,14 @@ pub enum ContainerKind {
     DeclFn,
     DeclParen,
     StructField,
-    /// A Go type that is written with punctuation, which its children do not show.
-    Type(TypeForm),
+    /// A Go pointer, slice, array, map, channel or function type. Only punctuation and keywords
+    /// tell these apart, which leave no node. Other types, such as `p.T`, `G[T]` and `struct{}`,
+    /// are `Other`.
+    PunctuatedType(TypeForm),
     Other,
 }
 
-/// The form of such a type: `*T`, `[]T` and `chan T` all have the one child `T`.
+/// The form of a punctuated type: `*T`, `[]T` and `chan T` all have the one child `T`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum TypeForm {
     Pointer,

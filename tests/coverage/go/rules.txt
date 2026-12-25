@@ -972,3 +972,118 @@ func f() {
 	d := struct{ x T }{}
 	use(a, b, c, d)
 }
+
+# Brackets around a type change nothing.
+=== rule-conversion-to-a-type-in-parentheses
+--- rule
+pattern: |
+  []$T($X)
+--- a.go
+package m
+
+func f(s string) {
+	a := ([]byte)(s) //~ report
+	b := []byte(s) //~ report
+	c := (([]byte))(s) //~ report
+	d := (string)(s)
+	use(a, b, c, d)
+}
+
+=== rule-declaration-of-a-type-in-parentheses
+--- rule
+pattern: var $A []$E
+--- a.go
+package m
+
+func f() {
+	var a ([]T) //~ report
+	var b (*T)
+	var c (T)
+	use(a, b, c)
+}
+
+=== rule-make-of-a-type-in-parentheses
+--- rule
+pattern: make([]$E, ...)
+--- a.go
+package m
+
+func f() {
+	a := make(([]T), 1) //~ report
+	b := make((chan T), 1)
+	use(a, b)
+}
+
+=== rule-source-conversion-to-a-type-in-parentheses
+--- rule
+mode: taint
+pattern-sources: [{pattern: '[]$T($X)'}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+func f(s string) {
+	sink(([]byte)(s)) //~ report
+	sink((string)(s))
+}
+
+=== rule-source-assertion-of-a-type-in-parentheses
+--- rule
+mode: taint
+pattern-sources: [{pattern: '$V.([]$T)'}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+func f(v any) {
+	sink(v.(([]byte))) //~ report
+	sink(v.((string)))
+}
+
+=== rule-source-parameter-of-a-type-in-parentheses
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: 'func $F($A []$T) { ... }'
+      - pattern: $A
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+func f(a ([]byte)) {
+	sink(a) //~ report
+}
+
+func g(a (*T)) {
+	sink(a)
+}
+
+=== rule-sanitizer-conversion-to-a-type-in-parentheses
+--- rule
+mode: taint
+pattern-sources: [{pattern: src()}]
+pattern-sinks: [{pattern: sink(...)}]
+pattern-sanitizers: [{pattern: '[]byte($X)'}]
+--- a.go
+package m
+
+func f() {
+	sink(([]byte)(src()))
+	sink(src()) //~ report
+}
+
+=== rule-function-type-with-one-parameter
+--- rule
+pattern: var $A func($T)
+--- a.go
+package m
+
+func f() {
+	var a func(int) //~ report
+	var b (func(string)) //~ report
+	var c []int
+	var d chan int
+	var e func(int, int)
+	use(a, b, c, d, e)
+}
