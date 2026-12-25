@@ -214,7 +214,7 @@ patterns:
   - pattern: load(...)
 --- a.cc
 int f() {
-    return load(1); //~ report, gap #39
+    return load(1); //~ report
 }
 
 === rule-with-fix
@@ -502,4 +502,20 @@ int main() {
     Row c = Row(0), d{1};
     sink(c); //~ report
     sink(d);
+}
+
+=== rule-focus-in-a-lambda
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: "run([&]() { sink($X); })"
+      - focus-metavariable: $X
+--- a.cc
+void f(int a) {
+    run([&]() { sink(src()); }); //~ report
+    run([&]() { sink(a); });
+    walk([&]() { sink(src()); });
 }

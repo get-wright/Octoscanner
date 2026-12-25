@@ -94,6 +94,10 @@ pub enum AstNodeDetail {
     Decorator,
     VarDecl,
     Spawn,
+    /// Of an `Opaque`: Go's `c <- v`.
+    Send,
+    /// Of a `Switch`: Go's `select`, which waits for channels.
+    Select,
 }
 
 /// Language-agnostic structural AST node kind (Public IR Seam #1 per ADR 0004).

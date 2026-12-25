@@ -42,7 +42,7 @@ int main() {
 char *g() { return src(); }
 int main() {
     std::string a(g());
-    sink(a); //~ report, gap no-issue: a variable constructed from a call is read as a function declaration
+    sink(a); //~ report
 }
 
 === string-append
