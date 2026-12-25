@@ -63,7 +63,7 @@ pub use c_index::{
     parse_compile_flags_txt, parse_define_flag, read_build_file, read_regular_file,
     resolve_include_dir, split_shell_command,
 };
-pub use c_preproc::{ForcedInclude, IncludedHeader, PreprocConfig};
+pub use c_preproc::{ForcedInclude, ForcedIncludes, IncludedHeader, PreprocConfig};
 pub use cpp_cfg::{CppProjectTypes, extract_cpp_known_types};
 pub use cpp_index::{
     CppCallHint, CppClassSummary, CppFileIndexSummary, CppFuncSummary, CppIndexConfig,
