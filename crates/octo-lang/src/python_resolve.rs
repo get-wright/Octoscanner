@@ -4,7 +4,7 @@ use crate::names::{Exported, Import, Meaning, stars_that_count};
 use crate::python_index::ClassId;
 use crate::python_modules::{PythonModule, PythonModules};
 use crate::python_names::PythonExports;
-use octo_core::{FileId, FuncId, IncompleteSiteKey, SymbolId};
+use octo_core::{CallableId, FileId, FuncId, IncompleteSiteKey, SymbolId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,6 +35,8 @@ pub(crate) enum Other {
     Module,
     /// A variable of a function, or a value without a name. The module knows nothing about it.
     Local,
+    /// In the body of a class, a method that it defines before that.
+    Method(CallableId),
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -199,7 +201,7 @@ impl<'a> PyResolver<'a> {
         let own = |resolver: &mut Self, _: &mut Way| match name.other {
             _ if !name.is_own => Found::new(),
             Other::Module => resolver.defined(file, &name.text),
-            Other::Local => vec![None],
+            Other::Local | Other::Method(_) => vec![None],
         };
         let lead = |target| Lead {
             text: name.text.clone(),
