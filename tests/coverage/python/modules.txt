@@ -1817,3 +1817,27 @@ def last(x):
     sink(x) #~ report
 def other(x):
     sink(x) #~ report
+
+=== class-with-the-name-of-a-function
+--- a.py
+from adapter import run, plain, replaced
+run(src())
+plain(src())
+replaced(src())
+--- adapter.py
+class Legacy:
+    def __init__(self, x):
+        self.x = x
+try:
+    import missing
+    run = Legacy
+except ImportError:
+    def run(x):
+        sink(x) #~ report
+plain = Legacy
+def plain(x):
+    sink(x) #~ report
+def replaced(x):
+    sink(x) #~ clean, gap #150
+replaced("ok")
+replaced = Legacy
