@@ -67,7 +67,7 @@ The [pinned evaluation strategy](https://github.com/semgrep/semgrep-docs/blob/d1
 1. Compute positive structural matches with source ranges and binding environments.
 2. Combine positive matches with compatible metavariable bindings and the appropriate range/inside relationships.
 3. Filter using negative matches.
-4. Apply focus using an existing positive binding's range.
+4. Apply focus using an existing positive binding's range. [Ranges](#ranges) has the details.
 
 YAML child order does not change this semantic ordering. The suite intentionally declares a negative before its positive pattern, and focus before the pattern that binds it.
 
@@ -176,6 +176,22 @@ C and C++:
 - Functions, parameters, declarations and prototypes, compared by declared type: pointers, references, arrays, and the qualifiers the rule writes. `$X = v` also matches an initializer, binding the declared name.
 - Calls, assignments, `if`, loops, range `for`, `return`, and `switch` patterns whose cases, without `...`, are among the code's cases in any order. A product or reference expression may be written without `;`.
 - C++: lambdas, `new`, `throw`, `catch (...)`, trailing return types, and template names such as `static_cast<$T>($X)` with one metavariable or concrete arguments per list.
+
+### Ranges
+
+Every match has one range of code. How the entries of a `patterns` combine, as Semgrep 1.178.0 and OpenGrep 2.2.0 do:
+
+1. Two positive patterns match when one range lies inside the other, or both are the same. The smaller range is reported.
+2. A metavariable in both has to stand for the same code. The result has the metavariables of both.
+3. Three or more are combined from last to first: the last two, then their smaller range with the pattern before them, and so on. `pattern-inside` comes after all of them, wherever it is written. So the smallest range is reported, and two that lie side by side inside a third do not match. The order in the rule only matters where two ranges overlap and neither lies inside the other: for `start()`, `probe()`, `end()`, the patterns `start()` + `probe()`, `probe()` + `end()` and `probe()` match in this order, but not with `probe()` first.
+4. Each small match inside a large one is reported, and once however many large ones are around it.
+5. Each alternative of a `pattern-either` counts on its own.
+6. `pattern-inside` has to lie around the range that is left, or be the same. It is never the range itself.
+7. `pattern-not` removes a match only when it has the same range, so it does not see the larger patterns.
+8. `focus-metavariable` leaves the smaller of the range and the code of the metavariable, and nothing where they lie apart. It is applied last. Of a `patterns` inside another one, the outer one sees only the range that is left.
+9. The range of a source, sink or sanitizer is found in the same way.
+
+Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with two known gaps: a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments, and a sink that is a single value inside a call (`$X` in `sink($A, $X)`) checks all arguments of the call, but misses a source that is written there itself.
 
 ### Rejected when rules are compiled
 

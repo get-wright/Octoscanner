@@ -545,7 +545,7 @@ patterns:
   - pattern: load(...)
 --- a.py
 def f():
-    return load(1) #~ report, gap #39
+    return load(1) #~ report
 def g():
     return 1
 def h():
@@ -557,7 +557,7 @@ patterns:
   - pattern: $F(..., $X, ...)
   - pattern: secret()
 --- a.py
-load(secret()) #~ report, gap #39
+load(secret()) #~ report
 load(1)
 
 === rule-name-imported-from-module
