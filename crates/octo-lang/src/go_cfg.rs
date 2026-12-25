@@ -688,18 +688,26 @@ struct CfgBuilder<'a, 'r> {
     last_call: Option<IlNodeId>,
     /// See [`FunctionCfg::second_names`].
     second_names: FxHashMap<IlNodeId, SecondNames>,
+    /// See [`FunctionCfg::pointees`].
+    pointees: FxHashMap<IlNodeId, SecondNames>,
     /// See [`FunctionCfg::address_args`].
     address_args: FxHashSet<AstNodeId>,
     /// The variables that the function literals so far use.
     captured: BTreeSet<SymbolId>,
+    /// What each captured pointer may point to in every literal so far that uses it.
+    targets_in_literals: BTreeMap<SymbolId, BTreeSet<VarBase>>,
     /// Pointers that a literal assigns, each with what it then may point to.
     assigned_in_literals: BTreeMap<SymbolId, BTreeSet<VarBase>>,
+    /// What the [hidden](SymbolResolver::hidden) names may point to. Those with the same text count as
+    /// one.
+    hidden_pointers: FxHashMap<&'a str, BTreeSet<VarBase>>,
     /// A pointer that a literal captures, and what it points to.
     unfollowed: BTreeMap<VarBase, ByteSpan>,
     nested_lambdas: Vec<NestedLiteral>,
     /// Named result variables, returned by a bare `return`.
     named_results: Vec<SymbolId>,
     written_through: BTreeSet<SymbolId>,
+    written_deeper: BTreeSet<SymbolId>,
     unreached: Vec<ByteSpan>,
 }
 
@@ -754,13 +762,17 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             last_writes: FxHashMap::default(),
             last_call: None,
             second_names: FxHashMap::default(),
+            pointees: FxHashMap::default(),
             address_args: FxHashSet::default(),
             captured: BTreeSet::new(),
+            targets_in_literals: BTreeMap::new(),
             assigned_in_literals: BTreeMap::new(),
+            hidden_pointers: FxHashMap::default(),
             unfollowed: Default::default(),
             nested_lambdas: Vec::new(),
             named_results: Vec::new(),
             written_through: Default::default(),
+            written_deeper: Default::default(),
             unreached: Vec::new(),
         }
     }
@@ -801,7 +813,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.pointers = pointers.doubted();
         let nodes = repeated.iter().flat_map(|&id| subtree(self.ast, id));
         let nodes: Vec<_> = nodes.collect();
-        self.resolver.hidden = self.resolver.own_names(&repeated);
+        self.hide_own_names(&repeated);
         self.add_assigned_by(&nodes);
         self.resolver.hidden.clear();
     }
@@ -855,7 +867,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn switch_to_loop(&mut self, bb: BasicBlockId, parts: &[AstNodeId]) {
         self.switch_to(bb);
         let nodes: Vec<_> = parts.iter().flat_map(|&id| subtree(self.ast, id)).collect();
-        self.resolver.hidden = self.resolver.own_names(parts);
+        self.hide_own_names(parts);
         let certain = self.pointers.certain();
         let moved = certain.filter(|&pointer| self.may_move_unseen(pointer));
         let moved = moved.collect();
@@ -867,7 +879,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// Follows that `id`, whose code is not followed, may have assigned pointers.
     fn doubt_assigned_in(&mut self, id: AstNodeId) {
         let nodes = subtree(self.ast, id);
-        self.resolver.hidden = self.resolver.own_names(&[id]);
+        self.hide_own_names(&[id]);
         self.update_pointers();
         self.add_assigned_by(&nodes);
         self.resolver.hidden.clear();
@@ -880,6 +892,30 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.addressed.contains(name.as_str()) || self.is_shared(VarBase::Local(pointer))
     }
 
+    /// Hides the names that stand for variables declared in `parts`.
+    fn hide_own_names(&mut self, parts: &[AstNodeId]) {
+        self.resolver.hidden = self.resolver.own_names(parts);
+        self.hidden_pointers.clear();
+    }
+
+    /// Follows what the hidden names among `nodes` may point to.
+    fn follow_hidden(&mut self, nodes: &[AstNodeId]) {
+        let mut is_growing = true;
+        while is_growing {
+            is_growing = false;
+            for &node in nodes {
+                for (target, vars) in self.assigned_by(node) {
+                    if self.resolver.hidden.contains(&target) {
+                        let name = self.ast.node_text(target);
+                        let known = self.hidden_pointers.entry(name).or_default();
+                        is_growing |= !vars.is_subset(known);
+                        known.extend(vars);
+                    }
+                }
+            }
+        }
+    }
+
     /// Follows that `nodes`, which come later, may have run already: the pointers that they assign
     /// may point to what they get there.
     fn add_assigned_by(&mut self, nodes: &[AstNodeId]) {
@@ -887,6 +923,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         // In `p = q; q = &y`, `p` gets `&y` one turn later than `q`.
         while count != Some(self.pointers.possible().count()) {
             count = Some(self.pointers.possible().count());
+            self.follow_hidden(nodes);
             for &node in nodes {
                 for (pointer, vars) in self.pointers_assigned_by(node) {
                     self.pointers.set_possible(pointer, vars);
@@ -1007,24 +1044,52 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 return self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
             }
         };
-        let names = self.second_names_in(call);
-        for (&first, others) in &names {
-            if let VarBase::Local(pointer) = first {
-                self.update_pointer(pointer);
-            }
-            for &moved in others {
-                if let VarBase::Local(moved) = moved {
-                    self.doubt(moved);
-                }
-            }
-        }
+        let [names, pointees] = self.follow_call(call);
         let id = self.push_instr(origin_ast, origin, is_statement_step, is_synthetic, kind);
-        if !names.is_empty() {
-            let written = names.values().flatten().map(|&other| (other, id));
-            self.last_writes.extend(written);
-            self.second_names.insert(id, names);
+        for (names, all) in [
+            (names, &mut self.second_names),
+            (pointees, &mut self.pointees),
+        ] {
+            if !names.is_empty() {
+                let written = names.values().flatten().map(|&other| (other, id));
+                self.last_writes.extend(written);
+                all.insert(id, names);
+            }
         }
         id
+    }
+
+    /// The [second names](FunctionCfg::second_names) and the [pointees](FunctionCfg::pointees) of what
+    /// `call` gets: what it writes to a variable goes to each pointer that may point there, if the
+    /// called code does not add it itself. The pointers among them are uncertain from here on, as the
+    /// call may move them.
+    fn follow_call(&mut self, call: &CallInstr) -> [SecondNames; 2] {
+        let mut found = [SecondNames::new(), SecondNames::new()];
+        loop {
+            let now = [self.second_names_in(call), self.pointees_in(call)];
+            for (found, now) in found.iter_mut().zip(now) {
+                for (first, others) in now {
+                    if let VarBase::Local(pointer) = first {
+                        self.update_pointer(pointer);
+                    }
+                    found.entry(first).or_default().extend(others);
+                }
+            }
+            let others = found.iter().flat_map(SecondNames::values).flatten();
+            let moved = others.filter_map(|&var| match var {
+                VarBase::Local(pointer) => Some(pointer),
+                _ => None,
+            });
+            let moved: BTreeSet<SymbolId> = moved.collect();
+            let was_known = moved.iter().any(|&var| self.pointers.get(var).is_some());
+            for var in moved {
+                self.doubt(var);
+            }
+            // A pointer that was known until now has a value of its own, which the call may write to.
+            if !was_known {
+                return found;
+            }
+        }
     }
 
     /// The [second names](FunctionCfg::second_names) of what the code that `call` runs may write to.
@@ -1032,44 +1097,86 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         // The variables that it may write to, each with other variables that are the same place.
         let mut written = SecondNames::new();
         for arg in call.receiver.iter().chain(&call.args) {
-            let Some(place) = place_of(arg) else {
-                continue;
-            };
-            let targets = match arg.origin_ast {
-                _ if !place.offsets.is_empty() => self.pointers.targets(place.base),
-                // A known pointer is lowered as the address of the variable.
-                Some(node) if self.known_pointer(node).is_none() => {
-                    match self.deref_operand(node) {
-                        // The callee gets what `p` points to.
-                        Some(pointer) if self.possible_targets(node).is_empty() => {
-                            self.possible_targets(pointer)
-                        }
-                        _ => self.possible_targets(node),
-                    }
-                }
-                _ => BTreeSet::new(),
-            };
-            written.entry(place.base).or_default().extend(targets);
+            if let Some(place) = place_of(arg) {
+                let targets = self.targets_of_arg(arg, &place);
+                written.entry(place.base).or_default().extend(targets);
+            }
         }
         for pointer in self.shared_pointers() {
             let pointer = VarBase::Local(pointer);
             let var = self.last_pointed(pointer);
             written.entry(pointer).or_default().insert(var);
         }
-        let mut pointers_to = SecondNames::new();
+        // A literal itself adds what it writes to the targets that it knows.
         for (pointer, var) in self.pointers.possible() {
-            let var = self.last_pointed(var);
-            let pointers = pointers_to.entry(var).or_default();
-            pointers.insert(VarBase::Local(pointer));
-            if self.is_shared(var) {
-                written.entry(var).or_default();
+            let known = self.targets_in_literals.get(&pointer);
+            if known.is_some_and(|known| !known.contains(&var)) {
+                let pointer = VarBase::Local(pointer);
+                written.entry(pointer).or_default().insert(var);
             }
+        }
+        let pointers_to = self.pointers_to_each();
+        for &var in pointers_to.keys().filter(|&&var| self.is_shared(var)) {
+            written.entry(var).or_default();
         }
         for (&first, same) in &mut written {
             add_pointers_to(first, same, &pointers_to);
         }
         written.retain(|_, others| !others.is_empty());
         written
+    }
+
+    /// The [pointees](FunctionCfg::pointees) of what the code that `call` runs gets, with the other
+    /// pointers to them.
+    fn pointees_in(&self, call: &CallInstr) -> SecondNames {
+        let mut pointees = SecondNames::new();
+        for arg in call.receiver.iter().chain(&call.args) {
+            let Some(place) = place_of(arg).filter(|place| place.offsets.is_empty()) else {
+                continue;
+            };
+            let mut pointers = self.targets_of_arg(arg, &place);
+            if pointers.is_empty() {
+                pointers.insert(place.base);
+            }
+            let targets = pointers.into_iter();
+            let mut targets: BTreeSet<_> = targets
+                .flat_map(|pointer| self.pointers.targets(pointer))
+                .collect();
+            if !targets.is_empty() {
+                add_pointers_to(place.base, &mut targets, &self.pointers_to_each());
+                pointees.entry(place.base).or_default().extend(targets);
+            }
+        }
+        pointees
+    }
+
+    /// The variables that `arg`, which is lowered as `place`, may point to if it is not known.
+    fn targets_of_arg(&self, arg: &Rval, place: &Lval) -> BTreeSet<VarBase> {
+        match arg.origin_ast {
+            _ if !place.offsets.is_empty() => self.pointers.targets(place.base),
+            // A known pointer is lowered as the address of the variable.
+            Some(node) if self.known_pointer(node).is_none() => {
+                match self.deref_operand(node) {
+                    // The callee gets what `p` points to.
+                    Some(pointer) if self.possible_targets(node).is_empty() => {
+                        self.possible_targets(pointer)
+                    }
+                    _ => self.possible_targets(node),
+                }
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// For each variable, the pointers that possibly point to it.
+    fn pointers_to_each(&self) -> SecondNames {
+        let mut pointers_to = SecondNames::new();
+        for (pointer, var) in self.pointers.possible() {
+            let var = self.last_pointed(var);
+            let pointers = pointers_to.entry(var).or_default();
+            pointers.insert(VarBase::Local(pointer));
+        }
+        pointers_to
     }
 
     /// Adds what was written since the instruction `first` to the part `offsets` of variables to
@@ -1218,9 +1325,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             chain_bases: self.addresses,
             changed_since_base: self.changed_since_address,
             second_names: self.second_names,
+            pointees: self.pointees,
             address_args: self.address_args,
             whole_args: Default::default(),
             written_through: self.written_through,
+            written_deeper: self.written_deeper,
             unfollowed: self.unfollowed,
             nesting: Nesting {
                 returns_unfollowed,
@@ -1626,6 +1735,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let outer = self.possible_targets(outer).into_iter();
             return outer.flat_map(|var| self.pointers.targets(var)).collect();
         }
+        if self.resolver.hidden.contains(&node) {
+            let known = self.hidden_pointers.get(self.ast.node_text(node));
+            return known.cloned().unwrap_or_default();
+        }
         let is_name = self.ast.node(node).kind == AstNodeKind::Identifier;
         match self.resolver.lookup(node).filter(|_| is_name) {
             Some((symbol, false)) => self.pointers.targets(VarBase::Local(symbol)),
@@ -1784,6 +1897,11 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
             if let Some(symbol) = whole_local(&dst) {
                 self.written_through.insert(symbol);
+            }
+            if let VarBase::Local(symbol) = dst.base
+                && levels > 1
+            {
+                self.written_deeper.insert(symbol);
             }
             for &(var, levels) in &others {
                 if let VarBase::Local(moved) = var
@@ -2021,8 +2139,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
-    /// The known pointers that other functions use as well. What a literal writes through one that
-    /// was only possible when the literal was made is in the literal itself.
+    /// The known pointers that other functions use as well.
     fn shared_pointers(&self) -> Vec<SymbolId> {
         let known = self.pointers.known();
         known
@@ -2034,7 +2151,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn capture(&mut self, id: AstNodeId) {
         let origin = self.ast.origin_span(id);
         let nodes = subtree(self.ast, id);
-        self.resolver.hidden = self.resolver.own_names(&[id]);
+        self.hide_own_names(&[id]);
         let mut captured = self.local_vars(&nodes);
         self.pointers.add_pointees(&mut captured);
         // In the literal, a pointer from outside and what it points to are two names.
@@ -2047,6 +2164,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         self.captured.extend(&captured);
+        self.follow_hidden(&nodes);
         for node in nodes {
             for (pointer, vars) in self.pointers_assigned_by(node) {
                 self.doubt(pointer);
@@ -2056,10 +2174,18 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         self.resolver.hidden.clear();
+        let pointers = self.pointers.for_literal(&captured);
+        for &pointer in &captured {
+            let targets = pointers.targets(VarBase::Local(pointer));
+            let known = self.targets_in_literals.entry(pointer);
+            known
+                .and_modify(|known| known.retain(|var| targets.contains(var)))
+                .or_insert(targets);
+        }
         self.nested_lambdas.push(NestedLiteral {
             node: id,
             scope: self.resolver.current_scope(),
-            pointers: self.pointers.for_literal(&captured),
+            pointers,
         });
     }
 
@@ -2067,20 +2193,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// point to. Those that it declares are [hidden](SymbolResolver::hidden).
     fn pointers_assigned_by(&self, node: AstNodeId) -> Vec<(SymbolId, BTreeSet<VarBase>)> {
         let mut found = Vec::new();
-        let Some(Assignment {
-            targets, values, ..
-        }) = assignment(self.ast, node)
-        else {
-            return found;
-        };
-        let values = values.map(|values| self.list_items(values));
-        let mut values = values.into_iter().flatten();
-        for target in self.list_items(targets) {
-            let mut vars = BTreeSet::new();
-            if let Some(value) = values.next() {
-                vars = self.possible_targets(value);
-                vars.extend(self.addressed_var(value));
-            }
+        for (target, vars) in self.assigned_by(node) {
             let pointers = match self.deref_operand(target) {
                 Some(pointer) => self.possible_targets(pointer),
                 None => {
@@ -2095,6 +2208,28 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         found
+    }
+
+    /// The targets of `node` if it is an assignment, each with what it then may point to.
+    fn assigned_by(&self, node: AstNodeId) -> Vec<(AstNodeId, BTreeSet<VarBase>)> {
+        let Some(Assignment {
+            targets, values, ..
+        }) = assignment(self.ast, node)
+        else {
+            return Vec::new();
+        };
+        let values = values.map(|values| self.list_items(values));
+        let mut values = values.into_iter().flatten();
+        let targets = self.list_items(targets).into_iter();
+        let assigned = targets.map(|target| {
+            let mut vars = BTreeSet::new();
+            if let Some(value) = values.next() {
+                vars = self.possible_targets(value);
+                vars.extend(self.addressed_var(value));
+            }
+            (target, vars)
+        });
+        assigned.collect()
     }
 
     /// The variables of functions that the names among `nodes` stand for at the current place.
