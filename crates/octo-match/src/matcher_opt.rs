@@ -11,9 +11,9 @@ use crate::names::{
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
     is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
-    is_template_name, keywords_allow, literal_nodes_match, match_span, metavariable_target,
-    statement_alternatives, string_content_matches, template_base, wildcard_container_matches,
-    written_around_children,
+    is_template_name, keywords_allow, literal_nodes_match, match_span, matched_declarator,
+    metavariable_target, statement_alternatives, string_content_matches, template_base,
+    wildcard_container_matches, written_around_children,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ClauseKind, FileId, FocusTarget, HoleKind,
@@ -893,7 +893,8 @@ impl<'a> OptRuleMatcher<'a> {
                         }
                         let first_src = src_stmts[start_si];
                         if let Some(req_kind) = *first_stmt_kind
-                            && self.ast.node(first_src).kind != req_kind
+                            && ast_kind_index(self.ast.node(first_src).kind)
+                                != ast_kind_index(req_kind)
                         {
                             continue;
                         }
@@ -1898,7 +1899,15 @@ pub(crate) fn match_file_opt_with_mode(
                             rule_id: meta.id,
                             role: clause.kind,
                             exact: clause.exact,
-                            ast_node: hit.node,
+                            ast_node: if clause.exact {
+                                matched_declarator(
+                                    ast,
+                                    hit.node,
+                                    hit.env.slots.iter().flatten().map(|bound| bound.node),
+                                )
+                            } else {
+                                hit.node
+                            },
                             match_span: hit.span,
                             focus: hit.focus,
                             report_span,

@@ -1320,6 +1320,66 @@ rules:
     assert_eq!(sarif_val["runs"][0]["results"].as_array().unwrap().len(), 4);
 }
 
+/// Every variable of a declaration keeps its type, also while the declaration is edited.
+#[test]
+fn several_variables_are_the_same_in_watch_and_in_a_cold_scan() {
+    let rules = r#"
+rules:
+  - id: every-variable
+    languages: [cpp]
+    severity: ERROR
+    message: m
+    mode: taint
+    pattern-sources:
+      - pattern: getenv(...)
+    pattern-sinks:
+      - pattern: system(...)
+"#;
+    let sources = [RuleSource {
+        file: "rules.yaml",
+        content: rules,
+    }];
+    let dir = TempDir::new("several_variables_watch_eq");
+    let define = |variables: &str| {
+        let run = format!(
+            "#include \"row.h\"\nvoid run(void) {{\n  char *x = getenv(\"A\");\n  {variables}\n}}\n"
+        );
+        dir.write("run.cc", &run);
+    };
+    dir.write(
+        "row.h",
+        "struct Row { char *v; Row(char *a); void show(char *s); };\n",
+    );
+    dir.write(
+        "row.cc",
+        "#include \"row.h\"\nRow::Row(char *a) : v(a) { system(a); }\n\
+         void Row::show(char *s) { system(s); }\n",
+    );
+    define("");
+    let disk = DiskSource::new(dir.path());
+    let mut engine = WorkspaceEngine::initialize(EngineConfig::default(), &sources, &disk).unwrap();
+    for (variables, findings) in [
+        ("Row a{0}, b{x};", 1),
+        ("Row a{0}, b{0};", 0),
+        ("Row a{0}, b{0}; b.show(x);", 1),
+        ("Row a{0}, *b{&a}; b->show(x);", 1),
+        ("Row a = Row(0), b{x}; b.show(x);", 2),
+    ] {
+        define(variables);
+        let events = [WatchEvent::Modified("run.cc".to_string())];
+        let result = engine.apply_events(&events, &disk);
+        assert_eq!(result.report.findings.len(), findings, "{variables}");
+        assert_disk_eq_cold(
+            variables,
+            &result.report,
+            result.exit_code,
+            dir.path(),
+            rules,
+            &[],
+        );
+    }
+}
+
 #[test]
 fn adr_0003_exit_codes_0_1_2_3_and_strict_complete_across_languages() {
     let dir = TempDir::new("exit_codes");
