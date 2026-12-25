@@ -17,6 +17,7 @@ use crate::cpp_cfg::{
     is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
     strip_template_args, without_value,
 };
+use crate::cpp_names::written_name;
 use crate::header_lookup::{Fitting, HeaderLookup, IncludeFacts, LookupFile, UnresolvedInclude};
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
@@ -151,9 +152,14 @@ pub fn lower_cpp_file_and_extract_summary(
     (lowered.file_cfgs, summary)
 }
 
-/// The names of a function called as `written`: also those it is passed on from by a `using` or
+/// The names of a function called as `name`: also those it is passed on from by a `using` or
 /// another name of a namespace.
-fn callee_names(ast: &NormalizedAst, callee: Option<AstNodeId>, written: &str) -> Vec<String> {
+fn callee_names(ast: &NormalizedAst, callee: Option<AstNodeId>, name: &str) -> Vec<String> {
+    // A name that starts with `::` may be the one of [`library_name`].
+    let written = match callee.filter(|_| name.starts_with("::")) {
+        Some(callee) => &written_name(ast, callee),
+        None => name,
+    };
     let recorded = callee.into_iter().flat_map(|callee| ast.names.of(callee));
     let found: Vec<NameUse> = recorded.filter(|name| name.certain).collect();
     let full = found.iter().map(|found| ast.names.text(found.name));

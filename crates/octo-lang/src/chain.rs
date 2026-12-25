@@ -7,6 +7,7 @@
 use crate::c_family::is_unary;
 use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::is_fn_proto;
+use crate::cpp_names::{library_name, written_name};
 use crate::nesting::{add_left_behind, link_inner_functions};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, FileSymbols, FunctionCfg,
@@ -72,6 +73,10 @@ pub(crate) fn record_cfg_facts(
 /// or a macro). A global can move in any function, and a field through any pointer to its object,
 /// so they never do. This goes by the names in the syntax tree, because code that is not lowered
 /// can move a pointer too.
+///
+/// An argument of a library function that is known only by its meaning, and not as it is written,
+/// is none of them. Such a function may add taint but never removes any, because a header that was
+/// not found may declare an overload of the project's own, which writes something else.
 fn whole_args(
     cfg: &FunctionCfg,
     ast: &NormalizedAst,
@@ -153,7 +158,11 @@ fn whole_args(
         let node = ast.node(arg);
         let is_arg = node.kind == AstNodeKind::Identifier
             && node.parent.is_some_and(|call| {
-                ast.node(call).kind == AstNodeKind::Call && ast.child_ids(call)[0] != arg
+                let callee = ast.child_ids(call).first();
+                ast.node(call).kind == AstNodeKind::Call
+                    && callee.is_some_and(|&callee| {
+                        callee != arg && library_name(ast, callee) == written_name(ast, callee)
+                    })
             });
         let info = symbols.symbol(var);
         let name = info.name.as_str();
