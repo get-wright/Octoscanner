@@ -3,6 +3,7 @@ use crate::semantics::{
     content_wildcard, find_regex_string, hole_names, is_new_expression, lift_string_metavariables,
     tokens,
 };
+use crate::text_regex::TextRegex;
 use crate::yaml_util::{SourceIndex, as_bool, as_str, yaml_to_json};
 use octo_core::{
     AstNode, AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, ContainerKind, DirectCallPatternSpec,
@@ -238,9 +239,10 @@ pub(crate) fn collect_raw_indirect_sink_hints<'a>(
             insides,
             nots,
             not_insides,
+            regexes,
             focus_metavariable,
         } => {
-            if positives.len() != 1 || !not_insides.is_empty() {
+            if positives.len() != 1 || !not_insides.is_empty() || !regexes.is_empty() {
                 return;
             }
             // Extract direct-call `pattern-not` exclusions; bail if any `pattern-not` is not a direct call
@@ -426,6 +428,8 @@ pub(crate) enum CompiledFormula {
         insides: Vec<Vec<ParsedPattern>>,
         nots: Vec<Vec<ParsedPattern>>,
         not_insides: Vec<Vec<ParsedPattern>>,
+        /// What the text of a metavariable has to match.
+        regexes: Vec<(String, TextRegex)>,
         focus_metavariable: Option<String>,
     },
 }
@@ -1369,6 +1373,42 @@ fn compile_positive_formula(
     }
 }
 
+/// Compiles a `metavariable-regex` to the metavariable and what its text has to match.
+fn compile_metavariable_regex(
+    value: &MarkedYaml<'_>,
+    ctx: &mut CompileCtx<'_, '_>,
+) -> Option<(String, TextRegex)> {
+    let entries = || value.data.as_mapping().into_iter().flatten();
+    let find = |wanted| entries().find(|(key, _)| as_str(key) == Some(wanted));
+    let other = |key: &&str| !matches!(*key, "metavariable" | "regex");
+    if let Some(key) = entries().filter_map(|(key, _)| as_str(key)).find(other) {
+        ctx.push_unexpected_key(key, value.span, "metavariable-regex");
+        return None;
+    }
+    let name = find("metavariable").and_then(|(_, name)| as_str(name));
+    let regex = find("regex").and_then(|(_, regex)| Some((regex.span, as_str(regex)?)));
+    let (code, span, message) = match (name, regex) {
+        (Some(name), Some((span, regex))) if is_valid_metavariable_name(name) => {
+            match TextRegex::new(regex) {
+                Ok(regex) => return Some((name.to_string(), regex)),
+                Err(reason) => (
+                    RuleConfigErrorCode::UnsupportedOperator,
+                    span,
+                    format!("the expression of `metavariable-regex` cannot be used: {reason}"),
+                ),
+            }
+        }
+        _ => (
+            RuleConfigErrorCode::RuleShape,
+            value.span,
+            "`metavariable-regex` needs a `metavariable` such as `$X` and a `regex`".to_string(),
+        ),
+    };
+    let location = ctx.index.location_from_span(span);
+    ctx.push_error(code, location, ctx.index.slice_span(span), message);
+    None
+}
+
 fn compile_conjunction(
     value_node: &MarkedYaml<'_>,
     ctx: &mut CompileCtx<'_, '_>,
@@ -1395,6 +1435,7 @@ fn compile_conjunction(
     let mut positives = Vec::new();
     let mut nots = Vec::new();
     let mut not_insides = Vec::new();
+    let mut regexes = Vec::new();
     let mut focus: Option<(String, saphyr_parser::Span)> = None;
     let mut bound: FxHashSet<String> = FxHashSet::default();
     let mut saw_positive = false;
@@ -1433,6 +1474,7 @@ fn compile_conjunction(
                     }
                 }
             }
+            "metavariable-regex" => regexes.extend(compile_metavariable_regex(clause_val, ctx)),
             "focus-metavariable" => {
                 if focus.is_some() {
                     ctx.push_error(
@@ -1528,6 +1570,7 @@ fn compile_conjunction(
             insides,
             nots,
             not_insides,
+            regexes,
             focus_metavariable,
         },
         bound,
@@ -1856,6 +1899,7 @@ fn is_supported_but_misplaced_key(key: &str) -> bool {
             | "pattern-inside"
             | "pattern-not"
             | "pattern-not-inside"
+            | "metavariable-regex"
             | "focus-metavariable"
             | "pattern-sources"
             | "pattern-sanitizers"
@@ -1873,7 +1917,6 @@ fn classify_unknown_key(key: &str) -> RuleConfigErrorCode {
         "options" | "min-version" | "max-version" => RuleConfigErrorCode::UnsupportedOption,
         "pattern-regex"
         | "pattern-not-regex"
-        | "metavariable-regex"
         | "metavariable-pattern"
         | "metavariable-comparison"
         | "metavariable-analysis"

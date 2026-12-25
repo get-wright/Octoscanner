@@ -3475,6 +3475,13 @@ impl Numbers {
         if !bound.is_empty() && self.below(3) == 0 {
             out += &format!("{indent}- focus-metavariable: {}\n", self.one_of(&bound));
         }
+        if !bound.is_empty() && self.below(3) == 0 {
+            let name = self.one_of(&bound);
+            let regex = self.one_of(&["a", "[abx]$", "(?!b)", "^(?!a|x$).*[(1]", "$"]);
+            out += &format!(
+                "{indent}- metavariable-regex: {{metavariable: {name}, regex: '{regex}'}}\n"
+            );
+        }
         out
     }
 

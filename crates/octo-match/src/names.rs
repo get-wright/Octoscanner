@@ -7,6 +7,7 @@
 
 use crate::compiler::{CompiledFormula, CompiledRule};
 use crate::semantics::{is_ellipsis_literal, is_template_name, template_base, template_matches};
+use crate::text_regex::TextRegex;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, HoleKind, LanguageId, NameId, NameUse,
     NormalizedAst, ParsedPattern, RuleId, string_literal_parts,
@@ -94,17 +95,43 @@ pub(crate) fn is_doubted(ast: &NormalizedAst, doubts: &[Doubt], doubt: Doubt) ->
     })
 }
 
+/// What is inside the quotes of a string literal.
+fn content(ast: &NormalizedAst, literal: AstNodeId) -> Option<String> {
+    let parts = string_literal_parts(ast.language, ast.node_text(literal))?;
+    Some(parts.iter().map(|part| part.body.as_ref()).collect())
+}
+
+/// Whether the text of what a metavariable stands for matches: as it is written, or the import that
+/// it names.
+pub(crate) fn text_matches(ast: &NormalizedAst, binding: Binding, regex: &TextRegex) -> bool {
+    let names = &ast.names;
+    match binding.what {
+        Bound::Content => content(ast, binding.node).is_some_and(|text| regex.matches(&text)),
+        Bound::Name(name) => regex.matches(&names.text(name)),
+        Bound::LastPart(name) => regex.matches(names.last_part(name)),
+        Bound::Node => {
+            let is_import = |found: &NameUse| {
+                found.certain
+                    && !found.or_own
+                    && !found.passed_on
+                    && names.parent(found.name).is_none()
+            };
+            let mut imports = names.of(binding.node).filter(is_import);
+            regex.matches(ast.node_text(binding.node))
+                || imports.any(|import| regex.matches(names.last_part(import.name)))
+        }
+    }
+}
+
 /// Compares two bindings of one metavariable; `None` when both are whole nodes, whose structure
 /// decides. Rules that use one name for a string's content and for code are rejected.
 pub(crate) fn bindings_equal(ast: &NormalizedAst, a: Binding, b: Binding) -> Option<Same> {
-    let content = |binding: Binding| {
-        string_literal_parts(ast.language, ast.node_text(binding.node))
-            .map(|parts| parts.iter().map(|p| p.body.as_ref()).collect::<String>())
-    };
     match (a.what, b.what) {
         _ if a == b => Some(Same::Yes),
         (Bound::Node, Bound::Node) => None,
-        (Bound::Content, _) | (_, Bound::Content) => Some((content(a) == content(b)).into()),
+        (Bound::Content, _) | (_, Bound::Content) => {
+            Some((content(ast, a.node) == content(ast, b.node)).into())
+        }
         _ => {
             let written = |binding: Binding| match binding.what {
                 Bound::Name(name) => Some(ast.names.text(name)),

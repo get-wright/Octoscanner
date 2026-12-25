@@ -202,8 +202,8 @@ patterns:
       regex: "^exec"
 --- a.cc
 void f(DB d, char *a) {
-    d.exec(a); //~ report, gap #42
-    d.execute(a); //~ report, gap #42
+    d.exec(a); //~ report
+    d.execute(a); //~ report
     d.open(a);
 }
 
@@ -518,4 +518,17 @@ void f(int a) {
     run([&]() { sink(src()); }); //~ report
     run([&]() { sink(a); });
     walk([&]() { sink(src()); });
+}
+
+=== regex-qualified-name
+--- rule
+patterns:
+  - pattern: $X(...)
+  - metavariable-regex:
+      metavariable: $X
+      regex: 'std::'
+--- a.cc
+void h() {
+	std::f(1); //~ report
+	g(1);
 }

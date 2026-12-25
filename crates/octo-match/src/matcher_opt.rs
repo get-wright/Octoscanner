@@ -6,7 +6,8 @@ use crate::compiled_plan::{
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_late, of_either};
 use crate::names::{
-    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
+    Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted,
+    same_import, text_matches,
 };
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
@@ -443,6 +444,7 @@ impl<'a> OptRuleMatcher<'a> {
                 insides,
                 nots,
                 not_insides,
+                regexes,
                 focus_slot,
             } => {
                 let sc = *slot_count as usize;
@@ -565,7 +567,23 @@ impl<'a> OptRuleMatcher<'a> {
                     matches.retain(|_| excluded.next() == Some(false));
                 }
 
-                // 5. `focus-metavariable` applied strictly after positives and exclusions.
+                // 5. `metavariable-regex` sees what the positive terms bind.
+                for (slot, regex) in regexes {
+                    let ast = self.ast;
+                    matches.retain(|hit| {
+                        let bound = slot.and_then(|slot| hit.env.slots[slot as usize]);
+                        bound.is_some_and(|bound| {
+                            // Many long texts take time as well, so each 1024 bytes are a step.
+                            let steps = 1 + ast.node_text(bound.node).len() / 1024;
+                            (0..steps).all(|_| self.tick()) && text_matches(ast, bound, regex)
+                        })
+                    });
+                    if self.aborted() {
+                        return Vec::new();
+                    }
+                }
+
+                // 6. `focus-metavariable` applied strictly after positives and exclusions.
                 if let Some(fslot) = *focus_slot {
                     let focused = matches.into_iter().filter_map(|m| {
                         let node = m.env.slots.get(fslot as usize).copied().flatten()?.node;

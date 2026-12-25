@@ -43,6 +43,7 @@ ignore = "0.4.35"
 globset = "0.4"
 ctrlc = { version = "3.5.4", features = ["termination"] }
 libc = "0.2"
+regex = "1.13"
 
 [profile.release]
 lto = "thin"

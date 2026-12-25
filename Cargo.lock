@@ -444,6 +444,7 @@ name = "octo-match"
 version = "0.1.0"
 dependencies = [
  "octo-core",
+ "regex",
  "rustc-hash",
  "saphyr",
  "saphyr-parser",
