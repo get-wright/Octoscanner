@@ -551,6 +551,9 @@ impl<'a> OptRuleMatcher<'a> {
     /// The hits of `inner` that lie in a hit of `outer` and bind the same, once for each such hit.
     /// Sorts both lists, then sweeps over them.
     fn join_nested(&mut self, inner: &mut [MatchHit], outer: &mut [MatchHit]) -> Vec<MatchHit> {
+        if outer.is_empty() {
+            return Vec::new();
+        }
         sort_hits_by_range(inner);
         sort_hits_by_range(outer);
         let mut joined = Vec::new();
