@@ -382,11 +382,11 @@ func (p *Poller) poll(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			sink(p.last) //~ report, gap #23
+			sink(p.last) //~ report
 			return ctx.Err()
 		case <-ticker.C:
 			p.last = "answer of " + p.address
-			sink(p.last) //~ report, gap #23
+			sink(p.last) //~ report
 		}
 	}
 }
