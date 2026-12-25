@@ -1133,6 +1133,34 @@ fn assert_a_missing_path_does_not_stop_the_others(remove: impl FnOnce(&Path, &Wa
     watch.expect("path is back", &cold);
 }
 
+/// The paths in a report are relative to the folder that all scanned paths have in common, and a
+/// link can move that folder.
+#[cfg(unix)]
+#[test]
+fn watch_names_files_like_scan_after_a_scanned_link_leads_elsewhere() {
+    let dir = TempDir::new("link_leads_elsewhere");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write("near/one/a.py", "eval(x)\n");
+    dir.write("near/two/b.py", "eval(x)\n");
+    dir.write("far/c.py", "eval(x)\n");
+    let link = dir.path().join("near/link");
+    let point_to = |target: &str| {
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.path().join(target), &link).unwrap();
+    };
+    point_to("near/one");
+    let two = dir.path().join("near/two");
+    let extra = [link.to_str().unwrap()];
+    let (watch, _) = Watch::spawn(&rules, &two, &extra, &[]);
+
+    point_to("far");
+    // An ignore file leads to a full listing.
+    dir.write("near/two/.gitignore", "nothing-here\n");
+    let (_, cold) = cold_scan_json(&rules, &two, &extra);
+    assert_eq!(finding_count(&cold), 2);
+    watch.expect("link leads elsewhere", &cold);
+}
+
 /// The ignore files say what is left out below a path that is named, but not the path itself.
 fn assert_edits_in_a_named_path_that_is_ignored_match_cold(envs: &[(&str, &str)]) {
     let dir = TempDir::new("named_and_ignored");
