@@ -867,3 +867,35 @@ func f() {
 		sink(y) //~ report
 	}
 }
+
+=== select-sends-a-field
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sinks: [{pattern: $C <- $X}]
+--- a.go
+package m
+
+type T struct {
+	public, private string
+	c               chan string
+}
+
+func name(s string) string { return s }
+
+func f(c chan string, all chan T) {
+	t := T{public: "a", private: src(), c: c}
+	c <- t.public
+	c <- t.private //~ report
+	c <- name(t.public)
+	c <- name(t.private) //~ report
+	t.c <- "a"
+	all <- t //~ report
+	select {
+	case c <- t.public:
+	case c <- t.private: //~ report
+	case c <- "a" + t.public:
+	case t.c <- "a":
+	case all <- t: //~ report
+	}
+}

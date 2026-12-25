@@ -1562,7 +1562,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 for k in kids {
                     inputs.push(self.lower_expr(k, true));
                 }
-                inputs.extend(names_in(self.ast, id, |name| self.lower_expr(name, false)));
+                // `c <- x.v` reads `x.v` and not all of `x`.
+                if self.ast.node(id).detail != AstNodeDetail::Send {
+                    inputs.extend(names_in(self.ast, id, |name| self.lower_expr(name, false)));
+                }
                 self.emit(
                     Some(id),
                     origin,

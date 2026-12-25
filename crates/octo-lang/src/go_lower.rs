@@ -670,7 +670,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             let detail = if kind_str == "go_statement" {
                 AstNodeDetail::Spawn
             } else {
-                AstNodeDetail::None
+                AstNodeDetail::Send
             };
             let id = self.push_node(
                 AstNodeKind::Opaque(IncompleteCode::UnsupportedLanguageConstruct),
