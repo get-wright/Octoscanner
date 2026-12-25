@@ -1888,6 +1888,26 @@ func dropped() {
 	go give()
 	USE(got)
 }
+func filled() {
+	var whole, part, other Box
+	outside(src(), &whole)
+	outside(src(), &part.x)
+	USE(whole.x)
+	USE(part.x)
+	USE(other.x)
+	var result string
+	outside(func() string { return src() }, &result)
+	USE(result)
+}
+func through(to *string, from string) {
+	*to = \"ok\"
+	outside(from, &to)
+}
+func caller() {
+	var got string
+	through(&got, src())
+	USE(got)
+}
 ";
     for (language, file, code, hits) in [
         (
@@ -1896,7 +1916,7 @@ func dropped() {
             python,
             &[6, 10, 23, 27, 29, 31, 35, 39, 43][..],
         ),
-        ("go", "a.go", go, &[12][..]),
+        ("go", "a.go", go, &[12, 23, 24, 28, 37][..]),
     ] {
         let rules = taint_rule(language, &["src()"], &[], false);
         let solved = code.replace("USE(", "sink(");

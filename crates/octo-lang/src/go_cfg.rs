@@ -688,6 +688,8 @@ struct CfgBuilder<'a, 'r> {
     last_call: Option<IlNodeId>,
     /// See [`FunctionCfg::second_names`].
     second_names: FxHashMap<IlNodeId, SecondNames>,
+    /// See [`FunctionCfg::address_args`].
+    address_args: FxHashSet<AstNodeId>,
     /// The variables that the function literals so far use.
     captured: BTreeSet<SymbolId>,
     /// Pointers that a literal assigns, each with what it then may point to.
@@ -752,6 +754,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             last_writes: FxHashMap::default(),
             last_call: None,
             second_names: FxHashMap::default(),
+            address_args: FxHashSet::default(),
             captured: BTreeSet::new(),
             assigned_in_literals: BTreeMap::new(),
             unfollowed: Default::default(),
@@ -1215,6 +1218,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             chain_bases: self.addresses,
             changed_since_base: self.changed_since_address,
             second_names: self.second_names,
+            address_args: self.address_args,
             whole_args: Default::default(),
             written_through: self.written_through,
             unfollowed: self.unfollowed,
@@ -1570,7 +1574,34 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             Some(pointee) => self.lower_address(pointee),
             None => self.lower_expr(node, false),
         };
-        (value, PointsTo { known, possible })
+        let points_to = PointsTo {
+            known,
+            possible,
+            is_new: self.is_new_object(node),
+        };
+        (value, points_to)
+    }
+
+    /// Whether `node` is `&T{}`, `new(T)`, or a pointer that has such an address.
+    fn is_new_object(&self, node: AstNodeId) -> bool {
+        let kind = |id| self.ast.node(id).kind;
+        let first = self.ast.child_ids(node).first().copied();
+        match (kind(node), first) {
+            (AstNodeKind::Identifier, _) => self.points_to_own(node),
+            (AstNodeKind::UnaryOp, Some(inner)) => {
+                self.ast.op_text(node) == "&" && kind(inner) == AstNodeKind::Container
+            }
+            (AstNodeKind::Call | AstNodeKind::AmbiguousCallOrCast, Some(callee)) => {
+                self.ast.node_text(callee) == "new" && self.resolver.lookup(callee).is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `name` is a pointer that surely points to something that this function made.
+    fn points_to_own(&self, name: AstNodeId) -> bool {
+        let var = self.resolver.lookup(name);
+        var.is_some_and(|(pointer, is_global)| !is_global && self.pointers.is_to_own(pointer))
     }
 
     /// What `node` points to, if it is `&x` or a known pointer.
@@ -1787,6 +1818,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             self.pointers.set_known(pointer, pointee);
         } else {
             self.pointers.set_possible(pointer, points_to.vars());
+            if points_to.is_new {
+                self.pointers.set_new(pointer);
+            }
         }
     }
 
@@ -1795,6 +1829,16 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let is_deref =
             self.ast.node(id).kind == AstNodeKind::UnaryOp && self.ast.op_text(id) == "*";
         self.ast.child_ids(id).first().copied().filter(|_| is_deref)
+    }
+
+    /// Whether `id` is an address, `&x`, or a pointer that surely has the address of something that
+    /// this function made.
+    fn is_address(&self, id: AstNodeId) -> bool {
+        match self.ast.node(id).kind {
+            AstNodeKind::Identifier => self.points_to_own(id),
+            AstNodeKind::UnaryOp => self.ast.op_text(id) == "&" || self.known_pointer(id).is_some(),
+            _ => false,
+        }
     }
 
     /// The variable that `id` reads, `p` or `*pp`, if it is known what that points to.
@@ -2894,6 +2938,9 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     // Skip generic type argument list `[T]`.
                     if self.is_type_args(arg_node) {
                         continue;
+                    }
+                    if self.is_address(arg_node) {
+                        self.address_args.insert(arg_node);
                     }
                     args.push(self.lower_expr(arg_node, false));
                 }

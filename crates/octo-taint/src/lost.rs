@@ -814,6 +814,15 @@ impl Function<'_> {
                     .map(|(_, value)| self.eval(value, env))
                     .collect();
                 let model = self.library.model(instr.id, call);
+                for (number, place) in self.library.exposed_places(instr.id, call) {
+                    let others = args.iter().enumerate();
+                    let others = others.filter(|(idx, _)| *idx != number);
+                    let given = others.fold(receiver.unwrap_or(0), |acc, (_, o)| acc | o);
+                    if given != 0 {
+                        let held = env.value(place.base);
+                        self.assign(instr, &place, held | given, env);
+                    }
+                }
                 let result = if sanitized {
                     0
                 } else if source != 0 {

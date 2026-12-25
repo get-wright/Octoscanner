@@ -279,7 +279,7 @@ func f() {
 	}
 	var failed *QueryError
 	if errors.As(err, &failed) {
-		sink(failed.Code)
+		sink(failed.Code) //~ clean, gap #18
 	}
 	if errors.Is(err, errSyntax) {
 		sink(errSyntax.Error())
