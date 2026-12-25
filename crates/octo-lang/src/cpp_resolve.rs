@@ -274,7 +274,8 @@ impl<'a> Classes<'a> {
 #[derive(Copy, Clone)]
 struct Site<'a> {
     summary: &'a CppFileIndexSummary,
-    /// The files that the text of the summary's file may consist of, once asked for.
+    /// The files that the text of the summary's file may consist of, worked out when first asked
+    /// for. All calls of the file share one cell.
     text: &'a OnceCell<UnitText>,
     /// The function that makes the call.
     f: &'a CppFuncSummary,
@@ -330,10 +331,12 @@ struct Gathered {
 
 /// Chooses the functions that calls lead to, and notes what that leaves open.
 pub(crate) struct Resolver<'a> {
+    /// The position of a function here is the number of its [`FuncId`].
     pub(crate) indexed_funcs: &'a [IndexedFunc<'a>],
     /// Free functions by `(namespace, short_name)`, as indices of `indexed_funcs`.
     pub(crate) free_by_ns_name: &'a BTreeMap<(String, String), Vec<usize>>,
-    /// Methods, constructors and destructors by `(class_name, short_name)`.
+    /// Methods, constructors and destructors by `(class_name, short_name)`. Those of a class in a
+    /// namespace also stand under its name without the namespace.
     pub(crate) methods_by_class_name: &'a BTreeMap<(String, String), Vec<usize>>,
     pub(crate) classes: &'a Classes<'a>,
     pub(crate) lookup: &'a HeaderLookup<'a>,
