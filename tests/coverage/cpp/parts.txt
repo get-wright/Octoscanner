@@ -212,3 +212,26 @@ int main(void) {
   walk(&n, src());
   sink(n.label); //~ report
 }
+=== part-given-before-the-whole-is-replaced
+struct T { char *v; char *w; };
+void given(struct T *q, char *v) { q->v = v; }
+void whole(struct T *q) { struct T n; n.v = src(); n.w = "x"; *q = n; }
+void one(char *o) {
+  struct T x;
+  given(&x, o);
+  whole(&x);
+  sink(x.v); //~ report
+}
+void given_below(struct T **q, char *v) { (*q)->v = v; }
+void whole_below(struct T **q) { struct T n; n.v = src(); n.w = "x"; **q = n; }
+void two(struct T *p, char *o) {
+  struct T *q = p;
+  given_below(&q, o);
+  whole_below(&p);
+  sink(p->v); //~ report
+}
+int main(void) {
+  struct T t;
+  one("x");
+  two(&t, "x");
+}

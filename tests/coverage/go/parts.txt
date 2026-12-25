@@ -307,3 +307,28 @@ func main() {
 	walk(n, src())
 	sink(n.label) //~ report
 }
+=== part-given-before-the-whole-is-replaced
+package a
+type T struct{ v, w string }
+type O struct{ v string }
+func given(q *T, v string) { q.v = v }
+func whole(q *T) { *q = T{v: src(), w: "x"} }
+func one(o O) {
+	var x T
+	given(&x, o.v)
+	whole(&x)
+	sink(x.v) //~ report
+}
+func givenBelow(q **T, o O) { (*q).v = o.v }
+func wholeBelow(q **T) { **q = T{v: src(), w: "x"} }
+func two(o O) {
+	p := &T{}
+	q := p
+	givenBelow(&q, o)
+	wholeBelow(&p)
+	sink(p.v) //~ report
+}
+func main() {
+	one(O{v: "x"})
+	two(O{v: "x"})
+}
