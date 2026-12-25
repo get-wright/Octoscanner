@@ -1467,6 +1467,85 @@ int main() {
     a.v = src();
     Any b(a);
     sink(b.v);
+}
+
+=== override-that-does-not-repeat-a-default
+struct Base {
+    virtual void f(const char *a, int n = 0) {}
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    void f(const char *a, int n) override { sink(a); } //~ report
+    void f(const char *a) { sink(a); }
+};
+int main() {
+    Sub sub;
+    Base &object = sub;
+    object.f(src());
+    sub.f("x");
+}
+
+=== using-of-the-method-of-one-base
+struct First {
+    void f(int n, const char *a) { sink(a); }
+};
+struct Second {
+    void f(int n, const char *a) { sink(a); } //~ report
+    void f(double n, const char *a) { sink(a); }
+};
+struct Both : First, Second {
+    using Second::f;
+    void f(double n, const char *a) {}
+};
+int main() {
+    Both object;
+    object.f(1, src());
+    object.f(1.5, src());
+    First().f(1, "x");
+    Second().f(1.5, "x");
+}
+
+=== overload-that-the-base-only-declares
+struct Base {
+    void f(const char *a, int n) { sink(a); }
+    virtual void f(const char *a) = 0;
+    virtual ~Base() {}
+};
+struct Sub : Base {
+    using Base::f;
+    void f(const char *a) override { sink(a); } //~ report
+};
+int main() {
+    Sub sub;
+    Base &object = sub;
+    object.f(src());
+    object.f("x", 1);
+
+=== destructor-of-variables-with-attributes
+struct Guard {
+    char *value;
+    ~Guard() { sink(value); } //~ report
+};
+struct Quiet {
+    char *value;
+    ~Quiet() { value = 0; }
+};
+int main() {
+    [[maybe_unused]] Quiet quiet[1];
+    quiet->value = src();
+    Guard behind[1] [[maybe_unused]];
+    behind->value = src();
+}
+
+=== destructor-of-a-variable-after-an-attribute
+struct Guard {
+    char *value;
+    ~Guard() { sink(value); } //~ report
+};
+int main() {
+    [[maybe_unused]] Guard before[1];
+    before->value = src();
+}
 
 === several-variables-with-initialisers
 struct S { char *v; };

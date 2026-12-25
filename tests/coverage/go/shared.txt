@@ -194,7 +194,7 @@ func f() {
 	t := T{}
 	p := &t
 	p.v = src()
-	sink(t.v) //~ report, gap not-planned: a second name for the same data
+	sink(t.v) //~ report
 }
 
 === second-name-from-range

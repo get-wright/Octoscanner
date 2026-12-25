@@ -229,16 +229,6 @@ impl PythonModules {
         around(project).then_some((own, project.len(), project.len() < dir.len()))
     }
 
-    /// The module in `file.attribute`, if `file` is a package.
-    pub(crate) fn child_of(&self, file: FileId, attribute: &str) -> Option<PythonModule> {
-        let place = self.places.get(&file)?;
-        let name = match place.name.as_str() {
-            "" => attribute.to_string(),
-            parent => format!("{parent}.{attribute}"),
-        };
-        self.under(place.root?, &name)
-    }
-
     fn module(&self, name: &str, entry: &Entry) -> PythonModule {
         PythonModule {
             name: name.into(),

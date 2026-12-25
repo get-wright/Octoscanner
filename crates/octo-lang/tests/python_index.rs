@@ -45,8 +45,8 @@ fn records_probed_missing_paths_and_heuristic_src_root() {
     let c1 = lower_file_to_cfgs(&l1.ast, FileId(1));
 
     let inputs = vec![
-        extract_file_index_summary(FileId(0), "src/app/main.py", &l0.ast, &c0),
-        extract_file_index_summary(FileId(1), "src/app/util.py", &l1.ast, &c1),
+        extract_file_index_summary(FileId(0), "src/app/main.py", &l0, &c0),
+        extract_file_index_summary(FileId(1), "src/app/util.py", &l1, &c1),
     ];
     let mut probe = RecordingProbe::new(["pyproject.toml", "src"]);
     let model =
@@ -113,9 +113,9 @@ dynmod.magic()
     let c2 = lower_file_to_cfgs(&l2.ast, FileId(2));
 
     let inputs = vec![
-        extract_file_index_summary(FileId(0), "views.py", &l0.ast, &c0),
-        extract_file_index_summary(FileId(1), "dynmod.py", &l1.ast, &c1),
-        extract_file_index_summary(FileId(2), "caller.py", &l2.ast, &c2),
+        extract_file_index_summary(FileId(0), "views.py", &l0, &c0),
+        extract_file_index_summary(FileId(1), "dynmod.py", &l1, &c1),
+        extract_file_index_summary(FileId(2), "caller.py", &l2, &c2),
     ];
     let mut probe = RecordingProbe::new([]);
     let model =
@@ -151,13 +151,13 @@ fn file_export_summary_is_zero_offset_for_adr_0005_early_cutoff() {
     let l2 = parse_and_lower_file(FileId(0), LanguageId::Python, t2);
     let c1 = lower_file_to_cfgs(&l1.ast, FileId(0));
     let c2 = lower_file_to_cfgs(&l2.ast, FileId(0));
-    let s1 = octo_lang::extract_file_index_summary(FileId(0), "a.py", &l1.ast, &c1);
-    let s2 = octo_lang::extract_file_index_summary(FileId(0), "a.py", &l2.ast, &c2);
+    let s1 = octo_lang::extract_file_index_summary(FileId(0), "a.py", &l1, &c1);
+    let s2 = octo_lang::extract_file_index_summary(FileId(0), "a.py", &l2, &c2);
     assert_eq!(s1.export_summary(), s2.export_summary());
 }
 
 #[test]
-fn imported_missing_symbol_emits_precision_gap_while_builtins_and_closure_methods_are_honest() {
+fn imported_missing_symbol_and_global_statement_are_reported() {
     let f0: Arc<str> = Arc::from(
         r#"
 from missing_mod import missing_fn
@@ -184,21 +184,19 @@ def use_mut():
     let c0 = lower_file_to_cfgs(&l0.ast, FileId(0));
     let c1 = lower_file_to_cfgs(&l1.ast, FileId(1));
     let inputs = vec![
-        extract_file_index_summary(FileId(0), "missing.py", &l0.ast, &c0),
-        extract_file_index_summary(FileId(1), "mut_method.py", &l1.ast, &c1),
+        extract_file_index_summary(FileId(0), "missing.py", &l0, &c0),
+        extract_file_index_summary(FileId(1), "mut_method.py", &l1, &c1),
     ];
     let mut probe = RecordingProbe::new([]);
     let model =
         build_program_model_from_summaries(&inputs, &PythonIndexConfig::default(), &mut probe);
 
-    // `missing_fn(x)` must emit UnsupportedLanguageConstruct.
-    assert!(
-        model
-            .incomplete
-            .iter()
-            .any(|i| i.file == FileId(0) && i.code == IncompleteCode::UnsupportedLanguageConstruct)
-    );
-    // `m.bump()` (method with `global` mutation) must resolve to Unresolved.
+    // `missing_fn(x)` must emit UnsupportedLanguageConstruct, and so must `global count`.
+    for file in [FileId(0), FileId(1)] {
+        let mut sites = model.incomplete.iter().filter(|i| i.file == file);
+        assert!(sites.any(|i| i.code == IncompleteCode::UnsupportedLanguageConstruct));
+    }
+    // `m.bump()` is entered although the method has a `global` statement.
     let bump_fid = model
         .funcs
         .iter()
@@ -206,7 +204,7 @@ def use_mut():
         .unwrap()
         .id;
     assert!(
-        !model.call_graph.sites.values().any(
+        model.call_graph.sites.values().any(
             |m| matches!(&m.resolution, CallResolution::Resolved(ts) if ts.contains(&bump_fid))
         )
     );

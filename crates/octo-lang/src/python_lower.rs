@@ -1,3 +1,4 @@
+use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
@@ -72,6 +73,7 @@ pub(crate) fn parse_and_lower_python(
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
                 imports: None,
+                meanings: Meanings::default(),
                 cancelled,
                 timed_out,
             }
@@ -288,8 +290,8 @@ impl<'h, 'l> Lowerer<'h, 'l> {
 
         let kind_str = node.kind();
 
-        // Skip comments and unnamed punctuation tokens.
-        if kind_str == "comment" || !node.is_named() {
+        // Skip comments, continued lines and unnamed punctuation tokens.
+        if matches!(kind_str, "comment" | "line_continuation") || !node.is_named() {
             return;
         }
 
@@ -646,6 +648,7 @@ fn lower_python_tree(
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
         imports: None,
+        meanings: Meanings::default(),
         cancelled: lowerer.cancelled,
         timed_out: lowerer.timed_out,
     }

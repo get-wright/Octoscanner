@@ -3,6 +3,7 @@
 //!
 //! All `tree-sitter` types and grammar node kinds stay strictly private here (ADR 0004).
 
+use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
@@ -77,6 +78,7 @@ pub(crate) fn parse_and_lower_go(
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
                 imports: None,
+                meanings: Meanings::default(),
                 cancelled,
                 timed_out,
             }
@@ -679,6 +681,12 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 Some(parent),
                 detail,
             );
+            if kind_str == "receive_statement" {
+                let mut tokens = (0..node.child_count()).filter_map(|idx| node.child(idx));
+                if let Some(op) = tokens.find(|token| matches!(token.kind(), ":=" | "=")) {
+                    self.nodes[id.0 as usize].op_span = node_span(op);
+                }
+            }
             let mut kids = Vec::new();
             self.lower_children(cursor, id, depth + 1, &mut kids);
             self.set_children(id, &kids);
@@ -1109,6 +1117,7 @@ fn lower_go_tree(
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
         imports: None,
+        meanings: Meanings::default(),
         cancelled,
         timed_out,
     }

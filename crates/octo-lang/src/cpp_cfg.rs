@@ -13,7 +13,8 @@
 //! - `switch` fallthrough, `goto`, loops, range-for, pointers/references, and explicit `Opaque` gaps.
 
 use crate::c_family::{
-    Condition, Pointees, alternatives, assigns, joined, partly_written, scope_items,
+    Condition, Pointees, alternatives, assigns, declaration_parts, declared_params, has_attribute,
+    joined, partly_written, scope_items,
 };
 use crate::c_lower::type_property_inputs;
 use crate::chain::{
@@ -860,9 +861,9 @@ fn lower_cpp_function<'a>(
                 var_types.insert(sym, ty.clone());
             }
             let mut p_ty = p_ty.unwrap_or_default();
-            let text = ast.node_text(param);
+            let text = param.map_or("", |param| ast.node_text(param));
             default_count += usize::from(text.contains('='));
-            if is_reference_declarator(ast, param) {
+            if param.is_some_and(|param| is_reference_declarator(ast, param)) {
                 reference_params.insert(sym);
                 if !text.contains("const") && !text.contains("&&") {
                     p_ty.push('&');
@@ -1044,27 +1045,24 @@ impl<'a> CppSymbolResolver<'a> {
         sym
     }
 
-    /// Defines the parameters listed in `params`: each with its type, and whether it is a
-    /// reference.
+    /// Defines the parameters listed in `params`: each with its type and its node, if it was
+    /// understood.
     fn define_params(
         &mut self,
         scope: ScopeId,
         params: AstNodeId,
-    ) -> Vec<(SymbolId, Option<String>, AstNodeId)> {
+    ) -> Vec<(SymbolId, Option<String>, Option<AstNodeId>)> {
         let ast = self.ast;
-        let params = ast.child_ids(params).iter().copied();
+        let params = declared_params(ast, params).into_iter();
         params
-            // `f(void)` has none.
-            .filter(|&p| {
-                ast.node(p).kind == AstNodeKind::Parameter && ast.node_text(p).trim() != "void"
-            })
             .map(|p| {
-                let sym = if let Some(ident) = extract_declarator_ident(ast, p, true) {
-                    self.define_local(scope, ident)
-                } else {
-                    self.define_synthetic(scope, "_arg")
+                let name = p.and_then(|p| extract_declarator_ident(ast, p, true));
+                let sym = match name {
+                    Some(name) => self.define_local(scope, name),
+                    None => self.define_synthetic(scope, "(unnamed)"),
                 };
-                (sym, extract_param_type(ast, p), p)
+                let ty = p.and_then(|p| extract_param_type(ast, p));
+                (sym, ty, p)
             })
             .collect()
     }
@@ -1266,9 +1264,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     fn assign_defaults(&mut self, params: AstNodeId) {
         let ast = self.ast;
         for &param in ast.child_ids(params) {
-            let (Some(name), Some(&default)) = (
+            let (Some(name), Some(default)) = (
                 extract_declarator_ident(ast, param, true),
-                ast.child_ids(param).last(),
+                declaration_parts(ast, param).last(),
             ) else {
                 continue;
             };
@@ -1323,7 +1321,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let mut reference_params = std::collections::BTreeSet::new();
         for (sym, ty, param) in &params {
             types.extend(ty.clone().map(|ty| (*sym, ty)));
-            if is_reference_declarator(ast, *param) {
+            if param.is_some_and(|param| is_reference_declarator(ast, param)) {
                 reference_params.insert(*sym);
             }
         }
@@ -2595,24 +2593,20 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 
     fn lower_declaration(&mut self, decl_id: AstNodeId) {
-        let kids = self.ast.child_ids(decl_id).to_vec();
-        let non_op: Vec<AstNodeId> = kids
-            .into_iter()
-            .filter(|&c| self.ast.node(c).kind != AstNodeKind::Operator)
-            .collect();
-        let defined = non_op.iter().copied();
+        let parts: Vec<AstNodeId> = declaration_parts(self.ast, decl_id).collect();
+        let defined = parts.iter().copied();
         self.local_classes
             .extend(defined.filter(|&kid| self.ast.node(kid).kind == AstNodeKind::ClassDef));
-        if non_op.len() < 2 {
+        if parts.len() < 2 {
             return;
         }
-        let base_type = normalize_cpp_type(self.ast.node_text(non_op[0]));
+        let base_type = normalize_cpp_type(self.ast.node_text(parts[0]));
 
         let may_construct = self.ast.node(decl_id).kind == AstNodeKind::AmbiguousDeclOrCtor;
-        for &item in &non_op[1..] {
+        for &item in &parts[1..] {
             if may_construct
                 && is_constructor_form(self.ast, item)
-                && self.lower_constructed(non_op[0], item)
+                && self.lower_constructed(parts[0], item)
             {
                 continue;
             }
@@ -3294,6 +3288,9 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out,
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
+            changed_since_base: Default::default(),
+            second_names: Default::default(),
+            address_args: Default::default(),
             whole_args: Default::default(),
             written_through: self.written_through,
             unfollowed: Default::default(),
@@ -3917,15 +3914,9 @@ fn is_reference_declarator(ast: &NormalizedAst, id: AstNodeId) -> bool {
 }
 
 pub(crate) fn extract_param_type(ast: &NormalizedAst, param_id: AstNodeId) -> Option<String> {
-    let non_op: Vec<AstNodeId> = ast
-        .child_ids(param_id)
-        .iter()
-        .copied()
-        .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
-        .collect();
-    let first = *non_op.first()?;
-    let base = normalize_cpp_type(ast.node_text(first));
-    if let Some(&decl) = non_op.get(1) {
+    let mut parts = declaration_parts(ast, param_id);
+    let base = normalize_cpp_type(ast.node_text(parts.next()?));
+    if let Some(decl) = parts.next() {
         Some(full_decl_type(&base, ast, decl))
     } else {
         Some(base)
@@ -3944,6 +3935,7 @@ fn full_decl_type(base: &str, ast: &NormalizedAst, decl_id: AstNodeId) -> String
                 ptr_depth += usize::from(ast.node_text(cur).trim_start().starts_with('*'));
             }
             AstNodeDetail::Container(ContainerKind::DeclParen) => {}
+            _ if has_attribute(ast, cur) => {}
             _ => break,
         }
         match declarator_inside(ast, cur) {
@@ -3968,10 +3960,12 @@ fn declarator_inside(ast: &NormalizedAst, id: AstNodeId) -> Option<AstNodeId> {
 fn strip_array_levels<'t>(ty: &'t str, ast: &NormalizedAst, decl_id: AstNodeId) -> &'t str {
     let mut ty = ty;
     let mut cur = Some(decl_id);
-    while let Some(id) = cur
-        && ast.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclArray)
-    {
-        ty = ty.strip_suffix('*').unwrap_or(ty);
+    while let Some(id) = cur {
+        if ast.node(id).detail == AstNodeDetail::Container(ContainerKind::DeclArray) {
+            ty = ty.strip_suffix('*').unwrap_or(ty);
+        } else if !has_attribute(ast, id) {
+            break;
+        }
         cur = declarator_inside(ast, id);
     }
     ty
@@ -4013,20 +4007,7 @@ pub(crate) fn extract_declarator_ident(
     }
     let node = ast.node(id);
     if node.kind == AstNodeKind::Parameter {
-        let non_op: Vec<AstNodeId> = ast
-            .child_ids(id)
-            .iter()
-            .copied()
-            .filter(|&c| ast.node(c).kind != AstNodeKind::Operator)
-            .collect();
-        let target = if skip_type_prefix {
-            if non_op.len() < 2 {
-                return None;
-            }
-            non_op[1]
-        } else {
-            *non_op.first()?
-        };
+        let target = declaration_parts(ast, id).nth(usize::from(skip_type_prefix))?;
         return extract_declarator_ident(ast, target, false);
     }
     let is_declarator = match node.detail {
@@ -4037,7 +4018,9 @@ pub(crate) fn extract_declarator_ident(
             | ContainerKind::DeclParen,
         ) => true,
         // A parameter pack, `T... x`.
-        AstNodeDetail::Container(ContainerKind::Other) => ast.node_text(id).starts_with("..."),
+        AstNodeDetail::Container(ContainerKind::Other) => {
+            ast.node_text(id).starts_with("...") || has_attribute(ast, id)
+        }
         _ => false,
     };
     if node.kind == AstNodeKind::Container && is_declarator {

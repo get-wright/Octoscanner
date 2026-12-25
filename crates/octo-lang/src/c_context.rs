@@ -249,8 +249,11 @@ impl Writer<'_> {
         let are_variables = alternatives.iter().all(|a| a.len() == 1)
             && renames
             && are_known(&alternatives.concat(), self.known_names);
-        if renames && !are_variables && is_plain(&alternatives[0]) && alternatives[0].len() == 1 {
-            return alternatives.swap_remove(0);
+        let plain = alternatives
+            .iter()
+            .position(|a| a.len() == 1 && is_plain(a));
+        if let Some(plain) = plain.filter(|_| renames && !are_variables) {
+            return alternatives.swap_remove(plain);
         }
 
         let place = place(self.statement);
@@ -282,7 +285,7 @@ impl Writer<'_> {
         if place == Place::Declaration && are_complete && is_start {
             return alternatives.concat();
         }
-        if are_values {
+        if are_values && !is_target {
             return as_value(alternatives, open.origin);
         }
         let more_follows = is_start || next[0].is_some_and(Piece::is_identifier);
@@ -391,6 +394,14 @@ fn place(statement: Statement<'_>) -> Place {
     }
 }
 
+/// Whether an operand has to follow in a statement of a function.
+pub(crate) fn needs_value(statement: Statement<'_>) -> bool {
+    let is_open = |last: Piece<'_>| !last.ends_value();
+    statement.scope == Some(BraceKind::Code)
+        && matches!(place(statement), Place::Value)
+        && statement.nth_last(0).is_some_and(is_open)
+}
+
 /// Whether the `)` at the end is that of `if (x)`, after which a statement stands.
 fn ends_head(statement: Statement<'_>) -> bool {
     let mut depth = 0i32;
@@ -402,7 +413,7 @@ fn ends_head(statement: Statement<'_>) -> bool {
 }
 
 /// Takes the alternatives after a [`TokKind::AltOpen`] from the front of `rest`.
-pub(crate) fn take_alternatives(rest: &mut VecDeque<PpToken>) -> Vec<Vec<PpToken>> {
+fn take_alternatives(rest: &mut VecDeque<PpToken>) -> Vec<Vec<PpToken>> {
     let mut alternatives = vec![Vec::new()];
     let mut open = 1;
     while let Some(tok) = rest.pop_front() {

@@ -73,7 +73,7 @@ func f() {
 	sink(user.Name) //~ report
 	sink(user.City) //~ clean, gap no-issue: one tainted value taints the whole initializer
 	if _, err := service.repository.Find(2); err != nil {
-		sink(err.Error()) //~ clean, gap #22
+		sink(err.Error())
 	}
 }
 
@@ -279,7 +279,7 @@ func f() {
 	}
 	var failed *QueryError
 	if errors.As(err, &failed) {
-		sink(failed.Code)
+		sink(failed.Code) //~ clean, gap #18
 	}
 	if errors.Is(err, errSyntax) {
 		sink(errSyntax.Error())

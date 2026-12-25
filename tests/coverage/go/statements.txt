@@ -110,6 +110,282 @@ func f() {
 	sink(q) //~ report
 }
 
+=== compound-operators
+package m
+
+func f() {
+	a, b, c, d := 0, 1, -1, 0
+	a += nsrc()
+	sink(a) //~ report
+	b *= nsrc()
+	sink(b) //~ report
+	c &= nsrc()
+	sink(c) //~ report
+	d ^= nsrc()
+	sink(d) //~ report
+}
+
+=== compound-operators-keep-taint
+package m
+
+func f() {
+	a, b, c, d, e, g := nsrc(), nsrc(), nsrc(), nsrc(), nsrc(), nsrc()
+	a -= 0
+	sink(a) //~ report
+	b /= 1
+	sink(b) //~ report
+	c %= 9999
+	sink(c) //~ report
+	d <<= 0
+	sink(d) //~ report
+	e >>= 0
+	sink(e) //~ report
+	g &^= 0
+	sink(g) //~ report
+	g++
+	g = 1
+	g *= 2
+	sink(g)
+}
+
+=== plus-assign-to-field-of-pointer
+package m
+
+type T struct{ v, w string }
+
+func g(p *T, d string) { (*p).v += d; p.w += "x" }
+
+func f() {
+	t := T{}
+	g(&t, src())
+	sink(t.v) //~ report
+	sink(t.w)
+}
+
+=== plus-assign-to-element-of-pointer
+package m
+
+func g(p *map[string]string, d string) { (*p)["a"] += d }
+
+func f() {
+	m, n := map[string]string{}, map[string]string{}
+	g(&m, src())
+	g(&n, "x")
+	sink(m["a"]) //~ report
+	sink(n["a"])
+}
+
+=== assign-to-field-of-call
+package m
+
+type T struct{ v string }
+
+func g(s string) *T { sink(s); return &T{} } //~ report
+
+func h(s string) *T { sink(s); return &T{} }
+
+func f() {
+	g(src()).v = "x"
+	h("x").v = src()
+}
+
+=== assign-to-field-of-assertion
+package m
+
+type T struct{ v string }
+
+func f() {
+	var x any = &T{}
+	x.(*T).v = src()
+	sink(x.(*T).v) //~ report
+	x.(*T).v = "x"
+	sink(x.(*T).v)
+}
+
+=== assignment-target-runs-first
+package m
+
+type T struct{ v string }
+
+func get(p *string) *T {
+	*p = src()
+	return &T{}
+}
+
+func at(p *string) int {
+	*p = src()
+	return 0
+}
+
+func read(p *string) string {
+	sink(*p) //~ report
+	return "ok"
+}
+
+func readSecond(p *string) string {
+	sink(*p) //~ report
+	return "ok"
+}
+
+func readTwo(p *string) (string, error) {
+	sink(*p) //~ report
+	return "ok", nil
+}
+
+func field() {
+	x := "ok"
+	get(&x).v = read(&x)
+}
+
+func element() {
+	x := "ok"
+	list := make([]string, 1)
+	list[at(&x)] = readSecond(&x)
+}
+
+func severalResults() {
+	x := "ok"
+	list := make([]string, 1)
+	var err error
+	list[at(&x)], err = readTwo(&x)
+	_ = err
+}
+
+=== assignment-value-runs-last
+package m
+
+type T struct{ v string }
+
+func get(p *string) *T {
+	sink(*p)
+	return &T{}
+}
+
+func at(p *string) int {
+	sink(*p)
+	return 0
+}
+
+func fill(p *string) string {
+	*p = src()
+	return "ok"
+}
+
+func fillTwo(p *string) (string, error) {
+	*p = src()
+	return "ok", nil
+}
+
+func field() {
+	x := "ok"
+	get(&x).v = fill(&x)
+}
+
+func severalResults() {
+	x := "ok"
+	list := make([]string, 1)
+	var err error
+	list[at(&x)], err = fillTwo(&x)
+	_ = err
+}
+
+func operator() {
+	x := "ok"
+	get(&x).v += fill(&x)
+}
+
+=== assignment-to-several-runs-in-order
+package m
+
+func at(p *string) int {
+	sink(*p)
+	return 0
+}
+
+func fill(p *string) string {
+	*p = src()
+	return "ok"
+}
+
+func read(p *string) string {
+	sink(*p) //~ report
+	return "ok"
+}
+
+func f() {
+	x, b := "ok", ""
+	list := make([]string, 1)
+	list[at(&x)], b = fill(&x), read(&x)
+	_ = b
+}
+
+=== operator-assignment-runs-target-once
+package m
+
+func at(p *string) int {
+	sink(*p)
+	*p = src()
+	return 0
+}
+
+func f() {
+	x := "ok"
+	list := make([]string, 1)
+	list[at(&x)] += "ok"
+}
+
+=== assignment-target-uses-old-pointer
+package m
+
+type T struct{ v string }
+
+func f() {
+	x, y := T{}, T{}
+	p := &x
+	p, p.v = &y, src()
+	sink(x.v) //~ report
+	sink(y.v)
+	sink(p.v)
+}
+
+=== assignment-value-gets-pointer-of-target
+package m
+
+type T struct{ v string }
+
+func look(p **T) string { return src() }
+
+func f() {
+	x := T{}
+	p := &x
+	p.v = look(&p)
+	sink(p.v) //~ report
+	sink(x.v) //~ report
+}
+
+=== assignment-target-and-its-pointer
+package m
+
+var isOn = true
+
+func same() {
+	x := "ok"
+	p := &x
+	p, *p = p, src()
+	sink(*p) //~ report
+}
+
+func afterBranch() {
+	x := "ok"
+	p := &x
+	if isOn {
+		sink("ok")
+	}
+	p, *p = &x, src()
+	sink(x) //~ report
+	sink(*p) //~ report
+}
+
 === switch
 package m
 

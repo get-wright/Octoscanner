@@ -8,8 +8,8 @@
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, CallInstr, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, CapturedVar, FileId, FileSymbols, FuncId, FunctionCfg, IlInstr,
-    IlInstrKind, IlNodeId, Lval, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, SymbolId,
-    Terminator, VarBase,
+    IlInstrKind, IlNodeId, Lval, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, SelfArg,
+    SymbolId, Terminator, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -456,6 +456,11 @@ fn find_captures(
             if let Some(&symbol) = cfg.nesting.called.get(&instr.id) {
                 visit(VarBase::Local(symbol), instr.origin);
             }
+            for (&first, others) in cfg.second_names.get(&instr.id).into_iter().flatten() {
+                for &name in others.iter().chain([&first]) {
+                    visit(name, instr.origin);
+                }
+            }
         }
     }
     loop {
@@ -489,9 +494,7 @@ fn find_captures(
 }
 
 /// The functions around each function of the file.
-pub(crate) fn enclosing_functions(
-    symbols: &FileSymbols,
-) -> BTreeMap<CallableId, BTreeSet<CallableId>> {
+fn enclosing_functions(symbols: &FileSymbols) -> BTreeMap<CallableId, BTreeSet<CallableId>> {
     let mut around = BTreeMap::new();
     for scope in &symbols.scopes {
         let Some(callable) = scope.callable else {
@@ -519,7 +522,7 @@ fn sees(
 }
 
 /// The function that `symbol` is a variable of.
-fn owner(symbols: &FileSymbols, symbol: SymbolId) -> Option<CallableId> {
+pub(crate) fn owner(symbols: &FileSymbols, symbol: SymbolId) -> Option<CallableId> {
     let mut scope = Some(symbols.symbol(symbol).scope);
     while let Some(id) = scope {
         let info = &symbols.scopes[id.0 as usize];
@@ -622,7 +625,7 @@ pub(crate) fn inner_call_sites(
         let meta = CallSiteMeta {
             caller,
             resolution,
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         };
         (CallSiteKey::new(file, callable, call.instr), meta)
     })
