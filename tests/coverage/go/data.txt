@@ -2351,6 +2351,96 @@ func f() {
 	sink(w) //~ report, gap no-issue: a called function that passes on what a pointer to a pointer has
 }
 
+=== pointer-replaced-by-a-call-in-a-literal
+package m
+
+type T struct{ v string }
+
+func replace(p **T) { *p = &T{v: src()} }
+func fill(p *T)     { p.v = src() }
+
+func called() {
+	x := T{v: "ok"}
+	p := &x
+	func() { replace(&p) }()
+	sink(x.v)
+	x.v = "ok"
+	sink(p.v) //~ report
+	p.v = "ok"
+	sink(p.v)
+}
+
+func inVariable() {
+	x, y := T{v: "ok"}, T{v: "ok"}
+	p := &x
+	next := func() { replace(&p) }
+	p = &y
+	next()
+	sink(y.v) //~ clean, gap no-issue: a function literal that moves a pointer, not what it points to
+	y.v = "ok"
+	sink(p.v) //~ report
+	sink(x.v)
+}
+
+func throughAnother() {
+	x := T{v: "ok"}
+	p := &x
+	func() {
+		pp := &p
+		func() { replace(pp) }()
+	}()
+	sink(x.v)
+	x.v = "ok"
+	sink(p.v) //~ report
+}
+
+func deferred() {
+	x := T{v: "ok"}
+	p := &x
+	defer func() {
+		sink(p.v) //~ report
+		sink(x.v)
+	}()
+	defer func() { replace(&p) }()
+	x.v = "ok"
+}
+
+type maker struct{}
+
+func (m *maker) replace(p **T) { *p = &T{v: src()} }
+
+func byMethod() {
+	x := T{v: "ok"}
+	p := &x
+	m := &maker{}
+	func() { m.replace(&p) }()
+	sink(x.v)
+	x.v = "ok"
+	sink(p.v) //~ report
+}
+
+func ownName() {
+	x, y := T{v: "ok"}, T{v: "ok"}
+	p := &x
+	func() {
+		p := &y
+		replace(&p)
+		sink(p.v) //~ report
+	}()
+	p.v = src()
+	x.v = "ok"
+	sink(p.v)
+}
+
+func written() {
+	x := T{v: "ok"}
+	p := &x
+	func() { fill(p) }()
+	sink(x.v) //~ report
+	x.v = "ok"
+	sink(p.v)
+}
+
 === struct-replaced-with-field
 package m
 

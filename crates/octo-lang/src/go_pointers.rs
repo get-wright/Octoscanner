@@ -46,7 +46,8 @@ pub(crate) struct Pointers {
     possible: BTreeMap<SymbolId, BTreeSet<VarBase>>,
     /// Those of `possible` that surely point to one of their variables.
     surely_one: BTreeSet<SymbolId>,
-    /// The pointers that surely point to something that this function made, but not to what.
+    /// The pointers that were only given something that this function made, as far as it is known,
+    /// also if it is not known what.
     new: BTreeSet<SymbolId>,
 }
 
@@ -86,12 +87,26 @@ impl Pointers {
         self.new.remove(&pointer);
     }
 
+    /// Follows that it is not known for sure to which variable `pointer` points. That is no doubt
+    /// that this function made what it points to.
+    pub(crate) fn doubt(&mut self, pointer: SymbolId) {
+        if self.is_to_own(pointer) {
+            self.set_possible(pointer, BTreeSet::new());
+            self.set_new(pointer);
+        }
+    }
+
+    /// The same for a pointer that may have moved unseen, unless it is known where it points.
+    pub(crate) fn doubt_unless_known(&mut self, pointer: SymbolId) {
+        self.surely_one.remove(&pointer);
+    }
+
     /// Follows that `pointer` was assigned the address of something that this function made.
     pub(crate) fn set_new(&mut self, pointer: SymbolId) {
         self.new.insert(pointer);
     }
 
-    /// Whether `pointer` surely points to something that this function made.
+    /// Whether `pointer` points to something that this function made, as far as it is known.
     pub(crate) fn is_to_own(&self, pointer: SymbolId) -> bool {
         self.is_certain(pointer) || self.new.contains(&pointer)
     }
@@ -143,19 +158,16 @@ impl Pointers {
         std::iter::successors(next(var), move |pointee| next(pointee.var)).take(self.known.len())
     }
 
-    /// The same, but nothing is known for sure.
+    /// The same, but it is not known for sure to which variable any pointer points.
     pub(crate) fn doubted(self) -> Self {
         let all = self.certain().collect();
         self.doubted_of(&all)
     }
 
-    /// The same, but what `pointers` point to is not known for sure.
+    /// The same, but it is not known for sure to which variable each of `pointers` points.
     pub(crate) fn doubted_of(mut self, pointers: &BTreeSet<SymbolId>) -> Self {
         for &pointer in pointers {
-            if self.known.contains_key(&pointer) {
-                self.set_possible(pointer, BTreeSet::new());
-            }
-            self.set_uncertain(pointer);
+            self.doubt(pointer);
         }
         self
     }
@@ -177,7 +189,8 @@ impl Pointers {
             .certain()
             .filter(|&pointer| self.is_certain(pointer) && other.is_certain(pointer));
         let surely_one = surely_one.collect();
-        let new = self.new.intersection(&other.new).copied().collect();
+        let new = self.certain().filter(|&pointer| other.is_to_own(pointer));
+        let new = new.collect();
         let mut both = self.doubted();
         for (pointer, vars) in other.doubted().possible {
             both.set_possible(pointer, vars);
