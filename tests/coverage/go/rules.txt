@@ -882,3 +882,56 @@ func f(db *DB, r *R) {
 	b := r.Set("x")
 	db.Exec(b)
 }
+
+=== rule-type-of-a-declaration
+--- rule
+pattern: var $V string = $X
+--- a.go
+package p
+
+var a string = "x" //~ report
+var b *T = nil
+var c = "x"
+
+func h() {
+	var (
+		d string = "y" //~ report
+		e = "y"
+	)
+	var f []string = g()
+}
+
+=== rule-any-type-of-a-declaration
+--- rule
+pattern: var $V *$T = $X
+--- a.go
+package p
+
+var a string = "x"
+var b *T = nil //~ report
+var c = &T{}
+
+=== rule-declaration-without-a-type
+--- rule
+pattern: var $V = $X
+--- a.go
+package p
+
+var a string = "x" //~ report
+var b = "x" //~ report
+var c string
+
+=== regex-type-of-a-declaration
+--- rule
+patterns:
+  - pattern: var $V $T = $X
+  - metavariable-regex:
+      metavariable: $T
+      regex: '\*http\.|\[\]'
+--- a.go
+package p
+
+var a *http.Client = nil //~ report
+var b []int = nil //~ report
+var c http.Client = x
+var d = x

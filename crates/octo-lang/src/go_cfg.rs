@@ -1596,7 +1596,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     /// Evaluates the right side of the assignment `id`. Gives a value for each target, and what
     /// the value points to.
     fn lower_assigned(&mut self, id: AstNodeId) -> Vec<(Rval, PointsTo)> {
-        let &[lhs, rhs, ..] = self.ast.child_ids(id) else {
+        let &[lhs, .., rhs] = self.ast.child_ids(id) else {
             return Vec::new();
         };
         let origin = self.ast.origin_span(id);

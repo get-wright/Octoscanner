@@ -411,6 +411,11 @@ pub(crate) fn align<'a>(
                 _ => Shape::Exact,
             }
         }
+        // `var $X = v` also matches `var x T = v`, but not the other way round.
+        AstNodeKind::Assign if pattern.language == LanguageId::Go && pk.len() == 2 => match *sk {
+            [target, _, value] => pairwise(pk, &[target, value]),
+            _ => Shape::Exact,
+        },
         // `return ...` also matches a bare `return`.
         AstNodeKind::Return if sk.is_empty() && is_only_ellipsis(pattern, pk) => {
             Shape::Steps(Vec::new())

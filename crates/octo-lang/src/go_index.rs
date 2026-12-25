@@ -1421,11 +1421,9 @@ fn extract_top_assign(
     globals: &mut Vec<(String, Option<GoTypeRef>)>,
 ) {
     let kids = ast.child_ids(assign_id);
-    if kids.len() < 2 {
+    let &[lhs, .., rhs] = kids else {
         return;
-    }
-    let lhs = kids[0];
-    let rhs = kids[1];
+    };
     let ty = infer_expr_type_ref(ast, rhs);
     if ast.node(lhs).kind == AstNodeKind::Identifier && ast.node_text(lhs) != "_" {
         globals.push((ast.node_text(lhs).to_string(), ty));
@@ -1655,11 +1653,9 @@ fn collect_binding_facts_from_stmt(
         }
         AstNodeKind::Assign => {
             let kids = ast.child_ids(node_id);
-            if kids.len() < 2 {
+            let &[lhs, .., rhs] = kids else {
                 return;
-            }
-            let lhs = kids[0];
-            let rhs = kids[1];
+            };
             let lhs_items = if ast.node(lhs).kind == AstNodeKind::Container
                 && ast.node(lhs).detail == AstNodeDetail::Container(ContainerKind::Tuple)
             {
@@ -1672,7 +1668,7 @@ fn collect_binding_facts_from_stmt(
             {
                 ast.child_ids(rhs)
             } else {
-                &kids[1..2]
+                &kids[kids.len() - 1..]
             };
             if let Some(&first_lhs) = lhs_items.first()
                 && ast.node(first_lhs).kind == AstNodeKind::Identifier
