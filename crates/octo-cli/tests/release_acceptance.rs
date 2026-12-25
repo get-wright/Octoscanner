@@ -676,6 +676,65 @@ rules:
         rules,
         &[],
     );
+
+    // A second build finds another `cfg.h`, which comes, changes and goes.
+    dir.write("inc/cfg.h", "#define DO_EXEC(x) system(sanitize(x))\n");
+    let entry = |include: &str| {
+        serde_json::json!({
+            "directory": dir.path(),
+            "file": "app.c",
+            "arguments": ["cc", include, "-c", "app.c"]
+        })
+    };
+    engine.apply_events(&[WatchEvent::Modified("inc/cfg.h".to_string())], &disk);
+    let two_builds = serde_json::json!([entry("-Iinc"), entry("-Itwo")]);
+    let cc = || "compile_commands.json".to_string();
+    let header = || "two/cfg.h".to_string();
+    for (label, path, text, event, count) in [
+        (
+            "two-builds",
+            cc(),
+            Some(two_builds.to_string()),
+            WatchEvent::Modified(cc()),
+            0,
+        ),
+        (
+            "header-comes",
+            header(),
+            Some("#define DO_EXEC(x) system(x)\n".into()),
+            WatchEvent::Created(header()),
+            1,
+        ),
+        (
+            "header-changes",
+            header(),
+            Some("#define DO_EXEC(x) puts(x)\n".into()),
+            WatchEvent::Modified(header()),
+            0,
+        ),
+        (
+            "header-goes",
+            header(),
+            None,
+            WatchEvent::Deleted(header()),
+            0,
+        ),
+    ] {
+        match text {
+            Some(text) => dir.write(&path, &text),
+            None => fs::remove_file(dir.path().join(&path)).unwrap(),
+        }
+        let result = engine.apply_events(&[event], &disk);
+        assert_disk_eq_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            dir.path(),
+            rules,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), count, "{label}");
+    }
 }
 
 #[test]
@@ -1777,4 +1836,23 @@ rules:
         leftovers.is_empty(),
         "found leftover atomic temp files: {leftovers:?}"
     );
+}
+
+/// Without these settings, watch keeps hundreds of MiB of free memory after each report.
+#[cfg(unix)]
+#[test]
+fn the_allocator_reads_its_settings() {
+    let out = Command::new(bin())
+        .arg("--version")
+        // Makes the allocator tell which settings it has read.
+        .env("_RJEM_MALLOC_CONF", "confirm_conf:true")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for setting in ["narenas:4", "dirty_decay_ms:1000"] {
+        assert!(
+            stderr.contains(&format!("Set conf value: {setting}\n")),
+            "{stderr}"
+        );
+    }
 }

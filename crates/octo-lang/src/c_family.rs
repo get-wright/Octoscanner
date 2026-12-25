@@ -387,6 +387,13 @@ fn is_character_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
             .starts_with('\'')
 }
 
+/// Whether `id` is `extern "C" ...`, or `extern template class S<int>;`, which has nothing in it to
+/// analyse.
+pub(crate) fn is_linkage_spec(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && ast.node_text(id).starts_with("extern")
+}
+
 /// The type and the declarators of a declaration, without qualifiers, attributes and syntax errors.
 pub(crate) fn declaration_parts(
     ast: &NormalizedAst,
@@ -462,11 +469,7 @@ fn outer_commas(text: &str) -> usize {
 pub(crate) fn scope_items(ast: &NormalizedAst, scope: AstNodeId) -> Vec<AstNodeId> {
     let mut items = Vec::new();
     for &item in ast.child_ids(scope) {
-        let node = ast.node(item);
-        // `extern template class S<int>;` has nothing in it to analyse.
-        let is_linkage = node.detail == AstNodeDetail::Container(ContainerKind::Other)
-            && ast.node_text(item).starts_with("extern");
-        if !is_linkage {
+        if !is_linkage_spec(ast, item) {
             items.push(item);
             continue;
         }

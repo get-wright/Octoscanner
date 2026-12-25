@@ -127,7 +127,7 @@ from . import settings
 
 
 def connect():
-    sink(settings.HOST) #~ report, gap #24 #48
+    sink(settings.HOST) #~ report, gap #48
     sink(settings.PORT)
 
 === project-abstract-backend

@@ -261,13 +261,49 @@ class Repo:
 import db
 class C:
     def q(self, x):
-        sink(x) #~ report, gap #24
+        sink(x) #~ report
 def main():
     db = C()
     db.q(src())
 --- db.py
 def q(x):
     pass
+
+=== local-hides-imported-module-as-parameter
+--- a.py
+import db
+class C:
+    def q(self, x):
+        return x
+def f(db):
+    return db.q(src())
+def main():
+    sink(f(C())) #~ report
+    sink(db.q(src()))
+--- db.py
+def q(x):
+    return "ok"
+
+=== import-in-function-that-may-fail
+--- a.py
+def f(x):
+    try:
+        from b import show
+    except ImportError:
+        show = None
+    show(x)
+def g(x):
+    try:
+        import b as m
+    except ImportError:
+        m = None
+    m.show(x)
+def main():
+    f(src())
+    g(src())
+--- b.py
+def show(x):
+    sink(x) #~ report
 
 === module-level-calls
 def f(x):
@@ -561,3 +597,385 @@ class C:
 def main():
     a = C(); b = C()
     a.st(); b.use()
+
+=== import-in-function-as-default-of-inner-function
+--- a.py
+def outer():
+    from m import show
+    def same(x, show=show):
+        show(x)
+    def other(x, call=show):
+        call(x)
+    same(src())
+    other(src())
+
+def main():
+    outer()
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== import-in-function-that-a-variable-replaces
+--- a.py
+def main():
+    from m import show
+    show("ok")
+    show = str
+    sink(show(src())) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-in-outer-function-hides-module-function
+--- a.py
+def show(x):
+    sink(x)
+
+def show_text():
+    show("ok")
+
+def main():
+    from m import show
+    def inner():
+        return show(src())
+    sink(inner())
+    show_text()
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    return "ok"
+
+=== import-in-function-that-is-wrapped
+--- a.py
+def main():
+    from m import show
+    show = (lambda call: call)(show)
+    show(src())
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== default-with-the-name-of-an-import-in-the-function
+--- a.py
+def show(x):
+    return "ok"
+
+def f(call=show):
+    from m import show
+    show("ok")
+    call(src())
+
+def main():
+    f()
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-replaces-default-value
+--- a.py
+def show(x):
+    sink(x)
+def run(x, call=show):
+    from m import emit as call
+    call(x)
+def main():
+    run(src())
+    show("ok")
+--- m.py
+def emit(x):
+    sink(x) #~ report
+
+=== import-replaces-default-value-on-one-path
+--- a.py
+def show(x):
+    sink(x) #~ report
+def run(x, flag, call=show):
+    if flag:
+        from m import emit as call
+    call(x)
+def main():
+    run(src(), True)
+    run(src(), False)
+--- m.py
+def emit(x):
+    sink(x) #~ report
+
+=== import-replaces-variable
+--- a.py
+def main():
+    text = src()
+    sink(text) #~ report
+    from m import text
+    sink(text)
+--- m.py
+text = "ok"
+
+=== import-replaced-in-operand-that-may-not-run
+--- a.py
+def quiet(x):
+    return "ok"
+def by_or(flag):
+    from m import show
+    flag or (show := quiet)
+    show(src())
+def by_else(flag):
+    from m import show
+    "a" if flag else (show := quiet)
+    show(src())
+def always(flag):
+    from m import other
+    other("ok")
+    (other := quiet) or flag
+    "a" if (other := quiet) else "b"
+    (other := quiet) if flag else (other := quiet)
+    other(src())
+def main():
+    by_or(True)
+    by_else(True)
+    by_or(False)
+    by_else(False)
+    always(True)
+    always(False)
+--- m.py
+def show(x):
+    sink(x) #~ report
+def other(x):
+    sink(x)
+
+=== default-value-with-the-name-of-another-import
+--- a.py
+def show(x):
+    sink(x) #~ report
+def run(x, call=show):
+    from m import show
+    show("ok")
+    call(x)
+def main():
+    run(src())
+--- m.py
+def show(x):
+    return "ok"
+
+=== import-replaces-variable-of-another-scope
+--- a.py
+text = "ok"
+def by_global():
+    global text
+    text = src()
+    from m import text
+    sink(text)
+def by_nonlocal():
+    text = src()
+    def inner():
+        nonlocal text
+        from m import text
+        sink(text) #~ clean, gap no-issue: an earlier call may have imported it, which keeps the value
+    inner()
+def by_own():
+    text = src()
+    def inner():
+        from m import text
+        sink(text)
+    inner()
+    sink(text) #~ report
+def main():
+    by_global()
+    by_nonlocal()
+    by_own()
+--- m.py
+text = "ok"
+
+=== import-replaces-default-value-of-outer-function
+--- a.py
+def show(x):
+    sink(x)
+def by_own(x, call=show):
+    call("ok")
+    def inner():
+        from m import quiet as call
+        call(x)
+    inner()
+def by_capture(x, call=show):
+    from m import quiet as call
+    def inner():
+        call(x)
+    inner()
+def main():
+    by_own(src())
+    by_capture(src())
+    sink(src()) #~ report
+--- m.py
+def quiet(x):
+    return "ok"
+
+=== import-again-keeps-attributes
+--- a.py
+def main():
+    m = None
+    import m
+    m.text = src()
+    import m
+    sink(m.text) #~ report
+    import p
+    p.text = src()
+    import p.q
+    sink(p.text) #~ report
+--- m.py
+text = "ok"
+--- p/__init__.py
+--- p/q.py
+text = "ok"
+
+=== import-replaced-in-condition
+--- a.py
+def quiet(x):
+    return "ok"
+def by_and(flag):
+    from m import show
+    if flag and (show := quiet):
+        show(src())
+def by_guard(flag):
+    from m import show
+    if not flag or not (show := quiet):
+        return
+    show(src())
+def main():
+    from m import show
+    show("ok")
+    by_and(True)
+    by_guard(True)
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-replaced-in-while-condition
+--- a.py
+def quiet(x):
+    return "ok"
+def main():
+    n = 1
+    from m import show
+    show("ok")
+    while n and (show := quiet):
+        show(src())
+        n = 0
+    sink(src()) #~ report
+--- m.py
+def show(x):
+    sink(x)
+
+=== import-that-is-wrapped-in-function
+--- a.py
+def same(f, n=0):
+    return f
+def by_argument():
+    from m import show
+    show = same(show, n=1)
+    show(src())
+def by_operand(other):
+    from m import show
+    show = other or show
+    show(src())
+def by_attribute():
+    from m import quiet
+    quiet("ok")
+    quiet = quiet.other
+    quiet(src())
+def main():
+    by_argument()
+    by_operand(None)
+    by_attribute()
+--- m.py
+def show(x):
+    sink(x) #~ report
+def quiet(x):
+    sink(x)
+quiet.other = str
+
+=== import-again-with-another-name
+--- a.py
+def main():
+    from m import box
+    box.text = src()
+    from m import box, other
+    sink(box.text) #~ report
+    import m
+    m.text = src()
+    import m as m
+    sink(m.text) #~ report
+--- m.py
+class box: pass
+other = 1
+
+=== import-again-after-another-value
+--- a.py
+def main():
+    from m import text
+    sink(text)
+    text = src()
+    sink(text) #~ report
+    from m import text
+    sink(text)
+--- m.py
+text = "ok"
+
+=== import-with-nonlocal-two-functions-further-in
+--- a.py
+def run(x):
+    from m import show
+    def outer():
+        def inner():
+            nonlocal show
+            show(x)
+            show = str
+        inner()
+    outer()
+def main():
+    run(src())
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== import-again-after-one-that-may-fail
+--- a.py
+def main():
+    try:
+        import m
+    except ImportError:
+        m = None
+    m.text = src()
+    import m
+    sink(m.text) #~ report
+--- m.py
+text = "ok"
+
+=== import-in-loop-that-goes-on-to-its-else
+--- a.py
+def main():
+    show = None
+    for i in [1, 2]:
+        from m import show
+        if i:
+            continue
+        show = str
+    else:
+        show(src())
+--- m.py
+def show(x):
+    sink(x) #~ report
+
+=== import-again-in-another-spelling
+--- a.py
+def main():
+    q = None
+    try:
+        from p import q
+    except ImportError:
+        pass
+    q.text = src()
+    import p.q as q
+    sink(q.text) #~ report
+--- p/__init__.py
+--- p/q.py
+text = "ok"
