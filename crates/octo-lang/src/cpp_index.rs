@@ -1,17 +1,5 @@
-//! Standalone C++ `ProgramIndex` / `LanguageIndexAdapter` implementing:
-//! - Declared-type & arity overload resolution in lexical, namespace, and `using` scope
-//!   (stripping cv-qualifiers/`&`/`const`; NO implicit conversions or ADL per ADR 0002;
-//!   unioning remaining ties as `PolymorphicMayTaint` + **Precision-tier gap**)
-//! - Bounded project Class Hierarchy Analysis (CHA) for virtual method calls
-//!   (honoring `max_polymorphic_targets`)
-//! - Generic template summaries (ignoring template type args during call matching)
-//! - Constructor & destructor resolution with a bound `self`
-//! - Internal linkage isolation (`static` and anonymous `namespace { ... }`). The text of a header
-//!   is part of the including file: when an `#include` was not found, a call that nothing else
-//!   resolves reaches the internal functions of the scanned files the include may mean.
-//!
-//! Which function a call leads to is chosen in `cpp_resolve`; this file extracts the summaries and
-//! builds the program model from them.
+//! Standalone C++ `ProgramIndex` / `LanguageIndexAdapter`: the summary of each file and the program
+//! model built from them. Which function a call leads to is chosen in `cpp_resolve`.
 
 use crate::c_index::{names_given_to_others, unknown_callee_resolution};
 use crate::cpp_cfg::{
@@ -655,16 +643,17 @@ pub fn build_cpp_program_model_from_summaries(
             for call in &f.calls {
                 let site_key = CallSiteKey::new(summary.file_id, f.callable, call.instr);
                 let found = resolver.resolve(summary, &text, f, call);
-                if let Some((resolution, self_arg)) = found {
-                    call_graph.insert_site(
-                        site_key,
-                        CallSiteMeta {
-                            caller: caller_fid,
-                            resolution,
-                            self_args: self_arg.into(),
-                        },
-                    );
-                }
+                let Some((resolution, self_arg)) = found else {
+                    continue;
+                };
+                call_graph.insert_site(
+                    site_key,
+                    CallSiteMeta {
+                        caller: caller_fid,
+                        resolution,
+                        self_args: self_arg.into(),
+                    },
+                );
             }
         }
     }

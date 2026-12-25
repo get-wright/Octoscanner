@@ -1,6 +1,15 @@
-//! Which functions of the project a C++ call may lead to: name lookup, overloads, base classes,
-//! constructors, destructors and virtual calls. [`Resolver::resolve`] has one method for each kind
-//! of call.
+//! Which functions of the project a C++ call may lead to. [`Resolver::resolve`] has one method for
+//! each kind of call. It covers:
+//! - Declared-type & arity overload resolution in lexical, namespace, and `using` scope
+//!   (stripping cv-qualifiers/`&`/`const`; NO implicit conversions or ADL per ADR 0002;
+//!   unioning remaining ties as `PolymorphicMayTaint` + **Precision-tier gap**)
+//! - Bounded project Class Hierarchy Analysis (CHA) for virtual method calls
+//!   (honoring `max_polymorphic_targets`)
+//! - Generic template summaries (ignoring template type args during call matching)
+//! - Constructor & destructor resolution with a bound `self`
+//! - Internal linkage isolation (`static` and anonymous `namespace { ... }`). The text of a header
+//!   is part of the including file: when an `#include` was not found, a call that nothing else
+//!   resolves reaches the internal functions of the scanned files the include may mean.
 
 use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::{normalize_cpp_type, short_cpp_name, strip_ptr, strip_template_args};
@@ -110,21 +119,12 @@ impl<'a> Classes<'a> {
         seen.insert(root_cls.to_string());
         q.push_back(root_cls.to_string());
         while let Some(cur) = q.pop_front() {
-            if let Some(subs) = self.class_subclasses.get(&cur) {
-                for sub in subs {
-                    if seen.insert(sub.clone()) {
-                        q.push_back(sub.clone());
-                    }
-                }
-            }
-            let cur_short = short_cpp_name(&cur);
-            if cur_short != cur
-                && let Some(subs) = self.class_subclasses.get(cur_short)
-            {
-                for sub in subs {
-                    if seen.insert(sub.clone()) {
-                        q.push_back(sub.clone());
-                    }
+            let short = short_cpp_name(&cur);
+            let by_name = self.class_subclasses.get(&cur);
+            let by_short = self.class_subclasses.get(short).filter(|_| short != cur);
+            for sub in by_name.into_iter().chain(by_short).flatten() {
+                if seen.insert(sub.clone()) {
+                    q.push_back(sub.clone());
                 }
             }
         }
@@ -202,27 +202,14 @@ impl<'a> Classes<'a> {
     }
 
     fn is_method_virtual_in_hierarchy(&self, root_cls: &str, method: &str) -> bool {
-        // Check root + bases.
-        for cls in self.transitive_bases(root_cls) {
-            if self
-                .class_virtuals
-                .get(&cls)
-                .is_some_and(|s| s.contains(method))
-            {
-                return true;
-            }
-        }
-        // Check subclasses (`override` / `virtual` declared on derived).
-        for cls in self.transitive_subclasses(root_cls) {
-            if self
-                .class_virtuals
-                .get(&cls)
-                .is_some_and(|s| s.contains(method))
-            {
-                return true;
-            }
-        }
-        false
+        let has_it = |classes: Vec<String>| {
+            let mut of_classes = classes
+                .iter()
+                .filter_map(|cls| self.class_virtuals.get(cls));
+            of_classes.any(|virtuals| virtuals.contains(method))
+        };
+        // Root and bases, then subclasses (`override` / `virtual` declared on derived).
+        has_it(self.transitive_bases(root_cls)) || has_it(self.transitive_subclasses(root_cls))
     }
 
     /// Whether an `arg` is known to convert to a `param`, seen from `namespace`. Which
@@ -335,7 +322,7 @@ impl Resolver<'_> {
         call: &CppCallHint,
     ) -> Option<(CallResolution, SelfArg)> {
         let Some(raw_callee) = call.callee_names.first() else {
-            return Some((self.indirect_call(summary, f, call), SelfArg::None));
+            return Some((self.unknown_target(summary, f, call), SelfArg::None));
         };
         let site = Site {
             summary,
@@ -358,58 +345,43 @@ impl Resolver<'_> {
         }
     }
 
-    /// A function pointer, member pointer or callable expression: never silently skipped
-    /// (ADR 0002).
-    fn indirect_call(
+    /// A function pointer, member pointer, callable expression or method of an unknown receiver:
+    /// never silently skipped (ADR 0002).
+    fn unknown_target(
         &mut self,
         summary: &CppFileIndexSummary,
         f: &CppFuncSummary,
         call: &CppCallHint,
     ) -> CallResolution {
-        if !summary
-            .matched_indirect_sites
-            .contains(&(f.callable, call.instr))
-        {
-            self.incomplete.insert(IncompleteSiteKey::new(
-                call.origin.file,
-                call.origin.range,
-                IncompleteCode::DynamicDispatchOrReflection,
-                None,
-            ));
+        let site = (f.callable, call.instr);
+        if !summary.matched_indirect_sites.contains(&site) {
+            self.note(call, IncompleteCode::DynamicDispatchOrReflection);
         }
         CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection)
     }
 
     /// A cast to a class with a constructor constructs it, like `W(x)`.
     fn is_constructing_cast(&self, site: &Site<'_>) -> bool {
-        let Site {
-            f,
-            call,
-            callee: callee_clean,
-            ..
-        } = *site;
-        callee_clean == "static_cast"
-            && call.receiver_type.as_deref().is_some_and(|target| {
-                let cls = self.classes.resolve_class_name(target, &f.namespace);
+        site.callee == "static_cast"
+            && site.call.receiver_type.as_deref().is_some_and(|target| {
+                let cls = self.classes.resolve_class_name(target, &site.f.namespace);
                 let short = short_cpp_name(&cls).to_string();
                 self.methods_by_class_name.contains_key(&(cls, short))
             })
     }
 
+    /// The class of the object that a constructor or destructor call is about.
+    fn class_of_object(&self, site: &Site<'_>) -> String {
+        let (call, callee) = (site.call, site.callee);
+        let written = call.receiver_type.as_deref();
+        let raw = written.unwrap_or_else(|| callee.rsplit_once("::").map_or(callee, |(c, _)| c));
+        self.classes.resolve_class_name(raw, &site.f.namespace)
+    }
+
     /// `Widget w(src);` or `new Widget(src)`.
     fn constructor_call(&mut self, site: &Site<'_>) -> Option<CallResolution> {
-        let Site {
-            f,
-            call,
-            callee: callee_clean,
-            ..
-        } = *site;
-        let cls_raw = call.receiver_type.as_deref().unwrap_or_else(|| {
-            callee_clean
-                .rsplit_once("::")
-                .map_or(callee_clean, |(c, _)| c)
-        });
-        let cls = self.classes.resolve_class_name(cls_raw, &f.namespace);
+        let (f, call) = (site.f, site.call);
+        let cls = self.class_of_object(site);
         let short = short_cpp_name(&cls).to_string();
         let member = format!("{short}::{short}");
         // A copy, also of a derived object, only runs a constructor that takes one.
@@ -425,107 +397,33 @@ impl Resolver<'_> {
             let f = self.indexed_funcs[*idx].f;
             !copies || f.is_template || f.param_types.first().is_some_and(|ty| is_copy(ty))
         };
-        let cands = self.methods_by_class_name.get(&(cls.clone(), short));
-        let cands = cands.map(|cands| {
-            let cands = cands.iter().copied();
-            cands.filter(takes_copy).collect::<Vec<usize>>()
-        });
-        if let Some(cands) = &cands {
-            let Found {
-                mut targets,
-                tied,
-                certain,
-                in_reach,
-                ..
-            } = self.find_targets(site, cands, &[&member], false, &call.arg_types);
-            if in_reach {
-                if targets.len() > self.max_poly {
-                    targets.truncate(self.max_poly);
-                    self.incomplete.insert(IncompleteSiteKey::new(
-                        call.origin.file,
-                        call.origin.range,
-                        IncompleteCode::PolymorphicTargetBudgetExceeded,
-                        None,
-                    ));
-                }
-                if tied {
-                    self.incomplete.insert(IncompleteSiteKey::new(
-                        call.origin.file,
-                        call.origin.range,
-                        IncompleteCode::AmbiguousExternalDefinition,
-                        None,
-                    ));
-                }
-                return Some(resolution_of(targets, false, certain));
-            }
-        }
-        None
+        let all = self.methods_by_class_name.get(&(cls.clone(), short))?;
+        let cands: Vec<usize> = all.iter().copied().filter(takes_copy).collect();
+        let found = self.find_targets(site, &cands, &[&member], false, &call.arg_types);
+        found
+            .in_reach
+            .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certain))
     }
 
     /// The RAII destructor call `~Guard(&g)`.
     fn destructor_call(&mut self, site: &Site<'_>) -> Option<CallResolution> {
-        let Site {
-            f,
-            call,
-            callee: callee_clean,
-            ..
-        } = *site;
-        let cls_raw = call.receiver_type.as_deref().unwrap_or_else(|| {
-            callee_clean
-                .rsplit_once("::")
-                .map_or(callee_clean, |(c, _)| c)
-        });
-        let cls = self.classes.resolve_class_name(cls_raw, &f.namespace);
+        let call = site.call;
+        let cls = self.class_of_object(site);
         let short = format!("~{}", short_cpp_name(&cls));
         let member = format!("{}::{short}", short_cpp_name(&cls));
-        if let Some(cands) = self.methods_by_class_name.get(&(cls, short)) {
-            let Found {
-                mut targets,
-                certain,
-                ..
-            } = self.find_targets(site, cands, &[&member], false, &[]);
-            if !targets.is_empty() {
-                if targets.len() > self.max_poly {
-                    targets.truncate(self.max_poly);
-                    self.incomplete.insert(IncompleteSiteKey::new(
-                        call.origin.file,
-                        call.origin.range,
-                        IncompleteCode::PolymorphicTargetBudgetExceeded,
-                        None,
-                    ));
-                }
-                return Some(resolution_of(targets, false, certain));
-            }
-        }
-        None
+        let cands = self.methods_by_class_name.get(&(cls, short))?;
+        let found = self.find_targets(site, cands, &[&member], false, &[]);
+        // Unlike other calls, one that may mean several destructors is not noted as ambiguous.
+        (!found.targets.is_empty())
+            .then(|| self.resolve_to(call, found.targets, false, false, found.certain))
     }
 
     /// `obj.m(...)`, `ptr->m(...)`, `this->m(...)`, or implicit `this`.
     fn method_call(&mut self, site: &Site<'_>) -> Option<CallResolution> {
-        let Site {
-            f,
-            call,
-            callee: callee_clean,
-            ..
-        } = *site;
-        let method_short = short_cpp_name(callee_clean).to_string();
+        let (f, call) = (site.f, site.call);
+        let method_short = short_cpp_name(site.callee).to_string();
         let Some(ref recv_ty) = call.receiver_type else {
-            // Method call on an unknown receiver type: never silently skip (ADR 0002).
-            if !site
-                .summary
-                .matched_indirect_sites
-                .contains(&(f.callable, call.instr))
-            {
-                self.incomplete.insert(IncompleteSiteKey::new(
-                    call.origin.file,
-                    call.origin.range,
-                    IncompleteCode::DynamicDispatchOrReflection,
-                    None,
-                ));
-            }
-            return Some(CallResolution::Unresolved(
-                IncompleteCode::DynamicDispatchOrReflection,
-            ));
+            return Some(self.unknown_target(site.summary, f, call));
         };
         let cls = self.classes.resolve_class_name(recv_ty, &f.namespace);
         let is_virt = self
@@ -561,27 +459,8 @@ impl Resolver<'_> {
         let class_of = |func: &FuncId| self.indexed_funcs[func.0 as usize].f.class_name.as_deref();
         let classes: BTreeSet<_> = target_fids.iter().map(class_of).collect();
         let tied = target_fids.len() > if is_virt { classes.len() } else { 1 };
-        if !target_fids.is_empty() {
-            if target_fids.len() > self.max_poly {
-                target_fids.truncate(self.max_poly);
-                self.incomplete.insert(IncompleteSiteKey::new(
-                    call.origin.file,
-                    call.origin.range,
-                    IncompleteCode::PolymorphicTargetBudgetExceeded,
-                    None,
-                ));
-            }
-            if tied {
-                self.incomplete.insert(IncompleteSiteKey::new(
-                    call.origin.file,
-                    call.origin.range,
-                    IncompleteCode::AmbiguousExternalDefinition,
-                    None,
-                ));
-            }
-            return Some(resolution_of(target_fids, is_virt, certain));
-        }
-        None
+        (!target_fids.is_empty())
+            .then(|| self.resolve_to(call, target_fids, tied, is_virt, certain))
     }
 
     /// Adds the methods of `class` that fit. Returns whether one surely does.
@@ -682,69 +561,58 @@ impl Resolver<'_> {
     /// `ns::f`, `::f`, `Widget::helper` or `f`. Of the overloads that several namespaces bring,
     /// the arguments choose.
     fn plain_call(&mut self, site: &Site<'_>) -> Option<CallResolution> {
-        let Site {
-            f,
-            call,
-            callee: callee_clean,
-            ..
-        } = *site;
-        let mut candidate_idxs: Vec<usize> = Vec::new();
+        let (f, call, callee) = (site.f, site.call, site.callee);
+        let mut candidates: Vec<usize> = Vec::new();
         for name in &call.callee_names {
-            candidate_idxs.extend(self.functions_named(strip_template_args(name), f));
+            candidates.extend(self.functions_named(strip_template_args(name), f));
         }
 
-        if !candidate_idxs.is_empty() {
-            candidate_idxs.sort_unstable();
-            candidate_idxs.dedup();
-            let short = short_cpp_name(callee_clean);
-            let class = self.indexed_funcs[candidate_idxs[0]]
-                .f
-                .class_name
-                .as_deref();
-            let member = class.map(|cls| format!("{}::{short}", short_cpp_name(cls)));
-            let names = [Some(short), member.as_deref()];
-            let names: Vec<&str> = names.into_iter().flatten().collect();
-            // Inside a class an unqualified name means a member first.
-            let may_be_member = class.is_none()
-                && !callee_clean.contains("::")
-                && f.class_name
-                    .as_deref()
-                    .is_some_and(|cls| self.classes.may_have_member(cls, short));
-            let Found {
-                mut targets,
-                tied,
-                certain,
-                in_reach,
-                ..
-            } = self.find_targets(
-                site,
-                &candidate_idxs,
-                &names,
-                may_be_member,
-                &call.arg_types,
-            );
-            if in_reach {
-                if targets.len() > self.max_poly {
-                    targets.truncate(self.max_poly);
-                    self.incomplete.insert(IncompleteSiteKey::new(
-                        call.origin.file,
-                        call.origin.range,
-                        IncompleteCode::PolymorphicTargetBudgetExceeded,
-                        None,
-                    ));
-                }
-                if tied {
-                    self.incomplete.insert(IncompleteSiteKey::new(
-                        call.origin.file,
-                        call.origin.range,
-                        IncompleteCode::AmbiguousExternalDefinition,
-                        None,
-                    ));
-                }
-                return Some(resolution_of(targets, false, certain));
-            }
+        if candidates.is_empty() {
+            return None;
         }
-        None
+        candidates.sort_unstable();
+        candidates.dedup();
+        let short = short_cpp_name(callee);
+        let class = self.indexed_funcs[candidates[0]].f.class_name.as_deref();
+        let member = class.map(|cls| format!("{}::{short}", short_cpp_name(cls)));
+        let names = [Some(short), member.as_deref()];
+        let names: Vec<&str> = names.into_iter().flatten().collect();
+        // Inside a class an unqualified name means a member first.
+        let may_be_member = class.is_none()
+            && !callee.contains("::")
+            && f.class_name
+                .as_deref()
+                .is_some_and(|cls| self.classes.may_have_member(cls, short));
+        let found = self.find_targets(site, &candidates, &names, may_be_member, &call.arg_types);
+        found
+            .in_reach
+            .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certain))
+    }
+
+    /// The resolution of `call` to `targets`, cut to as many as a call may have, and the notes on
+    /// what that leaves open.
+    fn resolve_to(
+        &mut self,
+        call: &CppCallHint,
+        mut targets: Vec<FuncId>,
+        tied: bool,
+        is_virtual: bool,
+        certain: Option<bool>,
+    ) -> CallResolution {
+        if targets.len() > self.max_poly {
+            targets.truncate(self.max_poly);
+            self.note(call, IncompleteCode::PolymorphicTargetBudgetExceeded);
+        }
+        if tied {
+            self.note(call, IncompleteCode::AmbiguousExternalDefinition);
+        }
+        resolution_of(targets, is_virtual, certain)
+    }
+
+    fn note(&mut self, call: &CppCallHint, code: IncompleteCode) {
+        let (file, range) = (call.origin.file, call.origin.range);
+        self.incomplete
+            .insert(IncompleteSiteKey::new(file, range, code, None));
     }
 
     /// The functions among `candidates` that the call may mean. `names` are what they go by, and
@@ -799,12 +667,8 @@ impl Resolver<'_> {
                     .clone()
                     .all(|idx| !self.indexed_funcs[idx].f.is_conditional),
                 funcs: fitting
-                    .map(|idx| {
-                        (
-                            self.indexed_funcs[idx].fid,
-                            self.indexed_funcs[idx].f.origin,
-                        )
-                    })
+                    .map(|idx| &self.indexed_funcs[idx])
+                    .map(|cand| (cand.fid, cand.f.origin))
                     .collect(),
             }
         });
@@ -856,6 +720,13 @@ impl Resolver<'_> {
             return Some(false);
         }
         (!same.contains(&None)).then_some(true)
+    }
+
+    fn free_functions(&self, namespace: &str, name: &str) -> &[usize] {
+        let free = self
+            .free_by_ns_name
+            .get(&(namespace.to_string(), name.to_string()));
+        free.map_or(&[], Vec::as_slice)
     }
 
     fn methods_of(&self, class: &str, name: &str) -> &[usize] {
@@ -931,11 +802,11 @@ impl Resolver<'_> {
     }
 
     /// The functions that `name` may mean in `f`: `ns::g`, `::g`, `Widget::helper` or `g`.
-    fn functions_named(&self, callee_clean: &str, f: &CppFuncSummary) -> Vec<usize> {
+    fn functions_named(&self, callee: &str, f: &CppFuncSummary) -> Vec<usize> {
         let mut candidate_idxs: Vec<usize> = Vec::new();
-        if let Some((scope, short)) = callee_clean.rsplit_once("::") {
+        if let Some((scope, short)) = callee.rsplit_once("::") {
             // `::a::f` is looked up nowhere else, `a::f` also from the caller's namespace.
-            let is_full = callee_clean.starts_with("::");
+            let is_full = callee.starts_with("::");
             let scope = scope.trim_start_matches("::");
             let key = (scope.to_string(), short.to_string());
             let nested = (format!("{}::{scope}", f.namespace), short.to_string());
@@ -958,36 +829,25 @@ impl Resolver<'_> {
             //    functions never shadow `using ns::f;`).
             for ud in &f.using_decls {
                 if let Some((ns, short)) = ud.rsplit_once("::")
-                    && short == callee_clean
-                    && let Some(list) = self
-                        .free_by_ns_name
-                        .get(&(ns.to_string(), short.to_string()))
+                    && short == callee
                 {
-                    candidate_idxs.extend_from_slice(list);
+                    candidate_idxs.extend_from_slice(self.free_functions(ns, short));
                 }
             }
             // 2. Inside a class method, same-class static helpers.
             if candidate_idxs.is_empty()
                 && let Some(ref cls) = f.class_name
-                && let Some(list) = self
-                    .methods_by_class_name
-                    .get(&(cls.clone(), callee_clean.to_string()))
             {
-                for &idx in list {
-                    if !self.indexed_funcs[idx].f.is_method {
-                        candidate_idxs.push(idx);
-                    }
-                }
+                let of_class = self.methods_of(cls, callee).iter().copied();
+                candidate_idxs.extend(of_class.filter(|&idx| !self.indexed_funcs[idx].f.is_method));
             }
             // 3. Enclosing namespaces from innermost to outermost (before global `""`).
             if candidate_idxs.is_empty() {
                 let mut ns = f.namespace.as_str();
                 while !ns.is_empty() {
-                    if let Some(list) = self
-                        .free_by_ns_name
-                        .get(&(ns.to_string(), callee_clean.to_string()))
-                    {
-                        candidate_idxs.extend_from_slice(list);
+                    let found = self.free_functions(ns, callee);
+                    if !found.is_empty() {
+                        candidate_idxs.extend_from_slice(found);
                         break;
                     }
                     ns = ns.rsplit_once("::").map_or("", |(parent, _)| parent);
@@ -995,20 +855,11 @@ impl Resolver<'_> {
             }
             // 4. `using namespace ns;` directives.
             for un in &f.using_namespaces {
-                if let Some(list) = self
-                    .free_by_ns_name
-                    .get(&(un.clone(), callee_clean.to_string()))
-                {
-                    candidate_idxs.extend_from_slice(list);
-                }
+                candidate_idxs.extend_from_slice(self.free_functions(un, callee));
             }
             // 5. Global namespace fallback.
-            if candidate_idxs.is_empty()
-                && let Some(list) = self
-                    .free_by_ns_name
-                    .get(&(String::new(), callee_clean.to_string()))
-            {
-                candidate_idxs.extend_from_slice(list);
+            if candidate_idxs.is_empty() {
+                candidate_idxs.extend_from_slice(self.free_functions("", callee));
             }
         }
         candidate_idxs
