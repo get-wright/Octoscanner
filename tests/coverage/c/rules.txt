@@ -432,8 +432,8 @@ pattern-sinks:
 void f(int a, int b) {
     int x = src();
     g(x * 2); //~ report
-    g(id(1) * x); //~ report, gap #27
-    g(x, a * b); //~ clean, gap #27
+    g(id(1) * x); //~ report
+    g(x, a * b);
 }
 
 === rule-taint-sink-is-index
@@ -550,4 +550,155 @@ void f(int *a, int *b) {
     int x = read();
     run(a[x]); //~ report, gap #27
     run(b[1]);
+}
+
+=== value-sink-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void direct(void) {
+    sink(src(), 1);
+    sink(1, src()); //~ report
+}
+void variable(void) {
+    char *a = src();
+    sink(a, 1);
+    sink(1, a); //~ report
+}
+void nested(void) {
+    sink(wrap(src()), 1);
+    sink(1, wrap(src())); //~ report
+}
+
+=== value-sink-first-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $X
+--- a.c
+void direct(void) {
+    sink(src(), 1); //~ report
+    sink(1, src());
+}
+void variable(void) {
+    char *a = src();
+    sink(a, 1); //~ report
+    sink(1, a);
+}
+
+=== value-sink-argument-of-a-method
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: $O.sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void direct(struct T o) {
+    o.sink(src(), 1);
+    o.sink(1, src()); //~ report
+}
+void variable(struct T o) {
+    char *a = src();
+    o.sink(a, 1);
+    o.sink(1, a); //~ report
+}
+
+=== value-sink-every-use-in-the-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void twice(void) {
+    char *y = src();
+    sink(
+        y, //~ report
+        y); //~ report
+    sink(
+        g(y), //~ report
+        y); //~ report
+    sink(
+        y,
+        1);
+}
+
+=== value-sink-made-from-the-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.c
+void f(void) {
+    char *a = src();
+    sink(1, a + 1); //~ report
+    sink(a + 1, 1);
+    sink(1, a->name); //~ report
+    sink(a->name, 1);
+    sink(1, a[0]); //~ report
+    sink(a[0], 1);
+    sink(1, *a); //~ report
+    sink(*a, 1);
+    sink(1, (long)a); //~ report
+    sink((long)a, 1);
+    sink(1, &a); //~ report
+    sink(&a, 1);
+}
+
+=== value-source-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: get($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void result(char *c) {
+    char *x = get(1, read_line(c));
+    sink(x); //~ report
+    get(read_line(c), 1);
+    sink(c);
+}
+
+=== value-sanitizer-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+void f(void) {
+    char *a = src();
+    sink(clean(1, a));
+    sink(clean(a, 1)); //~ report
+    sink(a); //~ report
+    sink(clean(1, wrap(src())));
+    sink(clean(wrap(src()), 1)); //~ report
 }

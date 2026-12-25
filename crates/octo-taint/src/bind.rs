@@ -707,7 +707,7 @@ fn sink_places(
 ) -> SinkPlaces {
     let matched = matched_by_sink(cfg, ast, sites, rval_sites, spec);
     let whole = |&owner: &RvalOwner| (owner, None);
-    let Some(focus) = spec.focus else {
+    let Some(focus) = spec.focus.or_else(|| value_only(sites, rval_sites, spec)) else {
         let checked = matched.iter().map(whole).collect();
         return SinkPlaces { matched, checked };
     };
@@ -722,9 +722,29 @@ fn sink_places(
         let opaque: BTreeSet<IlNodeId> = opaque.map(|site| site.id).collect();
         let is_opaque =
             |owner: &&RvalOwner| matches!(owner, RvalOwner::Instr(id) if opaque.contains(id));
-        checked.extend(matched.iter().filter(is_opaque).map(whole));
+        // A metavariable can also stand for a statement, such as a call whose result nothing takes.
+        // It has no value, so it is checked as a whole.
+        let is_all = focus.span == spec.match_span;
+        let is_checked = |owner: &&RvalOwner| is_all || is_opaque(owner);
+        checked.extend(matched.iter().filter(is_checked).map(whole));
     }
     SinkPlaces { matched, checked }
+}
+
+/// The match as a focus, where the program reads it as a value and no instruction computes it:
+/// `$X.name` or `"k"` in a call. That value is the sink, not the instruction that reads it. A match
+/// that is computed, such as a call, is left to stand for its instruction.
+fn value_only(
+    sites: &[InstrSite],
+    rval_sites: &[RvalSite],
+    spec: &RawSpecMatch,
+) -> Option<FocusTarget> {
+    let (node, span) = (spec.ast_node, spec.match_span);
+    let is_read = rval_sites
+        .iter()
+        .any(|value| value.origin_ast == Some(node));
+    let is_computed = sites.iter().any(|site| site.origin_ast == Some(node));
+    (is_read && !is_computed).then_some(FocusTarget { node, span })
 }
 
 /// The instructions and terminators that a sink matches, or that take the value it matches.

@@ -530,7 +530,7 @@ package m
 func f(a, b int) {
 	x := src()
 	g(x * 2) //~ report
-	g(x, a*b) //~ clean, gap #27
+	g(x, a*b)
 }
 
 === rule-taint-sink-is-index
@@ -825,4 +825,173 @@ func f(a int, c chan int) {
 		c <- x + 100000000000000000
 		c.put(1)
 	})
+}
+
+=== value-sink-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.go
+package m
+
+func direct() {
+	sink(src(), 1)
+	sink(1, src()) //~ report
+}
+
+func variable() {
+	a := src()
+	sink(a, 1)
+	sink(1, a) //~ report
+}
+
+func nested() {
+	sink(wrap(src()), 1)
+	sink(1, wrap(src())) //~ report
+}
+
+=== value-sink-first-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $X
+--- a.go
+package m
+
+func direct() {
+	sink(src(), 1) //~ report
+	sink(1, src())
+}
+
+func variable() {
+	a := src()
+	sink(a, 1) //~ report
+	sink(1, a)
+}
+
+=== value-sink-argument-of-a-method
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: $O.sink($X, $Y)
+      - pattern: $Y
+--- a.go
+package m
+
+func direct(o T) {
+	o.sink(src(), 1)
+	o.sink(1, src()) //~ report
+}
+
+func variable(o T) {
+	a := src()
+	o.sink(a, 1)
+	o.sink(1, a) //~ report
+}
+
+=== value-sink-every-use-in-the-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.go
+package m
+
+func twice() {
+	y := src()
+	sink(
+		y, //~ report
+		y) //~ report
+	sink(
+		g(y), //~ report
+		y) //~ report
+	sink(
+		y,
+		1)
+}
+
+=== value-sink-made-from-the-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.go
+package m
+
+func f(b T) {
+	a := src()
+	sink(1, a+"x") //~ report
+	sink(a+"x", 1)
+	sink(1, a.name) //~ report
+	sink(a.name, 1)
+	sink(1, a[0]) //~ report
+	sink(a[0], 1)
+	sink(1, []string{a}) //~ report
+	sink([]string{a}, 1)
+	sink(1, string(a)) //~ report
+	sink(string(a), 1)
+	sink(1, &a) //~ report
+	sink(&a, 1)
+}
+
+=== value-source-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: get($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func result(c string) {
+	x := get(1, read(c))
+	sink(x) //~ report
+	get(read(c), 1)
+	sink(c)
+}
+
+=== value-sanitizer-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f() {
+	a := src()
+	sink(clean(1, a))
+	sink(clean(a, 1)) //~ report
+	sink(a) //~ report
+	sink(clean(1, wrap(src())))
+	sink(clean(wrap(src()), 1)) //~ report
 }

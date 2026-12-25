@@ -824,8 +824,8 @@ pattern-sinks:
 x = src()
 a = x * 2 #~ report
 b = 2 * x #~ report
-foo(x, a1 * b1) #~ clean, gap #27
-c = f(1) * x #~ report, gap #27
+foo(x, a1 * b1)
+c = f(1) * x #~ report
 
 === rule-taint-sink-is-index
 --- rule
@@ -971,3 +971,321 @@ def main(items):
         pass
     for found[j.dumps(3)] in (1, 2): #~ report
         pass
+
+=== value-sink-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def direct():
+    sink(src(), 1)
+    sink(1, src()) #~ report
+def variable():
+    a = src()
+    sink(a, 1)
+    sink(1, a) #~ report
+def nested():
+    sink(wrap(src()), 1)
+    sink(1, wrap(src())) #~ report
+def made_from_it():
+    a = src()
+    sink(1, a + 1) #~ report
+    sink(a + 1, 1)
+    sink(1, a.name) #~ report
+    sink(a.name, 1)
+    sink(1, [a, wrap(1)]) #~ report
+    sink([a, wrap(1)], 1)
+    sink(1, a + wrap(1)) #~ report
+def clean_result(a):
+    sink(1, constant(src()))
+def constant(x):
+    return 1
+def other_call():
+    sink(src())
+    log(1, src())
+
+=== value-sink-first-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $X
+--- a.py
+def direct():
+    sink(src(), 1) #~ report
+    sink(1, src())
+def variable():
+    a = src()
+    sink(a, 1) #~ report
+    sink(1, a)
+
+=== value-sink-argument-of-a-method
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: $O.sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def direct(o):
+    o.sink(src(), 1)
+    o.sink(1, src()) #~ report
+def variable(o):
+    a = src()
+    o.sink(a, 1)
+    o.sink(1, a) #~ report
+def receiver():
+    a = src()
+    a.sink(1, 1)
+
+=== value-sink-keyword-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink(..., k=$K)
+      - pattern: $K
+--- a.py
+def direct():
+    sink(src(), k=1)
+    sink(1, k=src()) #~ report
+def variable():
+    a = src()
+    sink(a, k=1)
+    sink(1, k=a) #~ report
+    sink(1, other=a)
+
+=== value-sink-every-use-in-the-call
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def twice():
+    y = src()
+    sink(
+        y, #~ report
+        y) #~ report
+    sink(
+        g(y), #~ report
+        y) #~ report
+    sink(
+        y,
+        1)
+
+=== value-sink-without-a-metavariable
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink(...)
+      - pattern: $X.name
+--- a.py
+def f(b):
+    a = src()
+    sink(a.name, b) #~ report
+    sink(b.name, a)
+    sink(a.other, b.name)
+    sink(src().name) #~ report
+
+=== value-sink-literal
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink(...)
+      - pattern: '"k"'
+--- a.py
+def f():
+    a = src()
+    sink("k", a)
+    sink(a, "j")
+
+=== value-sink-metavariable-of-the-inside-alone
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X)
+      - pattern: $X
+--- a.py
+def f():
+    a = src()
+    sink(a) #~ report
+    sink(src()) #~ report
+    sink(1)
+    log(a)
+
+=== value-sink-call-pattern-checks-its-arguments
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: use(...)
+      - pattern: getter(...)
+--- a.py
+def f():
+    a = src()
+    use(getter(a)) #~ report
+    use(getter(src())) #~ report
+    use(getter(2), a)
+
+=== value-sink-whole-statement
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: |
+          with lock():
+              ...
+      - pattern: $C
+--- a.py
+def f():
+    a = src()
+    with lock(): #~ clean, gap no-issue: a bare metavariable also matches the statement around it
+        run(a) #~ report
+        x = run(a) #~ report
+        run(1)
+    run(a)
+
+=== value-sink-not-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - exact: false
+    patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.py
+def f():
+    a = src()
+    sink(1, a) #~ report
+    sink(a, 1)
+    sink(1, src()) #~ report
+    sink(src(), 1)
+    sink(1, [a]) #~ report
+
+=== value-source-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern-inside: get($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def variable(a, b):
+    get(a, b)
+    sink(a)
+    sink(b)
+def result(c):
+    x = get(1, read(c))
+    sink(x) #~ report
+    y = get(read(c), 1)
+    sink(c)
+
+=== value-sanitizer-second-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - exact: false
+    patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    a = src()
+    sink(clean(1, a))
+    sink(clean(a, 1)) #~ report
+    sink(a) #~ report
+def nested():
+    sink(clean(1, wrap(src())))
+    sink(clean(wrap(src()), 1)) #~ report
+
+=== value-sanitizer-second-argument-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - exact: true
+    patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    a = src()
+    sink(clean(1, a))
+    sink(clean(a, 1)) #~ report
+    sink(a) #~ report
+def nested():
+    sink(clean(1, wrap(src())))
+    sink(clean(wrap(src()), 1)) #~ report
+
+=== value-sanitizer-direct-source
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    sink(clean(1, src()))
+    sink(clean(src(), 1)) #~ report
+
+=== value-sanitizer-direct-source-exact
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - exact: true
+    patterns:
+      - pattern-inside: clean($X, $Y)
+      - pattern: $Y
+pattern-sinks:
+  - pattern: sink(...)
+--- a.py
+def f():
+    sink(clean(1, src())) #~ clean, gap no-issue: an exact sanitizer does not clean a source that is itself what it matches
+    sink(clean(src(), 1)) #~ report

@@ -1063,7 +1063,11 @@ pub(crate) fn match_file_naive_with_control(
                                 hit.node
                             },
                             match_span: hit.span,
-                            focus: hit.focus,
+                            focus: hit.clause_focus(
+                                ast,
+                                clause.kind,
+                                hit.env.bindings.iter().map(|(_, bound)| bound.node),
+                            ),
                             report_span,
                         };
                         if seen_specs.insert(spec) {

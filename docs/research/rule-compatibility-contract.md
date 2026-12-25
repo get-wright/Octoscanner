@@ -190,8 +190,9 @@ Every match has one range of code. How the entries of a `patterns` combine, as S
 7. `pattern-not` removes a match only when it has the same range, so it does not see the larger patterns.
 8. `focus-metavariable` leaves the smaller of the range and the code of the metavariable, and nothing where they lie apart. It is applied last. Of a `patterns` inside another one, the outer one sees only the range that is left.
 9. The range of a source, sink or sanitizer is found in the same way.
+10. A sink whose range is a value stands for that value, not for the call that reads it: `$Y` in `sink($X, $Y)` given by `pattern-inside` and `pattern: $Y` is the second argument, also where it is itself a call, and every use of that expression inside the sink is one. A call pattern such as `sink(...)` stands for the call, and its arguments are checked.
 
-Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with two known gaps: a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments, and a sink that is a single value inside a call (`$X` in `sink($A, $X)`) checks all arguments of the call, but misses a source that is written there itself.
+Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with one known gap: a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments.
 
 ### Rejected when rules are compiled
 

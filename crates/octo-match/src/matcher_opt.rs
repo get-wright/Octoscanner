@@ -1866,7 +1866,11 @@ pub(crate) fn match_file_opt_with_mode(
                                 hit.node
                             },
                             match_span: hit.span,
-                            focus: hit.focus,
+                            focus: hit.clause_focus(
+                                ast,
+                                clause.kind,
+                                hit.env.slots.iter().flatten().map(|bound| bound.node),
+                            ),
                             report_span,
                         };
                         if seen_specs.insert(spec) {
