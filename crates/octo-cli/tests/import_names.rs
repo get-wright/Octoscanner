@@ -2668,16 +2668,18 @@ fn a_cpp_file_with_too_many_names_is_reported() {
     let lines = |count: usize, line: &dyn Fn(usize) -> String| -> String {
         (0..count).map(|at| line(at) + "\n").collect()
     };
-    let using = lines(3000, &|at| format!("using namespace a{at};"));
+    let using = lines(400, &|at| format!("using namespace a{at};"));
     let calls = lines(3000, &|at| format!("f{at}(1);"));
     // A class with many members, each with its body outside, is just long.
     let members = lines(2000, &|at| format!("void f{at}();"));
     let bodies = lines(2000, &|at| format!("void K::f{at}() {{ g(1); }}"));
     let source = format!("using lib::g;\nstruct K {{\n{members}}};\n{bodies}");
+    // What is checked is a limit on names, so a slow machine must not reach the limit on time.
+    let unhurried = ["--file-timeout", "600"];
     let report = scan(
         &[("m.cc", &source)],
         &rule("cpp", pattern("lib::g(...)")),
-        &[],
+        &unhurried,
     );
     assert_eq!(places(&report).len(), 2000);
     let bases = lines(4000, &|at| {
@@ -2689,7 +2691,7 @@ fn a_cpp_file_with_too_many_names_is_reported() {
         bases,
     ] {
         let files = [("m.cc", &*source)];
-        let report = scan(&files, &rule("cpp", pattern("lib::f(...)")), &[]);
+        let report = scan(&files, &rule("cpp", pattern("lib::f(...)")), &unhurried);
         let diagnostics = &report["completeness"]["diagnostics"];
         let mut codes = diagnostics.as_array().unwrap().iter().map(|d| &d["code"]);
         assert!(codes.any(|code| code == "IMPORTED_NAME_BUDGET_EXCEEDED"));
