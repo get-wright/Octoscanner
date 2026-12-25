@@ -302,3 +302,34 @@ def main():
     sink(n.next.label) #~ report
     walk(n, src())
     sink(n.label) #~ report
+=== part-cleaned-in-a-clean-value
+class O: pass
+def fill(o):
+    o = lambda: src()
+def main():
+    x = O()
+    x.ok = lambda: "k"
+    x.bad = lambda: src()
+    fill(x)
+    y = x.ok
+    sink(y())
+    z = x.bad
+    sink(z()) #~ report
+=== part-cleaned-below-a-function-at-the-depth-limit
+class O: pass
+x = O()
+at = x
+for _ in range(7): at.a = O(); at = at.a
+at.f = "k"
+def f(c, w):
+    if c:
+        z = 2
+    else:
+        if w:
+            x.a.a.a.a.a.a.a = lambda: src()
+        else:
+            x.a.a.a.a.a.a.a = src()
+            x.a.a.a.a.a.a.a.f = "k"
+        z = 1
+    sink(x.a.a.a.a.a.a.a.f) #~ clean, gap no-issue: a function stored at the depth limit counts as tainted
+def main(): f(1, 0)

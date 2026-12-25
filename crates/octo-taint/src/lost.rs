@@ -9,6 +9,7 @@
 
 use crate::bind::BoundTaintSpecs;
 use crate::call::{Actuals, Binding, Input, LibraryCalls, WrittenBuffer, filled_receiver};
+use crate::env::{Change, Env, Value};
 use crate::inner::{InnerRuns, State, Step, captures_of};
 use crate::interproc::{compute_tarjan_sccs_subset, stopped_site as timeout_site};
 use crate::models::{LibraryModelCatalog, extract_buffer_lval};
@@ -122,13 +123,23 @@ fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
     hash.finish()
 }
 
-type Env = FxHashMap<VarBase, Origins>;
+type OriginEnv = Env<Origins>;
 
-impl State for Env {
+impl Value for Origins {
+    fn is_clean(&self) -> bool {
+        *self == 0
+    }
+
+    fn depth(&self) -> usize {
+        0
+    }
+}
+
+impl State for OriginEnv {
     type Value = Origins;
 
     fn value(&self, var: VarBase) -> Origins {
-        self.get(&var).copied().unwrap_or(0)
+        Env::value(self, var)
     }
 
     fn gained(&self, var: VarBase, before: &Origins) -> bool {
@@ -141,7 +152,7 @@ impl State for Env {
 
     fn add(&mut self, to: VarBase, from: VarBase) {
         let added = self.value(from);
-        *self.entry(to).or_default() |= added;
+        self.update(to, |known| *known |= added);
     }
 }
 
@@ -572,7 +583,7 @@ impl Function<'_> {
     /// Breaks when the scan has to stop.
     fn run(&mut self) -> ControlFlow<()> {
         let cfg = self.cfg;
-        let mut entry = Env::default();
+        let mut entry = OriginEnv::default();
         for (param, symbol) in cfg.all_params() {
             if cfg.written_deeper.contains(&symbol) {
                 self.effects.written_deeper.insert(param);
@@ -586,7 +597,7 @@ impl Function<'_> {
                 _ => 0,
             };
             let var = VarBase::Local(symbol);
-            entry.insert(var, param_bit(param) | source);
+            entry.set(var, param_bit(param) | source);
             if let Some(&span) = cfg.unfollowed.get(&var) {
                 self.unsupported(cfg.file, span, param_bit(param));
             }
@@ -597,7 +608,7 @@ impl Function<'_> {
         for &(from, to, _) in &cfg.edges {
             succs[from.0 as usize].push(to.0 as usize);
         }
-        let mut in_envs: Vec<Option<Env>> = vec![None; cfg.blocks.len()];
+        let mut in_envs: Vec<Option<OriginEnv>> = vec![None; cfg.blocks.len()];
         in_envs[cfg.entry.0 as usize] = Some(entry);
         let mut queued = vec![false; cfg.blocks.len()];
         let mut queue = VecDeque::from([cfg.entry.0 as usize]);
@@ -637,13 +648,11 @@ impl Function<'_> {
                         true
                     }
                     Some(existing) => {
-                        let mut changed = false;
-                        for (&base, &origins) in &env {
-                            let slot = existing.entry(base).or_default();
-                            changed |= origins & !*slot != 0;
-                            *slot |= origins;
-                        }
-                        changed
+                        let change = existing.join(&env, 0, |known, added| {
+                            let gains = Change::taint_if(added & !known != 0);
+                            (known | added, gains)
+                        });
+                        change == Change::Taint
                     }
                 };
                 if changed && !queued[succ] {
@@ -671,14 +680,14 @@ impl Function<'_> {
         self.gap(file, span, code, origins);
     }
 
-    fn eval(&self, value: &Rval, env: &Env) -> Origins {
+    fn eval(&self, value: &Rval, env: &OriginEnv) -> Origins {
         let span = value.origin.range;
         if self.specs.is_rval_sanitized(value, span) || self.specs.is_in_nonexact_sanitizer(span) {
             return 0;
         }
         let origins = match &value.kind {
             RvalKind::Var(_) if self.specs.is_base_cleared(value, span) => 0,
-            RvalKind::Var(lval) => env.get(&lval.base).copied().unwrap_or(0),
+            RvalKind::Var(lval) => env.value(lval.base),
             RvalKind::Literal => 0,
             RvalKind::Unary(inner) => self.eval(inner, env),
             RvalKind::Binary(left, right) => self.eval(left, env) | self.eval(right, env),
@@ -700,7 +709,7 @@ impl Function<'_> {
     }
 
     /// Sets `dst` to a value with `origins`.
-    fn assign(&mut self, instr: &IlInstr, dst: &Lval, origins: Origins, env: &mut Env) {
+    fn assign(&mut self, instr: &IlInstr, dst: &Lval, origins: Origins, env: &mut OriginEnv) {
         if !dst.offsets.is_empty() {
             self.store(instr, dst.base, origins, env);
             return;
@@ -709,7 +718,7 @@ impl Function<'_> {
             && self.cfg.nesting.shared.contains(&symbol)
         {
             // What this function put there is replaced, but another may have run in between.
-            let replaced = env.get(&dst.base).copied().unwrap_or(0);
+            let replaced = env.value(dst.base);
             let own = self.own_bits(symbol);
             self.unsupported(
                 dst.origin.file,
@@ -717,11 +726,10 @@ impl Function<'_> {
                 replaced & !origins & !own,
             );
         }
+        env.set(dst.base, origins);
         if origins == 0 {
-            env.remove(&dst.base);
             return;
         }
-        env.insert(dst.base, origins);
         // A plain reassignment of a parameter stays local unless it writes through a pointer.
         let writes_through = matches!(dst.base,
             VarBase::Local(symbol) if self.cfg.written_through.contains(&symbol));
@@ -730,11 +738,11 @@ impl Function<'_> {
     }
 
     /// Adds `origins` to what `base` holds: a field, element or out-parameter write.
-    fn store(&mut self, instr: &IlInstr, base: VarBase, origins: Origins, env: &mut Env) {
+    fn store(&mut self, instr: &IlInstr, base: VarBase, origins: Origins, env: &mut OriginEnv) {
         if origins == 0 || matches!(base, VarBase::Temp(_)) {
             return;
         }
-        *env.entry(base).or_default() |= origins;
+        env.update(base, |held| *held |= origins);
         if let VarBase::Local(symbol) = base
             && let Some(&span) = self.cfg.nesting.parted.get(&symbol)
             && instr.origin.range.start >= span.start
@@ -746,9 +754,15 @@ impl Function<'_> {
     }
 
     /// Writes a value with `origins` to `buffer`.
-    fn fill(&mut self, instr: &IlInstr, buffer: &WrittenBuffer, origins: Origins, env: &mut Env) {
+    fn fill(
+        &mut self,
+        instr: &IlInstr,
+        buffer: &WrittenBuffer,
+        origins: Origins,
+        env: &mut OriginEnv,
+    ) {
         if buffer.replaced && buffer.lval.offsets.is_empty() {
-            env.remove(&buffer.lval.base);
+            env.set(buffer.lval.base, 0);
         }
         self.store(instr, buffer.lval.base, origins, env);
     }
@@ -780,7 +794,7 @@ impl Function<'_> {
         }
     }
 
-    fn instr(&mut self, instr: &IlInstr, env: &mut Env) {
+    fn instr(&mut self, instr: &IlInstr, env: &mut OriginEnv) {
         let sanitized = self.specs.sanitizers.contains(&instr.id);
         let source = if self.specs.sources.contains_key(&instr.id) {
             SOURCE
@@ -943,7 +957,7 @@ impl Function<'_> {
                                         && matches!(param, ParamRef::Captured(_))
                                         && !callee.captures_written_through.contains(&param)
                                     {
-                                        *env.entry(lval.base).or_default() |= origins;
+                                        env.update(lval.base, |held| *held |= origins);
                                         self.record_write(lval.base, origins, false);
                                         self.escape(instr, lval.base, origins);
                                     } else {
