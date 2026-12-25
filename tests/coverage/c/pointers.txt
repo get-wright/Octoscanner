@@ -313,3 +313,45 @@ int main(int argc, char **argv) {
     *p = "ok";
     sink(*p); //~ clean, gap no-issue: what was just written through a pointer with several targets
 }
+
+=== value-of-an-uncertain-write
+int main(int argc, char **argv) {
+    char *x = "x", *y = src(), *z;
+    char **p = &x;
+    if (argc > 5) p = &y;
+    sink(*p = "ok");
+    z = *p = "ok";
+    sink(z);
+    sink(y); //~ report
+    sink(*p = src()); //~ report
+    z = *p = src();
+    sink(z); //~ report
+}
+
+=== address-taken-from-an-uncertain-write
+int main(int argc, char **argv) {
+    char b[9] = "", *x = "x", *y = "y";
+    char **p = &x;
+    if (argc < 5) p = &y;
+    strcpy(*p = b, src());
+    sink(y); //~ report
+}
+
+=== field-inside-a-struct-that-is-replaced
+struct In { char *a; char *b; };
+struct Out { struct In inner; struct In *far; };
+static void f(struct Out *o, struct In *in) {
+    char **p = &o->inner.a;
+    o->inner = *in;
+    *p = "ok";
+    sink(o->inner.a);
+    char **q = &o->far->a;
+    o->far = in;
+    *q = "ok";
+    sink(o->far->a); //~ report
+}
+int main() {
+    struct In in = { src(), "b" }, far = { "a", "b" };
+    struct Out o = { { "a", "b" }, &far };
+    f(&o, &in);
+}

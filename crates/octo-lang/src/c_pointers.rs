@@ -1,7 +1,7 @@
 //! Which variable a pointer of a C function points to, at each place of its finished control-flow
 //! graph.
 
-use crate::c_family::{is_declaration, is_unary, joined};
+use crate::c_family::{is_declaration, is_unary, joined, without_casts};
 use crate::chain::subtree;
 use octo_core::{
     AstNodeId, AstNodeKind, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, Lval, LvalOffset,
@@ -36,12 +36,29 @@ pub(crate) fn keep_if_uncertain(
             function.follow(instr, &mut pointers);
         }
     }
-    for instr in cfg.blocks.iter_mut().flat_map(|block| &mut block.instrs) {
-        if uncertain.contains(&instr.id)
-            && let (IlInstrKind::Assign { dst, src }, Some(id)) =
-                (&mut instr.kind, instr.origin_ast)
-        {
-            *src = joined(ast, id, dst, src.clone());
+    for block in &mut cfg.blocks {
+        let mut assigned: FxHashMap<AstNodeId, Rval> = FxHashMap::default();
+        for instr in &mut block.instrs {
+            let (values, is_call) = match &mut instr.kind {
+                IlInstrKind::Assign { src, .. } => (std::slice::from_mut(src), false),
+                IlInstrKind::Call(call) => (&mut call.args[..], true),
+                IlInstrKind::Opaque { inputs, .. } => (&mut inputs[..], false),
+            };
+            for value in values {
+                // The value of `*p = v` is `v`. A call may write to what it gets, but not to `"v"`.
+                if let Some(new) = value.origin_ast.and_then(|id| assigned.get(&id))
+                    && (!is_call || matches!(new.kind, RvalKind::Literal))
+                {
+                    *value = new.clone();
+                }
+            }
+            if uncertain.contains(&instr.id)
+                && let (IlInstrKind::Assign { dst, src }, Some(id)) =
+                    (&mut instr.kind, instr.origin_ast)
+            {
+                assigned.insert(id, src.clone());
+                *src = joined(ast, id, dst, src.clone());
+            }
         }
     }
 }
@@ -51,8 +68,9 @@ pub(crate) fn keep_if_uncertain(
 struct Target<'a> {
     base: VarBase,
     offsets: &'a [LvalOffset],
-    /// Whether another pointer leads there, as in `&s->f`. It is another place once that moves.
-    is_behind_pointer: bool,
+    /// How many of the `offsets` the last pointer on the way there has: 1 for `&s->f->g`, where
+    /// that is `s->f`. It is another place once that moves.
+    behind: Option<usize>,
 }
 
 impl<'a> Target<'a> {
@@ -66,30 +84,39 @@ impl<'a> Target<'a> {
             return None;
         };
         let has_deref = |id| is_unary(ast, id, "*");
-        (!subtree(ast, address).into_iter().any(has_deref)).then(|| Self {
+        if subtree(ast, address).into_iter().any(has_deref) {
+            return None;
+        }
+        let first = |&id: &AstNodeId| Some(without_casts(ast, *ast.child_ids(id).first()?));
+        let steps = std::iter::successors(first(&address), first);
+        let mut steps = steps.zip((0..place.offsets.len()).rev());
+        Some(Self {
             base: place.base,
             offsets: &place.offsets,
-            is_behind_pointer: leads_through_pointer(ast, address),
+            behind: steps.find_map(|(id, left)| is_pointer_step(ast, id).then_some(left)),
         })
     }
 
     /// Whether an assignment to `place` moves a pointer that leads here.
     fn is_moved_with(&self, place: &Lval) -> bool {
-        self.is_behind_pointer
+        self.behind.is_some_and(|len| len >= place.offsets.len())
             && self.base == place.base
-            && self.offsets.len() > place.offsets.len()
             && self.offsets.starts_with(&place.offsets)
     }
 }
 
 /// Whether the place that `id` names is found by following a pointer.
 fn leads_through_pointer(ast: &NormalizedAst, id: AstNodeId) -> bool {
-    let is_step = |id: AstNodeId| match ast.node(id).kind {
+    let mut steps = subtree(ast, id).into_iter();
+    steps.any(|id| is_pointer_step(ast, id))
+}
+
+fn is_pointer_step(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    match ast.node(id).kind {
         AstNodeKind::Attribute => ast.op_text(id).trim() == "->",
         AstNodeKind::Subscript => true,
         _ => is_unary(ast, id, "*"),
-    };
-    subtree(ast, id).into_iter().any(is_step)
+    }
 }
 
 /// What is known at a place in the function.
@@ -218,8 +245,8 @@ impl Pointers<'_> {
         let is_open =
             |var: &VarBase| matches!(var, VarBase::Global(_)) || self.exposed.contains(var);
         self.targets.retain(|pointer, target| {
-            let may_lead_elsewhere =
-                target.is_behind_pointer && (target.offsets.len() > 1 || is_open(&target.base));
+            let behind = target.behind;
+            let may_lead_elsewhere = behind.is_some_and(|len| len > 0 || is_open(&target.base));
             !is_open(pointer) && !may_lead_elsewhere
         });
     }
