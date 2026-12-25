@@ -884,7 +884,8 @@ type T struct {
 func name(s string) string { return s }
 
 func f(c chan string, all chan T) {
-	t := T{public: "a", private: src(), c: c}
+	t := T{public: "a", c: c}
+	t.private = src()
 	c <- t.public
 	c <- t.private //~ report
 	c <- name(t.public)
