@@ -4,7 +4,7 @@
 //! Models Go block scoping, short var decls (`:=`), `var` specs, reassignments,
 //! multi-return assignments, blank identifier `_`, local `&x` / `*p` aliasing,
 //! `if` init statements, `switch`/`type switch` (no implicit fallthrough; explicit
-//! `fallthrough`), `for` (3-clause, condition, infinite, `range`), labeled
+//! `fallthrough`), `select`, `for` (3-clause, condition, infinite, `range`), labeled
 //! `break`/`continue`, `goto`, `defer` (eager arg evaluation + LIFO cleanup blocks
 //! before return/exit), `AmbiguousCallOrCast`, and `Opaque` nodes (emitting
 //! `PrecisionTierGap` on unmodeled concurrency/closure constructs).
@@ -16,9 +16,9 @@ use crate::python_cfg::compute_temp_liveness;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
     CallTarget, CallableId, ClauseKind, ContainerKind, EdgeKind, FileCfgs, FileId, FileSymbols,
-    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteSiteKey, JumpKind, Lval, LvalOffset,
-    Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo, SecondNames, SymbolId,
-    SymbolInfo, TempId, Terminator, VarBase,
+    FunctionCfg, IlInstr, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, Lval,
+    LvalOffset, Nesting, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, ScopeInfo,
+    SecondNames, SymbolId, SymbolInfo, TempId, Terminator, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1562,7 +1562,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 for k in kids {
                     inputs.push(self.lower_expr(k, true));
                 }
-                inputs.extend(names_in(self.ast, id, |name| self.lower_expr(name, false)));
+                // `c <- x.v` reads `x.v` and not all of `x`.
+                if self.ast.node(id).detail != AstNodeDetail::Send {
+                    inputs.extend(names_in(self.ast, id, |name| self.lower_expr(name, false)));
+                }
                 self.emit(
                     Some(id),
                     origin,
@@ -2431,13 +2434,30 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         }
     }
 
-    /// Lowers Go `expression_switch_statement` and `type_switch_statement`.
+    /// Evaluates the channel of a case of a `select` and what it sends, or gives what it receives.
+    fn lower_communication(&mut self, case: AstNodeId) -> Vec<(Rval, PointsTo)> {
+        let &[communication] = split_case(self.ast, case).0 else {
+            return Vec::new();
+        };
+        if self.ast.node(communication).kind == AstNodeKind::Assign {
+            return self.lower_assigned(communication);
+        }
+        self.lower_stmt(communication, None);
+        Vec::new()
+    }
+
+    /// Lowers Go `expression_switch_statement`, `type_switch_statement` and `select_statement`.
     ///
     /// Enforces **no implicit fallthrough**: each case exits directly to `merge_bb`
     /// unless it executes an explicit `fallthrough` statement, which transfers control
     /// directly to the immediately following case body!
+    ///
+    /// A `select` evaluates the channels and sent values of all its cases first. Any of them may
+    /// then run, but one of them does: without a case, it waits for ever.
     fn lower_switch(&mut self, id: AstNodeId, label: Option<String>) {
-        let kids = self.ast.child_ids(id).to_vec();
+        let ast = self.ast;
+        let is_select = ast.node(id).detail == AstNodeDetail::Select;
+        let kids = ast.child_ids(id).to_vec();
         let parent_scope = self.resolver.current_scope();
         self.resolver
             .push_scope(Some(parent_scope), false, Some(self.callable));
@@ -2451,6 +2471,13 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                 header_nodes.push(k);
             }
         }
+
+        // One of the cases of a `select` runs, unless the parser did not understand all of them.
+        let is_error = AstNodeKind::Opaque(IncompleteCode::SyntaxParseError);
+        let is_complete_select = is_select
+            && subtree(ast, id)
+                .iter()
+                .all(|&id| ast.node(id).kind != is_error);
 
         // Execute switch initializer(s) and switch tag/value expression.
         for h in header_nodes {
@@ -2474,46 +2501,67 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         let body_bbs: Vec<BasicBlockId> = cases.iter().map(|_| self.new_block()).collect();
         let default_idx = cases
             .iter()
-            .position(|&c| self.ast.node(c).detail == AstNodeDetail::Clause(ClauseKind::Default));
+            .position(|&c| ast.node(c).detail == AstNodeDetail::Clause(ClauseKind::Default));
+        // The case that runs if none of the others does.
+        let fallback_idx =
+            default_idx.or(cases.len().checked_sub(1).filter(|_| is_complete_select));
 
-        // Build case dispatch chain (checking non-default case expressions top-to-bottom).
+        let mut received = Vec::new();
+        if is_select {
+            received.extend(
+                cases
+                    .iter()
+                    .map(|&case_id| self.lower_communication(case_id)),
+            );
+        }
+
+        // Branch to each case in turn, testing the expressions of a `switch` top-to-bottom.
         for (idx, &case_id) in cases.iter().enumerate() {
-            if Some(idx) == default_idx {
+            if Some(idx) == fallback_idx {
                 continue;
             }
-            let ckids = self.ast.child_ids(case_id);
-            let test_exprs = split_case_header_and_stmts(self.ast, ckids).0;
-            let mut cond_rv = Rval::new(None, self.ast.origin_span(case_id), RvalKind::Literal);
-            for &expr in test_exprs {
-                cond_rv = self.lower_expr(expr, false);
+            let mut cond_rv = Rval::new(None, ast.origin_span(case_id), RvalKind::Literal);
+            if !is_select {
+                for &expr in split_case(ast, case_id).0 {
+                    cond_rv = self.lower_expr(expr, false);
+                }
             }
             let next_check_bb = self.new_block();
             self.terminate_branch(cond_rv, body_bbs[idx], next_check_bb);
             self.switch_to(next_check_bb);
         }
 
-        if let Some(def_i) = default_idx {
-            self.terminate_goto(body_bbs[def_i], EdgeKind::Normal);
+        if let Some(idx) = fallback_idx {
+            self.terminate_goto(body_bbs[idx], EdgeKind::Normal);
+        } else if is_complete_select {
+            // `select {}` waits for ever. Others still see what the function wrote, as after a
+            // return, but the deferred calls have not run.
+            self.terminate_return(None);
+            self.exited_via_return = false;
         } else {
             self.terminate_goto(merge_bb, EdgeKind::Normal);
         }
 
         let base_defers_len = self.defers.len();
         let mut reachable_defers = Vec::new();
-        let mut any_reaches_merge = default_idx.is_none();
 
         // Lower each case body with NO implicit fallthrough (explicit `fallthrough` only).
         for (idx, &case_id) in cases.iter().enumerate() {
             self.switch_to(body_bbs[idx]);
-            let ckids = self.ast.child_ids(case_id).to_vec();
-            let (_, body_stmts) = split_case_header_and_stmts(self.ast, &ckids);
-            let body_stmts = body_stmts.to_vec();
             let case_scope = self.resolver.current_scope();
             self.resolver
                 .push_scope(Some(case_scope), false, Some(self.callable));
 
+            let (tests, body) = split_case(ast, case_id);
+            if let (&[communication], Some(values)) = (tests, received.get_mut(idx))
+                && ast.node(communication).kind == AstNodeKind::Assign
+            {
+                let targets = self.lower_targets(communication);
+                self.assign_values(communication, targets, std::mem::take(values));
+            }
+
             let mut explicit_fallthrough = false;
-            for &stmt in &body_stmts {
+            for &stmt in body {
                 if self.terminated && self.ast.node(stmt).kind != AstNodeKind::LabeledStmt {
                     self.unreached.push(self.ast.node(stmt).span);
                     continue;
@@ -2536,7 +2584,6 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             let case_exited_via_return = self.terminated && self.exited_via_return;
             let case_added: Vec<DeferredCall> = self.defers.drain(base_defers_len..).collect();
             if !self.terminated && !explicit_fallthrough {
-                any_reaches_merge = true;
                 self.terminate_goto(merge_bb, EdgeKind::Normal);
             }
             // Defers registered before `break`, `continue`, `goto`, or `fallthrough` have NOT
@@ -2553,9 +2600,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         self.break_targets.pop();
         self.resolver.pop_scope();
 
-        // Check if any `break` jumped into `merge_bb`.
         let has_pred = self.edges.iter().any(|&(_, to, _)| to == merge_bb);
-        if any_reaches_merge || has_pred {
+        if has_pred {
             self.switch_to(merge_bb);
         } else {
             self.terminated = true;
@@ -3207,8 +3253,6 @@ fn assignment(ast: &NormalizedAst, id: AstNodeId) -> Option<Assignment> {
     let is_range = node.detail == AstNodeDetail::Clause(ClauseKind::Range);
     let is_assignment = match node.kind {
         AstNodeKind::Assign => true,
-        // `p = <-ch` as a `case` of `select`.
-        AstNodeKind::Opaque(_) => matches!(op, "=" | ":="),
         _ => is_range && matches!(op, "=" | ":="),
     };
     let (&targets, values) = ast.child_ids(id).split_first()?;
@@ -3314,18 +3358,21 @@ fn is_pass(ast: &NormalizedAst, id: AstNodeId) -> bool {
         && ast.node(id).detail == AstNodeDetail::Jump(JumpKind::Pass)
 }
 
-/// Splits a Go `expression_case` / `type_case` / `default_case`'s children into
-/// `(case_test_expressions, case_body_statements)`.
+/// Splits the children of a Go `Case` into `(case_test_expressions, case_body_statements)`. A case
+/// of a `select` tests the statement that sends or receives.
 ///
 /// In `tree-sitter-go`, `expression_case` starts with an `expression_list` (lowered as
 /// `Container(Tuple)`) followed by body statements. `type_case` starts with type nodes
 /// followed by statements. `default_case` has only body statements.
-fn split_case_header_and_stmts<'a>(
-    ast: &NormalizedAst,
-    kids: &'a [AstNodeId],
-) -> (&'a [AstNodeId], &'a [AstNodeId]) {
-    if kids.is_empty() {
-        return (&[], &[]);
+fn split_case(ast: &NormalizedAst, case: AstNodeId) -> (&[AstNodeId], &[AstNodeId]) {
+    let kids = ast.child_ids(case);
+    let node = ast.node(case);
+    if kids.is_empty() || node.detail == AstNodeDetail::Clause(ClauseKind::Default) {
+        return (&[], kids);
+    }
+    let is_of_select = |switch| ast.node(switch).detail == AstNodeDetail::Select;
+    if node.parent.is_some_and(is_of_select) {
+        return kids.split_at(1);
     }
     let first_kind = ast.node(kids[0]).kind;
     let first_detail = ast.node(kids[0]).detail;

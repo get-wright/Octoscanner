@@ -5,7 +5,7 @@
 //! - Namespaces (`namespace a::b { ... }`, anonymous `namespace { ... }`, `using namespace ...`, `using ns::f;`)
 //! - Classes & structs (inheritance bases, member fields, implicit `this` param 0 on methods/ctors/dtors,
 //!   out-of-line definitions `void Widget::run(...)`, member initializer lists `: cmd(s)`)
-//! - `AmbiguousDeclOrCtor` nodes (`Widget w(src);`) disambiguated against known project type names
+//! - `AmbiguousDeclOrCtor` nodes (`Widget w(src);`) disambiguated by what the arguments can be
 //! - RAII scope-exit destructors (`~T(&var)`) emitted in reverse LIFO order on block exit, `return`,
 //!   `break`, `continue`, and `throw`
 //! - `try` / `catch` control flow with catch parameter binding
@@ -20,7 +20,7 @@ use crate::c_lower::type_property_inputs;
 use crate::chain::{
     declared_name, names_in, not_followed, subtree, unfollowed_index, written_through,
 };
-use crate::cpp_index::is_builtin_type_word;
+use crate::cpp_index::{is_builtin_type_word, is_number_type_word};
 use crate::cpp_names::library_name;
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -2459,25 +2459,29 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             return false;
         }
 
-        let mut active_using_ns: Vec<String> = self.base_using_ns.to_vec();
-        active_using_ns.extend(self.local_using_ns.iter().cloned());
-        let is_project_class =
-            self.known_types
-                .is_known_class_in_scope(norm_type, self.ns_stack, &active_using_ns);
-        // For another class like `std::ifstream ifs(p);`, only known stdlib constructors count, so
-        // that ordinary function prototypes like `int helper(int x);` or `Widget make_widget(int x);`
-        // never become spurious calls. `Widget w(x);` declares no function if `x` is a variable.
-        let is_variable = |&arg: &AstNodeId| {
-            let name = ast.node_text(arg).trim();
-            self.resolver.local(self.cur_scope, name).is_some()
-        };
-        if !is_project_class
-            && !is_known_cpp_stdlib_ctor(norm_type)
-            && !arg_exprs.iter().any(is_variable)
-        {
-            return false;
+        let is_proto = is_fn_proto(ast, item);
+        let mut is_guess = is_proto && !arg_exprs.iter().any(|&arg| self.is_value(arg));
+        let params = arg_exprs.iter().filter_map(|&arg| ast.node(arg).parent);
+        for param in params.filter(|_| is_proto) {
+            for &part in ast.child_ids(param).iter().skip(1) {
+                match (ast.node(part).detail, ast.child_ids(part)) {
+                    // The value of `x[i]` counts as `x`, but `i` may contain a call.
+                    (AstNodeDetail::Container(ContainerKind::DeclArray), &[index])
+                        if ast.node(index).kind != AstNodeKind::Container =>
+                    {
+                        self.lower_expr(index);
+                    }
+                    // Of `x * y` and `new U(x)`, only the first word is an argument here.
+                    _ => is_guess = true,
+                }
+            }
         }
-
+        if is_guess {
+            let code = IncompleteCode::UnsupportedLanguageConstruct;
+            let site = IncompleteSiteKey::new(origin.file, origin.range, code, None);
+            self.incomplete.push(site);
+        }
+        let is_project_class = self.is_project_class(norm_type);
         let sym = self.resolver.define_local(self.cur_scope, ident_node);
         self.var_types.insert(sym, var_type.clone());
         let name = if is_project_class {
@@ -2515,6 +2519,95 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             self.destroy_at_scope_end(sym, &var_type, declarator);
         }
         true
+    }
+
+    fn is_project_class(&self, name: &str) -> bool {
+        let using = [self.base_using_ns, &self.local_using_ns].concat();
+        self.known_types
+            .is_known_class_in_scope(name, self.ns_stack, &using)
+    }
+
+    /// Whether `arg` is surely no type. `U(y)` counts as a value, even if `U` is a type.
+    fn is_value(&self, arg: AstNodeId) -> bool {
+        let name = self.ast.node_text(arg);
+        let is_name = matches!(
+            self.ast.node(arg).kind,
+            AstNodeKind::Identifier | AstNodeKind::Attribute
+        );
+        !is_name
+            || matches!(name, "this" | "nullptr" | "new")
+            || self.class_fields.contains(name)
+            || self.resolver.lookup(self.cur_scope, name).is_some()
+    }
+
+    fn is_type_name(&self, name: AstNodeId) -> bool {
+        let text = self.ast.node_text(name);
+        let is_builtin = text == "void" || text.split_whitespace().all(is_number_type_word);
+        !self.is_value(name) && (is_builtin || self.is_project_class(text))
+    }
+
+    /// Whether `param` in `T x(param)` makes this the declaration of a function `x`.
+    fn is_only_a_type(&self, param: AstNodeId) -> bool {
+        let ast = self.ast;
+        let kids = ast.child_ids(param).iter().copied();
+        let (qualifiers, parts): (Vec<_>, Vec<_>) =
+            kids.partition(|&kid| ast.node(kid).kind == AstNodeKind::Operator);
+        let is_type = match parts[..] {
+            [part] => self.is_type_read_as_value(part),
+            // `U y`, `U *y`, `U[]` and `U (*)(int)`, but not `y[0]` or `g((y))`.
+            [name, declarator] => {
+                let text = ast.node_text(declarator);
+                let starts_with = |start: &&str| text.starts_with(start);
+                let is_expression = ["[", "("].iter().any(starts_with)
+                    && !["[]", "(*", "(&"].iter().any(starts_with);
+                self.is_type_name(name) || !self.is_value(name) && !is_expression
+            }
+            _ => true,
+        };
+        !qualifiers.is_empty() || is_type
+    }
+
+    /// Whether `value` can only be a type: `U`, `U *p`, `U[2]`, or a function like `U()` and `U(V *p)`.
+    fn is_type_read_as_value(&self, value: AstNodeId) -> bool {
+        let is_type = |&arg: &AstNodeId| self.is_type_read_as_value(arg);
+        match (self.ast.node(value).kind, self.ast.child_ids(value)) {
+            (AstNodeKind::Identifier | AstNodeKind::Attribute, _) => self.is_type_name(value),
+            (AstNodeKind::BinaryOp | AstNodeKind::Subscript, &[name, ..]) => {
+                self.is_type_name(name)
+            }
+            (AstNodeKind::Call, [callee, args @ ..]) => {
+                // `U(y)` is a parameter `y`.
+                let is_name =
+                    matches!(args, [arg] if self.ast.node(*arg).kind == AstNodeKind::Identifier);
+                self.is_type_name(*callee) && (is_name || args.iter().all(is_type))
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether the variable `item` is declared as `x(a)`, `x{a}` or `x = {a}`.
+    fn is_constructor_form(&self, item: AstNodeId) -> bool {
+        let ast = self.ast;
+        let has = |id, kind| ast.node(id).detail == AstNodeDetail::Container(kind);
+        match (ast.node(item).kind, ast.child_ids(item)) {
+            (AstNodeKind::Assign, &[name, value, ..]) => {
+                let between = ast.node(name).span.end as usize..ast.node(value).span.start as usize;
+                has(value, ContainerKind::List) || !ast.text[between].contains('=')
+            }
+            (_, &[_, params]) => {
+                let params = ast.child_ids(params);
+                // `U(y)` next to a value is one as well.
+                let is_type = |&param: &AstNodeId| self.is_only_a_type(param);
+                let is_argument = |&param: &AstNodeId| {
+                    let arg = ast.child_ids(param).first();
+                    !is_type(&param) && arg.is_some_and(|&arg| self.is_value(arg))
+                };
+                has(item, ContainerKind::DeclFn)
+                    && !params.is_empty()
+                    && (params.iter().any(is_argument) || !params.iter().any(is_type))
+            }
+            _ => false,
+        }
     }
 
     /// Constructs `dst`, declared in `item`, with `args`, whose values are returned. `class` is its
@@ -2614,7 +2707,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         let may_construct = self.ast.node(decl_id).kind == AstNodeKind::AmbiguousDeclOrCtor;
         for &item in &parts[1..] {
             if may_construct
-                && is_constructor_form(self.ast, item)
+                && self.is_constructor_form(item)
                 && self.lower_constructed(parts[0], item)
             {
                 continue;
@@ -3164,9 +3257,15 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 
     /// The type of the argument `id`. The type of `0` is `0`, as it may also stand for a pointer.
+    /// Not known for the `x` of `T a(x[0]);`, which is a parameter in the tree.
     fn argument_type(&self, id: AstNodeId) -> Option<String> {
+        let around = self.ast.node(id).parent;
+        let is_cut = around.is_some_and(|it| {
+            self.ast.node(it).kind == AstNodeKind::Parameter && self.ast.child_ids(it).len() > 1
+        });
         match self.ast.node_text(id).trim() {
             "0" => Some("0".to_string()),
+            _ if is_cut => None,
             _ => self.infer_expr_type(id),
         }
     }
@@ -3333,44 +3432,6 @@ fn list_items(ast: &NormalizedAst, value: AstNodeId) -> Vec<AstNodeId> {
     }
 }
 
-/// Whether the parameter of `x(...)` can only be a type: `int`, `const T`, `T *` or `T name`. `a * b`
-/// may also be a product.
-fn is_only_a_type(ast: &NormalizedAst, param: AstNodeId) -> bool {
-    let kind = |id: AstNodeId| ast.node(id).kind;
-    let kids = ast.child_ids(param).iter().copied();
-    let (qualifiers, parts): (Vec<_>, Vec<_>) =
-        kids.partition(|&kid| kind(kid) == AstNodeKind::Operator);
-    let is_declared = |id| match ast.node(id).detail {
-        AstNodeDetail::Container(ContainerKind::DeclPointer) => {
-            extract_declarator_ident(ast, id, false).is_none()
-        }
-        _ => kind(id) == AstNodeKind::Identifier,
-    };
-    let mut words = parts
-        .first()
-        .map_or("", |&ty| ast.node_text(ty))
-        .split_whitespace();
-    !qualifiers.is_empty()
-        || words.all(is_builtin_type_word)
-        || parts.get(1).is_some_and(|&id| is_declared(id))
-}
-
-/// Whether the variable `item` is declared as `x(a)`, `x{a}` or `x = {a}`.
-fn is_constructor_form(ast: &NormalizedAst, item: AstNodeId) -> bool {
-    let has = |id, kind| ast.node(id).detail == AstNodeDetail::Container(kind);
-    match (ast.node(item).kind, ast.child_ids(item)) {
-        (AstNodeKind::Assign, &[name, value, ..]) => {
-            let between = ast.node(name).span.end as usize..ast.node(value).span.start as usize;
-            has(value, ContainerKind::List) || !ast.text[between].contains('=')
-        }
-        (_, &[_, params]) => {
-            let mut params = ast.child_ids(params).iter();
-            has(item, ContainerKind::DeclFn) && !params.any(|&param| is_only_a_type(ast, param))
-        }
-        _ => false,
-    }
-}
-
 fn extract_ctor_var_and_args(
     ast: &NormalizedAst,
     decl_node: AstNodeId,
@@ -3495,26 +3556,6 @@ pub(crate) fn is_cpp_name_node(ast: &NormalizedAst, id: AstNodeId) -> bool {
     let kind = ast.node(id).kind;
     kind == AstNodeKind::Identifier
         || (kind == AstNodeKind::Attribute && ast.op_text(id).trim() == "::")
-}
-
-fn is_known_cpp_stdlib_ctor(norm_type: &str) -> bool {
-    matches!(
-        norm_type,
-        "std::ifstream"
-            | "std::ofstream"
-            | "std::fstream"
-            | "std::istringstream"
-            | "std::ostringstream"
-            | "std::stringstream"
-            | "std::string"
-            | "std::filesystem::path"
-            | "std::runtime_error"
-            | "std::invalid_argument"
-            | "std::logic_error"
-            | "std::vector"
-            | "std::unique_ptr"
-            | "std::shared_ptr"
-    )
 }
 
 fn join_ns(ns: &[String], name: &str) -> String {
