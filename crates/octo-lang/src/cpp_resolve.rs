@@ -653,18 +653,14 @@ impl Resolver<'_> {
                 targets,
                 certain: false,
             },
-            Certainty::MayBeOther => CallResolution::Guessed {
-                targets,
-                certain: false,
-            },
-            Certainty::SurelyOneOf => CallResolution::Guessed {
-                targets,
-                certain: true,
-            },
             Certainty::Known if is_virtual || targets.len() > 1 => {
                 CallResolution::PolymorphicMayTaint(targets)
             }
             Certainty::Known => CallResolution::Resolved(targets),
+            guessed => CallResolution::Guessed {
+                targets,
+                certain: guessed == Certainty::SurelyOneOf,
+            },
         }
     }
 
@@ -694,19 +690,15 @@ impl Resolver<'_> {
         let own = visible_if(&|cand| !cand.f.is_internal || cand.file == unit);
         let (targets, fit) = best(&own);
         // The library function of that name may fit better.
-        let is_sure = |fit| match fit {
-            Fit::Exact | Fit::Unknown => true,
-            Fit::Converted => !is_known_library_call(call),
-            Fit::Doubtful => false,
+        let certainty = match fit {
+            Fit::Exact | Fit::Unknown => Certainty::Known,
+            Fit::Converted if !is_known_library_call(call) => Certainty::Known,
+            Fit::Converted | Fit::Doubtful => Certainty::MayBeOther,
         };
         let mut own = Found {
             in_reach: !own.is_empty(),
             tied: targets.len() > 1,
-            certainty: if is_sure(fit) {
-                Certainty::Known
-            } else {
-                Certainty::MayBeOther
-            },
+            certainty,
             targets,
             fit,
         };
