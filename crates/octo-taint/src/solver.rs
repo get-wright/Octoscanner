@@ -1,6 +1,7 @@
 //! Limits and trace steps shared by the taint solver and its callers.
 
-use octo_core::{ByteSpan, FileId, TraceStepKind, limits};
+use octo_core::{ByteSpan, FileId, TraceStepKind, limits, memory};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -48,6 +49,43 @@ impl Default for TaintLimits<'_> {
             cancel: None,
             find_lost_taint: false,
         }
+    }
+}
+
+/// Why the solve of a function ends early.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Stop {
+    /// The whole scan has to stop.
+    Scan,
+    /// The function has used all the memory it may use. The scan goes on without the rest of it.
+    Memory,
+}
+
+/// Says when the solve of one function has to end. Made when it begins.
+pub(crate) struct FunctionLimits<'a> {
+    limits: TaintLimits<'a>,
+    memory_before: isize,
+}
+
+impl<'a> FunctionLimits<'a> {
+    pub(crate) fn new(limits: &TaintLimits<'a>) -> Self {
+        Self {
+            limits: *limits,
+            memory_before: memory::in_use(),
+        }
+    }
+
+    /// Asked before every instruction, because a block of a generated function can be very long.
+    pub(crate) fn check(&self) -> ControlFlow<Stop> {
+        if self.limits.should_stop() {
+            return ControlFlow::Break(Stop::Scan);
+        }
+        // One thread solves the function from start to end, so what others do does not count.
+        let used = memory::in_use().wrapping_sub(self.memory_before);
+        if used > limits::MAX_FUNCTION_MEMORY {
+            return ControlFlow::Break(Stop::Memory);
+        }
+        ControlFlow::Continue(())
     }
 }
 

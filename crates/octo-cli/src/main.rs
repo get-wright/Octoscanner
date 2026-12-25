@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use octo_cli::scan::{OutputFormat, ScanConfig, run_scan};
 use octo_cli::watch::{WatchConfig, read_rule_files, run_watch};
+use octo_core::memory::Counted;
 use octo_core::{fixes_note, limits};
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
@@ -9,7 +10,11 @@ use std::process::ExitCode;
 
 #[cfg(unix)]
 #[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static GLOBAL: Counted<tikv_jemallocator::Jemalloc> = Counted(tikv_jemallocator::Jemalloc);
+
+#[cfg(not(unix))]
+#[global_allocator]
+static GLOBAL: Counted<std::alloc::System> = Counted(std::alloc::System);
 
 /// The settings that the allocator reads at the start. By default it has four areas per core, and
 /// each keeps free memory for ten seconds, or until a thread uses it again. Watch then holds twice

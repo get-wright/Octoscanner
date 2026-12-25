@@ -18,7 +18,7 @@ use crate::path::{
     MAYBE_RESULT_FIELD, RESULT_FIELD, any_depth, covers, fold_repeats, has_repeat, is_any_depth,
     is_beside_whole, is_result, is_step_further, join_walks, push_step, result, walks_cycle, widen,
 };
-use crate::solver::{TaintLimits, TaintTraceStep};
+use crate::solver::{FunctionLimits, Stop, TaintLimits, TaintTraceStep};
 use crate::trace::{Trace, is_better_trace, push_trace_step};
 use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
@@ -3501,6 +3501,7 @@ fn analyze_function_summary(
     } = *solve_env.rule;
     let summaries = solve_env.summaries;
     let trace_data_map = solve_env.trace_data_map;
+    let function_limits = FunctionLimits::new(limits);
 
     let n = cfg.blocks.len();
     let max_shape_depth = limits.max_shape_depth as usize;
@@ -3662,15 +3663,19 @@ fn analyze_function_summary(
             let Some(mut env) = in_envs[bi].clone() else {
                 continue;
             };
-            if ctx
-                .visit_block(bb_id, &mut env, &mut ret_shape, limits)
-                .is_break()
-            {
-                return FnSummaryResult {
-                    summary: None,
-                    findings: findings.into_values().collect(),
-                    incomplete: Vec::new(),
-                };
+            match ctx.visit_block(bb_id, &mut env, &mut ret_shape, &function_limits) {
+                ControlFlow::Continue(()) => {}
+                ControlFlow::Break(Stop::Scan) => {
+                    return FnSummaryResult {
+                        summary: None,
+                        findings: findings.into_values().collect(),
+                        incomplete: Vec::new(),
+                    };
+                }
+                ControlFlow::Break(Stop::Memory) => {
+                    cfg_budget_exceeded = true;
+                    break 'attempts;
+                }
             }
 
             for &succ_id in &succs[bi] {
@@ -4383,15 +4388,14 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     /// Runs a block on `env`, the state on entry to it, and records what it finds. `env` becomes
-    /// the state to pass on. Breaks when the scan has to stop; one block of a generated function
-    /// can take seconds, so the time is checked before every instruction.
+    /// the state to pass on. Breaks when the solve of the function has to end.
     fn visit_block(
         &mut self,
         bb_id: BasicBlockId,
         env: &mut SymEnv,
         ret_shape: &mut SymShape,
-        limits: &TaintLimits<'_>,
-    ) -> ControlFlow<()> {
+        limits: &FunctionLimits<'_>,
+    ) -> ControlFlow<Stop> {
         let block = self.cfg.block(bb_id);
         for instr in &block.instrs {
             let runs = self.inner_runs;
@@ -4401,12 +4405,10 @@ impl<'a> InterprocTransferCtx<'a> {
             match step {
                 Step::Settled => {}
                 Step::GaveUp => *self.runs_exceeded = true,
-                Step::Stopped => return ControlFlow::Break(()),
+                Step::Stopped(stop) => return ControlFlow::Break(stop),
             }
         }
-        if limits.should_stop() {
-            return ControlFlow::Break(());
-        }
+        limits.check()?;
 
         match &block.terminator {
             Terminator::Branch { cond, .. } => {

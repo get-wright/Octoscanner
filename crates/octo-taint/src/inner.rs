@@ -4,13 +4,14 @@
 //! they are then. Until the function around it ends it may run again, after any instruction that
 //! changes one of them. Shared by the solver and the lost-taint pass.
 
-use crate::solver::TaintLimits;
+use crate::solver::{FunctionLimits, Stop};
 use octo_core::{
     CallSiteKey, CallTarget, CapturedVar, FuncId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId,
     ParamRef, ProgramModel, RvalKind, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 /// How often one inner function is applied after one instruction. Each time has to add taint to a
@@ -38,8 +39,8 @@ pub(crate) enum Step {
     Settled,
     /// An inner function was applied [`MAX_RUNS`] times, and may still add taint.
     GaveUp,
-    /// The scan has to stop.
-    Stopped,
+    /// The solve of the function has to end here.
+    Stopped(Stop),
 }
 
 struct Creation<'a> {
@@ -176,11 +177,11 @@ impl<'a> InnerRuns<'a> {
         &self,
         instr: &'a IlInstr,
         state: &mut S,
-        limits: &TaintLimits<'_>,
+        limits: &FunctionLimits<'_>,
         mut transfer: impl FnMut(&'a IlInstr, &mut S),
     ) -> Step {
-        if limits.should_stop() {
-            return Step::Stopped;
+        if let ControlFlow::Break(stop) = limits.check() {
+            return Step::Stopped(stop);
         }
         if let IlInstrKind::Call(call) = &instr.kind
             && matches!(call.callee, CallTarget::Inner { .. })
@@ -228,8 +229,8 @@ impl<'a> InnerRuns<'a> {
             let Some(next) = pending.pop_front() else {
                 return result;
             };
-            if limits.should_stop() {
-                return Step::Stopped;
+            if let ControlFlow::Break(stop) = limits.check() {
+                return Step::Stopped(stop);
             }
             changed.clear();
             let count = runs.entry(next).or_default();
