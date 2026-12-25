@@ -1,15 +1,10 @@
 //! Which functions of the project a C++ call may lead to. [`Resolver::resolve`] has one method for
-//! each kind of call. It covers:
-//! - Declared-type & arity overload resolution in lexical, namespace, and `using` scope
-//!   (stripping cv-qualifiers/`&`/`const`; NO implicit conversions or ADL per ADR 0002;
-//!   unioning remaining ties as `PolymorphicMayTaint` + **Precision-tier gap**)
-//! - Bounded project Class Hierarchy Analysis (CHA) for virtual method calls
-//!   (honoring `max_polymorphic_targets`)
-//! - Generic template summaries (ignoring template type args during call matching)
-//! - Constructor & destructor resolution with a bound `self`
-//! - Internal linkage isolation (`static` and anonymous `namespace { ... }`). The text of a header
-//!   is part of the including file: when an `#include` was not found, a call that nothing else
-//!   resolves reaches the internal functions of the scanned files the include may mean.
+//! each kind of call. The questions that these share are answered by:
+//! - What may a name mean? `functions_named`
+//! - Which overloads fit the arguments? `fitting_overloads`, `fit`, `Classes::conversion`
+//! - Which method hides which? `methods_along_bases`
+//! - Which methods override one? `with_overrides`, `overrides_of`
+//! - What may a header that was not found bring? `find_targets`
 
 use crate::c_index::is_known_c_stdlib_fn;
 use crate::cpp_cfg::{normalize_cpp_type, short_cpp_name, strip_ptr, strip_template_args};
@@ -824,7 +819,7 @@ impl Resolver<'_> {
                 candidate_idxs.extend(list.iter().copied().filter(is_meant));
             }
         } else {
-            // Unqualified call precedence (ADR 0002):
+            // Unqualified call precedence:
             // 1. Explicit `using ns::f;` declarations at the current scope (so global
             //    functions never shadow `using ns::f;`).
             for ud in &f.using_decls {
