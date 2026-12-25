@@ -945,7 +945,7 @@ impl Watch {
         let stdout = spawn_line_reader(child.stdout.take().unwrap());
         let stderr = spawn_line_reader(child.stderr.take().unwrap());
         // Only for a watch that hangs: one that crashes closes its output, which ends the wait.
-        let line = recv_line_timeout(&stdout, Duration::from_secs(600), "initial cycle");
+        let line = recv_line_timeout(&stdout, Duration::from_secs(120), "initial cycle");
         let initial = serde_json::from_str(&line).unwrap();
         wait_for_stderr_contains(&stderr, "watching ", Duration::from_secs(5));
         (
