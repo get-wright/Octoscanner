@@ -590,15 +590,14 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         })
     }
 
-    /// Whether `param` is the argument `f(x)` or `x[i]` of an object declared as `T a(f(x));`, which
-    /// the grammar reads as a parameter that is a function returning `f` or an array of `x`.
-    fn is_argument_as_parameter(&self, param: Node<'_>, depth: u32) -> bool {
-        let declaration = || param.parent()?.parent()?.parent();
-        matches!(
-            value_as_parameter(param),
-            Some((AstNodeKind::Call | AstNodeKind::Subscript, _))
-        ) && self.may_be_value(param, depth)
-            && declaration().is_some_and(|node| self.is_ambiguous_decl_or_ctor(node))
+    /// Whether `param` may be the argument `f(x)` of an object declared as `T a(f(x));`, which the
+    /// grammar reads as a parameter that is a function returning `f`. It is a call wherever it
+    /// stands, so that a pattern finds the parameter `U(V)` of a function in every place.
+    fn is_call_as_parameter(&self, param: Node<'_>, depth: u32) -> bool {
+        self.language == LanguageId::Cpp
+            && !param.has_error()
+            && matches!(value_as_parameter(param), Some((AstNodeKind::Call, _)))
+            && self.may_be_value(param, depth)
     }
 
     fn may_be_value(&self, node: Node<'_>, depth: u32) -> bool {
@@ -1137,7 +1136,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             "using_declaration" => "namespace",
             _ => "",
         };
-        if self.is_argument_as_parameter(node, depth) {
+        if self.is_call_as_parameter(node, depth) {
             self.lower_value(node, id, depth + 1, &mut kids);
         } else {
             self.lower_children_and(keyword, cursor, id, depth + 1, &mut kids);

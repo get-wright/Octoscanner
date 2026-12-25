@@ -2459,13 +2459,24 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             return false;
         }
 
-        // Of `x * y` and `new U(x)`, only the first word is an argument here.
-        let is_cut = |&arg: &AstNodeId| {
-            let whole = ast.node(arg).parent.map(|param| ast.node_text(param));
-            whole.is_some_and(|whole| whole != ast.node_text(arg))
-        };
-        let is_guess = !arg_exprs.iter().any(|&arg| self.is_value(arg));
-        if is_fn_proto(ast, item) && (is_guess || arg_exprs.iter().any(is_cut)) {
+        let is_proto = is_fn_proto(ast, item);
+        let mut is_guess = is_proto && !arg_exprs.iter().any(|&arg| self.is_value(arg));
+        let params = arg_exprs.iter().filter_map(|&arg| ast.node(arg).parent);
+        for param in params.filter(|_| is_proto) {
+            for &part in ast.child_ids(param).iter().skip(1) {
+                match (ast.node(part).detail, ast.child_ids(part)) {
+                    // The value of `x[i]` counts as `x`, but `i` may contain a call.
+                    (AstNodeDetail::Container(ContainerKind::DeclArray), &[index])
+                        if ast.node(index).kind != AstNodeKind::Container =>
+                    {
+                        self.lower_expr(index);
+                    }
+                    // Of `x * y` and `new U(x)`, only the first word is an argument here.
+                    _ => is_guess = true,
+                }
+            }
+        }
+        if is_guess {
             let code = IncompleteCode::UnsupportedLanguageConstruct;
             let site = IncompleteSiteKey::new(origin.file, origin.range, code, None);
             self.incomplete.push(site);
@@ -2518,10 +2529,6 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
 
     /// Whether `arg` is surely no type. `U(y)` counts as a value, even if `U` is a type.
     fn is_value(&self, arg: AstNodeId) -> bool {
-        if self.ast.node(arg).kind == AstNodeKind::Subscript {
-            let array = self.ast.child_ids(arg).first();
-            return array.is_some_and(|&array| self.is_value(array));
-        }
         let name = self.ast.node_text(arg);
         let is_name = matches!(
             self.ast.node(arg).kind,

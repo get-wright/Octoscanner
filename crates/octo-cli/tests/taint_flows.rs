@@ -3485,6 +3485,20 @@ fn an_object_with_an_unknown_argument_is_reported() {
     }
 }
 
+/// A macro among the parameters of a template reads as a call, which must not hide what the grammar
+/// cannot read in it.
+#[test]
+fn a_syntax_error_in_a_parameter_is_reported() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let code = "template <class T, class U, ENABLE_IF(sizeof(T) > sizeof(U))>\nvoid f(T t);\n";
+    let report = scan(&rules, &[("a.cpp", code)], &[]).report;
+    let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d["code"] == "SYNTAX_PARSE_ERROR");
+    assert_eq!(errors.count(), 2);
+}
+
 /// A call that needs a conversion or a default argument is followed, and only reported if several
 /// overloads remain. What lands in `...` is not followed.
 #[test]

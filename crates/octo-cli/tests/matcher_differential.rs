@@ -2799,6 +2799,33 @@ fn a_cpp_argument_that_reads_as_a_parameter_is_an_expression() {
     );
 }
 
+/// `x[2]` and `x(y)` may be a type or a value. The tree is the same in every place.
+#[test]
+fn an_unnamed_cpp_parameter_matches_in_every_place() {
+    for param in [
+        "Row[2]",
+        "Row[N]",
+        "Row(Arg)",
+        "Row(Arg *p)",
+        "Row()",
+        "Row *p",
+    ] {
+        let declared = format!("Result parse({param}, int);");
+        let code = format!(
+            "extern {declared}\n{declared}\nvoid f() {{\n  extern {declared}\n  {declared}\n}}\n"
+        );
+        let patterns = [
+            (declared.clone(), &[1, 2, 4, 5][..]),
+            (format!("$T parse({param}, int);"), &[1, 2, 4, 5]),
+            (format!("extern {declared}"), &[1, 4]),
+        ];
+        let patterns = patterns
+            .each_ref()
+            .map(|(pattern, lines)| (pattern.as_str(), *lines));
+        assert_each(LanguageId::Cpp, &code, &patterns);
+    }
+}
+
 #[test]
 fn ellipses_stand_for_a_callee_or_receiver() {
     assert_each(
