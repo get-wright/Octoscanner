@@ -153,7 +153,7 @@ This section describes the engine as built; the text above records the earlier i
 
 All languages:
 
-- `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, `pattern-not-inside`, and one `focus-metavariable`. `pattern-inside` may also stand under `pattern-either`, and alone in a `patterns`.
+- `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, `pattern-not-inside`, `metavariable-regex`, and one `focus-metavariable`. `pattern-inside` may also stand under `pattern-either`, and alone in a `patterns`.
 - `fix` and `fix-regex` are checked and otherwise ignored: no code is changed, and the report says for how many rules.
 - Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
 - Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator, for imports of Python, Go and C++ that rename a name, take it from a module, or take everything. A sanitizer, `pattern-not` or `pattern-not-inside` applies only where the name cannot be the project's own instead. A metavariable for the module, as in `$X.run(...)`, binds the module's name. What is still missed is listed in [Matching library names through imports](import-name-matching.md).
@@ -193,12 +193,25 @@ Every match has one range of code. How the entries of a `patterns` combine, as S
 
 Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with known gaps: a decorator is not part of the range of its function or class, `...` in a class body reaches into methods, a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments, and a sink that is a single value inside a call (`$X` in `sink($A, $X)`) checks all arguments of the call, but misses a source that is written there itself.
 
+### Conditions on the text of a metavariable
+
+`metavariable-regex` keeps a match if the text of the metavariable matches the expression, measured with Semgrep 1.178.0 and OpenGrep 2.2.0:
+
+1. The expression has to match from the start of the text, with all its alternatives, but not up to the end.
+2. The text is the code as it is written: a string has its prefix and quotes, and a name is not replaced by its value. A metavariable inside quotes (`"$X"`) has the content of the string, for Python with `\n`, `\t`, `\r`, `\\` and escaped quotes resolved.
+3. A name that stands for an imported module matches as it is written and as the module: `o` in `import os as o` as `o` and as `os`. For `$M.run(...)` and an imported `run`, `$M` has the name of the module.
+4. Conditions are applied after the exclusions and before the focus. A metavariable that no positive pattern binds never matches, which is no error.
+5. Expressions are those of PCRE2, although the [documentation](https://semgrep.dev/docs/writing-rules/rule-syntax) also names Python's `re`. Letters outside ASCII are one character each, but `\w`, `\d`, `\s` and `\b` only know ASCII. `$` also matches before a line break at the end.
+
+They run in the `regex` crate, which needs no exponential time, with [limits](../../crates/octo-core/src/limits.rs) on length, size and memory. What it reads differently is translated or refused. A `(?!...)` is possible once, at the start.
+
 ### Rejected when rules are compiled
 
 `E_UNSUPPORTED_OPERATOR`:
 
-- `pattern-not` and `pattern-not-inside` with formulas in them instead of a pattern, regex and comparison operators, a list-valued focus, and regex strings (`"=~/.../"`).
+- `pattern-not` and `pattern-not-inside` with formulas in them instead of a pattern, comparison operators and those on regular expressions other than `metavariable-regex`, a list-valued focus, and regex strings (`"=~/.../"`).
 - One metavariable used both as string content and as code where the two bind together.
+- In `metavariable-regex`: other look-around, back references, named groups, possessive and atomic groups, the flags other than `i` and `s`, `[` and set operators inside `[...]`, `$` before anything else, and escapes other than `\d \w \s` with their opposites, `\b \n \r \t \f \x` and punctuation. The error names the part. `constant-propagation` is `E_RULE_SHAPE`.
 - `...` alone, a braced block alone, and an empty statement.
 - A C++ template argument list with `...`, or with a metavariable among several arguments, or with a metavariable that the pattern also uses elsewhere.
 
@@ -216,7 +229,8 @@ Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with kno
 - `from a import c` does not match `from a.b import c`, and `a.x = $V` does not match `x = v` after `from a import x`; Semgrep reports both.
 - Constants are not propagated.
 - A `with` rule with two items does not match two nested `with` statements.
-- C and C++: a sink with `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
+- `metavariable-regex`: for a name imported from a dotted module, `$M` in `$M.run(...)` has the name of the module (`a.b`), where both tools compare the word at the use (`run`). Python's `\a`, `\b`, `\f` and `\v` in a string are not resolved. A rule can load whose expression both tools refuse, such as `\b{2}`.
+- C and C++: a sink with `metavariable-regex` or `pattern-not-inside`, or with `pattern-inside` under `pattern-either`, is not found where the function is called through a pointer, and nothing is reported about that call.
 - Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
 - Python: an expression after `...` is not found inside `[*sink(x)]` or `*sink(x),`.
 - A focus on `"$X"` reports the whole literal; Semgrep reports its content.
