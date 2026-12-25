@@ -343,7 +343,7 @@ patterns:
 package m
 
 func f() {
-	load(1) //~ report, gap #41
+	load(1) //~ report
 }
 
 func safe() {

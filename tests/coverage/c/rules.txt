@@ -299,7 +299,7 @@ patterns:
       }
 --- a.c
 void f(char *b) {
-    gets(b); //~ report, gap #41
+    gets(b); //~ report
     if (b) {
         gets(b);
     }
@@ -550,4 +550,27 @@ void f(int *a, int *b) {
     int x = read();
     run(a[x]); //~ report, gap #27
     run(b[1]);
+}
+
+=== rule-not-inside-through-a-function-pointer
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: getenv(...)
+pattern-sinks:
+  - patterns:
+      - pattern: system(...)
+      - pattern-not-inside: |
+          void safe(...) { ... }
+--- a.c
+void f(void) {
+    int (*run)(const char *) = system;
+    run(getenv("A")); //~ report, gap no-issue: a sink with `pattern-not-inside`, called through a pointer
+}
+void safe(void) {
+    int (*run)(const char *) = system;
+    run(getenv("A"));
+}
+void g(void) {
+    system(getenv("A")); //~ report
 }
