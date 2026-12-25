@@ -824,6 +824,47 @@ func use() {
 }
 
 #[test]
+fn each_channel_operation_of_a_go_select_is_reported_once() {
+    let code = "\
+package m
+
+func f(c, e chan string) {
+	select {
+	case v := <-c:
+		use(v)
+	case e <- \"a\":
+		<-e
+	case <-get(c):
+	default:
+	}
+	select {}
+}
+";
+    let rules = taint_rule("go", &["src()"], &[], false);
+    let files = [("a.go", code)];
+    let out = scan(&rules, &files, &[]);
+    assert_eq!(
+        out.gaps(&files),
+        gap_sites("a.go", &["<-c", "e <- \"a\"", "<-e", "<-get(c)"])
+    );
+    assert_eq!(out.gap_count("UNSUPPORTED_LANGUAGE_CONSTRUCT"), 4);
+}
+
+#[test]
+fn a_go_select_that_does_not_parse_may_run_no_case() {
+    let rules = taint_rule("go", &["src()"], &[], false);
+    for cases in [")", "case <-c\n\tcase <-c:\n\t\td = \"ok\""] {
+        let code = format!(
+            "package m\n\nfunc f() {{\n\td := src()\n\tselect {{\n\t{cases}\n\t}}\n\tsink(d)\n}}\n"
+        );
+        let sink = code.lines().position(|line| line == "\tsink(d)").unwrap() as u64 + 1;
+        let out = scan(&rules, &[("a.go", &code)], &[]);
+        assert_eq!(out.findings(), lines("a.go", &[sink]), "{code}");
+        assert_eq!(out.gap_count("SYNTAX_PARSE_ERROR"), 1, "{code}");
+    }
+}
+
+#[test]
 fn c_global_written_in_one_function_is_reported() {
     assert_lost_flow(
         "c",
@@ -3450,6 +3491,53 @@ fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
         scan(&rules, &files, &[REPORT]).gaps(&files),
         BTreeSet::new()
     );
+}
+
+/// `T a(b);` in a function declares an object unless `b` can only be a type. It is a guess, and
+/// reported, if nothing is known about `b`. So is an argument that is only read in part.
+#[test]
+fn an_object_with_an_unknown_argument_is_reported() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let cases = [
+        ("a(LIMIT)", true, true),
+        ("a(LIMIT, n)", true, false),
+        ("a(n)", true, false),
+        ("a(Row)", false, false),
+        ("a(g((n)))", true, true),
+        ("a(LIMIT[0])", true, true),
+        ("a(n * g(n))", true, true),
+        ("a(n, new int(n))", true, true),
+        ("a(void)", false, false),
+        ("a(size_t)", false, false),
+        ("a(Row (*)(int))", false, false),
+        ("a(Row(Row *p), int)", false, false),
+        ("a(Other &b)", false, false),
+    ];
+    for (declared, is_object, is_guess) in cases {
+        let code = format!(
+            "struct Row {{}};\nvoid f(int n) {{\n    Text {declared};\n    a = src();\n    sink(a);\n}}\n"
+        );
+        let files = [("a.cpp", code.as_str())];
+        let scan = scan(&rules, &files, &[]);
+        let found = lines("a.cpp", if is_object { &[5] } else { &[] });
+        let guessed: &[&str] = if is_guess { &[declared] } else { &[] };
+        assert_eq!(scan.findings(), found, "{declared}");
+        assert_eq!(scan.gaps(&files), gap_sites("a.cpp", guessed), "{declared}");
+    }
+}
+
+/// A macro among the parameters of a template reads as a call, which must not hide what the grammar
+/// cannot read in it.
+#[test]
+fn a_syntax_error_in_a_parameter_is_reported() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let code = "template <class T, class U, ENABLE_IF(sizeof(T) > sizeof(U))>\nvoid f(T t);\n";
+    let report = scan(&rules, &[("a.cpp", code)], &[]).report;
+    let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d["code"] == "SYNTAX_PARSE_ERROR");
+    assert_eq!(errors.count(), 2);
 }
 
 /// A call that needs a conversion or a default argument is followed, and only reported if several

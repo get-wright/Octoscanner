@@ -2253,6 +2253,69 @@ fn go_statement_forms_match_as_semgrep_does() {
     );
 }
 
+/// OpenGrep reports the same, and `case v = <-b` for `:=` as well. Semgrep also reports a `switch`
+/// for a `select`.
+#[test]
+fn go_select_and_channel_patterns_match() {
+    let code = "\
+package m
+
+func f() {
+	select {
+	case <-a:
+		g()
+	}
+	select {
+	case v := <-b:
+		g(v)
+	case <-a:
+		g()
+		h()
+	case c <- 1:
+	default:
+	}
+	select {
+	case v, ok := <-a:
+	case v = <-b:
+	}
+	switch {
+	case a:
+	default:
+	}
+	v = <-a
+	c <- 2
+	select {}
+}
+";
+    assert_each(
+        LanguageId::Go,
+        code,
+        &[
+            ("select {\ncase <-a:\n  ...\n}", &[4, 8]),
+            ("select {\ncase <-$C:\n  g()\n}", &[4]),
+            (
+                "select {\ncase <-a:\n  ...\ncase $V := <-b:\n  ...\n}",
+                &[8],
+            ),
+            ("select {\ncase $V := <-$C:\n  ...\n}", &[8]),
+            ("select {\ncase $V, $OK := <-$C:\n  ...\n}", &[17]),
+            ("select {\ncase c <- $X:\n  ...\n}", &[8]),
+            ("select {\ncase $X:\n  ...\n}", &[4, 8, 17]),
+            ("select {\ndefault:\n  ...\n}", &[8]),
+            ("switch {\ncase $X:\n  ...\n}", &[21]),
+            ("switch {\ndefault:\n  ...\n}", &[21]),
+            ("$X <- $Y", &[14, 26]),
+            ("<-$X", &[5, 9, 11, 18, 19, 25]),
+            ("$V, $OK = <-$C", &[18]),
+        ],
+    );
+    assert_each(
+        LanguageId::Go,
+        "package m\n\nfunc f() {\n\tselect {\n\tcase <-a:\n\t\tg()\n\t}\n\tselect {\n\tcase <-a:\n\t\tg()\n\tcase <-b:\n\t\th()\n\t}\n}\n",
+        &[("select {\ncase <-$C:\n  g()\n}", &[4, 8])],
+    );
+}
+
 #[test]
 fn c_and_cpp_statement_forms_match_as_semgrep_does() {
     assert_each(
@@ -2832,6 +2895,49 @@ fn a_c_expression_that_reads_as_a_declaration_is_an_expression_without_a_semicol
 }
 
 #[test]
+fn a_cpp_argument_that_reads_as_a_parameter_is_an_expression() {
+    assert_each(
+        LanguageId::Cpp,
+        "void f() {\n  T x(g(a * b));\n  T y(g(a &&b), c[0]);\n  T z(int);\n  \
+         T w(g(/* c */ a), g(a * /* c */ b));\n}\n",
+        &[
+            ("$A * $B", &[2, 5]),
+            ("$A && $B", &[3]),
+            ("$A & $B", &[]),
+            ("g(...)", &[2, 3, 5]),
+            ("g(a)", &[5]),
+        ],
+    );
+}
+
+/// `x[2]` and `x(y)` may be a type or a value. The tree is the same in every place.
+#[test]
+fn an_unnamed_cpp_parameter_matches_in_every_place() {
+    for param in [
+        "Row[2]",
+        "Row[N]",
+        "Row(Arg)",
+        "Row(Arg *p)",
+        "Row()",
+        "Row *p",
+    ] {
+        let declared = format!("Result parse({param}, int);");
+        let code = format!(
+            "extern {declared}\n{declared}\nvoid f() {{\n  extern {declared}\n  {declared}\n}}\n"
+        );
+        let patterns = [
+            (declared.clone(), &[1, 2, 4, 5][..]),
+            (format!("$T parse({param}, int);"), &[1, 2, 4, 5]),
+            (format!("extern {declared}"), &[1, 4]),
+        ];
+        let patterns = patterns
+            .each_ref()
+            .map(|(pattern, lines)| (pattern.as_str(), *lines));
+        assert_each(LanguageId::Cpp, &code, &patterns);
+    }
+}
+
+#[test]
 fn ellipses_stand_for_a_callee_or_receiver() {
     assert_each(
         LanguageId::Python,
@@ -2946,6 +3052,17 @@ fn known_differences_from_semgrep() {
     // Semgrep reports nothing: the code has no `const` and no written type.
     let typed = [("const $X = 1", &[4][..]), ("var $X int = 1", &[4])];
     assert_each(LanguageId::Go, go, &typed);
+    // Semgrep reports nothing.
+    let types = "package m\nfunc f() {\n\tswitch x.(type) {\n\tcase *T:\n\t}\n\tswitch x.(type) {\n\tcase T:\n\t}\n}\n";
+    let pointers = [
+        ("switch $X.(type) {\ncase *T:\n  ...\n}", &[3][..]),
+        ("switch $X.(type) {\ncase *$T:\n  ...\n}", &[3]),
+    ];
+    assert_each(LanguageId::Go, types, &pointers);
+    // Semgrep reports line 5 only for `=`.
+    let received = "package m\nfunc f() {\n\tv := <-c\n\tselect {\n\tcase v := <-c:\n\t}\n}\n";
+    let assigned = [("$V := <-$C", &[3, 5][..]), ("$V = <-$C", &[3, 5])];
+    assert_each(LanguageId::Go, received, &assigned);
     // Semgrep reports nothing for a cast to a primitive type or a reference to a pointer. It
     // does report a template call such as `foo<int>($X)`.
     assert_each(
@@ -3035,12 +3152,6 @@ fn known_limits_of_the_supported_forms() {
     let go = "package m\n\nfunc f() {\n\tvar v struct {\n\t\ta int\n\t}\n}\n";
     // [4].
     assert_each(LanguageId::Go, go, &[("var $V struct { ... }", &[])]);
-    // [4, 8].
-    assert_each(
-        LanguageId::Go,
-        "package m\n\nfunc f() {\n\tselect {\n\tcase <-a:\n\t\tg()\n\t}\n\tselect {\n\tcase <-a:\n\t\tg()\n\tcase <-b:\n\t\th()\n\t}\n}\n",
-        &[("select {\ncase <-$C:\n  g()\n}", &[4])],
-    );
     // [1, 2]: a parameter with a default.
     assert_each(
         LanguageId::Cpp,

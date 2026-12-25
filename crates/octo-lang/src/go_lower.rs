@@ -400,8 +400,11 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             return;
         }
 
-        // Expression statements: unwrap assigns, aug-assigns, and statement/expression ellipses.
-        if kind_str == "expression_statement" {
+        // Expression statements, and `<-ch` as a case of a `select`: unwrap assigns, aug-assigns, and
+        // statement/expression ellipses.
+        if kind_str == "expression_statement"
+            || (kind_str == "receive_statement" && node.child_by_field_name("left").is_none())
+        {
             let mut inner = Vec::new();
             self.lower_children(cursor, parent, depth + 1, &mut inner);
             if inner.is_empty() {
@@ -651,6 +654,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 | "assignment_statement"
                 | "inc_statement"
                 | "dec_statement"
+                | "receive_statement"
         ) {
             self.lower_op_node(cursor, kind_str, parent, depth, span, out);
             return;
@@ -658,14 +662,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
 
         // Go concurrency / unmodeled constructs: emit `Opaque` + `PrecisionTierGap` while
         // preserving children so nested sinks/sources remain visible (ADR 0002).
-        if matches!(
-            kind_str,
-            "go_statement"
-                | "send_statement"
-                | "select_statement"
-                | "communication_case"
-                | "receive_statement"
-        ) {
+        if matches!(kind_str, "go_statement" | "send_statement") {
             if !self.has_node_budget(span) {
                 return;
             }
@@ -673,7 +670,7 @@ impl<'h, 'l> Lowerer<'h, 'l> {
             let detail = if kind_str == "go_statement" {
                 AstNodeDetail::Spawn
             } else {
-                AstNodeDetail::None
+                AstNodeDetail::Send
             };
             let id = self.push_node(
                 AstNodeKind::Opaque(IncompleteCode::UnsupportedLanguageConstruct),
@@ -681,12 +678,6 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 Some(parent),
                 detail,
             );
-            if kind_str == "receive_statement" {
-                let mut tokens = (0..node.child_count()).filter_map(|idx| node.child(idx));
-                if let Some(op) = tokens.find(|token| matches!(token.kind(), ":=" | "=")) {
-                    self.nodes[id.0 as usize].op_span = node_span(op);
-                }
-            }
             let mut kids = Vec::new();
             self.lower_children(cursor, id, depth + 1, &mut kids);
             self.set_children(id, &kids);
@@ -792,7 +783,8 @@ impl<'h, 'l> Lowerer<'h, 'l> {
                 }
             }
             "unary_expression" => AstNodeKind::UnaryOp,
-            "short_var_declaration" => AstNodeKind::Assign,
+            // `case v := <-ch`
+            "short_var_declaration" | "receive_statement" => AstNodeKind::Assign,
             "assignment_statement" => {
                 if op_text == "=" {
                     AstNodeKind::Assign
@@ -808,8 +800,33 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         self.nodes[id.0 as usize].op_span = op_span;
         let mut kids = Vec::new();
         self.lower_children(cursor, id, depth + 1, &mut kids);
+        // The same shape as `v := <-ch` outside a `select`, for the same patterns to match.
+        if kind_str == "receive_statement"
+            && let Some(value) = kids.pop()
+        {
+            kids.push(self.wrap_in_list(id, &[value]).unwrap_or(value));
+        }
         self.set_children(id, &kids);
         out.push(id);
+    }
+
+    /// Puts `items` into a list below `parent`.
+    fn wrap_in_list(&mut self, parent: AstNodeId, items: &[AstNodeId]) -> Option<AstNodeId> {
+        let (first, last) = (items.first()?, items.last()?);
+        let span = ByteSpan::new(
+            self.nodes[first.0 as usize].span.start,
+            self.nodes[last.0 as usize].span.end,
+        );
+        if !self.has_node_budget(span) {
+            return None;
+        }
+        let detail = AstNodeDetail::Container(ContainerKind::Tuple);
+        let list = self.push_node(AstNodeKind::Container, span, Some(parent), detail);
+        for item in items {
+            self.nodes[item.0 as usize].parent = Some(list);
+        }
+        self.set_children(list, items);
+        Some(list)
     }
 
     fn lower_var_or_const_spec(
@@ -876,24 +893,9 @@ impl<'h, 'l> Lowerer<'h, 'l> {
         if name_ids.len() == 1 {
             kids.push(name_ids[0]);
         } else if name_ids.len() > 1 {
-            let lhs_span = ByteSpan::new(
-                self.nodes[name_ids[0].0 as usize].span.start,
-                self.nodes[name_ids.last().unwrap().0 as usize].span.end,
-            );
-            if self.has_node_budget(lhs_span) {
-                let tuple_id = self.push_node(
-                    AstNodeKind::Container,
-                    lhs_span,
-                    Some(assign_id),
-                    AstNodeDetail::Container(ContainerKind::Tuple),
-                );
-                for &nid in &name_ids {
-                    self.nodes[nid.0 as usize].parent = Some(tuple_id);
-                }
-                self.set_children(tuple_id, &name_ids);
-                kids.push(tuple_id);
-            } else {
-                kids.extend(name_ids);
+            match self.wrap_in_list(assign_id, &name_ids) {
+                Some(list) => kids.push(list),
+                None => kids.extend(name_ids),
             }
         }
         kids.extend(value_ids);
@@ -1155,7 +1157,8 @@ fn classify_go_kind(kind: &str) -> Option<(AstNodeKind, AstNodeDetail)> {
         "expression_switch_statement" | "type_switch_statement" => {
             (AstNodeKind::Switch, AstNodeDetail::None)
         }
-        "expression_case" | "type_case" => {
+        "select_statement" => (AstNodeKind::Switch, AstNodeDetail::Select),
+        "expression_case" | "type_case" | "communication_case" => {
             (AstNodeKind::Case, AstNodeDetail::Clause(ClauseKind::Case))
         }
         "default_case" => (
