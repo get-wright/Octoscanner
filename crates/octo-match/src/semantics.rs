@@ -8,9 +8,7 @@ use octo_core::{
     LanguageId, LiteralKind, NormalizedAst, ParsedPattern, PatternHole, PatternHoleKind,
     literal_matches, string_literal_parts,
 };
-use rustc_hash::FxHashSet;
 use std::borrow::Cow;
-use std::cell::OnceCell;
 
 /// Whether the literal at `pat_id` matches the literal at `src_id`.
 pub(crate) fn literal_nodes_match(
@@ -660,66 +658,6 @@ fn align_class<'a>(
         },
         Step::Node(*body, *src_body),
     ])
-}
-
-/// The names of the classes of a file, collected when first asked for.
-pub(crate) type ClassNames<'a> = OnceCell<FxHashSet<&'a str>>;
-
-/// Whether `src_id` is no call that a pattern for a call could find. A C++ parameter such as
-/// `Row(Arg)` is read as a call, so that a pattern for a prototype finds it. If its arguments are
-/// classes it can only declare a function type, as the name of a class is never a value.
-pub(crate) fn declares_function_type<'a>(
-    pattern: &NormalizedAst,
-    pat_id: AstNodeId,
-    source: &'a NormalizedAst,
-    src_id: AstNodeId,
-    classes: &ClassNames<'a>,
-) -> bool {
-    if pattern.node(pat_id).kind != AstNodeKind::Call
-        || source.node(src_id).kind != AstNodeKind::Call
-    {
-        return false;
-    }
-    // `Row(Row(Arg))` is one parameter.
-    let mut outer = source.node(src_id);
-    while let Some(parent) = outer.parent.map(|id| source.node(id)) {
-        if parent.kind != AstNodeKind::Call {
-            return parent.kind == AstNodeKind::Parameter
-                && parent.span == outer.span
-                && takes_only_classes(source, src_id, classes);
-        }
-        outer = parent;
-    }
-    false
-}
-
-fn takes_only_classes<'a>(
-    ast: &'a NormalizedAst,
-    call: AstNodeId,
-    classes: &ClassNames<'a>,
-) -> bool {
-    let [_, args @ ..] = ast.child_ids(call) else {
-        return false;
-    };
-    !args.is_empty()
-        && args.iter().all(|&arg| match ast.node(arg).kind {
-            AstNodeKind::Identifier => classes
-                .get_or_init(|| class_names(ast))
-                .contains(ast.node_text(arg)),
-            AstNodeKind::Call => takes_only_classes(ast, arg, classes),
-            _ => false,
-        })
-}
-
-fn class_names(ast: &NormalizedAst) -> FxHashSet<&str> {
-    let ids = (0..ast.nodes.len() as u32).map(AstNodeId);
-    ids.filter(|&id| ast.node(id).kind == AstNodeKind::ClassDef)
-        .filter_map(|id| {
-            let mut kids = ast.child_ids(id).iter();
-            let name = kids.find(|&&kid| ast.node(kid).kind == AstNodeKind::Identifier)?;
-            Some(ast.node_text(*name))
-        })
-        .collect()
 }
 
 /// The node a plain `$X` binds when matched against `src_id`, or `None` where it binds nothing.

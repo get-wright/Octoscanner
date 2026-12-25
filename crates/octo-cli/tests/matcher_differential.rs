@@ -490,14 +490,6 @@ fn go_and_c_string_literals() {
 }
 
 #[test]
-fn a_call_pattern_passes_over_a_parameter_of_a_function_type() {
-    let source = "struct Arg { };\nint f(Row(Arg));\nvoid m() { T a(get(n)); }\n";
-    assert_lines(LanguageId::Cpp, "pattern: Row(...)", source, &[]);
-    assert_lines(LanguageId::Cpp, "pattern: int f(Row(Arg));", source, &[2]);
-    assert_lines(LanguageId::Cpp, "pattern: get(...)", source, &[3]);
-}
-
-#[test]
 fn metavariable_inside_a_string_binds_its_content() {
     let py = LanguageId::Python;
     let src = r#"f("a")

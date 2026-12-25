@@ -5,11 +5,11 @@ use crate::names::{
     Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
 };
 use crate::semantics::{
-    ClassNames, Gap, Shape, Step, align, align_loose, declares_function_type, has_statement_gap,
-    hole_names, identifiers_match, is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else,
-    is_placeholder, keywords_allow, literal_nodes_match, match_span, matched_declarator,
-    metavariable_target, statement_alternatives, string_content_matches,
-    wildcard_container_matches, written_around_children,
+    Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
+    literal_nodes_match, match_span, matched_declarator, metavariable_target,
+    statement_alternatives, string_content_matches, wildcard_container_matches,
+    written_around_children,
 };
 use octo_core::{
     AstNodeId, AstNodeKind, ByteSpan, FileId, FocusTarget, HoleKind, IncompleteCode,
@@ -68,7 +68,6 @@ type MatchHit = crate::matcher::MatchHit<BindingEnv>;
 
 struct RuleMatcher<'a> {
     ast: &'a NormalizedAst,
-    classes: ClassNames<'a>,
     max_states: u64,
     states_used: u64,
     budget_exceeded: bool,
@@ -87,7 +86,6 @@ impl<'a> RuleMatcher<'a> {
     ) -> Self {
         Self {
             ast,
-            classes: ClassNames::new(),
             max_states,
             states_used: 0,
             budget_exceeded: false,
@@ -331,12 +329,6 @@ impl<'a> RuleMatcher<'a> {
                 if matches!(
                     src_kind,
                     AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator
-                ) || declares_function_type(
-                    &pat.ast,
-                    pat_target,
-                    self.ast,
-                    src_id,
-                    &self.classes,
                 ) {
                     continue;
                 }
