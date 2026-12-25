@@ -13,7 +13,7 @@ use crate::scan::{
     resolve_explicit_python_roots, validate_scan_config, warn_of_unused_ignore_files,
     write_output_atomic,
 };
-use crate::watcher::{OsWatchAdapter, RawWatchEvent, is_missing, open_os_watcher};
+use crate::watcher::{OsWatchAdapter, RawWatchEvent, open_os_watcher, path_is_missing};
 use globset::GlobSet;
 use ignore::WalkBuilder;
 use octo_core::{
@@ -200,6 +200,8 @@ struct FsWorkspaceSource {
     single_file_roots: BTreeSet<PathBuf>,
     /// Default exclusions found by the last successful discovery.
     skipped: Mutex<Vec<String>>,
+    /// The missing `roots` that the user was last told about.
+    told_missing: Mutex<Vec<PathBuf>>,
     /// The ignore files that the user was last told about.
     unused_ignore_files: Mutex<BTreeSet<String>>,
     cancel: Arc<AtomicBool>,
@@ -236,12 +238,27 @@ impl FsWorkspaceSource {
             ignore_matcher: Mutex::new(None),
             single_file_roots,
             skipped: Mutex::new(Vec::new()),
+            told_missing: Mutex::new(Vec::new()),
             unused_ignore_files: Mutex::new(BTreeSet::new()),
             cancel,
         }
     }
 
+    /// Whether a root is missing, or was at the last discovery. No event may say that it is back.
+    fn has_missing_roots(&self) -> bool {
+        self.roots.iter().any(|root| path_is_missing(root))
+            || self.told_missing.lock().is_ok_and(|told| !told.is_empty())
+    }
+
+    /// Lists all files. A root that is missing by now has none, and the user is told.
     fn discover_all(&self) -> Result<Vec<String>, String> {
+        let (missing, present): (Vec<PathBuf>, Vec<PathBuf>) = self
+            .roots
+            .iter()
+            .cloned()
+            .partition(|root| path_is_missing(root));
+        // The relative paths stay the same without the missing roots.
+        let common_root = (self.roots.len() > 1).then(|| self.probe_root.clone());
         let opts = DiscoveryOptions {
             include_set: self.include_set.as_ref(),
             exclude_set: self.exclude_set.as_ref(),
@@ -250,12 +267,13 @@ impl FsWorkspaceSource {
             scan_deadline: None,
             cancel: self.cancel.as_ref(),
         };
-        let discovery =
-            discover_targets(&self.roots, &ALL_LANGUAGES, &opts).map_err(|err| match err {
+        let discovery = discover_targets(&present, common_root, &ALL_LANGUAGES, &opts).map_err(
+            |err| match err {
                 DiscoveryError::Cancelled => "cancelled".to_string(),
                 DiscoveryError::ScanTimedOut => "timed out".to_string(),
                 DiscoveryError::Fatal(msg) => msg,
-            })?;
+            },
+        )?;
 
         let mut new_r2a = FxHashMap::default();
         let mut new_a2r = FxHashMap::default();
@@ -271,6 +289,14 @@ impl FsWorkspaceSource {
         }
         if let Ok(mut guard) = self.abs_to_rel.lock() {
             *guard = new_a2r;
+        }
+        if let Ok(mut told) = self.told_missing.lock()
+            && *told != missing
+        {
+            for root in &missing {
+                eprintln!("warning: target path `{}` is missing", root.display());
+            }
+            *told = missing;
         }
         if let Ok(mut guard) = self.skipped.lock() {
             *guard = discovery.skipped_paths;
@@ -598,7 +624,7 @@ fn validate_metadata_files(
                 affected_langs.insert(LanguageId::Cpp);
             }
         }
-        if fs::metadata(path).is_err_and(|err| is_missing(&err)) {
+        if path_is_missing(path) {
             continue;
         }
         match name {
@@ -1203,7 +1229,11 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             fs_source.invalidate_ignore_cache();
         }
         let mut events_to_apply = batch.source_events;
-        if batch.overflow || batch.ignore_dirty || engine.reconcile_pending() {
+        if batch.overflow
+            || batch.ignore_dirty
+            || engine.reconcile_pending()
+            || fs_source.has_missing_roots()
+        {
             events_to_apply.push(WatchEvent::Overflow);
         }
         // An abandoned reconciliation leaves the report stale: keep applying rule and

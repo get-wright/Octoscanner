@@ -1096,6 +1096,96 @@ fn polling_watch_keeps_the_findings_of_a_project_in_an_unreadable_folder() {
     });
 }
 
+/// Watches `one/a.py` and `two/b.py`, and removes `one` in the way that `remove` does. Its finding
+/// must go, edits in `two` must still count, and the finding must be back when `one` is.
+fn assert_a_missing_path_does_not_stop_the_others(
+    envs: &[(&str, &str)],
+    remove: impl FnOnce(&Path, &Watch) -> bool,
+) {
+    let dir = TempDir::new("missing_path");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write("parent/one/a.py", "eval(x)\n");
+    dir.write("two/b.py", "eval(x)\n");
+    let one = dir.path().join("parent/one");
+    let two = dir.path().join("two");
+    let extra = [one.to_str().unwrap()];
+    let (watch, initial) = Watch::spawn(rules.parent().unwrap(), &two, &extra, envs);
+    assert_eq!(finding_count(&initial), 2);
+
+    if !remove(dir.path(), &watch) {
+        return;
+    }
+    dir.write("two/b.py", "eval(x)\neval(y)\n");
+    recv_json_matching(&watch.stdout, Duration::from_secs(8), "edit", |v| {
+        let findings = v["findings"].as_array().unwrap();
+        findings.len() == 2 && findings.iter().all(|f| f["file"] == "two/b.py")
+    });
+
+    dir.write("parent/one/a.py", "eval(x)\n");
+    dir.write("two/b.py", "eval(x)\neval(y)\neval(z)\n");
+    let (_, cold) = cold_scan_json(rules.parent().unwrap(), &two, &extra);
+    assert_eq!(finding_count(&cold), 4);
+    watch.expect("path is back", &cold);
+}
+
+fn remove_first_path(dir: &Path, watch: &Watch) -> bool {
+    fs::rename(dir.join("parent/one"), dir.join("elsewhere")).unwrap();
+    wait_for_stderr_contains(
+        &watch.stderr,
+        "parent/one` is missing",
+        Duration::from_secs(8),
+    );
+    true
+}
+
+#[test]
+fn watch_goes_on_without_a_path_that_is_missing() {
+    assert_a_missing_path_does_not_stop_the_others(&[], remove_first_path);
+}
+
+#[test]
+fn polling_watch_goes_on_without_a_path_that_is_missing() {
+    let envs = [("OCTOSCANNER_WATCH_POLL", "1")];
+    assert_a_missing_path_does_not_stop_the_others(&envs, remove_first_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_goes_on_without_a_path_that_was_unreadable_before() {
+    let envs = [("OCTOSCANNER_WATCH_POLL", "1")];
+    assert_a_missing_path_does_not_stop_the_others(&envs, |dir, watch| {
+        let Some(mut guard) = Unreadable::new(dir.join("parent")) else {
+            return false;
+        };
+        wait_for_stderr_contains(&watch.stderr, "Permission denied", Duration::from_secs(8));
+        fs::rename(dir.join("parent"), dir.join("elsewhere")).unwrap();
+        guard.0 = dir.join("elsewhere");
+        wait_for_stderr_contains(
+            &watch.stderr,
+            "parent/one` is missing",
+            Duration::from_secs(8),
+        );
+        true
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_watch_goes_on_without_a_missing_path_after_the_rules_were_unreadable() {
+    let envs = [("OCTOSCANNER_WATCH_POLL", "1")];
+    assert_a_missing_path_does_not_stop_the_others(&envs, |dir, watch| {
+        remove_first_path(dir, watch);
+        recv_json_matching(&watch.stdout, Duration::from_secs(8), "removed", |v| {
+            finding_count(v) == 1
+        });
+        let Some(_guard) = Unreadable::new(dir.join("rules")) else {
+            return false;
+        };
+        wait_for_stderr_contains(&watch.stderr, "Permission denied", Duration::from_secs(8));
+        true
+    });
+}
+
 #[test]
 fn polling_watcher_reports_a_root_below_a_file_as_deleted() {
     let dir = TempDir::new("root_below_file");
