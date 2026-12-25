@@ -375,7 +375,7 @@ patterns:
 package m
 
 func f() int {
-	return load(1) //~ report, gap #39
+	return load(1) //~ report
 }
 
 === rule-with-fix
@@ -643,4 +643,186 @@ func f(a map[string]string, b []string) {
 	x := read()
 	db.Run(a[x]) //~ report, gap #27
 	db.Run(b[1])
+}
+
+=== rule-focus-in-a-closure
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: "run(func() { sink($X) })"
+      - focus-metavariable: $X
+--- a.go
+package a
+func f(a int) {
+	run(func() { sink(src()) }) //~ report
+	run(func() { sink(a) })
+	walk(func() { sink(src()) })
+}
+
+=== rule-source-focus-in-a-closure
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: "run(func() { sink($X) })"
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package a
+func f(a int) {
+	run(func() { sink(b()) }) //~ report
+	walk(func() { sink(b()) })
+}
+
+=== rule-closure-as-sink-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sinks:
+  - patterns:
+      - pattern: "run($X)"
+      - focus-metavariable: $X
+--- a.go
+package a
+func f(a int, c chan int) {
+	run(func() int { return src() })
+	run(func() { if src() == 1 { log(1) } })
+	run(src()) //~ report
+}
+
+=== rule-exact-sanitizer-on-closure
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sanitizers:
+  - exact: true
+    patterns:
+      - pattern: "clean($X)"
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: "sink(...)"
+--- a.go
+package a
+func f(a int, c chan int) {
+	clean(func() {
+		x := src()
+		sink(x) //~ report
+	})
+}
+
+=== rule-exact-source-on-closure
+--- rule
+mode: taint
+pattern-sources:
+  - exact: true
+    patterns:
+      - pattern: "run($X)"
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: "sink(...)"
+--- a.go
+package a
+func f(a int, c chan int) {
+	run(func() {
+		x := other(a)
+		sink(x)
+	})
+}
+
+=== rule-source-on-closure
+--- rule
+mode: taint
+pattern-sources:
+  - patterns:
+      - pattern: "run($X)"
+      - focus-metavariable: $X
+pattern-sinks:
+  - pattern: "sink(...)"
+--- a.go
+package a
+func f(a int, c chan int) {
+	run(func() {
+		x := other(a)
+		sink(x) //~ report
+	})
+}
+
+=== rule-focus-on-target-in-closure
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sinks:
+  - patterns:
+      - pattern: |
+          run(func() {
+              ...
+              $V := open()
+              ...
+          })
+      - focus-metavariable: $V
+--- a.go
+package a
+func f(a int, c chan int) {
+	run(func() {
+		x := src()
+		c <- x + 100000000000000000
+		y := open()
+		use(y)
+	})
+}
+
+=== rule-focus-on-value-in-closure
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sinks:
+  - patterns:
+      - pattern: |
+          run(func() {
+              ...
+              open($V)
+              ...
+          })
+      - focus-metavariable: $V
+--- a.go
+package a
+func f(a int, c chan int) {
+	run(func() {
+		x := src()
+		c <- x + 100000000000000000
+		open(x) //~ report
+		open(1)
+	})
+}
+
+=== rule-focus-on-method-in-closure
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: "src()"
+pattern-sinks:
+  - patterns:
+      - pattern: |
+          run(func() {
+              ...
+              c.$M(1)
+              ...
+          })
+      - focus-metavariable: $M
+--- a.go
+package a
+func f(a int, c chan int) {
+	run(func() {
+		x := src()
+		c <- x + 100000000000000000
+		c.put(1)
+	})
 }

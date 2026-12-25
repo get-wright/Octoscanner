@@ -3009,6 +3009,35 @@ fn edited_overloads_match_cold_scan() {
     }
 }
 
+/// Edits of a header that decide whether `Row a(b);` after its `#include` declares an object.
+#[test]
+fn an_edited_type_name_matches_cold_scan() {
+    let main = "#include \"own.h\"\nvoid f() {\n    Row a(Text);\n}\n";
+    let edits = [("", 1), ("struct Text {};\n", 0), ("", 1)];
+    let rules_yaml = SRC_SINK_RULES.replace("python", "cpp");
+    let mut adapter = InMemoryWatchAdapter::from_files([("own.h", ""), ("main.cpp", main)]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    for (own, guesses) in edits {
+        adapter.write("own.h", own);
+        let result = engine.poll_and_apply(&mut adapter);
+        let gaps = &report_to_json(&result.report)["completeness"]["summary"]["precision_gap"];
+        let guessed = gaps["UNSUPPORTED_LANGUAGE_CONSTRUCT"].as_u64();
+        assert_eq!(guessed.unwrap_or(0), guesses, "{own}");
+        assert_matches_cold(
+            own,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
 /// Edits of an `#ifdef` that decide whether the code after it can be reached.
 #[test]
 fn an_edited_ifdef_around_an_else_matches_cold_scan() {

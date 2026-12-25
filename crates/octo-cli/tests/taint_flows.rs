@@ -3452,6 +3452,53 @@ fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
     );
 }
 
+/// `T a(b);` in a function declares an object unless `b` can only be a type. It is a guess, and
+/// reported, if nothing is known about `b`. So is an argument that is only read in part.
+#[test]
+fn an_object_with_an_unknown_argument_is_reported() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let cases = [
+        ("a(LIMIT)", true, true),
+        ("a(LIMIT, n)", true, false),
+        ("a(n)", true, false),
+        ("a(Row)", false, false),
+        ("a(g((n)))", true, true),
+        ("a(LIMIT[0])", true, true),
+        ("a(n * g(n))", true, true),
+        ("a(n, new int(n))", true, true),
+        ("a(void)", false, false),
+        ("a(size_t)", false, false),
+        ("a(Row (*)(int))", false, false),
+        ("a(Row(Row *p), int)", false, false),
+        ("a(Other &b)", false, false),
+    ];
+    for (declared, is_object, is_guess) in cases {
+        let code = format!(
+            "struct Row {{}};\nvoid f(int n) {{\n    Text {declared};\n    a = src();\n    sink(a);\n}}\n"
+        );
+        let files = [("a.cpp", code.as_str())];
+        let scan = scan(&rules, &files, &[]);
+        let found = lines("a.cpp", if is_object { &[5] } else { &[] });
+        let guessed: &[&str] = if is_guess { &[declared] } else { &[] };
+        assert_eq!(scan.findings(), found, "{declared}");
+        assert_eq!(scan.gaps(&files), gap_sites("a.cpp", guessed), "{declared}");
+    }
+}
+
+/// A macro among the parameters of a template reads as a call, which must not hide what the grammar
+/// cannot read in it.
+#[test]
+fn a_syntax_error_in_a_parameter_is_reported() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let code = "template <class T, class U, ENABLE_IF(sizeof(T) > sizeof(U))>\nvoid f(T t);\n";
+    let report = scan(&rules, &[("a.cpp", code)], &[]).report;
+    let diagnostics = report["completeness"]["diagnostics"].as_array().unwrap();
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d["code"] == "SYNTAX_PARSE_ERROR");
+    assert_eq!(errors.count(), 2);
+}
+
 /// A call that needs a conversion or a default argument is followed, and only reported if several
 /// overloads remain. What lands in `...` is not followed.
 #[test]
@@ -4759,7 +4806,7 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
         ),
         (&LANGUAGES, "$X($Y)", "src().v(a)", true),
         (&LANGUAGES, "$X($Y)", "run(src())", false),
-        (&["python"], "run(lambda: $X)", "run(lambda: a)", true),
+        (&["python"], "run(lambda: $X)", "run(lambda: a)", false),
         // Nothing takes the value.
         (&["python"], "assert $X", "assert g(src(), a)", true),
         (&["python"], "assert $X", "assert a", true),
@@ -4785,6 +4832,33 @@ fn a_focus_on_something_that_is_not_analyzed_is_reported() {
             );
         }
     }
+}
+
+/// The sink is only what the focus names, not the rest of the function that the match reaches around.
+#[test]
+fn a_focus_in_an_inner_function_does_not_hide_what_is_lost_there() {
+    let go = "package m; func f(c chan int) {\nrun(func() {\nc <- 1000000000 + 1000000000\nsrc().v(1)\n})\n}\n";
+    let files = [("a.go", go)];
+    let out = scan(
+        &focused_rule("go", "run(func() { ...; $X(1) })"),
+        &files,
+        &[],
+    );
+    assert_eq!(out.findings(), lines("a.go", &[]));
+    assert_eq!(unanalyzed(&out, &files), lines("a.go", &[4]));
+
+    let python = "import other\nother.start(lambda: [other.unknown(src(), 100000), run(1)])\n";
+    let files = [("a.py", python)];
+    let rule = focused_rule("python", "other.start(lambda: [$F, run($X)])");
+    let out = scan(&rule, &files, &[REPORT]);
+    assert_eq!(out.findings(), lines("a.py", &[]));
+    let lost = gap_sites("a.py", &["other.unknown(src(), 100000)"]);
+    assert_eq!(out.gaps(&files), lost);
+    // Also where the lost call is what the sink checks.
+    let rule = focused_rule("python", "other.start(lambda: [$X, run(1)])");
+    let out = scan(&rule, &files, &[REPORT]);
+    assert_eq!(out.findings(), lines("a.py", &[2]));
+    assert_eq!(out.gaps(&files), lost);
 }
 
 /// The rule describes the call that the sink matches. The unknown calls inside are reported with
