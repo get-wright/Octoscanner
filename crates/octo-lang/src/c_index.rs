@@ -20,7 +20,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
-    OriginSpan, PathExistenceProbe, ProgramModel, without_std_prefix,
+    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
@@ -1402,7 +1402,7 @@ pub fn build_c_program_model_from_summaries(
                             CallSiteMeta {
                                 caller: caller_fid,
                                 resolution,
-                                receiver_binds_self: false,
+                                self_args: SelfArg::None.into(),
                             },
                         );
                     } else if !summary
@@ -1427,7 +1427,7 @@ pub fn build_c_program_model_from_summaries(
                                 resolution: CallResolution::Unresolved(
                                     IncompleteCode::DynamicDispatchOrReflection,
                                 ),
-                                receiver_binds_self: false,
+                                self_args: SelfArg::None.into(),
                             },
                         );
                     }
@@ -1449,7 +1449,7 @@ pub fn build_c_program_model_from_summaries(
                             resolution: CallResolution::Unresolved(
                                 IncompleteCode::DynamicDispatchOrReflection,
                             ),
-                            receiver_binds_self: false,
+                            self_args: SelfArg::None.into(),
                         },
                     );
                     continue;
@@ -1481,7 +1481,7 @@ pub fn build_c_program_model_from_summaries(
                         CallSiteMeta {
                             caller: caller_fid,
                             resolution,
-                            receiver_binds_self: false,
+                            self_args: SelfArg::None.into(),
                         },
                     );
                 }
@@ -1509,7 +1509,7 @@ pub fn build_c_program_model_from_summaries(
                     CallSiteMeta {
                         caller,
                         resolution: unknown_callee_resolution(is_stdlib),
-                        receiver_binds_self: false,
+                        self_args: SelfArg::None.into(),
                     },
                 );
             }

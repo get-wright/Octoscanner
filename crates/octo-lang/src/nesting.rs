@@ -8,8 +8,8 @@
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, CallInstr, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, CapturedVar, FileId, FileSymbols, FuncId, FunctionCfg, IlInstr,
-    IlInstrKind, IlNodeId, Lval, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, SymbolId,
-    Terminator, VarBase,
+    IlInstrKind, IlNodeId, Lval, NormalizedAst, OriginSpan, Rval, RvalKind, ScopeId, SelfArg,
+    SymbolId, Terminator, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -489,9 +489,7 @@ fn find_captures(
 }
 
 /// The functions around each function of the file.
-pub(crate) fn enclosing_functions(
-    symbols: &FileSymbols,
-) -> BTreeMap<CallableId, BTreeSet<CallableId>> {
+fn enclosing_functions(symbols: &FileSymbols) -> BTreeMap<CallableId, BTreeSet<CallableId>> {
     let mut around = BTreeMap::new();
     for scope in &symbols.scopes {
         let Some(callable) = scope.callable else {
@@ -622,7 +620,7 @@ pub(crate) fn inner_call_sites(
         let meta = CallSiteMeta {
             caller,
             resolution,
-            receiver_binds_self: false,
+            self_args: SelfArg::None.into(),
         };
         (CallSiteKey::new(file, callable, call.instr), meta)
     })

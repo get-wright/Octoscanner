@@ -5,21 +5,27 @@
 //! `from m import *` honoring static `__all__`, direct calls, and methods on locally known
 //! receiver classes via static C3 MRO — without ever invoking a Python interpreter.
 
-use crate::nesting::{InnerCall, enclosing_functions, inner_call_sites, inner_calls};
+use crate::LoweredFile;
+use crate::names::{ImportFacts, Meanings};
+use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use crate::python_cfg::{assignment_parts, function_params, is_annotation, param_defaults};
-use crate::python_modules::{PythonModule, PythonModules, PythonRoot, RootKind};
-use crate::python_names::string_list;
+use crate::python_modules::{PythonModules, PythonRoot, RootKind};
+use crate::python_names::{PythonExports, string_list};
+use crate::python_resolve::{
+    DottedName, Lead, ModuleNames, Origin, Other, PyResolver, ResolvedEntity,
+};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallInstr, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, FileCfgs, FileId, FileSymbols, FuncId, FuncMeta,
     FunctionCfg, IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, JumpKind, LanguageId,
-    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SymbolId,
-    VarBase,
+    NormalizedAst, OriginSpan, PathExistenceProbe, ProgramModel, Rval, RvalKind, ScopeId, SelfArg,
+    SelfArgs, SymbolId, VarBase,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Configuration options controlling Python module resolution and indexing bounds.
 #[derive(Clone, Debug)]
@@ -83,12 +89,6 @@ pub enum PyImport {
     },
 }
 
-impl PyImport {
-    fn is_star(&self) -> bool {
-        matches!(self, Self::From { name, .. } if name == "*")
-    }
-}
-
 /// Zero-offset semantic export summary for ADR 0005 Early Cutoff #1.
 ///
 /// In-body edits that do not alter imports, `__all__`, module aliases, class
@@ -98,13 +98,11 @@ impl PyImport {
 pub struct FileExportSummary {
     pub rel_path: String,
     pub language: LanguageId,
-    /// `(kind_tag, module_or_name, alias_or_empty, level)` — strictly zero byte offsets.
-    pub imports: Vec<(u8, String, String, usize)>,
-    pub all_exports: Option<Vec<String>>,
+    pub(crate) exports: Arc<PythonExports>,
     pub has_module_getattr: bool,
-    pub module_aliases: BTreeMap<String, String>,
+    pub module_aliases: BTreeMap<String, DottedName>,
     /// `(class_name, base_exprs, sorted_method_names, is_decorated)`
-    pub classes: Vec<(String, Vec<String>, Vec<String>, bool)>,
+    pub classes: Vec<(String, Vec<DottedName>, Vec<String>, bool)>,
     /// `top_func_name -> (param_names, is_decorated)`
     pub top_funcs: BTreeMap<String, (Vec<String>, bool)>,
 }
@@ -117,13 +115,11 @@ pub struct FileIndexSummary {
     pub file_id: FileId,
     pub rel_path: String,
     pub language: LanguageId,
-    pub imports: Vec<PyImport>,
-    /// Static `__all__ = [...]` / `(...)` list of exported symbol names when present.
-    pub all_exports: Option<Vec<String>>,
+    pub(crate) exports: Arc<PythonExports>,
     /// True when the module defines a top-level `def __getattr__(...)` (PEP 562).
     pub has_module_getattr: bool,
     /// Top-level `name = other` aliases (module scope simple identifier aliases).
-    pub module_aliases: BTreeMap<String, String>,
+    pub module_aliases: BTreeMap<String, DottedName>,
     /// Classes defined in this file (indexed by local class index).
     pub classes: Vec<PyClassSummary>,
     /// Top-level class name -> local class index.
@@ -142,27 +138,6 @@ pub struct FileIndexSummary {
 impl FileIndexSummary {
     /// Extracts the zero-offset [`FileExportSummary`] for ADR 0005 Early Cutoff #1.
     pub fn export_summary(&self) -> FileExportSummary {
-        let imports = self
-            .imports
-            .iter()
-            .map(|imp| match imp {
-                PyImport::Module { module, alias, .. } => {
-                    (0, module.clone(), alias.clone().unwrap_or_default(), 0)
-                }
-                PyImport::From {
-                    level,
-                    module,
-                    name,
-                    alias,
-                    ..
-                } => (
-                    1,
-                    format!("{}:{name}", module.as_deref().unwrap_or("")),
-                    alias.clone().unwrap_or_default(),
-                    *level,
-                ),
-            })
-            .collect();
         let classes = self
             .classes
             .iter()
@@ -188,8 +163,7 @@ impl FileIndexSummary {
         FileExportSummary {
             rel_path: self.rel_path.clone(),
             language: self.language,
-            imports,
-            all_exports: self.all_exports.clone(),
+            exports: Arc::clone(&self.exports),
             has_module_getattr: self.has_module_getattr,
             module_aliases: self.module_aliases.clone(),
             classes,
@@ -199,7 +173,7 @@ impl FileIndexSummary {
 
     /// Returns `true` when two summaries of the same file have identical exported interface
     /// and callable/class table structure ignoring source byte offsets, call-site `IlNodeId`s,
-    /// in-body calls, local bindings, local imports, and incomplete spans.
+    /// in-body calls, local bindings, and incomplete spans.
     ///
     /// When `true` on a modified file, other files' imports and call resolutions are unaffected
     /// (ADR 0005 Early Cutoff #1), so [`PythonIndexState::patch_file_in_model`] can patch only
@@ -245,7 +219,7 @@ impl FileIndexSummary {
 #[derive(Clone, Debug)]
 pub struct PyClassSummary {
     pub name: String,
-    pub bases: Vec<String>,
+    pub bases: Vec<DottedName>,
     pub methods: BTreeMap<String, CallableId>,
     pub origin: OriginSpan,
     pub is_decorated: bool,
@@ -263,10 +237,6 @@ pub struct PyFuncSummary {
     pub is_decorated: bool,
     pub is_module: bool,
     pub origin: OriginSpan,
-    /// The imports inside this function body.
-    pub local_imports: Vec<PyImport>,
-    /// What the functions around it import.
-    pub outer_imports: Vec<PyImport>,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
     pub nested_funcs: BTreeMap<String, CallableId>,
     /// Simple local class-constructor bindings and variable copies inside this CFG.
@@ -281,59 +251,10 @@ pub struct PyFuncSummary {
 /// The name a call goes by: `f`, `a.b.f`, or only `f` for `g().f`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CalleeName {
-    pub text: String,
-    pub start: NameStart,
+    pub name: DottedName,
     /// The same with the default value of the parameter that the name starts with, if the parameter
     /// may still have it. The caller may have passed another.
-    pub default: Option<String>,
-}
-
-impl CalleeName {
-    /// What may be called: what the name is bound to, and the default value.
-    fn meanings(&self) -> impl Iterator<Item = CalleeMeaning<'_>> {
-        let written = CalleeMeaning {
-            text: &self.text,
-            start: self.start,
-        };
-        let default = self.default.as_deref().map(|text| CalleeMeaning {
-            text,
-            start: NameStart::Default,
-        });
-        std::iter::once(written).chain(default)
-    }
-}
-
-/// One thing that a [`CalleeName`] may stand for.
-#[derive(Copy, Clone)]
-struct CalleeMeaning<'a> {
-    text: &'a str,
-    start: NameStart,
-}
-
-impl<'a> CalleeMeaning<'a> {
-    /// The object and the method of `a.b.method`.
-    fn method(self) -> Option<(Self, &'a str)> {
-        let (text, method) = self.text.rsplit_once('.')?;
-        Some((Self { text, ..self }, method))
-    }
-
-    /// The name, unless it means nothing outside the function.
-    fn outside(self) -> Option<&'a str> {
-        matches!(self.start, NameStart::Outer | NameStart::Default).then_some(self.text)
-    }
-}
-
-/// What the name of a callee starts with.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum NameStart {
-    /// A name of the module, or one that an import may have bound.
-    Outer,
-    /// A variable of a function, which hides a name of the module.
-    Local,
-    /// The default value of a parameter, which the name has instead.
-    Default,
-    /// A value without a name, whose method the module knows nothing about.
-    Value,
+    pub default: Option<Box<DottedName>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -351,7 +272,10 @@ pub enum LocalBindingFact {
     /// `var` is parameter `self` (param 0) of a method.
     IsSelf { var: SymbolId },
     /// `var` is parameter `param_idx` with a simple type annotation.
-    ParamHint { var: SymbolId, type_name: String },
+    ParamHint {
+        var: SymbolId,
+        type_name: DottedName,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -379,13 +303,19 @@ pub fn normalize_rel_path(path: &str) -> String {
     if s == "." { String::new() } else { s }
 }
 
-/// Extracts a lightweight [`FileIndexSummary`] from one parsed Python file and its lowered CFGs.
+/// Extracts a lightweight [`FileIndexSummary`] from one parsed Python file, read without
+/// the rest of its project, and its lowered CFGs.
 pub fn extract_file_index_summary(
     file_id: FileId,
     rel_path: &str,
-    ast: &NormalizedAst,
+    lowered: &LoweredFile,
     cfgs: &FileCfgs,
 ) -> FileIndexSummary {
+    let ast = &lowered.ast;
+    let exports = match &lowered.imports {
+        Some(ImportFacts::Python(imports)) => Arc::clone(&imports.exports),
+        _ => Arc::default(),
+    };
     let mut cfg_by_span: FxHashMap<ByteSpan, CallableId> = FxHashMap::default();
     let mut cfg_by_id: FxHashMap<CallableId, &FunctionCfg> = FxHashMap::default();
     for cfg in &cfgs.cfgs {
@@ -397,8 +327,7 @@ pub fn extract_file_index_summary(
         file_id,
         rel_path: normalize_rel_path(rel_path),
         language: ast.language,
-        imports: Vec::new(),
-        all_exports: None,
+        exports,
         has_module_getattr: false,
         module_aliases: BTreeMap::new(),
         classes: Vec::new(),
@@ -409,7 +338,7 @@ pub fn extract_file_index_summary(
         incomplete: cfgs.incomplete.clone(),
     };
 
-    let names = CalleeNames::new(ast, cfgs);
+    let names = CalleeNames::new(lowered, cfgs);
     let mut seen_funcs: FxHashSet<CallableId> = FxHashSet::default();
     let root_children = ast.child_ids(ast.root).to_vec();
 
@@ -428,8 +357,6 @@ pub fn extract_file_index_summary(
             is_decorated: false,
             is_module: true,
             origin: mod_cfg.origin,
-            local_imports: Vec::new(),
-            outer_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
@@ -471,8 +398,6 @@ pub fn extract_file_index_summary(
                 is_decorated: false,
                 is_module: false,
                 origin: cfg.origin,
-                local_imports: Vec::new(),
-                outer_imports: Vec::new(),
                 nested_funcs: BTreeMap::new(),
                 local_bindings,
                 calls,
@@ -483,25 +408,7 @@ pub fn extract_file_index_summary(
     }
 
     summary.funcs.sort_unstable_by_key(|f| f.callable);
-    link_local_imports(&mut summary.funcs, &cfgs.symbols);
     summary
-}
-
-/// Lets inner functions see what the functions around them import.
-fn link_local_imports(funcs: &mut [PyFuncSummary], symbols: &FileSymbols) {
-    let importing = (funcs.iter()).filter(|f| !f.is_module && !f.local_imports.is_empty());
-    let imports: BTreeMap<CallableId, Vec<PyImport>> = importing
-        .map(|f| (f.callable, f.local_imports.clone()))
-        .collect();
-    if imports.is_empty() {
-        return;
-    }
-    let around = enclosing_functions(symbols);
-    for func in funcs {
-        let around = around.get(&func.callable).into_iter().flatten();
-        let outer = around.filter_map(|outer| imports.get(outer)).flatten();
-        func.outer_imports = outer.cloned().collect();
-    }
 }
 
 fn captured_symbols(cfg: &FunctionCfg) -> Vec<SymbolId> {
@@ -533,19 +440,6 @@ impl<'a> SummaryExtractor<'a> {
         for &id in stmts {
             let node = self.ast.node(id);
             match node.kind {
-                AstNodeKind::Import => {
-                    let parsed = import_statement(self.ast, id);
-                    let is_star = parsed.iter().any(PyImport::is_star);
-                    let may_not_run = node.parent != Some(self.ast.root);
-                    if is_module_level && is_star && may_not_run {
-                        // The last `*` that surely runs counts, or else the first of the others.
-                        self.summary.imports.splice(..0, parsed);
-                    } else if is_module_level {
-                        self.summary.imports.extend(parsed);
-                    } else if let Some(fidx) = enclosing_func_idx {
-                        self.summary.funcs[fidx].local_imports.extend(parsed);
-                    }
-                }
                 AstNodeKind::Assign => {
                     if is_module_level {
                         self.handle_module_assign(id);
@@ -623,9 +517,7 @@ impl<'a> SummaryExtractor<'a> {
         }
         let name = self.ast.node_text(target);
         if name == "__all__" {
-            if let Some(exports) = string_list(self.ast, rhs) {
-                self.summary.all_exports = Some(exports.into_iter().map(String::from).collect());
-            } else {
+            if string_list(self.ast, rhs).is_none() {
                 // Non-static `__all__` is outside the Python precision tier.
                 self.summary.incomplete.push(IncompleteSiteKey::new(
                     self.file_id,
@@ -636,7 +528,7 @@ impl<'a> SummaryExtractor<'a> {
             }
             return;
         }
-        if let Some(dotted) = dotted_expr_name(self.ast, rhs) {
+        if let Some(dotted) = self.names.dotted(rhs) {
             self.summary.module_aliases.insert(name.to_string(), dotted);
         }
         let is_first = self.assigned.insert(name);
@@ -654,7 +546,7 @@ impl<'a> SummaryExtractor<'a> {
     fn handle_class_def(&mut self, class_id: AstNodeId, is_module_level: bool, is_decorated: bool) {
         let kids = self.ast.child_ids(class_id).to_vec();
         let mut class_name: Option<String> = None;
-        let mut bases: Vec<String> = Vec::new();
+        let mut bases: Vec<DottedName> = Vec::new();
         let mut body: Option<AstNodeId> = None;
 
         for &k in &kids {
@@ -665,7 +557,7 @@ impl<'a> SummaryExtractor<'a> {
                 body = Some(k);
             } else if class_name.is_some()
                 && body.is_none()
-                && let Some(base) = dotted_expr_name(self.ast, k)
+                && let Some(base) = self.names.dotted(k)
             {
                 bases.push(base);
             }
@@ -725,7 +617,7 @@ impl<'a> SummaryExtractor<'a> {
         }
 
         let param_type_hints = params_node
-            .map(|pn| extract_param_type_hints(self.ast, pn))
+            .map(|pn| extract_param_type_hints(self.names, pn))
             .unwrap_or_default();
 
         // Check for `global` statements inside this function body (without descending into nested defs).
@@ -778,8 +670,6 @@ impl<'a> SummaryExtractor<'a> {
             is_decorated,
             is_module: false,
             origin: self.ast.origin_span(fn_id),
-            local_imports: Vec::new(),
-            outer_imports: Vec::new(),
             nested_funcs: BTreeMap::new(),
             local_bindings,
             calls,
@@ -823,7 +713,11 @@ fn collect_global_statements(ast: &NormalizedAst, node_id: AstNodeId, out: &mut 
     }
 }
 
-fn extract_param_type_hints(ast: &NormalizedAst, params_node: AstNodeId) -> Vec<(usize, String)> {
+fn extract_param_type_hints(
+    names: &CalleeNames<'_>,
+    params_node: AstNodeId,
+) -> Vec<(usize, DottedName)> {
+    let ast = names.ast;
     let mut out = Vec::new();
     let mut idx = 0usize;
     for &child in ast.child_ids(params_node) {
@@ -840,7 +734,7 @@ fn extract_param_type_hints(ast: &NormalizedAst, params_node: AstNodeId) -> Vec<
             for &pk in &ckids[1..] {
                 if is_annotation(ast, pk)
                     && let Some(&inner) = ast.child_ids(pk).first()
-                    && let Some(tname) = dotted_expr_name(ast, inner)
+                    && let Some(tname) = names.dotted(inner)
                 {
                     out.push((idx, tname));
                     break;
@@ -878,18 +772,41 @@ pub(crate) fn named_defaults(
         .filter_map(|(param, value)| Some((param, value, dotted_expr_name(ast, value)?)))
 }
 
-/// Finds out what the names of callees in a file start with.
+fn only_none(ast: &NormalizedAst, symbols: &FileSymbols) -> FxHashSet<SymbolId> {
+    let (mut none, mut others) = (FxHashSet::default(), FxHashSet::default());
+    let ids = (0..ast.nodes.len()).map(|at| AstNodeId(at as u32));
+    for id in ids.filter(|&id| ast.node(id).kind == AstNodeKind::Assign) {
+        let (targets, Some(value)) = assignment_parts(ast, id) else {
+            continue;
+        };
+        let is_none = ast.node_text(value) == "None";
+        let variables = if is_none { &mut none } else { &mut others };
+        let targets = targets.iter();
+        variables.extend(targets.filter_map(|&(_, target)| symbols.symbol_for_node(target)));
+    }
+    others.extend(symbols.callable_params.values().flatten());
+    none.retain(|variable| !others.contains(variable));
+    none
+}
+
+/// Finds out what the names in a file may stand for.
 struct CalleeNames<'a> {
     ast: &'a NormalizedAst,
+    meanings: &'a Meanings,
+    /// The variables of functions that are assigned nothing but `None`, as after an import that
+    /// failed.
+    only_none: FxHashSet<SymbolId>,
     symbols: &'a FileSymbols,
     /// The names that are default values of parameters (`def f(x, now=time.time)`).
-    defaults: FxHashMap<SymbolId, String>,
+    defaults: FxHashMap<SymbolId, DottedName>,
 }
 
 impl<'a> CalleeNames<'a> {
-    fn new(ast: &'a NormalizedAst, cfgs: &'a FileCfgs) -> Self {
+    fn new(lowered: &'a LoweredFile, cfgs: &'a FileCfgs) -> Self {
         let mut names = Self {
-            ast,
+            ast: &lowered.ast,
+            meanings: &lowered.meanings,
+            only_none: only_none(&lowered.ast, &cfgs.symbols),
             symbols: &cfgs.symbols,
             defaults: FxHashMap::default(),
         };
@@ -912,34 +829,50 @@ impl<'a> CalleeNames<'a> {
             };
             // In `def g(call=call)`, that of the parameter of the function around it.
             let value = self.name(&text, Some(value));
-            let is_outer = value.start == NameStart::Outer;
-            if let Some(default) = is_outer.then_some(value.text).or(value.default) {
+            let is_outer = value.name.meaning.is_some() || value.name.other == Other::Module;
+            let default = is_outer.then_some(value.name);
+            if let Some(default) = default.or(value.default.map(|default| *default)) {
                 self.defaults.insert(symbol, default);
             }
         }
     }
 
-    fn may_be_default(&self, call: &CallInstr) -> bool {
+    /// Whether a call that an inner function takes may go elsewhere as well.
+    fn may_leave_function(&self, call: &CallInstr) -> bool {
         let CallTarget::Direct { origin_ast, .. } = call.callee else {
             return false;
         };
-        origin_ast.is_some_and(|callee| self.start(callee).1.is_some())
+        origin_ast.is_some_and(|callee| {
+            let first = self.first(callee);
+            self.meanings.0.contains_key(&first) || self.default(first).is_some()
+        })
     }
 
-    /// What a dotted name starts with, and its default value if it is a parameter. Whether it may be
-    /// an import, or may still have its default, is decided by the table that rules use too.
-    fn start(&self, name: AstNodeId) -> (NameStart, Option<&String>) {
+    /// The first part of a dotted name.
+    fn first(&self, name: AstNodeId) -> AstNodeId {
         let mut first = name;
         while let (AstNodeKind::Attribute, &[object, ..]) =
             (self.ast.node(first).kind, self.ast.child_ids(first))
         {
             first = object;
         }
-        if self.ast.node(first).kind != AstNodeKind::Identifier {
-            return (NameStart::Value, None);
-        }
-        let symbol = self.symbols.symbol_for_node(first);
-        let hides = |symbol| {
+        first
+    }
+
+    /// The default value of a parameter that may still have it. Which may, and what may be an
+    /// import, is decided by the table that rules use too.
+    fn default(&self, first: AstNodeId) -> Option<&DottedName> {
+        let may_be_default = self.ast.names.may_be_default(first);
+        let param = self
+            .symbols
+            .symbol_for_node(first)
+            .filter(|_| may_be_default)?;
+        self.defaults.get(&param)
+    }
+
+    /// Whether `first` is a variable of a function, which hides a name of the module.
+    fn is_local(&self, first: AstNodeId) -> bool {
+        self.symbols.symbol_for_node(first).is_some_and(|symbol| {
             let info = self.symbols.symbol(symbol);
             let scope = |id: ScopeId| &self.symbols.scopes[id.0 as usize];
             let callable = scope(info.scope).callable;
@@ -947,24 +880,55 @@ impl<'a> CalleeNames<'a> {
             let around = scope(info.scope).parent.and_then(|id| scope(id).callable);
             let is_in_class = callable.is_some() && callable == around;
             !info.is_global && !is_in_class
-        };
-        let start = if !symbol.is_some_and(hides) || self.ast.names.has(first) {
-            NameStart::Outer
-        } else {
-            NameStart::Local
-        };
-        let param = symbol.filter(|_| self.ast.names.may_be_default(first));
-        (start, param.and_then(|param| self.defaults.get(&param)))
+        })
     }
 
     fn name(&self, text: &str, callee: Option<AstNodeId>) -> CalleeName {
-        let (start, default) = callee.map_or((NameStart::Value, None), |callee| self.start(callee));
-        let rest = text.find('.').map_or("", |dot| &text[dot..]);
-        CalleeName {
-            text: text.to_string(),
-            start,
-            default: default.map(|default| format!("{default}{rest}")),
+        let first = callee.map(|callee| self.first(callee));
+        let first = first.filter(|&first| self.ast.node(first).kind == AstNodeKind::Identifier);
+        let Some(first) = first else {
+            // A value without a name.
+            let name = DottedName {
+                text: text.to_string(),
+                meaning: None,
+                other: Other::Local,
+            };
+            return CalleeName {
+                name,
+                default: None,
+            };
+        };
+        let other = match self.is_local(first) {
+            true => Other::Local,
+            false => Other::Module,
+        };
+        let mut meaning = self.meanings.0.get(&first).cloned();
+        if other == Other::Local
+            && (self.symbols.symbol_for_node(first))
+                .is_some_and(|name| self.only_none.contains(&name))
+            && let Some(meaning) = &mut meaning
+        {
+            Arc::make_mut(meaning).own = false;
         }
+        let name = DottedName {
+            text: text.to_string(),
+            meaning,
+            other,
+        };
+        let attributes = text
+            .split_once('.')
+            .map_or("", |(_, attributes)| attributes);
+        let default = self.default(first);
+        CalleeName {
+            name,
+            default: default.map(|default| Box::new(default.with(attributes))),
+        }
+    }
+
+    /// A name written as an expression, `a.b`.
+    fn dotted(&self, id: AstNodeId) -> Option<DottedName> {
+        let text = dotted_expr_name(self.ast, id)?;
+        Some(self.name(&text, Some(id)).name)
     }
 }
 
@@ -972,7 +936,7 @@ fn extract_cfg_facts(
     cfg: &FunctionCfg,
     names: &CalleeNames<'_>,
     self_param: Option<SymbolId>,
-    param_hints: &[(usize, String)],
+    param_hints: &[(usize, DottedName)],
 ) -> (Vec<LocalBindingFact>, Vec<PyCallHint>) {
     let mut bindings = Vec::new();
     let mut calls = Vec::new();
@@ -996,9 +960,9 @@ fn extract_cfg_facts(
     for bb in &cfg.blocks {
         for instr in &bb.instrs {
             match &instr.kind {
-                // An inner function, unless a parameter may still have its default value.
                 IlInstrKind::Call(call)
-                    if cfg.nesting.runs.contains_key(&instr.id) && !names.may_be_default(call) => {}
+                    if cfg.nesting.runs.contains_key(&instr.id)
+                        && !names.may_leave_function(call) => {}
                 IlInstrKind::Call(call) => {
                     let dst = &call.dst;
                     let callee = &call.callee;
@@ -1039,7 +1003,7 @@ fn extract_cfg_facts(
                     };
 
                     if let (Some(d), Some(cname)) = (dst, &callee_name) {
-                        let is_sup = cname.text == "super" && receiver.is_none();
+                        let is_sup = cname.name.text == "super" && receiver.is_none();
                         if d.offsets.is_empty() {
                             match d.base {
                                 VarBase::Temp(t) => {
@@ -1257,46 +1221,16 @@ fn dotted_path(ast: &NormalizedAst, id: AstNodeId) -> String {
 // =============================================================================
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-struct ClassId(usize);
+pub(crate) struct ClassId(usize);
 
 #[derive(Clone, Debug)]
 struct GlobalClassInfo {
     file: FileId,
-    raw_bases: Vec<String>,
-    resolved_bases: Vec<ClassId>,
+    raw_bases: Vec<DottedName>,
+    /// The classes that each base may be.
+    resolved_bases: Vec<Vec<ClassId>>,
     methods: BTreeMap<String, FuncId>,
     origin: OriginSpan,
-}
-
-#[derive(Clone, Debug)]
-enum ResolvedEntity {
-    Func(FuncId),
-    /// A variable that holds a lambda, and whether it can hold nothing else.
-    Lambda(FuncId, bool),
-    Class(ClassId),
-    Module(FileId),
-    /// Dynamic attribute on a module with PEP 562 `__getattr__`.
-    ModuleGetAttr,
-    /// Dynamic reflection target (`getattr`, `importlib.import_module`, etc.).
-    DynamicReflection,
-}
-
-#[derive(Clone, Debug)]
-enum ModuleBinding {
-    ModuleRef(String), // dotted module name (from `import a.b` or `import a.b as c`)
-    FromRef {
-        level: usize,
-        module: Option<String>,
-        attr: String,
-    },
-}
-
-#[derive(Clone, Debug)]
-struct PyFileExportTable {
-    module_aliases: BTreeMap<String, String>,
-    lambdas: BTreeMap<String, (FuncId, bool)>,
-    all_exports: Option<Vec<String>>,
-    has_module_getattr: bool,
 }
 
 /// Persistent export/class/import index state retained alongside [`ProgramModel`] to support
@@ -1305,14 +1239,10 @@ struct PyFileExportTable {
 pub struct PythonIndexState {
     roots: Vec<String>,
     modules: PythonModules,
-    file_exports: FxHashMap<FileId, PyFileExportTable>,
-    file_top_classes: FxHashMap<FileId, BTreeMap<String, ClassId>>,
-    file_top_funcs: FxHashMap<FileId, BTreeMap<String, FuncId>>,
-    file_bindings: FxHashMap<FileId, BTreeMap<String, ModuleBinding>>,
-    file_wildcards: FxHashMap<FileId, Vec<(usize, Option<String>)>>,
+    names: FxHashMap<FileId, ModuleNames>,
     classes: Vec<GlobalClassInfo>,
     file_class_ids: FxHashMap<FileId, Vec<ClassId>>,
-    mro_memo: FxHashMap<ClassId, Option<Vec<ClassId>>>,
+    method_orders: FxHashMap<ClassId, MethodOrders>,
     project_method_names: FxHashSet<String>,
     file_func_class: FxHashMap<FuncId, ClassId>,
     file_func_nested: FxHashMap<FuncId, BTreeMap<String, FuncId>>,
@@ -1330,18 +1260,15 @@ impl PythonIndexState {
         let mut resolver = PyResolver {
             modules: &self.modules,
             missing: missing_modules,
-            file_exports: &self.file_exports,
-            file_top_classes: &self.file_top_classes,
-            file_top_funcs: &self.file_top_funcs,
-            file_bindings: &self.file_bindings,
-            file_wildcards: &self.file_wildcards,
+            names: &self.names,
             incomplete,
+            known: BTreeMap::new(),
         };
 
         let mut sites = Vec::new();
         resolve_file_calls_with_resolver(
             &self.classes,
-            &self.mro_memo,
+            &self.method_orders,
             &self.project_method_names,
             &self.file_func_class,
             &self.file_func_nested,
@@ -1369,16 +1296,13 @@ impl PythonIndexState {
             let mut resolver = PyResolver {
                 modules: &self.modules,
                 missing: &mut missing_modules,
-                file_exports: &self.file_exports,
-                file_top_classes: &self.file_top_classes,
-                file_top_funcs: &self.file_top_funcs,
-                file_bindings: &self.file_bindings,
-                file_wildcards: &self.file_wildcards,
+                names: &self.names,
                 incomplete: &mut incomplete,
+                known: BTreeMap::new(),
             };
             resolve_file_calls_with_resolver(
                 &self.classes,
-                &self.mro_memo,
+                &self.method_orders,
                 &self.project_method_names,
                 &self.file_func_class,
                 &self.file_func_nested,
@@ -1401,7 +1325,7 @@ impl PythonIndexState {
 #[allow(clippy::too_many_arguments)]
 fn resolve_file_calls_with_resolver(
     classes: &[GlobalClassInfo],
-    mro_memo: &FxHashMap<ClassId, Option<Vec<ClassId>>>,
+    method_orders: &FxHashMap<ClassId, MethodOrders>,
     project_method_names: &FxHashSet<String>,
     file_func_class: &FxHashMap<FuncId, ClassId>,
     file_func_nested: &FxHashMap<FuncId, BTreeMap<String, FuncId>>,
@@ -1413,20 +1337,13 @@ fn resolve_file_calls_with_resolver(
 ) {
     // A function comes before the ones inside it, which see its variables.
     let mut classes_in_file: FxHashMap<SymbolId, BTreeSet<ClassId>> = FxHashMap::default();
-    // Those whose class is only what a parameter has by default.
+    // Those that may also hold something of an unknown class.
     let mut guessed_vars: FxHashSet<SymbolId> = FxHashSet::default();
     for f in &s.funcs {
         let Some(&caller_fid) = local_to_func.get(&(s.file_id, f.callable)) else {
             continue;
         };
         let current_class = file_func_class.get(&caller_fid).copied();
-        let local_imports_map =
-            build_local_import_map(f.outer_imports.iter().chain(&f.local_imports));
-        let imports = VisibleImports {
-            inside: &local_imports_map,
-            // Most functions have no imports of their own.
-            outside: &build_local_import_map(&f.outer_imports),
-        };
         let nested_map = file_func_nested.get(&caller_fid);
 
         // Compute flow-insensitive local receiver class sets (bounded fixed-point for copies).
@@ -1442,31 +1359,28 @@ fn resolve_file_calls_with_resolver(
                     }
                 }
                 LocalBindingFact::ParamHint { var, type_name } => {
-                    if let Some(ResolvedEntity::Class(cid)) = resolver.resolve_dotted_in_file(
-                        s.file_id,
-                        type_name,
-                        Some(&local_imports_map),
-                        0,
-                    ) {
-                        var_classes.entry(*var).or_default().insert(cid);
+                    for class in classes_of(&resolver.leads(s.file_id, type_name)) {
+                        var_classes.entry(*var).or_default().insert(class);
                     }
                 }
                 LocalBindingFact::AssignCall {
                     var,
                     callee_name,
                     is_super,
-                } => {
-                    for meaning in callee_name.meanings().filter(|_| !*is_super) {
-                        if let Some(ResolvedEntity::Class(cid)) =
-                            resolver.resolve_callee(s.file_id, meaning, imports)
-                        {
-                            var_classes.entry(*var).or_default().insert(cid);
-                            if callee_name.default.is_some() {
-                                guessed_vars.insert(*var);
-                            }
+                } if !*is_super => {
+                    let mut leads = resolver.leads(s.file_id, &callee_name.name);
+                    if let Some(default) = &callee_name.default {
+                        leads.extend(resolver.leads(s.file_id, default));
+                    }
+                    let found: Vec<ClassId> = classes_of(&leads).collect();
+                    if !found.is_empty() {
+                        if callee_name.default.is_some() || found.len() < leads.len() {
+                            guessed_vars.insert(*var);
                         }
+                        var_classes.entry(*var).or_default().extend(found);
                     }
                 }
+                LocalBindingFact::AssignCall { .. } => {}
                 LocalBindingFact::CopyVar { .. } => {}
             }
         }
@@ -1496,10 +1410,9 @@ fn resolve_file_calls_with_resolver(
             file: s.file_id,
             current_class,
             nested_map,
-            imports,
             var_classes: &var_classes,
             classes,
-            mro_memo,
+            method_orders,
             project_method_names,
             max_poly,
         };
@@ -1509,14 +1422,13 @@ fn resolve_file_calls_with_resolver(
             let site_key = CallSiteKey::new(s.file_id, f.callable, call.instr);
             let is_guess = (call.receiver_var).is_some_and(|var| guessed_vars.contains(&var));
             let inner = inner.remove(&site_key).map(|site| site.resolution);
-            let (resolution, receiver_binds_self) =
-                resolve_call(&call_ctx, call, is_guess, inner, resolver);
+            let (resolution, self_args) = resolve_call(&call_ctx, call, is_guess, inner, resolver);
             out_sites.push((
                 site_key,
                 CallSiteMeta {
                     caller: caller_fid,
                     resolution,
-                    receiver_binds_self,
+                    self_args,
                 },
             ));
         }
@@ -1570,7 +1482,7 @@ impl PythonIndexState {
             new_summary.incomplete.iter().copied().collect();
         if let Some(cids) = self.file_class_ids.get(&file_id) {
             for &cid in cids {
-                if self.mro_memo.get(&cid) == Some(&None) {
+                if !self.method_orders[&cid].is_complete {
                     file_incomplete.insert(IncompleteSiteKey::new(
                         file_id,
                         self.classes[cid.0].origin.range,
@@ -1648,18 +1560,16 @@ fn build_program_model_with_state_inner(
 
     // Index scanned files by normalized rel_path for deterministic lookups.
     let mut files_by_path: BTreeMap<String, FileId> = BTreeMap::new();
-    let mut file_exports: FxHashMap<FileId, PyFileExportTable> = FxHashMap::default();
+    let mut names: FxHashMap<FileId, ModuleNames> = FxHashMap::default();
     for s in summaries {
         files_by_path.insert(s.rel_path.clone(), s.file_id);
-        file_exports.insert(
-            s.file_id,
-            PyFileExportTable {
-                module_aliases: s.module_aliases.clone(),
-                lambdas: BTreeMap::new(),
-                all_exports: s.all_exports.clone(),
-                has_module_getattr: s.has_module_getattr,
-            },
-        );
+        let of_module = ModuleNames {
+            imports: Arc::clone(&s.exports),
+            aliases: s.module_aliases.clone(),
+            has_getattr: s.has_module_getattr,
+            ..ModuleNames::default()
+        };
+        names.insert(s.file_id, of_module);
         for &inc in &s.incomplete {
             incomplete_set.insert(inc);
         }
@@ -1697,8 +1607,6 @@ fn build_program_model_with_state_inner(
     let mut classes: Vec<GlobalClassInfo> = Vec::new();
     let mut file_class_ids: FxHashMap<FileId, Vec<ClassId>> = FxHashMap::default();
     let mut file_class_map: FxHashMap<(FileId, usize), ClassId> = FxHashMap::default();
-    let mut file_top_classes: FxHashMap<FileId, BTreeMap<String, ClassId>> = FxHashMap::default();
-    let mut file_top_funcs: FxHashMap<FileId, BTreeMap<String, FuncId>> = FxHashMap::default();
     let mut file_func_nested: FxHashMap<FuncId, BTreeMap<String, FuncId>> = FxHashMap::default();
     let mut file_func_class: FxHashMap<FuncId, ClassId> = FxHashMap::default();
 
@@ -1723,13 +1631,12 @@ fn build_program_model_with_state_inner(
         if !cids_for_file.is_empty() {
             file_class_ids.insert(s.file_id, cids_for_file);
         }
-        let mut top_c = BTreeMap::new();
+        let of_module = names.entry(s.file_id).or_default();
         for (cname, &local_ci) in &s.top_classes {
             if let Some(&gid) = file_class_map.get(&(s.file_id, local_ci)) {
-                top_c.insert(cname.clone(), gid);
+                of_module.classes.insert(cname.clone(), gid);
             }
         }
-        file_top_classes.insert(s.file_id, top_c);
 
         for f in &s.funcs {
             let fid = FuncId(model.funcs.len() as u32);
@@ -1762,18 +1669,14 @@ fn build_program_model_with_state_inner(
             });
         }
 
-        let mut top_f = BTreeMap::new();
         for (fname, &cid) in &s.top_funcs {
             if let Some(&fid) = model.local_to_func.get(&(s.file_id, cid)) {
-                top_f.insert(fname.clone(), fid);
+                of_module.funcs.insert(fname.clone(), fid);
             }
         }
-        file_top_funcs.insert(s.file_id, top_f);
-        if let Some(exports) = file_exports.get_mut(&s.file_id) {
-            for (name, &(callable, is_only)) in &s.top_lambdas {
-                if let Some(&fid) = model.local_to_func.get(&(s.file_id, callable)) {
-                    exports.lambdas.insert(name.clone(), (fid, is_only));
-                }
+        for (name, &(callable, is_only)) in &s.top_lambdas {
+            if let Some(&fid) = model.local_to_func.get(&(s.file_id, callable)) {
+                of_module.lambdas.insert(name.clone(), (fid, is_only));
             }
         }
 
@@ -1802,69 +1705,16 @@ fn build_program_model_with_state_inner(
         }
     }
 
-    // 4. Build per-file import tables.
-    let mut file_bindings: FxHashMap<FileId, BTreeMap<String, ModuleBinding>> =
-        FxHashMap::default();
-    let mut file_wildcards: FxHashMap<FileId, Vec<(usize, Option<String>)>> = FxHashMap::default();
-    for s in &ordered_summaries {
-        let mut bindings = BTreeMap::new();
-        let mut wildcards = Vec::new();
-        for imp in &s.imports {
-            match imp {
-                PyImport::Module { module, alias, .. } => {
-                    if let Some(a) = alias {
-                        bindings.insert(a.clone(), ModuleBinding::ModuleRef(module.clone()));
-                    } else if let Some(first) = module.split('.').next() {
-                        bindings.insert(
-                            first.to_string(),
-                            ModuleBinding::ModuleRef(first.to_string()),
-                        );
-                        if module.contains('.') {
-                            bindings
-                                .insert(module.clone(), ModuleBinding::ModuleRef(module.clone()));
-                        }
-                    }
-                }
-                PyImport::From {
-                    level,
-                    module,
-                    name,
-                    alias,
-                    ..
-                } => {
-                    if name == "*" {
-                        wildcards.push((*level, module.clone()));
-                    } else {
-                        let local = alias.as_deref().unwrap_or(name);
-                        bindings.insert(
-                            local.to_string(),
-                            ModuleBinding::FromRef {
-                                level: *level,
-                                module: module.clone(),
-                                attr: name.clone(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        file_bindings.insert(s.file_id, bindings);
-        file_wildcards.insert(s.file_id, wildcards);
-    }
-
     let mut missing_modules: FxHashSet<String> = FxHashSet::default();
     let mut resolver = PyResolver {
         modules: &modules,
         missing: &mut missing_modules,
-        file_exports: &file_exports,
-        file_top_classes: &file_top_classes,
-        file_top_funcs: &file_top_funcs,
-        file_bindings: &file_bindings,
-        file_wildcards: &file_wildcards,
+        names: &names,
         incomplete: &mut incomplete_set,
+        known: BTreeMap::new(),
     };
 
-    // 5. Resolve class base lists and compute static C3 MROs.
+    // 4. Resolve class base lists and compute static C3 MROs.
     let mut project_method_names: FxHashSet<String> = FxHashSet::default();
     for cls in &classes {
         for m in cls.methods.keys() {
@@ -1873,24 +1723,17 @@ fn build_program_model_with_state_inner(
     }
     for cls in &mut classes {
         let file = cls.file;
-        let raw_bases = cls.raw_bases.clone();
-        let mut resolved = Vec::new();
-        for base in raw_bases {
-            if let Some(ResolvedEntity::Class(bc)) =
-                resolver.resolve_dotted_in_file(file, &base, None, 0)
-            {
-                resolved.push(bc);
-            }
-        }
-        cls.resolved_bases = resolved;
+        let bases = cls.raw_bases.iter();
+        let bases = bases.map(|base| classes_of(&resolver.leads(file, base)).collect());
+        cls.resolved_bases = bases.filter(|base: &Vec<_>| !base.is_empty()).collect();
     }
 
-    let mut mro_memo: FxHashMap<ClassId, Option<Vec<ClassId>>> = FxHashMap::default();
+    let mut method_orders: FxHashMap<ClassId, MethodOrders> = FxHashMap::default();
     for (ci, cls) in classes.iter().enumerate() {
         let cid = ClassId(ci);
         let mut visiting = FxHashSet::default();
-        let mro = compute_c3_mro(cid, &classes, &mut mro_memo, &mut visiting);
-        if mro.is_none() {
+        let orders = find_method_orders(cid, &classes, &mut method_orders, &mut visiting);
+        if !orders.is_complete {
             resolver.incomplete.insert(IncompleteSiteKey::new(
                 cls.file,
                 cls.origin.range,
@@ -1900,19 +1743,15 @@ fn build_program_model_with_state_inner(
         }
     }
 
-    // 6. Taint-independent local receiver class binding pre-pass & CallGraph finalization.
+    // 5. Taint-independent local receiver class binding pre-pass & CallGraph finalization.
     let max_poly = config.max_polymorphic_targets.max(1) as usize;
     let state = PythonIndexState {
         roots,
         modules,
-        file_exports,
-        file_top_classes,
-        file_top_funcs,
-        file_bindings,
-        file_wildcards,
+        names,
         classes,
         file_class_ids,
-        mro_memo,
+        method_orders,
         project_method_names,
         file_func_class,
         file_func_nested,
@@ -1952,75 +1791,43 @@ fn build_program_model_with_state_inner(
     (model, state)
 }
 
-fn build_local_import_map<'a>(
-    imports: impl IntoIterator<Item = &'a PyImport>,
-) -> BTreeMap<String, ModuleBinding> {
-    let mut map = BTreeMap::new();
-    for imp in imports {
-        match imp {
-            PyImport::Module { module, alias, .. } => {
-                if let Some(a) = alias {
-                    map.insert(a.clone(), ModuleBinding::ModuleRef(module.clone()));
-                } else if let Some(first) = module.split('.').next() {
-                    map.insert(
-                        first.to_string(),
-                        ModuleBinding::ModuleRef(first.to_string()),
-                    );
-                    if module.contains('.') {
-                        map.insert(module.clone(), ModuleBinding::ModuleRef(module.clone()));
-                    }
-                }
-            }
-            PyImport::From {
-                level,
-                module,
-                name,
-                alias,
-                ..
-            } if name != "*" => {
-                let local = alias.as_deref().unwrap_or(name);
-                map.insert(
-                    local.to_string(),
-                    ModuleBinding::FromRef {
-                        level: *level,
-                        module: module.clone(),
-                        attr: name.clone(),
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
-    map
-}
-
-/// The imports that a function sees, by the name they bind.
-#[derive(Copy, Clone)]
-struct VisibleImports<'a> {
-    inside: &'a BTreeMap<String, ModuleBinding>,
-    /// Without those of the function itself. The default value of a parameter is worked out there.
-    outside: &'a BTreeMap<String, ModuleBinding>,
-}
-
-impl<'a> VisibleImports<'a> {
-    fn of(self, callee: CalleeMeaning<'_>) -> &'a BTreeMap<String, ModuleBinding> {
-        match callee.start {
-            NameStart::Default => self.outside,
-            _ => self.inside,
-        }
-    }
+/// The classes among what a name may stand for.
+fn classes_of(leads: &[Lead]) -> impl Iterator<Item = ClassId> {
+    leads.iter().filter_map(|lead| match lead.target {
+        Some(ResolvedEntity::Class(class)) => Some(class),
+        _ => None,
+    })
 }
 
 struct CallResolveCtx<'a> {
     file: FileId,
     current_class: Option<ClassId>,
     nested_map: Option<&'a BTreeMap<String, FuncId>>,
-    imports: VisibleImports<'a>,
     var_classes: &'a FxHashMap<SymbolId, BTreeSet<ClassId>>,
     classes: &'a [GlobalClassInfo],
-    mro_memo: &'a FxHashMap<ClassId, Option<Vec<ClassId>>>,
+    method_orders: &'a FxHashMap<ClassId, MethodOrders>,
     project_method_names: &'a FxHashSet<String>,
     max_poly: usize,
+}
+
+impl CallResolveCtx<'_> {
+    /// The methods called `name` that an object of `class` may have; those of its base classes if
+    /// `after` skips the class itself.
+    fn methods(&self, class: ClassId, name: &str, after: usize) -> Vec<FuncId> {
+        let mut found = Vec::new();
+        for order in &self.method_orders[&class].orders {
+            let mut methods = order
+                .iter()
+                .skip(after)
+                .map(|&class| &self.classes[class.0].methods);
+            if let Some(&method) = methods.find_map(|methods| methods.get(name))
+                && !found.contains(&method)
+            {
+                found.push(method);
+            }
+        }
+        found
+    }
 }
 
 /// Builtin exception constructors, by their naming convention.
@@ -2092,113 +1899,141 @@ fn is_python_builtin(name: &str) -> bool {
     )
 }
 
-/// Finds what a call may run. If that rests on the default value of a parameter, or on the class
-/// of an object that does (`is_guess`), it may run something else as well. `inner` are the inner
-/// functions that the name may be bound to.
+/// Finds what a call may run. If that rests on the class of an object which may have another
+/// (`is_guess`), or on the default value of a parameter, it may run something else as well.
+/// `inner` are the inner functions that the name may be bound to.
 fn resolve_call(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
     is_guess: bool,
     inner: Option<CallResolution>,
     resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
+) -> (CallResolution, SelfArgs) {
+    let callees = leads_of(ctx, call, &call.callee_name, inner.is_some(), resolver);
+    let created = leads_of(ctx, call, &call.receiver_dotted, false, resolver);
+    let mut found = Vec::new();
+    for callee in &callees {
+        for created in &created {
+            found.push(resolve_call_site(
+                ctx,
+                call,
+                callee.as_ref(),
+                created.as_ref(),
+                resolver,
+            ));
+        }
+    }
+    found.extend(inner.map(|inner| (inner, SelfArg::None)));
     let names = [&call.callee_name, &call.receiver_dotted];
-    let has_default = |name: &CalleeName| name.default.is_some();
+    let is_guess = is_guess
+        || names
+            .into_iter()
+            .flatten()
+            .any(|name| name.default.is_some());
+    let (mut resolution, self_args) = if !is_guess && found.iter().all(|other| *other == found[0]) {
+        let (resolution, self_arg) = found.swap_remove(0);
+        (resolution, self_arg.into())
+    } else {
+        join_resolutions(is_guess, &found)
+    };
+    if let Some(targets) = resolution.targets_mut()
+        && targets.len() > ctx.max_poly
+    {
+        targets.truncate(ctx.max_poly);
+        let code = IncompleteCode::PolymorphicTargetBudgetExceeded;
+        report(call, code, resolver);
+    }
+    (resolution, self_args)
+}
+
+/// What `name`, one of those of `call`, may stand for, each with the name as written there.
+fn leads_of<'c>(
+    ctx: &CallResolveCtx<'_>,
+    call: &PyCallHint,
+    name: &'c Option<CalleeName>,
+    is_inner: bool,
+    resolver: &mut PyResolver<'_>,
+) -> Vec<Option<(&'c str, Lead)>> {
+    let Some(CalleeName { name, default }) = name else {
+        return vec![None];
+    };
+    let mut leads = resolver.leads(ctx.file, name);
     let is_known_object =
         (call.receiver_var).is_some_and(|variable| ctx.var_classes.contains_key(&variable));
-    let [callees, created] = names.map(|name| match name {
-        // Without its default, nothing is known of a parameter.
-        Some(name) if has_default(name) && name.start == NameStart::Local && !is_known_object => {
-            name.meanings().skip(1).map(Some).collect()
-        }
-        Some(name) => name.meanings().map(Some).collect(),
-        None => vec![None],
+    // Of such a variable, no more is known than its default value or the inner functions.
+    if is_inner || (default.is_some() && !is_known_object) {
+        leads.retain(|lead| lead.origin != Origin::Other(Other::Local));
+    }
+    let with_text = |name: &'c DottedName| move |lead| Some((name.text.as_str(), lead));
+    let of_default = default.iter().flat_map(|default| {
+        let leads = resolver.leads(ctx.file, default).into_iter();
+        leads.map(with_text(default))
     });
-    let mut found: Vec<_> = inner.into_iter().map(|inner| (inner, false)).collect();
-    for &callee in &callees {
-        for &created in &created {
-            found.push(resolve_call_site(ctx, call, callee, created, resolver));
-        }
-    }
-    if !is_guess && !names.into_iter().flatten().any(has_default) {
-        return found.swap_remove(0);
-    }
-    // A call site has either only targets that get a `self` or only others. What the name is bound
-    // to comes first.
-    let has_targets = |found: &&(CallResolution, bool)| !found.0.targets().is_empty();
-    let binds_self = found.iter().find(has_targets).is_some_and(|found| found.1);
-    let targets: BTreeSet<FuncId> = (found.iter())
-        .filter(|found| found.1 == binds_self)
-        .flat_map(|(resolution, _)| resolution.targets().iter().copied())
-        .collect();
+    of_default
+        .chain(leads.into_iter().map(with_text(name)))
+        .collect()
+}
+
+/// Makes one of what a call does in different cases.
+fn join_resolutions(
+    is_guess: bool,
+    found: &[(CallResolution, SelfArg)],
+) -> (CallResolution, SelfArgs) {
+    let targets = found.iter().flat_map(|(resolution, self_arg)| {
+        let targets = resolution.targets().iter();
+        targets.map(move |&target| (target, *self_arg))
+    });
+    let targets: BTreeSet<(FuncId, SelfArg)> = targets.collect();
+    let (targets, self_args): (Vec<FuncId>, Vec<SelfArg>) = targets.into_iter().unzip();
+    let is_project_code = |(resolution, _): &(CallResolution, SelfArg)| {
+        !resolution.targets().is_empty() && !matches!(resolution, CallResolution::Guessed { .. })
+    };
     let resolution = if targets.is_empty() {
         CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct)
+    } else if !is_guess && found.iter().all(is_project_code) {
+        CallResolution::Resolved(targets)
     } else {
         CallResolution::Guessed {
-            targets: targets.into_iter().collect(),
+            targets,
             certain: false,
         }
     };
-    (resolution, binds_self)
+    (resolution, self_args.into())
 }
 
+fn report(call: &PyCallHint, code: IncompleteCode, resolver: &mut PyResolver<'_>) {
+    let site = IncompleteSiteKey::new(call.origin.file, call.origin.range, code, None);
+    resolver.incomplete.insert(site);
+}
+
+/// The result for a call that is followed no further, which the report says.
+fn lost_call(
+    call: &PyCallHint,
+    code: IncompleteCode,
+    resolver: &mut PyResolver<'_>,
+) -> (CallResolution, SelfArg) {
+    report(call, code, resolver);
+    (CallResolution::Unresolved(code), SelfArg::None)
+}
+
+/// What a call runs if the name of the callee, and of what is called to get its object, stand for
+/// one thing each.
 fn resolve_call_site(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
-    callee: Option<CalleeMeaning<'_>>,
-    created: Option<CalleeMeaning<'_>>,
+    callee: Option<&(&str, Lead)>,
+    created: Option<&(&str, Lead)>,
     resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
-    let file = ctx.file;
-    let current_class = ctx.current_class;
-    let nested_map = ctx.nested_map;
-    let var_classes = ctx.var_classes;
-    let classes = ctx.classes;
-    let mro_memo = ctx.mro_memo;
-    let project_method_names = ctx.project_method_names;
-    let max_poly = ctx.max_poly;
-
-    if call.is_dynamic {
-        resolver.incomplete.insert(IncompleteSiteKey::new(
-            file,
-            call.origin.range,
-            IncompleteCode::DynamicDispatchOrReflection,
-            None,
-        ));
-        return (
-            CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-            false,
-        );
-    }
-
-    let Some(callee) = callee else {
-        resolver.incomplete.insert(IncompleteSiteKey::new(
-            file,
-            call.origin.range,
-            IncompleteCode::DynamicDispatchOrReflection,
-            None,
-        ));
-        return (
-            CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-            false,
-        );
+) -> (CallResolution, SelfArg) {
+    let dynamic = IncompleteCode::DynamicDispatchOrReflection;
+    let unsupported = IncompleteCode::UnsupportedLanguageConstruct;
+    let Some((name, lead)) = callee.filter(|_| !call.is_dynamic) else {
+        return lost_call(call, dynamic, resolver);
     };
-
-    let name = callee.outside();
-    let local_imports = ctx.imports.of(callee);
-
-    // Reflection builtins: `getattr`, `setattr`, `__import__`.
-    if matches!(name, Some("getattr" | "setattr" | "__import__")) {
-        resolver.incomplete.insert(IncompleteSiteKey::new(
-            file,
-            call.origin.range,
-            IncompleteCode::DynamicDispatchOrReflection,
-            None,
-        ));
-        return (
-            CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-            false,
-        );
+    let is_local = lead.origin == Origin::Other(Other::Local);
+    // Reflection builtins.
+    if !is_local && matches!(*name, "getattr" | "setattr" | "__import__") {
+        return lost_call(call, dynamic, resolver);
     }
 
     // 1. Direct call with no receiver (e.g., `helper(x)`, `alias_fn(x)`).
@@ -2207,158 +2042,76 @@ fn resolve_call_site(
         && created.is_none()
         && call.method_name.is_none()
     {
-        if callee.start != NameStart::Default
-            && let Some(&nfid) = nested_map.and_then(|nested| nested.get(callee.text))
-        {
-            return (CallResolution::Resolved(vec![nfid]), false);
+        if is_local {
+            let nested = ctx.nested_map.and_then(|nested| nested.get(*name));
+            let resolution = match nested {
+                Some(&function) => CallResolution::Resolved(vec![function]),
+                None => CallResolution::Unresolved(unsupported),
+            };
+            return (resolution, SelfArg::None);
         }
-        if let Some(entity) = resolver.resolve_callee(file, callee, ctx.imports) {
-            return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
+        if let Some(entity) = &lead.target {
+            return entity_to_call_resolution(ctx, call, entity, resolver);
         }
-        let Some(callee_name) = name else {
-            let code = IncompleteCode::UnsupportedLanguageConstruct;
-            return (CallResolution::Unresolved(code), false);
+        let is_builtin = is_python_builtin(name);
+        return match lead.origin {
+            // ADR 0002: explicitly imported symbol that failed to resolve emits PrecisionTierGap
+            // (skip known Python builtins and unimported external helpers).
+            Origin::Import if !is_builtin && !name.contains('.') => {
+                lost_call(call, unsupported, resolver)
+            }
+            // A builtin's behaviour is known: it resolves to no project code, not to a lost call.
+            Origin::Other(_) if is_builtin || is_builtin_exception(name) => {
+                (CallResolution::Resolved(Vec::new()), SelfArg::None)
+            }
+            _ => (CallResolution::Unresolved(unsupported), SelfArg::None),
         };
-        // Check if it's an `importlib.*` reflection call.
-        if is_importlib_ref(file, callee_name, local_imports, resolver) {
-            resolver.incomplete.insert(IncompleteSiteKey::new(
-                file,
-                call.origin.range,
-                IncompleteCode::DynamicDispatchOrReflection,
-                None,
-            ));
-            return (
-                CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-                false,
-            );
-        }
-        // ADR 0002: explicitly imported symbol that failed to resolve emits PrecisionTierGap
-        // (skip known Python builtins and unimported external helpers).
-        let is_imported = local_imports.contains_key(callee_name)
-            || resolver
-                .file_bindings
-                .get(&file)
-                .is_some_and(|m| m.contains_key(callee_name));
-        // A builtin's behaviour is known: it resolves to no project code, not to a lost call.
-        if !is_imported && (is_python_builtin(callee_name) || is_builtin_exception(callee_name)) {
-            return (CallResolution::Resolved(Vec::new()), false);
-        }
-        if is_imported && !is_python_builtin(callee_name) {
-            resolver.incomplete.insert(IncompleteSiteKey::new(
-                file,
-                call.origin.range,
-                IncompleteCode::UnsupportedLanguageConstruct,
-                None,
-            ));
-        }
-        return (
-            CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
-            false,
-        );
     }
 
     // 2. `super().method(...)` -> next class in C3 MRO after current class.
-    if (call.receiver_is_super || created.is_some_and(|name| name.text == "super"))
-        && let Some(mname) = call.method_name.as_deref()
-        && let Some(cur_cid) = current_class
-        && let Some(Some(mro)) = mro_memo.get(&cur_cid)
+    if (call.receiver_is_super || created.is_some_and(|(name, _)| *name == "super"))
+        && let Some(method) = call.method_name.as_deref()
+        && let Some(class) = ctx.current_class
     {
-        for &base_cid in mro.iter().skip(1) {
-            if let Some(&mfid) = classes[base_cid.0].methods.get(mname) {
-                return (CallResolution::Resolved(vec![mfid]), true);
-            }
+        let methods = ctx.methods(class, method, 1);
+        if !methods.is_empty() {
+            return (CallResolution::Resolved(methods), SelfArg::Bound);
         }
     }
 
-    // 3. Direct constructor-chained call `MyClass().method(...)` or module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
-    if let Some(entity) = resolver.resolve_callee(file, callee, ctx.imports) {
-        return entity_to_call_resolution(ctx, entity, call.origin.range, false, resolver);
+    // 3. Module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
+    if let Some(entity) = &lead.target {
+        return entity_to_call_resolution(ctx, call, entity, resolver);
     }
 
-    // Check `importlib.import_module(...)`.
-    if name.is_some_and(|name| is_importlib_ref(file, name, local_imports, resolver)) {
-        resolver.incomplete.insert(IncompleteSiteKey::new(
-            file,
-            call.origin.range,
-            IncompleteCode::DynamicDispatchOrReflection,
-            None,
-        ));
-        return (
-            CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-            false,
-        );
-    }
-
-    // Check `ClassName.method(...)` (direct class attribute call; does NOT bind `self`).
-    if let Some((object, mname)) = callee.method()
-        && let Some(ResolvedEntity::Class(cid)) = resolver.resolve_callee(file, object, ctx.imports)
+    // `MyClass().method(...)` (temporary constructor receiver).
+    if let Some((_, created)) = created
+        && let Some(method) = &call.method_name
+        && let Some(ResolvedEntity::Class(class)) = created.target
     {
-        if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
-            return (CallResolution::Resolved(vec![mfid]), false);
+        let methods = ctx.methods(class, method, 0);
+        if methods.is_empty() {
+            return lost_call(call, dynamic, resolver);
         }
-        resolver.incomplete.insert(IncompleteSiteKey::new(
-            file,
-            call.origin.range,
-            IncompleteCode::DynamicDispatchOrReflection,
-            None,
-        ));
-        return (
-            CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-            false,
-        );
-    }
-
-    // Check `MyClass().method(...)` (temporary constructor receiver).
-    if let (Some(created), Some(mname)) = (created, &call.method_name)
-        && let Some(ResolvedEntity::Class(cid)) =
-            resolver.resolve_callee(file, created, ctx.imports)
-    {
-        if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo) {
-            return (CallResolution::Resolved(vec![mfid]), true);
-        }
-        resolver.incomplete.insert(IncompleteSiteKey::new(
-            file,
-            call.origin.range,
-            IncompleteCode::DynamicDispatchOrReflection,
-            None,
-        ));
-        return (
-            CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-            false,
-        );
+        return (CallResolution::Resolved(methods), SelfArg::Bound);
     }
 
     // 4. Method call on a locally known receiver variable (`obj.method(...)`, `self.method(...)`).
-    if let (Some(rv_sym), Some(mname)) = (call.receiver_var, call.method_name.as_deref()) {
-        // Ignore `self.attr.method(...)` unless attr class is known — fall through to Unresolved.
-        if call.receiver_is_self_attr.is_none()
-            && let Some(cids) = var_classes.get(&rv_sym)
-            && !cids.is_empty()
-        {
-            let mut targets: Vec<FuncId> = Vec::new();
-            for &cid in cids {
-                if let Some(mfid) = lookup_method_mro(cid, mname, classes, mro_memo)
-                    && !targets.contains(&mfid)
-                {
-                    targets.push(mfid);
-                }
-            }
-            targets.sort_unstable();
-            if targets.len() == 1 {
-                return (CallResolution::Resolved(targets), true);
-            }
-            if targets.len() > 1 {
-                if targets.len() > max_poly {
-                    targets.truncate(max_poly);
-                    resolver.incomplete.insert(IncompleteSiteKey::new(
-                        file,
-                        call.origin.range,
-                        IncompleteCode::PolymorphicTargetBudgetExceeded,
-                        None,
-                    ));
-                }
-                return (CallResolution::PolymorphicMayTaint(targets), true);
-            }
+    // Ignore `self.attr.method(...)` unless attr class is known — fall through to Unresolved.
+    if let (Some(variable), Some(method)) = (call.receiver_var, call.method_name.as_deref())
+        && call.receiver_is_self_attr.is_none()
+        && let Some(classes) = ctx.var_classes.get(&variable)
+    {
+        let methods = classes
+            .iter()
+            .flat_map(|&class| ctx.methods(class, method, 0));
+        let methods: BTreeSet<FuncId> = methods.collect();
+        let targets: Vec<FuncId> = methods.into_iter().collect();
+        if targets.len() == 1 {
+            return (CallResolution::Resolved(targets), SelfArg::Bound);
+        }
+        if targets.len() > 1 {
+            return (CallResolution::PolymorphicMayTaint(targets), SelfArg::Bound);
         }
     }
 
@@ -2369,408 +2122,152 @@ fn resolve_call_site(
     let matches_project_method = call
         .method_name
         .as_deref()
-        .is_some_and(|m| project_method_names.contains(m));
+        .is_some_and(|m| ctx.project_method_names.contains(m));
     if is_direct_unknown_receiver || matches_project_method {
-        resolver.incomplete.insert(IncompleteSiteKey::new(
-            file,
-            call.origin.range,
-            IncompleteCode::DynamicDispatchOrReflection,
-            None,
-        ));
+        report(call, dynamic, resolver);
     }
-    (
-        CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-        false,
-    )
+    (CallResolution::Unresolved(dynamic), SelfArg::None)
 }
 
 fn entity_to_call_resolution(
     ctx: &CallResolveCtx<'_>,
-    entity: ResolvedEntity,
-    call_span: ByteSpan,
-    receiver_binds_self: bool,
+    call: &PyCallHint,
+    entity: &ResolvedEntity,
     resolver: &mut PyResolver<'_>,
-) -> (CallResolution, bool) {
+) -> (CallResolution, SelfArg) {
     match entity {
-        ResolvedEntity::Func(fid) => (CallResolution::Resolved(vec![fid]), receiver_binds_self),
-        ResolvedEntity::Lambda(fid, true) => (CallResolution::Resolved(vec![fid]), false),
+        ResolvedEntity::Func(fid) | ResolvedEntity::Lambda(fid, true) => {
+            (CallResolution::Resolved(vec![*fid]), SelfArg::None)
+        }
         ResolvedEntity::Lambda(fid, false) => {
-            let targets = vec![fid];
+            let targets = vec![*fid];
             let certain = false;
-            (CallResolution::Guessed { targets, certain }, false)
+            (CallResolution::Guessed { targets, certain }, SelfArg::None)
         }
-        ResolvedEntity::Class(cid) => {
-            if let Some(init_fid) = lookup_method_mro(cid, "__init__", ctx.classes, ctx.mro_memo) {
-                (CallResolution::Resolved(vec![init_fid]), true)
-            } else {
-                (CallResolution::Resolved(Vec::new()), false)
+        ResolvedEntity::Class(class) => {
+            let constructors = ctx.methods(*class, "__init__", 0);
+            let self_arg = match constructors[..] {
+                [] => SelfArg::None,
+                _ => SelfArg::Created,
+            };
+            (CallResolution::Resolved(constructors), self_arg)
+        }
+        // A direct class attribute call does NOT bind `self`.
+        ResolvedEntity::ClassAttribute(class, name) => {
+            let methods = ctx.methods(*class, name, 0);
+            if methods.is_empty() {
+                return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
+            (CallResolution::Resolved(methods), SelfArg::None)
         }
-        ResolvedEntity::ModuleGetAttr | ResolvedEntity::DynamicReflection => {
-            resolver.incomplete.insert(IncompleteSiteKey::new(
-                ctx.file,
-                call_span,
-                IncompleteCode::DynamicDispatchOrReflection,
-                None,
-            ));
-            (
-                CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-                false,
-            )
-        }
-        ResolvedEntity::Module(_) => {
-            resolver.incomplete.insert(IncompleteSiteKey::new(
-                ctx.file,
-                call_span,
-                IncompleteCode::DynamicDispatchOrReflection,
-                None,
-            ));
-            (
-                CallResolution::Unresolved(IncompleteCode::DynamicDispatchOrReflection),
-                false,
-            )
+        ResolvedEntity::ModuleGetAttr
+        | ResolvedEntity::DynamicReflection
+        | ResolvedEntity::Module => {
+            lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver)
         }
     }
 }
 
-fn is_importlib_ref(
-    file: FileId,
-    callee_name: &str,
-    local_imports: &BTreeMap<String, ModuleBinding>,
-    resolver: &PyResolver<'_>,
-) -> bool {
-    if callee_name == "importlib" || callee_name.starts_with("importlib.") {
-        return true;
-    }
-    let first = callee_name.split('.').next().unwrap_or(callee_name);
-    let binding = local_imports
-        .get(first)
-        .or_else(|| resolver.file_bindings.get(&file).and_then(|m| m.get(first)));
-    match binding {
-        Some(ModuleBinding::ModuleRef(m)) => m == "importlib" || m.starts_with("importlib."),
-        Some(ModuleBinding::FromRef {
-            module: Some(m), ..
-        }) => m == "importlib" || m.starts_with("importlib."),
-        _ => false,
-    }
+/// The orders in which Python may look through the classes of an object for a method, each with
+/// the object's own class first. There are several if a base class comes from different modules.
+#[derive(Clone, Debug)]
+struct MethodOrders {
+    orders: Vec<Vec<ClassId>>,
+    /// False if the classes do not fit together, or if there are too many orders.
+    is_complete: bool,
 }
 
-fn lookup_method_mro(
-    class_id: ClassId,
-    method: &str,
+const MAX_METHOD_ORDERS: usize = 16;
+
+fn find_method_orders(
+    class: ClassId,
     classes: &[GlobalClassInfo],
-    mro_memo: &FxHashMap<ClassId, Option<Vec<ClassId>>>,
-) -> Option<FuncId> {
-    if let Some(Some(mro)) = mro_memo.get(&class_id) {
-        for &cid in mro {
-            if let Some(&fid) = classes[cid.0].methods.get(method) {
-                return Some(fid);
-            }
-        }
-        None
-    } else {
-        classes[class_id.0].methods.get(method).copied()
-    }
-}
-
-/// Standard Python C3 linearization algorithm with cycle guard.
-fn compute_c3_mro(
-    class_id: ClassId,
-    classes: &[GlobalClassInfo],
-    memo: &mut FxHashMap<ClassId, Option<Vec<ClassId>>>,
+    memo: &mut FxHashMap<ClassId, MethodOrders>,
     visiting: &mut FxHashSet<ClassId>,
-) -> Option<Vec<ClassId>> {
-    if let Some(cached) = memo.get(&class_id) {
-        return cached.clone();
+) -> MethodOrders {
+    if let Some(known) = memo.get(&class) {
+        return known.clone();
     }
-    if !visiting.insert(class_id) {
-        memo.insert(class_id, None);
-        return None;
-    }
-
-    let bases = &classes[class_id.0].resolved_bases;
-    let mut seqs: Vec<Vec<ClassId>> = Vec::with_capacity(bases.len() + 1);
-    for &b in bases {
-        let bmro = compute_c3_mro(b, classes, memo, visiting)?;
-        seqs.push(bmro);
-    }
-    if !bases.is_empty() {
-        seqs.push(bases.clone());
-    }
-
-    let mut result = vec![class_id];
-    while seqs.iter().any(|s| !s.is_empty()) {
-        seqs.retain(|s| !s.is_empty());
-        let mut chosen = None;
-        for seq in &seqs {
-            let head = seq[0];
-            let in_any_tail = seqs.iter().any(|other| other[1..].contains(&head));
-            if !in_any_tail {
-                chosen = Some(head);
-                break;
-            }
-        }
-        let Some(c) = chosen else {
-            visiting.remove(&class_id);
-            memo.insert(class_id, None);
-            return None;
+    if !visiting.insert(class) {
+        return MethodOrders {
+            orders: vec![vec![class]],
+            is_complete: false,
         };
-        result.push(c);
-        for seq in &mut seqs {
-            if seq.first() == Some(&c) {
-                seq.remove(0);
+    }
+    let mut is_complete = true;
+    // For each choice of base classes, the order of each.
+    let mut choices: Vec<Vec<Vec<ClassId>>> = vec![Vec::new()];
+    for base in &classes[class.0].resolved_bases {
+        let mut of_base = Vec::new();
+        for &class in base {
+            let found = find_method_orders(class, classes, memo, visiting);
+            is_complete &= found.is_complete;
+            of_base.extend(found.orders);
+        }
+        let (count, all) = (choices.len(), choices.len() * of_base.len());
+        // If there are too many, each order at least once.
+        let pairs: Vec<(usize, usize)> = if all <= MAX_METHOD_ORDERS {
+            (0..all).map(|at| (at % count, at / count)).collect()
+        } else {
+            is_complete = false;
+            let longer = count.max(of_base.len()).min(MAX_METHOD_ORDERS);
+            (0..longer)
+                .map(|at| (at % count, at % of_base.len()))
+                .collect()
+        };
+        let longer = pairs.into_iter().map(|(choice, order)| {
+            let mut longer = choices[choice].clone();
+            longer.push(of_base[order].clone());
+            longer
+        });
+        choices = longer.collect();
+    }
+    let mut orders = Vec::new();
+    for bases in choices {
+        match merge_c3(bases) {
+            Some(order) if !order.contains(&class) => orders.push([&[class], &*order].concat()),
+            _ => is_complete = false,
+        }
+    }
+    if orders.is_empty() {
+        orders.push(vec![class]);
+    }
+    let found = MethodOrders {
+        orders,
+        is_complete,
+    };
+    visiting.remove(&class);
+    memo.insert(class, found.clone());
+    found
+}
+
+/// The order of the classes behind some base classes, each given with its own order.
+fn merge_c3(bases: Vec<Vec<ClassId>>) -> Option<Vec<ClassId>> {
+    let direct = bases.iter().map(|order| order[0]).collect();
+    let mut orders = bases;
+    orders.push(direct);
+    let mut merged = Vec::new();
+    loop {
+        orders.retain(|order| !order.is_empty());
+        if orders.is_empty() {
+            return Some(merged);
+        }
+        let is_later = |class| orders.iter().any(|order| order[1..].contains(&class));
+        let mut firsts = orders.iter().map(|order| order[0]);
+        let next = firsts.find(|&class| !is_later(class))?;
+        merged.push(next);
+        for order in &mut orders {
+            if order[0] == next {
+                order.remove(0);
             }
         }
     }
-
-    visiting.remove(&class_id);
-    memo.insert(class_id, Some(result.clone()));
-    Some(result)
 }
 
 struct ParallelCallResolutionOut {
     sites: Vec<(CallSiteKey, CallSiteMeta)>,
     incomplete: FxHashSet<IncompleteSiteKey>,
     missing_modules: FxHashSet<String>,
-}
-
-struct PyResolver<'a> {
-    modules: &'a PythonModules,
-    /// Modules that were looked for and are not in the project.
-    missing: &'a mut FxHashSet<String>,
-    file_exports: &'a FxHashMap<FileId, PyFileExportTable>,
-    file_top_classes: &'a FxHashMap<FileId, BTreeMap<String, ClassId>>,
-    file_top_funcs: &'a FxHashMap<FileId, BTreeMap<String, FuncId>>,
-    file_bindings: &'a FxHashMap<FileId, BTreeMap<String, ModuleBinding>>,
-    file_wildcards: &'a FxHashMap<FileId, Vec<(usize, Option<String>)>>,
-    incomplete: &'a mut FxHashSet<IncompleteSiteKey>,
-}
-
-const MAX_RESOLVE_DEPTH: u32 = 16;
-
-impl<'a> PyResolver<'a> {
-    /// The module an import in `file` names.
-    fn imported_module(
-        &mut self,
-        file: FileId,
-        level: usize,
-        module: Option<&str>,
-    ) -> Option<PythonModule> {
-        let module = module.unwrap_or("");
-        let (name, found) = match level {
-            0 => (module.to_string(), self.modules.find_likely(file, module)),
-            _ => self.modules.relative(file, level, module)?,
-        };
-        if found.is_none() {
-            self.missing.insert(name);
-        }
-        found
-    }
-
-    /// `module.name`, or a module of that name in the package.
-    fn resolve_in_module(
-        &mut self,
-        module: PythonModule,
-        name: &str,
-        depth: u32,
-    ) -> Option<ResolvedEntity> {
-        if let Some(file) = module.file
-            && let Some(found) = self.resolve_attr_in_file(file, name, depth)
-        {
-            return Some(found);
-        }
-        let child = self.modules.child(&module, name)?;
-        child.file.map(ResolvedEntity::Module)
-    }
-
-    /// What the name of a callee means in the function it is called in.
-    fn resolve_callee(
-        &mut self,
-        file: FileId,
-        callee: CalleeMeaning<'_>,
-        imports: VisibleImports<'_>,
-    ) -> Option<ResolvedEntity> {
-        self.resolve_dotted_in_file(file, callee.outside()?, Some(imports.of(callee)), 0)
-    }
-
-    fn resolve_dotted_in_file(
-        &mut self,
-        file: FileId,
-        dotted: &str,
-        local_imports: Option<&BTreeMap<String, ModuleBinding>>,
-        depth: u32,
-    ) -> Option<ResolvedEntity> {
-        if depth > MAX_RESOLVE_DEPTH {
-            return None;
-        }
-        let parts: Vec<&str> = dotted.split('.').collect();
-        if parts.is_empty() {
-            return None;
-        }
-
-        // Try longest matching import alias prefix first (handles `import a.b.c`).
-        for prefix_len in (1..=parts.len()).rev() {
-            let prefix = parts[..prefix_len].join(".");
-            let tail = &parts[prefix_len..];
-            let binding = local_imports
-                .and_then(|m| m.get(&prefix).cloned())
-                .or_else(|| {
-                    self.file_bindings
-                        .get(&file)
-                        .and_then(|m| m.get(&prefix).cloned())
-                });
-            if let Some(b) = binding {
-                let head = self.resolve_binding(file, b, depth + 1)?;
-                return self.follow_tail(head, tail, depth + 1);
-            }
-        }
-
-        // Not in direct imports — resolve the first segment as local def/alias/wildcard export.
-        let head = self.resolve_attr_in_file(file, parts[0], depth + 1)?;
-        // Within the file, `nesting` knows better which variable is meant and what it may hold.
-        if let ResolvedEntity::Lambda(..) = head
-            && depth == 0
-            && self.file_exports[&file].lambdas.contains_key(parts[0])
-        {
-            return None;
-        }
-        self.follow_tail(head, &parts[1..], depth + 1)
-    }
-
-    /// What a name that `file` imports is.
-    fn resolve_binding(
-        &mut self,
-        file: FileId,
-        binding: ModuleBinding,
-        depth: u32,
-    ) -> Option<ResolvedEntity> {
-        let is_importlib = |name: &str| name == "importlib" || name.starts_with("importlib.");
-        match binding {
-            ModuleBinding::ModuleRef(module) if is_importlib(&module) => {
-                Some(ResolvedEntity::DynamicReflection)
-            }
-            ModuleBinding::ModuleRef(module) => {
-                let module = self.imported_module(file, 0, Some(&module))?;
-                module.file.map(ResolvedEntity::Module)
-            }
-            ModuleBinding::FromRef {
-                level: 0, module, ..
-            } if module.as_deref().is_some_and(is_importlib) => {
-                Some(ResolvedEntity::DynamicReflection)
-            }
-            ModuleBinding::FromRef {
-                level,
-                module,
-                attr,
-            } => {
-                let module = self.imported_module(file, level, module.as_deref())?;
-                self.resolve_in_module(module, &attr, depth)
-            }
-        }
-    }
-
-    fn follow_tail(
-        &mut self,
-        mut cur: ResolvedEntity,
-        tail: &[&str],
-        depth: u32,
-    ) -> Option<ResolvedEntity> {
-        if depth > MAX_RESOLVE_DEPTH {
-            return None;
-        }
-        for &seg in tail {
-            match cur {
-                ResolvedEntity::Module(mod_file) => {
-                    if let Some(next) = self.resolve_attr_in_file(mod_file, seg, depth + 1) {
-                        cur = next;
-                    } else {
-                        // Try submodule `mod.seg` if `mod` is a package.
-                        let sub_file = self.modules.child_of(mod_file, seg)?.file?;
-                        cur = ResolvedEntity::Module(sub_file);
-                    }
-                }
-                ResolvedEntity::Class(_cid) => {
-                    // Class attribute call `MyClass.method(...)` handled below? Wait: resolve method directly on class!
-                    return None;
-                }
-                ResolvedEntity::DynamicReflection => {
-                    return Some(ResolvedEntity::DynamicReflection);
-                }
-                ResolvedEntity::ModuleGetAttr => return Some(ResolvedEntity::ModuleGetAttr),
-                ResolvedEntity::Func(_) | ResolvedEntity::Lambda(..) => return None,
-            }
-        }
-        Some(cur)
-    }
-
-    fn resolve_attr_in_file(
-        &mut self,
-        file: FileId,
-        name: &str,
-        depth: u32,
-    ) -> Option<ResolvedEntity> {
-        if depth > MAX_RESOLVE_DEPTH {
-            return None;
-        }
-        if let Some(&fid) = self.file_top_funcs.get(&file).and_then(|m| m.get(name)) {
-            return Some(ResolvedEntity::Func(fid));
-        }
-        if let Some(&cid) = self.file_top_classes.get(&file).and_then(|m| m.get(name)) {
-            return Some(ResolvedEntity::Class(cid));
-        }
-
-        let exports = self.file_exports.get(&file)?;
-        if let Some(&(fid, is_only)) = exports.lambdas.get(name) {
-            return Some(ResolvedEntity::Lambda(fid, is_only));
-        }
-        // Module-level alias `x = y`.
-        if let Some(alias_target) = exports.module_aliases.get(name).cloned()
-            && alias_target != name
-        {
-            return self.resolve_dotted_in_file(file, &alias_target, None, depth + 1);
-        }
-
-        // Imported/re-exported binding in this file (e.g., `__init__.py`).
-        if let Some(binding) = self
-            .file_bindings
-            .get(&file)
-            .and_then(|m| m.get(name).cloned())
-        {
-            return self.resolve_binding(file, binding, depth + 1);
-        }
-
-        // Wildcard imports `from m import *` honoring static `__all__`!
-        let wildcards = self.file_wildcards.get(&file).cloned().unwrap_or_default();
-        // The last one that has the name replaces the others.
-        for (level, module) in wildcards.into_iter().rev() {
-            let target = self.imported_module(file, level, module.as_deref());
-            let Some(target_file) = target.and_then(|module| module.file) else {
-                continue;
-            };
-            let Some(target_exports) = self.file_exports.get(&target_file) else {
-                continue;
-            };
-            let exported = match &target_exports.all_exports {
-                Some(all) => all.iter().any(|e| e == name),
-                None => !name.starts_with('_'),
-            };
-            if exported && let Some(ent) = self.resolve_attr_in_file(target_file, name, depth + 1) {
-                return Some(ent);
-            }
-        }
-
-        // PEP 562 module `__getattr__`: unresolved attribute lookups on this module
-        // resolve to `ModuleGetAttr` -> `Unresolved(DynamicDispatchOrReflection)`.
-        if self
-            .file_exports
-            .get(&file)
-            .is_some_and(|e| e.has_module_getattr)
-        {
-            return Some(ResolvedEntity::ModuleGetAttr);
-        }
-
-        None
-    }
 }
 
 /// Notes where modules that the project lacks would have been, so that watching sees them come.
@@ -3005,43 +2502,46 @@ mod tests {
         );
     }
 
+    /// The method orders of the last class. Each class comes with what each of its bases may be.
+    fn orders_of_last(bases: &[&[&[usize]]]) -> MethodOrders {
+        let class = |bases: &&[&[usize]]| GlobalClassInfo {
+            file: FileId(0),
+            raw_bases: vec![],
+            resolved_bases: bases
+                .iter()
+                .map(|base| base.iter().copied().map(ClassId).collect())
+                .collect(),
+            methods: BTreeMap::new(),
+            origin: OriginSpan::direct(FileId(0), ByteSpan::new(0, 1)),
+        };
+        let classes: Vec<_> = bases.iter().map(class).collect();
+        let last = ClassId(classes.len() - 1);
+        let (mut memo, mut visiting) = (FxHashMap::default(), FxHashSet::default());
+        find_method_orders(last, &classes, &mut memo, &mut visiting)
+    }
+
     #[test]
     fn c3_mro_linearizes_diamond_inheritance() {
         // D(B, C), B(A), C(A), A() -> [D, B, C, A]
-        let origin = OriginSpan::direct(FileId(0), ByteSpan::new(0, 1));
-        let classes = vec![
-            GlobalClassInfo {
-                file: FileId(0),
-                raw_bases: vec![],
-                resolved_bases: vec![],
-                methods: BTreeMap::new(),
-                origin,
-            },
-            GlobalClassInfo {
-                file: FileId(0),
-                raw_bases: vec!["A".into()],
-                resolved_bases: vec![ClassId(0)],
-                methods: BTreeMap::new(),
-                origin,
-            },
-            GlobalClassInfo {
-                file: FileId(0),
-                raw_bases: vec!["A".into()],
-                resolved_bases: vec![ClassId(0)],
-                methods: BTreeMap::new(),
-                origin,
-            },
-            GlobalClassInfo {
-                file: FileId(0),
-                raw_bases: vec!["B".into(), "C".into()],
-                resolved_bases: vec![ClassId(1), ClassId(2)],
-                methods: BTreeMap::new(),
-                origin,
-            },
-        ];
-        let mut memo = FxHashMap::default();
-        let mut visiting = FxHashSet::default();
-        let mro = compute_c3_mro(ClassId(3), &classes, &mut memo, &mut visiting).unwrap();
-        assert_eq!(mro, vec![ClassId(3), ClassId(1), ClassId(2), ClassId(0)]);
+        let found = orders_of_last(&[&[], &[&[0]], &[&[0]], &[&[1], &[2]]]);
+        assert_eq!(found.orders, [[3, 1, 2, 0].map(ClassId)]);
+        assert!(found.is_complete);
+    }
+
+    #[test]
+    fn a_base_class_from_two_modules_gives_two_method_orders() {
+        let found = orders_of_last(&[&[], &[], &[&[0, 1]], &[&[2]]]);
+        assert_eq!(found.orders, [[3, 2, 0], [3, 2, 1]].map(|o| o.map(ClassId)));
+        assert!(found.is_complete);
+    }
+
+    #[test]
+    fn classes_that_do_not_fit_together_are_told() {
+        // A class that is its own base, and `C(A, B)` with `B(A)`.
+        for bases in [&[&[&[0][..]][..]][..], &[&[], &[&[0]], &[&[0], &[1]]]] {
+            let found = orders_of_last(bases);
+            assert_eq!(found.orders, [[ClassId(bases.len() - 1)]]);
+            assert!(!found.is_complete);
+        }
     }
 }

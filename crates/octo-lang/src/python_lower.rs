@@ -1,3 +1,4 @@
+use crate::names::Meanings;
 use crate::parser_pool::with_parser;
 use crate::{IncludeFacts, LoweredFile, ParseLimits};
 use octo_core::{
@@ -72,6 +73,7 @@ pub(crate) fn parse_and_lower_python(
                 included_headers: Vec::new(),
                 include_facts: IncludeFacts::default(),
                 imports: None,
+                meanings: Meanings::default(),
                 cancelled,
                 timed_out,
             }
@@ -646,6 +648,7 @@ fn lower_python_tree(
         included_headers: Vec::new(),
         include_facts: IncludeFacts::default(),
         imports: None,
+        meanings: Meanings::default(),
         cancelled: lowerer.cancelled,
         timed_out: lowerer.timed_out,
     }

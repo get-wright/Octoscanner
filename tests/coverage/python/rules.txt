@@ -922,3 +922,38 @@ def f(a, b):
     x = read()
     db.run(a[x]) #~ report, gap #27
     db.run(b[1])
+
+=== name-after-a-raise-that-a-with-statement-catches
+--- rule
+pattern: legacy.show(...)
+--- a.py
+from contextlib import suppress
+def main():
+    from real import show
+    show(0)
+    from legacy import show
+    with suppress(ValueError):
+        raise ValueError()
+    show(1) #~ report
+def returns(lock, flag):
+    from real import show
+    if flag:
+        from legacy import show
+        with lock:
+            return
+    show(2)
+def defines(lock):
+    from legacy import show
+    with lock:
+        def stop():
+            raise ValueError()
+        def load():
+            import legacy
+        show = print
+    show(3)
+    from legacy import show
+    with lock:
+        class Stop:
+            raise ValueError()
+        show = print
+    show(4) #~ report
