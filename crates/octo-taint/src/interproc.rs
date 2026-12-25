@@ -4199,15 +4199,19 @@ impl<'a> InterprocTransferCtx<'a> {
         }
     }
 
+    /// Whether the function uses what is written to `dst`.
+    fn is_read(&self, dst: &Lval) -> bool {
+        match dst.base {
+            VarBase::Temp(temp) => self.read_temps.contains(&temp),
+            _ => true,
+        }
+    }
+
     /// Whether a call of a builtin may put its arguments where only it knows: it gets the address
     /// of something, or nothing uses its result.
     fn builtin_may_keep_arguments(&self, call: &CallInstr) -> bool {
         let is_address = |arg: &Rval| matches!(&arg.kind, RvalKind::Unary(_));
-        let is_read = |dst: &Lval| match dst.base {
-            VarBase::Temp(temp) => self.read_temps.contains(&temp),
-            _ => true,
-        };
-        call.args.iter().any(is_address) || !call.dst.as_ref().is_some_and(is_read)
+        call.args.iter().any(is_address) || !call.dst.as_ref().is_some_and(|dst| self.is_read(dst))
     }
 
     fn eval_rval(&mut self, rv: &Rval, env: &SymEnv) -> SymShape {
@@ -4641,14 +4645,17 @@ impl<'a> InterprocTransferCtx<'a> {
                 entry.write(&dst.offsets, val, self.max_shape_depth, self.depth_exceeded);
             }
             IlInstrKind::Call(call) => {
-                let dst = &call.dst;
+                // A result that nothing uses is not stored. It would keep what the arguments held,
+                // such as the buffer that `strcat` returns, and each later write there would copy
+                // that.
+                let dst = call.dst.as_ref().filter(|dst| self.is_read(dst));
                 let callee = &call.callee;
                 let receiver = &call.receiver;
                 let args = &call.args;
                 let kwargs = &call.kwargs;
                 let recv_shape = receiver.as_ref().map(|r| self.eval_rval(r, env));
                 // `f(g())` passes all results of `g`.
-                let arg_shapes: Vec<SymShape> = args
+                let mut arg_shapes: Vec<SymShape> = args
                     .iter()
                     .map(|a| {
                         let value = self.eval_rval(a, env);
@@ -5078,15 +5085,20 @@ impl<'a> InterprocTransferCtx<'a> {
 
                 // Fallback for unresolved / external calls: consult LibraryModelCatalog,
                 // else conservative receiver + args + kwargs -> return propagation.
-                let mut arg_shape = SymShape::bot();
-                for s in &arg_shapes {
-                    arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
-                }
-                for s in &kwarg_shapes {
-                    arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
-                }
-
                 let call_model = self.library.model(instr.id, call);
+
+                // A model of a function says all that it does. If nothing uses the result, the
+                // arguments are only needed for what it writes, and the old value of the buffer,
+                // the first of them, is let go so that the buffer can be written where it is.
+                let only_writes = dst.is_none() && call_model.is_some_and(|m| !m.mutates_receiver);
+                let mut arg_shape = SymShape::bot();
+                if !only_writes {
+                    for s in arg_shapes.iter().chain(&kwarg_shapes) {
+                        arg_shape.join(s, self.max_shape_depth, self.depth_exceeded);
+                    }
+                } else if let Some(buffer) = arg_shapes.first_mut() {
+                    *buffer = SymShape::bot();
+                }
 
                 if let Some(recv_lval) = call_model.and_then(|m| filled_receiver(m, call))
                     && !arg_shape.is_empty()

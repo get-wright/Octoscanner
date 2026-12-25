@@ -1042,3 +1042,27 @@ int main() {
     f(fixed);
     g(fixed);
 }
+
+=== library-function-under-the-name-of-a-namespace
+#include <cstring>
+namespace s = std;
+namespace n { using ::strcpy; }
+int main() {
+    char a[64], b[64];
+    s::strcpy(a, src());
+    sink(a); //~ report
+    n::strcpy(b, src());
+    sink(b); //~ report
+}
+
+=== result-of-a-call-that-fills-a-buffer
+#include <cstring>
+int main() {
+    char a[64] = "", b[64];
+    strcat(a, "x");
+    sink(strcat(a, src())); //~ report
+    char *p = strcpy(b, a);
+    sink(p); //~ report
+    strcat(a, "y");
+    sink(a); //~ report
+}

@@ -4,7 +4,7 @@ use crate::rule::Severity;
 use crate::span::{ByteSpan, LineIndex};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 /// Current JSON report schema version.
@@ -288,6 +288,8 @@ pub fn build_scan_report(
     let mut seen_cross_file: FxHashMap<(RuleId, FileId, ByteSpan, FileId, ByteSpan), usize> =
         FxHashMap::default();
     let mut findings: Vec<Finding> = Vec::with_capacity(raw_findings.len());
+    // The findings that got steps of others, whose traces are sorted when all are there.
+    let mut merged: BTreeSet<usize> = BTreeSet::new();
 
     let resolve_span = |file: FileId,
                         span: ByteSpan,
@@ -363,7 +365,7 @@ pub fn build_scan_report(
                             existing.trace.push(step);
                         }
                     }
-                    sort_trace_steps(&mut existing.trace);
+                    merged.insert(existing_idx);
                 }
                 continue;
             }
@@ -385,6 +387,9 @@ pub fn build_scan_report(
             end_col,
             trace,
         });
+    }
+    for idx in merged {
+        sort_trace_steps(&mut findings[idx].trace);
     }
 
     fn finding_src_key(f: &Finding) -> Option<(&str, u32, u32)> {
