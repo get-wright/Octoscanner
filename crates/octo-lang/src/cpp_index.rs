@@ -13,7 +13,7 @@
 use crate::c_index::{is_known_c_stdlib_fn, names_given_to_others, unknown_callee_resolution};
 use crate::cpp_cfg::{
     CppCallKind, CppFileCfgs, CppProjectTypes, as_namespace_def, extract_class_name,
-    extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node,
+    extract_declarator_ident, find_class_body, find_func_def_header, is_cpp_name_node, is_fn_proto,
     is_template_decl, lower_cpp_file_with_types, normalize_cpp_type, short_cpp_name, strip_ptr,
     strip_template_args, without_value,
 };
@@ -37,10 +37,10 @@ pub struct CppClassSummary {
     pub short_name: String,
     pub bases: Vec<String>,
     pub virtual_methods: BTreeSet<String>,
-    /// Names of the fields and methods the class itself declares, and whether the class has their
-    /// body, sorted. Overloads may be there with and without one. `Base::f` stands for `using Base::f;`. `None` if this is only a declaration of
+    /// Names of the fields and methods the class itself declares, and where their body is, sorted.
+    /// Each overload counts. `Base::f` stands for `using Base::f;`. `None` if this is only a declaration of
     /// the class.
-    pub members: Option<Vec<(String, bool)>>,
+    pub members: Option<Vec<(String, Body)>>,
 }
 
 /// Lightweight per-call hint extracted from a C++ `FunctionCfg`.
@@ -56,6 +56,15 @@ pub struct CppCallHint {
     pub arg_types: Vec<Option<String>>,
     pub receiver_type: Option<String>,
     pub origin: OriginSpan,
+}
+
+/// Where the body of a member is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Body {
+    InClass,
+    Elsewhere,
+    /// It needs none: `= 0`, `= default` or `= delete`.
+    Without,
 }
 
 /// Lightweight per-callable summary extracted from a C++ translation unit.
@@ -77,6 +86,7 @@ pub struct CppFuncSummary {
     pub default_count: usize,
     /// Whether the parameters end with `...` or a parameter pack.
     pub takes_more: bool,
+    pub is_const: bool,
     pub is_method: bool,
     pub is_virtual: bool,
     pub is_override: bool,
@@ -250,6 +260,7 @@ fn extract_summary_from_lowered(
             param_types: meta.param_types.clone(),
             default_count: meta.default_count,
             takes_more: meta.takes_more,
+            is_const: meta.is_const,
             is_method: meta.is_method,
             is_virtual: meta.is_virtual,
             is_override: meta.is_override,
@@ -279,35 +290,51 @@ fn extract_summary_from_lowered(
 }
 
 /// What the class with this `body` declares itself, see [`CppClassSummary::members`].
-fn class_members(ast: &NormalizedAst, body: AstNodeId) -> Vec<(String, bool)> {
+fn class_members(ast: &NormalizedAst, body: AstNodeId) -> Vec<(String, Body)> {
     let mut members = Vec::new();
     let mut pending = ast.child_ids(body).to_vec();
     while let Some(member) = pending.pop() {
         let kids = ast.child_ids(member);
+        // The `0` of `= 0` stands alone in the declaration of a method.
+        let end = kids.last().map_or("", |&last| ast.node_text(last).trim());
+        let is_without = end.starts_with('=') || end == "0";
         if ast.node(member).kind == AstNodeKind::FunctionDef {
             if let Some((Some(name), _, _)) = find_func_def_header(ast, member) {
-                members.push((name, true));
+                let body = if is_without {
+                    Body::Without
+                } else {
+                    Body::InClass
+                };
+                members.push((name, body));
             }
         } else if is_template_decl(ast, member) {
             pending.extend(kids);
         } else if ast.node(member).kind == AstNodeKind::Import {
             let names = kids.iter().filter(|&&kid| is_cpp_name_node(ast, kid));
-            members.extend(names.map(|&name| (ast.node_text(name).trim().to_string(), false)));
+            let names = names.map(|&name| ast.node_text(name).trim().to_string());
+            members.extend(names.map(|name| (name, Body::Elsewhere)));
         } else {
             let declarators = kids
                 .iter()
                 .filter(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)
                 .skip(1);
             for &declarator in declarators {
-                let target = without_value(ast, declarator);
-                if let Some(name) = target.and_then(|t| extract_declarator_ident(ast, t, false)) {
-                    members.push((ast.node_text(name).trim().to_string(), false));
+                let Some(target) = without_value(ast, declarator) else {
+                    continue;
+                };
+                let is_pure = is_without && is_fn_proto(ast, target);
+                let body = if is_pure {
+                    Body::Without
+                } else {
+                    Body::Elsewhere
+                };
+                if let Some(name) = extract_declarator_ident(ast, target, false) {
+                    members.push((ast.node_text(name).trim().to_string(), body));
                 }
             }
         }
     }
     members.sort_unstable();
-    members.dedup();
     members.shrink_to_fit();
     members
 }
@@ -736,13 +763,6 @@ pub fn build_cpp_program_model_from_summaries(
             .collect()
     };
 
-    // Helper: whether `class` has a method `name` without a body in the class.
-    let declares_only = |class: &str, name: &str| -> bool {
-        let definitions = classes_named.get(class).into_iter().flatten();
-        let mut members = definitions.flat_map(|class| class.members.iter().flatten());
-        members.any(|(member, has_body)| member == name && !has_body)
-    };
-
     let is_method_virtual_in_hierarchy = |root_cls: &str, method: &str| -> bool {
         // Check root + bases.
         for cls in transitive_bases(root_cls) {
@@ -797,6 +817,104 @@ pub fn build_cpp_program_model_from_summaries(
         targets.dedup();
         targets
     };
+
+    // Helper: whether two types of parameters are the same. `None` if a name may stand for any.
+    let same_type = |a: (&str, &str), b: (&str, &str)| -> Option<bool> {
+        let [(a, is_changed_a, known_a), (b, is_changed_b, known_b)] =
+            [a, b].map(|(ty, namespace)| {
+                let name = normalize_cpp_type(ty);
+                let base = name.trim_end_matches('*');
+                let class = resolve_class_name(base, namespace);
+                let is_known = !base.contains('<')
+                    && (base == "void"
+                        || class_bases.contains_key(&class)
+                        || base.starts_with("std::") && !is_number_type(base));
+                let words = basic_type(base).map(|words| words.join(" "));
+                let known = words.or_else(|| is_known.then_some(class));
+                let depth = name.len() - base.len();
+                (
+                    name.clone(),
+                    ty.ends_with('&'),
+                    known.map(|known| (known, depth)),
+                )
+            });
+        let is_same = match (known_a, known_b) {
+            _ if without_std_prefix(&a) == without_std_prefix(&b) => true,
+            (Some(a), Some(b)) => a == b,
+            _ => return None,
+        };
+        Some(is_same && is_changed_a == is_changed_b)
+    };
+
+    // Helper: whether two methods have the same signature, so that one hides or overrides the other.
+    let same_signature = |a: usize, b: usize| -> Option<bool> {
+        let [a, b] = [a, b].map(|idx| indexed_funcs[idx].f);
+        let has_same_form = a.param_types.len() == b.param_types.len()
+            && (a.takes_more, a.is_const) == (b.takes_more, b.is_const);
+        let pairs = a.param_types.iter().zip(&b.param_types);
+        let same: Vec<Option<bool>> = pairs
+            .map(|(x, y)| same_type((x, &a.namespace), (y, &b.namespace)))
+            .collect();
+        if !has_same_form || same.contains(&Some(false)) {
+            return Some(false);
+        }
+        (!same.contains(&None)).then_some(true)
+    };
+
+    let methods_of = |class: &str, name: &str| -> &[usize] {
+        let methods = methods_by_class_name.get(&(class.to_string(), name.to_string()));
+        methods.map_or(&[], Vec::as_slice)
+    };
+
+    // Helper: where the bodies of the members `name` are that the class itself declares.
+    let declared = |class: &str, name: &str| -> Vec<Body> {
+        let definitions = classes_named.get(class).into_iter().flatten();
+        let members = definitions.map(|class| {
+            let members = class.members.iter().flatten();
+            let same_name = members.filter(|(member, _)| member == name);
+            same_name.map(|(_, body)| *body).collect::<Vec<_>>()
+        });
+        members.max_by_key(Vec::len).unwrap_or_default()
+    };
+
+    // Helper: whether `class` declares a method `name` whose body is not in the scan.
+    let lacks_body = |class: &str, name: &str| -> bool {
+        let bodies = methods_of(class, name).iter().map(|&idx| {
+            let origin = indexed_funcs[idx].f.origin;
+            (origin.file, origin.range)
+        });
+        let mut declared = declared(class, name);
+        declared.retain(|&body| body != Body::Without);
+        declared.len() > bodies.collect::<BTreeSet<_>>().len()
+    };
+
+    // Helper: the methods `name` of `subclass` that override the method `base` of `class`, and
+    // whether that is sure.
+    let overrides_of =
+        |base: usize, class: &str, subclass: &str, name: &str| -> (Vec<usize>, bool) {
+            let which = |same: Option<bool>| -> Vec<usize> {
+                let methods = methods_of(subclass, name).iter().copied();
+                methods
+                    .filter(|&idx| same_signature(base, idx) == same)
+                    .collect()
+            };
+            let same = which(Some(true));
+            if !same.is_empty() {
+                return (same, true);
+            }
+            // One of them may have another name for the same type, unless it overrides another method.
+            let mut open = which(None);
+            let classes = transitive_bases(class);
+            open.retain(|&idx| {
+                let mut others = classes.iter().flat_map(|class| methods_of(class, name));
+                !others.any(|&other| {
+                    same_signature(other, idx) == Some(true)
+                        && same_signature(other, base) == Some(false)
+                })
+            });
+            let is_sure = open.is_empty();
+            (open, is_sure)
+        };
 
     // Helper: the overloads among `visible` that fit (NO ADL), and how well they do.
     let best_overloads =
@@ -899,8 +1017,8 @@ pub fn build_cpp_program_model_from_summaries(
             .collect();
         // A member that the class only declares goes by `C::f`.
         for class in &s.classes {
-            for (name, has_body) in class.members.iter().flatten() {
-                if !has_body && functions.contains(name.as_str()) {
+            for (name, body) in class.members.iter().flatten() {
+                if *body == Body::Elsewhere && functions.contains(name.as_str()) {
                     other_names.push(format!("{}::{name}", class.short_name).into());
                 }
             }
@@ -1182,11 +1300,6 @@ pub fn build_cpp_program_model_from_summaries(
                     let mut methods: Vec<usize> = Vec::new();
                     let mut certain = None;
                     let mut in_doubt = false;
-                    let has_same_params = |a: usize, b: usize| {
-                        let [a, b] = [a, b].map(|idx| indexed_funcs[idx].f.param_types.iter());
-                        a.map(|ty| signature_type(ty))
-                            .eq(b.map(|ty| signature_type(ty)))
-                    };
                     // Adds the methods of `class` that fit. Returns whether one surely does.
                     let mut add_methods_of = |class: String, target_fids: &mut Vec<usize>| {
                         let member = format!("{}::{method_short}", short_cpp_name(&class));
@@ -1209,7 +1322,7 @@ pub fn build_cpp_program_model_from_summaries(
                         // One with the same parameters in a class before hides it.
                         let is_hidden = |idx: &usize| {
                             let mut before = target_fids.iter();
-                            before.any(|&other| has_same_params(other, *idx))
+                            before.any(|&other| same_signature(other, *idx) == Some(true))
                         };
                         let targets = found.targets.iter().map(|func| func.0 as usize);
                         let shown: Vec<usize> = targets.filter(|idx| !is_hidden(idx)).collect();
@@ -1218,19 +1331,25 @@ pub fn build_cpp_program_model_from_summaries(
                     };
                     // The closest class in `cls` -> bases chain hides its bases, except those that
                     // `using Base::f;` names.
+                    let mut is_guess = false;
+                    let mut is_only_declared = false;
                     let mut classes = VecDeque::from(transitive_bases(&cls));
                     while let Some(class) = classes.pop_front() {
                         let bases = transitive_bases(&class);
                         let used = classes_used(&class, &method_short);
-                        if add_methods_of(class, &mut methods) || !used.is_empty() {
+                        let own = declared(&class, &method_short);
+                        let hides_bases = used.is_empty() && !own.is_empty();
+                        let is_found = add_methods_of(class, &mut methods);
+                        is_only_declared |= own.iter().any(|&body| body != Body::InClass);
+                        // What the class hides is only a guess, for lack of the method that is meant.
+                        let is_pure = own.iter().all(|&body| body == Body::Without);
+                        is_guess |= hides_bases && !is_found && !is_pure;
+                        if is_found || !used.is_empty() || hides_bases && is_pure {
                             classes.retain(|class| used.contains(class) || !bases.contains(class));
                         }
                     }
                     // Only the overrides are in sight of a method that a base just declares.
-                    let is_declared = |class: &String| declares_only(class, &method_short);
-                    if is_virt
-                        && (methods.is_empty() || transitive_bases(&cls).iter().any(is_declared))
-                    {
+                    if is_virt && (methods.is_empty() || is_only_declared) {
                         for sub in transitive_subclasses(&cls) {
                             add_methods_of(sub, &mut methods);
                         }
@@ -1243,25 +1362,38 @@ pub fn build_cpp_program_model_from_summaries(
                         // Bounded project CHA: what overrides them, whatever defaults it repeats.
                         let mut chosen: Vec<usize> =
                             target_fids.iter().map(|func| func.0 as usize).collect();
-                        let is_override = |&idx: &usize| {
-                            let cand = &indexed_funcs[idx];
-                            (!cand.f.is_internal || cand.file == summary.file_id)
-                                && target_fids
-                                    .iter()
-                                    .any(|base| has_same_params(base.0 as usize, idx))
-                        };
-                        for sub in transitive_subclasses(&cls) {
-                            let methods = methods_by_class_name.get(&(sub, method_short.clone()));
-                            chosen.extend(
-                                methods
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|&idx| is_override(idx)),
-                            );
+                        for sub in transitive_subclasses(&cls)
+                            .iter()
+                            .filter(|sub| **sub != cls)
+                        {
+                            for base in &target_fids {
+                                let (mut overrides, is_sure) =
+                                    overrides_of(base.0 as usize, &cls, sub, &method_short);
+                                // Which base an internal class of another file has is not known.
+                                let found = overrides.len();
+                                overrides.retain(|&idx| {
+                                    let cand = &indexed_funcs[idx];
+                                    !cand.f.is_internal || cand.file == summary.file_id
+                                });
+                                if !is_sure
+                                    || overrides.len() < found
+                                    || lacks_body(sub, &method_short)
+                                {
+                                    certain = Some(false);
+                                }
+                                chosen.extend(overrides);
+                            }
                         }
                         target_fids = without_copies(&chosen, summary.file_id);
                     }
-                    if in_doubt && fit > Fit::Unknown {
+                    let mut chain = transitive_bases(&cls).into_iter();
+                    let lacks_one = chain.any(|class| lacks_body(&class, &method_short));
+                    let uses_default = target_fids.iter().any(|func| {
+                        indexed_funcs[func.0 as usize].f.explicit_param_count > call.arg_types.len()
+                    });
+                    is_guess |= in_doubt && fit > Fit::Unknown;
+                    is_guess |= lacks_one && (fit != Fit::Exact || uses_default);
+                    if is_guess {
                         certain = Some(false);
                     }
                     let class_of =
@@ -1480,13 +1612,6 @@ fn is_number_type(ty: &str) -> bool {
     !ty.is_empty() && ty.split(' ').all(is_number_type_word)
 }
 
-/// The type of a parameter in the form in which two declarations of a function are compared, and
-/// whether it is a reference to something that may change.
-fn signature_type(ty: &str) -> (String, bool) {
-    let name = normalize_cpp_type(ty);
-    (without_std_prefix(&name).to_string(), ty.ends_with('&'))
-}
-
 /// The words of the basic type that `ty` is or points to, such that two spellings are equal.
 fn basic_type(ty: &str) -> Option<Vec<&str>> {
     let mut words: Vec<&str> = ty.trim_end_matches('*').split(' ').collect();
@@ -1521,9 +1646,14 @@ fn fit(param: &str, arg: &str, conversion: impl Fn(&str, &str) -> Fit) -> Option
     {
         return None;
     }
-    let pointees = [param.as_str(), arg].map(|ty| is_pointer(ty).then(|| basic_type(ty))?);
-    if matches!(pointees, [Some(to), Some(from)] if to != from) {
-        return None;
+    if let [Some(to), Some(from)] = [param.as_str(), arg].map(basic_type) {
+        let depth = |ty: &str| ty.chars().filter(|&c| c == '*').count();
+        if to == from && depth(param) == depth(arg) {
+            return Some(Fit::Exact);
+        }
+        if to != from && is_pointer(param) && is_pointer(arg) {
+            return None;
+        }
     }
     let fit = conversion(param, arg);
     let is_named = !is_number_type(param) && !is_pointer(param) && !param.starts_with("std::");

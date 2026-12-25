@@ -240,6 +240,7 @@ pub(crate) struct CppCallableMeta {
     pub param_types: Vec<String>,
     pub default_count: usize,
     pub takes_more: bool,
+    pub is_const: bool,
     pub is_method: bool,
     pub is_virtual: bool,
     pub is_override: bool,
@@ -938,6 +939,13 @@ fn lower_cpp_function<'a>(
         takes_more: params_node.is_some_and(|params| {
             let last = ast.node_text(params).rsplit(',').next();
             last.is_some_and(|last| last.contains("...") && !last.contains('='))
+        }),
+        is_const: params_node.is_some_and(|params| {
+            let after = ast
+                .node(params)
+                .parent
+                .map_or(&[][..], |id| ast.child_ids(id));
+            after.iter().any(|&part| ast.node_text(part) == "const")
         }),
         is_method,
         is_virtual,
