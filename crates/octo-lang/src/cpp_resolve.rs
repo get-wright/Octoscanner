@@ -26,6 +26,9 @@ pub(crate) struct IndexedFunc<'a> {
     pub(crate) fid: FuncId,
     pub(crate) file: FileId,
     pub(crate) f: &'a CppFuncSummary,
+    /// The class that each parameter is or points to, for those the text has. Worked out when a
+    /// call first chooses among overloads.
+    pub(crate) param_classes: OnceCell<Vec<Option<String>>>,
 }
 
 /// The classes of the project: who derives from whom, and what each declares.
@@ -84,6 +87,14 @@ impl<'a> Classes<'a> {
                     .insert(cls.qualified_name.clone());
             }
         }
+    }
+
+    /// The class of the text that `ty`, seen from `namespace`, is or points to. None for `std::T`:
+    /// it may be of the library, and then it is the same as a `T`.
+    fn class_of(&self, ty: &str, namespace: &str) -> Option<String> {
+        let ty = normalize_cpp_type(ty);
+        let class = self.resolve_class_name(&ty, namespace);
+        (!ty.starts_with("std::") && self.class_bases.contains_key(&class)).then_some(class)
     }
 
     /// The class that `raw` names, seen from `caller_ns`.
@@ -850,7 +861,7 @@ impl Resolver<'_> {
     ) -> (Vec<FuncId>, Fit) {
         let overloads: Vec<_> = visible
             .iter()
-            .map(|&idx| self.indexed_funcs[idx].f)
+            .map(|&idx| &self.indexed_funcs[idx])
             .collect();
         let (winners, fit) = fitting_overloads(&overloads, arg_types, self.classes);
 
@@ -925,8 +936,8 @@ impl Resolver<'_> {
 
 /// Which of `overloads` a call with arguments of these types may mean: those that fit best, and how
 /// well they do. Which conversion C++ prefers is not judged.
-fn fitting_overloads(
-    overloads: &[&CppFuncSummary],
+fn fitting_overloads<'a>(
+    overloads: &[&IndexedFunc<'a>],
     arg_types: &[Option<String>],
     classes: &Classes<'_>,
 ) -> (Vec<usize>, Fit) {
@@ -952,7 +963,43 @@ fn fitting_overloads(
         let needs_default = worst <= Fit::Unknown && count != args.len();
         Some((other_count, worst, needs_default))
     };
-    let ranks: Vec<_> = overloads.iter().map(|f| rank(f)).collect();
+    // To find that an argument is of another class than a parameter is much cheaper than to rank
+    // the overload, and a name may have very many of them. Which classes the arguments are, and
+    // their bases, depends on the namespace of the overload; kept for the next one of the same.
+    let mut seen_from: Option<(&str, Vec<Option<Vec<String>>>)> = None;
+    let mut takes_another_class = |of: &IndexedFunc<'a>| {
+        let f = of.f;
+        if f.takes_more || f.is_template {
+            return false;
+        }
+        if seen_from
+            .as_ref()
+            .is_none_or(|(from, _)| *from != f.namespace)
+        {
+            let lineages = args.iter().map(|arg| {
+                let class = classes.class_of(arg.as_deref()?, &f.namespace)?;
+                Some(classes.transitive_bases(&class))
+            });
+            seen_from = Some((&f.namespace, lineages.collect()));
+        }
+        let params = of.param_classes.get_or_init(|| {
+            let types = f.param_types.iter();
+            types.map(|ty| classes.class_of(ty, &f.namespace)).collect()
+        });
+        let mut pairs = params
+            .iter()
+            .zip(seen_from.iter().flat_map(|(_, args)| args));
+        pairs.any(|pair| matches!(pair, (Some(param), Some(arg)) if !arg.contains(param)))
+    };
+    let mut ranks: Vec<_> = overloads
+        .iter()
+        .map(|of| (!takes_another_class(of)).then(|| rank(of.f)).flatten())
+        .collect();
+    // Those left out would rank `Doubtful`, which matters only if none ranks better than that.
+    let is_better = |rank: &(bool, Fit, bool)| !rank.0 && rank.1 < Fit::Doubtful;
+    if !ranks.iter().flatten().any(is_better) {
+        ranks = overloads.iter().map(|of| rank(of.f)).collect();
+    }
     let Some(&best) = ranks.iter().flatten().min() else {
         return (Vec::new(), Fit::Doubtful);
     };
@@ -964,7 +1011,7 @@ fn fitting_overloads(
     let twin = (best.1 == Fit::Exact).then_some((other_count, Fit::Exact, true));
     let stays = |i: &usize| {
         ranks[*i].is_some_and(|rank| {
-            rank == best || Some(rank) == twin || is_loose && overloads[*i].takes_more
+            rank == best || Some(rank) == twin || is_loose && overloads[*i].f.takes_more
         })
     };
     let fitting = (0..ranks.len()).filter(stays).collect();

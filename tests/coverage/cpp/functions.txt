@@ -832,6 +832,37 @@ int main() {
     h(mask, "x");
 }
 
+=== overload-chosen-among-many-by-the-class
+struct Row { };
+struct Pen { };
+struct Cup { };
+struct Mug : Cup { };
+void run(Row r, const char *s) { sink(s); } //~ report
+void run(Pen p, const char *s) { sink(s); }
+void run(Cup c, const char *s) { sink(s); } //~ report
+int main() {
+    Row row;
+    Mug mug;
+    run(row, src());
+    run(mug, src());
+}
+
+=== overload-of-another-class-where-the-same-class-lacks-an-argument
+struct Cup { };
+struct Pen { Pen(const Cup &) {} };
+void run(Pen p, const char *s) { sink(s); } //~ report
+void run(Cup c, const char *s, int n) { sink(s); }
+int main() {
+    run(Cup(), src());
+}
+
+=== overload-converts-a-source-and-has-a-default
+#include <string>
+void run(const std::string &s, unsigned n) { sink(s); } //~ report
+int main() {
+    run(src(0), 1);
+}
+
 === overload-only-reached-by-a-conversion-between-two
 void f(bool n, const char *b) { sink(b); } //~ report
 void f(const std::string &n, const char *b) { sink(b); } //~ clean, gap not-planned: which conversion C++ prefers
