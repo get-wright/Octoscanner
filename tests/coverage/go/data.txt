@@ -731,7 +731,7 @@ func f() {
 	p := &x
 	q := &p
 	fill(q)
-	sink(x) //~ report, gap no-issue: a function that writes through a pointer to a pointer
+	sink(x) //~ report
 	sink(*p) //~ report
 }
 
@@ -2025,6 +2025,421 @@ func inLiteral() {
 	sink(z)
 }
 
+
+=== pointer-to-pointer-written-in-a-call
+package m
+
+type T struct{ v, w string }
+
+func deep(q **string)            { **q = src() }
+func given(q **string, v string) { **q = v }
+func field(q **T)                { (*q).v = src() }
+func replace(q **string)         { s := src(); *q = &s }
+func through(q **string)         { deep(q) }
+
+func f() {
+	a, b, c, d := "ok", "ok", "ok", "ok"
+	p, q, r, s := &a, &b, &c, &d
+	deep(&p)
+	sink(a)  //~ report
+	sink(*p) //~ report
+	given(&q, src())
+	sink(b) //~ report
+	replace(&r)
+	sink(c)
+	sink(*r) //~ report
+	given(&s, "ok")
+	sink(d)
+	sink(*s)
+	t := T{}
+	u := &t
+	field(&u)
+	sink(t.v) //~ report
+	sink(t.w)
+	sink(u.v) //~ report
+	e := "ok"
+	x := &e
+	through(&x)
+	sink(e) //~ report
+}
+
+=== pointer-to-pointer-variable-written-in-a-call
+package m
+
+func deep(q **string) { **q = src() }
+
+func f() {
+	x, y := "ok", "ok"
+	p, other, moved := &x, &x, &x
+	pp := &p
+	deep(pp)
+	sink(x)      //~ report
+	sink(*p)     //~ report
+	sink(**pp)   //~ report
+	sink(*other) //~ report
+	sink(*moved) //~ report
+	sink(y)
+	moved = &y
+	sink(*moved)
+}
+
+func again() {
+	x, y := src(), "ok"
+	p, q := &x, &y
+	pp, qq := &p, &q
+	**pp = "ok"
+	deep(pp)
+	q = &x
+	sink(**qq) //~ report
+	sink(*q)   //~ report
+	sink(y)
+}
+
+func either(yes bool) {
+	x, y, z := "ok", "ok", "ok"
+	p, q, r := &x, &y, &z
+	pp := &p
+	if yes {
+		pp = &q
+	}
+	deep(pp)
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(z)
+	sink(*r)
+}
+
+func inLiteral() {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	pp := &p
+	func() { deep(pp) }()
+	sink(x) //~ report
+	sink(y)
+	sink(*q)
+}
+
+func method() {
+	x := "ok"
+	h := holder{}
+	p := &x
+	h.fill(&p)
+	sink(x) //~ report
+}
+
+type holder struct{ n int }
+
+func (h *holder) fill(q **string) { **q = src() }
+
+=== pointer-moved-through-a-pointer-of-the-literal
+package m
+
+type T struct{ v string }
+
+func f() {
+	x, y, z := T{v: src()}, T{v: src()}, T{v: "ok"}
+	p, q, r := &x, &y, &z
+	pp, rr := &p, &r
+	func() {
+		l := &pp
+		**l = q
+	}()
+	q.v, p.v = "ok", "ok"
+	p.v = src()
+	sink(y.v) //~ report
+	sink(r.v)
+	func() {
+		l := &z
+		m := l
+		*rr = m
+		m = q
+	}()
+	r.v = "ok"
+	sink(z.v)
+	sink(y.v) //~ report
+}
+
+func inLoop() {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	for range 2 {
+		*p = src()
+		pp := &p
+		*pp = q
+	}
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(*p) //~ report
+}
+
+=== pointer-moved-after-a-literal-was-made
+package m
+
+func called(isOther bool) {
+	x, y, z := "ok", "ok", "ok"
+	p, q := &x, &z
+	fill := func() { *p = src() }
+	if isOther {
+		p = &y
+	}
+	fill()
+	sink(x) //~ report
+	sink(y) //~ report
+	sink(*q)
+}
+
+func deferred() {
+	x, y, z := "ok", "ok", "ok"
+	p := &x
+	defer func() {
+		*p = src()
+		sink(y) //~ report
+		sink(z)
+	}()
+	func() { p = &y }()
+}
+
+func movedAgain(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	fill := func() { *p = src() }
+	if isOther {
+		p = &y
+	}
+	p = &x
+	fill()
+	sink(x) //~ report
+	sink(y)
+}
+
+func twoLiterals(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	fill := func() { *p = src() }
+	if isOther {
+		p = &y
+	}
+	show := func() { println(*p) }
+	show()
+	fill()
+	sink(y) //~ report
+}
+
+func calledBefore(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	fill := func() { *p = src() }
+	fill()
+	if isOther {
+		p = &y
+	}
+	sink(x) //~ report
+	sink(y)
+}
+
+func inLoop() {
+	x, y, z := "ok", "ok", "ok"
+	p, q := &x, &z
+	fill := func() { *p = src() }
+	for range 2 {
+		fill()
+		p = &y
+	}
+	sink(y) //~ report
+	sink(*q)
+}
+
+func throughAnother(isOther bool) {
+	x, y := "ok", "ok"
+	p := &x
+	pp := &p
+	fill := func() { *p = src() }
+	if isOther {
+		*pp = &y
+	}
+	fill()
+	sink(y) //~ report
+}
+
+func moves(isOther bool) {
+	x, y, z := "ok", src(), "ok"
+	p := &x
+	move := func() { p = &y }
+	if isOther {
+		p = &z
+	}
+	move()
+	sink(z) //~ clean, gap no-issue: a function literal that moves a pointer, not what it points to
+	sink(*p) //~ report
+}
+
+=== pointer-that-a-call-may-move
+package m
+
+func fill(p *string)               { *p = src() }
+func both(q **string, p *string)   { *p = src() }
+func three(q ***string, p *string) { *p = src() }
+
+func inLiteral(isOther bool) {
+	x, y, z := "ok", "ok", "ok"
+	p, q, r := &x, &y, &z
+	pp := &q
+	show := func() { println(*pp) }
+	if isOther {
+		pp = &p
+	}
+	fill(&x)
+	sink(*p) //~ report
+	sink(*r)
+	show()
+}
+
+func asArgument(isOther bool) {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	pp := &q
+	if isOther {
+		pp = &p
+	}
+	both(pp, &x)
+	sink(*p) //~ report
+	sink(y)
+}
+
+func deeper(isOther bool) {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	pp := &q
+	if isOther {
+		pp = &p
+	}
+	three(&pp, &x)
+	sink(*p) //~ report
+	sink(y)
+}
+
+=== pointer-in-a-field-written-in-a-call
+package m
+
+type box struct{ p *string }
+
+func (b *box) set()   { *b.p = src() }
+func set(b *box)      { *b.p = src() }
+func clean(b *box)    { *b.p = "ok" }
+func copied(q **string) {
+	r := *q
+	*r = src()
+}
+func fill(p *string)    { *p = src() }
+func passed(q **string) { fill(*q) }
+
+func f() {
+	x, y, z, v := "ok", "ok", "ok", "ok"
+	a, b, c := box{p: &x}, box{p: &y}, box{p: &z}
+	a.set()
+	sink(x) //~ report, gap no-issue: a called function that writes through a pointer in a field
+	set(&b)
+	sink(y) //~ report, gap no-issue: a called function that writes through a pointer in a field
+	clean(&c)
+	sink(z)
+	p := &v
+	copied(&p)
+	sink(v) //~ report, gap no-issue: a called function that copies what a pointer to a pointer has
+	w := "ok"
+	q := &w
+	passed(&q)
+	sink(w) //~ report, gap no-issue: a called function that passes on what a pointer to a pointer has
+}
+
+=== pointer-replaced-by-a-call-in-a-literal
+package m
+
+type T struct{ v string }
+
+func replace(p **T) { *p = &T{v: src()} }
+func fill(p *T)     { p.v = src() }
+
+func called() {
+	x := T{v: "ok"}
+	p := &x
+	func() { replace(&p) }()
+	sink(x.v)
+	x.v = "ok"
+	sink(p.v) //~ report
+	p.v = "ok"
+	sink(p.v)
+}
+
+func inVariable() {
+	x, y := T{v: "ok"}, T{v: "ok"}
+	p := &x
+	next := func() { replace(&p) }
+	p = &y
+	next()
+	sink(y.v) //~ clean, gap no-issue: a function literal that moves a pointer, not what it points to
+	y.v = "ok"
+	sink(p.v) //~ report
+	sink(x.v)
+}
+
+func throughAnother() {
+	x := T{v: "ok"}
+	p := &x
+	func() {
+		pp := &p
+		func() { replace(pp) }()
+	}()
+	sink(x.v)
+	x.v = "ok"
+	sink(p.v) //~ report
+}
+
+func deferred() {
+	x := T{v: "ok"}
+	p := &x
+	defer func() {
+		sink(p.v) //~ report
+		sink(x.v)
+	}()
+	defer func() { replace(&p) }()
+	x.v = "ok"
+}
+
+type maker struct{}
+
+func (m *maker) replace(p **T) { *p = &T{v: src()} }
+
+func byMethod() {
+	x := T{v: "ok"}
+	p := &x
+	m := &maker{}
+	func() { m.replace(&p) }()
+	sink(x.v)
+	x.v = "ok"
+	sink(p.v) //~ report
+}
+
+func ownName() {
+	x, y := T{v: "ok"}, T{v: "ok"}
+	p := &x
+	func() {
+		p := &y
+		replace(&p)
+		sink(p.v) //~ report
+	}()
+	p.v = src()
+	x.v = "ok"
+	sink(p.v)
+}
+
+func written() {
+	x := T{v: "ok"}
+	p := &x
+	func() { fill(p) }()
+	sink(x.v) //~ report
+	x.v = "ok"
+	sink(p.v)
+}
 
 === struct-replaced-with-field
 package m

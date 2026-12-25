@@ -311,7 +311,7 @@ pattern: gets($B)
 fix: fgets($B, sizeof($B), stdin)
 --- a.c
 void f(char *b) {
-    gets(b); //~ report, gap #40
+    gets(b); //~ report
 }
 
 === rule-return-with-call-inside

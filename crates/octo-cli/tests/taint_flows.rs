@@ -1551,6 +1551,61 @@ fn a_loop_over_many_cases_converges_within_the_iteration_budget() {
     );
 }
 
+/// Seven functions that call each other in a ring, one of which puts the result into a list: every
+/// time around adds a level. The callers stand before the functions that they call.
+#[test]
+fn a_ring_of_calls_that_nests_its_result_settles() {
+    let mut code: String = (0..6)
+        .map(|i| format!("def f{i}(p):\n    return f{}(p)\n", i + 1))
+        .collect();
+    code += "def f6(p):\n    if p.stop:\n        return p\n    l = [0]\n    l[0] = f0(p)\n    return l\n";
+    code += "def main():\n    r = f0(src())\n    sink(r[0][0])\n    sink(1)\n";
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let out = scan(&rules, &[("a.py", &code)], &[]);
+    let last = code.lines().count() as u64;
+    assert_eq!(out.findings(), lines("a.py", &[last - 1]));
+    assert_eq!(out.gap_count("SCC_FIXPOINT_BUDGET_EXCEEDED"), 0);
+}
+
+/// `g` reads too many fields to tell them apart, so the sink gets "anything below" `n.p`. The
+/// recursion walks to it over any number of `e`, which must become one path.
+#[test]
+fn a_recursion_to_anything_below_a_field_settles_at_once() {
+    let mut code = String::from("def g(n):\n    x = 1\n");
+    for i in 0..20 {
+        code += &format!("    if n.k == {i}:\n        x = n.g{i}\n");
+    }
+    code += "    sink(x)\ndef f(n):\n    g(n.p)\n    f(n.e)\n";
+    code += "def main(n):\n    n.e.e.p.g1 = src()\n    f(n)\n";
+    let sink = 2 + 2 * 20 + 1;
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let rounds = ["--max-scc-rounds", "5"];
+    let out = scan(&rules, &[("a.py", &code)], &rounds);
+    assert_eq!(out.findings(), lines("a.py", &[sink]));
+    assert_eq!(out.gap_count("SCC_FIXPOINT_BUDGET_EXCEEDED"), 0);
+    let beside = code.replace("n.e.e.p.g1", "n.e.e.q.g1");
+    let out = scan(&rules, &[("a.py", &beside)], &rounds);
+    assert_eq!(out.findings(), BTreeSet::new());
+}
+
+/// Joining two values with fields as deep as allowed cuts nothing off.
+#[test]
+fn a_field_at_the_depth_limit_is_not_reported_as_too_deep() {
+    let program = |field: &str| {
+        format!(
+            "def main(x, c):\n    x.{field} = src()\n    if c:\n        x.n = 1\n    sink(x.{field})\n    sink(x.a.b.c.d.e.f.g.i)\n"
+        )
+    };
+    let rules = taint_rule("python", &["src()"], &[], false);
+    let scan = |field| scan(&rules, &[("a.py", &program(field))], &[]);
+    let at_limit = scan("a.b.c.d.e.f.g.h");
+    assert_eq!(at_limit.findings(), lines("a.py", &[5]));
+    assert_eq!(at_limit.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 0);
+    let deeper = scan("a.b.c.d.e.f.g.h.i");
+    assert!(deeper.findings().is_superset(&lines("a.py", &[5])));
+    assert_eq!(deeper.gap_count("SHAPE_DEPTH_BUDGET_EXCEEDED"), 1);
+}
+
 /// A loop or a recursion that can step to twelve fields finds twelve walks at once. Together they
 /// must stay one walk over twelve fields, not overflow into "anything below the parameter".
 #[test]
@@ -3363,9 +3418,9 @@ void g(void) { sink(1); }
 #[test]
 fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
     let rules = taint_rule("cpp", &["src()"], &[], false);
-    // The argument needs a conversion, which is not modeled.
-    let own = |name: &str| format!("void {name}(const std::string &to, const std::string &s) {{}}");
-    let class = "struct string { string(const Text &a, const Text &b) {} };".to_string();
+    // The arguments are pointers.
+    let own = |name: &str| format!("void {name}(int to, int s) {{}}");
+    let class = "struct string { string(int a, int b) {} };".to_string();
     for (name, declared) in [
         ("fetch", own("fetch")),
         ("read", own("read")),
@@ -3395,6 +3450,94 @@ fn a_call_that_may_mean_a_project_function_is_reported_whatever_its_name() {
         scan(&rules, &files, &[REPORT]).gaps(&files),
         BTreeSet::new()
     );
+}
+
+/// A call that needs a conversion or a default argument is followed, and only reported if several
+/// overloads remain. What lands in `...` is not followed.
+#[test]
+fn a_call_that_needs_a_conversion_is_reported_if_it_stays_open() {
+    let rules = taint_rule("cpp", &["src()"], &[], false);
+    let cases = [
+        (
+            "void f(const std::string &a, int n = 0) {}",
+            "f(src())",
+            false,
+        ),
+        (
+            "void f(int n, const char *a) {}\nvoid f(char *b, const char *a) {}",
+            "f(2L, src())",
+            false,
+        ),
+        (
+            "void f(bool n, const char *a) {}\nvoid f(Text n, const char *a) {}",
+            "f(\"x\", src())",
+            true,
+        ),
+        ("void f(int n, const char *a) {}", "f(\"x\", src())", true),
+        // Neither the class nor a declaration without a body says enough.
+        (
+            "struct Row {};\nvoid f(Row n, const char *a) {}",
+            "f(\"x\", src())",
+            true,
+        ),
+        (
+            "struct Text { Text(int n); };\nvoid f(const std::string &a);\nvoid f(int n) {}",
+            "f((std::string)src())",
+            true,
+        ),
+        (
+            "void f(const std::string &a) {}\nvoid f(char *a, int n) {}",
+            "f((char *)src())",
+            true,
+        ),
+        // `Size` may be another name for `unsigned`.
+        (
+            "struct A { virtual void f(char *a, Size n) {} };\nstruct B : A { void f(char *a, unsigned n) {} };",
+            "B b; A &a = b; a.f(src(), 1)",
+            true,
+        ),
+        (
+            "struct A { virtual void f(char *a, long n) {} };\nstruct B : A { void f(char *a, unsigned n) {} };",
+            "B b; A &a = b; a.f(src(), 1)",
+            false,
+        ),
+        (
+            "struct A { virtual void f(char *a, unsigned n) {} };\nstruct B : A { void f(char *a, unsigned int n) {} };",
+            "B b; A &a = b; a.f(src(), 1)",
+            false,
+        ),
+        (
+            "struct A { virtual void f(char *a) = 0; };\nstruct B : A { void f(char *a) {} };",
+            "B b; A &a = b; a.f(src())",
+            false,
+        ),
+        // The method that is meant has no body here.
+        (
+            "struct A { void f(const char *a) {} };\nstruct B : A { void f(const char *a); };",
+            "B b; b.f(src())",
+            true,
+        ),
+        (
+            "struct A { virtual void f(const char *a) {} };\nstruct B : A { void f(const char *a); };",
+            "B b; A &a = b; a.f(src())",
+            true,
+        ),
+        (
+            "struct A { virtual void f(const char *a) {} };\nstruct B : A { void f(const char *a) {} };",
+            "B b; A &a = b; a.f(src())",
+            false,
+        ),
+        ("void f(const char *a, ...) {}", "f(src())", false),
+        ("void f(const char *a, ...) {}", "f(\"x\", src())", true),
+    ];
+    for (declared, call, is_open) in cases {
+        let code = format!("{declared}\nvoid g() {{ {call}; }}\nvoid h() {{ sink(1); }}\n");
+        let files = [("a.cpp", code.as_str())];
+        let gaps = scan(&rules, &files, &[REPORT]).gaps(&files);
+        let last = call.rsplit("; ").next().unwrap();
+        let expected: &[&str] = if is_open { &[last] } else { &[] };
+        assert_eq!(gaps, gap_sites("a.cpp", expected), "{declared}: {call}");
+    }
 }
 
 /// A library function may be meant as well as the one in a header that was not found, so both are
@@ -4412,6 +4555,30 @@ fn cpp_shift_statements_move_taint_through_streams() {
     }
 }
 
+/// A value that is the variable itself, or a name of which nothing is known, says nothing more.
+#[test]
+fn an_unknown_object_is_reported_whatever_its_variable_was_assigned() {
+    for value in ["str(x)", "x or {}", "x if x else y", "y"] {
+        let code = format!("def f(x, y):\n    x = {value}\n    x.run()\n");
+        let rule = taint_rule("python", &["src()"], &[], false);
+        let out = scan(&rule, &[("a.py", &code)], &[]);
+        assert_eq!(
+            out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION"),
+            1,
+            "{value}"
+        );
+    }
+    for code in [
+        "def f(x, y, get=getattr):\n    get(x, y)\n",
+        "def f(x, y):\n    get = getattr\n    get(x, y)\n",
+    ] {
+        let rule = taint_rule("python", &["src()"], &[], false);
+        let out = scan(&rule, &[("a.py", code)], &[]);
+        let gaps = out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION");
+        assert_eq!(gaps, 1, "{code}");
+    }
+}
+
 #[test]
 fn an_unknown_call_is_reported_whatever_other_functions_call() {
     // Both calls are the first of their function.
@@ -4876,5 +5043,32 @@ fn a_source_can_be_a_part_of_a_nested_call() {
             let out = scan(&rules, &[(file, &code)], &[]);
             assert_eq!(out.findings(), lines(file, &[2]), "{language}: {code}");
         }
+    }
+}
+
+/// Which of many subclasses is meant is not known, which the note at the call says. That is no reason
+/// for the exit code of a scan that reached a limit.
+#[test]
+fn a_method_of_an_object_with_many_subclasses_reaches_no_limit() {
+    for (value, call) in [
+        ("h", "h = self.h\n        h(src())"),
+        ("g", "self.g(src())"),
+    ] {
+        let mut code = format!(
+            "class B:\n    g = None\n    def go(self):\n        {call}\n    def h(self, x):\n        sink(1)\n"
+        );
+        for at in 0..40 {
+            code +=
+                &format!("def f{at}(self, x):\n    pass\nclass C{at}(B):\n    {value} = f{at}\n");
+        }
+        let rule = taint_rule("python", &["src()"], &["sink(...)"], false);
+        let out = scan(&rule, &[("a.py", &code)], &["--report-lost-taint"]);
+        assert_eq!(
+            out.gap_count("POLYMORPHIC_TARGET_BUDGET_EXCEEDED"),
+            0,
+            "{call}"
+        );
+        let notes = out.report["completeness"]["diagnostics"].as_array();
+        assert!(notes.is_some_and(|notes| !notes.is_empty()), "{call}");
     }
 }

@@ -386,7 +386,7 @@ fix: safeLoad($X)
 package m
 
 func f() {
-	load(1) //~ report, gap #40
+	load(1) //~ report
 }
 
 === rule-somewhere-inside
