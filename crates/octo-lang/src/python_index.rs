@@ -2899,6 +2899,7 @@ mod tests {
                 .collect(),
             methods: BTreeMap::new(),
             attributes: BTreeMap::new(),
+            may_be_missing: BTreeSet::new(),
             origin: OriginSpan::direct(FileId(0), ByteSpan::new(0, 1)),
         };
         let classes: Vec<_> = bases.iter().map(class).collect();
