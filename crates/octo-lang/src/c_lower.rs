@@ -990,23 +990,6 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             return;
         }
 
-        if kind_str == "parameter_declaration" && self.is_call_as_parameter(node, depth) {
-            if !self.has_node_budget(span) {
-                return;
-            }
-            let id = self.push_node(
-                AstNodeKind::Parameter,
-                span,
-                Some(parent),
-                AstNodeDetail::None,
-            );
-            let mut kids = Vec::new();
-            self.lower_value(node, id, depth + 1, &mut kids);
-            self.set_children(id, &kids);
-            out.push(id);
-            return;
-        }
-
         // `qualified_identifier` (`std::system`, `Widget::run`, `ns::func`): lower as
         // `Attribute` with `op_span = "::"` and child nodes (`scope`, `name`) so patterns
         // with metavariables like `$NS::run($X)` match cleanly without losing structure.
@@ -1151,7 +1134,11 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
             "using_declaration" => "namespace",
             _ => "",
         };
-        self.lower_children_and(keyword, cursor, id, depth + 1, &mut kids);
+        if self.is_call_as_parameter(node, depth) {
+            self.lower_value(node, id, depth + 1, &mut kids);
+        } else {
+            self.lower_children_and(keyword, cursor, id, depth + 1, &mut kids);
+        }
         self.set_children(id, &kids);
         out.push(id);
     }
