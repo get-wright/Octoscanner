@@ -41,6 +41,8 @@ pub struct LibraryCallModel {
     pub replaces_buffer: bool,
     /// Whether receiver/argument taint propagates to the return value.
     pub return_propagates: bool,
+    /// Whether the call returns a list like argument `0`, with the later arguments as elements.
+    pub adds_elements: bool,
     /// Buffer out-parameter(s) populated when this call matches a rule taint source.
     pub source_out_args: SourceOutArgs,
 }
@@ -52,6 +54,7 @@ impl LibraryCallModel {
         mutates_arg0_from_rest: false,
         replaces_buffer: false,
         return_propagates: false,
+        adds_elements: false,
         source_out_args: SourceOutArgs::None,
     };
 }
@@ -88,6 +91,7 @@ impl LibraryModelCatalog {
                     mutates_arg0_from_rest: false,
                     replaces_buffer: false,
                     return_propagates: false,
+                    adds_elements: false,
                     source_out_args: SourceOutArgs::None,
                 },
             );
@@ -99,6 +103,7 @@ impl LibraryModelCatalog {
                 mutates_arg0_from_rest: false,
                 replaces_buffer: false,
                 return_propagates: true,
+                adds_elements: false,
                 source_out_args: SourceOutArgs::None,
             },
         );
@@ -147,6 +152,7 @@ impl LibraryModelCatalog {
                     mutates_arg0_from_rest: true,
                     replaces_buffer,
                     return_propagates: true,
+                    adds_elements: false,
                     source_out_args: SourceOutArgs::None,
                 },
             );
@@ -164,6 +170,7 @@ impl LibraryModelCatalog {
                     mutates_arg0_from_rest: false,
                     replaces_buffer,
                     return_propagates: true,
+                    adds_elements: false,
                     source_out_args,
                 },
             );
@@ -181,8 +188,9 @@ impl LibraryModelCatalog {
     /// so a method with the same name is not mistaken for it. A dot import (`import . "unsafe"`)
     /// leaves the bare name, which is not looked up here.
     ///
-    /// The predeclared `copy(dst, src)` writes elements of `dst` and keeps the others. A function of
-    /// that name in the package is what is called instead, and needs no model.
+    /// The predeclared `copy(dst, src)` writes elements of `dst` and keeps the others, and `append`
+    /// returns the elements it is given. A function of that name in the package is what is called
+    /// instead, and needs no model.
     pub fn default_go() -> Self {
         let mut catalog = Self::empty();
         for name in ["Sizeof", "Alignof", "Offsetof"] {
@@ -197,6 +205,12 @@ impl LibraryModelCatalog {
             ..LibraryCallModel::UNTAINTED_RESULT
         };
         catalog.functions.insert("copy".to_string(), copy);
+        let append = LibraryCallModel {
+            return_propagates: true,
+            adds_elements: true,
+            ..LibraryCallModel::UNTAINTED_RESULT
+        };
+        catalog.functions.insert("append".to_string(), append);
         catalog
     }
 

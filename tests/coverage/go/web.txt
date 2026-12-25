@@ -345,7 +345,7 @@ func Run(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	out, err := exec.Command("sh", "-c", j.Command).CombinedOutput() //~ report, gap #18
+	out, err := exec.Command("sh", "-c", j.Command).CombinedOutput() //~ report
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 	}

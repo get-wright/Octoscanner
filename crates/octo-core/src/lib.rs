@@ -7,6 +7,7 @@ pub mod completeness;
 pub mod ids;
 pub mod ir;
 pub mod limits;
+pub mod names;
 pub mod pattern;
 pub mod program;
 pub mod report;
@@ -27,14 +28,16 @@ pub use ir::{
     BasicBlock, CallInstr, CallTarget, CapturedVar, DirectCallPatternSpec, EdgeKind, FileCfgs,
     FileSymbols, FocusTarget, FunctionCfg, IlInstr, IlInstrKind, IndirectArgConstraint,
     IndirectSinkHint, Lval, LvalOffset, Nesting, ParamRef, RawSpecMatch, Rval, RvalKind, ScopeInfo,
-    SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, without_std_prefix,
+    SecondNames, SymbolInfo, Terminator, UNPACKED_ARGS_MARKER, VarBase, is_result_number,
+    without_std_prefix,
 };
+pub use names::{FullName, ImportedNames, ImportedNamesBuilder, NameId, NameUse};
 pub use pattern::{
     ParsedPattern, PatternHole, PatternHoleKind, PatternLanguageHost, PatternParseError,
 };
 pub use program::{
     CallGraph, CallResolution, CallSiteKey, CallSiteMeta, FuncMeta, PathExistenceProbe,
-    ProgramModel,
+    ProgramModel, SelfArg, SelfArgs,
 };
 pub use report::{
     CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,

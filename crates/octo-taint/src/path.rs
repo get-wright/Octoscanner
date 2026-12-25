@@ -3,7 +3,7 @@
 //! A path is a list of [`LvalOffset`] steps. [`LvalOffset::Repeat`] stands for one or more of its
 //! steps, so `n.next.next...cmd` is `[Repeat(next), cmd]` and stays distinct from `n.name`.
 
-use octo_core::LvalOffset;
+use octo_core::{LvalOffset, is_result_number};
 use std::collections::BTreeMap;
 
 /// Final step of a path that overflowed: everything reachable below the preceding offsets.
@@ -32,6 +32,12 @@ pub(crate) const MAYBE_RESULT_FIELD: &str = "()?";
 
 pub(crate) fn is_result(field: &str) -> bool {
     field == RESULT_FIELD || field == MAYBE_RESULT_FIELD
+}
+
+/// Whether the part `field` has what the whole gives it, whatever is written to it: what a function
+/// returns, and one of several results.
+pub(crate) fn is_beside_whole(field: &str) -> bool {
+    is_result(field) || is_result_number(field)
 }
 
 pub(crate) fn has_repeat(path: &[LvalOffset]) -> bool {

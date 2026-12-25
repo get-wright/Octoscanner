@@ -120,7 +120,7 @@ pattern: std::strcpy(...)
 --- a.cc
 using namespace std;
 void f(char *a, char *b) {
-    strcpy(a, b); //~ report, gap #28
+    strcpy(a, b); //~ report
     mine::strcpy(a, b);
 }
 
@@ -130,7 +130,7 @@ pattern: std::strcpy(...)
 --- a.cc
 using std::strcpy;
 void f(char *a, char *b) {
-    strcpy(a, b); //~ report, gap #28
+    strcpy(a, b); //~ report
     strcat(a, b);
 }
 
@@ -141,7 +141,7 @@ pattern: std::filesystem::remove(...)
 namespace fs = std::filesystem;
 namespace other = mine::filesystem;
 void f(char *a) {
-    fs::remove(a); //~ report, gap #28
+    fs::remove(a); //~ report
     other::remove(a);
 }
 
@@ -255,7 +255,7 @@ pattern-sinks:
 using namespace std;
 void f() {
     char *q = getenv("Q");
-    sink(q); //~ report, gap #28
+    sink(q); //~ report
     sink(std::getenv("Q")); //~ report
 }
 
@@ -440,4 +440,66 @@ void f(int *a, int *b) {
     int x = read();
     run(a[x]); //~ report, gap #27
     run(b[1]);
+}
+
+=== rule-several-statements-after-several-variables
+--- rule
+pattern: |
+  S $X = $V;
+  ...
+  use($X);
+--- a.cc
+struct S { S(int n = 0); };
+void use(S s);
+void other(S s);
+int main() {
+    S a = 1, b{0}; //~ report
+    use(a);
+    S c{0}, d = 1; //~ report
+    use(d);
+    S e = 1, f{0};
+    other(e);
+}
+
+=== rule-taint-exact-variable-among-several
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: Row $X = Row(0);
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+struct Row { char *v; Row(int n) { } };
+int main() {
+    Row a = Row(0), b{1};
+    sink(a); //~ report
+    sink(b);
+    Row c{1}, d = Row(0);
+    sink(c);
+    sink(d); //~ report
+    Row e = Row(0), f = Row(1);
+    sink(e); //~ report
+    sink(f);
+}
+
+=== rule-taint-exact-named-variable-among-several
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: Row a{0};
+    exact: true
+  - pattern: Row c = Row(0);
+    exact: true
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+struct Row { char *v; Row(int n) { } };
+int main() {
+    Row a{0}, longer{1};
+    sink(a); //~ report
+    sink(longer);
+    Row c = Row(0), d{1};
+    sink(c); //~ report
+    sink(d);
 }

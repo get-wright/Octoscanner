@@ -122,6 +122,9 @@ impl Functions {
                 nesting: Default::default(),
                 unreached: Vec::new(),
                 chain_bases: Default::default(),
+                changed_since_base: Default::default(),
+                second_names: Default::default(),
+                address_args: Default::default(),
                 whole_args: Default::default(),
                 written_through: Default::default(),
             });

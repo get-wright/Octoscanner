@@ -5,7 +5,9 @@
 //! Never invokes an external compiler or preprocessor.
 
 use crate::c_cfg::find_fn_declarator;
-use crate::c_preproc::{ForcedInclude, PreprocConfig};
+use crate::c_preproc::{
+    ForcedInclude, ForcedIncludes, PreprocConfig, define_tokens, limit_variants,
+};
 use crate::cpp_cfg::{
     extract_declarator_ident, find_func_def_header, is_fn_proto, record_using_declaration,
     short_cpp_name, without_value,
@@ -18,7 +20,7 @@ use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallGraph, CallResolution, CallSiteKey,
     CallSiteMeta, CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta,
     IlInstrKind, IlNodeId, IncompleteCode, IncompleteSiteKey, LanguageId, NormalizedAst,
-    OriginSpan, PathExistenceProbe, ProgramModel, without_std_prefix,
+    OriginSpan, PathExistenceProbe, ProgramModel, SelfArg, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
@@ -28,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Parsed C preprocessor flags (`-I`/`-isystem`/`-iquote`, `-D`, `-U`) resolved against a base dir.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -48,13 +51,15 @@ pub struct CompileCommandEntry {
 /// Loaded C build metadata from `compile_commands.json` / `compile_flags.txt` and CLI overrides.
 #[derive(Clone, Debug)]
 pub struct CBuildMetadata {
-    entries_by_canon: BTreeMap<PathBuf, Vec<CompileCommandEntry>>,
-    entries_by_norm: BTreeMap<String, Vec<CompileCommandEntry>>,
+    /// The options of the files with entries, by their real path.
+    config_of_canon: BTreeMap<PathBuf, PreprocConfig>,
+    /// The real path for each path as the entries have it.
+    canon_of_norm: BTreeMap<String, PathBuf>,
     default_flags: CFlagSet,
     /// What headers without an entry borrow: from the entries in their folder or, if there are
     /// none, from all.
-    flags_of_dir: BTreeMap<PathBuf, CFlagSet>,
-    flags_of_all: CFlagSet,
+    config_of_dir: BTreeMap<PathBuf, PreprocConfig>,
+    config_of_all: PreprocConfig,
     /// The compilation database that was read, and whether the user named it.
     database: Option<(PathBuf, bool)>,
     cli_include_dirs: Vec<PathBuf>,
@@ -72,11 +77,11 @@ impl CBuildMetadata {
     /// Creates an empty fallback metadata configuration rooted at `fallback_root`.
     pub fn fallback(fallback_root: PathBuf) -> Self {
         Self {
-            entries_by_canon: BTreeMap::new(),
-            entries_by_norm: BTreeMap::new(),
+            config_of_canon: BTreeMap::new(),
+            canon_of_norm: BTreeMap::new(),
             default_flags: CFlagSet::default(),
-            flags_of_dir: BTreeMap::new(),
-            flags_of_all: CFlagSet::default(),
+            config_of_dir: BTreeMap::new(),
+            config_of_all: PreprocConfig::default(),
             database: None,
             cli_include_dirs: Vec::new(),
             cli_defines: Vec::new(),
@@ -87,50 +92,104 @@ impl CBuildMetadata {
         }
     }
 
-    /// Computes the [`PreprocConfig`] for a specific C translation unit or standalone header path,
-    /// merging matching `compile_commands.json` entry (or inherited header flags / `compile_flags.txt`),
-    /// fallback project root, and CLI `-I` / `-D` overrides.
+    /// The options of a C or C++ file: from its entries in the compilation database, borrowed if it
+    /// is a header without one, or from `compile_flags.txt`.
     pub fn preproc_config_for(&self, file_abs: &Path) -> PreprocConfig {
-        let base_flags = match self.lookup_entry(file_abs) {
-            Some(entry) => &entry.flags,
-            None if is_c_header_path(file_abs) && !self.entries_by_canon.is_empty() => {
+        match self.lookup_entry(file_abs) {
+            Some(config) => config.clone(),
+            None if is_c_header_path(file_abs) && !self.config_of_canon.is_empty() => {
                 let canon = fs::canonicalize(file_abs).unwrap_or_else(|_| file_abs.to_path_buf());
-                canon
-                    .parent()
-                    .and_then(|dir| self.flags_of_dir.get(dir))
-                    .unwrap_or(&self.flags_of_all)
+                let of_dir = canon.parent().and_then(|dir| self.config_of_dir.get(dir));
+                PreprocConfig {
+                    is_borrowed: true,
+                    ..of_dir.unwrap_or(&self.config_of_all).clone()
+                }
             }
-            None => &self.default_flags,
+            None => self.merge_builds(&[&self.default_flags]),
+        }
+    }
+
+    /// The options of a file that is built with each of `builds`, in any order, and of what borrows
+    /// from them. Those given by hand hold for all. What the builds do not agree on stays open.
+    fn merge_builds(&self, builds: &[&CFlagSet]) -> PreprocConfig {
+        // The scanned folder comes last.
+        let root = Some(&self.fallback_root).filter(|root| !root.as_os_str().is_empty());
+        let by_hand = &self.cli_include_dirs;
+        let order_of_build: Vec<Vec<PathBuf>> = (builds.iter())
+            .map(|build| unique_paths(by_hand.iter().chain(&build.include_dirs).chain(root)))
+            .collect();
+        let orders: BTreeSet<&Vec<PathBuf>> = order_of_build.iter().collect();
+        let mut orders: Vec<&Vec<PathBuf>> = orders.into_iter().collect();
+        orders.sort_by_key(|order| **order != order_of_build[0]);
+        let mut forced: BTreeMap<&Vec<ForcedInclude>, BTreeSet<usize>> = BTreeMap::new();
+        let place_of: BTreeMap<&Vec<PathBuf>, usize> = orders.iter().copied().zip(0..).collect();
+        for (build, order) in builds.iter().zip(&order_of_build) {
+            let of_files = forced.entry(&build.forced_includes).or_default();
+            if orders.len() > 1 {
+                of_files.insert(place_of[order]);
+            }
+        }
+        let mut forced_includes: Vec<ForcedIncludes> = (forced.into_iter())
+            .map(|(files, orders)| ForcedIncludes {
+                files: files.clone(),
+                orders: orders.into_iter().collect(),
+            })
+            .collect();
+        forced_includes.sort_by_key(|list| list.files != builds[0].forced_includes);
+        let include_dirs = unique_paths(orders.iter().copied().flatten());
+        let include_orders = if orders.len() > 1 {
+            orders.into_iter().cloned().collect()
+        } else {
+            Arc::default()
         };
 
-        // CLI `-I` overrides take precedence, followed by build-DB include dirs, then fallback root.
-        let root = Some(&self.fallback_root).filter(|root| !root.as_os_str().is_empty());
-        let include_dirs = unique_paths(
-            (self.cli_include_dirs.iter())
-                .chain(&base_flags.include_dirs)
-                .chain(root),
-        );
-
-        // Apply build-DB defines/undefines first, then CLI `-D` overrides (last flag wins).
-        let mut defines_map: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut undefines_set: BTreeSet<String> = BTreeSet::new();
-        for u in &base_flags.undefines {
-            undefines_set.insert(u.clone());
+        // What each build says about a macro: its value, or `None` for `-U`.
+        let mut said: BTreeMap<&String, Vec<Option<&Option<String>>>> = BTreeMap::new();
+        for build in builds {
+            for (name, value) in &build.defines {
+                said.entry(name).or_default().push(Some(value));
+            }
+            for name in &build.undefines {
+                said.entry(name).or_default().push(None);
+            }
         }
-        for (name, val) in &base_flags.defines {
-            undefines_set.remove(name);
-            defines_map.insert(name.clone(), val.clone());
+        // Of two values given by hand, the last counts.
+        let by_hand: BTreeMap<String, Option<String>> = self.cli_defines.iter().cloned().collect();
+        said.retain(|name, _| !by_hand.contains_key(*name));
+        let mut defines = Vec::new();
+        let mut partly_known = Vec::new();
+        let mut undefines = Vec::new();
+        for (name, answers) in said {
+            let defined = answers.iter().flatten().count();
+            // A build that leaves out what another defines does not have it: such a macro is made
+            // for the project. What only `-U` names stays unknown, as the compiler may define it.
+            if defined < builds.len() && (defined > 0 || answers.len() == builds.len()) {
+                undefines.push(name.clone());
+            }
+            let mut values = BTreeMap::new();
+            for value in answers.into_iter().flatten() {
+                values.entry(define_tokens(value)).or_insert(value);
+            }
+            let mut values: Vec<_> = values.into_values().collect();
+            // Where only one can be followed, it is that of the first build.
+            let first = builds[0].defines.iter().find(|define| define.0 == *name);
+            let first = first.map(|(_, value)| define_tokens(value));
+            values.sort_by_key(|value| first.as_ref() != Some(&define_tokens(value)));
+            if limit_variants(&mut values) {
+                partly_known.push(name.clone());
+            }
+            defines.extend((values.into_iter()).map(|value| (name.clone(), value.clone())));
         }
-        for (name, val) in &self.cli_defines {
-            undefines_set.remove(name);
-            defines_map.insert(name.clone(), val.clone());
-        }
+        defines.extend(by_hand);
 
         PreprocConfig {
             include_dirs,
-            defines: defines_map.into_iter().collect(),
-            undefines: undefines_set.into_iter().collect(),
-            forced_includes: base_flags.forced_includes.clone(),
+            include_orders,
+            defines,
+            partly_known,
+            undefines,
+            first_build: (builds.len() > 1).then(|| Arc::new(self.merge_builds(&builds[..1]))),
+            forced_includes,
             ..PreprocConfig::default()
         }
     }
@@ -165,28 +224,24 @@ impl CBuildMetadata {
         Some((path.clone(), message))
     }
 
-    fn lookup_entry(&self, file_abs: &Path) -> Option<&CompileCommandEntry> {
+    fn merge_groups<K: Ord>(
+        &self,
+        groups: BTreeMap<K, Vec<&CFlagSet>>,
+    ) -> BTreeMap<K, PreprocConfig> {
+        (groups.into_iter())
+            .map(|(key, builds)| (key, self.merge_builds(&builds)))
+            .collect()
+    }
+
+    fn lookup_entry(&self, file_abs: &Path) -> Option<&PreprocConfig> {
         let canon = fs::canonicalize(file_abs).unwrap_or_else(|_| file_abs.to_path_buf());
-        if let Some(entries) = self.entries_by_canon.get(&canon)
-            && let Some(first) = entries.first()
-        {
-            return Some(first);
-        }
-        let norm = normalize_path_key(file_abs);
-        if let Some(entries) = self.entries_by_norm.get(&norm)
-            && let Some(first) = entries.first()
-        {
-            return Some(first);
-        }
-        if let Ok(rel) = canon.strip_prefix(&self.fallback_root) {
-            let rel_key = normalize_path_key(rel);
-            if let Some(entries) = self.entries_by_norm.get(&rel_key)
-                && let Some(first) = entries.first()
-            {
-                return Some(first);
-            }
-        }
-        None
+        let by_norm = |path: &Path| {
+            let canon = self.canon_of_norm.get(&normalize_path_key(path))?;
+            self.config_of_canon.get(canon)
+        };
+        (self.config_of_canon.get(&canon))
+            .or_else(|| by_norm(file_abs))
+            .or_else(|| by_norm(canon.strip_prefix(&self.fallback_root).ok()?))
     }
 }
 
@@ -457,7 +512,7 @@ pub fn load_c_build_metadata(
         match read_build_file(explicit_path) {
             Ok(content) => match parse_compile_commands_json(&content) {
                 Ok(entries) => {
-                    register_entries(&mut meta, entries);
+                    register_entries(&mut meta, &entries);
                     meta.database = Some((explicit_path.to_path_buf(), true));
                     meta.has_metadata_or_overrides = true;
                 }
@@ -502,7 +557,7 @@ pub fn load_c_build_metadata(
                     if is_json_db {
                         match parse_compile_commands_json(&content) {
                             Ok(entries) => {
-                                register_entries(&mut meta, entries);
+                                register_entries(&mut meta, &entries);
                                 meta.database = Some((full, false));
                                 loaded_file = true;
                                 break;
@@ -585,82 +640,21 @@ pub fn is_c_header_path(path: &Path) -> bool {
     )
 }
 
-fn register_entries(meta: &mut CBuildMetadata, entries: Vec<CompileCommandEntry>) {
-    for entry in entries {
-        let canon = fs::canonicalize(&entry.file).unwrap_or_else(|_| entry.file.clone());
-        let norm = normalize_path_key(&entry.file);
-        meta.entries_by_canon
-            .entry(canon)
-            .or_default()
-            .push(entry.clone());
-        meta.entries_by_norm.entry(norm).or_default().push(entry);
-    }
-    let mut by_dir: BTreeMap<&Path, Vec<&CompileCommandEntry>> = BTreeMap::new();
-    for (file, entries) in &meta.entries_by_canon {
-        if let Some(dir) = file.parent() {
-            by_dir.entry(dir).or_default().extend(entries);
+fn register_entries(meta: &mut CBuildMetadata, entries: &[CompileCommandEntry]) {
+    let mut by_canon: BTreeMap<PathBuf, Vec<&CFlagSet>> = BTreeMap::new();
+    let mut by_dir: BTreeMap<PathBuf, Vec<&CFlagSet>> = BTreeMap::new();
+    for CompileCommandEntry { file, flags } in entries {
+        let canon = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+        if let Some(dir) = canon.parent() {
+            by_dir.entry(dir.to_path_buf()).or_default().push(flags);
         }
+        (meta.canon_of_norm).insert(normalize_path_key(file), canon.clone());
+        by_canon.entry(canon).or_default().push(flags);
     }
-    meta.flags_of_dir = by_dir
-        .iter()
-        .map(|(dir, entries)| (dir.to_path_buf(), merge_flags(entries)))
-        .collect();
-    let all: Vec<&CompileCommandEntry> = meta.entries_by_canon.values().flatten().collect();
-    meta.flags_of_all = merge_flags(&all);
-}
-
-/// The include dirs of all `entries`, the defines and undefines on which they do not disagree, and
-/// the forced includes that they have in common.
-fn merge_flags(entries: &[&CompileCommandEntry]) -> CFlagSet {
-    let include_dirs = unique_paths(entries.iter().flat_map(|e| &e.flags.include_dirs));
-    // Track consistent macro definitions (`Some(val)` = consistent, `None` = conflicting across TUs).
-    let mut def_states: BTreeMap<String, Option<Option<String>>> = BTreeMap::new();
-    let mut all_undefs: BTreeSet<String> = BTreeSet::new();
-
-    for entry in entries {
-        for u in &entry.flags.undefines {
-            all_undefs.insert(u.clone());
-        }
-        for (name, val) in &entry.flags.defines {
-            match def_states.get_mut(name) {
-                None => {
-                    def_states.insert(name.clone(), Some(val.clone()));
-                }
-                Some(Some(existing)) if existing != val => {
-                    *def_states.get_mut(name).unwrap() = None;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut defines = Vec::new();
-    for (name, state) in &def_states {
-        if let Some(val) = state
-            && !all_undefs.contains(name)
-        {
-            defines.push((name.clone(), val.clone()));
-        }
-    }
-    let undefines: Vec<String> = all_undefs
-        .into_iter()
-        .filter(|u| !def_states.contains_key(u))
-        .collect();
-
-    let mut forced_includes = (entries.first())
-        .map(|entry| entry.flags.forced_includes.clone())
-        .unwrap_or_default();
-    forced_includes.retain(|file| {
-        let mut others = entries.iter();
-        others.all(|entry| entry.flags.forced_includes.contains(file))
-    });
-
-    CFlagSet {
-        include_dirs,
-        defines,
-        undefines,
-        forced_includes,
-    }
+    let all: Vec<&CFlagSet> = entries.iter().map(|entry| &entry.flags).collect();
+    meta.config_of_canon = meta.merge_groups(by_canon);
+    meta.config_of_dir = meta.merge_groups(by_dir);
+    meta.config_of_all = meta.merge_builds(&all);
 }
 
 fn resolve_against(base_dir: &Path, raw: &str) -> PathBuf {
@@ -1408,7 +1402,7 @@ pub fn build_c_program_model_from_summaries(
                             CallSiteMeta {
                                 caller: caller_fid,
                                 resolution,
-                                receiver_binds_self: false,
+                                self_args: SelfArg::None.into(),
                             },
                         );
                     } else if !summary
@@ -1433,7 +1427,7 @@ pub fn build_c_program_model_from_summaries(
                                 resolution: CallResolution::Unresolved(
                                     IncompleteCode::DynamicDispatchOrReflection,
                                 ),
-                                receiver_binds_self: false,
+                                self_args: SelfArg::None.into(),
                             },
                         );
                     }
@@ -1455,7 +1449,7 @@ pub fn build_c_program_model_from_summaries(
                             resolution: CallResolution::Unresolved(
                                 IncompleteCode::DynamicDispatchOrReflection,
                             ),
-                            receiver_binds_self: false,
+                            self_args: SelfArg::None.into(),
                         },
                     );
                     continue;
@@ -1487,7 +1481,7 @@ pub fn build_c_program_model_from_summaries(
                         CallSiteMeta {
                             caller: caller_fid,
                             resolution,
-                            receiver_binds_self: false,
+                            self_args: SelfArg::None.into(),
                         },
                     );
                 }
@@ -1515,7 +1509,7 @@ pub fn build_c_program_model_from_summaries(
                     CallSiteMeta {
                         caller,
                         resolution: unknown_callee_resolution(is_stdlib),
-                        receiver_binds_self: false,
+                        self_args: SelfArg::None.into(),
                     },
                 );
             }

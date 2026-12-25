@@ -18,7 +18,135 @@ func g() (string, string) { return src(), "x" }
 
 func f() {
 	_, b := g()
-	sink(b) //~ clean, gap #22
+	sink(b)
+}
+
+=== results-are-apart-through-calls
+package m
+
+func g(s string) (string, string) { return s, "x" }
+
+func h(s string) (string, string) { return g(s) }
+
+func k(s string) (string, string) { a, b := h(s); return b, a }
+
+func f() {
+	a, b := k(src())
+	sink(a)
+	sink(b) //~ report
+}
+
+=== results-are-apart-with-names
+package m
+
+func g(s string) (a, b string) { b = s; a = "x"; return }
+
+func h(s string) (_, b string) { b = s; return }
+
+func f() {
+	a, b := g(src())
+	sink(a)
+	sink(b) //~ report
+	c, d := h(src())
+	sink(c)
+	sink(d) //~ report
+}
+
+=== results-are-apart-after-defer
+package m
+
+func g(s string) (string, string, string) { return "x", s, "y" }
+
+func h(s string) (_, _, c string) { defer func() {}(); return g(s) }
+
+func f() {
+	a, b, c := h(src())
+	sink(a)
+	sink(b) //~ report
+	sink(c)
+}
+
+=== results-are-apart-in-recursion
+package m
+
+func g(n int, s string) (string, string) {
+	if n == 0 {
+		return s, "x"
+	}
+	a, b := g(n-1, s)
+	return a, b
+}
+
+func f() {
+	a, b := g(2, src())
+	sink(a) //~ report
+	sink(b)
+}
+
+=== results-are-apart-of-method
+package m
+
+type T struct{ v, w string }
+
+func (t *T) get() (string, string) { return t.v, t.w }
+
+func f() {
+	t, u := &T{}, &T{}
+	t.w = src()
+	u.v, u.w = t.get()
+	sink(u.v)
+	sink(u.w) //~ report
+}
+
+=== results-are-apart-of-literal
+package m
+
+func f() {
+	d := src()
+	a, b := func() (string, string) { return d, "x" }()
+	sink(a) //~ report
+	sink(b)
+}
+
+=== result-with-fields
+package m
+
+type T struct{ v, w string }
+
+func g(s string) (*T, error) { t := &T{}; t.v = s; return t, nil }
+
+func k(t *T, err error) { sink(t.v) } //~ report
+
+func f() {
+	t, err := g(src())
+	sink(t.v) //~ report
+	sink(t.w)
+	sink(err)
+	k(g(src()))
+}
+
+=== results-of-library-function
+package m
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+type T struct{ V string }
+
+func g(t T) string {
+	a, err := json.Marshal(t)
+	_ = err
+	return string(a)
+}
+
+func f() {
+	a, b, _ := strings.Cut(src()+"="+src(), "=")
+	sink(a) //~ report
+	sink(b) //~ report
+	sink(g(T{V: src()})) //~ report
+	sink(g(T{V: "x"}))
 }
 
 === results-returned-on
