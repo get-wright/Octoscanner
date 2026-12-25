@@ -268,7 +268,7 @@ int main() {
     pages.put("home", src());
     titles.put("home", "ok");
     if (auto page = pages.get("home")) {
-        sink(*page); //~ report, gap #18 #32
+        sink(*page); //~ report, gap #18
     }
     if (auto title = titles.get("home")) {
         sink(*title);

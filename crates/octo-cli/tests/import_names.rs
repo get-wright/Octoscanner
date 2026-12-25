@@ -1066,6 +1066,44 @@ fn imports_that_lead_to_each_other_end() {
     }
 }
 
+/// What a variable, a class or a subclass holds may change without any other change in the file.
+#[test]
+fn watch_follows_what_the_names_of_another_file_hold() {
+    let functions = "def loud(x):\n    sink(x)\ndef quiet(x):\n    pass\n";
+    let held = |value: &str| format!("from m import loud, quiet\nshow = {value}\n");
+    let class = |value: &str| {
+        format!(
+            "from m import loud, quiet\nclass Base:\n    show = staticmethod(quiet)\n    kind = {value}\n"
+        )
+    };
+    let mut files = Watched::new(
+        rule("python", taint("src()", "sink(...)", None)),
+        &[
+            ("m.py", functions),
+            ("held.py", &held("quiet")),
+            ("base.py", &class("quiet")),
+            ("child.py", "from base import Base\n"),
+            ("a.py", "from held import show\nshow(src())\n"),
+            (
+                "b.py",
+                "from base import Base\nclass User(Base):\n    def run(self):\n        kind = self.kind\n        kind(src())\n",
+            ),
+        ],
+    );
+    files.check(&[]);
+    files.write("held.py", &held("loud"), &["m.py:2"]);
+    files.write("held.py", &held("quiet"), &[]);
+    files.write("held.py", &held("quiet or loud"), &["m.py:2"]);
+    files.write("held.py", &held("None"), &[]);
+    let plain = functions.replace("(x):", "(owner, x):");
+    files.write("m.py", &plain, &[]);
+    files.write("base.py", &class("loud"), &["m.py:2"]);
+    files.write("base.py", &class("quiet"), &[]);
+    let child = "from b import User\nfrom m import loud\nclass Child(User):\n    kind = loud\n";
+    files.write("child.py", child, &["m.py:2"]);
+    files.write("child.py", &child.replace("= loud", "= None"), &[]);
+}
+
 #[test]
 fn watch_follows_calls_through_import_edits() {
     let reports = "def show(x):\n    sink(x)\n";
@@ -1195,6 +1233,156 @@ fn a_match_that_only_the_project_shows_can_be_lost() {
         // Compares the watched report with that of a cold scan.
         watched.write("m.py", text, &[]);
     }
+}
+
+/// What a C++ call by another name does is known if a library model tells it, and else reported.
+#[test]
+fn a_cpp_library_function_is_known_by_what_its_name_means() {
+    let rules = rule("cpp", taint("src()", "sink(...)", None));
+    let call =
+        |space: &str| format!("void f() {{ char b[9]; {space}strcpy(b, src());\nsink(b); }}\n");
+    let (found, noted) = ((&["m.cc:3"][..], 0), (&[][..], 1));
+    for (names, space, (findings, notes)) in [
+        ("namespace s = std;", "s::", found),
+        ("namespace s = std;", "s :: ", found),
+        ("namespace n { using ::strcpy; }", "n::", found),
+        ("namespace n { using std::strcpy; }", "n::", found),
+        ("namespace n { using namespace std; }", "n::", noted),
+        (
+            "namespace n { using namespace std; } namespace m { using namespace n; }",
+            "m::",
+            noted,
+        ),
+        ("using namespace std;", "", found),
+        ("using std::strcpy;", "", found),
+        ("", "::", found),
+        ("", "q::", noted),
+        ("namespace s = q;", "s::", noted),
+        ("namespace n { using q::strcpy; }", "n::", noted),
+        ("namespace n { using namespace q; }", "n::", noted),
+        // What `strcpy` does is assumed here.
+        ("using q::strcpy;", "", found),
+        (
+            "namespace n { char *strcpy(char *, char *); }",
+            "n::",
+            noted,
+        ),
+        (
+            "namespace q { void strcpy(char *to, char *from) {} } namespace s = q;",
+            "s::",
+            (&[], 0),
+        ),
+    ] {
+        let source = format!("{names}\n{}", call(space));
+        let report = scan(&[("m.cc", &source)], &rules, &["--report-lost-taint"]);
+        assert_eq!(places(&report), findings, "{source}");
+        let gaps = report["completeness"]["diagnostics"].as_array().unwrap();
+        let gaps = gaps.iter().map(|gap| &gap["code"]);
+        let gaps = gaps.filter(|code| *code == "UNSUPPORTED_LANGUAGE_CONSTRUCT");
+        assert_eq!(gaps.count(), notes, "{source}");
+    }
+}
+
+/// A name that is global or in `std` stays the library function, whatever else it may mean.
+#[test]
+fn a_cpp_name_that_may_mean_another_function_too_is_still_a_library_function() {
+    let own = |f: &str| format!("struct Str; namespace u {{ char *{f}(Str &s, void *f); }}");
+    let used = "using namespace u;";
+    let old_std = "namespace std { using namespace __gnu_cxx; }";
+    for (names, space) in [
+        (format!("{} {used}", own("strcpy")), ""),
+        (format!("{} using u::strcpy;", own("strcpy")), ""),
+        (format!("{} {used} using namespace std;", own("strcpy")), ""),
+        (old_std.to_string(), "std::"),
+        (format!("{old_std} using std::strcpy;"), ""),
+        (
+            "namespace n { using ::strcpy; using std::strcpy; }".to_string(),
+            "n::",
+        ),
+    ] {
+        let source =
+            format!("{names}\nvoid f() {{ char b[9]; {space}strcpy(b, src()); sink(b); }}");
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[2]);
+    }
+    for (names, space, pattern) in [
+        (format!("{} {used}", own("fgets")), "", "fgets(...)"),
+        (
+            format!("{} using u::fgets;", own("fgets")),
+            "",
+            "fgets(...)",
+        ),
+        ("using q::fgets;".to_string(), "", "fgets(...)"),
+        (old_std.to_string(), "std::", "std::fgets(...)"),
+    ] {
+        let source =
+            format!("{names}\nvoid f() {{ char b[9]; {space}fgets(b, 9, stdin); sink(b); }}");
+        assert_lines("cpp", taint(pattern, "sink(...)", None), &source, &[2]);
+    }
+}
+
+/// A library function that is known only by its meaning does not make a buffer clean: the project
+/// may declare an overload where the scan does not see it.
+#[test]
+fn a_cpp_call_by_another_name_removes_no_taint() {
+    for names in [
+        "#include \"missing.h\"\nnamespace n { using ::strcpy; }",
+        "void strcpy(char *, int); namespace n { using ::strcpy; }\n",
+        "namespace n { using ::strcpy; void strcpy(char *, int); }\n",
+    ] {
+        let calls = "::strcpy(b, src()); n::strcpy(b, 1); sink(b);";
+        let source = format!("{names}\nvoid f() {{ char b[9]; {calls} }}\n");
+        assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[3]);
+    }
+    // Not a library function: `scrub` is declared, but its body is not in the scan.
+    let own = "int scrub(int); namespace n { using ::scrub; int scrub(char *) { return 0; } }";
+    let source = format!("{own}\nvoid f() {{ char *p = src(); sink(n::scrub(p)); }}\n");
+    assert_lines("cpp", taint("src()", "sink(...)", None), &source, &[]);
+}
+
+/// What a call does is known only if its name surely is the one of a library function.
+#[test]
+fn a_cpp_call_that_is_perhaps_a_library_function_is_reported() {
+    let rules = rule("cpp", taint("src()", "sink(...)", None));
+    for (names, code, notes) in [
+        // The header may declare `io::write`.
+        (
+            "#include \"io.h\"\nnamespace io { using namespace std; }",
+            "io::write(src());",
+            1,
+        ),
+        ("namespace s = std;", "s::write(src());", 0),
+        (
+            "namespace s = std;",
+            "char *p = src(); s::string x(p, 3); sink(x);",
+            0,
+        ),
+    ] {
+        let source = format!("{names}\nvoid f() {{ {code} }}\nvoid g(char *p) {{ sink(p); }}\n");
+        let report = scan(&[("m.cc", &source)], &rules, &["--report-lost-taint"]);
+        let gaps = report["completeness"]["diagnostics"].as_array().unwrap();
+        let gaps = gaps.iter().map(|gap| &gap["code"]);
+        let gaps = gaps.filter(|code| *code == "UNSUPPORTED_LANGUAGE_CONSTRUCT");
+        assert_eq!(gaps.count(), notes, "{source}");
+    }
+}
+
+#[test]
+fn watch_follows_the_name_of_a_cpp_library_function() {
+    let main = "#include \"names.h\"\nvoid f() { char b[9]; s::strcpy(b, src()); sink(b); }\n";
+    let mut files = Watched::new(
+        rule("cpp", taint("src()", "sink(...)", None)),
+        &[("names.h", "namespace s = q;\n"), ("main.cc", main)],
+    );
+    files.check(&[]);
+    files.write("names.h", "namespace s = std;\n", &["main.cc:2"]);
+    let own = "namespace s { void strcpy(char *to, char *from) {} }\n";
+    files.write("names.h", own, &[]);
+    files.write(
+        "names.h",
+        "namespace s { using ::strcpy; }\n",
+        &["main.cc:2"],
+    );
+    files.write("names.h", "namespace s = q;\n", &[]);
 }
 
 /// Asserts the lines of a Go file on which a pattern matches. `source` follows `package m`.
@@ -3109,4 +3297,15 @@ fn names_are_followed_into_function_literals() {
     ] {
         assert_lines("cpp", body, &format!("{cpp}{text}"), lines);
     }
+}
+
+/// Each class has its own values for a name, however many classes a file has.
+#[test]
+fn many_classes_that_assign_the_same_name_do_not_fill_it() {
+    let mut source = String::from("def show(x):\n    sink(x)\n");
+    for at in 0..70 {
+        source += &format!("class Meta{at}:\n    model = Model{at}\n");
+    }
+    source += "def run(flag):\n    model = show\n    model(src())\nrun(1)\n";
+    assert_lines("python", taint("src()", "sink(...)", None), &source, &[2]);
 }

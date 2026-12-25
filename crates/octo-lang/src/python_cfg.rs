@@ -905,6 +905,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             chain_bases: Default::default(),
             changed_since_base: Default::default(),
             second_names: Default::default(),
+            pointees: Default::default(),
+            written_deeper: Default::default(),
             address_args: Default::default(),
             whole_args: Default::default(),
             written_through: Default::default(),
