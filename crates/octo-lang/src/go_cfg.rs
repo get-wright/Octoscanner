@@ -1059,8 +1059,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
         id
     }
 
-    /// Follows that `call` may move pointers, and gives the [second names](FunctionCfg::second_names)
-    /// and the [pointees](FunctionCfg::pointees) of what it gets.
+    /// The [second names](FunctionCfg::second_names) and the [pointees](FunctionCfg::pointees) of what
+    /// `call` gets: what it writes to a variable goes to each pointer that may point there, if the
+    /// called code does not add it itself. The pointers among them are uncertain from here on, as the
+    /// call may move them.
     fn follow_call(&mut self, call: &CallInstr) -> [SecondNames; 2] {
         let mut found = [SecondNames::new(), SecondNames::new()];
         loop {
