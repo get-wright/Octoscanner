@@ -1111,6 +1111,32 @@ fn polling_watcher_reports_a_root_below_a_file_as_deleted() {
     assert_eq!(poller.poll_now(), [RawWatchEvent::Deleted(file)]);
 }
 
+/// The entries of a folder that may be listed but not entered are known and cannot be read.
+#[cfg(unix)]
+#[test]
+fn polling_watcher_reports_a_deletion_beside_unreadable_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("unreadable_entries");
+    let kept = dir.write("src/kept.py", "eval(x)\n");
+    dir.write("src/sub/kept.py", "eval(y)\n");
+    let deleted = dir.write("src/deleted.py", "eval(z)\n");
+    let src = dir.path().join("src");
+    let mut poller = PollingWatcher::new(std::slice::from_ref(&src), Duration::from_millis(20));
+
+    let deleted = fs::canonicalize(deleted).unwrap();
+    fs::remove_file(&deleted).unwrap();
+    let _guard = Unreadable(src.clone());
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::metadata(&kept).is_ok() {
+        eprintln!("skipped: this user can read files without permission");
+        return;
+    }
+    assert_eq!(
+        poller.poll_now(),
+        [RawWatchEvent::Overflow, RawWatchEvent::Deleted(deleted)]
+    );
+}
+
 /// Polling does not follow symbolic links, so this needs the events of `inotify`.
 #[cfg(target_os = "linux")]
 #[test]
