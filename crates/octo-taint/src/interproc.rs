@@ -23,7 +23,7 @@ use octo_core::{
     BasicBlockId, ByteSpan, CallInstr, CallResolution, CallSiteKey, CallTarget, CallableId,
     FileCfgs, FileId, FocusTarget, FuncId, FunctionCfg, IlInstr, IlInstrKind, IncompleteCode,
     IncompleteSiteKey, Lval, LvalOffset, ParamRef, ProgramModel, RawSpecMatch, RuleId, Rval,
-    RvalKind, SymbolId, TempId, Terminator, TraceStepKind, VarBase, is_result_number,
+    RvalKind, SelfArgs, SymbolId, TempId, Terminator, TraceStepKind, VarBase, is_result_number,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
@@ -2131,8 +2131,10 @@ pub struct IncrementalRuleCache {
     fn_incomplete: BTreeMap<(FileId, CallableId), Vec<IncompleteSiteKey>>,
     scc_incomplete: BTreeMap<Vec<(FileId, CallableId)>, Vec<IncompleteSiteKey>>,
     prev_func_keys: BTreeMap<FuncId, (FileId, CallableId)>,
-    prev_call_targets:
-        BTreeMap<(FileId, CallableId), BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>>,
+    prev_call_targets: BTreeMap<
+        (FileId, CallableId),
+        BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, SelfArgs)>,
+    >,
     prev_param_names: BTreeMap<(FileId, CallableId), Vec<String>>,
     prev_is_cyclic: BTreeMap<(FileId, CallableId), bool>,
     lost: LostTaintMemo,
@@ -2689,7 +2691,7 @@ pub fn solve_taint_flows_incremental(
     // Build current call-target snapshots strictly for callables in `relevant_funcs`.
     let mut cur_call_targets: BTreeMap<
         (FileId, CallableId),
-        BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, bool)>,
+        BTreeMap<octo_core::IlNodeId, (CallResolutionKeys, SelfArgs)>,
     > = BTreeMap::new();
     let mut reverse_callers: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
     for &fid in &relevant_funcs {
@@ -2702,7 +2704,7 @@ pub fn solve_taint_flows_incremental(
                 site_key.instr,
                 (
                     translate_call_resolution(&site_meta.resolution, &cur_keys),
-                    site_meta.receiver_binds_self,
+                    site_meta.self_args.clone(),
                 ),
             );
         }
@@ -4525,15 +4527,8 @@ impl<'a> InterprocTransferCtx<'a> {
                 // Look up resolved call targets in `ProgramModel::call_graph`.
                 let site_key = CallSiteKey::new(self.cfg.file, self.cfg.callable, instr.id);
                 if let Some(site_meta) = self.model.call_graph.site(&site_key) {
-                    let (mut targets, is_resolved) = match &site_meta.resolution {
-                        CallResolution::Resolved(ts) => (ts.clone(), true),
-                        CallResolution::PolymorphicMayTaint(ts)
-                        | CallResolution::FireAndForget(ts)
-                        | CallResolution::Guessed { targets: ts, .. } => (ts.clone(), true),
-                        CallResolution::Unresolved(_) => (Vec::new(), false),
-                    };
-
-                    if is_resolved && !targets.is_empty() {
+                    let mut targets: Vec<_> = site_meta.bound_targets().collect();
+                    if !targets.is_empty() {
                         if matches!(
                             site_meta.resolution,
                             CallResolution::PolymorphicMayTaint(_)
@@ -4556,7 +4551,7 @@ impl<'a> InterprocTransferCtx<'a> {
                         let mut joined_ret = SymShape::bot();
                         // What unknown code in the body got may be in the result.
                         let mut kept = SymShape::bot();
-                        for target_fid in targets {
+                        for (target_fid, self_arg) in targets {
                             let Some(tsum) = self.summaries.get(&target_fid) else {
                                 continue;
                             };
@@ -4566,6 +4561,7 @@ impl<'a> InterprocTransferCtx<'a> {
                             let binding = Binding::new(
                                 call,
                                 site_meta,
+                                self_arg,
                                 &meta.param_names,
                                 captures,
                                 (self.cfg, instr.id),

@@ -211,7 +211,7 @@ def main():
         store(text)
         text = "ok"
     except (OSError, ValueError):
-        sink(text) #~ report, gap #24
+        sink(text) #~ report
 
 === with-several-items
 import io

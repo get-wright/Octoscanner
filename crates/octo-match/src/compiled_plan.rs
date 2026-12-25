@@ -2,11 +2,12 @@ use crate::compiler::{
     CompiledFormula, CompiledRule, CompiledRuleMeta, CompiledTaintClause,
     collect_raw_indirect_sink_hints,
 };
+use crate::names::RuleNames;
 use crate::semantics::{
     Gap, case_capture, comprehension_bracket, content_wildcard, declarator_layer, hole_names,
     is_async, is_container_wildcard, is_decorator, is_ellipsis_literal, is_from_import,
     is_fstring_wildcard, is_gap, is_go_declaration, is_new_expression, is_prototype,
-    is_template_name,
+    is_template_name, template_base,
 };
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, DirectCallPatternSpec, HoleKind, LanguageId,
@@ -78,7 +79,7 @@ pub(crate) enum CompiledRulePlan {
 }
 
 /// Dense identifier for a callee bucket inside the shared Call discrimination trie.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub(crate) struct CallBucketId(pub(crate) u16);
 
 /// Dense identifier for a shared node inside the root/callee/keyword discrimination trie.
@@ -224,6 +225,7 @@ struct CanonicalPatternKey {
 pub(crate) struct CompiledPlan {
     pub(crate) patterns: Vec<CompiledPattern>,
     pub(crate) rules: Vec<CompiledRulePlan>,
+    pub(crate) names: RuleNames,
     pub(crate) token_map: FxHashMap<String, u32>,
     pub(crate) token_words: usize,
     pub(crate) qualified_callees: FxHashMap<(u32, u32), CallBucketId>,
@@ -311,7 +313,13 @@ pub(crate) const fn ast_kind_bit(kind: AstNodeKind) -> u64 {
 
 #[inline]
 pub(crate) fn normalize_op_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    op_words(text).collect::<Vec<_>>().join(" ")
+}
+
+/// The words of an operator such as `is not`, which can be on lines joined by a backslash.
+pub(crate) fn op_words(text: &str) -> impl Iterator<Item = &str> {
+    let words = text.split(|c: char| c.is_whitespace() || c == '\\');
+    words.filter(|word| !word.is_empty())
 }
 
 struct PlanBuilder {
@@ -925,7 +933,7 @@ impl PlanBuilder {
         }
     }
 
-    fn finish(mut self, rules: Vec<CompiledRulePlan>) -> CompiledPlan {
+    fn finish(mut self, rules: Vec<CompiledRulePlan>, names: RuleNames) -> CompiledPlan {
         let token_words = self.token_map.len().div_ceil(64).max(1);
         for (pat, req_ids) in self.patterns.iter_mut().zip(self.pattern_token_ids.iter()) {
             pat.required_tokens = TokenBitSet::from_ids(req_ids, token_words);
@@ -937,6 +945,7 @@ impl PlanBuilder {
         CompiledPlan {
             patterns: self.patterns,
             rules,
+            names,
             token_map: self.token_map,
             token_words,
             qualified_callees: self.qualified_callees,
@@ -1078,7 +1087,9 @@ impl CompiledPlan {
     pub(crate) fn build(metas: &[CompiledRuleMeta], compiled_rules: &[CompiledRule]) -> Self {
         let mut builder = PlanBuilder::new();
         let mut rule_plans = Vec::with_capacity(compiled_rules.len());
+        let mut names = RuleNames::default();
         for (meta, rule) in metas.iter().zip(compiled_rules.iter()) {
+            names.add(meta.id, rule);
             match rule {
                 CompiledRule::Search { formula } => {
                     let (fplan, _) = builder.compile_formula(formula);
@@ -1139,11 +1150,126 @@ impl CompiledPlan {
                 }
             }
         }
-        builder.finish(rule_plans)
+        builder.finish(rule_plans, names)
+    }
+
+    /// The buckets of calls to `callee`, by what is written there and by what is imported.
+    pub(crate) fn callee_buckets(
+        &self,
+        ast: &NormalizedAst,
+        callee: AstNodeId,
+        out: &mut Vec<CallBucketId>,
+    ) {
+        let token = |id: AstNodeId| self.token_id(callee_name(ast, id));
+        let node = ast.node(callee);
+        if node.kind == AstNodeKind::Identifier
+            && let Some(name) = token(callee)
+        {
+            out.extend(self.ident_callees.get(&name));
+        }
+        if node.kind == AstNodeKind::Attribute
+            && let [base, attribute] = *ast.child_ids(callee)
+            && ast.node(attribute).kind == AstNodeKind::Identifier
+            && let Some(attribute) = token(attribute)
+        {
+            out.extend(self.attr_callees.get(&attribute));
+            if ast.node(base).kind == AstNodeKind::Identifier {
+                let written = self.token_id(ast.node_text(base));
+                let imported = ast
+                    .names
+                    .of(base)
+                    .map(|found| found.name)
+                    .filter(|&name| ast.names.parent(name).is_none())
+                    .filter_map(|name| self.token_id(ast.names.last_part(name)));
+                for base in written.into_iter().chain(imported) {
+                    out.extend(self.qualified_callees.get(&(base, attribute)));
+                }
+            }
+        }
+        for name in ast.names.of(callee).map(|found| found.name) {
+            let Some(last) = self.token_id(ast.names.last_part(name)) else {
+                continue;
+            };
+            let Some(parent) = ast.names.parent(name) else {
+                out.extend(self.ident_callees.get(&last));
+                continue;
+            };
+            out.extend(self.attr_callees.get(&last));
+            if ast.names.parent(parent).is_none()
+                && let Some(base) = self.token_id(ast.names.last_part(parent))
+            {
+                out.extend(self.qualified_callees.get(&(base, last)));
+            }
+        }
     }
 
     #[inline]
     pub(crate) fn token_id(&self, text: &str) -> Option<u32> {
         self.token_map.get(text).copied()
+    }
+
+    /// See [`crate::CompiledRuleSet::may_find`]. This is the matcher's own quick filter, asked
+    /// before the text is parsed. Indirect sinks, which it leaves out, exist only in C.
+    pub(crate) fn may_find(
+        &self,
+        language: LanguageId,
+        words: &FxHashSet<&str>,
+        asked: impl Fn(usize) -> bool,
+    ) -> bool {
+        let mut present = TokenBitSet::new(self.token_words);
+        for (token, &id) in &self.token_map {
+            let is_word = token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !is_word || words.contains(token.as_str()) {
+                present.set(id);
+            }
+        }
+        let can = |pattern: &PatternRef| {
+            let required = &self.patterns[pattern.pattern_id.0 as usize].required_tokens;
+            pattern.language == language && required.is_subset_of(&present)
+        };
+        let mut rules = self.rules.iter().enumerate();
+        rules.any(|(at, rule)| {
+            asked(at)
+                && match rule {
+                    CompiledRulePlan::Search { formula } => may_match(formula, &can),
+                    CompiledRulePlan::Taint {
+                        sources,
+                        sanitizers,
+                        sinks,
+                        ..
+                    } => {
+                        let mut clauses = sources.iter().chain(sanitizers).chain(sinks);
+                        clauses.any(|clause| may_match(&clause.formula, &can))
+                    }
+                }
+        })
+    }
+}
+
+/// Whether a formula could match if each pattern did where it `can`.
+fn may_match(formula: &CompiledFormulaPlan, can: &dyn Fn(&PatternRef) -> bool) -> bool {
+    match formula {
+        CompiledFormulaPlan::Pattern { patterns, .. } => patterns.iter().any(can),
+        CompiledFormulaPlan::Either { alternatives, .. } => alternatives
+            .iter()
+            .any(|(formula, _)| may_match(formula, can)),
+        CompiledFormulaPlan::Conjunction {
+            positives, insides, ..
+        } => {
+            positives.iter().all(|(formula, _)| may_match(formula, can))
+                && insides.iter().all(|patterns| patterns.iter().any(can))
+        }
+    }
+}
+
+/// The name a call bucket is keyed by: `f` for a call of `f<T>`.
+fn callee_name(ast: &NormalizedAst, id: AstNodeId) -> &str {
+    let text = ast.node_text(id);
+    if is_template_name(ast, text) {
+        template_base(text)
+    } else {
+        text
     }
 }

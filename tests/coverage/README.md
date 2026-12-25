@@ -11,11 +11,11 @@ what a rule matches; the other files are about following taint. In `web.txt`, `c
 ## Format
 
 ```text
-=== chained-assignment
+=== walrus-in-comprehension
 def main():
-    a = b = src()
-    sink(a) #~ report
-    sink(b) #~ report, gap #24
+    r = [y for x in [src()] if (y := x)]
+    sink(r[0]) #~ report
+    sink(y) #~ report, gap no-issue: a name bound inside a comprehension
     sink("ok")
 ```
 

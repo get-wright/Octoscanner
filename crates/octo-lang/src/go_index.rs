@@ -13,12 +13,13 @@
 //! polymorphic target budget overflow, and cgo (`import "C"` / `C.*`) calls.
 
 use crate::go_cfg::spelled_callee;
+use crate::go_names::package_name;
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ByteSpan, CallResolution, CallSiteKey, CallSiteMeta,
     CallTarget, CallableId, ContainerKind, FileCfgs, FileId, FuncId, FuncMeta, IlInstrKind,
     IlNodeId, IncompleteCode, IncompleteSiteKey, NormalizedAst, OriginSpan, PathExistenceProbe,
-    ProgramModel, RvalKind,
+    ProgramModel, RvalKind, SelfArg,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -825,7 +826,7 @@ fn parent_dir(rel_path: &str) -> String {
 }
 
 /// Strips a Go major-version suffix (`/v2`, `/v3`, ...) from a module path when present.
-fn strip_major_version_suffix(module_path: &str) -> Option<&str> {
+pub(crate) fn strip_major_version_suffix(module_path: &str) -> Option<&str> {
     let idx = module_path.rfind("/v")?;
     let ver = &module_path[idx + 2..];
     if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) {
@@ -925,6 +926,8 @@ pub struct GoCallHint {
     /// The `T` of `(*T)(x)`, to be looked up: it is a conversion if `T` is a type.
     pub pointer_conversion: Option<String>,
     pub has_receiver: bool,
+    /// What is called is a local variable.
+    pub is_variable: bool,
     pub is_fire_and_forget: bool,
     /// When `callee_name` is `pkg.Func` or `recv.Method`, holds `(prefix, member)`.
     pub receiver_expr: Option<String>,
@@ -1114,7 +1117,7 @@ pub fn extract_go_file_summary(
     }
 }
 
-fn extract_imports(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<GoImport>) {
+pub(crate) fn extract_imports(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<GoImport>) {
     let kids = ast.child_ids(node_id);
     // `import_declaration` or `import_spec_list`: recurse into children.
     if kids
@@ -1853,6 +1856,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
             }
             let callee = &call.callee;
             let receiver = &call.receiver;
+            let is_variable = cfg.nesting.called.contains_key(&instr.id);
             let is_fire_and_forget = is_direct_spawn_call(ast, instr.origin_ast);
             let has_receiver = receiver
                 .as_ref()
@@ -1879,6 +1883,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                         is_conversion: false,
                         pointer_conversion: None,
                         has_receiver,
+                        is_variable,
                         is_fire_and_forget,
                         receiver_expr,
                         member_name,
@@ -1897,6 +1902,7 @@ fn extract_go_cfg_calls(ast: &NormalizedAst, cfg: &octo_core::FunctionCfg) -> Ve
                             _ => None,
                         },
                         has_receiver,
+                        is_variable,
                         is_fire_and_forget,
                         receiver_expr: None,
                         member_name: None,
@@ -2251,7 +2257,7 @@ pub fn build_go_program_model_from_summaries(
                     CallSiteMeta {
                         caller: *caller_fid,
                         resolution: CallResolution::Resolved(Vec::new()),
-                        receiver_binds_self: false,
+                        self_args: SelfArg::None.into(),
                     },
                 );
                 continue;
@@ -2270,7 +2276,7 @@ pub fn build_go_program_model_from_summaries(
                         resolution: CallResolution::Unresolved(
                             IncompleteCode::DynamicDispatchOrReflection,
                         ),
-                        receiver_binds_self: false,
+                        self_args: SelfArg::None.into(),
                     },
                 );
                 continue;
@@ -2314,7 +2320,7 @@ pub fn build_go_program_model_from_summaries(
                 CallSiteMeta {
                     caller: *caller_fid,
                     resolution: final_resolution,
-                    receiver_binds_self,
+                    self_args: SelfArg::bound_if(receiver_binds_self).into(),
                 },
             );
         }
@@ -2338,15 +2344,17 @@ struct FileImportEnv {
     cgo_aliases: BTreeSet<String>,
 }
 
-enum ImportResolveResult {
+pub(crate) enum ImportResolveResult {
     Local(String),
     MissingLocal,
     External,
 }
 
+/// The name a package is used by when its files are not known.
 fn default_import_qualifier(import_path: &str) -> String {
     let base = strip_major_version_suffix(import_path).unwrap_or(import_path);
-    base.rsplit('/').next().unwrap_or(base).to_string()
+    let last = || base.rsplit('/').next().unwrap_or(base);
+    package_name(import_path).unwrap_or_else(last).to_string()
 }
 
 fn is_in_dir(pkg_dir: &str, base_dir: &str) -> bool {
@@ -2357,11 +2365,14 @@ fn is_in_dir(pkg_dir: &str, base_dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// The module with the longest path that `import_path` is in. `None` if two modules of the
+/// repository share that path, as copies of one example do: nothing says which is meant.
 fn match_best_module<'a, 'b>(
     modules: impl Iterator<Item = &'a GoModule>,
     import_path: &'b str,
 ) -> Option<(&'a GoModule, &'b str)> {
     let mut best_mod: Option<(&GoModule, &str)> = None;
+    let mut shared = false;
     for m in modules {
         let rest = if import_path == m.module_path {
             Some("")
@@ -2386,15 +2397,16 @@ fn match_best_module<'a, 'b>(
                 None => best_mod = Some((m, suffix)),
                 Some((prev, _)) if m.module_path.len() > prev.module_path.len() => {
                     best_mod = Some((m, suffix));
+                    shared = false;
                 }
-                _ => {}
+                Some((prev, _)) => shared |= m.module_path == prev.module_path,
             }
         }
     }
-    best_mod
+    best_mod.filter(|_| !shared)
 }
 
-fn resolve_import_to_dir(
+pub(crate) fn resolve_import_to_dir(
     import_path: &str,
     from_pkg_dir: &str,
     metadata: &GoWorkspaceMetadata,
@@ -2427,7 +2439,21 @@ fn resolve_import_to_dir(
         return ImportResolveResult::MissingLocal;
     }
 
-    // 2. Check go.mod replace directives (prioritizing modules listed in active go.work `use`).
+    // 2. Check go.mod replace directives (prioritizing the module of the importing file, then
+    //    modules listed in active go.work `use`).
+    let home = metadata
+        .modules
+        .iter()
+        .filter(|m| is_in_dir(from_pkg_dir, &m.dir))
+        .max_by_key(|m| m.dir.len());
+    if let Some(dir) = match_best_replace(home.iter().flat_map(|m| m.replaces.iter()), import_path)
+    {
+        if pkg_dirs.contains(&dir) {
+            return ImportResolveResult::Local(dir);
+        }
+        probe_dir(&dir, probe, probed_missing);
+        return ImportResolveResult::MissingLocal;
+    }
     if !active_use_dirs.is_empty()
         && let Some(dir) = match_best_replace(
             metadata
@@ -2455,9 +2481,17 @@ fn resolve_import_to_dir(
         return ImportResolveResult::MissingLocal;
     }
 
-    // 3. Match longest module path prefix: prioritize active go.work `use` member modules first,
-    //    then fall back to all discovered go.mod modules.
-    let best_mod = if !active_use_dirs.is_empty() {
+    // 3. Match longest module path prefix: the module of the importing file first, then active
+    //    go.work `use` member modules, then all discovered go.mod modules.
+    let best = match_best_module(metadata.modules.iter(), import_path);
+    let own = match_best_module(home.into_iter(), import_path);
+    // A module nested in this one has a longer path.
+    let own = own.filter(|(home, _)| {
+        best.is_none_or(|(best, _)| best.module_path.len() <= home.module_path.len())
+    });
+    let best_mod = if own.is_some() {
+        own
+    } else if !active_use_dirs.is_empty() {
         match_best_module(
             metadata
                 .modules
@@ -2465,9 +2499,9 @@ fn resolve_import_to_dir(
                 .filter(|m| active_use_dirs.contains(m.dir.as_str())),
             import_path,
         )
-        .or_else(|| match_best_module(metadata.modules.iter(), import_path))
+        .or(best)
     } else {
-        match_best_module(metadata.modules.iter(), import_path)
+        best
     };
 
     if let Some((m, suffix)) = best_mod {
@@ -2964,8 +2998,11 @@ impl<'a> GoResolver<'a> {
     ) -> (CallResolution, bool, Option<IncompleteCode>) {
         // Case 1: Qualified call `prefix.Member(...)`
         if let (Some(prefix), Some(member)) = (&call.receiver_expr, &call.member_name) {
+            // A variable hides the package that is imported under its name.
+            let may_be_package = !call.has_receiver;
+
             // 1a. cgo call `C.run(...)` or aliased cgo package -> explicit PrecisionTierGap!
-            if env.cgo_aliases.contains(prefix) {
+            if may_be_package && env.cgo_aliases.contains(prefix) {
                 return (
                     CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
                     false,
@@ -2974,7 +3011,7 @@ impl<'a> GoResolver<'a> {
             }
 
             // 1b. Cross-package call via import alias or default package name.
-            if let Some(target_dir) = env.named.get(prefix) {
+            if may_be_package && let Some(target_dir) = env.named.get(prefix) {
                 if let Some(pkg) = self.packages.get(target_dir) {
                     if let Some(&fid) = pkg.funcs.get(member) {
                         return (CallResolution::Resolved(vec![fid]), false, None);
@@ -2992,7 +3029,7 @@ impl<'a> GoResolver<'a> {
             }
 
             // 1b2. Missing local workspace/module import (probed missing directory).
-            if env.missing_local_named.contains(prefix) {
+            if may_be_package && env.missing_local_named.contains(prefix) {
                 return (
                     CallResolution::Unresolved(IncompleteCode::UnsupportedLanguageConstruct),
                     false,
@@ -3073,7 +3110,9 @@ impl<'a> GoResolver<'a> {
 
         // Case 2: Unqualified call `fn(...)`
         // Same-package function (including multi-file same-package calls).
-        if let Some(pkg) = self.packages.get(&file.pkg_dir) {
+        if !call.is_variable
+            && let Some(pkg) = self.packages.get(&file.pkg_dir)
+        {
             if let Some(&fid) = pkg.funcs.get(full_name) {
                 return (CallResolution::Resolved(vec![fid]), false, None);
             }
