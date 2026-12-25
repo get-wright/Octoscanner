@@ -10,7 +10,7 @@ use crate::names::{Held, ImportFacts, Meanings};
 use crate::nesting::{InnerCall, inner_call_sites, inner_calls};
 use crate::python_cfg::{assignment_parts, is_annotation, param_defaults};
 use crate::python_modules::{PythonModules, PythonRoot, RootKind};
-use crate::python_names::{PythonExports, static_function, string_list};
+use crate::python_names::{PythonExports, Wrapper, string_list, wrapped_function};
 use crate::python_resolve::{
     DottedName, Lead, ModuleNames, Origin, Other, PyResolver, ResolvedEntity,
 };
@@ -89,12 +89,14 @@ pub enum PyImport {
     },
 }
 
-/// The name of a class, its bases, methods and attributes, and whether it is decorated.
+/// The name of a class, its bases, methods and attributes, the names it always binds, and whether
+/// it is decorated.
 type ClassExport = (
     String,
     Vec<DottedName>,
     Vec<String>,
     BTreeMap<String, DottedName>,
+    BTreeSet<String>,
     bool,
 );
 
@@ -155,6 +157,7 @@ impl FileIndexSummary {
                     c.bases.clone(),
                     c.methods.keys().cloned().collect(),
                     c.attributes.clone(),
+                    c.always_bound.clone(),
                     c.is_decorated,
                 )
             })
@@ -231,8 +234,10 @@ pub struct PyClassSummary {
     pub name: String,
     pub bases: Vec<DottedName>,
     pub methods: BTreeMap<String, CallableId>,
-    /// What assignments in its body make another name for something.
+    /// The names that assignments in its body bind, and what they make them another name for.
     pub attributes: BTreeMap<String, DottedName>,
+    /// The names that its body binds on every way through it.
+    pub always_bound: BTreeSet<String>,
     pub origin: OriginSpan,
     pub is_decorated: bool,
 }
@@ -450,6 +455,8 @@ impl<'a> SummaryExtractor<'a> {
                 AstNodeKind::Assign => {
                     if is_module_level {
                         self.handle_module_assign(id);
+                    } else if let Some(class) = enclosing_class {
+                        self.add_lambda_methods(class, id);
                     }
                 }
                 AstNodeKind::Decorated => {
@@ -505,6 +512,36 @@ impl<'a> SummaryExtractor<'a> {
                     );
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// `name = lambda self: ...` in a class body defines a method.
+    fn add_lambda_methods(&mut self, class: usize, assign_id: AstNodeId) {
+        let (targets, Some(value)) = assignment_parts(self.ast, assign_id) else {
+            return;
+        };
+        let value = self.ast.node(value);
+        if value.kind != AstNodeKind::Lambda {
+            return;
+        }
+        let Some(&lambda) = self.cfg_by_span.get(&value.span) else {
+            return;
+        };
+        for (_, target) in targets {
+            if self.ast.node(target).kind != AstNodeKind::Identifier {
+                continue;
+            }
+            let name = self.ast.node_text(target).to_string();
+            let class = &mut self.summary.classes[class];
+            // On another way through the body the name may be a function that has a name, which is
+            // followed only if the lambda is not the method.
+            let is_def = (class.methods.get(&name))
+                .is_some_and(|known| self.cfg_by_id[known].name.is_some());
+            let is_assigned =
+                (class.attributes.get(&name)).is_some_and(|value| !value.values.is_empty());
+            if !is_def && !is_assigned {
+                class.methods.insert(name, lambda);
             }
         }
     }
@@ -571,11 +608,13 @@ impl<'a> SummaryExtractor<'a> {
             return;
         };
         let class_idx = self.summary.classes.len();
+        let (attributes, always_bound) = self.names.of_class(class_id);
         self.summary.classes.push(PyClassSummary {
             name: name.clone(),
             bases,
             methods: BTreeMap::new(),
-            attributes: self.names.of_class(class_id),
+            attributes,
+            always_bound,
             origin: self.ast.origin_span(class_id),
             is_decorated,
         });
@@ -847,7 +886,7 @@ impl<'a> CalleeNames<'a> {
                 is_own: true,
                 values: Vec::new(),
                 object: None,
-                is_static: false,
+                wrapper: None,
             };
         };
         let mut name = self.without_values(first, text);
@@ -869,7 +908,7 @@ impl<'a> CalleeNames<'a> {
             is_own: true,
             values: Vec::new(),
             object: self.symbols.symbol_for_node(first),
-            is_static: false,
+            wrapper: None,
         }
     }
 
@@ -879,12 +918,12 @@ impl<'a> CalleeNames<'a> {
         let is_own = held.other;
         let mut names = Vec::new();
         let mut seen = FxHashSet::default();
-        let mut pending = vec![(held, attributes.to_string(), false)];
-        while let Some((held, attributes, is_static)) = pending.pop() {
+        let mut pending = vec![(held, attributes.to_string(), None)];
+        while let Some((held, attributes, outer)) = pending.pop() {
             for &value in &held.values {
-                let function = static_function(self.ast, value);
-                let is_static = is_static || function.is_some();
-                let value = function.unwrap_or(value);
+                let wrapped = wrapped_function(self.ast, value);
+                let wrapper = outer.or(wrapped.map(|(wrapper, _)| wrapper));
+                let value = wrapped.map_or(value, |(_, function)| function);
                 // `None` cannot be called.
                 let Some(text) = dotted_expr_name(self.ast, value) else {
                     continue;
@@ -892,15 +931,15 @@ impl<'a> CalleeNames<'a> {
                 if seen.len() == MAX_VALUE_NAMES {
                     return (names, true);
                 }
-                if !seen.insert((value, attributes.clone(), is_static)) {
+                if !seen.insert((value, attributes.clone(), wrapper)) {
                     continue;
                 }
                 let first = self.first(value);
                 let mut name = self.without_values(first, &text).with(&attributes);
-                name.is_static = is_static;
+                name.wrapper = wrapper;
                 if let Some(held) = self.meanings.values.get(&first) {
                     name.is_own = held.other;
-                    pending.push((held, attributes_of(&name.text).to_string(), is_static));
+                    pending.push((held, attributes_of(&name.text).to_string(), wrapper));
                 }
                 if name.is_own || name.meaning.is_some() {
                     names.push(name);
@@ -921,13 +960,18 @@ impl<'a> CalleeNames<'a> {
         self.stand_for(&self.meanings.of_module)
     }
 
-    /// The same for the names that the body of `class` assigns.
-    fn of_class(&self, class: AstNodeId) -> BTreeMap<String, DottedName> {
-        let held = self.meanings.of_classes.get(&class);
-        let mut names = held.map_or_else(BTreeMap::new, |held| self.stand_for(held));
-        // A name that is only `None` here says as little as one that is missing.
-        names.retain(|_, name| !name.values.is_empty());
-        names
+    /// The same for the names that the body of `class` assigns, and those it binds on every way.
+    /// A name that an assignment may not bind may be something else.
+    fn of_class(&self, class: AstNodeId) -> (BTreeMap<String, DottedName>, BTreeSet<String>) {
+        let Some(of_class) = self.meanings.of_classes.get(&class) else {
+            return Default::default();
+        };
+        let mut names = self.stand_for(&of_class.assigned);
+        for (name, value) in &mut names {
+            value.is_own |= !of_class.always_assigned.contains(name.as_str());
+        }
+        let always_bound = of_class.always_bound.iter().map(|name| name.to_string());
+        (names, always_bound.collect())
     }
 
     /// What names that other files see stand for. The variables of this file say nothing there.
@@ -944,7 +988,7 @@ impl<'a> CalleeNames<'a> {
                 is_own,
                 values,
                 object: None,
-                is_static: false,
+                wrapper: None,
             };
             (name.text.clone(), name)
         });
@@ -1275,21 +1319,35 @@ struct GlobalClassInfo {
     resolved_bases: Vec<Vec<ClassId>>,
     methods: BTreeMap<String, FuncId>,
     attributes: BTreeMap<String, DottedName>,
+    always_bound: BTreeSet<String>,
     origin: OriginSpan,
 }
 
 impl GlobalClassInfo {
-    /// Whether an assignment surely decides what the name is, which `show = staticmethod(show)` and
-    /// one in a branch do not.
+    /// Whether an assignment surely decides what the name is, which `show = staticmethod(show)`,
+    /// `show = make()` and one in a branch do not.
     fn assigns(&self, name: &str) -> bool {
         let assigned = self.attributes.get(name).filter(|value| !value.is_own);
         assigned.is_some_and(|new| new.values.iter().all(|value| value.text != name))
     }
 
-    /// The method that the name is at the end of the body.
+    /// The method that the name is at the end of the body. An assigned function replaces it. `None`
+    /// does not, as the `def` may come after it.
     fn method(&self, name: &str) -> Option<FuncId> {
-        let method = self.methods.get(name).filter(|_| !self.assigns(name));
+        let is_replaced = self.assigns(name) && !self.attributes[name].values.is_empty();
+        let method = self.methods.get(name).filter(|_| !is_replaced);
         method.copied()
+    }
+
+    /// Whether the class has something by that name, which may be so on some ways only.
+    fn has(&self, name: &str) -> bool {
+        self.methods.contains_key(name) || self.attributes.contains_key(name)
+    }
+
+    /// Whether the body surely decides what the name is, so that no base class is asked for it.
+    fn hides(&self, name: &str) -> bool {
+        let is_defined = self.methods.contains_key(name) && self.always_bound.contains(name);
+        is_defined || self.assigns(name)
     }
 }
 
@@ -1707,6 +1765,7 @@ fn build_program_model_with_state_inner(
                 resolved_bases: Vec::new(),
                 methods: BTreeMap::new(),
                 attributes: cls.attributes.clone(),
+                always_bound: cls.always_bound.clone(),
                 origin: cls.origin,
             });
         }
@@ -1916,23 +1975,40 @@ struct Objects<'a> {
 const MAX_CLASS_STEPS: usize = 4;
 
 impl Objects<'_> {
-    /// The methods called `name` that an object of `class` may have; those of its base classes if
-    /// `after` skips the class itself.
+    /// The methods called `name` that an object of `class` may have, and whether each is a class
+    /// method; those of its base classes if `after` skips the class itself.
     fn methods(
         &self,
         class: ClassId,
         name: &str,
         after: usize,
         resolver: &mut PyResolver<'_>,
-    ) -> Vec<FuncId> {
+    ) -> BTreeMap<FuncId, bool> {
         let owners = self.owners(&[class], name, after);
-        let members = self.members(owners, name, true, resolver);
-        let methods = members.iter().filter_map(|lead| match lead.target {
-            Some(ResolvedEntity::Method(method)) => Some(method),
-            _ => None,
-        });
-        let methods: BTreeSet<FuncId> = methods.collect();
-        methods.into_iter().collect()
+        let mut methods = BTreeMap::new();
+        for lead in self.members(owners, name, true, resolver) {
+            let (method, is_class_method) = match lead.target {
+                Some(ResolvedEntity::Method(method)) => (method, false),
+                Some(ResolvedEntity::ClassMethod(method)) => (method, true),
+                _ => continue,
+            };
+            *methods.entry(method).or_insert(true) &= is_class_method;
+        }
+        methods
+    }
+
+    /// What a function that a class has under a name stands for. It may be written there as
+    /// `wrapper(function)`, and `is_object` tells whether it is read from an object.
+    fn found(&self, function: FuncId, wrapper: Option<Wrapper>, is_object: bool) -> ResolvedEntity {
+        let is_class_method =
+            wrapper == Some(Wrapper::Class) || self.member_names.class_methods.contains(&function);
+        if is_class_method {
+            ResolvedEntity::ClassMethod(function)
+        } else if is_object && wrapper.is_none() {
+            ResolvedEntity::Method(function)
+        } else {
+            ResolvedEntity::Func(function)
+        }
     }
 
     /// The object that `lead` reads something from, by its possible classes, and what is read.
@@ -2000,39 +2076,50 @@ impl Objects<'_> {
         for owner in owners {
             let owner = &self.classes[owner.0];
             if let Some(method) = owner.method(name) {
-                let method = Some(ResolvedEntity::Method(method));
+                let method = Some(self.found(method, None, true));
                 // What is read from a class still stands for the method itself.
                 if is_object {
                     leads.push(Lead::new(name, Origin::Other(Other::Module), method));
                 }
                 continue;
             }
-            for value in &owner.attributes[name].values {
-                let kind = match is_object && !value.is_static {
-                    true => ResolvedEntity::Method,
-                    false => ResolvedEntity::Func,
-                };
+            // A class with a method of that name under a condition assigns nothing by it.
+            let values = owner.attributes.get(name).map(|value| &value.values);
+            for value in values.into_iter().flatten() {
                 for lead in resolver.leads(owner.file, value) {
-                    let mut functions = match &lead.target {
-                        Some(ResolvedEntity::Func(function)) => vec![*function],
+                    let mut targets = match &lead.target {
+                        Some(ResolvedEntity::Func(function)) => {
+                            vec![self.found(*function, value.wrapper, is_object)]
+                        }
                         Some(ResolvedEntity::ClassAttribute(class, name)) if self.steps > 0 => {
                             let steps = self.steps - 1;
-                            Objects { steps, ..*self }.methods(*class, name, 0, resolver)
+                            let of_other = Objects { steps, ..*self };
+                            let methods = of_other.methods(*class, name, 0, resolver);
+                            let methods = methods.into_iter();
+                            // What is read from a class is bound to it if it is a class method.
+                            methods
+                                .map(|(function, is_class_method)| {
+                                    let wrapper = is_class_method.then_some(Wrapper::Class);
+                                    self.found(function, wrapper.or(value.wrapper), is_object)
+                                })
+                                .collect()
                         }
                         _ => Vec::new(),
                     };
                     // In the body of a class, a name may also be that of a method.
-                    if lead.origin != Origin::Import {
-                        functions.extend(owner.methods.get(&value.text));
+                    if lead.origin != Origin::Import
+                        && let Some(&function) = owner.methods.get(&value.text)
+                    {
+                        targets.push(self.found(function, value.wrapper, is_object));
                     }
-                    let targets = functions.iter().map(|&function| Some(kind(function)));
-                    leads.extend(targets.map(|target| Lead {
-                        target,
+                    if targets.is_empty() {
+                        leads.push(lead);
+                        continue;
+                    }
+                    leads.extend(targets.into_iter().map(|target| Lead {
+                        target: Some(target),
                         ..lead.clone()
                     }));
-                    if functions.is_empty() {
-                        leads.push(lead);
-                    }
                 }
             }
         }
@@ -2057,11 +2144,10 @@ impl Objects<'_> {
         for order in classes.iter().flat_map(|c| &self.method_orders[c].orders) {
             for &id in order.iter().skip(after) {
                 let class = &self.classes[id.0];
-                let is_sure = class.methods.contains_key(name) || class.assigns(name);
-                if is_sure || class.attributes.contains_key(name) {
+                if class.has(name) {
                     owners.insert(id);
                 }
-                if is_sure {
+                if class.hides(name) {
                     break;
                 }
             }
@@ -2274,6 +2360,7 @@ fn resolve_on_created(
     };
     if ctx.objects.is_method(class, method) {
         let methods = ctx.objects.methods(class, method, 0, resolver);
+        let methods = methods.into_keys().collect();
         return Some(vec![(CallResolution::Resolved(methods), SelfArg::Bound)]);
     }
     let owners = ctx.objects.owners(&[class], method, 0);
@@ -2349,6 +2436,7 @@ fn resolve_call_site(
     {
         let methods = ctx.objects.methods(class, method, 1, resolver);
         if !methods.is_empty() {
+            let methods = methods.into_keys().collect();
             return (CallResolution::Resolved(methods), SelfArg::Bound);
         }
     }
@@ -2368,7 +2456,8 @@ fn resolve_call_site(
         let classes = classes
             .iter()
             .filter(|&&class| ctx.objects.is_method(class, method));
-        let methods = classes.flat_map(|&class| ctx.objects.methods(class, method, 0, resolver));
+        let methods =
+            classes.flat_map(|&class| ctx.objects.methods(class, method, 0, resolver).into_keys());
         let methods: BTreeSet<FuncId> = methods.collect();
         let targets: Vec<FuncId> = methods.into_iter().collect();
         if targets.len() == 1 {
@@ -2408,7 +2497,7 @@ fn entity_to_call_resolution(
             let certain = false;
             (CallResolution::Guessed { targets, certain }, SelfArg::None)
         }
-        ResolvedEntity::Method(function) => {
+        ResolvedEntity::Method(function) | ResolvedEntity::ClassMethod(function) => {
             let self_arg = match call.method_name {
                 Some(_) => SelfArg::Bound,
                 None => SelfArg::Held,
@@ -2417,6 +2506,7 @@ fn entity_to_call_resolution(
         }
         ResolvedEntity::Class(class) => {
             let constructors = ctx.objects.methods(*class, "__init__", 0, resolver);
+            let constructors: Vec<FuncId> = constructors.into_keys().collect();
             if constructors.is_empty() && !ctx.objects.owners(&[*class], "__init__", 0).is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
@@ -2432,11 +2522,11 @@ fn entity_to_call_resolution(
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
-            let class_methods = &ctx.objects.member_names.class_methods;
-            let self_arg = match methods.iter().all(|method| class_methods.contains(method)) {
+            let self_arg = match methods.values().all(|&is_class_method| is_class_method) {
                 true => SelfArg::Held,
                 false => SelfArg::None,
             };
+            let methods = methods.into_keys().collect();
             (CallResolution::Resolved(methods), self_arg)
         }
         ResolvedEntity::ModuleGetAttr
