@@ -95,9 +95,12 @@ type ClassExport = (
     String,
     Vec<DottedName>,
     Vec<String>,
-    BTreeMap<String, PyAttribute>,
+    Arc<PyAttributes>,
     bool,
 );
+
+/// What the names of a class are. A big project has thousands of these maps, so they are shared.
+type PyAttributes = BTreeMap<String, PyAttribute>;
 
 /// Zero-offset semantic export summary for ADR 0005 Early Cutoff #1.
 ///
@@ -236,7 +239,7 @@ pub struct PyClassSummary {
     /// The lambdas of its body, by the names that `attributes` have them under.
     pub lambdas: BTreeMap<String, CallableId>,
     /// What its names are at the end of its body, but for those that are surely a method.
-    pub attributes: BTreeMap<String, PyAttribute>,
+    pub attributes: Arc<PyAttributes>,
     pub origin: OriginSpan,
     pub is_decorated: bool,
 }
@@ -598,7 +601,7 @@ impl<'a> SummaryExtractor<'a> {
             bases,
             methods: BTreeMap::new(),
             lambdas: BTreeMap::new(),
-            attributes: self.names.of_class(class_id),
+            attributes: Arc::default(),
             origin: self.ast.origin_span(class_id),
             is_decorated,
         });
@@ -620,9 +623,11 @@ impl<'a> SummaryExtractor<'a> {
             }
         }
         let methods = &class.methods;
-        class.attributes.retain(|name, attribute| {
+        let mut attributes = self.names.of_class(class_id);
+        attributes.retain(|name, attribute| {
             attribute.may_be_missing || !attribute.is_unknown() || !methods.contains_key(name)
         });
+        class.attributes = Arc::new(attributes);
     }
 
     fn handle_function_def(
@@ -1345,7 +1350,7 @@ struct GlobalClassInfo {
     resolved_bases: Vec<Vec<ClassId>>,
     methods: BTreeMap<String, FuncId>,
     lambdas: BTreeMap<String, FuncId>,
-    attributes: BTreeMap<String, PyAttribute>,
+    attributes: Arc<PyAttributes>,
     origin: OriginSpan,
 }
 
@@ -1797,7 +1802,7 @@ fn build_program_model_with_state_inner(
                 resolved_bases: Vec::new(),
                 methods: BTreeMap::new(),
                 lambdas: BTreeMap::new(),
-                attributes: cls.attributes.clone(),
+                attributes: Arc::clone(&cls.attributes),
                 origin: cls.origin,
             });
         }
@@ -2939,7 +2944,7 @@ mod tests {
                 .collect(),
             methods: BTreeMap::new(),
             lambdas: BTreeMap::new(),
-            attributes: BTreeMap::new(),
+            attributes: Arc::default(),
             origin: OriginSpan::direct(FileId(0), ByteSpan::new(0, 1)),
         };
         let classes: Vec<_> = bases.iter().map(class).collect();
