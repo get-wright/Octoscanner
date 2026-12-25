@@ -835,9 +835,7 @@ impl Resolver<'_> {
             .iter()
             .map(|&idx| self.indexed_funcs[idx].f)
             .collect();
-        let (winners, fit) = fitting_overloads(&overloads, arg_types, &|param, arg, namespace| {
-            self.classes.conversion(param, arg, namespace)
-        });
+        let (winners, fit) = fitting_overloads(&overloads, arg_types, self.classes);
 
         let winners: Vec<usize> = winners.into_iter().map(|i| visible[i]).collect();
         (self.without_copies(&winners, tu_file), fit)
@@ -909,12 +907,11 @@ impl Resolver<'_> {
 }
 
 /// Which of `overloads` a call with arguments of these types may mean: those that fit best, and how
-/// well they do. Which conversion C++ prefers is not judged. `conversion` says whether an argument
-/// of the second type converts to a parameter of the first, in a namespace.
+/// well they do. Which conversion C++ prefers is not judged.
 fn fitting_overloads(
     overloads: &[&CppFuncSummary],
     arg_types: &[Option<String>],
-    conversion: &dyn Fn(&str, &str, &str) -> Fit,
+    classes: &Classes<'_>,
 ) -> (Vec<usize>, Fit) {
     let args: Vec<Option<String>> = arg_types
         .iter()
@@ -931,9 +928,7 @@ fn fitting_overloads(
         let mut worst = [Fit::Exact, Fit::Doubtful][usize::from(count < args.len())];
         for (param, arg) in f.param_types.iter().zip(&args) {
             worst = worst.max(match arg {
-                Some(arg) if !f.is_template => fit(param, arg, |param, arg| {
-                    conversion(param, arg, &f.namespace)
-                })?,
+                Some(arg) if !f.is_template => fit(param, arg, classes, &f.namespace)?,
                 _ => Fit::Unknown,
             });
         }
@@ -982,8 +977,9 @@ fn basic_type(ty: &str) -> Option<Vec<&str>> {
     Some(words)
 }
 
-/// How an argument of the normalized type `arg` fits a parameter of the type `param`, if it can.
-fn fit(param: &str, arg: &str, conversion: impl Fn(&str, &str) -> Fit) -> Option<Fit> {
+/// How an argument of the normalized type `arg` fits a parameter of the type `param`, seen from
+/// `namespace`, if it can.
+fn fit(param: &str, arg: &str, classes: &Classes<'_>, namespace: &str) -> Option<Fit> {
     let is_pointer = |ty: &str| ty.ends_with('*');
     let is_auto = |ty: &str| ty.trim_end_matches('*') == "auto";
     // `T &` takes no value that a conversion made.
@@ -1013,7 +1009,7 @@ fn fit(param: &str, arg: &str, conversion: impl Fn(&str, &str) -> Fit) -> Option
             return None;
         }
     }
-    let fit = conversion(param, arg);
+    let fit = classes.conversion(param, arg, namespace);
     let is_named = !is_number_type(param) && !is_pointer(param) && !param.starts_with("std::");
     let is_temporary = is_number_type(arg) || is_pointer(arg);
     let may_be_same = is_named && fit != Fit::Doubtful;
