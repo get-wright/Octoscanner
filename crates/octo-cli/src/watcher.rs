@@ -237,11 +237,15 @@ impl Snapshot {
 }
 
 /// Whether `err` says that there is no such path. Any other error can hide one that exists.
-pub(crate) fn is_missing(err: &io::Error) -> bool {
+fn is_missing(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
+}
+
+pub(crate) fn path_is_missing(path: &Path) -> bool {
+    fs::metadata(path).is_err_and(|err| is_missing(&err))
 }
 
 fn scan_snapshot(roots: &[PathBuf]) -> Snapshot {
