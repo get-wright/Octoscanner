@@ -191,36 +191,6 @@ pub(crate) fn string_content_matches(
         )
 }
 
-/// Set on a bound node ID when the metavariable holds the string's content, not the expression.
-/// Arenas are bounded far below `2^31` nodes.
-const CONTENT_BIT: u32 = 1 << 31;
-
-pub(crate) fn content_binding(id: AstNodeId) -> AstNodeId {
-    AstNodeId(id.0 | CONTENT_BIT)
-}
-
-/// The node a binding refers to.
-pub(crate) fn bound_node(id: AstNodeId) -> AstNodeId {
-    AstNodeId(id.0 & !CONTENT_BIT)
-}
-
-/// Compares two bindings when they hold string contents; `None` when both hold expressions.
-/// Rules that use one name both ways are rejected at compile time.
-pub(crate) fn content_bindings_equal(
-    source: &NormalizedAst,
-    a: AstNodeId,
-    b: AstNodeId,
-) -> Option<bool> {
-    if (a.0 | b.0) & CONTENT_BIT == 0 {
-        return None;
-    }
-    let content = |id| {
-        string_literal_parts(source.language, source.node_text(bound_node(id)))
-            .map(|parts| parts.iter().map(|p| p.body.as_ref()).collect::<String>())
-    };
-    Some(content(a) == content(b))
-}
-
 /// One obligation of an aligned node pair.
 pub(crate) enum Step<'a> {
     /// A pattern node against a source node.
@@ -818,6 +788,15 @@ fn tokens_match(wanted: &[&str], found: &[&str], holes: &[String]) -> bool {
         Some((first, rest)) => {
             found.first() == Some(first) && tokens_match(rest, &found[1..], holes)
         }
+    }
+}
+
+/// Whether two names with template arguments agree in the arguments.
+pub(crate) fn template_matches(wanted: &str, found: &str, holes: &[String]) -> bool {
+    let arguments = |text: &str| text.find('<').map(|at| text[at..].to_string());
+    match (arguments(wanted), arguments(found)) {
+        (Some(wanted), Some(found)) => tokens_match(&tokens(&wanted), &tokens(&found), holes),
+        _ => false,
     }
 }
 
@@ -2573,9 +2552,106 @@ fn is_aliased(ast: &NormalizedAst, id: AstNodeId) -> bool {
     matches!(ast.child_ids(id), [name, _] if ast.node(*name).kind == AstNodeKind::Import)
 }
 
+/// A rule's import also matches a statement that imports the same thing in another form.
+fn align_python_import<'a>(
+    pattern: &'a NormalizedAst,
+    pat_id: AstNodeId,
+    source: &'a NormalizedAst,
+    src_id: AstNodeId,
+) -> Shape<'a> {
+    let same = align_same_import(pattern, pat_id, source, src_id);
+    let mut forms = imports_across_forms(pattern, pat_id, source, src_id);
+    if forms.is_empty() {
+        return same;
+    }
+    if let Shape::Steps(steps) = same {
+        forms.push(steps);
+    }
+    Shape::Any(forms)
+}
+
+/// Importing `a.b.c` in any form also imports `a` and `a.b`, so `import a.b`, `import a.b.c`,
+/// `from a import b` and `from a.b import c` all match both `import a` and `from a import b`.
+/// This holds for a rule that imports one name and gives it no other.
+fn imports_across_forms<'a>(
+    pattern: &NormalizedAst,
+    pat_id: AstNodeId,
+    source: &NormalizedAst,
+    src_id: AstNodeId,
+) -> Vec<Vec<Step<'a>>> {
+    let is_statement = |ast: &NormalizedAst, id| {
+        is_from_import(ast, id) || starts_with_keyword(ast.node_text(id), "import")
+    };
+    let (entries, src_entries) = (pattern.child_ids(pat_id), source.child_ids(src_id));
+    if !is_statement(pattern, pat_id) || !is_statement(source, src_id) {
+        return Vec::new();
+    }
+    let (from, src_from) = (
+        is_from_import(pattern, pat_id),
+        is_from_import(source, src_id),
+    );
+    let last = match (from, entries) {
+        (false, [only]) | (true, [_, only]) if !is_aliased(pattern, *only) => *only,
+        _ => return Vec::new(),
+    };
+    // A lone metavariable stands for the module a `from` statement names.
+    if let ([hole], true, true) = (pattern.child_ids(last), !from, src_from)
+        && is_metavariable_hole(pattern, *hole)
+    {
+        let Some(&module) = src_entries.first() else {
+            return Vec::new();
+        };
+        let module = match source.child_ids(module) {
+            [name] if source.node(*name).kind == AstNodeKind::Identifier => *name,
+            _ => module,
+        };
+        return vec![vec![Step::Node(*hole, module)]];
+    }
+    // The parts of a dotted name; `None` for a relative one and for `*`.
+    let parts = |ast: &NormalizedAst, entry: AstNodeId| {
+        let name = match ast.child_ids(entry) {
+            [name, _] if is_aliased(ast, entry) => *name,
+            _ => entry,
+        };
+        let parts = ast.child_ids(name);
+        let plain = parts
+            .iter()
+            .all(|&p| ast.node(p).kind != AstNodeKind::Import);
+        (plain && !parts.is_empty()).then(|| parts.to_vec())
+    };
+    if parts(pattern, last).is_none() {
+        return Vec::new();
+    }
+    let imported = |ast: &NormalizedAst, from: bool, entries: &[AstNodeId]| {
+        let (module, names) = if from {
+            let (&module, names) = entries.split_first()?;
+            (parts(ast, module)?, names)
+        } else {
+            (Vec::new(), entries)
+        };
+        let full = names
+            .iter()
+            .map(|&name| [module.as_slice(), &parts(ast, name).unwrap_or_default()].concat());
+        Some(full.collect::<Vec<_>>())
+    };
+    let Some(wanted) = imported(pattern, from, entries).and_then(|mut names| names.pop()) else {
+        return Vec::new();
+    };
+    let whole = from == src_from;
+    imported(source, src_from, src_entries)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|found| wanted.len() < found.len() || (!whole && wanted.len() == found.len()))
+        .map(|found| {
+            let pairs = wanted.iter().zip(found);
+            pairs.map(|(&p, s)| Step::Node(p, s)).collect()
+        })
+        .collect()
+}
+
 /// Each rule entry takes one entry of the statement, which may import more. A rule entry
 /// without `as` ignores an alias in the code.
-fn align_python_import<'a>(
+fn align_same_import<'a>(
     pattern: &'a NormalizedAst,
     pat_id: AstNodeId,
     source: &'a NormalizedAst,
@@ -2728,7 +2804,10 @@ pub(crate) fn statement_alternatives(
                 let mut pending = vec![value];
                 while let Some(id) = pending.pop() {
                     let found = source.node(id).kind;
-                    if found == kind || (is_call(found) && is_call(kind)) {
+                    if found == kind
+                        || (is_call(found) && is_call(kind))
+                        || (kind == AstNodeKind::Attribute && source.names.has(id))
+                    {
                         out.push((*wanted, id));
                     }
                     if throughout || !is_closed_value(source, id) {

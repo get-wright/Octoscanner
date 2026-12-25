@@ -2581,6 +2581,68 @@ fn a_recursion_in_go_c_and_cpp_matches_cold_scan_across_edits() {
     }
 }
 
+/// Six rules find six different things, so a result under the wrong rule would be seen.
+#[test]
+fn several_rules_match_cold_scan_with_one_job_and_with_four() {
+    let c_helper = |calls: &str| format!("void helper(char *a) {{\n{calls}}}\n");
+    let c_main = "void helper(char *a);\nvoid start(void) {\n\thelper(src());\n}\n";
+    let go_helper = |calls: &str| format!("package p\nfunc helper(a string) {{\n{calls}}}\n");
+    let go_main = "package p\nfunc start() {\n\thelper(src())\n}\n";
+    let calls = |rules: std::ops::Range<usize>| -> String {
+        rules
+            .map(|i| format!("\tsink{i}(a);\n\tlost{i}(a);\n"))
+            .collect()
+    };
+    for (language, helper_file, helper, main_file, main) in [
+        (
+            "go",
+            "helper.go",
+            &go_helper as &dyn Fn(&str) -> String,
+            "main.go",
+            go_main,
+        ),
+        ("c", "helper.c", &c_helper, "main.c", c_main),
+        ("cpp", "helper.cc", &c_helper, "main.cc", c_main),
+    ] {
+        let mut rules_yaml = String::from("rules:\n");
+        for i in 0..6 {
+            rules_yaml += &format!(
+                "  - {{id: rule{i}, languages: [{language}], mode: taint, message: m, severity: ERROR, \
+                 pattern-sources: [{{pattern: src()}}], pattern-sinks: [{{pattern: sink{i}(...)}}]}}\n"
+            );
+        }
+        let rules = [RuleSource {
+            file: "rules.yaml",
+            content: &rules_yaml,
+        }];
+        for jobs in [1, 4] {
+            let config = EngineConfig {
+                jobs,
+                ..reporting()
+            };
+            let mut adapter = InMemoryWatchAdapter::from_files([
+                (helper_file, helper("").as_str()),
+                (main_file, main),
+            ]);
+            let mut engine = WorkspaceEngine::initialize(config, &rules, &adapter).unwrap();
+            for sinks in [0..6, 1..4, 5..5, 2..6] {
+                adapter.write(helper_file, helper(&calls(sinks.clone())));
+                let result = engine.poll_and_apply(&mut adapter);
+                let label = format!("{language}, {jobs} jobs, sinks {sinks:?}");
+                assert_matches_cold(
+                    &label,
+                    &result.report,
+                    result.exit_code,
+                    &adapter,
+                    &rules_yaml,
+                    &["--report-lost-taint"],
+                );
+                assert_eq!(result.report.findings.len(), sinks.len(), "[{label}]");
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RandomFunction {
     param: &'static str,
@@ -3609,6 +3671,61 @@ fn captured_variables_match_cold_scan_across_edits() {
     ] {
         assert_edits_match_cold(language, file, user, edits);
     }
+}
+
+/// Edits inside a Python function that change which states of a variable are seen, or which
+/// function a name means.
+#[test]
+fn small_python_statements_match_cold_scan_across_edits() {
+    let edits: Edits = &[
+        (
+            "a handler sees the value",
+            "def f(d):\n    try:\n        x = d\n        g()\n        x = ''\n    except E:\n        sink(x)\n",
+            1,
+        ),
+        (
+            "it is replaced before anything is raised",
+            "def f(d):\n    try:\n        x = d\n        x = ''\n        g()\n    except E:\n        sink(x)\n",
+            0,
+        ),
+        (
+            "a finally sees it",
+            "def f(d):\n    try:\n        x = d\n        return\n    finally:\n        sink(x)\n",
+            1,
+        ),
+        (
+            "a function",
+            "def g(x):\n    sink(x)\ndef f(d):\n    g(d)\n",
+            1,
+        ),
+        (
+            "a variable hides it",
+            "def g(x):\n    sink(x)\ndef f(d):\n    g = h\n    g(d)\n",
+            0,
+        ),
+        (
+            "`global` shows it",
+            "def g(x):\n    sink(x)\ndef f(d):\n    global g\n    g(d)\n    g = h\n",
+            1,
+        ),
+        (
+            "a method of the same name",
+            "def g(x):\n    sink(x)\ndef f(d):\n    h().g(d)\n",
+            0,
+        ),
+        (
+            "a second target",
+            "def f(d):\n    a = b = d\n    sink(b)\n",
+            1,
+        ),
+        (
+            "a continued line",
+            "def f(d):\n    sink('' + \\\n        d)\n",
+            1,
+        ),
+    ];
+    let user = ("user.py", "from inner import f\ndef k():\n    f(src())\n");
+    assert_edits_match_cold("python", "inner.py", user, edits);
 }
 
 /// Functions kept in module variables, bodies of classes in functions, and C++ pointers that a

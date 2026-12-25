@@ -120,7 +120,7 @@ pattern: std::strcpy(...)
 --- a.cc
 using namespace std;
 void f(char *a, char *b) {
-    strcpy(a, b); //~ report, gap #28
+    strcpy(a, b); //~ report
     mine::strcpy(a, b);
 }
 
@@ -130,7 +130,7 @@ pattern: std::strcpy(...)
 --- a.cc
 using std::strcpy;
 void f(char *a, char *b) {
-    strcpy(a, b); //~ report, gap #28
+    strcpy(a, b); //~ report
     strcat(a, b);
 }
 
@@ -141,7 +141,7 @@ pattern: std::filesystem::remove(...)
 namespace fs = std::filesystem;
 namespace other = mine::filesystem;
 void f(char *a) {
-    fs::remove(a); //~ report, gap #28
+    fs::remove(a); //~ report
     other::remove(a);
 }
 
@@ -255,7 +255,7 @@ pattern-sinks:
 using namespace std;
 void f() {
     char *q = getenv("Q");
-    sink(q); //~ report, gap #28
+    sink(q); //~ report
     sink(std::getenv("Q")); //~ report
 }
 
