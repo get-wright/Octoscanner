@@ -545,7 +545,7 @@ package m
 
 func f(t []int) {
 	x := src()
-	g(t[x]) //~ report, gap #27
+	g(t[x]) //~ report
 	g(t[1])
 }
 
@@ -641,7 +641,7 @@ package main
 
 func f(a map[string]string, b []string) {
 	x := read()
-	db.Run(a[x]) //~ report, gap #27
+	db.Run(a[x]) //~ report
 	db.Run(b[1])
 }
 
@@ -854,6 +854,33 @@ func nested() {
 	sink(wrap(src()), 1)
 	sink(1, wrap(src())) //~ report
 }
+func twice() {
+	y := src()
+	sink(
+		y, //~ report
+		y) //~ report
+	sink(
+		g(y), //~ report
+		y) //~ report
+	sink(
+		y,
+		1)
+}
+func f(b T) {
+	a := src()
+	sink(1, a+"x") //~ report
+	sink(a+"x", 1)
+	sink(1, a.name) //~ report
+	sink(a.name, 1)
+	sink(1, a[0]) //~ report
+	sink(a[0], 1)
+	sink(1, []string{a}) //~ report
+	sink([]string{a}, 1)
+	sink(1, string(a)) //~ report
+	sink(string(a), 1)
+	sink(1, &a) //~ report
+	sink(&a, 1)
+}
 
 === value-sink-first-argument
 --- rule
@@ -901,59 +928,6 @@ func variable(o T) {
 	o.sink(1, a) //~ report
 }
 
-=== value-sink-every-use-in-the-call
---- rule
-mode: taint
-pattern-sources:
-  - pattern: src()
-pattern-sinks:
-  - patterns:
-      - pattern-inside: sink($X, $Y)
-      - pattern: $Y
---- a.go
-package m
-
-func twice() {
-	y := src()
-	sink(
-		y, //~ report
-		y) //~ report
-	sink(
-		g(y), //~ report
-		y) //~ report
-	sink(
-		y,
-		1)
-}
-
-=== value-sink-made-from-the-source
---- rule
-mode: taint
-pattern-sources:
-  - pattern: src()
-pattern-sinks:
-  - patterns:
-      - pattern-inside: sink($X, $Y)
-      - pattern: $Y
---- a.go
-package m
-
-func f(b T) {
-	a := src()
-	sink(1, a+"x") //~ report
-	sink(a+"x", 1)
-	sink(1, a.name) //~ report
-	sink(a.name, 1)
-	sink(1, a[0]) //~ report
-	sink(a[0], 1)
-	sink(1, []string{a}) //~ report
-	sink([]string{a}, 1)
-	sink(1, string(a)) //~ report
-	sink(string(a), 1)
-	sink(1, &a) //~ report
-	sink(&a, 1)
-}
-
 === value-source-second-argument
 --- rule
 mode: taint
@@ -994,4 +968,136 @@ func f() {
 	sink(a) //~ report
 	sink(clean(1, wrap(src())))
 	sink(clean(wrap(src()), 1)) //~ report
+}
+
+=== value-index-in-a-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.go
+package m
+
+func f(b map[string]string, c map[string]string, s []int) {
+	a := src()
+	sink(1, b[a]) //~ report
+	sink(b[a], 1)
+	sink(1, b[wrap(a)]) //~ report
+	sink(1, b[constant(a)])
+	sink(1, c[b[a]]) //~ report
+	sink(1, []string{b[a]}) //~ report
+	n := nsrc()
+	sink(1, s[n:])
+}
+
+func valueReadWithIt(b map[string]string) {
+	y := b[src()]
+	sink(1, y)
+}
+
+func constant(x string) string {
+	return "1"
+}
+
+=== value-index-in-an-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.go
+package m
+
+func f(b map[string]string) {
+	a := src()
+	sink(b[a]) //~ report, gap #27
+	sink(b["k"])
+	sink(b[wrap(a)]) //~ report, gap #27
+	sink(clean(b[a]))
+	sink(b[clean(a)])
+	sink(constant(b[a]))
+	log(b[a])
+}
+
+func constant(x string) string {
+	return "1"
+}
+
+=== value-index-in-the-element-matched
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $T[$I]
+--- a.go
+package m
+
+func f(b map[string]string) {
+	a := src()
+	y := b[a] //~ report
+	y = b["k"]
+	g(b[wrap(a)], y) //~ report
+	g(b[constant(a)], y)
+}
+
+func constant(x string) string {
+	return "1"
+}
+
+=== value-index-focused
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: sink($T[$I])
+      - focus-metavariable: $I
+--- a.go
+package m
+
+func f(b map[string]string, c []string) {
+	a := src()
+	sink(b[a]) //~ report
+	sink(c[1])
+	sink(b[wrap(a)]) //~ report
+}
+
+=== value-index-deeper-in-the-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.go
+package m
+
+type C struct{ q, name string }
+
+func f(b map[string]string) {
+	a := src()
+	sink(1, second(a, b[a])) //~ report
+	sink(1, map[string]string{"k": b[a]}["k"]) //~ report
+	sink(1, C{q: b[a], name: "n"}.name) //~ report
+	sink(1, clean(b[a]))
+	sink(1, second(clean(b[a]), "2"))
+	sink(1, b[clean(a)])
+	sink(second(a, b[a]), 1)
+}
+
+func second(q string, r string) string {
+	return r
 }

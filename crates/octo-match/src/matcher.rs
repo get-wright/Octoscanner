@@ -60,6 +60,8 @@ impl<Env> MatchHit<Env> {
     /// The focus that this match has as a source, sink or sanitizer, where `bound` is what its
     /// metavariables stand for. Where a metavariable stands for all the code of a sink, as `$Y` does
     /// with `pattern: $Y`, that code is the sink as if the rule focused on it, not a call around it.
+    /// Only a sink: a focused source also picks out the declaration of a parameter, so `$P` in
+    /// `def f($P)` would start a trace at the parameter too.
     pub(crate) fn clause_focus(
         &self,
         ast: &NormalizedAst,

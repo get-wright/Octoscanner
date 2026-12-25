@@ -4284,21 +4284,10 @@ impl<'a> InterprocTransferCtx<'a> {
             let val = self.eval_rval(rv, env);
             return Some(val.flatten_all(self.depth_exceeded));
         }
-        match &rv.kind {
-            RvalKind::Unary(inner) => self.eval_focused_in_rval(inner, focus, env),
-            RvalKind::Binary(l, r) => self
-                .eval_focused_in_rval(l, focus, env)
-                .or_else(|| self.eval_focused_in_rval(r, focus, env)),
-            RvalKind::Container(items) | RvalKind::Format(items) | RvalKind::Results(items) => {
-                for item in items {
-                    if let Some(hit) = self.eval_focused_in_rval(item, focus, env) {
-                        return Some(hit);
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
+        let cfg = self.cfg;
+        rv.parts()
+            .chain(cfg.indexes_of(rv))
+            .find_map(|part| self.eval_focused_in_rval(part, focus, env))
     }
 
     /// Records that taint of `origin`, which came here on `trace`, reaches `sinks` through the

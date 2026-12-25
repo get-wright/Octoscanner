@@ -709,6 +709,8 @@ struct CfgBuilder<'a, 'r> {
     written_through: BTreeSet<SymbolId>,
     written_deeper: BTreeSet<SymbolId>,
     unreached: Vec<ByteSpan>,
+    /// What becomes [`FunctionCfg::indexes`].
+    indexes: FxHashMap<AstNodeId, Vec<Rval>>,
 }
 
 impl<'a, 'r> CfgBuilder<'a, 'r> {
@@ -774,6 +776,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             written_through: Default::default(),
             written_deeper: Default::default(),
             unreached: Vec::new(),
+            indexes: Default::default(),
         }
     }
 
@@ -1289,7 +1292,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             }
         }
         let (live_out_words, live_out) =
-            compute_temp_liveness(&self.blocks, &self.edges, self.next_temp);
+            compute_temp_liveness(&self.blocks, &self.edges, self.next_temp, &self.indexes);
         let returns_unfollowed = self.is_literal();
         FunctionCfg {
             param_spans: Vec::new(),
@@ -1306,6 +1309,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
             live_out,
             indirect_call_targets: std::collections::BTreeMap::new(),
             chain_bases: self.addresses,
+            indexes: self.indexes,
             changed_since_base: self.changed_since_address,
             second_names: self.second_names,
             pointees: self.pointees,
@@ -2830,9 +2834,10 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     }
 
     /// Evaluates what an element is read or written with.
-    fn lower_index(&mut self, index: AstNodeId) {
+    fn lower_index(&mut self, element: AstNodeId, index: AstNodeId) {
         let index = self.lower_expr(index, false);
         let at = index.origin;
+        self.indexes.entry(element).or_default().push(index.clone());
         if let Some(kind) = unfollowed_index(self.is_literal(), index) {
             self.emit(None, at, false, true, kind);
         }
@@ -2878,7 +2883,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return None;
                 }
                 let mut base = self.lower_place(kids[0])?;
-                self.lower_index(kids[1]);
+                self.lower_index(id, kids[1]);
                 base.offsets.push(LvalOffset::DynamicIndex);
                 base.origin_ast = Some(id);
                 base.origin = origin;
@@ -3034,7 +3039,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     return Rval::new(Some(id), origin, RvalKind::Literal);
                 }
                 let base = self.lower_base(kids[0]);
-                self.lower_index(kids[1]);
+                self.lower_index(id, kids[1]);
                 let mut base_lval = match base {
                     Ok(lval) => lval,
                     Err(base) => {

@@ -1852,25 +1852,18 @@ pub(crate) fn match_file_opt_with_mode(
                     }
                     for hit in hits {
                         let report_span = hit.range();
+                        let captured = || hit.env.slots.iter().flatten().map(|bound| bound.node);
                         let spec = RawSpecMatch {
                             rule_id: meta.id,
                             role: clause.kind,
                             exact: clause.exact,
                             ast_node: if clause.exact {
-                                matched_declarator(
-                                    ast,
-                                    hit.node,
-                                    hit.env.slots.iter().flatten().map(|bound| bound.node),
-                                )
+                                matched_declarator(ast, hit.node, captured())
                             } else {
                                 hit.node
                             },
                             match_span: hit.span,
-                            focus: hit.clause_focus(
-                                ast,
-                                clause.kind,
-                                hit.env.slots.iter().flatten().map(|bound| bound.node),
-                            ),
+                            focus: hit.clause_focus(ast, clause.kind, captured()),
                             report_span,
                         };
                         if seen_specs.insert(spec) {

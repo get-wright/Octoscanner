@@ -18,7 +18,8 @@ use crate::c_family::{
 };
 use crate::c_lower::type_property_inputs;
 use crate::chain::{
-    declared_name, names_in, not_followed, subtree, unfollowed_index, written_through,
+    declared_name, indexes_on_the_way, names_in, not_followed, subtree, unfollowed_index,
+    written_through,
 };
 use crate::cpp_index::{is_builtin_type_word, is_number_type_word};
 use crate::cpp_names::library_name;
@@ -1195,6 +1196,8 @@ struct CppCfgBuilder<'a, 'r, 'i, 't> {
     local_using_decls: Vec<String>,
     written_through: std::collections::BTreeSet<SymbolId>,
     unreached: Vec<ByteSpan>,
+    /// What becomes [`FunctionCfg::indexes`].
+    indexes: FxHashMap<AstNodeId, Vec<Rval>>,
     /// See [`Nesting::copied`].
     copied: BTreeMap<SymbolId, Lval>,
     /// See [`Nesting::parted`].
@@ -1262,6 +1265,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             local_using_decls: Vec::new(),
             written_through: init.reference_params,
             unreached: Vec::new(),
+            indexes: Default::default(),
             copied: BTreeMap::new(),
             parted: BTreeMap::new(),
             lambdas: Vec::new(),
@@ -2747,7 +2751,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
         if let (AstNodeKind::Subscript, &[_, index, ..]) =
             (self.ast.node(kids[0]).kind, self.ast.child_ids(kids[0]))
         {
-            self.lower_index(index);
+            self.lower_index(kids[0], index);
         }
         let ast = self.ast;
         let pointee_of = |pointer| {
@@ -2782,9 +2786,10 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
     }
 
     /// Evaluates what an element is read or written with.
-    fn lower_index(&mut self, index: AstNodeId) {
+    fn lower_index(&mut self, element: AstNodeId, index: AstNodeId) {
         let index = self.lower_expr(index);
         let at = index.origin;
+        self.indexes.entry(element).or_default().push(index.clone());
         if let Some(kind) = unfollowed_index(self.is_lambda(), index) {
             self.push_instr_flags(None, at, false, true, kind);
         }
@@ -2946,31 +2951,39 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             }
             AstNodeKind::Attribute => {
                 if let Some(lv) = self.lower_lval(id) {
+                    for (element, index) in indexes_on_the_way(self.ast, id) {
+                        self.lower_index(element, index);
+                    }
                     Rval::new(Some(id), origin, RvalKind::Var(lv))
                 } else {
                     let kids = self.ast.child_ids(id).to_vec();
-                    if let Some(&obj) = kids.first() {
-                        let base_rv = self.lower_expr(obj);
-                        if let RvalKind::Var(mut lv) = base_rv.kind
-                            && let Some(&fld) = kids.get(1)
-                        {
-                            lv.offsets.push(LvalOffset::Field(
-                                self.ast.node_text(fld).trim().to_string(),
-                            ));
-                            return Rval::new(Some(id), origin, RvalKind::Var(lv));
-                        }
+                    let Some(&obj) = kids.first() else {
+                        return Rval::new(Some(id), origin, RvalKind::Literal);
+                    };
+                    let mut base_rv = self.lower_expr(obj);
+                    if let RvalKind::Var(lv) = &mut base_rv.kind
+                        && let Some(&fld) = kids.get(1)
+                    {
+                        let field = self.ast.node_text(fld).trim().to_string();
+                        lv.offsets.push(LvalOffset::Field(field));
+                        return Rval::new(Some(id), origin, base_rv.kind);
                     }
-                    Rval::new(Some(id), origin, RvalKind::Literal)
+                    // A field of a value that is no place, as of `A{a, 1}`, is made of it.
+                    Rval::new(Some(id), origin, RvalKind::Unary(Box::new(base_rv)))
                 }
             }
             AstNodeKind::Subscript => {
                 let kids = self.ast.child_ids(id).to_vec();
-                if let Some(&index) = kids.get(1) {
-                    self.lower_index(index);
-                }
                 if let Some(lv) = self.lower_lval(id) {
-                    Rval::new(Some(id), origin, RvalKind::Var(lv))
-                } else if let Some(&base) = kids.first() {
+                    for (element, index) in indexes_on_the_way(self.ast, id) {
+                        self.lower_index(element, index);
+                    }
+                    return Rval::new(Some(id), origin, RvalKind::Var(lv));
+                }
+                if let Some(&index) = kids.get(1) {
+                    self.lower_index(id, index);
+                }
+                if let Some(&base) = kids.first() {
                     let base_rv = self.lower_expr(base);
                     match base_rv.kind {
                         RvalKind::Var(mut lv) => {
@@ -3395,6 +3408,7 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
             live_out,
             indirect_call_targets: BTreeMap::new(),
             chain_bases: Default::default(),
+            indexes: self.indexes,
             changed_since_base: Default::default(),
             second_names: Default::default(),
             pointees: Default::default(),

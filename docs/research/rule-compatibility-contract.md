@@ -191,8 +191,9 @@ Every match has one range of code. How the entries of a `patterns` combine, as S
 8. `focus-metavariable` leaves the smaller of the range and the code of the metavariable, and nothing where they lie apart. It is applied last. Of a `patterns` inside another one, the outer one sees only the range that is left.
 9. The range of a source, sink or sanitizer is found in the same way.
 10. A sink whose range is a value stands for that value, not for the call that reads it: `$Y` in `sink($X, $Y)` given by `pattern-inside` and `pattern: $Y` is the second argument, also where it is itself a call, and every use of that expression inside the sink is one. A call pattern such as `sink(...)` stands for the call, and its arguments are checked.
+11. An element is not tainted by its index: in `y = t[i]`, `y` is clean where only `i` is tainted, and so is a later `sink(1, y)`. A sink that is a value, or that a rule focuses on, also checks every index written inside it, also in the arguments of a call inside it, unless a sanitizer matches around the index. So `sink(1, t[i])` and `sink(1, f(2, t[i]))` are reported for the `$Y` of item 10. A call pattern such as `sink(...)` does not look at indexes, and neither do the bounds of a slice count as one.
 
-Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt), with one known gap: a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments.
+Examples are in [`ranges.txt`](../../tests/coverage/python/ranges.txt). Known gaps include a metavariable alone (`pattern: $X`) also matches the names of parameters, attributes and keyword arguments.
 
 ### Rejected when rules are compiled
 

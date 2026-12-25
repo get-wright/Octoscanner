@@ -291,7 +291,7 @@ pattern-sinks:
 int t[4];
 void f() {
     int x = src();
-    g(t[x]); //~ report, gap #27
+    g(t[x]); //~ report
     g(t[1]);
 }
 
@@ -438,7 +438,7 @@ pattern-sinks:
 --- a.cc
 void f(int *a, int *b) {
     int x = read();
-    run(a[x]); //~ report, gap #27
+    run(a[x]); //~ report
     run(b[1]);
 }
 
@@ -543,6 +543,29 @@ void nested(void) {
     sink(wrap(src()), 1);
     sink(1, wrap(src())); //~ report
 }
+void twice(void) {
+    char *y = src();
+    sink(
+        y, //~ report
+        y); //~ report
+    sink(
+        g(y), //~ report
+        y); //~ report
+    sink(
+        y,
+        1);
+}
+void f() {
+    auto a = src();
+    sink(1, a + "x"); //~ report
+    sink(a + "x", 1);
+    sink(1, a.name); //~ report
+    sink(a.name, 1);
+    sink(1, static_cast<long>(a)); //~ report
+    sink(static_cast<long>(a), 1);
+    sink(1, std::move(a)); //~ report
+    sink(std::move(a), 1);
+}
 
 === value-sink-first-argument
 --- rule
@@ -586,51 +609,6 @@ void variable(T o) {
     o.sink(1, a); //~ report
 }
 
-=== value-sink-every-use-in-the-call
---- rule
-mode: taint
-pattern-sources:
-  - pattern: src()
-pattern-sinks:
-  - patterns:
-      - pattern-inside: sink($X, $Y)
-      - pattern: $Y
---- a.cc
-void twice(void) {
-    char *y = src();
-    sink(
-        y, //~ report
-        y); //~ report
-    sink(
-        g(y), //~ report
-        y); //~ report
-    sink(
-        y,
-        1);
-}
-
-=== value-sink-made-from-the-source
---- rule
-mode: taint
-pattern-sources:
-  - pattern: src()
-pattern-sinks:
-  - patterns:
-      - pattern-inside: sink($X, $Y)
-      - pattern: $Y
---- a.cc
-void f() {
-    auto a = src();
-    sink(1, a + "x"); //~ report
-    sink(a + "x", 1);
-    sink(1, a.name); //~ report
-    sink(a.name, 1);
-    sink(1, static_cast<long>(a)); //~ report
-    sink(static_cast<long>(a), 1);
-    sink(1, std::move(a)); //~ report
-    sink(std::move(a), 1);
-}
-
 === value-source-second-argument
 --- rule
 mode: taint
@@ -667,4 +645,150 @@ void f(void) {
     sink(a); //~ report
     sink(clean(1, wrap(src())));
     sink(clean(wrap(src()), 1)); //~ report
+}
+
+=== value-index-in-a-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+void f(char *b, char *c) {
+    int a = src();
+    sink(1, b[a]); //~ report
+    sink(b[a], 1);
+    sink(1, b[wrap(a)]); //~ report
+    sink(1, b[constant(a)]);
+    sink(1, c[b[a]]); //~ report
+    sink(1, &b[a]); //~ report
+    sink(1, (long)b[wrap(a)]); //~ report
+    sink(1, b[a] + 1); //~ report
+}
+void value_read_with_it(char *b) {
+    int y = b[src()];
+    sink(1, y);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-in-an-argument
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.cc
+void f(char *b) {
+    int a = src();
+    sink(b[a]); //~ report, gap #27
+    sink(b[1]);
+    sink(b[wrap(a)]); //~ report, gap #27
+    sink(clean(b[a]));
+    sink(b[clean(a)]);
+    sink(constant(b[a]));
+    log(b[a]);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-in-the-element-matched
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - pattern: $T[$I]
+--- a.cc
+void f(char *b) {
+    int a = src();
+    int y = b[a]; //~ report
+    y = b[1];
+    g(b[wrap(a)]); //~ report
+    g(b[constant(a)]);
+}
+int constant(int x) {
+    return 1;
+}
+
+=== value-index-focused
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: sink($T[$I])
+      - focus-metavariable: $I
+--- a.cc
+void f(char *b, char *c) {
+    int a = src();
+    sink(b[a]); //~ report
+    sink(c[1]);
+    sink(b[wrap(a)]); //~ report
+}
+
+=== value-made-of-other-values
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+struct A { int q; };
+void f() {
+    char *a = src();
+    sink(1, A{a}.q); //~ report
+    sink(1, A{wrap(a)}.q); //~ report
+    int x = A{a}.q;
+    sink(1, x); //~ report
+    sink(a, A{1}.q);
+}
+task g() {
+    char *a = src();
+    sink(1, co_await a); //~ report
+    sink(1, co_await wrap(a)); //~ report
+    sink(a, co_await constant(1));
+}
+
+=== value-index-deeper-in-the-value
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sanitizers:
+  - pattern: clean(...)
+pattern-sinks:
+  - patterns:
+      - pattern-inside: sink($X, $Y)
+      - pattern: $Y
+--- a.cc
+struct C { int q; int name; C *tab; };
+C s[64];
+void f(char *b) {
+    int a = src();
+    sink(1, second(a, b[a])); //~ report
+    sink(1, second(b[a], 2)); //~ report
+    sink(1, C{b[a], 1}.name); //~ report
+    sink(1, *&b[a]); //~ report
+    sink(1, s[a].q); //~ report
+    sink(1, s[0].tab[a].q); //~ report
+    sink(1, clean(b[a]));
+    sink(1, second(clean(b[a]), 2));
+    sink(1, b[clean(a)]);
+    sink(second(a, b[a]), 1);
+}
+int second(int q, int r) {
+    return r;
 }
