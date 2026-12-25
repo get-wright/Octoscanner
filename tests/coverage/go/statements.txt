@@ -581,7 +581,7 @@ func f(c chan int) {
 	select {
 	case <-c:
 		d := src()
-		sink(d) //~ report, gap #23
+		sink(d) //~ report
 	}
 }
 
@@ -592,7 +592,7 @@ func f(c, e chan int) {
 	d := src()
 	select {
 	case <-c:
-		sink(d) //~ report, gap #23
+		sink(d) //~ report
 	case <-e:
 		return
 	}
@@ -606,7 +606,7 @@ func f(c chan int) {
 	select {
 	case <-c:
 	default:
-		sink(d) //~ report, gap #23
+		sink(d) //~ report
 	}
 }
 
@@ -620,7 +620,7 @@ func f(c, e chan int) {
 		d = src()
 	case <-e:
 	}
-	sink(d) //~ report, gap #23
+	sink(d) //~ report
 }
 
 === select-every-case-cleans
@@ -634,13 +634,13 @@ func f(c, e chan int) {
 	case <-e:
 		d = "y"
 	}
-	sink(d) //~ clean, gap #23
+	sink(d)
 }
 
 === select-body-calls-function
 package m
 
-func w(s string) { sink(s) } //~ report, gap #23
+func w(s string) { sink(s) } //~ report
 
 func f(c chan int) {
 	select {
@@ -661,7 +661,7 @@ func g(c chan int) string {
 }
 
 func f(c chan int) {
-	sink(g(c)) //~ report, gap #23
+	sink(g(c)) //~ report
 }
 
 === select-body-function-literal
@@ -670,7 +670,7 @@ package m
 func f(c chan int) {
 	select {
 	case <-c:
-		g(func() { sink(src()) }) //~ report, gap #23 #19
+		g(func() { sink(src()) }) //~ report
 	}
 }
 
@@ -683,6 +683,63 @@ func f(c chan int) {
 	case <-c:
 	}
 	sink(d) //~ report
+}
+
+=== switch-defer-before-continue
+package m
+
+func w(s string) { sink(s) } //~ report
+
+func v(s string) { sink(s) }
+
+func f(c int) {
+	for i := 0; i < 2; i++ {
+		if i == 0 {
+			defer w(src())
+			defer v("a")
+			switch c {
+			default:
+				continue
+			case 7:
+				return
+			}
+		}
+	}
+}
+
+=== defer-before-return-of-next-round
+package m
+
+func w(s string) { sink(s) } //~ report, gap no-issue: a deferred call and a return of a later round
+
+func v(s string) { sink(s) }
+
+func f() {
+	for i := 0; ; i++ {
+		if i > 1 {
+			return
+		}
+		defer w(src())
+		defer v("a")
+	}
+}
+
+=== defer-before-fallthrough-to-return
+package m
+
+func w(s string) { sink(s) } //~ report, gap no-issue: a deferred call before fallthrough to a return
+
+func v(s string) { sink(s) }
+
+func f(c string) {
+	switch c {
+	default:
+		defer w(src())
+		defer v("a")
+		fallthrough
+	case "never":
+		return
+	}
 }
 
 === defer-call

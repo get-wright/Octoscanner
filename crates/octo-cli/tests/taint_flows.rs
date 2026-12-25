@@ -824,6 +824,47 @@ func use() {
 }
 
 #[test]
+fn each_channel_operation_of_a_go_select_is_reported_once() {
+    let code = "\
+package m
+
+func f(c, e chan string) {
+	select {
+	case v := <-c:
+		use(v)
+	case e <- \"a\":
+		<-e
+	case <-get(c):
+	default:
+	}
+	select {}
+}
+";
+    let rules = taint_rule("go", &["src()"], &[], false);
+    let files = [("a.go", code)];
+    let out = scan(&rules, &files, &[]);
+    assert_eq!(
+        out.gaps(&files),
+        gap_sites("a.go", &["<-c", "e <- \"a\"", "<-e", "<-get(c)"])
+    );
+    assert_eq!(out.gap_count("UNSUPPORTED_LANGUAGE_CONSTRUCT"), 4);
+}
+
+#[test]
+fn a_go_select_that_does_not_parse_may_run_no_case() {
+    let rules = taint_rule("go", &["src()"], &[], false);
+    for cases in [")", "case <-c\n\tcase <-c:\n\t\td = \"ok\""] {
+        let code = format!(
+            "package m\n\nfunc f() {{\n\td := src()\n\tselect {{\n\t{cases}\n\t}}\n\tsink(d)\n}}\n"
+        );
+        let sink = code.lines().position(|line| line == "\tsink(d)").unwrap() as u64 + 1;
+        let out = scan(&rules, &[("a.go", &code)], &[]);
+        assert_eq!(out.findings(), lines("a.go", &[sink]), "{code}");
+        assert_eq!(out.gap_count("SYNTAX_PARSE_ERROR"), 1, "{code}");
+    }
+}
+
+#[test]
 fn c_global_written_in_one_function_is_reported() {
     assert_lost_flow(
         "c",
