@@ -76,6 +76,7 @@ impl<'a> Binding<'a> {
         let mut constructs = false;
         match self_arg {
             SelfArg::None => {}
+            SelfArg::Held => params.push(Vec::new()),
             SelfArg::Bound if call.receiver.is_some() => params.push(vec![Input::Receiver]),
             SelfArg::Bound | SelfArg::Created => {
                 constructs = true;

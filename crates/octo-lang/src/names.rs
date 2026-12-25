@@ -183,7 +183,23 @@ impl ImportTargets {
 
 /// What the identifiers of a file that may be imported mean at their place, by the file alone.
 #[derive(Clone, Debug, Default)]
-pub struct Meanings(pub(crate) FxHashMap<AstNodeId, Arc<Meaning>>);
+pub struct Meanings {
+    pub(crate) imports: FxHashMap<AstNodeId, Arc<Meaning>>,
+    /// Which written values a name may hold.
+    pub(crate) values: FxHashMap<AstNodeId, Held>,
+    /// The same for the names of the module at its end.
+    pub(crate) of_module: BTreeMap<Box<str>, Held>,
+    /// And for those of each class.
+    pub(crate) of_classes: FxHashMap<AstNodeId, BTreeMap<Box<str>, Held>>,
+}
+
+/// The values a name may hold, as names written in assignments and the like.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Held {
+    pub(crate) values: Vec<AstNodeId>,
+    /// Whether it may hold something else.
+    pub(crate) other: bool,
+}
 
 /// What the names of one file mean.
 #[derive(Default)]

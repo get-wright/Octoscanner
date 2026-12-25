@@ -1066,6 +1066,44 @@ fn imports_that_lead_to_each_other_end() {
     }
 }
 
+/// What a variable, a class or a subclass holds may change without any other change in the file.
+#[test]
+fn watch_follows_what_the_names_of_another_file_hold() {
+    let functions = "def loud(x):\n    sink(x)\ndef quiet(x):\n    pass\n";
+    let held = |value: &str| format!("from m import loud, quiet\nshow = {value}\n");
+    let class = |value: &str| {
+        format!(
+            "from m import loud, quiet\nclass Base:\n    show = staticmethod(quiet)\n    kind = {value}\n"
+        )
+    };
+    let mut files = Watched::new(
+        rule("python", taint("src()", "sink(...)", None)),
+        &[
+            ("m.py", functions),
+            ("held.py", &held("quiet")),
+            ("base.py", &class("quiet")),
+            ("child.py", "from base import Base\n"),
+            ("a.py", "from held import show\nshow(src())\n"),
+            (
+                "b.py",
+                "from base import Base\nclass User(Base):\n    def run(self):\n        kind = self.kind\n        kind(src())\n",
+            ),
+        ],
+    );
+    files.check(&[]);
+    files.write("held.py", &held("loud"), &["m.py:2"]);
+    files.write("held.py", &held("quiet"), &[]);
+    files.write("held.py", &held("quiet or loud"), &["m.py:2"]);
+    files.write("held.py", &held("None"), &[]);
+    let plain = functions.replace("(x):", "(owner, x):");
+    files.write("m.py", &plain, &[]);
+    files.write("base.py", &class("loud"), &["m.py:2"]);
+    files.write("base.py", &class("quiet"), &[]);
+    let child = "from b import User\nfrom m import loud\nclass Child(User):\n    kind = loud\n";
+    files.write("child.py", child, &["m.py:2"]);
+    files.write("child.py", &child.replace("= loud", "= None"), &[]);
+}
+
 #[test]
 fn watch_follows_calls_through_import_edits() {
     let reports = "def show(x):\n    sink(x)\n";
@@ -3259,4 +3297,15 @@ fn names_are_followed_into_function_literals() {
     ] {
         assert_lines("cpp", body, &format!("{cpp}{text}"), lines);
     }
+}
+
+/// Each class has its own values for a name, however many classes a file has.
+#[test]
+fn many_classes_that_assign_the_same_name_do_not_fill_it() {
+    let mut source = String::from("def show(x):\n    sink(x)\n");
+    for at in 0..70 {
+        source += &format!("class Meta{at}:\n    model = Model{at}\n");
+    }
+    source += "def run(flag):\n    model = show\n    model(src())\nrun(1)\n";
+    assert_lines("python", taint("src()", "sink(...)", None), &source, &[2]);
 }
