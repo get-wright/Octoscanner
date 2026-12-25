@@ -1207,7 +1207,11 @@ impl<'a> Resolver<'a> {
                 let scope = self.scopes.pop();
                 let names = scope.iter().flat_map(|scope| scope.now.named.iter());
                 let held = names.filter_map(|(&at, &values)| self.held_as(at, values));
-                let held: BTreeMap<_, _> = held.collect();
+                let mut held: BTreeMap<_, _> = held.collect();
+                let sure = self.surely_assigned(body[0]);
+                for (name, held) in &mut held {
+                    held.other |= !sure.contains(&**name);
+                }
                 if !held.is_empty() {
                     self.meanings.of_classes.insert(id, held);
                 }
@@ -1692,6 +1696,20 @@ impl<'a> Resolver<'a> {
             values: held.map(|(_, &value)| value).collect(),
             other: values.named & OTHER != 0,
         })
+    }
+
+    /// The names that `body` assigns outside of any branch, which may leave what a base class has.
+    fn surely_assigned(&self, body: AstNodeId) -> FxHashSet<&'a str> {
+        let statements = self.ast.child_ids(body).iter();
+        let mut bindings = Vec::new();
+        for &id in statements.filter(|&&id| self.ast.node(id).kind == AstNodeKind::Assign) {
+            self.bindings(id, &mut bindings);
+        }
+        let names = bindings.iter().filter_map(|binding| match binding {
+            Binding::Other(name) | Binding::Value(name, _) => Some(*name),
+            _ => None,
+        });
+        names.collect()
     }
 
     fn held_as(&self, at: usize, values: Values) -> Option<(Box<str>, Held)> {

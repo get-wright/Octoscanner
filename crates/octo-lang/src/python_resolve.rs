@@ -195,18 +195,6 @@ impl<'a> PyResolver<'a> {
         let mut leads: Vec<Lead> = values
             .flat_map(|value| self.follow(file, value, way))
             .collect();
-        if !name.text.contains('.') {
-            // `make = A.make` may be a class method, which gets the class as well.
-            for at in 0..leads.len() {
-                if let Some(ResolvedEntity::ClassAttribute(..)) = leads[at].target {
-                    let target = None;
-                    leads.push(Lead {
-                        target,
-                        ..leads[at].clone()
-                    });
-                }
-            }
-        }
         if name.is_own {
             let mut found = match name.other {
                 Other::Module => self.defined(file, &name.text),

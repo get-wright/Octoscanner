@@ -204,7 +204,7 @@ def main():
 class A:
     @classmethod
     def c(cls, x):
-        sink(x) #~ report, gap #25
+        sink(x) #~ report
     @classmethod
     def r(cls, a, k=None):
         return k

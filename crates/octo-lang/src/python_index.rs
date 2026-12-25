@@ -215,6 +215,7 @@ impl FileIndexSummary {
                 || a.param_names != b.param_names
                 || a.is_method != b.is_method
                 || a.is_decorated != b.is_decorated
+                || a.is_class_method != b.is_class_method
                 || a.is_module != b.is_module
                 || a.nested_funcs != b.nested_funcs
             {
@@ -246,6 +247,7 @@ pub struct PyFuncSummary {
     pub param_names: Vec<String>,
     pub is_method: bool,
     pub is_decorated: bool,
+    pub is_class_method: bool,
     pub is_module: bool,
     pub origin: OriginSpan,
     /// Nested functions directly declared inside this function body (`name -> CallableId`).
@@ -358,6 +360,7 @@ pub fn extract_file_index_summary(
             param_names: Vec::new(),
             is_method: false,
             is_decorated: false,
+            is_class_method: false,
             is_module: true,
             origin: mod_cfg.origin,
             nested_funcs: BTreeMap::new(),
@@ -399,6 +402,7 @@ pub fn extract_file_index_summary(
                     .collect(),
                 is_method: false,
                 is_decorated: false,
+                is_class_method: false,
                 is_module: false,
                 origin: cfg.origin,
                 nested_funcs: BTreeMap::new(),
@@ -669,6 +673,7 @@ impl<'a> SummaryExtractor<'a> {
                 .unwrap_or_default(),
             is_method,
             is_decorated,
+            is_class_method: is_decorated && is_class_method(self.ast, fn_id),
             is_module: false,
             origin: self.ast.origin_span(fn_id),
             nested_funcs: BTreeMap::new(),
@@ -695,6 +700,12 @@ impl<'a> SummaryExtractor<'a> {
             self.walk_block(&bkids, false, None, Some(func_idx), false);
         }
     }
+}
+
+fn is_class_method(ast: &NormalizedAst, function: AstNodeId) -> bool {
+    let decorated = ast.node(function).parent.map(|id| ast.child_ids(id));
+    let mut parts = decorated.into_iter().flatten();
+    parts.any(|&part| ast.node_text(part).trim_start_matches('@').trim() == "classmethod")
 }
 
 fn collect_global_statements(ast: &NormalizedAst, node_id: AstNodeId, out: &mut Vec<ByteSpan>) {
@@ -1267,12 +1278,28 @@ struct GlobalClassInfo {
     origin: OriginSpan,
 }
 
+impl GlobalClassInfo {
+    /// Whether an assignment surely decides what the name is, which `show = staticmethod(show)` and
+    /// one in a branch do not.
+    fn assigns(&self, name: &str) -> bool {
+        let assigned = self.attributes.get(name).filter(|value| !value.is_own);
+        assigned.is_some_and(|new| new.values.iter().all(|value| value.text != name))
+    }
+
+    /// The method that the name is at the end of the body.
+    fn method(&self, name: &str) -> Option<FuncId> {
+        let method = self.methods.get(name).filter(|_| !self.assigns(name));
+        method.copied()
+    }
+}
+
 /// What the classes of the project have by a name.
 #[derive(Clone, Debug, Default)]
 struct MemberNames {
     methods: FxHashSet<String>,
     /// Those that the body of a class assigns.
     assigned: FxHashSet<String>,
+    class_methods: FxHashSet<FuncId>,
     /// Each class with all that inherit from it.
     subclasses: FxHashMap<ClassId, Vec<ClassId>>,
 }
@@ -1735,13 +1762,7 @@ fn build_program_model_with_state_inner(
 
         for (local_ci, cls) in s.classes.iter().enumerate() {
             if let Some(&gid) = file_class_map.get(&(s.file_id, local_ci)) {
-                // By an assignment after it, unless that is `show = staticmethod(show)`.
-                let is_replaced = |name: &String| {
-                    let assigned = cls.attributes.get(name).filter(|value| !value.is_own);
-                    assigned.is_some_and(|new| new.values.iter().all(|value| value.text != *name))
-                };
-                let methods = cls.methods.iter();
-                for (mname, &cid) in methods.filter(|(name, _)| !is_replaced(name)) {
+                for (mname, &cid) in &cls.methods {
                     if let Some(&fid) = model.local_to_func.get(&(s.file_id, cid)) {
                         classes[gid.0].methods.insert(mname.clone(), fid);
                     }
@@ -1779,6 +1800,12 @@ fn build_program_model_with_state_inner(
         member_names.methods.extend(cls.methods.keys().cloned());
         let assigned = cls.attributes.keys().cloned();
         member_names.assigned.extend(assigned);
+    }
+    for s in summaries {
+        let functions = s.funcs.iter().filter(|function| function.is_class_method);
+        let functions = functions.map(|function| (s.file_id, function.callable));
+        let functions = functions.filter_map(|key| model.local_to_func.get(&key));
+        member_names.class_methods.extend(functions);
     }
     for cls in &mut classes {
         let file = cls.file;
@@ -1887,12 +1914,12 @@ impl Objects<'_> {
     /// `after` skips the class itself.
     fn methods(&self, class: ClassId, name: &str, after: usize) -> Vec<FuncId> {
         let mut found = Vec::new();
+        let has_name =
+            |class: &&GlobalClassInfo| class.methods.contains_key(name) || class.assigns(name);
         for order in &self.method_orders[&class].orders {
-            let mut methods = order
-                .iter()
-                .skip(after)
-                .map(|&class| &self.classes[class.0].methods);
-            if let Some(&method) = methods.find_map(|methods| methods.get(name))
+            let mut classes = order.iter().skip(after).map(|class| &self.classes[class.0]);
+            let owner = classes.find(has_name);
+            if let Some(method) = owner.and_then(|owner| owner.method(name))
                 && !found.contains(&method)
             {
                 found.push(method);
@@ -1963,7 +1990,7 @@ impl Objects<'_> {
         let mut leads = Vec::new();
         for owner in self.owners(classes, name) {
             let owner = &self.classes[owner.0];
-            if let Some(&method) = owner.methods.get(name) {
+            if let Some(method) = owner.method(name) {
                 let method = Some(ResolvedEntity::Method(method));
                 leads.push(Lead::new(name, Origin::Other(Other::Module), method));
                 continue;
@@ -2002,7 +2029,7 @@ impl Objects<'_> {
     /// Whether what an object of `class` has by that name is a method.
     fn is_method(&self, class: ClassId, name: &str) -> bool {
         let owners = self.owners(&[class], name);
-        let has_method = |owner: &ClassId| self.classes[owner.0].methods.contains_key(name);
+        let has_method = |owner: &ClassId| self.classes[owner.0].method(name).is_some();
         !owners.is_empty() && owners.iter().all(has_method)
     }
 
@@ -2375,13 +2402,18 @@ fn entity_to_call_resolution(
             };
             (CallResolution::Resolved(constructors), self_arg)
         }
-        // A direct class attribute call does NOT bind `self`.
+        // A direct class attribute call does NOT bind `self`, but a class method gets the class.
         ResolvedEntity::ClassAttribute(class, name) => {
             let methods = ctx.objects.methods(*class, name, 0);
             if methods.is_empty() {
                 return lost_call(call, IncompleteCode::DynamicDispatchOrReflection, resolver);
             }
-            (CallResolution::Resolved(methods), SelfArg::None)
+            let class_methods = &ctx.objects.member_names.class_methods;
+            let self_arg = match methods.iter().all(|method| class_methods.contains(method)) {
+                true => SelfArg::Held,
+                false => SelfArg::None,
+            };
+            (CallResolution::Resolved(methods), self_arg)
         }
         ResolvedEntity::ModuleGetAttr
         | ResolvedEntity::DynamicReflection

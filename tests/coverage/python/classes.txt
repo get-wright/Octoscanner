@@ -245,7 +245,7 @@ class A:
     def st(x):
         return x
 def main():
-    sink(A.mk(src())) #~ report, gap #25
+    sink(A.mk(src())) #~ report
     sink(A.st(src())) #~ report
     sink(A().mk(src())) #~ report
     sink(A().st(src())) #~ report, gap #25
@@ -1298,3 +1298,68 @@ class A:
     step = staticmethod(other)
 def main():
     A().step(src())
+
+=== assigned-name-hides-that-of-the-base-class
+def quiet(self, x):
+    pass
+def loud(self, x):
+    sink(x) #~ report
+class Base:
+    def show(self, x):
+        sink(x)
+    def step(self, x):
+        sink(x) #~ report
+class Replaced(Base):
+    def show(self, x):
+        pass
+    show = quiet
+class Assigned(Base):
+    show = quiet
+class Louder(Base):
+    show = loud
+class Maybe(Base):
+    if Base is None:
+        step = quiet
+def main():
+    Base().show("ok")
+    a = Replaced()
+    a.show(src())
+    b = Assigned()
+    b.show(src())
+    c = Louder()
+    c.show(src())
+    d = Maybe()
+    d.step(src())
+
+=== method-under-another-name-before-it-is-replaced
+def quiet(self, x):
+    pass
+class A:
+    def show(self, x):
+        sink(x) #~ report
+    saved = show
+    show = quiet
+def main():
+    A().saved(src())
+    a = A()
+    a.saved(src())
+
+=== class-method-called-through-the-class
+class A:
+    @classmethod
+    def show(cls, x):
+        sink(cls)
+        sink(x) #~ report
+    @classmethod
+    def give(cls, x):
+        return x
+    @classmethod
+    def step(cls, x):
+        sink(cls)
+        sink(x) #~ report
+show = A.show
+def main():
+    show(src())
+    give = A.give
+    sink(give(src())) #~ report
+    A.step(src())
