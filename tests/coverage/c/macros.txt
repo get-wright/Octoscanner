@@ -352,6 +352,34 @@ int main() {
     sink(two); //~ report
 }
 
+=== macros-with-names-from-independent-headers
+--- a.c
+#ifdef FOO
+#define TARGETS "one.h"
+#else
+#define TARGETS "two.h"
+#endif
+#ifndef BAR
+#define SOURCES "three.h"
+#else
+#define SOURCES "four.h"
+#endif
+#include TARGETS
+#include SOURCES
+int main() {
+    char *one = src(), *two = "x";
+    DST = SRC;
+    sink(two); //~ report
+}
+--- one.h
+#define DST one
+--- two.h
+#define DST two
+--- three.h
+#define SRC one
+--- four.h
+#define SRC two
+
 === macros-with-names-of-one-condition
 #ifdef FOO
 #define DST two
@@ -711,6 +739,62 @@ int main(int argc, char **argv) {
     sink(b);
 }
 
+=== macro-value-that-makes-no-difference
+#ifdef FOO
+#define LEVEL 2
+#else
+#define LEVEL 3
+#endif
+int main() {
+    char *p = src(), *q = "x";
+    sink( //~ report
+#if LEVEL >= 2
+        p
+#else
+        q
+#endif
+    );
+#if LEVEL == 2 || LEVEL == 3
+    p = "x";
+#endif
+    sink(p);
+}
+
+=== macro-from-an-elif-before-else
+#ifdef FOO
+#define OUT(p) puts(p)
+#define SAFE
+#elif 1
+#define OUT(p) sink(p)
+#else
+#error "no OUT"
+#endif
+int main() {
+    char *p = src();
+    OUT(p); //~ report
+#ifndef SAFE
+    sink(p); //~ report
+#endif
+}
+
+=== macro-with-part-of-a-header-name
+--- a.c
+#ifndef FOO
+#define CONFIG one.h
+#else
+#define CONFIG two.h
+#endif
+#define TEXT(x) #x
+#define QUOTED(x) TEXT(x)
+#include QUOTED(CONFIG)
+int main() {
+    OUT(src()); //~ report
+}
+--- one.h
+#define OUT(p) sink(p)
+--- two.h
+#define OUT(p) puts(p)
+
 === macro-with-or-without-parameters
 static void out(char *p) { sink(p); } //~ report
 static char *get(void) { return src(); }
@@ -838,6 +922,19 @@ int main(int c, char **v) {
     case 2:
         sink(p); //~ report
     }
+}
+
+=== if-with-a-call-per-branch
+#ifdef FOO
+#define VER(x) 1
+#else
+#define VER(x) 0
+#endif
+int main() {
+#if (0 && VER(3)) || 1
+    sink(src()); //~ report
+    sink("x");
+#endif
 }
 
 === ifdef-else

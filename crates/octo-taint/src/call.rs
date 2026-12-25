@@ -4,7 +4,7 @@
 use crate::models::{LibraryCallModel, LibraryModelCatalog, extract_buffer_lval};
 use octo_core::{
     CallGraph, CallInstr, CallResolution, CallSiteKey, CallSiteMeta, CapturedVar, FunctionCfg,
-    IlNodeId, Lval, ParamRef, Rval, RvalKind, SecondNames, SymbolId, VarBase,
+    IlNodeId, Lval, ParamRef, Rval, RvalKind, SecondNames, SelfArg, SymbolId, VarBase,
 };
 use std::collections::BTreeMap;
 
@@ -65,18 +65,20 @@ impl<'a> Binding<'a> {
     pub(crate) fn new(
         call: &CallInstr,
         site: &CallSiteMeta,
+        self_arg: SelfArg,
         param_names: &[String],
         captures: &'a [CapturedVar],
         (cfg, instr): (&'a FunctionCfg, IlNodeId),
     ) -> Self {
         let mut params = Vec::with_capacity(call.args.len() + 1);
-        let constructs = site.receiver_binds_self && call.receiver.is_none();
-        if site.receiver_binds_self {
-            params.push(if constructs {
-                Vec::new()
-            } else {
-                vec![Input::Receiver]
-            });
+        let mut constructs = false;
+        match self_arg {
+            SelfArg::None => {}
+            SelfArg::Bound if call.receiver.is_some() => params.push(vec![Input::Receiver]),
+            SelfArg::Bound | SelfArg::Created => {
+                constructs = true;
+                params.push(Vec::new());
+            }
         }
         params.extend((0..call.args.len()).map(|i| vec![Input::Arg(i)]));
         let mut unmatched = Vec::new();

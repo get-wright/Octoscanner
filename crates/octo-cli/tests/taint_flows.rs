@@ -885,6 +885,45 @@ void a() {
     );
 }
 
+/// Unlike the flows below, these are reported whether or not tainted data is lost there.
+#[test]
+fn python_statements_that_are_not_followed_are_reported() {
+    // A `finally` this deep is not lowered once for each way to get there.
+    let deep = "\
+def f():
+    x = \"\"
+    try:
+        pass
+    finally:
+        try:
+            pass
+        finally:
+            try:
+                pass
+            finally:
+                try:
+                    try:
+                        x = src()
+                        g()
+                        x = \"\"
+                    finally:
+                        pass
+                    x = \"\"
+                except E:
+                    sink(x)
+";
+    // What is written through one name is not seen through the other.
+    let second_name = "a = b = {}\na['k'] = src()\nsink(b['k'])\n";
+    for (code, start) in [(deep, "finally:"), (second_name, "a = b = {}")] {
+        let files = [("a.py", code)];
+        let out = scan(&taint_rule("python", &["src()"], &[], false), &files, &[]);
+        assert_eq!(out.findings(), BTreeSet::new(), "{code}");
+        let gaps = out.gaps(&files);
+        let is_reported = gaps.iter().any(|(_, site)| site.starts_with(start));
+        assert!(is_reported, "{gaps:?}\n{code}");
+    }
+}
+
 #[test]
 fn python_lost_flows_are_reported() {
     for (code, site) in [
@@ -965,6 +1004,32 @@ def use():
     sink(g)
 ",
             "g = src()",
+        ),
+        (
+            "\
+g = None
+
+def set_it(v):
+    global g
+    g = v
+
+def use():
+    sink(g)
+
+set_it(src())
+",
+            "g = v",
+        ),
+        // The variable hides the function of the module.
+        (
+            "\
+def handler(x):
+    sink(x)
+
+def f(handler):
+    handler(src())
+",
+            "handler(src())",
         ),
         (
             "\
@@ -1630,6 +1695,48 @@ def f(c):
         .collect();
     steps.dedup();
     assert_eq!(steps, [2, 7, 8, 9]);
+}
+
+#[test]
+fn taint_stored_in_an_imported_python_module_is_reported_as_lost() {
+    for import in ["import m\n", "from m import box as m\n"] {
+        let code = format!("def f():\n    {import}    m.text = src()\n    m.show()\nsink(1)\n");
+        let files = [
+            ("a.py", code.as_str()),
+            ("m.py", "def show():\n    sink(text)\n"),
+        ];
+        let out = scan(
+            &taint_rule("python", &["src()"], &[], false),
+            &files,
+            &[REPORT],
+        );
+        assert_ne!(
+            out.report["completeness"]["summary"]["precision_gap"],
+            serde_json::json!({}),
+            "{import}"
+        );
+    }
+}
+
+#[test]
+fn a_python_condition_with_a_missing_operand_does_not_end_the_scan() {
+    let whole = "sink(src())\n";
+    let deep = format!("from m import g\nx = {}(p := b)\n", "a or ".repeat(400));
+    for broken in [
+        "from m import g\nx = a and and b\n",
+        "def f(a, b):\n    x = (p := a) and and b\n",
+        "def f(a, b):\n    if (p := a) and and b:\n        pass\n",
+        "from m import g\nassert not\n",
+        &deep,
+    ] {
+        let out = scan(
+            &taint_rule("python", &["src()"], &[], false),
+            &[("a.py", broken), ("b.py", whole)],
+            &[],
+        );
+        let findings = out.report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{broken}");
+    }
 }
 
 const NOT_CHECKED: &str = "Note: lost taint was not checked. Pass --report-lost-taint to report \
@@ -3944,8 +4051,9 @@ import secret
 from m import secret as other
 def secret(): pass
 class secret: pass
-def f(secret, a: secret = 1) -> secret:
+def e():
     global secret
+def f(secret, a: secret = 1) -> secret:
     secret = 2
     secret, b = 1, 2
     req.body = 1

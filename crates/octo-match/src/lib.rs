@@ -6,6 +6,7 @@ mod matcher;
 #[cfg(feature = "naive-reference")]
 mod matcher_naive;
 mod matcher_opt;
+mod names;
 mod semantics;
 mod yaml_util;
 

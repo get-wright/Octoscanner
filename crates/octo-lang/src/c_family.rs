@@ -2,10 +2,11 @@
 //! through a pointer replaces, and what a file declares.
 
 use crate::chain::subtree;
+use crate::cpp_cfg::extract_declarator_ident;
 use crate::cpp_index::is_number_type_word;
 use octo_core::{
-    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, Lval, LvalOffset, NormalizedAst, Rval,
-    RvalKind, SymbolId, VarBase,
+    AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, IncompleteCode, Lval, LvalOffset,
+    NormalizedAst, Rval, RvalKind, SymbolId, VarBase,
 };
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
@@ -127,14 +128,13 @@ impl Declared<'_> {
     }
 }
 
-/// The names that the `typedef` or the declaration of fields `id` declares.
-fn declared_names(ast: &NormalizedAst, id: AstNodeId) -> impl Iterator<Item = AstNodeId> {
-    let kids = ast.child_ids(id).iter().copied();
-    let declarators = kids.filter(|&kid| ast.node(kid).kind != AstNodeKind::Operator);
-    declarators.skip(1).filter_map(|declarator| {
-        let mut names = subtree(ast, declarator).into_iter();
-        names.find(|&id| ast.node(id).kind == AstNodeKind::Identifier)
-    })
+/// The names that the declaration `id` declares.
+pub(crate) fn declared_names(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> impl Iterator<Item = AstNodeId> {
+    let declarators = declaration_parts(ast, id).skip(1);
+    declarators.filter_map(|declarator| extract_declarator_ident(ast, declarator, false))
 }
 
 /// The type of the variable, field or `typedef` that is declared at `name`.
@@ -152,8 +152,7 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
             AstNodeDetail::Container(ContainerKind::DeclParen) => {}
             _ if node.kind == AstNodeKind::Assign => {}
             _ if is_declaration(ast, around) => {
-                let mut kids = ast.child_ids(around).iter();
-                let &ty = kids.find(|&&kid| ast.node(kid).kind != AstNodeKind::Operator)?;
+                let ty = declaration_parts(ast, around).next()?;
                 let is_name = ast.node(ty).kind == AstNodeKind::Identifier;
                 return Some(Declared {
                     ty: is_name.then(|| ast.node_text(ty)),
@@ -161,6 +160,7 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
                     is_array,
                 });
             }
+            _ if has_attribute(ast, around) => {}
             _ => return None,
         }
         at = around;
@@ -168,7 +168,7 @@ fn declared(ast: &NormalizedAst, name: AstNodeId) -> Option<Declared<'_>> {
     None
 }
 
-fn is_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
+pub(crate) fn is_declaration(ast: &NormalizedAst, id: AstNodeId) -> bool {
     use AstNodeKind::{AmbiguousDeclOrCtor, Declaration, Parameter};
     matches!(
         ast.node(id).kind,
@@ -387,15 +387,89 @@ fn is_character_literal(ast: &NormalizedAst, id: AstNodeId) -> bool {
             .starts_with('\'')
 }
 
+/// Whether `id` is `extern "C" ...`, or `extern template class S<int>;`, which has nothing in it to
+/// analyse.
+pub(crate) fn is_linkage_spec(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && ast.node_text(id).starts_with("extern")
+}
+
+/// The type and the declarators of a declaration, without qualifiers, attributes and syntax errors.
+pub(crate) fn declaration_parts(
+    ast: &NormalizedAst,
+    id: AstNodeId,
+) -> impl Iterator<Item = AstNodeId> {
+    let kids = ast.child_ids(id).iter().copied();
+    kids.filter(|&kid| {
+        !matches!(
+            ast.node(kid).kind,
+            AstNodeKind::Operator | AstNodeKind::Opaque(IncompleteCode::SyntaxParseError)
+        ) && !is_attribute(ast, kid)
+    })
+}
+
+/// Whether `id` is `__attribute__((x))`, `__declspec(x)` or `[[x]]`.
+fn is_attribute(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let text = ast.node_text(id);
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && ["__attribute", "__declspec", "[["]
+            .iter()
+            .any(|start| text.starts_with(start))
+}
+
+/// Whether `id` is a declarator with attributes, `x [[unused]]`.
+pub(crate) fn has_attribute(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let mut kids = ast.child_ids(id).iter();
+    ast.node(id).detail == AstNodeDetail::Container(ContainerKind::Other)
+        && kids.any(|&kid| is_attribute(ast, kid))
+}
+
+/// The parameters in the list `list`, each at the place that its argument has in a call. `None` stands
+/// for one that was not understood.
+pub(crate) fn declared_params(ast: &NormalizedAst, list: AstNodeId) -> Vec<Option<AstNodeId>> {
+    let span = ast.node(list).span;
+    let between = |start: u32, end: u32| ast.text.get(start as usize..end as usize).unwrap_or("");
+    let mut places = vec![None];
+    let mut rest = span.start + 1;
+    for &kid in ast.child_ids(list) {
+        let node = ast.node(kid);
+        // An old-style definition only lists names.
+        if matches!(node.kind, AstNodeKind::Parameter | AstNodeKind::Identifier) {
+            let commas = outer_commas(between(rest, node.span.start));
+            places.resize(places.len() + commas, None);
+            places.pop();
+            places.push(Some(kid));
+            rest = node.span.end;
+        }
+    }
+    let after = between(rest, span.end);
+    places.resize(places.len() + outer_commas(after), None);
+    // `f()`, `f(void)` and `f(int n, ...)`.
+    let last = match places.last() {
+        Some(&Some(param)) => ast.node_text(param),
+        _ => after.trim_matches(|c: char| c.is_whitespace() || ",)".contains(c)),
+    };
+    if matches!(last.trim(), "" | "void" | "...") {
+        places.pop();
+    }
+    places
+}
+
+/// How many commas in `text` are not in parentheses.
+fn outer_commas(text: &str) -> usize {
+    let mut depth = 0i32;
+    let is_outer = |c: &char| {
+        depth += i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'));
+        *c == ',' && depth == 0
+    };
+    text.chars().filter(is_outer).count()
+}
+
 /// The declarations in `scope`. Those in an `extern "C"` count as part of it, as it opens no scope.
 pub(crate) fn scope_items(ast: &NormalizedAst, scope: AstNodeId) -> Vec<AstNodeId> {
     let mut items = Vec::new();
     for &item in ast.child_ids(scope) {
-        let node = ast.node(item);
-        // `extern template class S<int>;` has nothing in it to analyse.
-        let is_linkage = node.detail == AstNodeDetail::Container(ContainerKind::Other)
-            && ast.node_text(item).starts_with("extern");
-        if !is_linkage {
+        if !is_linkage_spec(ast, item) {
             items.push(item);
             continue;
         }

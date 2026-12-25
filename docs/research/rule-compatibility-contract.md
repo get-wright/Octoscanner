@@ -143,7 +143,7 @@ Initially reject regex/conditional metavariable operators, typed/anonymous/ellip
 
 ### Semantic compatibility limits
 
-A syntax subset is not full prediction parity. Reference engines also provide import/name normalization, constant propagation, type-related matching, language-specific equivalences, and richer data-flow models. Those behaviors need separately declared capabilities; this investigation does not make them Rust-scanner requirements by implication. Existing YAML within the declared profile should not need rewriting, while deviations in matching/analysis must remain documented and observable.
+A syntax subset is not full prediction parity. Reference engines also provide import/name normalization, constant propagation, type-related matching, language-specific equivalences, and richer data-flow models. Those behaviors need separately declared capabilities; this investigation does not make them Rust-scanner requirements by implication. Of these, the Rust engine provides import/name normalization, described in [Matching library names through imports](import-name-matching.md). Existing YAML within the declared profile should not need rewriting, while deviations in matching/analysis must remain documented and observable.
 
 ## Pattern forms the Rust engine supports
 
@@ -155,6 +155,7 @@ All languages:
 
 - `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, and one `focus-metavariable`.
 - Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
+- Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator, for imports of Python, Go and C++ that rename a name, take it from a module, or take everything. A sanitizer or `pattern-not` applies only where the name cannot be the project's own instead. A metavariable for the module, as in `$X.run(...)`, binds the module's name. What is still missed is listed in [Matching library names through imports](import-name-matching.md).
 - A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.
 
 Python:
@@ -194,7 +195,8 @@ C and C++:
 ### Known limits
 
 - A plain `def` rule also matches `async def`.
-- Import names are not resolved: `xml.sax.saxutils.escape(...)` does not match `escape` after `from xml.sax.saxutils import escape`, and `import a` does not match `from a import b`. This can turn a sanitizer into a false positive.
+- Names are not followed through variables (`h = subprocess.run; h(x)`), C++ `typedef` and `using T = ...`, or C++ template arguments. A name from an `import *` of an unknown module matches only a rule that writes it out.
+- `from a import c` does not match `from a.b import c`, and `a.x = $V` does not match `x = v` after `from a import x`; Semgrep reports both.
 - Constants are not propagated.
 - A `with` rule with two items does not match two nested `with` statements.
 - Go: `$X = v` does not match `var x = v`, and `return $X` does not match a return of several values. A declaration's type and its `var` or `const` keyword are not compared.
