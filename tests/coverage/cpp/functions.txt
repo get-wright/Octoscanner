@@ -575,6 +575,111 @@ int main() {
     sink(b);
 }
 
+=== c-function-by-another-name
+#include <cstdio>
+#include <cstring>
+namespace s = std;
+namespace g { using ::strcpy; }
+namespace h { using std::strcpy; }
+namespace d { using namespace std; }
+namespace e { using namespace d; }
+namespace a { namespace i = h; }
+void again(char *p) {
+    h::strcpy(p, src());
+    h::strcpy(p, "ok");
+    sink(p); //~ clean, gap no-issue: a pointer that is passed on by another name
+}
+int main() {
+    char q[64], r[64], t[64], u[64], v[64], w[64], x[64], y[64] = "";
+    s::strcpy(q, src());
+    sink(q); //~ report
+    g::strcpy(r, src());
+    sink(r); //~ report
+    h::strcpy(t, src());
+    sink(t); //~ report
+    d::strcpy(u, src());
+    sink(u); //~ report, gap no-issue: `using namespace` in the namespace that is named
+    e::snprintf(v, sizeof v, "%s", src());
+    sink(v); //~ report, gap no-issue: `using namespace` in the namespace that is named
+    a::i::strcpy(w, src());
+    sink(w); //~ report
+    std :: strcpy(x, src());
+    sink(x); //~ report
+    s::strcat(y, src());
+    sink(y); //~ report
+    s::strcpy(q, "ok");
+    sink(q);
+    e::snprintf(v, sizeof v, "%d", 1);
+    sink(v);
+    again(y);
+}
+
+=== project-function-by-another-name
+#include <cstring>
+namespace mine { void strcpy(char *to, const char *from) { to[0] = 'k'; } }
+namespace same { using mine::strcpy; }
+namespace more { using namespace mine; }
+namespace m = mine;
+void f() {
+    using mine::strcpy;
+    char a[64] = "ok";
+    strcpy(a, src());
+    sink(a);
+}
+int main() {
+    char a[64] = "ok", b[64] = "ok", c[64] = "ok";
+    same::strcpy(a, src());
+    sink(a);
+    more::strcpy(b, src());
+    sink(b);
+    m::strcpy(c, src());
+    sink(c);
+    f();
+}
+
+=== operator-called-by-its-name
+#include <cstddef>
+#include <cstdlib>
+struct W {
+    static void *operator new(std::size_t size) { sink((int)size); return std::malloc(8); } //~ report
+};
+int main() {
+    W::operator new(nsrc());
+}
+
+=== own-function-beside-a-c-function
+#include <cstring>
+namespace n {
+    using ::strcpy;
+    void strcpy(char *&p) { p += 40; }
+}
+int main() {
+    char a[64], *p = a;
+    strcpy(p, src());
+    n::strcpy(p);
+    strcpy(p, "k");
+    sink(p - 40); //~ report
+}
+
+=== c-function-beside-an-overload-that-does-not-fit
+#include <cstring>
+namespace n {
+    using ::strcpy;
+    using std::strcat;
+    void strcpy(char *to, int from) { to[0] = 'k'; }
+    void strcat(char *to, int from) { to[0] = 'k'; }
+}
+namespace s = n;
+int main() {
+    char a[64], b[64] = "", c[64];
+    n::strcpy(a, src());
+    sink(a); //~ report
+    s::strcat(b, src());
+    sink(b); //~ report
+    n::strcpy(c, 1);
+    sink(c);
+}
+
 === c-function-name-of-something-else
 struct Copier { void strcpy(char *to, const char *from) { to[0] = 'k'; } };
 struct Log { void (*strcpy)(char *, const char *); };

@@ -18,7 +18,7 @@ use crate::cpp_index::is_builtin_type_word;
 use crate::names::{Meanings, ResolvedNames};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ContainerKind, FullName, ImportedNamesBuilder, LoopKind,
-    NormalizedAst,
+    NormalizedAst, without_std_prefix,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
@@ -744,6 +744,29 @@ impl<'a> Resolver<'a> {
             }
         }
     }
+}
+
+/// `callee` as it is written, without template arguments and spaces around `::`.
+pub(crate) fn written_name(ast: &NormalizedAst, callee: AstNodeId) -> String {
+    let written = strip_template_args(ast.node_text(callee));
+    let parts: Vec<&str> = written.split("::").map(str::trim).collect();
+    parts.join("::")
+}
+
+/// Whether `name` can be the one of a library function: these are global or in `std`.
+pub(crate) fn is_library_name(name: &str) -> bool {
+    !without_std_prefix(name).contains("::")
+}
+
+/// The name to look up what a library function does. After `namespace s = std;`, `s::f` is
+/// `::std::f`. Any other name is what is written.
+pub(crate) fn library_name(ast: &NormalizedAst, callee: AstNodeId) -> String {
+    let written = written_name(ast, callee);
+    let meant = ast.names.of(callee).filter(|meant| meant.certain);
+    let meant = meant.map(|meant| format!("::{}", ast.names.text(meant.name).replace('.', "::")));
+    let mut names = std::iter::once(written.clone()).chain(meant);
+    let library = names.find(|name| is_library_name(name));
+    library.unwrap_or(written)
 }
 
 fn is_declarator(detail: AstNodeDetail) -> bool {
