@@ -1,10 +1,9 @@
 use clap::{Parser, Subcommand};
 use octo_cli::scan::{OutputFormat, ScanConfig, run_scan};
-use octo_cli::watch::{WatchConfig, discover_rule_files, run_watch};
+use octo_cli::watch::{WatchConfig, read_rule_files, run_watch};
 use octo_core::{fixes_note, limits};
 use octo_lang::LanguageRegistry;
 use octo_match::{CompiledRuleSet, RuleSource, compile_rules};
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -220,32 +219,13 @@ fn load_and_compile_rules(
     paths: &[PathBuf],
     host: &LanguageRegistry,
 ) -> Result<(CompiledRuleSet, usize), ExitCode> {
-    let files = match discover_rule_files(paths) {
-        Ok(files) => files,
+    let loaded = match read_rule_files(paths) {
+        Ok(loaded) => loaded,
         Err(msg) => {
             eprintln!("error: {msg}");
             return Err(ExitCode::from(2));
         }
     };
-
-    if files.is_empty() {
-        eprintln!("error: no YAML rule files (.yaml/.yml) found in supplied --rules paths");
-        return Err(ExitCode::from(2));
-    }
-
-    let mut loaded = Vec::with_capacity(files.len());
-    for path in &files {
-        match fs::read_to_string(path) {
-            Ok(content) => loaded.push((path.display().to_string(), content)),
-            Err(err) => {
-                eprintln!(
-                    "error: failed to read rule file `{}`: {err}",
-                    path.display()
-                );
-                return Err(ExitCode::from(2));
-            }
-        }
-    }
 
     let sources: Vec<RuleSource<'_>> = loaded
         .iter()
@@ -253,7 +233,7 @@ fn load_and_compile_rules(
         .collect();
 
     match compile_rules(&sources, host) {
-        Ok(compiled) => Ok((compiled, files.len())),
+        Ok(compiled) => Ok((compiled, loaded.len())),
         Err(errors) => {
             for err in &errors {
                 eprintln!("{err}");

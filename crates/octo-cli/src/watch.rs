@@ -55,7 +55,7 @@ pub struct WatchConfig {
 // =============================================================================
 
 /// Discovers and deterministically orders all YAML rule files under `paths`.
-pub fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+fn discover_rule_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     // Key by canonical path so relative and absolute references to the same file deduplicate cleanly.
     let mut unique: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for path in paths {
@@ -121,26 +121,20 @@ pub fn is_yaml_file(path: &Path) -> bool {
     )
 }
 
-fn read_rule_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Vec<String>> {
-    let files = discover_rule_files(paths).map_err(|e| vec![format!("error: {e}")])?;
+/// Reads all YAML rule files under `paths`, as `(path, content)`.
+pub fn read_rule_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
+    let files = discover_rule_files(paths)?;
     if files.is_empty() {
-        return Err(vec![
-            "error: no YAML rule files (.yaml/.yml) found in supplied --rules paths".to_string(),
-        ]);
+        return Err("no YAML rule files (.yaml/.yml) found in supplied --rules paths".to_string());
     }
-    let mut loaded = Vec::with_capacity(files.len());
-    for path in &files {
-        match fs::read_to_string(path) {
-            Ok(content) => loaded.push((path.display().to_string(), content)),
-            Err(err) => {
-                return Err(vec![format!(
-                    "error: failed to read rule file `{}`: {err}",
-                    path.display()
-                )]);
-            }
-        }
-    }
-    Ok(loaded)
+    let read = |path: &PathBuf| match fs::read_to_string(path) {
+        Ok(content) => Ok((path.display().to_string(), content)),
+        Err(err) => Err(format!(
+            "failed to read rule file `{}`: {err}",
+            path.display()
+        )),
+    };
+    files.iter().map(read).collect()
 }
 
 // =============================================================================
@@ -781,6 +775,19 @@ fn emit_cycle_output(
     }
 }
 
+fn exit_after_output_error(err: OutputWriteError) -> ExitCode {
+    match err {
+        OutputWriteError::Cancelled => {
+            eprintln!("cancelled: watch interrupted by signal");
+            ExitCode::from(130)
+        }
+        OutputWriteError::Io(io_err) => {
+            eprintln!("error: failed to write watch output: {io_err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 // =============================================================================
 // Main watch loop
 // =============================================================================
@@ -1029,10 +1036,8 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
     // Fail closed on invalid initial rules BEFORE starting the watcher.
     let initial_loaded = match read_rule_files(&config.rules) {
         Ok(loaded) => loaded,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
+        Err(msg) => {
+            eprintln!("error: {msg}");
             return ExitCode::from(2);
         }
     };
@@ -1152,16 +1157,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
         &config,
         cancel.as_ref(),
     ) {
-        return match err {
-            OutputWriteError::Cancelled => {
-                eprintln!("cancelled: watch interrupted by signal");
-                ExitCode::from(130)
-            }
-            OutputWriteError::Io(io_err) => {
-                eprintln!("error: failed to write watch output: {io_err}");
-                ExitCode::from(2)
-            }
-        };
+        return exit_after_output_error(err);
     }
 
     eprintln!(
@@ -1305,11 +1301,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                         Err(EngineUpdateError::Cancelled) => {}
                     }
                 }
-                Err(errs) => {
-                    for err in errs {
-                        eprintln!("{err}");
-                    }
-                }
+                Err(msg) => eprintln!("error: {msg}"),
             }
         }
 
@@ -1330,16 +1322,7 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
                 &config,
                 cancel.as_ref(),
             ) {
-                return match err {
-                    OutputWriteError::Cancelled => {
-                        eprintln!("cancelled: watch interrupted by signal");
-                        ExitCode::from(130)
-                    }
-                    OutputWriteError::Io(io_err) => {
-                        eprintln!("error: failed to write watch output: {io_err}");
-                        ExitCode::from(2)
-                    }
-                };
+                return exit_after_output_error(err);
             }
         }
     }

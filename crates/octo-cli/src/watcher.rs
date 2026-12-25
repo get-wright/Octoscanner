@@ -259,9 +259,8 @@ fn scan_snapshot(roots: &[PathBuf]) -> Snapshot {
             continue;
         };
         if meta.is_file() {
-            if let Some(fp) = fingerprint_file(root, &meta) {
-                out.files.insert(root.clone(), fp);
-            }
+            out.files
+                .insert(root.clone(), fingerprint_file(root, &meta));
         } else if meta.is_dir() {
             walk_snapshot_dir(root, &mut out);
         }
@@ -288,14 +287,14 @@ fn walk_snapshot_dir(dir: &Path, out: &mut Snapshot) {
             walk_snapshot_dir(&path, out);
         } else if ft.is_file()
             && let Some(meta) = out.readable(&path, entry.metadata())
-            && let Some(fp) = fingerprint_file(&path, &meta)
         {
+            let fp = fingerprint_file(&path, &meta);
             out.files.insert(path, fp);
         }
     }
 }
 
-fn fingerprint_file(path: &Path, meta: &fs::Metadata) -> Option<FileFingerprint> {
+fn fingerprint_file(path: &Path, meta: &fs::Metadata) -> FileFingerprint {
     let len = meta.len();
     let mtime = meta.modified().ok();
     let hash = if len <= MAX_POLL_HASH_BYTES {
@@ -303,7 +302,7 @@ fn fingerprint_file(path: &Path, meta: &fs::Metadata) -> Option<FileFingerprint>
     } else {
         None
     };
-    Some(FileFingerprint { len, mtime, hash })
+    FileFingerprint { len, mtime, hash }
 }
 
 fn hash_file_fnv1a(path: &Path) -> io::Result<u64> {
