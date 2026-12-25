@@ -15,6 +15,7 @@ fn sample_header() -> ReportHeader {
         tool_version: "0.1.0".to_string(),
         grammar_versions: grammars,
         rule_count: 2,
+        rules_with_unapplied_fix: 0,
         rules: vec![
             RuleDescriptor {
                 id: "r-beta".to_string(),

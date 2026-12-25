@@ -1342,3 +1342,20 @@ fn watch_sees_a_new_file_that_shadows_an_included_one() {
 fn watch_sees_a_gitignored_header_that_shadows_an_included_one() {
     assert_a_shadowing_header_matches_cold("shadow_ignored", "/x.h\n", "x.h");
 }
+
+#[test]
+fn watch_says_that_fixes_are_not_applied_once_a_rule_has_one() {
+    let dir = TempDir::new("fix_added");
+    let rules = dir.write("rules.yaml", EVAL_RULE);
+    dir.write("src/a.py", "eval(a)\n");
+    let src = dir.path().join("src");
+    let (watch, first) = Watch::spawn(&rules, &src, &[], &[]);
+    assert!(first["header"].get("rules_with_unapplied_fix").is_none());
+
+    fs::write(&rules, format!("{}\n    fix: ok()\n", EVAL_RULE.trim_end())).unwrap();
+    let (_, cold) = cold_scan_json(&rules, &src, &[]);
+    assert_eq!(cold["header"]["rules_with_unapplied_fix"], 1);
+    recv_json_matching(&watch.stdout, Duration::from_secs(8), "fix", |v| {
+        v["header"] == cold["header"] && v["findings"] == cold["findings"]
+    });
+}
