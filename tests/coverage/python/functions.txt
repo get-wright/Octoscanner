@@ -392,7 +392,7 @@ def main():
 
 === function-in-variable
 def f(x):
-    sink(x) #~ report, gap no-issue: functions and methods called through a variable
+    sink(x) #~ report
 def main():
     g = f
     g(src())
@@ -400,7 +400,7 @@ def main():
 === bound-method-in-variable
 class A:
     def cb(self, v):
-        sink(v) #~ report, gap no-issue: functions and methods called through a variable
+        sink(v) #~ report
     def go(self, v):
         f = self.cb
         f(v)
@@ -1061,6 +1061,114 @@ def main():
     after_comment(src())
     after_backslash(src())
 
+=== variable-that-holds-a-function
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def three(x):
+    sink(x) #~ report
+def four(x):
+    sink(x) #~ report
+def five(x):
+    sink(x) #~ report
+def six(x):
+    sink(x) #~ report
+def seven(x):
+    sink(x) #~ report
+def clean(x):
+    sink(x)
+def either(flag):
+    call = one if flag else two
+    call(src())
+def copied():
+    first = three
+    second = first
+    second(src())
+def replaced():
+    call = clean
+    call("ok")
+    call = four
+    call(src())
+    call = str
+    call(src())
+def on_one_path(flag):
+    call = five
+    if flag:
+        call = six
+    call(src())
+def in_a_loop():
+    for call in [seven, str]:
+        call(src())
+def nothing(call=None):
+    call = None
+    if call:
+        call(src())
+def main():
+    clean("ok")
+    either(True)
+    either(False)
+    copied()
+    replaced()
+    on_one_path(True)
+    on_one_path(False)
+    in_a_loop()
+    nothing()
+
+=== variable-of-an-outer-function-that-holds-a-function
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def three(x):
+    sink(x) #~ report
+def outer(call=None):
+    call = call or one
+    def inner():
+        call(src())
+    inner()
+def changes():
+    call = str
+    def change():
+        nonlocal call
+        call = two
+    change()
+    call(src())
+current = str
+def set_current():
+    global current
+    current = three
+def main():
+    outer()
+    changes()
+    set_current()
+    current(src())
+
+=== parameter-that-may-be-replaced-by-a-function
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def wrap(f):
+    return f
+def three(x):
+    sink(x) #~ report
+def with_or(call=None):
+    call = call or one
+    call(src())
+def with_if(call=None):
+    if call is None:
+        call = two
+    call(src())
+def wrapped():
+    call = three
+    call = wrap(call)
+    call(src())
+def main():
+    with_or()
+    with_if()
+    wrapped()
+
 === parameter-rebound-after-write
 def walk(node):
     while node:
@@ -1085,3 +1193,67 @@ def main():
     sink(a.v) #~ report
     sink(a.w)
     sink(b.v)
+
+=== function-in-an-assignment-expression
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def main(call=None):
+    if (first := one):
+        first(src())
+    (call := call or two)(src())
+    call(src())
+main()
+
+=== variable-after-a-with-that-swallows-an-exception
+from contextlib import suppress
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def may():
+    raise ValueError()
+def assigned():
+    call = one
+    with suppress(ValueError):
+        may()
+        call = quiet
+    call(src())
+def in_the_body():
+    call = quiet
+    with suppress(ValueError):
+        call = two
+        may()
+        call = quiet
+    call(src())
+def main():
+    assigned()
+    in_the_body()
+
+=== variable-assigned-before-a-with
+from contextlib import suppress
+def one(x):
+    sink(x)
+def quiet(x):
+    pass
+def may():
+    raise ValueError()
+def main():
+    one("ok")
+    call = one
+    call("ok")
+    call = quiet
+    with suppress(ValueError):
+        may()
+    call(src())
+    with open("/dev/null") as file:
+        text = file.read()
+        call = str
+    call(src())
+    call = one
+    with suppress(ValueError):
+        call = quiet
+    call(src())

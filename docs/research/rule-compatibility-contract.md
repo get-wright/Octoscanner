@@ -154,6 +154,7 @@ This section describes the engine as built; the text above records the earlier i
 All languages:
 
 - `pattern`, `patterns`, `pattern-either`, `pattern-inside`, `pattern-not`, and one `focus-metavariable`.
+- `fix` and `fix-regex` are checked and otherwise ignored: no code is changed, and the report says for how many rules.
 - Metavariables, including inside a string literal (`"$X"`); `...` in argument, parameter and statement sequences and in containers. A block that contains `...` leaves its end open, and a `$S` statement stands for any statement.
 - Names are matched through imports: `subprocess.run(...)` matches `run(x)` after `from subprocess import run`, in every operator, for imports of Python, Go and C++ that rename a name, take it from a module, or take everything. A sanitizer or `pattern-not` applies only where the name cannot be the project's own instead. A metavariable for the module, as in `$X.run(...)`, binds the module's name. What is still missed is listed in [Matching library names through imports](import-name-matching.md).
 - A bare expression in a statement sequence also matches inside simple statements, as far as Semgrep searches them; returned and declared values are searched throughout.

@@ -1,4 +1,5 @@
-//! What a Python name means where it is used, according to the imports that reach it.
+//! What a Python name means where it is used, according to the imports and assignments that
+//! reach it.
 //!
 //! Python decides per scope: a name bound anywhere in a function is local to it. Within a scope
 //! the statements are followed in order, so `f = None` after `from a import f` ends the import,
@@ -10,9 +11,14 @@
 //! inner function cannot find that where it was replaced before the function was created.
 
 use crate::ParseLimits;
-use crate::names::{Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star};
-use crate::python_cfg::{assigns, is_filled_literal};
-use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
+use crate::chain::subtree;
+use crate::names::{
+    Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star,
+};
+use crate::python_cfg::{assignment_parts, assigns, is_annotation, is_filled_literal};
+use crate::python_index::{
+    PyImport, dotted_expr_name, import_statement, imported_names, named_defaults,
+};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
     ImportedNamesBuilder, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
@@ -62,23 +68,24 @@ pub(crate) enum DunderAll {
 /// What a name may be at one place. No bits: not bound.
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 struct Values {
-    /// [`OTHER`], [`LAST`], [`DEFAULT`], and bit `n + 1` for import number `n` of the name.
+    /// [`OTHER`], [`LAST`], and bit `n + 1` for import number `n` of the name.
     named: u64,
     /// Bit `n` for `import *` number `n`, which may bring the name.
     stars: u64,
     /// Those of `stars` that count as [`Star::Either`] and as [`Star::Maybe`].
     either: u64,
     maybe: u64,
+    /// Bit `n` for value number `n` of the name, see [`Tracked::values`].
+    held: u64,
 }
 
 /// Bound to something other than an import.
 const OTHER: u64 = 1;
 /// On some way here, what binds the name comes after every `*`, which would replace it.
 const LAST: u64 = 1 << 63;
-/// A parameter that has its default value.
-const DEFAULT: u64 = 1 << 62;
 const MAX_IMPORTS: usize = 61;
 const MAX_STARS: usize = 64;
+const MAX_VALUES: usize = 64;
 
 impl Values {
     fn named(bits: u64) -> Self {
@@ -99,6 +106,7 @@ impl Values {
             stars: self.stars | other.stars,
             either: self.either | other.either,
             maybe: self.maybe | other.maybe,
+            held: self.held | other.held,
         }
     }
 
@@ -123,6 +131,7 @@ impl Values {
             stars: self.stars & other.stars,
             either: depends & !maybe,
             maybe,
+            held: self.held & other.held,
         }
     }
 
@@ -140,7 +149,27 @@ impl Values {
             stars: self.stars | star,
             either: self.either & !star,
             maybe: (self.maybe | past) & !star,
+            held: self.held,
         }
+    }
+
+    /// What it is if it may also still be what it was `before`: of that, only the values are added.
+    /// Anything else makes it something unknown as well, as an import would hide more.
+    fn or_values(self, before: Self) -> Self {
+        if !self.is_own() {
+            return self;
+        }
+        let is_more = before.named & !self.named != 0 || before.stars & !self.stars != 0;
+        Self {
+            named: self.named | if is_more { OTHER } else { 0 },
+            held: self.held | before.held,
+            ..self
+        }
+    }
+
+    /// Whether it may be something that no import binds.
+    fn is_own(self) -> bool {
+        self.named & OTHER != 0 || self.held != 0
     }
 }
 
@@ -159,14 +188,21 @@ struct Tracked {
     modules: Vec<usize>,
     /// Those that name it, in the order of the file.
     imports: Vec<Import>,
+    /// The values that assignments in the module and in the current function give it. The numbers
+    /// of those in a function are used again for the next one.
+    values: Vec<AstNodeId>,
+    /// Those that are default values of parameters, as bits. Nothing gives a default value back.
+    defaults: u64,
 }
 
 #[derive(Clone)]
 enum Binding<'a> {
     Other(&'a str),
+    /// A name that an assignment gives a value written as a name.
+    Value(&'a str, Rc<Held>),
     /// A parameter with a default value that is a name. Of `def f(name=name)`, what the name may be
     /// where that is written.
-    Default(&'a str, Values),
+    Default(&'a str, AstNodeId, Values),
     Import(Rc<str>, Import),
     Star(Arc<str>, AstNodeId),
     /// The import system gives the package `a` its module `a.b`.
@@ -176,7 +212,7 @@ enum Binding<'a> {
 impl Binding<'_> {
     fn name(&self) -> Option<&str> {
         match self {
-            Self::Other(name) | Self::Default(name, _) => Some(name),
+            Self::Other(name) | Self::Value(name, _) | Self::Default(name, ..) => Some(name),
             Self::Import(name, _) | Self::Module(name) => Some(name),
             Self::Star(..) => None,
         }
@@ -194,8 +230,8 @@ enum ScopeKind {
 /// What each name may be at one place.
 #[derive(Clone, Default)]
 struct State {
-    /// Those that something has named.
-    named: BTreeMap<usize, Values>,
+    /// Those that something has named. Branches share them until one names something.
+    named: Rc<BTreeMap<usize, Values>>,
     /// All others, which only an `import *` may bring.
     others: Values,
 }
@@ -211,7 +247,7 @@ impl State {
     }
 
     fn set(&mut self, at: usize, value: Values) {
-        self.named.insert(at, value);
+        Rc::make_mut(&mut self.named).insert(at, value);
     }
 
     /// Makes of each name it concerns what `merge` says of its values before and after.
@@ -219,7 +255,8 @@ impl State {
         match change {
             Change::Name(at, value) => self.set(at, merge(self.get(at), value)),
             Change::Star(star) => {
-                for value in self.named.values_mut().chain([&mut self.others]) {
+                let named = Rc::make_mut(&mut self.named).values_mut();
+                for value in named.chain([&mut self.others]) {
                     *value = merge(*value, value.after_star(star));
                 }
             }
@@ -227,10 +264,11 @@ impl State {
     }
 
     fn merge(&mut self, other: &State, merge: impl Fn(Values, Values) -> Values) {
+        let named = Rc::make_mut(&mut self.named);
         for &at in other.named.keys() {
-            self.named.entry(at).or_insert(self.others);
+            named.entry(at).or_insert(self.others);
         }
-        for (&at, value) in &mut self.named {
+        for (&at, value) in named {
             *value = merge(*value, other.get(at));
         }
         self.others = merge(self.others, other.others);
@@ -243,7 +281,12 @@ impl State {
 
     /// Adds what the names may be on another way to the same place.
     fn join(&mut self, other: &State) {
-        self.merge(other, Values::join);
+        let is_same = Rc::ptr_eq(&self.named, &other.named) && self.others == other.others;
+        if self.is_empty() {
+            self.clone_from(other);
+        } else if !is_same && !other.is_empty() {
+            self.merge(other, Values::join);
+        }
     }
 }
 
@@ -270,6 +313,21 @@ struct Shared {
     only: Option<AstNodeId>,
 }
 
+/// The `f` of `staticmethod(f)`, which is that function, but does not get the object it is read from.
+pub(crate) fn static_function(ast: &NormalizedAst, value: AstNodeId) -> Option<AstNodeId> {
+    let &[callee, function] = ast.child_ids(value) else {
+        return None;
+    };
+    let is_static = ast.node(value).kind == AstNodeKind::Call
+        && ast.node_text(callee) == "staticmethod"
+        && dotted_expr_name(ast, function).is_some();
+    is_static.then_some(function)
+}
+
+fn is_none(ast: &NormalizedAst, value: AstNodeId) -> bool {
+    ast.node_text(value) == "None"
+}
+
 /// The place of `item` in a list of what is known, where it is added if it is new and `max` allows.
 fn place<T: Clone + PartialEq>(known: &mut Vec<T>, item: &T, max: usize) -> Option<usize> {
     let at = known.iter().position(|known| known == item);
@@ -293,6 +351,8 @@ struct Resolver<'a> {
     limits: &'a ParseLimits<'a>,
     index: FxHashMap<Box<str>, usize>,
     tracked: Vec<Tracked>,
+    /// The names that got a number for a value in the current function, once for each.
+    numbered: Vec<usize>,
     /// Each `import *` and its module, in the order of the file. The last one that has a name
     /// counts, also if an earlier one is for the same module.
     stars: Vec<(AstNodeId, Arc<str>)>,
@@ -324,6 +384,7 @@ pub(crate) fn resolve(
         limits,
         index: FxHashMap::default(),
         tracked: Vec::new(),
+        numbered: Vec::new(),
         stars: Vec::new(),
         statements: FxHashMap::default(),
         scopes: Vec::new(),
@@ -349,10 +410,15 @@ pub(crate) fn resolve(
             module.now.clone_from(&module.ever);
         }
         resolver.export(&mut exports);
+        resolver.numbered.clear();
+        let names = 0..resolver.tracked.len();
+        let held = names.filter_map(|at| resolver.held_as(at, resolver.lookup(at)));
+        resolver.meanings.of_module = held.collect();
         for function in std::mem::take(&mut resolver.later) {
             resolver.scopes.truncate(1);
             resolver.scopes.extend(function.around);
             resolver.walk_body(&function.body, &function.parameters);
+            resolver.free_numbers(0);
         }
     }
     if resolver.interrupted {
@@ -433,7 +499,7 @@ fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding
 
 impl<'a> Resolver<'a> {
     /// Finds the names worth following: those an import binds, or every name if one is a `*`, and
-    /// parameters with a default value that is a name.
+    /// those that get a name as their value.
     fn track(&mut self) {
         let ast = self.ast;
         let mut star = false;
@@ -472,6 +538,15 @@ impl<'a> Resolver<'a> {
                         node.detail,
                         AstNodeDetail::Jump(JumpKind::Global | JumpKind::Nonlocal)
                     );
+                }
+                AstNodeKind::Assign | AstNodeKind::NamedExpr | AstNodeKind::Loop => {
+                    for binding in self.assigned(AstNodeId(at as u32)) {
+                        if let Binding::Value(name, held) = &binding
+                            && !held.values.iter().all(|&value| is_none(ast, value))
+                        {
+                            self.track_name(name);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -514,6 +589,8 @@ impl<'a> Resolver<'a> {
                 name: name.into(),
                 modules: Vec::new(),
                 imports: Vec::new(),
+                values: Vec::new(),
+                defaults: 0,
             });
         }
     }
@@ -534,6 +611,10 @@ impl<'a> Resolver<'a> {
             Binding::Other(_) | Binding::Default(..) | Binding::Module(_) => {
                 return Some(Change::Name(at??, Values::named(OTHER)));
             }
+            Binding::Value(_, held) => {
+                let at = at??;
+                return Some(Change::Name(at, self.hold(at, held)));
+            }
             Binding::Import(_, import) => {
                 let at = at??;
                 let number = place(&mut self.tracked[at].imports, import, MAX_IMPORTS);
@@ -551,6 +632,96 @@ impl<'a> Resolver<'a> {
         };
         self.exceeded |= change.is_none();
         change
+    }
+
+    /// Forgets the values that names got since `numbered` had this length.
+    fn free_numbers(&mut self, since: usize) {
+        for at in self.numbered.drain(since..) {
+            let tracked = &mut self.tracked[at];
+            tracked.values.pop();
+            tracked.defaults &= !(1 << tracked.values.len());
+        }
+    }
+
+    /// What it means for the name `at` to get one of these values.
+    fn hold(&mut self, at: usize, held: &Held) -> Values {
+        let mut values = Values::named(if held.other { OTHER } else { 0 });
+        for &value in &held.values {
+            let known = &mut self.tracked[at].values;
+            let count = known.len();
+            match place(known, &value, MAX_VALUES) {
+                Some(number) => values.held |= 1 << number,
+                None => values.named |= OTHER,
+            }
+            if self.tracked[at].values.len() > count {
+                self.numbered.push(at);
+            }
+        }
+        values
+    }
+
+    /// The values that the names bound by an assignment or a `for` may hold.
+    fn assigned(&self, id: AstNodeId) -> Vec<Binding<'a>> {
+        let ast = self.ast;
+        let &[target, .., value] = ast.child_ids(id) else {
+            return Vec::new();
+        };
+        let name = ast.node_text(target);
+        let mut held = Held::default();
+        match ast.node(id).kind {
+            _ if ast.node(target).kind != AstNodeKind::Identifier || is_annotation(ast, value) => {
+                held.other = true;
+            }
+            AstNodeKind::Loop => {
+                let iterable = ast.child_ids(id)[1];
+                held.other = !(self.is_for(id) && is_filled_literal(ast, iterable));
+                if !held.other {
+                    for &item in ast.child_ids(iterable) {
+                        self.held(name, item, &mut held);
+                    }
+                }
+            }
+            _ => self.held(name, value, &mut held),
+        }
+        if !held.values.is_empty() {
+            return vec![Binding::Value(name, Rc::new(held))];
+        }
+        let mut names = Vec::new();
+        self.targets(Some(target), &mut names);
+        names
+    }
+
+    /// The names among what `value` may be, if it is assigned to `name`.
+    fn held(&self, name: &str, value: AstNodeId, held: &mut Held) {
+        let ast = self.ast;
+        match (ast.node(value).kind, ast.child_ids(value)) {
+            (AstNodeKind::Identifier, _) => held.values.push(value),
+            (AstNodeKind::Attribute, _) if dotted_expr_name(ast, value).is_some() => {
+                held.values.push(value);
+            }
+            _ if is_none(ast, value) || static_function(ast, value).is_some() => {
+                held.values.push(value);
+            }
+            (AstNodeKind::BoolOp, parts) => {
+                for &part in parts {
+                    self.held(name, part, held);
+                }
+            }
+            (AstNodeKind::Conditional, &[then, _, otherwise]) => {
+                self.held(name, then, held);
+                self.held(name, otherwise, held);
+            }
+            (AstNodeKind::Assign | AstNodeKind::NamedExpr, &[.., value]) => {
+                self.held(name, value, held);
+            }
+            _ => {
+                held.other = true;
+                let mut given = Vec::new();
+                self.given_back(value, &mut given);
+                given.retain(|&given| ast.node_text(given) == name);
+                held.values.append(&mut given);
+            }
+        }
     }
 
     /// Every binding in a statement or expression that belongs to the scope it is written in.
@@ -575,12 +746,9 @@ impl<'a> Resolver<'a> {
                 return;
             }
             AstNodeKind::Lambda => return,
-            AstNodeKind::Assign | AstNodeKind::AugAssign | AstNodeKind::NamedExpr => {
-                self.targets(children.first().copied(), out);
-            }
-            AstNodeKind::Loop if self.is_for(id) => {
-                self.targets(children.first().copied(), out);
-            }
+            AstNodeKind::Assign | AstNodeKind::NamedExpr => out.append(&mut self.assigned(id)),
+            AstNodeKind::Loop if self.is_for(id) => out.append(&mut self.assigned(id)),
+            AstNodeKind::AugAssign => self.targets(children.first().copied(), out),
             AstNodeKind::Container
                 if node.detail == AstNodeDetail::Container(ContainerKind::AsPattern) =>
             {
@@ -631,15 +799,6 @@ impl<'a> Resolver<'a> {
     fn is_type_parameters(&self, id: AstNodeId) -> bool {
         matches!(self.ast.node(id).kind, AstNodeKind::Opaque(_))
             && self.ast.node_text(id).starts_with('[')
-    }
-
-    /// `name: type` without a value, which binds nothing.
-    fn is_annotation(&self, id: AstNodeId) -> bool {
-        let ast = self.ast;
-        matches!(*ast.child_ids(id), [target, _] if {
-            let after = ast.node(target).span.end as usize;
-            ast.text[after..].trim_start().starts_with(':')
-        })
     }
 
     /// The names an assignment target binds. `a.b` and `a[0]` bind none.
@@ -766,11 +925,17 @@ impl<'a> Resolver<'a> {
             let Some(&at) = parameter.name().and_then(|name| self.index.get(name)) else {
                 continue;
             };
-            let outside = match parameter {
-                Binding::Default(_, values) => *values,
-                _ => Values::default(),
-            };
-            scope.now.set(at, Values::named(OTHER).or(outside));
+            let mut values = Values::named(OTHER);
+            if let Binding::Default(_, value, outside) = parameter {
+                let held = Held {
+                    values: vec![*value],
+                    other: true,
+                };
+                let default = self.hold(at, &held);
+                self.tracked[at].defaults |= default.held;
+                values = default.or(*outside);
+            }
+            scope.now.set(at, values);
         }
         scope.ever = scope.now.clone();
         let mut own = Vec::new();
@@ -867,8 +1032,7 @@ impl<'a> Resolver<'a> {
                 // Any call may have run one of the functions.
                 Some(shared) if current => now.or(shared.values),
                 _ => Values {
-                    // Nothing gives a default value back.
-                    named: ever.named & (now.named | !DEFAULT),
+                    held: ever.held & (now.held | !self.tracked[at].defaults),
                     either: now.either,
                     maybe: now.maybe | (ever.stars & !now.stars),
                     ..ever
@@ -983,9 +1147,13 @@ impl<'a> Resolver<'a> {
                     return;
                 };
                 self.walk_all(values);
-                if !(node.kind == AstNodeKind::Assign && self.is_annotation(id)) {
+                if !values
+                    .last()
+                    .is_some_and(|&value| is_annotation(ast, value))
+                {
                     let kept = self.kept(*target, values);
-                    self.assign(*target);
+                    self.walk_target(*target);
+                    self.bind_all(&self.assigned(id));
                     for (at, value) in kept {
                         self.scope()
                             .now
@@ -1033,9 +1201,22 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let body = std::slice::from_ref(body);
+                let numbered = self.numbered.len();
                 self.enter(ScopeKind::Class, body, &parameters);
                 self.walk_all(body);
-                self.scopes.pop();
+                let scope = self.scopes.pop();
+                let names = scope.iter().flat_map(|scope| scope.now.named.iter());
+                let held = names.filter_map(|(&at, &values)| self.held_as(at, values));
+                let mut held: BTreeMap<_, _> = held.collect();
+                let sure = self.surely_assigned(body[0]);
+                for (name, held) in &mut held {
+                    held.other |= !sure.contains(&**name);
+                }
+                if !held.is_empty() {
+                    self.meanings.of_classes.insert(id, held);
+                }
+                // Nothing outside sees the names of the class.
+                self.free_numbers(numbered);
                 self.assign(*name);
             }
             AstNodeKind::Comprehension if node.detail == AstNodeDetail::None => {
@@ -1086,22 +1267,32 @@ impl<'a> Resolver<'a> {
     fn kept(&self, target: AstNodeId, values: &[AstNodeId]) -> Vec<(usize, Values)> {
         let mut names = Vec::new();
         self.targets(Some(target), &mut names);
-        let mut given = FxHashSet::default();
+        let mut given = Vec::new();
         for &value in values {
             self.given_back(value, &mut given);
         }
+        let given: FxHashSet<&str> = given.iter().map(|&id| self.ast.node_text(id)).collect();
         let names = names.iter().filter_map(Binding::name);
         let kept = names.filter(|name| given.contains(name));
         let kept = kept.filter_map(|name| self.index.get(name).copied());
-        kept.map(|at| (at, self.lookup(at))).collect()
+        kept.map(|at| (at, self.without_values(at))).collect()
+    }
+
+    /// What `at` may be in the current statement by imports. A value that is a name is recorded as
+    /// a value itself.
+    fn without_values(&self, at: usize) -> Values {
+        Values {
+            held: 0,
+            ..self.lookup(at)
+        }
     }
 
     /// The names that `value` may be. A call may give back what it gets.
-    fn given_back(&self, value: AstNodeId, out: &mut FxHashSet<&'a str>) {
+    fn given_back(&self, value: AstNodeId, out: &mut Vec<AstNodeId>) {
         let children = self.ast.child_ids(value);
         let parts = match self.ast.node(value).kind {
             AstNodeKind::Identifier => {
-                out.insert(self.ast.node_text(value));
+                out.push(value);
                 return;
             }
             AstNodeKind::Attribute
@@ -1118,8 +1309,14 @@ impl<'a> Resolver<'a> {
 
     /// Walks what a target reads, then binds the names it writes.
     fn assign(&mut self, target: AstNodeId) {
+        self.walk_target(target);
         let mut names = Vec::new();
         self.targets(Some(target), &mut names);
+        self.bind_all(&names);
+    }
+
+    /// Uses the names in an assignment target that it does not bind.
+    fn walk_target(&mut self, target: AstNodeId) {
         let mut pending = vec![target];
         while let Some(id) = pending.pop() {
             match self.ast.node(id).kind {
@@ -1130,7 +1327,6 @@ impl<'a> Resolver<'a> {
                 _ => pending.extend(self.ast.child_ids(id)),
             }
         }
-        self.bind_all(&names);
     }
 
     /// The names of a parameter list; their defaults and types are read outside the function.
@@ -1146,12 +1342,11 @@ impl<'a> Resolver<'a> {
                 self.walk_all(rest);
             }
         }
-        for (name, _, value) in named_defaults(ast, list) {
+        for (name, value, value_text) in named_defaults(ast, list) {
             let text = ast.node_text(name);
-            let outside = self.index.get(text).filter(|_| value == text);
-            let mut values = outside.map(|&at| self.lookup(at)).unwrap_or_default();
-            values.named |= DEFAULT;
-            names.push(Binding::Default(text, values));
+            let outside = self.index.get(text).filter(|_| value_text == text);
+            let outside = outside.map(|&at| self.without_values(at));
+            names.push(Binding::Default(text, value, outside.unwrap_or_default()));
         }
         names
     }
@@ -1317,7 +1512,8 @@ impl<'a> Resolver<'a> {
         if let (Some(target), [_, iterable, ..]) = (target, children)
             && is_filled_literal(self.ast, *iterable)
         {
-            self.assign(target);
+            self.walk_target(target);
+            self.bind_all(&self.assigned(id));
         }
         // `break` and `continue` leave with whatever the body has bound so far.
         let mut names = Vec::new();
@@ -1325,7 +1521,8 @@ impl<'a> Resolver<'a> {
         self.may_bind_now(&names);
         let left = self.scope().now.clone();
         if let Some(target) = target {
-            self.assign(target);
+            self.walk_target(target);
+            self.bind_all(&self.assigned(id));
         }
         for &part in rest {
             if self.ast.node(part).kind == AstNodeKind::Else {
@@ -1356,8 +1553,14 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The object of a `with` may catch what the body raises, which may be after any part of it. Only
-    /// a `raise` and an import count: to say of every body that it may not have run hides more.
+    fn has_call(&self, id: AstNodeId) -> bool {
+        let mut parts = subtree(self.ast, id).into_iter();
+        parts.any(|id| self.ast.node(id).kind == AstNodeKind::Call)
+    }
+
+    /// The object of a `with` may catch what the body raises, which may be after any part of it. For
+    /// imports, only a `raise` and an import count: to say of every body that it may not have run hides
+    /// more. For the values of a variable, a call counts as well.
     fn walk_with(&mut self, children: &[AstNodeId]) {
         let Some((&body, items)) = children.split_last() else {
             return;
@@ -1366,11 +1569,13 @@ impl<'a> Resolver<'a> {
         let mut raised = self.scope().now.clone();
         self.walk(body);
         let is_left_early = self.scope().now.is_empty();
+        let mut names = Vec::new();
+        self.bindings(body, &mut names);
+        self.may_bind(&mut raised, &names);
         if self.may_fail(body, is_left_early) {
-            let mut names = Vec::new();
-            self.bindings(body, &mut names);
-            self.may_bind(&mut raised, &names);
             self.join(&raised);
+        } else if !names.is_empty() && !is_left_early && self.has_call(body) {
+            self.scope().now.merge(&raised, Values::or_values);
         }
     }
 
@@ -1438,8 +1643,8 @@ impl<'a> Resolver<'a> {
             return;
         };
         let values = self.lookup(at);
-        if values.named & DEFAULT != 0 {
-            self.names.insert_default(id);
+        if let Some(held) = self.held_by(at, values) {
+            self.meanings.values.insert(id, held);
         }
         let meaning = self.meaning(at, values);
         if meaning.imports.is_empty() {
@@ -1447,7 +1652,7 @@ impl<'a> Resolver<'a> {
         }
         let known = self.uses.get_key_value(&meaning);
         let meaning = &known.map_or_else(|| Arc::new(meaning), |(known, _)| Arc::clone(known));
-        self.meanings.0.insert(id, Arc::clone(meaning));
+        self.meanings.imports.insert(id, Arc::clone(meaning));
         for name in meaning.names(self.targets, name_alone) {
             let name = self.names.intern(&name);
             self.names.insert(id, name);
@@ -1480,6 +1685,39 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Which values the name `at` may hold; `None` if it holds none that is written as a name.
+    fn held_by(&self, at: usize, values: Values) -> Option<Held> {
+        if values.held == 0 {
+            return None;
+        }
+        let known = self.tracked[at].values.iter().enumerate();
+        let held = known.filter(|(number, _)| values.held & (1 << number) != 0);
+        Some(Held {
+            values: held.map(|(_, &value)| value).collect(),
+            other: values.named & OTHER != 0,
+        })
+    }
+
+    /// The names that `body` assigns outside of any branch, which may leave what a base class has.
+    fn surely_assigned(&self, body: AstNodeId) -> FxHashSet<&'a str> {
+        let statements = self.ast.child_ids(body).iter();
+        let assignments = statements.filter(|&&id| self.ast.node(id).kind == AstNodeKind::Assign);
+        let mut bindings = Vec::new();
+        // `a: int` has no value.
+        for &id in assignments.filter(|&&id| assignment_parts(self.ast, id).1.is_some()) {
+            self.bindings(id, &mut bindings);
+        }
+        let names = bindings.iter().filter_map(|binding| match binding {
+            Binding::Other(name) | Binding::Value(name, _) => Some(*name),
+            _ => None,
+        });
+        names.collect()
+    }
+
+    fn held_as(&self, at: usize, values: Values) -> Option<(Box<str>, Held)> {
+        Some((self.tracked[at].name.clone(), self.held_by(at, values)?))
+    }
+
     fn meaning(&self, at: usize, values: Values) -> Meaning {
         let tracked = &self.tracked[at];
         let named = tracked.imports.iter().enumerate();
@@ -1490,7 +1728,7 @@ impl<'a> Resolver<'a> {
         let loaded = loaded.filter(|&&module| self.lookup(module).named & OTHER != 0);
         Meaning {
             imports,
-            own: values.named & OTHER != 0,
+            own: values.is_own(),
             replaced: values.named & LAST == 0,
             loaded: loaded.map(|&at| self.tracked[at].name.clone()).collect(),
         }
@@ -1526,7 +1764,7 @@ impl<'a> Resolver<'a> {
         for (at, tracked) in self.tracked.iter().enumerate() {
             let values = self.lookup(at);
             // The file may bind a name and delete it again.
-            if values.named & OTHER == 0 {
+            if !values.is_own() {
                 exports.defined.remove(&tracked.name);
             }
             if !values.is_bound() && !exports.stars.is_empty() {
@@ -1595,8 +1833,8 @@ impl<'a> Resolver<'a> {
                 names.insert(name.into());
             }
             match binding {
-                Binding::Other("__all__") => lists += 1,
-                Binding::Other(name) | Binding::Default(name, _) => {
+                Binding::Other("__all__") | Binding::Value("__all__", _) => lists += 1,
+                Binding::Other(name) | Binding::Value(name, _) | Binding::Default(name, ..) => {
                     exports.defined.insert(name.into());
                 }
                 Binding::Import(..) | Binding::Star(..) | Binding::Module(_) => {}
@@ -1655,7 +1893,7 @@ mod tests {
         let file = crate::parse_and_lower_file(FileId(0), LanguageId::Python, source.into());
         let ids = (0..file.ast.nodes.len()).map(|at| AstNodeId(at as u32));
         let uses = ids.filter(|&id| file.ast.node_text(id) == "f");
-        let meanings = uses.filter_map(|id| file.meanings.0.get(&id));
+        let meanings = uses.filter_map(|id| file.meanings.imports.get(&id));
         let text = |meaning: &std::sync::Arc<super::Meaning>| {
             let imports = meaning.imports.iter().map(|import| {
                 let star = if import.is_star() { "*" } else { "" };

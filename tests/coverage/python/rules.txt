@@ -525,7 +525,7 @@ def c():
 pattern: load($X)
 fix: safe_load($X)
 --- a.py
-load(1) #~ report, gap #40
+load(1) #~ report
 safe_load(1)
 
 === rule-with-fix-by-regex
@@ -535,7 +535,7 @@ fix-regex:
   regex: load
   replacement: safe_load
 --- a.py
-load(1) #~ report, gap #40
+load(1) #~ report
 safe_load(1)
 
 === rule-return-with-call-inside
@@ -957,3 +957,17 @@ def defines(lock):
             raise ValueError()
         show = print
     show(4) #~ report
+
+=== name-inside-the-target-of-a-loop
+--- rule
+pattern: json.dumps(...)
+--- a.py
+import json as j
+found = {}
+def main(items):
+    for found[j.dumps(1)] in items: #~ report
+        pass
+    for last, found[j.dumps(2)] in items: #~ report
+        pass
+    for found[j.dumps(3)] in (1, 2): #~ report
+        pass

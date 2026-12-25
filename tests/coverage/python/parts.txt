@@ -1,0 +1,304 @@
+# What a part of a value holds after another part of it was changed.
+
+=== part-below-changed
+class O: pass
+def f(q):
+    q.n.seen = "k"
+    sink(q.n.host) #~ report
+    sink(q.n.seen)
+    sink(q.n.port)
+    sink(q.m)
+def main():
+    o = O(); o.m = "x"; o.n = O(); o.n.host = src(); o.n.port = "x"
+    f(o)
+=== part-below-self-changed
+class R: pass
+class A:
+    def __init__(self, r): self.req = r
+    def run(self):
+        self.req.seen = "k"
+        sink(self.req.args) #~ report
+        sink(self.req.seen)
+        sink(self.req.path)
+def main():
+    r = R(); r.args = src(); r.path = "x"
+    A(r).run()
+=== part-replaced-then-below-changed
+class O: pass
+def f(q):
+    q.n = O(); q.n.host = "x"
+    q.n.seen = "k"
+    sink(q.n.host)
+def main():
+    o = O(); o.n = O(); o.n.host = src()
+    f(o)
+=== part-below-cleaned-on-one-branch
+class O: pass
+def then(x, c):
+    if c: x.a.b = ""
+    sink(x.a.c) #~ report
+    sink(x.a.b) #~ report
+    sink(x.a.d)
+def otherwise(x, c):
+    if c: pass
+    else: x.a.b = ""
+    sink(x.a.c) #~ report
+    sink(x.a.b) #~ report
+    sink(x.a.d)
+def main():
+    for c in (True, False):
+        x = O(); x.a = O(); x.a.b = src(); x.a.c = src(); x.a.d = "x"
+        y = O(); y.a = O(); y.a.b = src(); y.a.c = src(); y.a.d = "x"
+        then(x, c)
+        otherwise(y, c)
+=== part-below-cleaned-on-both-branches
+class O: pass
+def f(x, c):
+    if c: x.a.b = ""
+    else: x.a.b = "k"
+    sink(x.a.b)
+    sink(x.a.c) #~ report
+def main():
+    x = O(); x.a = O(); x.a.b = src(); x.a.c = src()
+    f(x, True)
+=== part-default-value
+class O: pass
+def f(q, d):
+    if not q.g: q.g = d
+    sink(q.g) #~ report
+    sink(q.h)
+def main():
+    o = O(); o.g = src(); o.h = "x"
+    f(o, "k")
+=== part-set-on-both-branches
+class O: pass
+def f(q, d, c):
+    if c: q.g = d
+    else: q.g = "x"
+    sink(q.g)
+def main():
+    o = O(); o.g = src()
+    f(o, "k", False)
+=== part-clean-on-one-branch
+class O: pass
+def then(p, q, c):
+    if c:
+        o = q
+        o.g = "k"
+    else:
+        o = p
+    sink(o.g)
+    sink(o.h) #~ report
+def otherwise(p, q, c):
+    if not c:
+        o = p
+    else:
+        o = q
+        o.g = "k"
+    sink(o.g)
+    sink(o.h) #~ report
+def main():
+    for c in (True, False):
+        p = O(); p.g = "x"; p.h = "x"
+        q = O(); q.g = src(); q.h = src()
+        r = O(); r.g = src(); r.h = src()
+        then(p, q, c)
+        otherwise(p, r, c)
+=== part-element-changed
+class O: pass
+def f(x):
+    x.a[0] = 1
+    sink(x.a[1]) #~ report
+    sink(x.b[1])
+def main():
+    x = O(); x.a = ["x", src()]; x.b = ["x", "x"]
+    f(x)
+=== part-changed-in-loop
+class O: pass
+def f(q, d):
+    for i in range(2):
+        sink(q.n.host) #~ report
+        sink(q.n.port)
+        if i == 5: q.g = d
+        q.n.seen = "k"
+    sink(q.n.host) #~ report
+    sink(q.g) #~ report
+    sink(q.n.seen)
+def main():
+    q = O(); q.g = src(); q.n = O(); q.n.host = src(); q.n.port = "x"
+    f(q, "k")
+=== part-of-the-next-node-changed
+class N: pass
+def drop(n):
+    n = n.next
+    n.a.seen = 1
+    if n.b: n.b = "k"
+def main():
+    n = N(); n.a = N(); n.a.v = "x"; n.b = "x"
+    n.next = N(); n.next.a = N(); n.next.a.v = src(); n.next.b = src()
+    drop(n)
+    sink(n.a.v)
+    sink(n.b)
+    sink(n.next.a.v) #~ report
+=== part-set-where-the-other-branch-taints-the-whole
+class O: pass
+def then(x, y, p, c):
+    if c: x = y
+    else: x.v = p
+    sink(x.v) #~ report
+def otherwise(x, y, p, c):
+    if c: x.v = p
+    else: x = y
+    sink(x.v) #~ report
+def clean(x, y, p, c):
+    if c: x = y; x.v = "k"
+    else: x.v = p
+    sink(x.v)
+    sink(x.w) #~ report
+def make(v):
+    o = O(); o.v = v; o.w = v
+    return o
+def main():
+    for c in (True, False):
+        then(make("x"), make(src()), "k", c)
+        otherwise(make("x"), make(src()), "k", c)
+        clean(make("x"), make(src()), "k", c)
+=== part-written-by-a-function-that-may-replace-the-whole
+class O: pass
+def load(o, v):
+    if o is None: o = v
+    else: o.data = v
+def load_first(o, v):
+    if o is not None: o.data = v
+    else: o = v
+def main():
+    o = O(); o.data = "x"; o.other = "x"
+    load(o, src())
+    sink(o.data) #~ report
+    sink(o.other)
+    q = O(); q.data = "x"
+    load_first(q, src())
+    sink(q.data) #~ report
+=== part-replaced-in-the-returned-object
+class O: pass
+def with_host(q, host):
+    q.host = host
+    return q
+def maybe_with_host(q, host, c):
+    if c: q.host = host
+    return q
+def cleaned(q):
+    q.host = "x"
+    return q
+def f(q, host):
+    r = with_host(q, host)
+    sink(r.host)
+    sink(r.port) #~ report
+def g(q, host, c):
+    r = maybe_with_host(q, host, c)
+    sink(r.host) #~ report
+def h(q):
+    r = cleaned(q)
+    sink(r.host)
+    sink(r.port) #~ report
+def make():
+    q = O(); q.host = src(); q.port = src()
+    return q
+def main():
+    f(make(), "x")
+    g(make(), "x", False)
+    h(make())
+=== many-parts-cleaned-on-one-branch
+class O: pass
+def f(p, q, c):
+    if c:
+        x = p
+        x.f0 = 1
+        x.f1 = 1
+        x.f2 = 1
+        x.f3 = 1
+        x.f4 = 1
+        x.f5 = 1
+        x.f6 = 1
+        x.f7 = 1
+        x.f8 = 1
+        x.f9 = 1
+        x.f10 = 1
+        x.f11 = 1
+        x.f12 = 1
+        x.f13 = 1
+        x.f14 = 1
+        x.f15 = 1
+        x.f16 = 1
+        x.f17 = 1
+        x.f18 = 1
+        x.f19 = 1
+        x.f20 = 1
+        x.f21 = 1
+        x.f22 = 1
+        x.f23 = 1
+        x.f24 = 1
+        x.f25 = 1
+        x.f26 = 1
+        x.f27 = 1
+        x.f28 = 1
+        x.f29 = 1
+        x.f30 = 1
+        x.f31 = 1
+        x.f32 = 1
+        x.f33 = 1
+        x.f34 = 1
+        x.f35 = 1
+        x.f36 = 1
+        x.f37 = 1
+        x.f38 = 1
+        x.f39 = 1
+    else:
+        x = q
+    x.ok = 1
+    sink(x.ok)
+    sink(x.f0) #~ report
+def main():
+    p = O(); p.f0 = src(); p.ok = src()
+    q = O(); q.f0 = src(); q.ok = src()
+    f(p, q, False)
+=== part-cleaned-in-a-recursion
+class O: pass
+def clean(node, wrap):
+    if wrap:
+        outer = O(); outer.child = node; outer.name = "x"
+        return clean(outer, False).child
+    node.name = "k"
+    return node
+def main():
+    n = O(); n.name = src()
+    m = clean(n, True)
+    sink(m.name) #~ report
+=== part-written-again-in-a-loop
+class O: pass
+def f(p, q, c):
+    if c:
+        p = q
+    else:
+        p.a = "x"
+    for i in range(2):
+        p.a = q.a
+def main():
+    p = O(); q = O()
+    q.a = src()
+    f(p, q, False)
+    sink(p.a) #~ report
+=== part-written-before-the-parameter-moves
+class O: pass
+def walk(node, name):
+    node.label = name
+    while node:
+        node = node.next
+def main():
+    n = O(); n.next = O(); n.next.next = None
+    n.next.label = src()
+    walk(n, "k")
+    sink(n.label)
+    sink(n.next.label) #~ report
+    walk(n, src())
+    sink(n.label) #~ report

@@ -2076,6 +2076,7 @@ pub fn run_scan_with_cfg_threshold(
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         grammar_versions,
         rule_count: compiled.rule_count(),
+        rules_with_unapplied_fix: compiled.rules_with_fix(),
         rules: rule_descriptors,
     };
 

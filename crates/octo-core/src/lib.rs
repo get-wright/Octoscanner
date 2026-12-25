@@ -43,8 +43,8 @@ pub use report::{
     CompletenessReport, CompletenessSummary, ExitCode, Finding, IncompleteDiagnostic,
     JSON_SCHEMA_VERSION, LOST_TAINT_FLAG, LostTaintNotChecked, RawFinding, RawTraceStep,
     ReportHeader, RuleDescriptor, SARIF_SCHEMA_URI, ScanReport, TraceStep, TraceStepKind,
-    build_scan_report, classify_exit_code, render_human, render_json, render_json_compact,
-    render_sarif, render_sarif_compact,
+    build_scan_report, classify_exit_code, fixes_note, render_human, render_json,
+    render_json_compact, render_sarif, render_sarif_compact,
 };
 pub use rule::{
     ExactnessDefaults, RuleConfigError, RuleConfigErrorCode, RuleMode, Severity, TaintClauseKind,

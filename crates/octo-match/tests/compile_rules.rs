@@ -467,6 +467,7 @@ fn misplaced_supported_keys_emit_rule_shape_not_unsupported_operator() {
         "pattern-not: foo()",
         "pattern-inside: foo()",
         "focus-metavariable: $X",
+        "fix: foo()",
     ] {
         let in_either = format!(
             r#"
