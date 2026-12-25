@@ -222,3 +222,37 @@ func main() {
 	g(&r, "x", false)
 	h(&s)
 }
+=== part-written-before-the-variable-moves
+package a
+type T struct{ v string }
+func replace(p **T) { *p = &T{v: src()} }
+func inside(x T) {
+	f := func(q *T) {
+		q.v = "a"
+		q = &x
+		replace(&q)
+		sink(q.v) //~ report
+	}
+	f(&T{})
+}
+func captured(x T) {
+	q := &T{}
+	f := func() {
+		q.v = "a"
+		q = &x
+		replace(&q)
+	}
+	f()
+	sink(q.v) //~ report
+}
+func cleaned(q *T, x T) {
+	replace(&q)
+	q = &x
+	q.v = "a"
+	sink(q.v)
+}
+func main() {
+	inside(T{v: "b"})
+	captured(T{v: "b"})
+	cleaned(&T{}, T{v: "b"})
+}
