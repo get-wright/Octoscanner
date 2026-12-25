@@ -574,6 +574,24 @@ rules:
     assert!(out_is_dir.stdout.is_empty());
 }
 
+/// On a busy machine it can take a while until a new process has its signal handler.
+#[cfg(unix)]
+fn wait_until_it_handles_sigterm(pid: &str) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+        // Without `/proc` (macOS), the pause has to be enough.
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return;
+        };
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+        let caught = caught.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        if caught.is_some_and(|mask| mask & (1 << 14) != 0) {
+            return;
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_cancels_cleanly_without_partial_stdout_or_output_file() {
@@ -627,9 +645,8 @@ rules:
         .spawn()
         .unwrap();
 
-    // Give the process a short moment to enter scanning before delivering SIGTERM.
-    std::thread::sleep(Duration::from_millis(50));
     let pid = child.id().to_string();
+    wait_until_it_handles_sigterm(&pid);
     let kill_status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
     assert!(kill_status.success());
 

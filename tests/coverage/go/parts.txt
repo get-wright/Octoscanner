@@ -1,0 +1,334 @@
+# What a part of a value holds after another part of it was changed.
+
+=== part-below-changed
+package a
+type N struct { host, seen, port string }
+type Q struct { n N; m string }
+func f(q *Q) {
+	q.n.seen = "k"
+	sink(q.n.host) //~ report
+	sink(q.n.seen)
+	sink(q.n.port)
+	sink(q.m)
+}
+func main() {
+	var o Q
+	o.n.host = src()
+	f(&o)
+}
+=== part-replaced-then-below-changed
+package a
+type N struct { host, seen string }
+type Q struct { n N }
+func f(q *Q) {
+	q.n = N{}
+	q.n.seen = "k"
+	sink(q.n.host)
+}
+func main() {
+	var o Q
+	o.n.host = src()
+	f(&o)
+}
+=== part-below-cleaned-on-one-branch
+package a
+type A struct { b, c, d string }
+type X struct { a A }
+func then(x X, k bool) {
+	if k { x.a.b = "" }
+	sink(x.a.c) //~ report
+	sink(x.a.b) //~ report
+	sink(x.a.d)
+}
+func otherwise(x X, k bool) {
+	if k { sink("k") } else { x.a.b = "" }
+	sink(x.a.c) //~ report
+	sink(x.a.b) //~ report
+	sink(x.a.d)
+}
+func main() {
+	var x X
+	x.a.b = src()
+	x.a.c = src()
+	then(x, true)
+	then(x, false)
+	otherwise(x, true)
+	otherwise(x, false)
+}
+=== part-default-value
+package a
+type Q struct { g, h string }
+func f(q *Q, d string) {
+	if q.g == "" { q.g = d }
+	sink(q.g) //~ report
+	sink(q.h)
+}
+func main() {
+	var o Q
+	o.g = src()
+	f(&o, "k")
+}
+=== part-set-on-both-branches
+package a
+type Q struct { g, h string }
+func f(q *Q, d string, k bool) {
+	if k { q.g = d } else { q.g = "x" }
+	sink(q.g)
+}
+func main() {
+	var o Q
+	o.g = src()
+	f(&o, "k", true)
+	f(&o, "k", false)
+}
+=== part-clean-on-one-branch
+package a
+type Q struct { g, h string }
+func f(p, q Q, k bool) {
+	var o Q
+	if k {
+		o = q
+		o.g = "k"
+	} else {
+		o = p
+	}
+	sink(o.g)
+	sink(o.h) //~ report
+}
+func main() {
+	var p, q Q
+	q.g = src()
+	q.h = src()
+	f(p, q, true)
+	f(p, q, false)
+}
+=== part-element-changed
+package a
+type X struct { a, b [2]string }
+func f(x *X) {
+	x.a[0] = "k"
+	sink(x.a[1]) //~ report
+	sink(x.b[1])
+}
+func main() {
+	var x X
+	x.a[1] = src()
+	f(&x)
+}
+=== part-changed-in-loop
+package a
+type N struct { host, seen, port string }
+type Q struct { n N; g string }
+func f(q *Q, d string) {
+	for i := 0; i < 2; i++ {
+		sink(q.n.host) //~ report
+		sink(q.n.port)
+		if i == 5 { q.g = d }
+		q.n.seen = "k"
+	}
+	sink(q.n.host) //~ report
+	sink(q.g) //~ report
+	sink(q.n.seen)
+}
+func main() {
+	var q Q
+	q.g = src()
+	q.n.host = src()
+	f(&q, "k")
+}
+=== part-set-where-the-other-branch-taints-the-whole
+package a
+type T struct { v, w string }
+func tainted() T { return T{src(), src()} }
+func then(x T, p string, k bool) {
+	if k { x = tainted() } else { x.v = p }
+	sink(x.v) //~ report
+}
+func otherwise(x T, p string, k bool) {
+	if k { x.v = p } else { x = tainted() }
+	sink(x.v) //~ report
+}
+func clean(x T, p string, k bool) {
+	if k {
+		x = tainted()
+		x.v = "k"
+	} else {
+		x.v = p
+	}
+	sink(x.v)
+	sink(x.w) //~ report
+}
+func main() {
+	for _, k := range []bool{true, false} {
+		var x T
+		then(x, "k", k)
+		otherwise(x, "k", k)
+		clean(x, "k", k)
+	}
+}
+=== part-written-by-a-function-that-may-replace-the-whole
+package a
+type T struct { data, other string }
+func load(o *T, v *T) {
+	if o == nil { o = v } else { o.data = v.data }
+}
+func loadFirst(o *T, v *T) {
+	if o != nil { o.data = v.data } else { o = v }
+}
+func main() {
+	v := &T{data: src(), other: "x"}
+	var o, q T
+	load(&o, v)
+	sink(o.data) //~ report
+	sink(o.other)
+	loadFirst(&q, v)
+	sink(q.data) //~ report
+}
+=== part-replaced-in-the-returned-object
+package a
+type Q struct { host, port string }
+func withHost(q *Q, host string) *Q {
+	q.host = host
+	return q
+}
+func maybeWithHost(q *Q, host string, k bool) *Q {
+	if k { q.host = host }
+	return q
+}
+func cleaned(q *Q) *Q {
+	q.host = "x"
+	return q
+}
+func f(q *Q, host string) {
+	r := withHost(q, host)
+	sink(r.host)
+	sink(r.port) //~ report
+}
+func g(q *Q, host string, k bool) {
+	r := maybeWithHost(q, host, k)
+	sink(r.host) //~ report
+}
+func h(q *Q) {
+	r := cleaned(q)
+	sink(r.host)
+	sink(r.port) //~ report
+}
+func main() {
+	var q, r, s Q
+	q.host, q.port = src(), src()
+	r.host, r.port = src(), src()
+	s.host, s.port = src(), src()
+	f(&q, "x")
+	g(&r, "x", false)
+	h(&s)
+}
+=== part-written-before-the-variable-moves
+package a
+type T struct{ v string }
+func replace(p **T) { *p = &T{v: src()} }
+func inside(x T) {
+	f := func(q *T) {
+		q.v = "a"
+		q = &x
+		replace(&q)
+		sink(q.v) //~ report
+	}
+	f(&T{})
+}
+func captured(x T) {
+	q := &T{}
+	f := func() {
+		q.v = "a"
+		q = &x
+		replace(&q)
+	}
+	f()
+	sink(q.v) //~ report
+}
+func cleaned(q *T, x T) {
+	replace(&q)
+	q = &x
+	q.v = "a"
+	sink(q.v)
+}
+func main() {
+	inside(T{v: "b"})
+	captured(T{v: "b"})
+	cleaned(&T{}, T{v: "b"})
+}
+=== part-cleaned-in-a-recursion
+package a
+type T struct { name string; child *T }
+func clean(node *T, wrap bool) *T {
+	if wrap {
+		outer := &T{}
+		outer.child = node
+		return clean(outer, false).child
+	}
+	node.name = "k"
+	return node
+}
+func main() {
+	n := &T{}
+	n.name = src()
+	m := clean(n, true)
+	sink(m.name) //~ report
+}
+=== part-written-again-in-a-loop
+package a
+type T struct { a string }
+func f(p, q *T, c bool) {
+	if c { p = q } else { p.a = "x" }
+	for i := 0; i < 2; i++ {
+		p.a = q.a
+	}
+}
+func main() {
+	p, q := &T{}, &T{}
+	q.a = src()
+	f(p, q, false)
+	sink(p.a) //~ report
+}
+=== part-written-before-the-parameter-moves
+package a
+type T struct { label string; next *T }
+func walk(node *T, name string) {
+	node.label = name
+	for node != nil {
+		node = node.next
+	}
+}
+func main() {
+	n := &T{next: &T{}}
+	n.next.label = src()
+	walk(n, "k")
+	sink(n.label)
+	sink(n.next.label) //~ report
+	walk(n, src())
+	sink(n.label) //~ report
+}
+=== part-given-before-the-whole-is-replaced
+package a
+type T struct{ v, w string }
+type O struct{ v string }
+func given(q *T, v string) { q.v = v }
+func whole(q *T) { *q = T{v: src(), w: "x"} }
+func one(o O) {
+	var x T
+	given(&x, o.v)
+	whole(&x)
+	sink(x.v) //~ report
+}
+func givenBelow(q **T, o O) { (*q).v = o.v }
+func wholeBelow(q **T) { **q = T{v: src(), w: "x"} }
+func two(o O) {
+	p := &T{}
+	q := p
+	givenBelow(&q, o)
+	wholeBelow(&p)
+	sink(p.v) //~ report
+}
+func main() {
+	one(O{v: "x"})
+	two(O{v: "x"})
+}
