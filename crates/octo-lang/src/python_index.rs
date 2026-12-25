@@ -268,7 +268,7 @@ pub enum LocalBindingFact {
     /// `var = Callee(...)` (constructor call or function call).
     AssignCall {
         var: SymbolId,
-        callee_name: DottedName,
+        callee_name: Arc<DottedName>,
         /// If `callee_name` resolves to a class, `var` has that class.
         /// True when `callee` is `super()` (used for `super().method()`).
         is_super: bool,
@@ -290,12 +290,12 @@ pub enum LocalBindingFact {
 pub struct PyCallHint {
     pub instr: IlNodeId,
     pub origin: OriginSpan,
-    pub callee_name: Option<DottedName>,
+    pub callee_name: Option<Arc<DottedName>>,
     pub is_dynamic: bool,
     pub receiver_var: Option<SymbolId>,
     pub receiver_is_super: bool,
     pub receiver_is_self_attr: Option<String>,
-    pub receiver_dotted: Option<DottedName>,
+    pub receiver_dotted: Option<Arc<DottedName>>,
     pub method_name: Option<String>,
 }
 
@@ -1067,7 +1067,17 @@ fn extract_cfg_facts(
 ) -> (Vec<LocalBindingFact>, Vec<PyCallHint>) {
     let mut bindings = Vec::new();
     let mut calls = Vec::new();
-    let mut temp_call_callee: FxHashMap<octo_core::TempId, (DottedName, bool)> =
+    // A function calls the same name again and again.
+    let mut known: BTreeSet<Arc<DottedName>> = BTreeSet::new();
+    let mut share = |name: DottedName| {
+        let shared = known.get(&name).cloned();
+        shared.unwrap_or_else(|| {
+            let name = Arc::new(name);
+            known.insert(Arc::clone(&name));
+            name
+        })
+    };
+    let mut temp_call_callee: FxHashMap<octo_core::TempId, (Arc<DottedName>, bool)> =
         FxHashMap::default();
     let mut temp_copy_var: FxHashMap<octo_core::TempId, SymbolId> = FxHashMap::default();
     let mut super_vars: FxHashSet<SymbolId> = FxHashSet::default();
@@ -1116,7 +1126,7 @@ fn extract_cfg_facts(
                                     (None, false, None, None, None)
                                 };
                             (
-                                Some(names.name(name, *origin_ast)),
+                                Some(share(names.name(name, *origin_ast))),
                                 false,
                                 rv_dotted,
                                 mname,
@@ -1228,9 +1238,14 @@ fn extract_cfg_facts(
 
 fn inspect_receiver(
     recv: &Rval,
-    temp_call_callee: &FxHashMap<octo_core::TempId, (DottedName, bool)>,
+    temp_call_callee: &FxHashMap<octo_core::TempId, (Arc<DottedName>, bool)>,
     super_vars: &FxHashSet<SymbolId>,
-) -> (Option<SymbolId>, bool, Option<String>, Option<DottedName>) {
+) -> (
+    Option<SymbolId>,
+    bool,
+    Option<String>,
+    Option<Arc<DottedName>>,
+) {
     match &recv.kind {
         RvalKind::Var(lv) => match (lv.base, lv.offsets.as_slice()) {
             (VarBase::Local(s) | VarBase::Global(s), []) => {
@@ -2272,7 +2287,7 @@ fn resolve_call(
 fn leads_of(
     ctx: &CallResolveCtx<'_>,
     call: &PyCallHint,
-    name: &Option<DottedName>,
+    name: &Option<Arc<DottedName>>,
     is_inner: bool,
     resolver: &mut PyResolver<'_>,
 ) -> (Vec<Option<Lead>>, bool) {
