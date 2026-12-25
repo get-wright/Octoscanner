@@ -287,8 +287,21 @@ func either(isFirst bool) {
 		into = &y
 	}
 	json.Unmarshal(text(src()), into)
-	sink(x.Name) //~ report, gap no-issue: unknown code fills one of several variables
-	sink(y.Name) //~ report, gap no-issue: unknown code fills one of several variables
+	sink(x.Name) //~ report
+	sink(y.Name) //~ report
+}
+
+func moved(isFirst bool) {
+	var x, y, z options
+	into := &x
+	if isFirst {
+		into = &y
+	}
+	into = &z
+	json.Unmarshal(text(src()), into)
+	sink(x.Name)
+	sink(y.Name)
+	sink(z.Name) //~ report
 }
 
 

@@ -91,7 +91,7 @@ static const std::filesystem::path root = "/srv/notes";
 
 static std::string read(const std::string &name) {
     const std::string path = root.string() + "/" + name;
-    std::ifstream file(path); //~ report, gap #32
+    std::ifstream file(path); //~ report
     return std::string(std::istreambuf_iterator<char>(file), {});
 }
 
@@ -152,7 +152,7 @@ public:
             syslog(LOG_INFO, "%s", message.c_str());
             return;
         }
-        syslog(LOG_ERR, message.c_str()); //~ report, gap #32
+        syslog(LOG_ERR, message.c_str()); //~ report
     }
 };
 
@@ -247,11 +247,11 @@ pattern-sinks:
 
 class Block {
 public:
-    explicit Block(std::size_t size) : data_(new char[size]), size_(size) {} //~ report, gap #32
+    explicit Block(std::size_t size) : data_(new char[size]), size_(size) {} //~ report
     ~Block() { delete[] data_; }
 
     void fill(const char *from, std::size_t size) {
-        std::memcpy(data_, from, size); //~ report, gap #32
+        std::memcpy(data_, from, size); //~ report
         data_[size_ - 1] = '\0';
     }
 
