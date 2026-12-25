@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import contextlib
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -48,12 +50,14 @@ PEAKS = ("group_peak", "anon", "file", "process_peak")
 # script starts itself, so it still gets the exit code and the peak of that process.
 # The group has no swap: with it, a scan over its limit slows down instead of dying.
 #
-# The first process of the group says where the group is, leaves a `cat` behind and
-# becomes the scanner. systemd removes an empty group at once, with its numbers; the
-# `cat` keeps it until this script closes the pipe. It reads the pipe by way of
-# descriptor 3, because a background job of a script gets /dev/null as its input.
+# The first process of the group says where the group is, waits for a line, so that the
+# scanner does not start before the clock does, leaves a `cat` behind and becomes the
+# scanner. systemd removes an empty group at once, with its numbers; the `cat` keeps
+# it until this script closes the pipe. It reads the pipe by way of descriptor 3,
+# because a background job of a script gets /dev/null as its input.
 GROUP_ENTRY = """
 cat /proc/self/cgroup
+read -r _ || exit
 exec 3<&0
 cat <&3 >/dev/null &
 exec "$@" >/dev/null
@@ -99,7 +103,7 @@ def start_in_group(command: list[str], memory_max: str | None, errors) -> tuple[
         ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemorySwapMax=0",
          # By default systemd stops and removes the whole scope on a memory kill.
          "-p", "OOMPolicy=continue", *limit, "sh", "-c", GROUP_ENTRY, "sh", *command],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0,
     )
     membership = process.stdout.readline().decode().strip()  # "0::/user.slice/...scope"
     group = CGROUP_ROOT / membership.split(":", 2)[2].lstrip("/") if membership else None
@@ -149,19 +153,23 @@ def why_failed(run: dict, in_group: bool, errors: str) -> str | None:
     return None
 
 
-def wait_and_sample(process: subprocess.Popen, group: Path | None, numbers: dict[str, int]) -> dict:
-    """Waits for the scanner, sampling its group meanwhile. Returns time, exit code and process peak."""
-    started = time.monotonic()
-    while True:
-        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-        if pid:
-            break
-        if group:
+def wait_and_sample(process: subprocess.Popen, group: Path | None, numbers: dict[str, int], started: float) -> dict:
+    """Waits for the scanner while a thread samples its group. Returns time, exit code and process peak."""
+    ended = threading.Event()
+
+    def sample():
+        while group and not ended.wait(SAMPLE_SECONDS):
             sample_group(group, numbers)
-        time.sleep(SAMPLE_SECONDS)
+
+    sampler = threading.Thread(target=sample, daemon=True)
+    sampler.start()
+    _, status, usage = os.wait4(process.pid, 0)
+    seconds = time.monotonic() - started
+    ended.set()
+    sampler.join()  # before `numbers` is read again, and before the process pool starts
     process.returncode = os.waitstatus_to_exitcode(status)  # wait4 has collected it, Popen must not
     # The peak is exact, but never below this script's own memory, which the process starts from.
-    return {"time": time.monotonic() - started, "exit": process.returncode, "process_peak": usage.ru_maxrss * 1024}
+    return {"time": seconds, "exit": process.returncode, "process_peak": usage.ru_maxrss * 1024}
 
 
 def run_once(command: list[str], report: Path, format: str, memory_max: str | None, use_cgroup: bool) -> dict:
@@ -171,11 +179,15 @@ def run_once(command: list[str], report: Path, format: str, memory_max: str | No
     with errors_path.open("wb") as errors:
         if use_cgroup:
             process, group = start_in_group(command, memory_max, errors)
+            started = time.monotonic()
+            with contextlib.suppress(BrokenPipeError):  # the group is gone, which is seen below
+                process.stdin.write(b"\n")  # lets the first process go on to the scanner
         else:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
             group = None
+            started = time.monotonic()
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         with process:  # closing its pipes lets the `cat` end, and with it the group
-            run = wait_and_sample(process, group, numbers)
+            run = wait_and_sample(process, group, numbers, started)
             if group and sample_group(group, numbers):
                 run |= numbers
     if report.exists():

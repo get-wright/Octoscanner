@@ -6,10 +6,12 @@ A small program stands in for the scanner, and a folder with three files for the
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -166,12 +168,15 @@ class GroupTests(TemporaryFolderTests):
         self.assertEqual(arguments[-1], "scanner")
         self.assertNotIn("MemoryMax", " ".join(self.systemd_run_arguments(None)))
 
-    def test_the_first_process_names_the_group_becomes_the_scanner_and_leaves_a_holder(self):
+    def test_the_first_process_names_the_group_waits_becomes_the_scanner_and_leaves_a_holder(self):
         command = [sys.executable, "-c", "import sys; print('not ours'); sys.exit(int(sys.argv[1]))", "7"]
         process = subprocess.Popen(["sh", "-c", trial.GROUP_ENTRY, "sh", *command],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         with process:
             named = process.stdout.readline().decode()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(0.5)  # not before it is told to
+            process.stdin.write(b"\n")
             self.assertEqual(process.wait(), 7)
             # Only a process that is still there can be written to.
             process.stdin.write(b"x")
@@ -181,7 +186,10 @@ class GroupTests(TemporaryFolderTests):
 
     def refused(self, command, memory_max, errors):
         code = "import sys; print('Failed to connect to bus', file=sys.stderr); sys.exit(1)"
-        return subprocess.Popen([sys.executable, "-c", code], stderr=errors), None
+        process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stderr=errors, bufsize=0)
+        # Dead, so nobody is left to read what is written to it, but not yet collected.
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        return process, None
 
     def test_a_group_that_is_gone_is_not_a_scan_with_findings(self):
         with patch.object(trial, "start_in_group", self.refused):
@@ -192,6 +200,33 @@ class GroupTests(TemporaryFolderTests):
     def test_what_systemd_run_said_explains_a_missing_cgroup(self):
         with patch.object(trial, "start_in_group", self.refused):
             self.assertEqual(trial.why_no_cgroup(), "Failed to connect to bus")
+
+
+class ClockTests(TemporaryFolderTests):
+    def timed(self, seconds, observer_delay=0.0):
+        """The time shown for a scanner that runs so long, started by the real first process."""
+        self.write("memory.peak", "1\n")
+        self.write("memory.stat", "anon 1\nfile 1\n")
+        self.write("memory.events", "oom_kill 0\n")
+
+        def start(command, memory_max, errors):
+            process = subprocess.Popen(["sh", "-c", trial.GROUP_ENTRY, "sh", *command], stderr=errors,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            process.stdout.readline()
+            time.sleep(observer_delay)
+            return process, self.root
+
+        with patch.object(trial, "start_in_group", start):
+            run = trial.run_once(["sleep", str(seconds)], self.root / "report", "json", None, True)
+        self.assertEqual(run["exit"], 0)
+        return run["time"]
+
+    def test_the_scanner_does_not_start_before_the_clock(self):
+        self.assertGreaterEqual(self.timed(0.3, observer_delay=0.6), 0.3)
+
+    def test_the_end_of_the_scan_does_not_wait_for_a_sample(self):
+        with patch.object(trial, "SAMPLE_SECONDS", 5):
+            self.assertLess(self.timed(0.2), 3)
 
 
 def measured(**changes):
@@ -333,7 +368,9 @@ if not Path({str(self.root / "warmed")!r}).exists():
         def start(command, memory_max, errors):
             limits.append(memory_max)
             self.write("memory.events", f"oom_kill {kills if memory_max else 0}\n")
-            return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors), self.root
+            process = subprocess.Popen(command, stderr=errors, bufsize=0,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            return process, self.root
 
         # The anonymous memory is high only while the scanner runs.
         body = f"""
