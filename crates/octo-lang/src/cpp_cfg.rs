@@ -3281,7 +3281,8 @@ impl<'a, 'r, 'i, 't> CppCfgBuilder<'a, 'r, 'i, 't> {
                 match op {
                     "&" => Some(format!("{inner_ty}*")),
                     "*" => Some(inner_ty.strip_suffix('*').unwrap_or(&inner_ty).to_string()),
-                    "!" => Some("bool".to_string()),
+                    // A class may have an operator `!` with another result.
+                    "!" => is_scalar_type(&inner_ty).then(|| "bool".to_string()),
                     "" if self.ast.node_text(id).starts_with("sizeof") => {
                         Some("size_t".to_string())
                     }

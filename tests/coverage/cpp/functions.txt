@@ -811,6 +811,27 @@ int main() {
     g(n, "x");
 }
 
+=== overload-for-a-negated-object
+struct Mask { Mask operator!() const; };
+typedef Mask Bits;
+void f(Mask m, const char *b) { sink(b); } //~ report
+void f(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+void g(Mask m, const char *b) { sink(b); } //~ report
+void g(bool n, const char *b) { sink(b); } //~ clean, gap not-planned: what an operator `!` returns
+void h(Mask m, const char *b) { sink(b); }
+void h(bool n, const char *b) { sink(b); } //~ report
+int main() {
+    Mask mask;
+    Bits bits;
+    Mask *place = &mask;
+    f(!mask, src());
+    f(true, "x");
+    g(!bits, src());
+    g(true, "x");
+    h(!place, src());
+    h(mask, "x");
+}
+
 === overload-only-reached-by-a-conversion-between-two
 void f(bool n, const char *b) { sink(b); } //~ report
 void f(const std::string &n, const char *b) { sink(b); } //~ clean, gap not-planned: which conversion C++ prefers
