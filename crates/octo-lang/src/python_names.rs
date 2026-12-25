@@ -11,6 +11,7 @@
 //! inner function cannot find that where it was replaced before the function was created.
 
 use crate::ParseLimits;
+use crate::chain::subtree;
 use crate::names::{
     Held, Import, ImportFacts, ImportTargets, Meaning, Meanings, ResolvedNames, Star,
 };
@@ -149,6 +150,20 @@ impl Values {
             either: self.either & !star,
             maybe: (self.maybe | past) & !star,
             held: self.held,
+        }
+    }
+
+    /// What it is if it may also still be what it was `before`: of that, only the values are added.
+    /// Anything else makes it something unknown as well, as an import would hide more.
+    fn or_values(self, before: Self) -> Self {
+        if !self.is_own() {
+            return self;
+        }
+        let is_more = before.named & !self.named != 0 || before.stars & !self.stars != 0;
+        Self {
+            named: self.named | if is_more { OTHER } else { 0 },
+            held: self.held | before.held,
+            ..self
         }
     }
 
@@ -1534,8 +1549,14 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The object of a `with` may catch what the body raises, which may be after any part of it. Only
-    /// a `raise` and an import count: to say of every body that it may not have run hides more.
+    fn has_call(&self, id: AstNodeId) -> bool {
+        let mut parts = subtree(self.ast, id).into_iter();
+        parts.any(|id| self.ast.node(id).kind == AstNodeKind::Call)
+    }
+
+    /// The object of a `with` may catch what the body raises, which may be after any part of it. For
+    /// imports, only a `raise` and an import count: to say of every body that it may not have run hides
+    /// more. For the values of a variable, a call counts as well.
     fn walk_with(&mut self, children: &[AstNodeId]) {
         let Some((&body, items)) = children.split_last() else {
             return;
@@ -1544,11 +1565,13 @@ impl<'a> Resolver<'a> {
         let mut raised = self.scope().now.clone();
         self.walk(body);
         let is_left_early = self.scope().now.is_empty();
+        let mut names = Vec::new();
+        self.bindings(body, &mut names);
+        self.may_bind(&mut raised, &names);
         if self.may_fail(body, is_left_early) {
-            let mut names = Vec::new();
-            self.bindings(body, &mut names);
-            self.may_bind(&mut raised, &names);
             self.join(&raised);
+        } else if !names.is_empty() && !is_left_early && self.has_call(body) {
+            self.scope().now.merge(&raised, Values::or_values);
         }
     }
 

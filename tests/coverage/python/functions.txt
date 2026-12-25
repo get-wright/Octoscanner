@@ -1205,3 +1205,55 @@ def main(call=None):
     (call := call or two)(src())
     call(src())
 main()
+
+=== variable-after-a-with-that-swallows-an-exception
+from contextlib import suppress
+def one(x):
+    sink(x) #~ report
+def two(x):
+    sink(x) #~ report
+def quiet(x):
+    pass
+def may():
+    raise ValueError()
+def assigned():
+    call = one
+    with suppress(ValueError):
+        may()
+        call = quiet
+    call(src())
+def in_the_body():
+    call = quiet
+    with suppress(ValueError):
+        call = two
+        may()
+        call = quiet
+    call(src())
+def main():
+    assigned()
+    in_the_body()
+
+=== variable-assigned-before-a-with
+from contextlib import suppress
+def one(x):
+    sink(x)
+def quiet(x):
+    pass
+def may():
+    raise ValueError()
+def main():
+    one("ok")
+    call = one
+    call("ok")
+    call = quiet
+    with suppress(ValueError):
+        may()
+    call(src())
+    with open("/dev/null") as file:
+        text = file.read()
+        call = str
+    call(src())
+    call = one
+    with suppress(ValueError):
+        call = quiet
+    call(src())
