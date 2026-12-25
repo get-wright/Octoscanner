@@ -11,7 +11,7 @@ use crate::names::{
 };
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
     is_template_name, keywords_allow, literal_nodes_match, match_span, matched_declarator,
     metavariable_target, statement_alternatives, string_content_matches, template_base,
     wildcard_container_matches, written_around_children,
@@ -224,10 +224,7 @@ impl FileIndex {
                 blocks.push(id);
             }
 
-            let is_matchable = !matches!(
-                kind,
-                AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator
-            );
+            let is_matchable = is_searched(ast, id);
             if needs_all_matchable && is_matchable {
                 all_matchable.push(id);
             }
@@ -279,6 +276,7 @@ impl FileIndex {
             }
             // `m.alias` may be `lib`, which rules write as an identifier.
             if needs_kinds
+                && is_matchable
                 && kind == AstNodeKind::Attribute
                 && let Some(b) = plan.kind_buckets[ast_kind_index(AstNodeKind::Identifier)]
                 && ast

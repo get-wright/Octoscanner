@@ -569,3 +569,13 @@ void h() {
     std::remove(a); //~ report
     std::filesystem::remove(a);
 }
+
+=== qualified-name-inside-a-longer-one
+--- rule
+pattern: a::b
+--- a.cc
+void h() {
+    x = a::b; //~ report
+    x = a::b::c;
+    x = c::a::b;
+}

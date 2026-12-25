@@ -7,8 +7,8 @@ use crate::names::{
 };
 use crate::semantics::{
     Gap, Shape, Step, align, align_loose, has_statement_gap, hole_names, identifiers_match,
-    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, keywords_allow,
-    literal_nodes_match, match_span, matched_declarator, metavariable_target,
+    is_ellipsis_literal, is_fstring_wildcard, is_gap, is_loop_else, is_placeholder, is_searched,
+    keywords_allow, literal_nodes_match, match_span, matched_declarator, metavariable_target,
     statement_alternatives, string_content_matches, wildcard_container_matches,
     written_around_children,
 };
@@ -335,12 +335,7 @@ impl<'a> RuleMatcher<'a> {
                     break;
                 }
                 let src_id = AstNodeId(idx as u32);
-                let src_kind = self.ast.node(src_id).kind;
-                // Do not match standalone patterns against container scopes or leaf operators.
-                if matches!(
-                    src_kind,
-                    AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator
-                ) {
+                if !is_searched(self.ast, src_id) {
                     continue;
                 }
                 let envs = self.match_node(pat, pat_target, src_id, &empty_env);

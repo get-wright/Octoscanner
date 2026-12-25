@@ -665,6 +665,19 @@ fn align_class<'a>(
     ])
 }
 
+/// Whether a pattern can match the node on its own: no scope, no operator, and not the `a::b` in
+/// `a::b::c`, which names something else.
+pub(crate) fn is_searched(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let is_name = |id| {
+        let kind = ast.node(id).kind;
+        ast.language == LanguageId::Cpp && kind == AstNodeKind::Attribute && ast.op_text(id) == "::"
+    };
+    match ast.node(id).kind {
+        AstNodeKind::Module | AstNodeKind::Block | AstNodeKind::Operator => false,
+        _ => !(is_name(id) && ast.node(id).parent.is_some_and(is_name)),
+    }
+}
+
 /// The node a plain `$X` binds when matched against `src_id`, or `None` where it binds nothing.
 pub(crate) fn metavariable_target(source: &NormalizedAst, src_id: AstNodeId) -> Option<AstNodeId> {
     match (source.node(src_id).kind, source.child_ids(src_id)) {
