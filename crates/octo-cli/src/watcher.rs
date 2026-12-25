@@ -83,11 +83,8 @@ impl OsWatchAdapter {
         events
     }
 
-    /// Watches the roots from the start again.
-    pub fn reopen(&mut self, force_polling: bool) {
-        // The old watches end first, because the system limits their number.
-        self.watcher = Box::new(PollingWatcher::new(&[], self.poll_interval));
-        self.watcher = open_os_watcher(&self.roots, self.poll_interval, force_polling);
+    pub fn is_polling(&self) -> bool {
+        self.watcher.backend_name() == "poll"
     }
 
     /// Flushes any unpaired move cookies queued by the underlying backend.
