@@ -142,9 +142,6 @@ pub fn read_rule_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Strin
 // =============================================================================
 
 struct CachedIgnoreMatcher {
-    /// Canonicalized watch root; ignore evaluation walks top-down strictly below this path
-    /// (`depth >= 1`) so ancestor rules matching `probe_root` itself never prune files inside it.
-    probe_root: PathBuf,
     rules: IgnoreRules,
 }
 
@@ -162,18 +159,18 @@ impl CachedIgnoreMatcher {
         for entry in builder.build().flatten().filter(|entry| entry.depth() > 0) {
             rules.add_folder(entry.path());
         }
-        Self { probe_root, rules }
+        Self { rules }
     }
 
-    fn is_ignored(&self, target: &Path, is_dir: bool) -> bool {
-        // Top-down and strictly below `probe_root` (`depth >= 1`), as the walk of `scan`:
-        // 1. Ancestor ignore rules matching `probe_root` itself never prune watched files.
+    fn is_ignored(&self, root: &Path, target: &Path, is_dir: bool) -> bool {
+        // Top-down and strictly below `root` (`depth >= 1`), as the walk of `scan`:
+        // 1. Ancestor ignore rules matching `root` itself never prune watched files.
         // 2. An ignored intermediate directory (e.g. `build/\n!build/keep.py`) prunes descendants.
-        let Ok(below_root) = target.strip_prefix(&self.probe_root) else {
+        let Ok(below_root) = target.strip_prefix(root) else {
             return self.rules.is_ignored(target, is_dir);
         };
         let depth = below_root.components().count();
-        let mut path = self.probe_root.clone();
+        let mut path = root.to_path_buf();
         below_root.components().enumerate().any(|(i, name)| {
             path.push(name);
             self.rules.is_ignored(&path, is_dir || i + 1 < depth)
@@ -363,12 +360,19 @@ impl FsWorkspaceSource {
         };
         let target = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
         let is_dir = meta.is_dir();
+        let roots = self.roots.iter().filter_map(|r| fs::canonicalize(r).ok());
+        let mut above: Vec<PathBuf> = roots.filter(|root| target.starts_with(root)).collect();
+        if above.is_empty() {
+            above.push(self.probe_root.clone());
+        }
 
         if let Ok(mut guard) = self.ignore_matcher.lock() {
             let matcher = guard.get_or_insert_with(|| {
                 CachedIgnoreMatcher::build(&self.probe_root, self.no_gitignore)
             });
-            return matcher.is_ignored(&target, is_dir);
+            return above
+                .iter()
+                .all(|root| matcher.is_ignored(root, &target, is_dir));
         }
         false
     }

@@ -1133,6 +1133,38 @@ fn assert_a_missing_path_does_not_stop_the_others(remove: impl FnOnce(&Path, &Wa
     watch.expect("path is back", &cold);
 }
 
+/// The ignore files say what is left out below a path that is named, but not the path itself.
+fn assert_edits_in_a_named_path_that_is_ignored_match_cold(envs: &[(&str, &str)]) {
+    let dir = TempDir::new("named_and_ignored");
+    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
+    dir.write(".gitignore", "one/\nfile.py\nleft_out.py\n");
+    dir.write("one/a.py", "eval(x)\n");
+    dir.write("two/file.py", "eval(x)\n");
+    let one = dir.path().join("one");
+    let file = dir.path().join("two/file.py");
+    let extra = [one.to_str().unwrap()];
+    let (watch, initial) = Watch::spawn(&rules, &file, &extra, envs);
+    assert_eq!(finding_count(&initial), 2);
+
+    dir.write("one/left_out.py", "eval(x)\n");
+    for (edited, count) in [("one/a.py", 3), ("one/new.py", 5), ("two/file.py", 6)] {
+        dir.write(edited, "eval(x)\neval(y)\n");
+        let (_, cold) = cold_scan_json(&rules, &file, &extra);
+        assert_eq!(finding_count(&cold), count);
+        watch.expect(edited, &cold);
+    }
+}
+
+#[test]
+fn watch_sees_edits_in_a_named_path_that_is_ignored() {
+    assert_edits_in_a_named_path_that_is_ignored_match_cold(&[]);
+}
+
+#[test]
+fn polling_watch_sees_edits_in_a_named_path_that_is_ignored() {
+    assert_edits_in_a_named_path_that_is_ignored_match_cold(&[("OCTOSCANNER_WATCH_POLL", "1")]);
+}
+
 #[test]
 fn polling_watch_sees_edits_in_a_path_that_is_back() {
     let dir = TempDir::new("path_is_back");
