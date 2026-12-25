@@ -1,5 +1,6 @@
 use crate::completeness::IncompleteCode;
 use crate::ids::{AstNodeId, FileId, LanguageId};
+use crate::names::ImportedNames;
 use crate::span::{ByteSpan, OriginSpan, SpanMap};
 use std::borrow::Cow;
 use std::ops::Range;
@@ -232,6 +233,8 @@ pub struct NormalizedAst {
     pub root: AstNodeId,
     /// Optional binary-searchable span mapping for bounded preprocessed views (C/C++).
     pub span_map: Option<Arc<SpanMap>>,
+    /// What the names in the file mean according to its imports. Empty for a rule pattern.
+    pub names: ImportedNames,
 }
 
 impl NormalizedAst {
@@ -247,6 +250,7 @@ impl NormalizedAst {
             children: Vec::new(),
             root: AstNodeId(0),
             span_map: None,
+            names: ImportedNames::default(),
         }
     }
 

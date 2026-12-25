@@ -554,6 +554,17 @@ fn a_cpp_capture_by_value_is_a_copy() {
     }
 }
 
+/// `[=]` copies `x` at a place without a node. That place is one in the file, and must not be
+/// compared with places in the preprocessed text, where the same offset may lie in the sink.
+#[test]
+fn a_cpp_copy_is_not_mistaken_for_the_sink_after_it() {
+    for indent in 0..24 {
+        let indent = " ".repeat(indent);
+        let body = "auto x = src();\n  reg([=] { sink(clean(x)); });";
+        check("cpp", &format!("{indent}\nvoid f() {{\n  {body}\n}}\n"));
+    }
+}
+
 #[test]
 fn a_cpp_lambda_captures_this() {
     for list in ["this", "&", "=", "*this"] {

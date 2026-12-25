@@ -16,7 +16,8 @@ use crate::solver::TaintLimits;
 use octo_core::{
     ByteSpan, CallResolution, CallSiteKey, CallTarget, CallableId, FileId, FuncId, FunctionCfg,
     IlInstr, IlInstrKind, IlNodeId, IncompleteClass, IncompleteCode, IncompleteSiteKey, Lval,
-    ParamRef, ProgramModel, Rval, RvalKind, SymbolId, Terminator, UNPACKED_ARGS_MARKER, VarBase,
+    ParamRef, ProgramModel, Rval, RvalKind, SelfArg, SymbolId, Terminator, UNPACKED_ARGS_MARKER,
+    VarBase,
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -98,7 +99,7 @@ fn links_of(model: &ProgramModel, fid: FuncId) -> u64 {
     let mut hash = FxHasher::default();
     for (key, site) in model.call_graph.sites.range(lo..=hi) {
         key.instr.0.hash(&mut hash);
-        site.receiver_binds_self.hash(&mut hash);
+        site.self_args.hash(&mut hash);
         std::mem::discriminant(&site.resolution).hash(&mut hash);
         match &site.resolution {
             CallResolution::Unresolved(code) => code.hash(&mut hash),
@@ -853,12 +854,13 @@ impl Function<'_> {
                             Input::Kwarg(i) => kwargs.get(i).copied().unwrap_or(0),
                         };
                         let mut written_out = 0;
-                        for &target in targets {
+                        for (target, self_arg) in site.bound_targets() {
                             let meta = self.model.func(target);
                             let captures = captures_of(self.model, self.cfgs, self.func, target);
                             let binding = Binding::new(
                                 call,
                                 site,
+                                self_arg,
                                 &meta.param_names,
                                 captures,
                                 (self.cfg, instr.id),
@@ -872,7 +874,7 @@ impl Function<'_> {
                             let mut unbound =
                                 binding.unmatched.iter().fold(0, |acc, i| acc | passed(i));
                             let first_unbound = if unpacked {
-                                usize::from(site.receiver_binds_self)
+                                usize::from(self_arg != SelfArg::None)
                             } else {
                                 meta.param_count
                             };

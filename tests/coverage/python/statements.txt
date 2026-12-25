@@ -12,9 +12,9 @@ def main():
 === unpack-with-star
 def main():
     a, *b = ["ok", src(), src()]
-    sink(b[0]) #~ report, gap #24
+    sink(b[0]) #~ report
     *c, d = [src(), "ok"]
-    sink(c[0]) #~ report, gap #24
+    sink(c[0]) #~ report
 
 === unpack-returned-tuple
 def f():
@@ -35,23 +35,117 @@ def main():
 === unpack-star-in-for
 def main():
     for a, *b in [("x", src())]:
-        sink(b[0]) #~ report, gap #24
+        sink(b[0]) #~ report
     first, *_ = [src(), 1]
     sink(first) #~ report
     *_, last = [1, src()]
     sink(last) #~ report
 
+=== unpack-star-to-field-and-element
+class O: pass
+def main():
+    o, d = O(), {}
+    a, *o.rest = "ok", src()
+    sink(o.rest[0]) #~ report
+    [a, *d["k"]] = "ok", src()
+    sink(d["k"][0]) #~ report
+    sink([y for x, *y in [("a", src())]][0][0]) #~ report
+    a, *o.rest = "ok", "ok"
+    sink(o.rest[0])
+
+=== unpack-star-ends-the-old-value
+def main():
+    a, *b = src(), src()
+    a, *b = "ok", "ok"
+    sink(b[0])
+
+=== unpack-star-hides-global
+b = "ok"
+def f():
+    a, *b = 1, src()
+    return b
+def main():
+    f()
+    sink(b)
+
 === chained-assignment
 def main():
     a = b = c = src()
     sink(a) #~ report
-    sink(b) #~ report, gap #24
-    sink(c) #~ report, gap #24
+    sink(b) #~ report
+    sink(c) #~ report
+
+=== chained-assignment-to-every-kind-of-target
+class O: pass
+def main():
+    o, d = O(), {}
+    o.a = d["k"] = (x, *y) = z = [src()]
+    sink(o.a[0]) #~ report
+    sink(d["k"][0]) #~ report
+    sink(x) #~ report
+    sink(z[0]) #~ report
+    p = q = "ok"
+    sink(p)
+    sink(q)
+
+=== chained-assignment-ends-the-old-value
+def main():
+    a = b = c = src()
+    a = b = "ok"
+    sink(a)
+    sink(b)
+    sink(c) #~ report
+
+=== chained-assignment-evaluates-the-value-once
+class O: pass
+def main():
+    n = O()
+    n.next, n.v = O(), "ok"
+    n.next.v = src()
+    n = m = n.next
+    sink(n.v) #~ report
+    sink(m.v) #~ report
+
+=== chained-assignment-in-class-body-and-loop
+def main():
+    class A:
+        a = b = src()
+        sink(b) #~ report
+    for i in range(2):
+        a = b = src()
+        sink(b) #~ report
+        a = b = "ok"
+        sink(b)
+
+=== chained-assignment-at-module-level
+a = b = src()
+sink(b) #~ report
+c = d = "ok"
+sink(d)
+def main():
+    pass
+
+=== unpack-evaluates-the-value-once
+class O: pass
+def main():
+    o = O()
+    o.x, o.y = O(), O()
+    o.y.z = src()
+    o, p = o.x, o.y
+    sink(p.z) #~ report
 
 === annotated-variable
 def main():
     x: str = src()
     sink(x) #~ report
+
+=== annotation-without-value
+def main():
+    x = src()
+    x: str
+    sink(x) #~ report
+    x: str = "ok"
+    sink(x)
 
 === augmented-assignment
 class O: pass
@@ -229,6 +323,78 @@ def main():
     x = src(); sink(x) #~ report
     if x: sink(x) #~ report
 
+=== line-continued-with-backslash
+def ident(v): return v
+def main():
+    x = \
+        src()
+    sink(x) #~ report
+    y = "a" + \
+        ident( \
+            x) + \
+        "b" # a comment
+    sink(y) #~ report
+    z = x \
+        .strip() \
+        .lower()
+    sink(z) #~ report
+    for \
+            v in [x]:
+        sink(v) #~ report
+    if x \
+            and \
+            y:
+        sink(x) #~ report
+    x = \
+        "ok"
+    sink(x)
+
+=== line-continued-inside-a-string
+def main():
+    x = src()
+    sink("a \ #~ report
+        b" + x)
+    sink(f"a \ #~ report
+        {x} \
+        b")
+    sink("a \
+        x")
+    sink(f"a \
+        {1}")
+
+=== line-continued-in-statements
+from os \
+    import path as \
+    p, sep
+import os \
+    as o
+def f(a, \
+      b): return b
+class A \
+        (object):
+    def m(self, \
+          v): return v
+def main():
+    x = src()
+    with open("/dev/null") as a, \
+            open("/dev/null") as b:
+        sink(x) #~ report
+    assert x, \
+        "message"
+    a, \
+        b = "ok", src()
+    sink(b) #~ report
+    sink(f(x, \
+        "ok"))
+    sink(f("ok", \ #~ report
+        x))
+    sink(A().m( \ #~ report
+        x))
+    del a, \
+        b
+    return \
+        sink(x) #~ report
+
 === try-value-after
 def main():
     try:
@@ -266,7 +432,523 @@ def main():
         bad()
         x = "ok"
     except ValueError:
-        sink(x) #~ report, gap #24
+        sink(x) #~ report
+
+=== try-every-statement-can-raise
+def ok(): pass
+def bad(): raise ValueError
+def before(x):
+    try:
+        x = "b"
+        bad()
+        x = src()
+        ok()
+    except ValueError:
+        return x
+def between(x):
+    try:
+        ok()
+        x = src()
+        bad()
+        x = "ok"
+    except ValueError:
+        return x
+def overwritten(x):
+    try:
+        x = src()
+        x = "ok"
+        bad()
+        x = "ok"
+    except ValueError:
+        return x
+def main():
+    sink(between("ok")) #~ report
+    sink(overwritten("ok"))
+
+=== try-value-of-the-last-statement
+def bad():
+    raise ValueError
+def main():
+    x = "ok"
+    try:
+        bad()
+        x = src()
+    except ValueError:
+        sink(x)
+    try:
+        x = src()
+    except ValueError:
+        x = "ok"
+    sink(x) #~ report
+
+=== try-value-overwritten-does-not-stay
+def ok(): pass
+def main():
+    x = "ok"
+    try:
+        x = src()
+        ok()
+        x = "ok"
+    except ValueError:
+        x = "ok"
+    sink(x)
+    try:
+        x = src()
+        ok()
+        x = "ok"
+    except ValueError:
+        pass
+    else:
+        sink(x)
+    try:
+        x = src()
+        ok()
+        x = "ok"
+    finally:
+        pass
+    sink(x)
+
+=== try-statements-that-raise-without-a-call
+def f(kind):
+    x = "ok"
+    try:
+        x = src()
+        if kind == 0:
+            assert False
+        elif kind == 1:
+            import no_such_module
+        elif kind == 2:
+            [][0]
+        elif kind == 3:
+            del {}["a"]
+        elif kind == 4:
+            for x in None: pass
+        elif kind == 5:
+            y = 1 + ""
+        elif kind == 6:
+            return 1 + ""
+        elif kind == 7:
+            with None: pass
+        elif kind == 8:
+            y = None.a
+        x = "ok"
+    except Exception:
+        sink(x) #~ report
+def main():
+    for kind in range(9):
+        f(kind)
+
+=== try-names-displays-and-conditions-raise
+class Odd:
+    __hash__ = None
+    def __bool__(self): raise TypeError
+def f(kind, odd):
+    x = "ok"
+    try:
+        x = src()
+        if kind == 0:
+            y = no_such_name
+        elif kind == 1:
+            no_such_name
+        elif kind == 2:
+            y = [*odd, 1]
+        elif kind == 3:
+            y = {odd}
+        elif kind == 4:
+            y = {odd: 1}
+        elif kind == 5:
+            if odd: pass
+        elif kind == 6:
+            y = 1 if odd else 2
+        elif kind == 7:
+            @odd
+            def y(): pass
+        elif kind == 8:
+            class y(odd): pass
+        x = "ok"
+    except Exception:
+        sink(x) #~ report
+def main():
+    for kind in range(9):
+        f(kind, Odd())
+
+=== try-name-that-may-not-exist
+def main():
+    try:
+        x = src()
+        text = no_such_name
+        x = "ok"
+    except NameError:
+        sink(x) #~ report
+    x = "ok"
+    try:
+        x = src()
+        x = "ok"
+        text = no_such_name
+    except NameError:
+        sink(x)
+
+=== try-around-yield
+def g():
+    x = "ok"
+    try:
+        x = src()
+        yield
+        x = "ok"
+    except ValueError:
+        sink(x) #~ report
+def main():
+    it = g()
+    next(it)
+    try:
+        it.throw(ValueError())
+    except StopIteration:
+        pass
+
+=== try-around-comparison
+def f(a):
+    x = "ok"
+    try:
+        x = src()
+        is_small = a < 1
+        x = "ok"
+        sink(x)
+    except TypeError:
+        sink(x) #~ report
+def main():
+    f(1)
+    f(None)
+
+=== try-value-changed-by-the-call-that-raises
+def fill(d):
+    d["a"] = src()
+    raise ValueError
+def main():
+    d = {}
+    try:
+        fill(d)
+    except ValueError:
+        sink(d["a"]) #~ report
+
+=== try-nested
+def bad(e):
+    raise e
+def main():
+    x = z = "ok"
+    try:
+        try:
+            x = src()
+            bad(ValueError)
+            x = "ok"
+        except KeyError:
+            pass
+        x = "ok"
+    except ValueError:
+        sink(x) #~ report
+    try:
+        try:
+            bad(KeyError)
+        except KeyError:
+            z = src()
+            bad(ValueError)
+            z = "ok"
+    except ValueError:
+        sink(z) #~ report
+
+=== try-handler-for-the-only-type-raised
+def bad(e):
+    raise e
+def main():
+    x = "ok"
+    try:
+        try:
+            x = src()
+            bad(KeyError)
+        except KeyError:
+            x = "ok"
+            bad(ValueError)
+    except ValueError:
+        sink(x) #~ clean, gap no-issue: which exceptions a call can raise
+
+=== try-nested-with-catch-all
+def bad():
+    raise ValueError
+def main():
+    x = "ok"
+    try:
+        try:
+            x = src()
+            bad()
+            x = "ok"
+        except:
+            x = "ok"
+        bad()
+    except ValueError:
+        sink(x)
+
+=== try-handlers-run-one-at-a-time
+def main():
+    x = "ok"
+    try:
+        raise KeyError
+    except ValueError:
+        x = src()
+    except KeyError:
+        sink(x)
+    try:
+        raise ValueError
+    except ValueError:
+        x = src()
+    except KeyError:
+        x = "ok"
+    sink(x) #~ report
+
+=== try-raise-reaches-handler-before-finally
+def main():
+    x = src()
+    try:
+        raise ValueError
+    except ValueError:
+        sink(x) #~ report
+    finally:
+        x = "ok"
+    sink(x)
+    try:
+        raise ValueError
+    except ValueError:
+        sink(x)
+    finally:
+        x = src()
+    sink(x) #~ report
+
+=== try-finally-sees-every-state
+def bad():
+    raise ValueError
+def f(x):
+    try:
+        x = src()
+        bad()
+        x = "ok"
+    finally:
+        sink(x) #~ report
+def g(x):
+    try:
+        x = "ok"
+        bad()
+    except ValueError:
+        x = src()
+        bad()
+        x = "ok"
+    finally:
+        sink(x) #~ report
+def main():
+    for run in f, g:
+        try:
+            run("ok")
+        except ValueError:
+            pass
+
+=== try-finally-replaces-the-value
+def bad():
+    raise ValueError
+def main():
+    x = "ok"
+    try:
+        try:
+            x = src()
+            bad()
+        finally:
+            x = "ok"
+    except ValueError:
+        sink(x)
+    try:
+        try:
+            bad()
+        finally:
+            x = src()
+    except ValueError:
+        sink(x) #~ report
+
+=== try-else-is-not-guarded
+def bad():
+    raise ValueError
+def main():
+    x = "ok"
+    try:
+        try:
+            pass
+        except ValueError:
+            x = "ok"
+        else:
+            x = src()
+            bad()
+            x = "ok"
+    except ValueError:
+        sink(x) #~ report
+
+=== try-return-in-finally
+def bad():
+    raise ValueError
+def f():
+    x = "ok"
+    try:
+        x = src()
+        bad()
+        x = "ok"
+    finally:
+        return x
+def g():
+    x = src()
+    try:
+        return x
+    finally:
+        return "ok"
+def main():
+    sink(f()) #~ report
+    sink(g())
+
+=== try-return-in-handler-then-finally
+def f(x):
+    try:
+        raise ValueError
+    except ValueError:
+        x = src()
+        return "ok"
+    finally:
+        sink(x) #~ report
+def g(x):
+    try:
+        x = src()
+    except ValueError:
+        pass
+    else:
+        return "ok"
+    finally:
+        sink(x) #~ report
+def main():
+    sink(f("ok"))
+    sink(g("ok"))
+
+=== try-break-then-finally
+def main():
+    x = y = "ok"
+    while True:
+        try:
+            x = src()
+            break
+        finally:
+            sink(x) #~ report
+            x = "ok"
+    sink(x)
+    for i in range(2):
+        try:
+            y = src()
+            continue
+        finally:
+            y = "ok"
+    sink(y)
+    for i in range(2):
+        try:
+            break
+        finally:
+            y = src()
+    sink(y) #~ report
+
+=== try-around-loop-with-break
+def main():
+    x = "ok"
+    try:
+        while True:
+            x = src()
+            break
+        x = "ok"
+    finally:
+        sink(x)
+    for i in range(2):
+        try:
+            for j in range(2):
+                break
+            x = src()
+        finally:
+            sink(x) #~ report
+            break
+
+=== try-in-finally
+def bad():
+    raise ValueError
+def main():
+    x = "ok"
+    try:
+        try:
+            bad()
+        finally:
+            try:
+                x = src()
+                bad()
+                x = "ok"
+            except:
+                y = x
+                x = "ok"
+                sink(y) #~ report
+    except ValueError:
+        sink(x)
+
+=== try-with
+class C:
+    def __enter__(self): return self
+    def __exit__(self, *e): pass
+def bad():
+    raise ValueError
+def main():
+    x = "ok"
+    try:
+        with C():
+            x = src()
+            bad()
+            x = "ok"
+    except ValueError:
+        sink(x) #~ report
+    with C():
+        try:
+            x = src()
+            bad()
+            x = "ok"
+        except ValueError:
+            x = "ok"
+    sink(x)
+
+=== with-swallows-an-exception
+class C:
+    def __enter__(self): return self
+    def __exit__(self, *e): return True
+def bad():
+    raise ValueError
+def main():
+    x = "ok"
+    with C():
+        x = src()
+        bad()
+        x = "ok"
+    sink(x) #~ report, gap no-issue: a context manager that ends an exception
+
+=== try-in-generator
+def g():
+    x = "ok"
+    try:
+        x = src()
+        yield 1
+        x = "ok"
+    except ValueError:
+        sink(x) #~ report
+        x = "ok"
+    sink(x)
+def main():
+    it = g()
+    next(it)
+    try:
+        it.throw(ValueError())
+    except StopIteration:
+        pass
 
 === try-then-raise
 def main():
@@ -286,7 +968,7 @@ def f():
     except ValueError:
         return ""
     finally:
-        sink(p) #~ report, gap #24
+        sink(p) #~ report
 def main():
     f()
 
@@ -300,7 +982,7 @@ def main():
             x = 1
         except ValueError:
             pass
-    sink(x) #~ report, gap #24
+    sink(x) #~ report
 
 === try-reassigned-from-itself
 def main():
@@ -369,3 +1051,141 @@ def main():
         raise E(src())
     except E as e:
         sink(e.m) #~ report, gap no-issue: values carried by an exception
+
+=== walrus-in-operand-that-may-not-run
+def by_or(flag):
+    p = src()
+    flag or (p := "ok")
+    sink(p) #~ report
+def by_and(flag):
+    p = src()
+    flag and (p := "ok")
+    sink(p) #~ report
+def by_else(flag):
+    p = src()
+    "a" if flag else (p := "ok")
+    sink(p) #~ report
+def by_then(flag):
+    p = src()
+    (p := "ok") if flag else "a"
+    sink(p) #~ report
+def main():
+    for flag in (True, False):
+        by_or(flag)
+        by_and(flag)
+        by_else(flag)
+        by_then(flag)
+
+=== walrus-in-operand-that-runs
+def by_first(flag):
+    p = src()
+    (p := "ok") or flag
+    sink(p)
+def by_condition():
+    p = src()
+    "a" if (p := "ok") else "b"
+    sink(p)
+def by_both(flag):
+    p = src()
+    (p := "ok") if flag else (p := "fine")
+    sink(p)
+def main():
+    by_first(True)
+    by_condition()
+    by_both(True)
+    by_both(False)
+
+=== walrus-in-condition
+def clean(x):
+    return "ok"
+def by_if(x, flag):
+    if flag and (x := clean(x)):
+        sink(x)
+    else:
+        sink(x) #~ report
+def by_guard(x):
+    if not x or not (x := clean(x)):
+        return
+    sink(x)
+def by_else(flag):
+    p = src()
+    if flag or (p := ""):
+        sink(p) #~ report
+    else:
+        sink(p)
+def by_while(n):
+    p = src()
+    while n and (p := "ok"):
+        sink(p)
+        n = n - 1
+    sink(p) #~ report
+def by_operand(flag):
+    p = src()
+    flag and (p := "ok") and sink(p)
+    flag or (p := "") or sink(p)
+def by_conditional(flag):
+    p = src()
+    sink(p) if flag and (p := "ok") else sink(p) #~ report
+def main():
+    by_if(src(), True)
+    by_if(src(), False)
+    by_guard(src())
+    by_guard("")
+    for flag in (True, False):
+        by_else(flag)
+        by_while(int(flag))
+        by_operand(flag)
+        by_conditional(flag)
+
+=== for-loop-that-may-not-run
+def f(items):
+    p = src()
+    for p in items:
+        sink(p)
+    sink(p) #~ report
+def main():
+    f([])
+    f(["a"])
+
+=== class-definition-replaces-variable
+def main():
+    p = src()
+    sink(p) #~ report
+    class p: pass
+    sink(p)
+
+=== for-loop-over-literal
+def main():
+    p = src()
+    for p in ["a", "b"]:
+        pass
+    sink(p)
+    p = src()
+    for p in []:
+        pass
+    sink(p) #~ report
+
+=== walrus-in-assert
+def by_assert(flag):
+    p = src()
+    assert flag and (p := "ok"), sink(p) #~ report
+    sink(p)
+def by_handler(flag):
+    p = src()
+    try:
+        assert flag and (p := "ok")
+    except AssertionError:
+        sink(p) #~ report
+def by_finally(flag):
+    p = src()
+    try:
+        assert flag and (p := "ok")
+    finally:
+        sink(p) #~ report
+def main():
+    for run in (by_assert, by_handler, by_finally):
+        for flag in (True, False):
+            try:
+                run(flag)
+            except AssertionError:
+                pass

@@ -12,6 +12,15 @@ use std::process::ExitCode;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// The settings that the allocator reads at the start. By default it has four areas per core, and
+/// each keeps free memory for ten seconds, or until a thread uses it again. Watch then holds twice
+/// what it needs. Four areas and one second cost no time, but giving memory back at once does.
+#[cfg(unix)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static ALLOCATOR_SETTINGS: Option<&std::ffi::c_char> =
+    // SAFETY: the pointer comes from a string literal, which is never freed.
+    Some(unsafe { &*c"narenas:4,dirty_decay_ms:1000".as_ptr() });
+
 #[derive(Parser, Debug)]
 #[command(
     name = "octoscanner",
