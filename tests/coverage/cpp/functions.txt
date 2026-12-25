@@ -600,6 +600,7 @@ int main() {
     std::string text = src();
     write("log", text);
     read("log", "ok");
+}
 
 === extern-c-nested
 extern "C" {
@@ -790,6 +791,7 @@ int main() {
     f(&number, "x");
     g(&number, src());
     g(text, "x");
+}
 
 === parameters-with-attributes
 struct K {
@@ -879,4 +881,17 @@ int main() {
     sink(p); //~ report
     *r.f = 84;
     sink(r.f); //~ report
+}
+
+=== overload-for-a-pointer-to-const
+void f(char *a, int n = 0) { sink(a); } //~ report
+void f(const char *a) {}
+void g(char *a, int n = 0) {}
+void g(const char *a) { sink(a); } //~ report
+int main() {
+    char *text = src();
+    const char *fixed = text;
+    f(text);
+    f(fixed);
+    g(fixed);
 }

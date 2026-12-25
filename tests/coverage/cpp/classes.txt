@@ -1520,6 +1520,7 @@ int main() {
     Base &object = sub;
     object.f(src());
     object.f("x", 1);
+}
 
 === destructor-of-variables-with-attributes
 struct Guard {

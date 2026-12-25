@@ -1583,8 +1583,13 @@ fn fitting_overloads(
     let (other_count, mut fit, needs_default) = best;
     // One with `...` is meant if the conversion that another needs does not exist.
     let is_loose = fit > Fit::Unknown || needs_default;
+    // C++ rejects a call that fits two overloads exactly, one of them with its default. They differ
+    // in something that is not compared, such as `const` behind a pointer.
+    let twin = (best.1 == Fit::Exact).then_some((other_count, Fit::Exact, true));
     let stays = |i: &usize| {
-        ranks[*i] == Some(best) || ranks[*i].is_some() && is_loose && overloads[*i].takes_more
+        ranks[*i].is_some_and(|rank| {
+            rank == best || Some(rank) == twin || is_loose && overloads[*i].takes_more
+        })
     };
     let fitting = (0..ranks.len()).filter(stays).collect();
     if other_count {
