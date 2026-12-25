@@ -4,7 +4,7 @@ use crate::compiled_plan::{
     TokenBitSet, ast_kind_bit, ast_kind_index, op_words,
 };
 use crate::compiler::CompiledRuleSet;
-use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_late, of_either};
 use crate::names::{
     Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
 };
@@ -417,26 +417,25 @@ impl<'a> OptRuleMatcher<'a> {
                 };
                 let mut hits = self.eval_pattern_ref(pref, *slot_count as usize);
                 hits.retain(|hit| !surely || hit.env.doubts.is_empty());
-                hits.iter_mut().for_each(|hit| hit.surrounds = *surrounds);
+                hits.iter_mut()
+                    .for_each(|hit| (hit.surrounds, hit.late) = (*surrounds, *surrounds));
                 hits
             }
             CompiledFormulaPlan::Either {
                 slot_count,
                 alternatives,
             } => {
-                let mut out = Vec::new();
+                let mut found = Vec::new();
                 let sc = *slot_count as usize;
                 for (alt_plan, remap) in alternatives {
                     if self.aborted() {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
-                    let alt_hits = self.eval_formula(alt_plan, surely);
-                    for h in alt_hits {
-                        out.push(remap_hit(h, remap, sc));
-                    }
+                    let hits = self.eval_formula(alt_plan, surely).into_iter();
+                    found.push(hits.map(|h| remap_hit(h, remap, sc)).collect());
                 }
-                out
+                of_either(found)
             }
             CompiledFormulaPlan::Conjunction {
                 slot_count,
@@ -449,7 +448,6 @@ impl<'a> OptRuleMatcher<'a> {
                 let sc = *slot_count as usize;
                 // 1. Of two positive terms, one has to match inside the other. They are joined from last
                 // to first, which only counts where two matches overlap and neither lies in the other.
-                // A term comes after the others if the first of its matches can only lie around them.
                 let mut unjoined: Vec<(bool, Vec<MatchHit>)> =
                     vec![(false, Vec::new()); positives.len()];
                 // What is left lies in a match of each term, so those that share no code with the
@@ -462,16 +460,16 @@ impl<'a> OptRuleMatcher<'a> {
                     let (pos_plan, remap) = &positives[at];
                     let hits = self.eval_formula(pos_plan, surely).into_iter();
                     let mut hits: Vec<_> = hits.map(|h| remap_hit(h, remap, sc)).collect();
-                    let is_around = hits.first().is_some_and(|hit| hit.surrounds);
+                    let is_late = is_late(&hits);
                     if let Some(before) = before.replace(at) {
                         retain_overlapping(&mut hits, &unjoined[before].1);
                     }
                     if self.aborted() || hits.is_empty() {
                         return Vec::new();
                     }
-                    unjoined[at] = (is_around, hits);
+                    unjoined[at] = (is_late, hits);
                 }
-                unjoined.sort_by_key(|&(is_around, _)| !is_around);
+                unjoined.sort_by_key(|&(is_late, _)| !is_late);
                 let (_, mut matches) = unjoined.pop().unwrap_or_default();
                 while let Some((_, mut hits)) = unjoined.pop() {
                     let mut joined = self.join_nested(&mut matches, &mut hits);
@@ -479,9 +477,10 @@ impl<'a> OptRuleMatcher<'a> {
                     if self.aborted() || joined.is_empty() {
                         return Vec::new();
                     }
-                    // One range can lie in many others, and the same one in both.
+                    // One range can lie in many others, and the same one in both. What a sink checks
+                    // depends on more than the range.
                     let mut seen = FxHashSet::default();
-                    joined.retain(|hit| seen.insert((hit.range(), hit.surrounds, hit.env.clone())));
+                    joined.retain(|hit| seen.insert(hit.clone()));
                     matches = joined;
                 }
 
@@ -504,6 +503,9 @@ impl<'a> OptRuleMatcher<'a> {
 
                 // 3. `pattern-not` exact-range exclusions via sorted binary-search join.
                 for not_refs in nots {
+                    if matches.is_empty() {
+                        return matches;
+                    }
                     let Some(nref) = not_refs.iter().find(|p| p.language == self.ast.language)
                     else {
                         continue;
@@ -538,13 +540,13 @@ impl<'a> OptRuleMatcher<'a> {
                         }
                     }
                     matches = retained;
-                    if matches.is_empty() {
-                        return matches;
-                    }
                 }
 
                 // 4. `pattern-not-inside` excludes what lies inside.
                 for not_refs in not_insides {
+                    if matches.is_empty() {
+                        return matches;
+                    }
                     let Some(nref) = not_refs.iter().find(|p| p.language == self.ast.language)
                     else {
                         continue;
@@ -1623,6 +1625,7 @@ fn remap_cached_hit(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -
         span: ch.span,
         focus: None,
         surrounds: false,
+        late: false,
         env: remap_env(&ch.env, remap, target_slots),
     }
 }

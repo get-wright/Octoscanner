@@ -1,6 +1,6 @@
 use crate::compiled_plan::op_words;
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
-use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
+use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_late, of_either};
 use crate::names::{
     Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
 };
@@ -138,7 +138,8 @@ impl<'a> RuleMatcher<'a> {
                 };
                 let mut hits = self.match_pattern(pat);
                 hits.retain(|hit| !surely || hit.env.doubts.is_empty());
-                hits.iter_mut().for_each(|hit| hit.surrounds = *surrounds);
+                hits.iter_mut()
+                    .for_each(|hit| (hit.surrounds, hit.late) = (*surrounds, *surrounds));
                 hits
             }
             CompiledFormula::Either { alternatives } => {
@@ -148,9 +149,9 @@ impl<'a> RuleMatcher<'a> {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
-                    out.extend(self.eval_formula(alt, surely));
+                    out.push(self.eval_formula(alt, surely));
                 }
-                out
+                of_either(out)
             }
             CompiledFormula::Conjunction {
                 positives,
@@ -169,8 +170,7 @@ impl<'a> RuleMatcher<'a> {
                 }
 
                 // 1. Of two positive terms, one has to match inside the other, from last to first.
-                // Those whose first match can only lie around others come after the rest.
-                terms.sort_by_key(|hits| hits.first().is_none_or(|hit| !hit.surrounds));
+                terms.sort_by_key(|hits| !is_late(hits));
                 for hits in terms.into_iter().rev() {
                     current = Some(match current {
                         None => hits,
@@ -334,6 +334,7 @@ impl<'a> RuleMatcher<'a> {
                         span: match_span(&pat.ast, pat_target, self.ast, src_id),
                         focus: None,
                         surrounds: false,
+                        late: false,
                         env,
                     });
                 }
@@ -372,6 +373,7 @@ impl<'a> RuleMatcher<'a> {
                             span: ByteSpan::new(start_byte, end_byte),
                             focus: None,
                             surrounds: false,
+                            late: false,
                             env,
                         });
                     }

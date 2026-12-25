@@ -1336,3 +1336,97 @@ def a():
 @route("/b") #~ report
 def b():
     pass
+
+=== range-same-code-plain-then-focus
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: $X
+      - pattern-either:
+          - pattern: src()
+          - patterns:
+              - pattern: sink($X)
+              - focus-metavariable: $X
+--- a.py
+sink(src()) #~ report
+sink(other())
+src()
+
+=== range-same-code-focus-then-plain
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src()
+pattern-sinks:
+  - patterns:
+      - pattern: $X
+      - pattern-either:
+          - patterns:
+              - pattern: sink($X)
+              - focus-metavariable: $X
+          - pattern: src()
+--- a.py
+sink(src()) #~ report
+sink(other())
+src()
+
+=== range-nested-term-of-both-kinds
+--- rule
+patterns:
+  - pattern: probe()
+  - patterns:
+      - pattern-either:
+          - pattern: ordinary()
+          - pattern-inside: |
+              begin()
+              probe()
+      - pattern-inside: |
+          begin()
+          ...
+          ordinary()
+  - pattern: |
+      probe()
+      end()
+--- a.py
+begin()
+probe()
+end()
+ordinary()
+
+=== range-nested-term-with-only-its-inside-left
+--- rule
+patterns:
+  - pattern: probe()
+  - patterns:
+      - pattern-either:
+          - pattern: ordinary()
+          - pattern-inside: |
+              begin()
+              probe()
+      - pattern-inside: |
+          begin()
+          probe()
+          end()
+  - pattern: |
+      probe()
+      end()
+--- a.py
+begin()
+probe() #~ report
+end()
+ordinary()
+
+=== range-exclusion-binds-only-its-own-block
+--- rule
+patterns:
+  - pattern: 'load("$X")'
+  - patterns:
+      - pattern: load(...)
+      - pattern-not-inside: guard($X)
+--- a.py
+load("abc") #~ report
+guard(load("abc"))
+load(abc)

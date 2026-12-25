@@ -1163,16 +1163,13 @@ fn metavariable_uses(formula: &CompiledFormula) -> Result<MetavariableUses, Stri
             for patterns in insides {
                 together(MetavariableUses::of_patterns(patterns)?)?;
             }
-            // Exclusions never bind together with each other.
-            let mut excluded = MetavariableUses::default();
+            // What an exclusion binds itself is not passed on, not even to the next one.
             for patterns in nots.iter().chain(not_insides) {
                 let part = MetavariableUses::of_patterns(patterns)?;
                 if let Some(name) = uses.conflict(&part) {
                     return Err(name.clone());
                 }
-                excluded.add(part);
             }
-            uses.add(excluded);
         }
     }
     Ok(uses)

@@ -392,6 +392,36 @@ fn a_match_is_excluded_only_once() {
     assert_eq!(lines, [2003]);
 }
 
+/// Once nothing is left, the exclusions after that are not looked for.
+#[test]
+fn exclusions_stop_when_nothing_is_left() {
+    let dir = TempDir::new("nothing_left");
+    let source = format!("def f():\n    load(1)\n{}", "item(0)\n".repeat(1000));
+    let input = dir.write("a.py", &source);
+    for (first, second) in [
+        ("pattern-not: load(1)", "pattern-not"),
+        ("pattern-not: load(1)", "pattern-not-inside"),
+        ("pattern-not-inside: \"def f(): ...\"", "pattern-not-inside"),
+    ] {
+        let rules = dir.write(
+                "rules.yaml",
+                &format!(
+                    "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: INFO\n    \
+                     patterns:\n      - pattern: load(...)\n      - {first}\n      \
+                     - {second}: \"item(...)\\n...\\nitem(...)\"\n"
+                ),
+            );
+        let out = Command::new(bin())
+            .args(["scan", "--format", "json", "--rules"])
+            .args([&rules, &input])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["findings"].as_array().unwrap().len(), 0);
+        assert_eq!(report["completeness"]["complete"], true, "{first} {second}");
+    }
+}
+
 #[test]
 fn enforces_file_and_scan_timeouts_and_rejects_invalid_limit_flags() {
     let dir = TempDir::new("timeouts");

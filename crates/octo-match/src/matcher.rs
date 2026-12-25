@@ -32,7 +32,7 @@ pub struct StructuralMatch {
 
 /// Code that a formula matches, with what its metavariables stand for. How the matches of several
 /// formulas combine is described under "Ranges" in `docs/research/rule-compatibility-contract.md`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct MatchHit<Env> {
     pub(crate) node: AstNodeId,
     pub(crate) span: ByteSpan,
@@ -41,6 +41,24 @@ pub(crate) struct MatchHit<Env> {
     /// Whether it may only lie around other matches, as that of a `pattern-inside`, and not inside
     /// one that has a range of its own.
     pub(crate) surrounds: bool,
+    /// Whether its term may be joined after the others because of it, see [`is_late`].
+    pub(crate) late: bool,
+}
+
+/// Whether a term with these matches is joined after the others, wherever it is written. That is so
+/// if all that is left of it only lies around others, or comes from a `pattern-either` whose first
+/// alternative that matches anything does.
+pub(crate) fn is_late<Env>(hits: &[MatchHit<Env>]) -> bool {
+    hits.iter().all(|hit| hit.late)
+}
+
+/// The matches of a `pattern-either`, from those of its alternatives.
+pub(crate) fn of_either<Env>(alternatives: Vec<Vec<MatchHit<Env>>>) -> Vec<MatchHit<Env>> {
+    let first = alternatives.iter().find(|hits| !hits.is_empty());
+    let late = first.is_some_and(|hits| is_late(hits));
+    let mut hits: Vec<_> = alternatives.into_iter().flatten().collect();
+    hits.iter_mut().for_each(|hit| hit.late |= late);
+    hits
 }
 
 impl<Env> MatchHit<Env> {
@@ -69,7 +87,7 @@ impl<Env> MatchHit<Env> {
     pub(crate) fn focused_on(mut self, target: FocusTarget) -> Option<Self> {
         if self.range().contains(target.span) {
             self.focus = Some(target);
-            self.surrounds = false;
+            (self.surrounds, self.late) = (false, false);
         } else if !target.span.contains(self.range()) {
             return None;
         }
