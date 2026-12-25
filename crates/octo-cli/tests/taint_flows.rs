@@ -4555,6 +4555,30 @@ fn cpp_shift_statements_move_taint_through_streams() {
     }
 }
 
+/// A value that is the variable itself, or a name of which nothing is known, says nothing more.
+#[test]
+fn an_unknown_object_is_reported_whatever_its_variable_was_assigned() {
+    for value in ["str(x)", "x or {}", "x if x else y", "y"] {
+        let code = format!("def f(x, y):\n    x = {value}\n    x.run()\n");
+        let rule = taint_rule("python", &["src()"], &[], false);
+        let out = scan(&rule, &[("a.py", &code)], &[]);
+        assert_eq!(
+            out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION"),
+            1,
+            "{value}"
+        );
+    }
+    for code in [
+        "def f(x, y, get=getattr):\n    get(x, y)\n",
+        "def f(x, y):\n    get = getattr\n    get(x, y)\n",
+    ] {
+        let rule = taint_rule("python", &["src()"], &[], false);
+        let out = scan(&rule, &[("a.py", code)], &[]);
+        let gaps = out.gap_count("DYNAMIC_DISPATCH_OR_REFLECTION");
+        assert_eq!(gaps, 1, "{code}");
+    }
+}
+
 #[test]
 fn an_unknown_call_is_reported_whatever_other_functions_call() {
     // Both calls are the first of their function.
@@ -4992,5 +5016,32 @@ fn a_source_can_be_a_part_of_a_nested_call() {
             let out = scan(&rules, &[(file, &code)], &[]);
             assert_eq!(out.findings(), lines(file, &[2]), "{language}: {code}");
         }
+    }
+}
+
+/// Which of many subclasses is meant is not known, which the note at the call says. That is no reason
+/// for the exit code of a scan that reached a limit.
+#[test]
+fn a_method_of_an_object_with_many_subclasses_reaches_no_limit() {
+    for (value, call) in [
+        ("h", "h = self.h\n        h(src())"),
+        ("g", "self.g(src())"),
+    ] {
+        let mut code = format!(
+            "class B:\n    g = None\n    def go(self):\n        {call}\n    def h(self, x):\n        sink(1)\n"
+        );
+        for at in 0..40 {
+            code +=
+                &format!("def f{at}(self, x):\n    pass\nclass C{at}(B):\n    {value} = f{at}\n");
+        }
+        let rule = taint_rule("python", &["src()"], &["sink(...)"], false);
+        let out = scan(&rule, &[("a.py", &code)], &["--report-lost-taint"]);
+        assert_eq!(
+            out.gap_count("POLYMORPHIC_TARGET_BUDGET_EXCEEDED"),
+            0,
+            "{call}"
+        );
+        let notes = out.report["completeness"]["diagnostics"].as_array();
+        assert!(notes.is_some_and(|notes| !notes.is_empty()), "{call}");
     }
 }

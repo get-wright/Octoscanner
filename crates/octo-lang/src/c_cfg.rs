@@ -11,6 +11,7 @@ use crate::c_family::{
     is_cast_to_characters, is_declaration, is_unary, joined, partly_written, without_casts,
 };
 use crate::c_lower::type_property_inputs;
+use crate::c_pointers::{FollowedWrites, keep_if_uncertain};
 use crate::chain::{not_followed, written_through};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, BasicBlock, BasicBlockId, ByteSpan, CallInstr,
@@ -497,6 +498,10 @@ struct CCfgBuilder<'a, 'r> {
     global_vars: &'r FxHashSet<String>,
     /// Local address-of aliases (`p = &x`).
     addr_of: FxHashMap<VarBase, Alias>,
+    /// The aliases that were followed for the target of the current assignment, each with what it
+    /// stands for.
+    followed: Vec<(VarBase, Lval)>,
+    followed_writes: FollowedWrites,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
     written_through: std::collections::BTreeSet<SymbolId>,
     unreached: Vec<ByteSpan>,
@@ -551,6 +556,8 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             fn_ptrs: initial_fn_ptrs,
             global_vars,
             addr_of: FxHashMap::default(),
+            followed: Vec::new(),
+            followed_writes: FollowedWrites::default(),
             indirect_call_targets: BTreeMap::new(),
             written_through: Default::default(),
             unreached: Vec::new(),
@@ -667,7 +674,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
         let (live_out_words, live_out) =
             crate::python_cfg::compute_temp_liveness(&self.blocks, &self.edges, self.next_temp_id);
-        FunctionCfg {
+        let mut cfg = FunctionCfg {
             param_spans: Vec::new(),
             callable: self.callable,
             file: self.file_id,
@@ -693,7 +700,9 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             unfollowed: Default::default(),
             nesting: Default::default(),
             unreached: self.unreached,
-        }
+        };
+        keep_if_uncertain(self.ast, &mut cfg, &self.followed_writes);
+        cfg
     }
 
     fn lower_block_stmts(&mut self, stmts: &[AstNodeId]) {
@@ -756,10 +765,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 // `x++`
                 [place] => {
                     if let Some(dst) = self.lower_lval(place) {
-                        let one = Rval::new(None, origin, RvalKind::Literal);
-                        let src = joined(self.ast, id, &dst, one);
-                        let step = IlInstrKind::Assign { dst, src };
-                        self.push_instr(Some(id), origin, false, false, step);
+                        self.push_step(id, dst);
                     }
                 }
                 _ => {}
@@ -851,6 +857,15 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
     }
 
+    /// Adds that `id`, which is `dst++` or the like, changes `dst`.
+    fn push_step(&mut self, id: AstNodeId, dst: Lval) {
+        let origin = self.node_origin(id);
+        let one = Rval::new(None, origin, RvalKind::Literal);
+        let src = joined(self.ast, id, &dst, one);
+        let step = IlInstrKind::Assign { dst, src };
+        self.push_instr(Some(id), origin, false, false, step);
+    }
+
     fn lower_declaration(&mut self, decl_id: AstNodeId) {
         let kids: Vec<AstNodeId> = self
             .ast
@@ -901,7 +916,17 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let origin = self.node_origin(id);
         let rhs_node = kids[1];
         let rhs_val = self.lower_expr(rhs_node);
-        let Some((dst, is_part)) = self.lower_target(kids[0], rhs_node) else {
+        // `*p++ = v` also moves `p`.
+        if let Some(&pointer) = self.ast.child_ids(kids[0]).first()
+            && let pointer = without_casts(self.ast, pointer)
+            && self.ast.node(pointer).kind == AstNodeKind::AugAssign
+        {
+            self.lower_expr(pointer);
+        }
+        let around = std::mem::take(&mut self.followed);
+        let target = self.lower_target(kids[0], rhs_node);
+        let followed = std::mem::replace(&mut self.followed, around);
+        let Some((dst, is_part)) = target else {
             let lost = not_followed(rhs_val.clone());
             self.push_instr(None, origin, false, true, lost);
             return Some(rhs_val);
@@ -924,7 +949,10 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             false => None,
         };
         let write = IlInstrKind::Assign { dst, src };
-        self.push_instr(Some(id), origin, true, false, write);
+        let write = self.push_instr(Some(id), origin, true, false, write);
+        if is_plain && !is_part && !followed.is_empty() {
+            self.followed_writes.insert(write, followed);
+        }
         val
     }
 
@@ -940,28 +968,28 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
             return Some((self.lower_lval(target)?, false));
         };
         let place = self.lower_lval(pointer)?;
-        let Some(alias) = self.alias_of(pointer, &place) else {
+        let Some(alias) = self.follow_alias(pointer, &place) else {
             return Some((place, true));
         };
         // With `char c, *p = &c;`, `*p = v` replaces all of `c`.
         let is_all = ast.node(pointer).parent == Some(target) && !alias.is_cast;
-        Some((alias.place.clone(), !is_all))
+        Some((alias.place, !is_all))
     }
 
     /// What `pointer`, which is lowered as `place`, was bound to by `p = &x`, if it is a variable.
-    fn alias_of(&self, pointer: AstNodeId, place: &Lval) -> Option<&Alias> {
+    fn follow_alias(&mut self, pointer: AstNodeId, place: &Lval) -> Option<Alias> {
         let is_address = is_unary(self.ast, without_casts(self.ast, pointer), "&");
         let is_variable = place.offsets.is_empty() && !is_address;
-        self.addr_of.get(&place.base).filter(|_| is_variable)
+        let alias = self.addr_of.get(&place.base).filter(|_| is_variable)?;
+        self.followed.push((place.base, alias.place.clone()));
+        Some(alias.clone())
     }
 
     /// The place `*pointer`: `x` for `&x` and for a variable that was bound to it by `p = &x`.
     fn pointed_to(&mut self, pointer: AstNodeId) -> Option<Lval> {
         let place = self.lower_lval(pointer)?;
-        match self.alias_of(pointer, &place) {
-            Some(alias) => Some(alias.place.clone()),
-            None => Some(place),
-        }
+        let alias = self.follow_alias(pointer, &place);
+        Some(alias.map_or(place, |alias| alias.place))
     }
 
     /// Tracks local direct/struct-field function-pointer bindings and `&x` address-of aliases.
@@ -1531,8 +1559,13 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 Rval::new(Some(id), origin, RvalKind::Container(items))
             }
             AstNodeKind::Conditional => self.lower_either(id),
-            // `x++` leaves the taint of `x` as it is.
+            // `x++` leaves the taint of `x` as it is, but `*x` is another place.
             AstNodeKind::AugAssign if let &[place] = self.ast.child_ids(id) => {
+                if let Some(dst) = self.lower_lval(place)
+                    && self.addr_of.contains_key(&dst.base)
+                {
+                    self.push_step(id, dst);
+                }
                 self.lower_expr(place)
             }
             AstNodeKind::Assign | AstNodeKind::AugAssign => self
