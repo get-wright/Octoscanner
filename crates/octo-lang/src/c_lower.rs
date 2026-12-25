@@ -637,7 +637,7 @@ impl<'t, 'h, 's, 'l> Lowerer<'t, 'h, 's, 'l> {
         }
         let id = self.push_node(kind, span, Some(parent), AstNodeDetail::None);
         if kind == AstNodeKind::BinaryOp
-            && let Some(op) = parts[1].prev_sibling()
+            && let Some(op) = parts[1].parent().and_then(|product| product.child(0))
         {
             self.nodes[id.0 as usize].op_span = node_span(op);
         }
@@ -1526,21 +1526,24 @@ fn value_as_parameter<'t>(node: Node<'t>) -> Option<(AstNodeKind, Vec<Node<'t>>)
     if !is_name {
         return None;
     }
+    // Without comments.
+    let parts_of = |node: Node<'t>| -> Vec<Node<'t>> {
+        let mut cursor = node.walk();
+        let parts = node.children(&mut cursor).filter(|part| !part.is_extra());
+        parts
+            .filter(|part| part.is_named() || part.kind() == "...")
+            .collect()
+    };
     let Some(declarator) = node.child_by_field_name("declarator") else {
-        return (node.named_child_count() == 1).then(|| (AstNodeKind::Identifier, vec![name]));
+        return (parts_of(node).len() == 1).then(|| (AstNodeKind::Identifier, vec![name]));
     };
     // Anything else, such as `const`, is only written for a type.
-    if node.named_child_count() != 2 || declarator.named_child_count() != 1 {
+    let (2, &[inner]) = (parts_of(node).len(), &parts_of(declarator)[..]) else {
         return None;
-    }
-    let inner = declarator.named_child(0)?;
+    };
     match (declarator.kind(), inner.kind()) {
         ("abstract_function_declarator", "parameter_list") => {
-            let mut cursor = inner.walk();
-            let args = inner.children(&mut cursor);
-            let args = args.filter(|arg| arg.is_named() || arg.kind() == "...");
-            let parts = std::iter::once(name).chain(args);
-            Some((AstNodeKind::Call, parts.collect()))
+            Some((AstNodeKind::Call, [vec![name], parts_of(inner)].concat()))
         }
         ("abstract_array_declarator", _) => Some((AstNodeKind::Subscript, vec![name, inner])),
         ("pointer_declarator" | "reference_declarator", "identifier") => {

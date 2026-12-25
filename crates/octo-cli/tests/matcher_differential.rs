@@ -2787,12 +2787,14 @@ fn a_c_expression_that_reads_as_a_declaration_is_an_expression_without_a_semicol
 fn a_cpp_argument_that_reads_as_a_parameter_is_an_expression() {
     assert_each(
         LanguageId::Cpp,
-        "void f() {\n  T x(g(a * b));\n  T y(g(a &&b), c[0]);\n  T z(int);\n}\n",
+        "void f() {\n  T x(g(a * b));\n  T y(g(a &&b), c[0]);\n  T z(int);\n  \
+         T w(g(/* c */ a), g(a * /* c */ b));\n}\n",
         &[
-            ("$A * $B", &[2]),
+            ("$A * $B", &[2, 5]),
             ("$A && $B", &[3]),
             ("$A & $B", &[]),
-            ("g(...)", &[2, 3]),
+            ("g(...)", &[2, 3, 5]),
+            ("g(a)", &[5]),
         ],
     );
 }
