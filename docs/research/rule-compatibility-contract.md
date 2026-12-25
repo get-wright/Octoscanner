@@ -263,6 +263,7 @@ They run in the `regex` crate, which needs no exponential time, with [limits](..
 - Python: a metavariable for the text of an f-string with placeholders (`f"$S{...}..."`) matches nothing. `f"...{$X}..."` does.
 - C and C++: a call written with `;` also matches where it is part of an expression, as in `if (f(x))`.
 - C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
+- C++: the first metavariable of a qualified name stands for one or more parts, so `$A::$B::$C(...)` also matches `a::b::c::d(x)`. For `$O::$F(...)` that is what both tools do.
 - C++: `throw $X;` does not match a bare `throw;`, which Semgrep reports; write `throw;` as well.
 - C and C++: taint does not pass through `sizeof`, `alignof` or `offsetof`, and a source or sink inside the operand is ignored, because the operand is not evaluated. The same holds in C for the controlling expression of `_Generic`, and in C++ for `noexcept` and for `typeid` of a pointer or built-in type. `sizeof(int[n])` depends on `n`. The size of a variable declared as `int a[n]` also does, and its operand is evaluated, but the engine follows neither.
 - Go: taint does not pass through `unsafe.Sizeof`, `unsafe.Alignof` or `unsafe.Offsetof`, under any name the package is imported by, except with a dot import.
