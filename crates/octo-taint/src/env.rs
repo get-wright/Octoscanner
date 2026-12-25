@@ -96,49 +96,42 @@ impl<V: Value> Env<V> {
     ) -> Change {
         // A join cuts what is deeper, also if the value here is the same or there is none.
         let fits = |value: &V| value.depth() <= max_depth;
+        let is_incoming_larger = incoming.0.size() >= self.0.size();
+        let larger = if is_incoming_larger { incoming } else { &*self };
+        let mut joined = larger.clone();
         let mut changed = Change::None;
-        let mut joined;
-        if incoming.0.size() >= self.0.size() {
-            joined = incoming.clone();
+        let mut in_both = 0;
+        for (&var, added) in &incoming.0 {
+            let known = self.0.get(&var);
+            in_both += usize::from(known.is_some());
+            let both = match known {
+                // Quick for a value that both states share.
+                Some(known) if known == added && fits(added) => continue,
+                known if added.is_clean() => known.cloned(),
+                None if fits(added) => Some(Rc::clone(added)),
+                None => Some(Rc::new(join(&V::default(), added).0)),
+                Some(known) => {
+                    let (both, change) = join(known, added);
+                    changed |= change;
+                    Some(Rc::new(both))
+                }
+            };
+            let held = if is_incoming_larger {
+                Some(added)
+            } else {
+                known
+            };
+            if both.as_ref() != held {
+                match both {
+                    Some(both) => joined.0.insert_mut(var, both),
+                    None => _ = joined.0.remove_mut(&var),
+                }
+            }
+        }
+        if is_incoming_larger && in_both < self.0.size() {
             for (&var, known) in &self.0 {
-                match incoming.0.get(&var) {
-                    // Quick for a value that both states share.
-                    Some(added) if added == known && fits(added) => {}
-                    Some(added) if !added.is_clean() => {
-                        let (both, change) = join(known, added);
-                        changed |= change;
-                        if both != **added {
-                            joined.0.insert_mut(var, Rc::new(both));
-                        }
-                    }
-                    _ => joined.0.insert_mut(var, Rc::clone(known)),
-                }
-            }
-            for (&var, added) in &incoming.0 {
-                if (added.is_clean() || !fits(added)) && !self.0.contains_key(&var) {
-                    let value = if added.is_clean() {
-                        V::default()
-                    } else {
-                        join(&V::default(), added).0
-                    };
-                    joined.set(var, value);
-                }
-            }
-        } else {
-            joined = self.clone();
-            for (&var, added) in &incoming.0 {
-                match self.0.get(&var) {
-                    _ if added.is_clean() => {}
-                    Some(known) if known == added && fits(added) => {}
-                    Some(known) => {
-                        let (both, change) = join(known, added);
-                        changed |= change;
-                        if both != **known {
-                            joined.0.insert_mut(var, Rc::new(both));
-                        }
-                    }
-                    None if fits(added) => joined.0.insert_mut(var, Rc::clone(added)),
-                    None => joined.set(var, join(&V::default(), added).0),
+                if !incoming.0.contains_key(&var) {
+                    joined.0.insert_mut(var, Rc::clone(known));
                 }
             }
         }
