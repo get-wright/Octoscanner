@@ -366,6 +366,62 @@ fn broad_patterns_do_not_use_up_the_steps_of_a_rule() {
     }
 }
 
+/// One `pattern-not-inside` around a match settles it, however many others there are.
+#[test]
+fn a_match_is_excluded_only_once() {
+    let dir = TempDir::new("excluded_once");
+    let checked: String = (0..1000)
+        .map(|i| format!("    check({i})\n    load({i})\n"))
+        .collect();
+    let source = format!("def f():\n{checked}def g():\n    load(1)\n");
+    let input = dir.write("a.py", &source);
+    let rules = dir.write(
+        "rules.yaml",
+        "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: INFO\n    patterns:\n      \
+         - pattern: load(...)\n      - pattern-not-inside: \"check(...)\\n...\"\n",
+    );
+    let out = Command::new(bin())
+        .args(["scan", "--format", "json", "--rules"])
+        .args([&rules, &input])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["completeness"]["has_degradation"], false);
+    let findings = report["findings"].as_array().unwrap();
+    let lines: Vec<_> = findings.iter().map(|f| &f["start_line"]).collect();
+    assert_eq!(lines, [2003]);
+}
+
+/// Once nothing is left, the exclusions after that are not looked for.
+#[test]
+fn exclusions_stop_when_nothing_is_left() {
+    let dir = TempDir::new("nothing_left");
+    let source = format!("def f():\n    load(1)\n{}", "item(0)\n".repeat(1000));
+    let input = dir.write("a.py", &source);
+    for (first, second) in [
+        ("pattern-not: load(1)", "pattern-not"),
+        ("pattern-not: load(1)", "pattern-not-inside"),
+        ("pattern-not-inside: \"def f(): ...\"", "pattern-not-inside"),
+    ] {
+        let rules = dir.write(
+                "rules.yaml",
+                &format!(
+                    "rules:\n  - id: r\n    languages: [python]\n    message: m\n    severity: INFO\n    \
+                     patterns:\n      - pattern: load(...)\n      - {first}\n      \
+                     - {second}: \"item(...)\\n...\\nitem(...)\"\n"
+                ),
+            );
+        let out = Command::new(bin())
+            .args(["scan", "--format", "json", "--rules"])
+            .args([&rules, &input])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["findings"].as_array().unwrap().len(), 0);
+        assert_eq!(report["completeness"]["complete"], true, "{first} {second}");
+    }
+}
+
 #[test]
 fn enforces_file_and_scan_timeouts_and_rejects_invalid_limit_flags() {
     let dir = TempDir::new("timeouts");

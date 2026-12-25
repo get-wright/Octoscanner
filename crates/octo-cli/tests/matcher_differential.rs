@@ -3494,7 +3494,7 @@ impl Numbers {
         ];
         let mut out = String::new();
         let mut bound = Vec::new();
-        for _ in 0..1 + self.below(3) {
+        for _ in 0..self.below(4) {
             let kind = if depth == 0 { 0 } else { self.below(4) };
             if kind < 2 {
                 let pattern = self.one_of(&patterns);
@@ -3515,13 +3515,51 @@ impl Numbers {
             };
             out += &format!("{indent}- {key}:\n{inner}");
         }
-        for key in ["pattern-inside", "pattern-not"] {
-            if self.below(4) == 0 {
+        for key in ["pattern-inside", "pattern-not", "pattern-not-inside"] {
+            if self.below(4) == 0 || (out.is_empty() && key == "pattern-inside") {
                 out += &format!("{indent}- {key}: {}\n", self.one_of(&patterns));
             }
         }
         if !bound.is_empty() && self.below(3) == 0 {
             out += &format!("{indent}- focus-metavariable: {}\n", self.one_of(&bound));
+        }
+        out
+    }
+
+    /// The entries of a `patterns` over calls in sequence, whose ranges often overlap in part. The
+    /// alternatives of an `either` can have ranges of their own or only lie around others.
+    fn sequences(&mut self, depth: usize, indent: &str) -> String {
+        let deeper = format!("{indent}    ");
+        let entry = |numbers: &mut Self, indent: &str| {
+            let key = ["pattern", "pattern-inside"][numbers.below(2)];
+            let name = |numbers: &mut Self| numbers.one_of(&["a()", "b()", "c()", "d()"]);
+            let (first, last) = (name(numbers), name(numbers));
+            let gap = numbers.one_of(&["", "...\\n"]);
+            let pattern = match numbers.below(3) {
+                0 => first.to_string(),
+                _ => format!("{first}\\n{gap}{last}"),
+            };
+            format!("{indent}- {key}: \"{pattern}\"\n")
+        };
+        let mut out = String::new();
+        for _ in 0..2 + self.below(2) {
+            out += &match self.below(3) {
+                0 if depth > 0 => {
+                    let inner = self.sequences(depth - 1, &deeper);
+                    format!("{indent}- patterns:\n{inner}")
+                }
+                1 => {
+                    let alternatives = [entry(self, &deeper), entry(self, &deeper)].concat();
+                    format!("{indent}- pattern-either:\n{alternatives}")
+                }
+                _ => entry(self, indent),
+            };
+        }
+        if self.below(3) == 0 {
+            let key = self.one_of(&["pattern-not", "pattern-not-inside"]);
+            let excluded = entry(self, indent);
+            let (_, pattern) = excluded.split_once(": ").unwrap();
+            out += &format!("{indent}- {key}: {pattern}");
         }
         out
     }
@@ -3548,4 +3586,22 @@ fn ranges_inside_each_other_have_parity() {
         rules_that_find.extend(found.findings.iter().map(|f| f.rule_id));
     }
     assert!(rules_that_find.len() > 40, "{}", rules_that_find.len());
+}
+
+/// As above, for ranges that overlap in part, where it matters in which order they are joined.
+#[test]
+fn overlapping_ranges_have_parity() {
+    let mut numbers = Numbers(1);
+    let mut yaml = String::from("rules:\n");
+    for i in 0..600 {
+        let head = "    languages: [python]\n    message: m\n    severity: INFO\n";
+        let formula = numbers.sequences(2, "      ");
+        yaml += &format!("  - id: r{i}\n{head}    patterns:\n{formula}");
+    }
+    let rules = compile_yaml("random.yaml", &yaml);
+    for i in 0..20 {
+        let calls = (0..6).map(|_| numbers.one_of(&["a()\n", "b()\n", "c()\n", "d()\n"]));
+        let source: String = calls.collect();
+        assert_full_parity(&source, &rules, &source, FileId(i));
+    }
 }

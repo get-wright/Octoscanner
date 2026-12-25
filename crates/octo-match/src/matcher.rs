@@ -32,18 +32,33 @@ pub struct StructuralMatch {
 
 /// Code that a formula matches, with what its metavariables stand for. How the matches of several
 /// formulas combine is described under "Ranges" in `docs/research/rule-compatibility-contract.md`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct MatchHit<Env> {
     pub(crate) node: AstNodeId,
     pub(crate) span: ByteSpan,
     pub(crate) focus: Option<FocusTarget>,
     pub(crate) env: Env,
+    /// Whether it may only lie around other matches, as that of a `pattern-inside`, and not inside
+    /// one that has a range of its own.
+    pub(crate) surrounds: bool,
+}
+
+/// Whether a term with these matches is joined after the others, wherever it is written: if its
+/// first match may only lie around others. The order of the matches is that of Semgrep and OpenGrep,
+/// described under "Ranges" as well.
+pub(crate) fn is_joined_late<Env>(hits: &[MatchHit<Env>]) -> bool {
+    hits.first().is_some_and(|hit| hit.surrounds)
 }
 
 impl<Env> MatchHit<Env> {
     /// The code that this match reports and that other patterns are compared with.
     pub(crate) fn range(&self) -> ByteSpan {
         self.focus.map_or(self.span, |focus| focus.span)
+    }
+
+    /// Whether this match can be the smaller one of the two.
+    pub(crate) fn may_lie_in(&self, around: &Self) -> bool {
+        !self.surrounds || around.surrounds
     }
 
     /// This match as one that lies in `around`, where both together bind `env`. A focus on the same
@@ -83,6 +98,7 @@ impl<Env> MatchHit<Env> {
     pub(crate) fn focused_on(mut self, target: FocusTarget) -> Option<Self> {
         if self.range().contains(target.span) {
             self.focus = Some(target);
+            self.surrounds = false;
         } else if !target.span.contains(self.range()) {
             return None;
         }

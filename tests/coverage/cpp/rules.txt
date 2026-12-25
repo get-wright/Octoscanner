@@ -187,7 +187,7 @@ patterns:
       }
 --- a.cc
 void f(int a) {
-    load(a); //~ report, gap #41
+    load(a); //~ report
     if (a) {
         load(a);
     }
