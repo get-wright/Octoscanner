@@ -5,10 +5,14 @@
 //! while an import in one branch leaves a name that may be either. A function body runs later:
 //! it sees the module as it is in the end, and every value the functions around it ever give a
 //! name.
+//!
+//! The same walk finds where a parameter may still have the default value it is defined with. An
+//! inner function cannot find that where it was replaced before the function was created.
 
 use crate::ParseLimits;
 use crate::names::{Import, ImportFacts, ImportTargets, Meaning, ResolvedNames, Star};
-use crate::python_index::{PyImport, import_statement};
+use crate::python_cfg::{assigns, is_filled_literal};
+use crate::python_index::{PyImport, import_statement, imported_names, named_defaults};
 use octo_core::{
     AstNodeDetail, AstNodeId, AstNodeKind, ClauseKind, ContainerKind, FullName,
     ImportedNamesBuilder, JumpKind, LiteralKind, NormalizedAst, string_literal_parts,
@@ -53,7 +57,7 @@ pub(crate) enum DunderAll {
 /// What a name may be at one place. No bits: not bound.
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 struct Values {
-    /// [`OTHER`], [`LAST`], and bit `n + 1` for import number `n` of the name.
+    /// [`OTHER`], [`LAST`], [`DEFAULT`], and bit `n + 1` for import number `n` of the name.
     named: u64,
     /// Bit `n` for `import *` number `n`, which may bring the name.
     stars: u64,
@@ -66,7 +70,9 @@ struct Values {
 const OTHER: u64 = 1;
 /// On some way here, what binds the name comes after every `*`, which would replace it.
 const LAST: u64 = 1 << 63;
-const MAX_IMPORTS: usize = 62;
+/// A parameter that has its default value.
+const DEFAULT: u64 = 1 << 62;
+const MAX_IMPORTS: usize = 61;
 const MAX_STARS: usize = 64;
 
 impl Values {
@@ -151,7 +157,8 @@ struct Tracked {
 #[derive(Clone)]
 enum Binding<'a> {
     Other(&'a str),
-    /// The parameter of `def f(name=name)`, and what the name may be where that is written.
+    /// A parameter with a default value that is a name. Of `def f(name=name)`, what the name may be
+    /// where that is written.
     Default(&'a str, Values),
     Import(Rc<str>, Import),
     Star(Arc<str>, AstNodeId),
@@ -316,7 +323,7 @@ pub(crate) fn resolve(
     resolver.track();
     let mut exports = PythonExports::default();
     let body = ast.child_ids(ast.root);
-    if !resolver.statements.is_empty() {
+    if !resolver.tracked.is_empty() || !resolver.statements.is_empty() {
         resolver.enter(ScopeKind::Module, body, &[]);
         resolver.walk_all(body);
         resolver.export(&mut exports);
@@ -386,7 +393,8 @@ fn import_bindings<'a>(ast: &NormalizedAst, statement: AstNodeId) -> Vec<Binding
 }
 
 impl<'a> Resolver<'a> {
-    /// Finds the names worth following: those an import binds, or every name if one is a `*`.
+    /// Finds the names worth following: those an import binds, or every name if one is a `*`, and
+    /// parameters with a default value that is a name.
     fn track(&mut self) {
         let ast = self.ast;
         let mut star = false;
@@ -403,6 +411,11 @@ impl<'a> Resolver<'a> {
                     }
                     if !bindings.is_empty() {
                         self.statements.insert(id, bindings.into());
+                    }
+                }
+                AstNodeKind::Parameters | AstNodeKind::Lambda => {
+                    for (name, ..) in named_defaults(ast, AstNodeId(at as u32)) {
+                        self.track_name(ast.node_text(name));
                     }
                 }
                 AstNodeKind::ControlJump => {
@@ -696,9 +709,12 @@ impl<'a> Resolver<'a> {
                 for &id in body {
                     self.outer_bindings(id, jump, &mut outer);
                 }
-                // What this function declares `nonlocal` itself belongs further out.
+                // The rest belongs further out.
+                let own = own.iter().chain(parameters).filter_map(Binding::name);
+                let own: FxHashSet<&str> = own.collect();
                 outer.retain(|(_, binding)| {
-                    !binding.name().is_some_and(|name| elsewhere.contains(name))
+                    let is_own = |name| own.contains(name) && !elsewhere.contains(name);
+                    kind == ScopeKind::Module || binding.name().is_some_and(is_own)
                 });
                 for (function, binding) in outer {
                     let Some(change) = self.change(&binding) else {
@@ -761,6 +777,8 @@ impl<'a> Resolver<'a> {
                 // Any call may have run one of the functions.
                 Some(shared) if current => now.or(shared.values),
                 _ => Values {
+                    // Nothing gives a default value back.
+                    named: ever.named & (now.named | !DEFAULT),
                     either: now.either,
                     maybe: now.maybe | (ever.stars & !now.stars),
                     ..ever
@@ -776,6 +794,21 @@ impl<'a> Resolver<'a> {
             is_global |= ever.is_bound();
         }
         None
+    }
+
+    /// Whether the name that `binding` binds may be that import already, perhaps in another
+    /// spelling: `from a import b` and `import a.b as b`.
+    fn may_be_already(&self, binding: &Binding<'a>) -> bool {
+        let Binding::Import(name, import) = binding else {
+            return false;
+        };
+        let Some(&at) = self.index.get(&**name) else {
+            return false;
+        };
+        let now = self.scopes[self.scopes.len() - 1].now.get(at);
+        let text = |import| name_alone(import).map(|name| name.text);
+        let known = self.meaning(at, now).imports;
+        known.iter().any(|known| text(known) == text(import))
     }
 
     /// Binds names in order.
@@ -834,6 +867,11 @@ impl<'a> Resolver<'a> {
             }
             AstNodeKind::Import => {
                 if let Some(bindings) = self.statements.get(&id).cloned() {
+                    for (binding, name) in bindings.iter().zip(imported_names(ast, id)) {
+                        if self.may_be_already(binding) {
+                            self.names.insert_repeated(name);
+                        }
+                    }
                     self.bind_all(&bindings);
                 }
             }
@@ -851,11 +889,18 @@ impl<'a> Resolver<'a> {
                 }
             }
             AstNodeKind::Assign | AstNodeKind::NamedExpr => {
-                self.walk_all(children.get(1..).unwrap_or_default());
-                if let Some(&target) = children.first()
-                    && !(node.kind == AstNodeKind::Assign && self.is_annotation(id))
-                {
-                    self.assign(target);
+                let [target, values @ ..] = children else {
+                    return;
+                };
+                self.walk_all(values);
+                if !(node.kind == AstNodeKind::Assign && self.is_annotation(id)) {
+                    let kept = self.kept(*target, values);
+                    self.assign(*target);
+                    for (at, value) in kept {
+                        self.scope()
+                            .now
+                            .change(Change::Name(at, value), Values::join);
+                    }
                 }
             }
             AstNodeKind::AugAssign => {
@@ -907,6 +952,26 @@ impl<'a> Resolver<'a> {
                 self.walk_comprehension(id, children);
             }
             AstNodeKind::If => self.walk_if(children),
+            AstNodeKind::BoolOp if children.len() == 2 && assigns(ast, id) => {
+                let otherwise = self.walk_condition(id);
+                self.join(&otherwise);
+            }
+            AstNodeKind::Assert if assigns(ast, id) => {
+                let [condition, message @ ..] = children else {
+                    return;
+                };
+                let fails = self.walk_condition(*condition);
+                let holds = std::mem::replace(&mut self.scope().now, fails);
+                self.walk_all(message);
+                self.scope().now = holds;
+            }
+            AstNodeKind::Conditional if let &[then, condition, other] = children => {
+                let otherwise = self.walk_condition(condition);
+                self.walk(then);
+                let after = std::mem::replace(&mut self.scope().now, otherwise);
+                self.walk(other);
+                self.join(&after);
+            }
             AstNodeKind::Loop => self.walk_loop(id, children),
             AstNodeKind::Try => self.walk_try(children),
             _ if self.is_type_alias(id) => {
@@ -922,6 +987,41 @@ impl<'a> Resolver<'a> {
                 self.join(&before);
             }
             _ => self.walk_all(children),
+        }
+    }
+
+    /// What the names in `target` are now, for those that `values` may give back: after
+    /// `f = wrap(f)` or `f = f or g`, `f` may still be what it was.
+    fn kept(&self, target: AstNodeId, values: &[AstNodeId]) -> Vec<(usize, Values)> {
+        let mut names = Vec::new();
+        self.targets(Some(target), &mut names);
+        let mut given = FxHashSet::default();
+        for &value in values {
+            self.given_back(value, &mut given);
+        }
+        let names = names.iter().filter_map(Binding::name);
+        let kept = names.filter(|name| given.contains(name));
+        let kept = kept.filter_map(|name| self.index.get(name).copied());
+        kept.map(|at| (at, self.lookup(at))).collect()
+    }
+
+    /// The names that `value` may be. A call may give back what it gets.
+    fn given_back(&self, value: AstNodeId, out: &mut FxHashSet<&'a str>) {
+        let children = self.ast.child_ids(value);
+        let parts = match self.ast.node(value).kind {
+            AstNodeKind::Identifier => {
+                out.insert(self.ast.node_text(value));
+                return;
+            }
+            AstNodeKind::Attribute
+            | AstNodeKind::Subscript
+            | AstNodeKind::Lambda
+            | AstNodeKind::Comprehension => return,
+            AstNodeKind::Call | AstNodeKind::KeywordArg => children.get(1..).unwrap_or_default(),
+            _ => children,
+        };
+        for &part in parts {
+            self.given_back(part, out);
         }
     }
 
@@ -953,19 +1053,14 @@ impl<'a> Resolver<'a> {
                 // `*args: T` nests the starred name.
                 self.targets(Some(name), &mut names);
                 self.walk_all(rest);
-                let text = ast.node_text(name);
-                let after = &ast.text[ast.node(name).span.end as usize..];
-                // A type stands alone or before the value.
-                let has_value = rest.len() == 2 || after.trim_start().starts_with('=');
-                if has_value
-                    && rest
-                        .last()
-                        .is_some_and(|&value| ast.node_text(value) == text)
-                {
-                    let values = self.index.get(text).map(|&at| self.lookup(at));
-                    names.push(Binding::Default(text, values.unwrap_or_default()));
-                }
             }
+        }
+        for (name, _, value) in named_defaults(ast, list) {
+            let text = ast.node_text(name);
+            let outside = self.index.get(text).filter(|_| value == text);
+            let mut values = outside.map(|&at| self.lookup(at)).unwrap_or_default();
+            values.named |= DEFAULT;
+            names.push(Binding::Default(text, values));
         }
         names
     }
@@ -1062,6 +1157,35 @@ impl<'a> Resolver<'a> {
         self.may_bind_now(&names);
     }
 
+    /// Leaves what the names are if `id` is true, and returns what they are if it is not. An operand
+    /// of `and` or `or` may not run.
+    fn walk_condition(&mut self, id: AstNodeId) -> State {
+        let ast = self.ast;
+        let operator = ast.op_text(id).trim();
+        match (ast.node(id).kind, ast.child_ids(id)) {
+            (AstNodeKind::BoolOp, &[a, b]) if assigns(ast, id) => {
+                let mut otherwise = self.walk_condition(a);
+                if operator == "and" {
+                    otherwise.join(&self.walk_condition(b));
+                    otherwise
+                } else {
+                    let then = std::mem::replace(&mut self.scope().now, otherwise);
+                    let otherwise = self.walk_condition(b);
+                    self.join(&then);
+                    otherwise
+                }
+            }
+            (AstNodeKind::UnaryOp, &[operand]) if operator == "not" => {
+                let otherwise = self.walk_condition(operand);
+                std::mem::replace(&mut self.scope().now, otherwise)
+            }
+            _ => {
+                self.walk(id);
+                self.scope().now.clone()
+            }
+        }
+    }
+
     fn walk_if(&mut self, children: &[AstNodeId]) {
         let detail = |id: AstNodeId| self.ast.node(id).detail;
         let is_else = |&id: &AstNodeId| detail(id) == AstNodeDetail::Clause(ClauseKind::Else);
@@ -1069,8 +1193,7 @@ impl<'a> Resolver<'a> {
         let [condition, then, clauses @ ..] = children else {
             return self.walk_all(children);
         };
-        self.walk(*condition);
-        let mut before = self.scope().now.clone();
+        let mut before = self.walk_condition(*condition);
         let mut after = State::default();
         self.walk(*then);
         after.join(&self.scope().now);
@@ -1078,8 +1201,7 @@ impl<'a> Resolver<'a> {
             self.scope().now.clone_from(&before);
             let parts = self.ast.child_ids(clause);
             if let [condition, _] = parts {
-                self.walk(*condition);
-                before.clone_from(&self.scope().now);
+                before = self.walk_condition(*condition);
             }
             if let Some(&block) = parts.last() {
                 self.walk(block);
@@ -1094,10 +1216,6 @@ impl<'a> Resolver<'a> {
 
     /// A body that may run any number of times: its start may follow its end.
     fn walk_loop(&mut self, id: AstNodeId, children: &[AstNodeId]) {
-        let mut names = Vec::new();
-        for &child in children {
-            self.bindings(child, &mut names);
-        }
         let (target, rest) = match children {
             [target, iterable, rest @ ..] if self.is_for(id) => {
                 self.walk(*iterable);
@@ -1105,23 +1223,31 @@ impl<'a> Resolver<'a> {
             }
             _ => (None, children),
         };
-        let before = self.scope().now.clone();
+        if let (Some(target), [_, iterable, ..]) = (target, children)
+            && is_filled_literal(self.ast, *iterable)
+        {
+            self.assign(target);
+        }
+        // `break` and `continue` leave with whatever the body has bound so far.
+        let mut names = Vec::new();
+        self.bindings(id, &mut names);
         self.may_bind_now(&names);
+        let left = self.scope().now.clone();
         if let Some(target) = target {
             self.assign(target);
         }
         for &part in rest {
             if self.ast.node(part).kind == AstNodeKind::Else {
-                // It may run without the body.
-                self.join(&before);
+                // It may also run without the body.
+                self.join(&left);
             }
-            self.walk(part);
+            if target.is_none() && Some(&part) == children.first() {
+                // The body runs if the condition of a `while` is true.
+                self.walk_condition(part);
+            } else {
+                self.walk(part);
+            }
         }
-        // `break` leaves with whatever the body has bound so far.
-        let mut names = Vec::new();
-        self.bindings(id, &mut names);
-        let mut left = before;
-        self.may_bind(&mut left, &names);
         self.join(&left);
     }
 
@@ -1189,6 +1315,9 @@ impl<'a> Resolver<'a> {
             return;
         };
         let values = self.lookup(at);
+        if values.named & DEFAULT != 0 {
+            self.names.insert_default(id);
+        }
         let meaning = &self.meaning(at, values);
         if meaning.imports.is_empty() {
             return;

@@ -1,7 +1,7 @@
 use crate::compiled_plan::{
     AST_KIND_COUNT, CallBucketId, CallBucketPlan, CallTrieNode, CompiledFormulaPlan,
     CompiledPattern, CompiledPlan, CompiledRulePlan, DispatchSpec, PatternId, PatternRef,
-    TokenBitSet, ast_kind_bit, ast_kind_index,
+    TokenBitSet, ast_kind_bit, ast_kind_index, op_words,
 };
 use crate::compiler::CompiledRuleSet;
 use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch};
@@ -1681,7 +1681,7 @@ fn slots_agree(
 
 #[inline]
 fn operators_equal(a: &str, b: &str) -> bool {
-    a.split_whitespace().eq(b.split_whitespace())
+    op_words(a).eq(op_words(b))
 }
 
 fn children_equal(

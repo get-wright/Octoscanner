@@ -239,6 +239,12 @@ fn a_name_bound_to_something_else_is_not_the_import() {
         ("from a import f\nf(1)\nclass f: pass\nf(2)\n", &[2]),
         // An import inside a function is the function's. The references report line 4 as well.
         ("def g():\n    from a import f\n    f(1)\nf(2)\n", &[3]),
+        // A class body may keep the name of the module, and a loop may go on to its `else`.
+        ("from a import f\nclass A:\n    f = f\n    f(1)\n", &[4]),
+        (
+            "for x in y:\n    from a import f\n    if x:\n        continue\n    f = None\nelse:\n    f(1)\n",
+            &[7],
+        ),
         // A class body is not a scope for its methods.
         (
             "from a import f\nclass A:\n    f(1)\n    def f(self):\n        f(2)\n    f(3)\n",
@@ -289,6 +295,12 @@ fn a_name_bound_to_something_else_is_not_the_import() {
             &[],
         ),
         ("def g(f=f):\n    f(1)\nfrom a import f\n", &[]),
+        // Something may stand between the parameter and its default.
+        (
+            "from a import f\ndef g(f  # note\n      = f):\n    f(1)\n",
+            &[4],
+        ),
+        ("from a import f\ndef g(f \\\n      = f):\n    f(1)\n", &[4]),
         // A type says nothing about the value.
         ("from a import f\ndef g(f: f):\n    f(1)\n", &[]),
         ("from a import f\ndef g(*, f: f):\n    f(1)\n", &[]),
@@ -2497,6 +2509,32 @@ fn a_python_call_and_a_rule_agree_on_what_a_name_means() {
             ),
             ("import m as n\nreg(lambda: sink(n.g()))\n", &[2]),
             ("from m import *\nreg(lambda: sink(g()))\n", &[2]),
+            // The operand may not run.
+            (
+                "from m import g\ndef f(c):\n    from m import g as h\n    c or (h := k)\n    sink(h())\n",
+                &[5],
+            ),
+            (
+                "def f(c):\n    from m import g\n    1 if c else (g := k)\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f(c):\n    from m import g\n    (g := k) if c else (g := k)\n    sink(g())\n",
+                &[],
+            ),
+            // What is made from the import may still be it.
+            (
+                "def f():\n    from m import g\n    g = wrap(g)\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f(c):\n    from m import g\n    g = c or g\n    sink(g())\n",
+                &[4],
+            ),
+            (
+                "def f():\n    from m import g\n    g = k(g=1)\n    sink(g())\n",
+                &[],
+            ),
             // What an outer function imports, its inner functions see.
             (
                 "def f():\n    from m import g\n    reg(lambda: sink(g()))\n",

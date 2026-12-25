@@ -338,7 +338,7 @@ pub struct Nesting {
     /// in the code on. What this function writes to the object after that is not followed.
     pub parted: BTreeMap<SymbolId, ByteSpan>,
     /// Whether what is passed to this function is expected in its result where the body gives it
-    /// to unknown code: it is a function literal, or a Python function with `nonlocal`.
+    /// to unknown code: it is a function literal, or a Python function with `nonlocal` or `global`.
     pub returns_unfollowed: bool,
 }
 
