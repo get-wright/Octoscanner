@@ -71,7 +71,7 @@ func f() {
 		return
 	}
 	sink(user.Name) //~ report
-	sink(user.City) //~ clean, gap no-issue: one tainted value taints the whole initializer
+	sink(user.City)
 	if _, err := service.repository.Find(2); err != nil {
 		sink(err.Error()) //~ clean, gap #22
 	}

@@ -163,3 +163,102 @@ def main():
         then(make("x"), make(src()), "k", c)
         otherwise(make("x"), make(src()), "k", c)
         clean(make("x"), make(src()), "k", c)
+=== part-written-by-a-function-that-may-replace-the-whole
+class O: pass
+def load(o, v):
+    if o is None: o = v
+    else: o.data = v
+def load_first(o, v):
+    if o is not None: o.data = v
+    else: o = v
+def main():
+    o = O(); o.data = "x"; o.other = "x"
+    load(o, src())
+    sink(o.data) #~ report
+    sink(o.other)
+    q = O(); q.data = "x"
+    load_first(q, src())
+    sink(q.data) #~ report
+=== part-replaced-in-the-returned-object
+class O: pass
+def with_host(q, host):
+    q.host = host
+    return q
+def maybe_with_host(q, host, c):
+    if c: q.host = host
+    return q
+def cleaned(q):
+    q.host = "x"
+    return q
+def f(q, host):
+    r = with_host(q, host)
+    sink(r.host)
+    sink(r.port) #~ report
+def g(q, host, c):
+    r = maybe_with_host(q, host, c)
+    sink(r.host) #~ report
+def h(q):
+    r = cleaned(q)
+    sink(r.host)
+    sink(r.port) #~ report
+def make():
+    q = O(); q.host = src(); q.port = src()
+    return q
+def main():
+    f(make(), "x")
+    g(make(), "x", False)
+    h(make())
+=== many-parts-cleaned-on-one-branch
+class O: pass
+def f(p, q, c):
+    if c:
+        x = p
+        x.f0 = 1
+        x.f1 = 1
+        x.f2 = 1
+        x.f3 = 1
+        x.f4 = 1
+        x.f5 = 1
+        x.f6 = 1
+        x.f7 = 1
+        x.f8 = 1
+        x.f9 = 1
+        x.f10 = 1
+        x.f11 = 1
+        x.f12 = 1
+        x.f13 = 1
+        x.f14 = 1
+        x.f15 = 1
+        x.f16 = 1
+        x.f17 = 1
+        x.f18 = 1
+        x.f19 = 1
+        x.f20 = 1
+        x.f21 = 1
+        x.f22 = 1
+        x.f23 = 1
+        x.f24 = 1
+        x.f25 = 1
+        x.f26 = 1
+        x.f27 = 1
+        x.f28 = 1
+        x.f29 = 1
+        x.f30 = 1
+        x.f31 = 1
+        x.f32 = 1
+        x.f33 = 1
+        x.f34 = 1
+        x.f35 = 1
+        x.f36 = 1
+        x.f37 = 1
+        x.f38 = 1
+        x.f39 = 1
+    else:
+        x = q
+    x.ok = 1
+    sink(x.ok)
+    sink(x.f0) #~ report
+def main():
+    p = O(); p.f0 = src(); p.ok = src()
+    q = O(); q.f0 = src(); q.ok = src()
+    f(p, q, False)

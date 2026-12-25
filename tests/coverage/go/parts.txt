@@ -166,3 +166,59 @@ func main() {
 		clean(x, "k", k)
 	}
 }
+=== part-written-by-a-function-that-may-replace-the-whole
+package a
+type T struct { data, other string }
+func load(o *T, v *T) {
+	if o == nil { o = v } else { o.data = v.data }
+}
+func loadFirst(o *T, v *T) {
+	if o != nil { o.data = v.data } else { o = v }
+}
+func main() {
+	v := &T{data: src(), other: "x"}
+	var o, q T
+	load(&o, v)
+	sink(o.data) //~ report
+	sink(o.other)
+	loadFirst(&q, v)
+	sink(q.data) //~ report
+}
+=== part-replaced-in-the-returned-object
+package a
+type Q struct { host, port string }
+func withHost(q *Q, host string) *Q {
+	q.host = host
+	return q
+}
+func maybeWithHost(q *Q, host string, k bool) *Q {
+	if k { q.host = host }
+	return q
+}
+func cleaned(q *Q) *Q {
+	q.host = "x"
+	return q
+}
+func f(q *Q, host string) {
+	r := withHost(q, host)
+	sink(r.host)
+	sink(r.port) //~ report
+}
+func g(q *Q, host string, k bool) {
+	r := maybeWithHost(q, host, k)
+	sink(r.host) //~ report
+}
+func h(q *Q) {
+	r := cleaned(q)
+	sink(r.host)
+	sink(r.port) //~ report
+}
+func main() {
+	var q, r, s Q
+	q.host, q.port = src(), src()
+	r.host, r.port = src(), src()
+	s.host, s.port = src(), src()
+	f(&q, "x")
+	g(&r, "x", false)
+	h(&s)
+}

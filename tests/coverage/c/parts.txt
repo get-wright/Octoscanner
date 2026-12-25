@@ -116,3 +116,55 @@ int main(void) {
     clean(x, y, "k", k);
   }
 }
+=== part-written-by-a-function-that-may-replace-the-whole
+struct T { char *data; char *other; };
+void load(struct T *o, struct T *v) {
+  if (!o) o = v; else o->data = v->data;
+}
+void load_first(struct T *o, struct T *v) {
+  if (o) o->data = v->data; else o = v;
+}
+int main(void) {
+  struct T v, o, q;
+  v.data = src(); v.other = "x"; o.data = "x"; o.other = "x"; q.data = "x"; q.other = "x";
+  load(&o, &v);
+  sink(o.data); //~ report
+  sink(o.other);
+  load_first(&q, &v);
+  sink(q.data); //~ report
+}
+=== part-replaced-in-the-returned-object
+struct Q { char *host; char *port; };
+struct Q *with_host(struct Q *q, char *host) {
+  q->host = host;
+  return q;
+}
+struct Q *maybe_with_host(struct Q *q, char *host, int k) {
+  if (k) q->host = host;
+  return q;
+}
+struct Q *cleaned(struct Q *q) {
+  q->host = "x";
+  return q;
+}
+void f(struct Q *q, char *host) {
+  struct Q *r = with_host(q, host);
+  sink(r->host);
+  sink(r->port); //~ report
+}
+void g(struct Q *q, char *host, int k) {
+  struct Q *r = maybe_with_host(q, host, k);
+  sink(r->host); //~ report
+}
+void h(struct Q *q) {
+  struct Q *r = cleaned(q);
+  sink(r->host);
+  sink(r->port); //~ report
+}
+int main(void) {
+  struct Q q, r, s;
+  q.host = src(); q.port = src(); r.host = src(); r.port = src(); s.host = src(); s.port = src();
+  f(&q, "x");
+  g(&r, "x", 0);
+  h(&s);
+}

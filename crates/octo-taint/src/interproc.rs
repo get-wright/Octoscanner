@@ -59,6 +59,9 @@ type SinkKey = (FuncId, u32);
 pub struct FunctionSummary {
     /// Destination return offset -> set of parameter access paths flowing into it.
     pub param_to_return: BTreeMap<Vec<LvalOffset>, BTreeSet<AccessPath>>,
+    /// The return offsets where the result still has what the whole of it gives them. At the other
+    /// ones it was replaced, and `param_to_return` and `internal_source_to_return` say all of it.
+    pub return_keeps_whole: BTreeSet<Vec<LvalOffset>>,
     /// `(return_offsets, local_source_id)` for rule sources created inside this callable/callees.
     pub internal_source_to_return: BTreeSet<(Vec<LvalOffset>, u32)>,
     /// Parameter access path -> `(sink_func, local_sink_id)` of the internal sinks its taint
@@ -90,6 +93,9 @@ impl FunctionSummary {
             for s in srcs {
                 changed |= entry.insert(s.clone());
             }
+        }
+        for dst_off in &other.return_keeps_whole {
+            changed |= self.return_keeps_whole.insert(dst_off.clone());
         }
         for item in &other.internal_source_to_return {
             changed |= self.internal_source_to_return.insert(item.clone());
@@ -374,20 +380,22 @@ impl SymTaintSet {
         for (origin, trace) in other.origins.iter() {
             let norm_origin = match origin {
                 SymOrigin::Param { param, .. } if self.is_param_widened(*param) => {
-                    SymOrigin::Param {
+                    Cow::Owned(SymOrigin::Param {
                         param: *param,
                         offsets: vec![any_depth()],
-                    }
+                    })
                 }
-                _ => origin.clone(),
+                _ => Cow::Borrowed(origin),
             };
-            match self.origins.get(&norm_origin) {
+            match self.origins.get(&*norm_origin) {
                 None => {
-                    changed |= Change::taint_if(self.insert_uncovered(norm_origin, trace));
+                    changed |=
+                        Change::taint_if(self.insert_uncovered(norm_origin.into_owned(), trace));
                 }
                 Some(existing) => {
                     if trace.is_better_than(existing) {
-                        Arc::make_mut(&mut self.origins).insert(norm_origin, trace.clone());
+                        Arc::make_mut(&mut self.origins)
+                            .insert(norm_origin.into_owned(), trace.clone());
                         changed |= Change::Trace;
                     }
                 }
@@ -397,10 +405,11 @@ impl SymTaintSet {
         changed
     }
 
-    /// Whether `origin` is in the part at `step` of a value with this taint because the whole of
-    /// the value has it, with the same trace, and not because it was stored there.
-    fn gives(&self, step: &LvalOffset, origin: &SymOrigin, trace: &Trace) -> bool {
-        let becomes_origin = |whole: &SymOrigin| match (whole, origin) {
+    /// This taint of the part at `step` without what the `whole` value gives it anyway, if it has
+    /// all of that. Otherwise the part was replaced, which only a field can be: results and
+    /// elements are kept beside what the whole gives.
+    fn beyond(&self, whole: &Self, step: &LvalOffset) -> Option<Self> {
+        let becomes = |of_whole: &SymOrigin, origin: &SymOrigin| match (of_whole, origin) {
             (
                 SymOrigin::Param { param, offsets },
                 SymOrigin::Param {
@@ -408,28 +417,21 @@ impl SymTaintSet {
                     offsets: longer,
                 },
             ) => param == of && is_step_further(offsets, step, longer),
-            _ => whole == origin,
+            _ => of_whole == origin,
         };
-        let mut known = self.origins.iter();
-        known.any(|(whole, known)| known == trace && becomes_origin(whole))
-    }
-
-    /// This taint of the part at `step` without what the `whole` value gives it anyway.
-    fn beyond(mut self, whole: &Self, step: &LvalOffset) -> Self {
-        let is_given = |(origin, trace): (&SymOrigin, &Trace)| whole.gives(step, origin, trace);
-        if self.origins.iter().any(is_given) {
-            Arc::make_mut(&mut self.origins).retain(|origin, trace| !is_given((origin, trace)));
+        let is_field = matches!(step, LvalOffset::Field(name) if !is_result(name));
+        let mut rest = self.clone();
+        for (of_whole, trace) in whole.origins.iter() {
+            let mut origins = self.origins.iter();
+            match origins.find(|(origin, _)| becomes(of_whole, origin)) {
+                Some((origin, own_trace)) if own_trace == trace => {
+                    Arc::make_mut(&mut rest.origins).remove(origin);
+                }
+                None if is_field => return None,
+                _ => {}
+            }
         }
-        self
-    }
-
-    fn with_step(
-        &self,
-        step: &TaintTraceStep,
-        max_hops: usize,
-        trace_truncated: &mut bool,
-    ) -> Self {
-        self.with_steps(std::slice::from_ref(step), max_hops, trace_truncated)
+        Some(rest)
     }
 
     fn with_steps(
@@ -457,10 +459,6 @@ impl SymTaintSet {
     /// A new repeating path replaces the paths it describes.
     fn insert_uncovered(&mut self, origin: SymOrigin, trace: &Trace) -> bool {
         if let SymOrigin::Param { param, offsets } = &origin {
-            let same_param = |o: &SymOrigin| match o {
-                SymOrigin::Param { param: p, offsets } if p == param => Some(offsets.clone()),
-                _ => None,
-            };
             let covered = self.origins.keys().any(|o| {
                 matches!(o, SymOrigin::Param { param: p, offsets: general }
                     if p == param && has_repeat(general) && covers(general, offsets))
@@ -470,7 +468,8 @@ impl SymTaintSet {
             }
             if has_repeat(offsets) {
                 Arc::make_mut(&mut self.origins).retain(|o, _| {
-                    same_param(o).is_none_or(|specific| !covers(offsets, &specific))
+                    !matches!(o, SymOrigin::Param { param: p, offsets: specific }
+                        if p == param && covers(offsets, specific))
                 });
             }
         }
@@ -518,9 +517,9 @@ impl SymTaintSet {
 
     /// Extends every symbolic `Param` origin by reading field/index offset `off`. A path past
     /// `max_depth` that takes a step again is folded into a repeating one.
-    fn project_offset(
+    fn project_path(
         &self,
-        off: &LvalOffset,
+        path: &[LvalOffset],
         max_depth: usize,
         depth_exceeded: &mut bool,
     ) -> Self {
@@ -533,15 +532,19 @@ impl SymTaintSet {
                         vec![any_depth()]
                     } else {
                         let mut next = offsets.clone();
-                        push_step(&mut next, off);
-                        if next.len() <= max_depth || is_any_depth(off) {
-                            next
-                        } else if let Some(folded) = fold_repeats(&next) {
-                            folded
-                        } else {
-                            *depth_exceeded = true;
-                            offsets.clone()
+                        for step in path {
+                            let known = next.len();
+                            push_step(&mut next, step);
+                            if next.len() > max_depth && !is_any_depth(step) {
+                                if let Some(folded) = fold_repeats(&next) {
+                                    next = folded;
+                                } else {
+                                    *depth_exceeded = true;
+                                    next.truncate(known);
+                                }
+                            }
                         }
+                        next
                     };
                     SymOrigin::Param {
                         param: *param,
@@ -579,9 +582,12 @@ enum SymShape {
     Bot,
     Obj {
         own: SymTaintSet,
-        /// The fields that were written. A cleaned one is empty; any other has what the whole has.
+        /// The fields that are known apart from the whole. A cleaned one is empty. A field that is
+        /// not here has what the whole gives it.
         fields: FxHashMap<String, SymShape>,
         dynamic_index: Option<Box<SymShape>>,
+        /// Whether taint of its own was written here, and not only taken over from the whole.
+        written: bool,
         /// Monotonic collapse flag: once node budget is exceeded, all nested field writes/joins
         /// flatten into `own` so recursive self-referential structures (`self.x = [self]`) converge.
         collapsed: bool,
@@ -601,6 +607,7 @@ impl SymShape {
                 own: set,
                 fields: FxHashMap::default(),
                 dynamic_index: None,
+                written: false,
                 collapsed: false,
             }
         }
@@ -614,20 +621,30 @@ impl SymShape {
                 own: set,
                 fields: FxHashMap::default(),
                 dynamic_index: None,
+                written: true,
                 collapsed: true,
             }
         }
     }
 
+    fn mark_written(&mut self, is_written: bool) {
+        if let Self::Obj { written, .. } = self {
+            *written |= is_written;
+        }
+    }
+
+    /// The nodes that taint was written to. The others come from the names in the code alone.
     fn node_count(&self) -> usize {
         match self {
             Self::Bot => 0,
             Self::Obj {
                 fields,
                 dynamic_index,
+                written,
                 ..
             } => {
-                1 + fields.values().map(Self::node_count).sum::<usize>()
+                usize::from(*written)
+                    + fields.values().map(Self::node_count).sum::<usize>()
                     + dynamic_index.as_deref().map_or(0, Self::node_count)
             }
         }
@@ -674,16 +691,25 @@ impl SymShape {
         out
     }
 
-    fn collect(&self, out: &mut SymTaintSet, with_results: bool, depth_exceeded: &mut bool) {
-        out.union_from(&self.own(), depth_exceeded);
-        self.collect_parts(out, with_results, depth_exceeded);
+    fn collect(&self, out: &mut SymTaintSet, results: bool, depth_exceeded: &mut bool) {
+        if let Self::Obj { own, .. } = self {
+            out.union_from(own, depth_exceeded);
+            self.collect_parts(out, results, depth_exceeded);
+        }
     }
 
-    /// Adds what the parts have beyond what the whole gives them.
+    /// Adds what was written to the parts. What they took over from the whole, the whole has.
     fn collect_parts(&self, out: &mut SymTaintSet, results: bool, depth_exceeded: &mut bool) {
-        for (step, own, part) in self.parts() {
+        let whole = self.own();
+        for (step, part) in self.parts() {
+            let Self::Obj { own, written, .. } = part else {
+                continue;
+            };
             if results || !matches!(&step, LvalOffset::Field(name) if is_result(name)) {
-                out.union_from(&own, depth_exceeded);
+                if *written {
+                    let beyond = own.beyond(&whole, &step);
+                    out.union_from(beyond.as_ref().unwrap_or(own), depth_exceeded);
+                }
                 part.collect_parts(out, results, depth_exceeded);
             }
         }
@@ -697,29 +723,24 @@ impl SymShape {
         }
     }
 
-    /// The stored parts, each with its own taint beyond what the whole gives it.
-    fn parts(&self) -> Vec<(LvalOffset, SymTaintSet, &Self)> {
-        let Self::Obj {
-            own,
-            fields,
-            dynamic_index,
-            ..
-        } = self
-        else {
-            return Vec::new();
+    fn parts(&self) -> impl Iterator<Item = (LvalOffset, &Self)> {
+        let (fields, elements) = match self {
+            Self::Bot => (None, None),
+            Self::Obj {
+                fields,
+                dynamic_index,
+                ..
+            } => (Some(fields), dynamic_index.as_deref()),
         };
-        let fields = fields.iter().filter(|(_, part)| !matches!(part, Self::Bot));
-        let fields = fields.map(|(name, part)| (LvalOffset::Field(name.clone()), part));
-        let elements = dynamic_index.as_deref();
-        let elements = elements.map(|part| (LvalOffset::DynamicIndex, part));
-        let parts = fields.chain(elements);
-        parts
-            .map(|(step, part)| (step.clone(), part.own().beyond(own, &step), part))
-            .collect()
+        let fields = fields.into_iter().flatten();
+        fields
+            .map(|(name, part)| (LvalOffset::Field(name.clone()), part))
+            .chain(elements.map(|part| (LvalOffset::DynamicIndex, part)))
     }
 
     /// The function that returns `value`.
-    fn function(value: Self) -> Self {
+    fn function(mut value: Self) -> Self {
+        value.mark_written(true);
         Self::with_field(RESULT_FIELD, value)
     }
 
@@ -770,10 +791,27 @@ impl SymShape {
         match (self, offsets.split_first()) {
             (Self::Bot, _) => Self::Bot,
             (_, None) => self.clone(),
+            // Without parts, every step gives what the whole gives.
+            (
+                Self::Obj {
+                    own,
+                    fields,
+                    dynamic_index: None,
+                    collapsed: false,
+                    ..
+                },
+                _,
+            ) if fields.is_empty() => {
+                Self::from_set(own.project_path(offsets, max_depth, depth_exceeded))
+            }
             // Any depth below this value: all of its taint, and any path of a parameter in it.
             (_, Some((head, _))) if is_any_depth(head) => {
                 let all = self.flatten_with_results(depth_exceeded);
-                Self::from_set(all.project_offset(head, max_depth, depth_exceeded))
+                Self::from_set(all.project_path(
+                    std::slice::from_ref(head),
+                    max_depth,
+                    depth_exceeded,
+                ))
             }
             (
                 Self::Obj {
@@ -818,15 +856,13 @@ impl SymShape {
     /// What the value has in the field `name`: what was written there, or else what the whole gives
     /// it. Reading, writing and joining all ask here.
     fn part(&self, name: &str, max_path: usize, depth_exceeded: &mut bool) -> Cow<'_, Self> {
-        match self {
-            Self::Obj { fields, .. } if !is_result(name) && fields.contains_key(name) => {
-                Cow::Borrowed(&fields[name])
-            }
-            _ => {
-                let step = LvalOffset::Field(name.to_string());
-                Cow::Owned(self.element(&step, max_path, depth_exceeded))
-            }
+        if let Self::Obj { fields, .. } = self
+            && let Some(known) = fields.get(name).filter(|_| !is_result(name))
+        {
+            return Cow::Borrowed(known);
         }
+        let step = LvalOffset::Field(name.to_string());
+        Cow::Owned(self.element(&step, max_path, depth_exceeded))
     }
 
     /// Whether the whole of `self` gives a field all that the whole of `other` gives it.
@@ -849,7 +885,7 @@ impl SymShape {
         };
         let is_param = |origin: &SymOrigin| matches!(origin, SymOrigin::Param { .. });
         let mut element = Self::from_set(if own.origins.keys().any(is_param) {
-            own.project_offset(step, max_depth, depth_exceeded)
+            own.project_path(std::slice::from_ref(step), max_depth, depth_exceeded)
         } else {
             own.clone()
         });
@@ -911,7 +947,8 @@ impl SymShape {
             }
         }
         if inherits && !own.is_empty() {
-            let projected = own.project_offset(repeat, max_depth, depth_exceeded);
+            let projected =
+                own.project_path(std::slice::from_ref(repeat), max_depth, depth_exceeded);
             let rest = Self::from_set(projected).read_shape(tail, max_depth, depth_exceeded);
             out.join(&rest, max_depth, depth_exceeded);
         }
@@ -970,6 +1007,7 @@ impl SymShape {
             own,
             fields,
             dynamic_index,
+            written,
             collapsed: false,
         } = self
         else {
@@ -978,9 +1016,12 @@ impl SymShape {
         if max_depth == 0 {
             let mut folded = SymTaintSet::empty();
             self.collect_parts(&mut folded, true, depth_exceeded);
-            *depth_exceeded |= !folded.is_empty();
+            let is_cut = !folded.is_empty();
+            *depth_exceeded |= is_cut;
             folded.union_from(own, depth_exceeded);
-            return Self::from_set(folded);
+            let mut folded = Self::from_set(folded);
+            folded.mark_written(*written || is_cut);
+            return folded;
         }
         let mut fold = |part: &Self| part.fold_to_depth(max_depth - 1, depth_exceeded);
         let fields = fields.iter().map(|(name, part)| (name.clone(), fold(part)));
@@ -988,6 +1029,7 @@ impl SymShape {
             own: own.clone(),
             fields: fields.collect(),
             dynamic_index: dynamic_index.as_deref().map(|part| Box::new(fold(part))),
+            written: *written,
             collapsed: false,
         };
         folded.prune_empty();
@@ -1001,20 +1043,37 @@ impl SymShape {
         max_depth: usize,
         depth_exceeded: &mut bool,
     ) {
-        self.write_at(offsets, val, max_depth, max_depth, depth_exceeded);
+        self.write_at(offsets, val, false, max_depth, max_depth, depth_exceeded);
     }
 
-    /// [`Self::write`] in a value that may have `max_depth` levels, with paths up to `max_path`.
+    /// As [`Self::write`], but what is there stays too.
+    fn add(
+        &mut self,
+        offsets: &[LvalOffset],
+        val: Self,
+        max_depth: usize,
+        depth_exceeded: &mut bool,
+    ) {
+        self.write_at(offsets, val, true, max_depth, max_depth, depth_exceeded);
+    }
+
+    /// Writes in a value that may have `max_depth` levels, with paths up to `max_path`.
     fn write_at(
         &mut self,
         offsets: &[LvalOffset],
         val: Self,
+        keep: bool,
         max_depth: usize,
         max_path: usize,
         depth_exceeded: &mut bool,
     ) {
         let Some((head, tail)) = offsets.split_first() else {
-            *self = val.fold_to_depth(max_depth, depth_exceeded);
+            if keep {
+                self.join_at(&val, max_depth, max_path, depth_exceeded);
+            } else {
+                *self = val.fold_to_depth(max_depth, depth_exceeded);
+            }
+            self.mark_written(true);
             self.collapse_if_oversized(depth_exceeded);
             return;
         };
@@ -1040,6 +1099,7 @@ impl SymShape {
                 && let Self::Obj { own, .. } = self.ensure_obj()
             {
                 own.union_from(&flat, depth_exceeded);
+                self.mark_written(true);
             }
             return;
         }
@@ -1054,23 +1114,27 @@ impl SymShape {
                 let mut part = match known {
                     Some(known) => known,
                     // What a function returns is kept beside what the whole gives.
-                    None if tail.is_empty() || is_result(name) => Self::Bot,
+                    None if tail.is_empty() && !keep || is_result(name) => Self::Bot,
                     None => self.part(name, max_path, depth_exceeded).into_owned(),
                 };
-                part.write_at(tail, val, max_depth - 1, max_path, depth_exceeded);
+                part.write_at(tail, val, keep, max_depth - 1, max_path, depth_exceeded);
                 part.prune_empty();
                 if let Self::Obj { fields, .. } = self {
                     fields.insert(name.clone(), part);
                 }
             }
             LvalOffset::DynamicIndex => {
-                let mut nested = Self::Bot;
-                nested.write_at(tail, val, max_depth - 1, max_path, depth_exceeded);
                 let Self::Obj { dynamic_index, .. } = self.ensure_obj() else {
                     unreachable!()
                 };
                 let slot = dynamic_index.get_or_insert_default();
-                slot.join_at(&nested, max_depth - 1, max_path, depth_exceeded);
+                if keep {
+                    slot.write_at(tail, val, true, max_depth - 1, max_path, depth_exceeded);
+                } else {
+                    let mut nested = Self::Bot;
+                    nested.write_at(tail, val, false, max_depth - 1, max_path, depth_exceeded);
+                    slot.join_at(&nested, max_depth - 1, max_path, depth_exceeded);
+                }
             }
         }
         self.collapse_if_oversized(depth_exceeded);
@@ -1079,6 +1143,7 @@ impl SymShape {
     /// Adds what is in `val` to the elements.
     fn taint_container(&mut self, val: &Self, max_depth: usize, depth_exceeded: &mut bool) {
         let mut element = Self::from_set(val.flatten_all(depth_exceeded));
+        element.mark_written(true);
         let results = val.results(depth_exceeded);
         element.join(&Self::function(results), max_depth, depth_exceeded);
         if element.is_empty() {
@@ -1115,25 +1180,7 @@ impl SymShape {
         max_hops: usize,
         trace_truncated: &mut bool,
     ) -> Self {
-        match self {
-            Self::Bot => Self::Bot,
-            Self::Obj {
-                own,
-                fields,
-                dynamic_index,
-                collapsed,
-            } => Self::Obj {
-                own: own.with_step(step, max_hops, trace_truncated),
-                fields: fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.with_step(step, max_hops, trace_truncated)))
-                    .collect(),
-                dynamic_index: dynamic_index
-                    .as_deref()
-                    .map(|d| Box::new(d.with_step(step, max_hops, trace_truncated))),
-                collapsed: *collapsed,
-            },
-        }
+        self.with_steps(std::slice::from_ref(step), max_hops, trace_truncated)
     }
 
     /// Appends multiple trace steps recursively without flattening `fields`.
@@ -1149,6 +1196,7 @@ impl SymShape {
                 own,
                 fields,
                 dynamic_index,
+                written,
                 collapsed,
             } => Self::Obj {
                 own: own.with_steps(extra, max_hops, trace_truncated),
@@ -1159,6 +1207,7 @@ impl SymShape {
                 dynamic_index: dynamic_index
                     .as_deref()
                     .map(|d| Box::new(d.with_steps(extra, max_hops, trace_truncated))),
+                written: *written,
                 collapsed: *collapsed,
             },
         }
@@ -1182,9 +1231,14 @@ impl SymShape {
             return Change::None;
         }
         if max_depth == 0 {
-            let Self::Obj { own: flat, .. } = other.fold_to_depth(0, depth_exceeded) else {
+            let folded = other.fold_to_depth(0, depth_exceeded);
+            let Self::Obj {
+                own: flat, written, ..
+            } = folded
+            else {
                 return Change::None;
             };
+            self.ensure_obj().mark_written(written);
             let Self::Obj { own, .. } = self.ensure_obj() else {
                 unreachable!()
             };
@@ -1194,6 +1248,7 @@ impl SymShape {
             own: o_own,
             fields: o_fields,
             dynamic_index: o_dyn,
+            written: o_written,
             collapsed: o_collapsed,
         } = other
         else {
@@ -1228,8 +1283,8 @@ impl SymShape {
         let mut changed = Change::None;
         // A field cleaned on one side only needs no entry if the whole of the other side has all
         // that the two have: then the field has what the whole has.
-        let covers_other = self.whole_covers(other);
-        let is_covered = other.whole_covers(self);
+        let is_covered = matches!(self, Self::Obj { fields, .. } if fields.values().any(Self::is_empty))
+            && other.whole_covers(self);
         if let Self::Obj { fields, .. } = self {
             fields.retain(|name, part| {
                 if is_covered && part.is_empty() && !o_fields.contains_key(name) {
@@ -1245,7 +1300,7 @@ impl SymShape {
         }
         for (name, added) in o_fields.iter().filter(|(name, _)| !is_result(name)) {
             if matches!(self, Self::Obj { fields, .. } if fields.contains_key(name))
-                || covers_other && added.is_empty()
+                || added.is_empty() && self.whole_covers(other)
             {
                 continue;
             }
@@ -1260,12 +1315,14 @@ impl SymShape {
             own,
             fields,
             dynamic_index,
+            written,
             ..
         } = self
         else {
             unreachable!()
         };
         changed |= own.union_from(o_own, depth_exceeded);
+        *written |= o_written;
         for (name, result) in o_fields.iter().filter(|(name, _)| is_result(name)) {
             let known = fields.entry(name.clone()).or_default();
             changed |= known.join_at(result, max_depth - 1, max_path, depth_exceeded);
@@ -1286,6 +1343,7 @@ impl SymShape {
                 own: SymTaintSet::empty(),
                 fields: FxHashMap::default(),
                 dynamic_index: None,
+                written: false,
                 collapsed: false,
             };
         }
@@ -1298,37 +1356,41 @@ impl SymShape {
         }
     }
 
-    /// Collects all `(offset_path, SymTaintSet)` entries up to `max_depth`, folding deeper paths.
-    /// A part is listed only for what the whole does not give it: listing the rest too would name
-    /// it as written although nothing was, and multiply it in every round of a recursion.
+    /// Lists this value and its parts up to `max_depth`, folding deeper ones.
     fn collect_paths(
         &self,
-        own: SymTaintSet,
+        whole: &SymTaintSet,
         prefix: &mut Vec<LvalOffset>,
         max_depth: usize,
         depth_exceeded: &mut bool,
-        out: &mut Vec<(Vec<LvalOffset>, SymTaintSet)>,
+        out: &mut Vec<PartTaint>,
     ) {
-        if !own.is_empty() {
-            out.push((prefix.clone(), own));
-        }
-        if max_depth == 0 {
-            let mut folded = SymTaintSet::empty();
-            self.collect_parts(&mut folded, true, depth_exceeded);
-            if !folded.is_empty() {
-                *depth_exceeded = true;
-                out.push((prefix.clone(), folded));
-            }
-            return;
-        }
-        let mut parts = self.parts();
+        let folded = (max_depth == 0).then(|| self.fold_to_depth(0, depth_exceeded));
+        let shape = folded.as_ref().unwrap_or(self);
+        let own = shape.own();
+        let mut parts: Vec<_> = shape.parts().collect();
         parts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (step, own, part) in parts {
+        out.push(PartTaint {
+            path: prefix.clone(),
+            whole: whole.clone(),
+            own: own.clone(),
+            is_written: matches!(shape, Self::Obj { written: true, .. }),
+        });
+        for (step, part) in parts {
             prefix.push(step);
-            part.collect_paths(own, prefix, max_depth - 1, depth_exceeded, out);
+            part.collect_paths(&own, prefix, max_depth - 1, depth_exceeded, out);
             prefix.pop();
         }
     }
+}
+
+/// The taint of one part of a value.
+struct PartTaint {
+    path: Vec<LvalOffset>,
+    own: SymTaintSet,
+    is_written: bool,
+    /// The taint of the value that this is a part of.
+    whole: SymTaintSet,
 }
 
 type SymEnv = FxHashMap<VarBase, SymShape>;
@@ -1641,8 +1703,8 @@ pub(crate) fn is_cyclic(model: &ProgramModel, scc: &[FuncId]) -> bool {
             .is_some_and(|&fid| model.call_graph.callees_of(fid).contains(&fid))
 }
 
-/// The functions of `scc` so that a fact gets as far up the calls in one round as it can. The order
-/// depends on nothing outside the component, or a watch could see another one than a scan.
+/// The functions of `scc` so that a fact gets as far up the calls in one round as it can. Code
+/// outside the component has no say in the order, or a watch could see another one than a scan.
 fn callees_first(model: &ProgramModel, scc: &[FuncId]) -> Vec<FuncId> {
     fn visit(model: &ProgramModel, fid: FuncId, left: &mut BTreeSet<FuncId>, to: &mut Vec<FuncId>) {
         if left.remove(&fid) {
@@ -2375,6 +2437,7 @@ fn remap_summary_fids(
     }
     Some(FunctionSummary {
         param_to_return: summary.param_to_return.clone(),
+        return_keeps_whole: summary.return_keeps_whole.clone(),
         internal_source_to_return: summary.internal_source_to_return.clone(),
         param_to_sink,
         param_to_param_mutation: summary.param_to_param_mutation.clone(),
@@ -3563,13 +3626,30 @@ fn analyze_function_summary(
         let mut paths = Vec::new();
         let mut prefix = Vec::new();
         ret_shape.collect_paths(
-            ret_shape.own(),
+            &SymTaintSet::empty(),
             &mut prefix,
             max_shape_depth,
             &mut depth_exceeded,
             &mut paths,
         );
-        for (dst_off, taint_set) in paths {
+        for part in paths {
+            let dst_off = part.path;
+            let kept = dst_off
+                .last()
+                .filter(|_| !part.whole.is_empty())
+                .map(|step| part.own.beyond(&part.whole, step));
+            let taint_set = match kept {
+                Some(Some(beyond)) => {
+                    summary.return_keeps_whole.insert(dst_off.clone());
+                    beyond
+                }
+                Some(None) => {
+                    // Without any taint, this says that the part was cleaned.
+                    summary.param_to_return.entry(dst_off.clone()).or_default();
+                    part.own
+                }
+                None => part.own,
+            };
             // Sort FxHashMap origins deterministically before interning canonical source IDs
             // so Early Cutoff #2 and FunctionSummary equality remain order-independent (ADR 0005).
             for (origin, trace) in taint_set.into_ordered() {
@@ -3852,7 +3932,7 @@ impl<'a> InterprocTransferCtx<'a> {
     }
 
     /// Writes `val` to `buffer`, which keeps the taint it has unless the write replaces it.
-    fn fill_buffer(&mut self, buffer: &WrittenBuffer, mut val: SymShape, env: &mut SymEnv) {
+    fn fill_buffer(&mut self, buffer: &WrittenBuffer, val: SymShape, env: &mut SymEnv) {
         let Lval { base, offsets, .. } = &buffer.lval;
         if !val.is_empty() {
             self.note_write_through(*base, offsets);
@@ -3860,26 +3940,17 @@ impl<'a> InterprocTransferCtx<'a> {
             return;
         }
         let entry = env.entry(*base).or_insert_with(SymShape::bot);
-        if !buffer.replaced {
-            let mut kept = entry.read_shape(offsets, self.max_shape_depth, self.depth_exceeded);
-            kept.join(&val, self.max_shape_depth, self.depth_exceeded);
-            val = kept;
+        if buffer.replaced {
+            entry.write(offsets, val, self.max_shape_depth, self.depth_exceeded);
+        } else {
+            entry.add(offsets, val, self.max_shape_depth, self.depth_exceeded);
         }
-        entry.write(offsets, val, self.max_shape_depth, self.depth_exceeded);
     }
 
     /// Adds `added` to what `base` holds at `offsets`.
-    fn add_to(
-        &mut self,
-        base: VarBase,
-        offsets: &[LvalOffset],
-        added: &SymShape,
-        env: &mut SymEnv,
-    ) {
+    fn add_to(&mut self, base: VarBase, offsets: &[LvalOffset], added: SymShape, env: &mut SymEnv) {
         let entry = env.entry(base).or_insert_with(SymShape::bot);
-        let mut value = entry.read_shape(offsets, self.max_shape_depth, self.depth_exceeded);
-        value.join(added, self.max_shape_depth, self.depth_exceeded);
-        entry.write(offsets, value, self.max_shape_depth, self.depth_exceeded);
+        entry.add(offsets, added, self.max_shape_depth, self.depth_exceeded);
     }
 
     /// Notes a write to the value behind `base`, such as a callee filling a buffer the caller
@@ -3907,13 +3978,18 @@ impl<'a> InterprocTransferCtx<'a> {
             let mut paths = Vec::new();
             let mut prefix = Vec::new();
             shape.collect_paths(
-                shape.own(),
+                &SymTaintSet::empty(),
                 &mut prefix,
                 self.max_shape_depth,
                 self.depth_exceeded,
                 &mut paths,
             );
-            for (dst_off, taint_set) in paths {
+            let mut listed = BTreeSet::new();
+            for part in paths {
+                let dst_off = part.path;
+                if part.own.is_empty() || !part.is_written && !dst_off.is_empty() {
+                    continue;
+                }
                 if dst_off.is_empty() {
                     let is_written_through = self.written_through.contains(&VarBase::Local(sym));
                     match param {
@@ -3926,8 +4002,14 @@ impl<'a> InterprocTransferCtx<'a> {
                         _ => {}
                     }
                 }
+                listed.insert(dst_off.clone());
+                // The caller adds a part to what it has, so what a listed whole gives is known.
+                let beyond = dst_off.split_last().and_then(|(step, whole)| {
+                    let is_known = listed.contains(whole);
+                    is_known.then(|| part.own.beyond(&part.whole, step))?
+                });
                 let mut_path = AccessPath::new(param, dst_off);
-                for (origin, trace) in taint_set.into_ordered() {
+                for (origin, trace) in beyond.unwrap_or(part.own).into_ordered() {
                     match origin {
                         SymOrigin::Param { param, offsets } => {
                             // Ignore self-referential inherited field reads like `param0.f` -> `param0.f`.
@@ -4544,7 +4626,9 @@ impl<'a> InterprocTransferCtx<'a> {
 
                             // 1. param -> return (skipped for FireAndForget calls such as `go f(x)`)
                             if binding.returns {
+                                let mut parts: BTreeMap<_, SymShape> = BTreeMap::new();
                                 for (dst_off, src_paths) in &tsum.param_to_return {
+                                    let returned = parts.entry(dst_off).or_default();
                                     for ap in src_paths {
                                         let Some(ash) = actuals.get(ap.param) else {
                                             continue;
@@ -4573,26 +4657,11 @@ impl<'a> InterprocTransferCtx<'a> {
                                                 self.trace_truncated,
                                             );
                                         }
-                                        if dst_off.is_empty() {
-                                            target_ret.join(
-                                                &stepped,
-                                                self.max_shape_depth,
-                                                self.depth_exceeded,
-                                            );
-                                        } else {
-                                            let mut nested = SymShape::bot();
-                                            nested.write(
-                                                dst_off,
-                                                stepped,
-                                                self.max_shape_depth,
-                                                self.depth_exceeded,
-                                            );
-                                            target_ret.join(
-                                                &nested,
-                                                self.max_shape_depth,
-                                                self.depth_exceeded,
-                                            );
-                                        }
+                                        returned.join(
+                                            &stepped,
+                                            self.max_shape_depth,
+                                            self.depth_exceeded,
+                                        );
                                     }
                                 }
 
@@ -4628,27 +4697,28 @@ impl<'a> InterprocTransferCtx<'a> {
                                             origin,
                                             Trace::from_steps(steps),
                                         ));
-                                        if dst_off.is_empty() {
-                                            target_ret.join(
-                                                &sshape,
-                                                self.max_shape_depth,
-                                                self.depth_exceeded,
-                                            );
-                                        } else {
-                                            let mut nested = SymShape::bot();
-                                            nested.write(
-                                                dst_off,
-                                                sshape,
-                                                self.max_shape_depth,
-                                                self.depth_exceeded,
-                                            );
-                                            target_ret.join(
-                                                &nested,
-                                                self.max_shape_depth,
-                                                self.depth_exceeded,
-                                            );
-                                        }
+                                        let returned = parts.entry(dst_off).or_default();
+                                        returned.join(
+                                            &sshape,
+                                            self.max_shape_depth,
+                                            self.depth_exceeded,
+                                        );
                                     }
+                                }
+                                // The whole comes first, then what differs in its parts.
+                                for (dst_off, part) in parts {
+                                    let store = if tsum.return_keeps_whole.contains(dst_off) {
+                                        SymShape::add
+                                    } else {
+                                        SymShape::write
+                                    };
+                                    store(
+                                        &mut target_ret,
+                                        dst_off,
+                                        part,
+                                        self.max_shape_depth,
+                                        self.depth_exceeded,
+                                    );
                                 }
                             }
 
@@ -4704,19 +4774,9 @@ impl<'a> InterprocTransferCtx<'a> {
                                             self.max_trace_hops,
                                             self.trace_truncated,
                                         );
-                                        let mut cur = target_ret.read_shape(
+                                        target_ret.add(
                                             &mut_ap.offsets,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
-                                        cur.join(
-                                            &stepped,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
-                                        target_ret.write(
-                                            &mut_ap.offsets,
-                                            cur,
+                                            stepped,
                                             self.max_shape_depth,
                                             self.depth_exceeded,
                                         );
@@ -4746,7 +4806,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                         if writes_through(mut_ap.param) {
                                             self.note_write_through(dst_lv.base, &full_off);
                                         }
-                                        self.add_to(dst_lv.base, &full_off, &stepped, env);
+                                        self.add_to(dst_lv.base, &full_off, stepped, env);
                                     }
                                 }
                             }
@@ -4783,19 +4843,9 @@ impl<'a> InterprocTransferCtx<'a> {
                                         Trace::from_steps(steps),
                                     ));
                                     if is_ctor_self {
-                                        let mut cur = target_ret.read_shape(
+                                        target_ret.add(
                                             &mut_ap.offsets,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
-                                        cur.join(
-                                            &sshape,
-                                            self.max_shape_depth,
-                                            self.depth_exceeded,
-                                        );
-                                        target_ret.write(
-                                            &mut_ap.offsets,
-                                            cur,
+                                            sshape,
                                             self.max_shape_depth,
                                             self.depth_exceeded,
                                         );
@@ -4809,7 +4859,7 @@ impl<'a> InterprocTransferCtx<'a> {
                                         if writes_through(mut_ap.param) {
                                             self.note_write_through(dst_lv.base, &full_off);
                                         }
-                                        self.add_to(dst_lv.base, &full_off, &sshape, env);
+                                        self.add_to(dst_lv.base, &full_off, sshape.clone(), env);
                                     }
                                 }
                             }
