@@ -47,12 +47,24 @@ impl TextRegex {
     }
 
     pub(crate) fn matches(&self, text: &str) -> bool {
-        // In PCRE2, `$` also matches before a line break that ends the text.
-        let shorter = text.strip_suffix('\n');
-        let found = |regex: &Regex| {
-            regex.is_match(text) || shorter.is_some_and(|shorter| regex.is_match(shorter))
-        };
-        found(&self.wanted) && !self.unwanted.as_ref().is_some_and(found)
+        self.wanted.is_match(text) && !self.unwanted.as_ref().is_some_and(|r| r.is_match(text))
+    }
+}
+
+/// A part of an expression that is refused.
+struct Refused<'a> {
+    /// The byte at which it starts.
+    at: usize,
+    part: &'a str,
+    /// Where it is not supported, for a part that is accepted elsewhere.
+    place: &'static str,
+}
+
+impl Refused<'_> {
+    fn message(&self, source: &str) -> String {
+        let Self { at, part, place } = self;
+        let character = source[..*at].chars().count() + 1;
+        format!("`{part}` at character {character} is not supported{place}")
     }
 }
 
@@ -63,20 +75,22 @@ impl TextRegex {
 /// to mean the same. What the crate refuses itself, such as an unclosed group, is left to it.
 fn translate(source: &str) -> Result<(Option<String>, String), String> {
     let parts = split(source);
-    let refused = |(at, what): Part| {
-        let place = source[..at].chars().count() + 1;
-        format!("`{what}` at character {place} is not supported")
-    };
-    let ignores_case = parts.iter().any(|(_, part)| part.starts_with("(?i"));
+    let has_flag_i = |&(_, part): &Part| part.starts_with("(?") && part.contains('i');
+    let ignores_case = parts.iter().any(has_flag_i);
     let rewrite_all = |parts: &[Part]| -> Result<String, String> {
         let rewritten = parts.iter().enumerate().map(|(i, &(at, part))| {
-            // `TextRegex::matches` would be wrong if something could match after it, as in `$\n`.
-            if part == "$" && !is_at_end(&parts[i + 1..]) {
-                return Err(refused((at, part)));
+            if part != "$" {
+                return rewrite((at, part), ignores_case);
             }
-            rewrite(part, ignores_case).map_err(|(within, what)| refused((at + within, what)))
+            // It also matches before a line break that ends the text. As nothing follows, it makes
+            // no difference that this takes the line break.
+            let place = " before anything else";
+            let is_last = is_at_end(&parts[i + 1..]);
+            let rewritten = is_last.then(|| r"(?:\n?$)".to_string());
+            rewritten.ok_or(Refused { at, part, place })
         });
-        rewritten.collect()
+        let rewritten: Result<String, Refused> = rewritten.collect();
+        rewritten.map_err(|refused| refused.message(source))
     };
 
     let from = usize::from(source.starts_with('^'));
@@ -88,12 +102,21 @@ fn translate(source: &str) -> Result<(Option<String>, String), String> {
         }
         _ => (None, parts.as_slice()),
     };
-    // In `(?!a)b|c` the look-ahead only belongs to `b`.
-    let weaker = unwanted.and_then(|_| outside_groups(wanted, "|"));
-    // An unopened `)` would close the group that the expression is put into.
-    if let Some(at) = weaker.or_else(|| outside_groups(wanted, ")")) {
-        return Err(refused(wanted[at]));
+    let refuse = |part, place| match outside_groups(wanted, part) {
+        Some(i) => Err(Refused {
+            at: wanted[i].0,
+            part,
+            place,
+        }
+        .message(source)),
+        None => Ok(()),
+    };
+    if unwanted.is_some() {
+        // In `(?!a)b|c` the look-ahead only belongs to `b`.
+        refuse("|", " after `(?!...)`, except in a group")?;
     }
+    // It would close the group that the expression is put into.
+    refuse(")", " without a `(`")?;
     Ok((unwanted.map(rewrite_all).transpose()?, rewrite_all(wanted)?))
 }
 
@@ -108,8 +131,8 @@ fn split(source: &str) -> Vec<Part<'_>> {
     while let Some(first) = rest.chars().next() {
         let after = match first {
             '[' => {
-                // A `]` at the start is a character of the class.
-                let inner = rest[1..].trim_start_matches('^');
+                // After the `[` or `[^`, a `]` is a character of the class.
+                let inner = rest[1..].strip_prefix('^').unwrap_or(&rest[1..]);
                 let mut inner = inner.strip_prefix(']').unwrap_or(inner);
                 while !inner.is_empty() && !inner.starts_with(']') {
                     inner = split_character(inner).1;
@@ -137,41 +160,42 @@ fn split(source: &str) -> Vec<Part<'_>> {
     parts
 }
 
-/// Splits off the first character, or the escape that it starts.
+/// Splits off the first character, or the escape that it starts. That is two characters, or all of
+/// `\x{...}`.
 fn split_character(text: &str) -> (&str, &str) {
+    if text.starts_with(r"\x{")
+        && let Some(end) = text.find('}')
+    {
+        return text.split_at(end + 1);
+    }
     let length = if text.starts_with('\\') { 2 } else { 1 };
     let end = text.char_indices().nth(length);
     text.split_at(end.map_or(text.len(), |(at, _)| at))
 }
 
-/// Rewrites one part, or returns what of it is refused and where in it.
-fn rewrite(part: &str, ignores_case: bool) -> Result<String, Part<'_>> {
+/// Rewrites a part that means the same wherever it stands.
+fn rewrite((at, part): Part, ignores_case: bool) -> Result<String, Refused> {
+    let mut place = "";
     let is_known = match part.as_bytes()[0] {
-        b'\\' => return rewrite_escape(part, false, ignores_case).ok_or((0, part)),
-        b'[' => {
-            let mut out = String::from("[");
-            let mut rest = &part[1..];
-            while !rest.is_empty() {
-                // The crate has classes in classes, and combines them with these operators.
-                let at = part.len() - rest.len();
-                let mut operators = ["[", "&&", "--", "~~"].into_iter();
-                if let Some(operator) = operators.find(|o| rest.starts_with(o)) {
-                    return Err((at, operator));
-                }
-                let (next, after) = split_character(rest);
-                out += &match next.as_bytes()[0] {
-                    b'\\' => rewrite_escape(next, true, ignores_case).ok_or((at, next))?,
-                    // At the start it is a character. The crate starts no range like `[]-a]` with it.
-                    b']' if !after.is_empty() => "\\]".to_string(),
-                    _ => next.to_string(),
-                };
-                rest = after;
-            }
-            return Ok(out);
-        }
+        b'[' => return rewrite_class((at, part), ignores_case),
+        b'\\' => match ascii_class(part) {
+            Some(class) => return Ok(format!("(?-i:{class})")),
+            None if part == r"\b" => return Ok(r"(?-u:\b)".to_string()),
+            None => is_same_escape(part),
+        },
         // Not other look-around, back references, names, comments, or flags such as `x`.
-        b'(' => ["(", "(?:", "(?i:", "(?i)", "(?s)"].contains(&part),
-        // Not `a++`, which never gives back what it took, and not `{` as a character.
+        b'(' => {
+            if part == "(?!" {
+                place = " except once at the start";
+            }
+            let flags = part
+                .strip_prefix("(?")
+                .and_then(|f| f.strip_suffix([')', ':']));
+            ["(", "(?:"].contains(&part)
+                || flags.is_some_and(|f| !f.is_empty() && f.chars().all(|c| "is".contains(c)))
+        }
+        // Not `a++`, which never gives back what it took, and not `{` as a character. PCRE2 refuses
+        // `a{2}{3}` as well.
         b'*' | b'+' | b'?' | b'{' => {
             let lazy = part.strip_suffix('?').filter(|greedy| !greedy.is_empty());
             let greedy = lazy.unwrap_or(part);
@@ -182,39 +206,75 @@ fn rewrite(part: &str, ignores_case: bool) -> Result<String, Part<'_>> {
         }
         _ => true,
     };
-    if is_known {
-        Ok(part.to_string())
-    } else {
-        Err((0, part))
-    }
+    let rewritten = is_known.then(|| part.to_string());
+    rewritten.ok_or(Refused { at, part, place })
 }
 
-/// Rewrites an escape. Returns nothing if it is refused.
-fn rewrite_escape(escape: &str, in_class: bool, ignores_case: bool) -> Option<String> {
-    // In the crate, the classes hold more than ASCII.
-    let set = match escape {
-        "\\d" => "[0-9]",
-        "\\D" => "[^0-9]",
-        "\\s" => "[\\t-\\r ]",
-        "\\S" => "[^\\t-\\r ]",
-        // Without case, a class would also get two letters that are not ASCII.
-        "\\w" | "\\W" if in_class && ignores_case => return None,
-        "\\w" => "[0-9A-Za-z_]",
-        "\\W" => "[^0-9A-Za-z_]",
-        "\\b" if !in_class => return Some("(?-u:\\b)".to_string()),
-        "\\n" | "\\r" | "\\t" | "\\f" | "\\x" => return Some(escape.to_string()),
-        // These two are the start and the end of a word in the crate.
-        "\\<" | "\\>" => return None,
-        _ if escape[1..].starts_with(|c: char| c.is_ascii_punctuation()) => {
-            return Some(escape.to_string());
+/// Rewrites a class `[...]`.
+fn rewrite_class((at, class): Part, ignores_case: bool) -> Result<String, Refused> {
+    let open = if class.starts_with("[^") { "[^" } else { "[" };
+    let mut out = open.to_string();
+    let mut rest = &class[open.len()..];
+    // Whether the character before can start a range, and whether it did, with the `-` after it.
+    let (mut can_start, mut in_range) = (false, false);
+    while !rest.is_empty() {
+        let at = at + class.len() - rest.len();
+        let refused = |part, place| Err(Refused { at, part, place });
+        // The crate has classes in classes, and combines them with these operators.
+        let mut operators = ["[", "&&", "--", "~~"].into_iter();
+        if let Some(operator) = operators.find(|o| rest.starts_with(o)) {
+            return refused(operator, " in a class");
         }
+        let (next, after) = split_character(rest);
+        let set = ascii_class(next);
+        out += match set {
+            // The crate would start a range with the `[` of the set. PCRE2 refuses it.
+            Some(_) if in_range => return refused(next, " as the end of a range"),
+            // Without case, the crate would add two letters that are not ASCII.
+            Some(_) if ignores_case && [r"\w", r"\W"].contains(&next) => {
+                return refused(next, " in a class together with `(?i)`");
+            }
+            Some(set) => set,
+            None if next.starts_with('\\') && !is_same_escape(next) => {
+                return refused(next, " in a class");
+            }
+            // At the start it is a character. The crate starts no range like `[]-a]` with it.
+            None if next == "]" && !after.is_empty() => r"\]",
+            None => next,
+        };
+        (can_start, in_range) = match next {
+            "-" if can_start => (false, true),
+            _ => (set.is_none() && !in_range, false),
+        };
+        rest = after;
+    }
+    Ok(out)
+}
+
+/// What an escape such as `\w` stands for in ASCII, as a class. In the crate it holds more.
+fn ascii_class(escape: &str) -> Option<&'static str> {
+    Some(match escape {
+        r"\d" => "[0-9]",
+        r"\D" => "[^0-9]",
+        r"\s" => r"[\t-\r ]",
+        r"\S" => r"[^\t-\r ]",
+        r"\w" => "[0-9A-Za-z_]",
+        r"\W" => "[^0-9A-Za-z_]",
         _ => return None,
-    };
-    Some(if in_class {
-        set.to_string()
-    } else {
-        format!("(?-i:{set})")
     })
+}
+
+/// Whether an escape stands for the same character in the crate.
+fn is_same_escape(escape: &str) -> bool {
+    match escape {
+        r"\n" | r"\r" | r"\t" | r"\f" | r"\x" => true,
+        // The start and the end of a word in the crate.
+        r"\<" | r"\>" => false,
+        _ => {
+            let is_punctuation = |c: char| c.is_ascii_punctuation();
+            escape.starts_with(r"\x{") || escape[1..].starts_with(is_punctuation)
+        }
+    }
 }
 
 /// The first of `parts` that is `wanted` and in none of the groups that they open.

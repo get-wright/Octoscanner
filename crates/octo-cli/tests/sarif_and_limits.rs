@@ -451,26 +451,50 @@ fn a_regex_that_would_mean_something_else_refuses_the_rule() {
     let dir = TempDir::new("refused_regex");
     let long = "a".repeat(5000);
     for (regex, reason) in [
-        ("a(?!b)", "`(?!` at character 2"),
+        (
+            "a(?!b)",
+            "`(?!` at character 2 is not supported except once at the start",
+        ),
         ("(?!a)(?!b)", "`(?!` at character 6"),
         ("(?!(?!a)b)", "`(?!` at character 4"),
-        ("(?!a)b|c", "`|` at character 7"),
+        (
+            "(?!a)b|c",
+            "`|` at character 7 is not supported after `(?!...)`, except in a group",
+        ),
         ("(?i)(?!a)", "`(?!` at character 5"),
+        ("(?i)^(?!a)b", "`(?!` at character 6"),
         ("(?<=a)b", "`(?<` at character 1"),
         (r"(a)\1", r"`\1` at character 4"),
         (r"ä\pL", r"`\p` at character 2"),
         (r"\<a", r"`\<` at character 1"),
         (r"\B", r"`\B` at character 1"),
-        (r"(?i)a[b\w]", r"`\w` at character 8"),
+        (
+            r"(?i)a[b\w]",
+            r"`\w` at character 8 is not supported in a class together with `(?i)`",
+        ),
+        (r"(?si:a[b\W])", r"`\W` at character 9"),
+        (
+            r"[+-\d]",
+            r"`\d` at character 4 is not supported as the end of a range",
+        ),
+        (r"[^^-\s]", r"`\s` at character 5"),
+        (r"[\x{41}-\D]", r"`\D` at character 9"),
+        (r"\x{}", "hexadecimal literal empty"),
+        (r"\x4", "hexadecimal"),
         ("a++", "`++` at character 2"),
         ("a{2}{3}", "`{2}{3}` at character 2"),
         ("a{,2}", "`{,2}` at character 2"),
         ("a{b}", "`{b}` at character 2"),
         ("[a&&b]", "`&&` at character 3"),
         ("[[a]]", "`[` at character 2"),
-        (r"a$\n", "`$` at character 2"),
+        (
+            r"a$\n",
+            "`$` at character 2 is not supported before anything else",
+        ),
         (r"(a$|b)\n", "`$` at character 3"),
         ("(?x)a", "`(?x)` at character 1"),
+        ("(?ix)a", "`(?ix)` at character 1"),
+        ("(?-i)a", "`(?-` at character 1"),
         ("a)(b", "`)` at character 2"),
         ("(a", "unclosed group"),
         ("(?!a", "unclosed group"),
@@ -484,6 +508,12 @@ fn a_regex_that_would_mean_something_else_refuses_the_rule() {
             assert!(error.contains(part), "{regex}: {error}");
         }
     }
+}
+
+/// Close to what is refused, or read differently by the engine if it were passed on as it is.
+#[test]
+fn a_regex_that_only_looks_unusual_is_accepted() {
+    let dir = TempDir::new("accepted_regex");
     for regex in [
         "(?!b|c)",
         "^(?!b)(a|b)",
@@ -491,8 +521,17 @@ fn a_regex_that_would_mean_something_else_refuses_the_rule() {
         "[&-]?a",
         r"[^\]\[bc]$",
         "[^]bc]",
+        "[^^bc]$",
+        "[^-bc]$",
+        r"[+-\]\w]?a",
         "((a$)|d$)",
         "a{1,2}?",
+        "(?is)A",
+        "(?si:A)",
+        r"\x61",
+        r"\x{61}",
+        r"\x{000061}{1}$",
+        r"[\x{5a}-\x{61}]$",
     ] {
         let report = scan_with_regex(&dir, regex, &["a", "c", "bb"]).unwrap();
         let findings = report["findings"].as_array().unwrap();
