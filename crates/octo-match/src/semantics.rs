@@ -1741,10 +1741,12 @@ fn align_go_case<'a>(
         .iter()
         .zip(&sk[..values])
         .map(|(&p, &s)| {
-            // A type switch records a case's type without the list around it.
+            // A type switch records a case's type without the list around it. The `<-c` of a
+            // `select` has one part as well, but is not a list.
+            let is_list = |ast, id| detail_is(ast, id, ContainerKind::Tuple);
             match pattern.child_ids(p) {
-                [only] if !detail_is(source, s, ContainerKind::Tuple) => Step::Node(*only, s),
-                _ => Step::Node(p, s),
+                [only] if is_list(pattern, p) && !is_list(source, s) => Step::Node(*only, s),
+                _ => Step::Node(lone_hole(pattern, p).unwrap_or(p), s),
             }
         })
         .collect();

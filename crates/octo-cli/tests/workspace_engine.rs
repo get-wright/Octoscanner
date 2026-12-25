@@ -1777,6 +1777,66 @@ fn sink_in_newly_added_file_is_found_once_a_later_edit_calls_it() {
     assert_eq!(engine.last_result().report.findings.len(), 1);
 }
 
+#[test]
+fn watch_follows_go_select_cases_as_a_cold_scan_does() {
+    let helper = |body: &str| {
+        format!(
+            "package main\n\nfunc helper(x string, c, e chan string) string {{\n{body}\n\treturn x\n}}\n"
+        )
+    };
+    let mut adapter = InMemoryWatchAdapter::from_files([
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        ("h.go", &helper("")),
+        (
+            "m.go",
+            "package main\n\nfunc g(c, e chan string) {\n\tsink(helper(src(), c, e))\n}\n",
+        ),
+    ]);
+    let rules_yaml = SRC_SINK_RULES.replace("python", "go");
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine =
+        WorkspaceEngine::initialize(EngineConfig::default(), &rules, &adapter).unwrap();
+
+    for (label, body, findings) in [
+        (
+            "one case cleans",
+            "\tselect {\n\tcase x = <-c:\n\tcase <-e:\n\t}",
+            1,
+        ),
+        (
+            "every case cleans",
+            "\tselect {\n\tcase x = <-c:\n\tcase <-e:\n\t\tx = \"a\"\n\t}",
+            0,
+        ),
+        (
+            "a default that does nothing",
+            "\tselect {\n\tcase x = <-c:\n\tdefault:\n\t}",
+            1,
+        ),
+        (
+            "a sink in a case",
+            "\tselect {\n\tcase <-c:\n\t\tsink(x)\n\t\treturn \"a\"\n\t}",
+            1,
+        ),
+        ("waits for ever", "\tselect {}", 0),
+    ] {
+        adapter.write("h.go", helper(body));
+        let result = engine.poll_and_apply(&mut adapter);
+        assert_matches_cold(
+            label,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &[],
+        );
+        assert_eq!(result.report.findings.len(), findings, "{label}");
+    }
+}
+
 /// An in-memory workspace in which chosen files can stop being readable without any event.
 struct LockableSource {
     files: InMemoryWatchAdapter,
@@ -3000,6 +3060,35 @@ fn edited_overloads_match_cold_scan() {
         assert_eq!(result.report.findings.len(), findings, "{own}");
         assert_matches_cold(
             &own,
+            &result.report,
+            result.exit_code,
+            &adapter,
+            &rules_yaml,
+            &["--report-lost-taint"],
+        );
+    }
+}
+
+/// Edits of a header that decide whether `Row a(b);` after its `#include` declares an object.
+#[test]
+fn an_edited_type_name_matches_cold_scan() {
+    let main = "#include \"own.h\"\nvoid f() {\n    Row a(Text);\n}\n";
+    let edits = [("", 1), ("struct Text {};\n", 0), ("", 1)];
+    let rules_yaml = SRC_SINK_RULES.replace("python", "cpp");
+    let mut adapter = InMemoryWatchAdapter::from_files([("own.h", ""), ("main.cpp", main)]);
+    let rules = [RuleSource {
+        file: "rules.yaml",
+        content: &rules_yaml,
+    }];
+    let mut engine = WorkspaceEngine::initialize(reporting(), &rules, &adapter).unwrap();
+    for (own, guesses) in edits {
+        adapter.write("own.h", own);
+        let result = engine.poll_and_apply(&mut adapter);
+        let gaps = &report_to_json(&result.report)["completeness"]["summary"]["precision_gap"];
+        let guessed = gaps["UNSUPPORTED_LANGUAGE_CONSTRUCT"].as_u64();
+        assert_eq!(guessed.unwrap_or(0), guesses, "{own}");
+        assert_matches_cold(
+            own,
             &result.report,
             result.exit_code,
             &adapter,
