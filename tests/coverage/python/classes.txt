@@ -1658,3 +1658,27 @@ class B:
 def main():
     A.show(src())
     B().step(src())
+
+=== value-of-a-class-that-is-not-known-counts-as-the-method-of-the-base-class
+def same(f):
+    return f
+class Base:
+    def show(self, v):
+        return "k"
+class A(Base):
+    show = same(Base.show)
+def main():
+    sink(A().show(src()))
+
+=== class-attribute-that-a-subclass-replaces-with-a-method
+class Base:
+    view = True
+    def go(self):
+        if callable(self.view):
+            self.view(src())
+class Child(Base):
+    def view(self, x):
+        sink(x) #~ report
+def main():
+    Child().go()
+    Base().go()

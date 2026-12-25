@@ -1361,6 +1361,13 @@ impl GlobalClassInfo {
         self.methods.contains_key(name) || self.attributes.contains_key(name)
     }
 
+    /// Whether all that is known of the name is that an assignment binds it.
+    fn is_unknown(&self, name: &str) -> bool {
+        let attribute = self.attributes.get(name);
+        !self.methods.contains_key(name)
+            && attribute.is_some_and(|value| value.is_own && value.values.is_empty())
+    }
+
     /// Whether the body surely decides what the name is, so that no base class is asked for it.
     fn hides(&self, name: &str) -> bool {
         let is_defined = self.methods.contains_key(name) && !self.may_be_missing.contains(name);
@@ -2143,11 +2150,13 @@ impl Objects<'_> {
         leads
     }
 
-    /// Whether what an object of `class` has by that name is a method.
+    /// Whether what an object of `class` has by that name is a method. A value of which nothing is
+    /// known may well be the method of a base class, as in `show = wrap(Base.show)`.
     fn is_method(&self, class: ClassId, name: &str) -> bool {
-        let owners = self.owners(&[class], name, 0);
-        let has_method = |owner: &ClassId| self.classes[owner.0].method(name).is_some();
-        !owners.is_empty() && owners.iter().all(has_method)
+        let owners = self.owners(&[class], name, 0).into_iter();
+        let owners = owners.map(|owner| &self.classes[owner.0]);
+        let mut known = owners.filter(|owner| !owner.is_unknown(name)).peekable();
+        known.peek().is_some() && known.all(|owner| owner.method(name).is_some())
     }
 
     /// The classes that may give an object of one of `classes` the name: those on the way to the
