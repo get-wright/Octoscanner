@@ -584,14 +584,11 @@ def count_py_files_and_loc(root: Path) -> tuple[int, int]:
     files = 0
     loc = 0
     for p in root.rglob("*.py"):
-        if ".git" in p.parts:
+        if ".git" in p.parts or p.is_dir():
             continue
         files += 1
-        try:
-            with p.open("rb") as fh:
-                loc += sum(1 for _ in fh)
-        except OSError:
-            pass
+        with p.open("rb") as fh:
+            loc += sum(1 for _ in fh)
     return files, loc
 
 

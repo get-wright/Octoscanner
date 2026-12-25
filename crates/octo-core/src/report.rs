@@ -804,6 +804,34 @@ fn is_synthetic_file_label(path: &str) -> bool {
     path.is_empty() || (path.starts_with("<file:") && path.ends_with('>'))
 }
 
+/// The place of a finding, a trace step or a diagnostic. `lines` is the start and the end, each as
+/// (line, column); a diagnostic knows only its bytes.
+fn sarif_location<'a>(
+    file: &str,
+    start_byte: u32,
+    end_byte: u32,
+    lines: Option<[(u32, u32); 2]>,
+) -> SarifLocation<'a> {
+    let start = lines.map(|[start, _]| start);
+    let end = lines.map(|[_, end]| end);
+    SarifLocation {
+        physical_location: SarifPhysicalLocation {
+            artifact_location: SarifArtifactLocation {
+                uri: encode_sarif_uri(file),
+            },
+            region: SarifRegion {
+                start_line: start.map(|(line, _)| line),
+                start_column: start.map(|(_, column)| column),
+                end_line: end.map(|(line, _)| line),
+                end_column: end.map(|(_, column)| column),
+                byte_offset: start_byte,
+                byte_length: end_byte.saturating_sub(start_byte),
+            },
+        },
+        message: None,
+    }
+}
+
 fn sarif_diagnostic_notification<'a>(
     diag: &'a IncompleteDiagnostic,
     level: &'static str,
@@ -812,26 +840,15 @@ fn sarif_diagnostic_notification<'a>(
         Some(rule) => format!("{} (rule `{rule}`)", diag.code.description()),
         None => diag.code.description().to_string(),
     };
-    let byte_length = diag.end_byte.saturating_sub(diag.start_byte);
     let locations = if is_synthetic_file_label(&diag.file) {
         Vec::new()
     } else {
-        vec![SarifLocation {
-            physical_location: SarifPhysicalLocation {
-                artifact_location: SarifArtifactLocation {
-                    uri: encode_sarif_uri(&diag.file),
-                },
-                region: SarifRegion {
-                    start_line: None,
-                    start_column: None,
-                    end_line: None,
-                    end_column: None,
-                    byte_offset: diag.start_byte,
-                    byte_length,
-                },
-            },
-            message: None,
-        }]
+        vec![sarif_location(
+            &diag.file,
+            diag.start_byte,
+            diag.end_byte,
+            None,
+        )]
     };
     SarifNotification {
         descriptor: SarifDescriptorRef {
@@ -852,88 +869,22 @@ fn format_category_counts(counts: &BTreeMap<String, usize>) -> String {
         .join(", ")
 }
 
-fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> SarifLog<'a> {
-    let mut rules: Vec<SarifRuleDescriptor<'a>> = report
-        .header
-        .rules
-        .iter()
-        .map(|r| SarifRuleDescriptor {
-            id: &r.id,
-            short_description: SarifMessage {
-                text: &r.short_description,
-            },
-            default_configuration: SarifReportingConfig {
-                level: r.default_level.sarif_level(),
-            },
-        })
-        .collect();
-    rules.sort_unstable_by(|a, b| a.id.cmp(b.id));
-    rules.dedup_by(|a, b| a.id == b.id);
+/// A note about the scan as a whole: it has no place in a file and belongs to no rule.
+fn sarif_summary_notification(id: &'static str, text: String) -> SarifNotification<'static> {
+    SarifNotification {
+        descriptor: SarifDescriptorRef { id },
+        level: "note",
+        message: SarifOwnedMessage { text },
+        locations: Vec::new(),
+        associated_rule: None,
+    }
+}
 
-    let results: Vec<SarifResult<'_>> = report
-        .findings
-        .iter()
-        .map(|f| {
-            let byte_length = f.end_byte.saturating_sub(f.start_byte);
-            let code_flows = if f.trace.is_empty() {
-                Vec::new()
-            } else {
-                let locations = f
-                    .trace
-                    .iter()
-                    .map(|step| SarifThreadFlowLocation {
-                        location: SarifLocation {
-                            physical_location: SarifPhysicalLocation {
-                                artifact_location: SarifArtifactLocation {
-                                    uri: encode_sarif_uri(&step.file),
-                                },
-                                region: SarifRegion {
-                                    start_line: Some(step.start_line),
-                                    start_column: Some(step.start_col),
-                                    end_line: Some(step.end_line),
-                                    end_column: Some(step.end_col),
-                                    byte_offset: step.start_byte,
-                                    byte_length: step.end_byte.saturating_sub(step.start_byte),
-                                },
-                            },
-                            message: Some(SarifMessage {
-                                text: &step.message,
-                            }),
-                        },
-                        kinds: vec![step.kind.as_str()],
-                    })
-                    .collect();
-                vec![SarifCodeFlow {
-                    thread_flows: vec![SarifThreadFlow { locations }],
-                }]
-            };
-
-            SarifResult {
-                rule_id: &f.rule,
-                level: f.severity.sarif_level(),
-                message: SarifMessage { text: &f.message },
-                locations: vec![SarifLocation {
-                    physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation {
-                            uri: encode_sarif_uri(&f.file),
-                        },
-                        region: SarifRegion {
-                            start_line: Some(f.start_line),
-                            start_column: Some(f.start_col),
-                            end_line: Some(f.end_line),
-                            end_column: Some(f.end_col),
-                            byte_offset: f.start_byte,
-                            byte_length,
-                        },
-                    },
-                    message: None,
-                }],
-                code_flows,
-            }
-        })
-        .collect();
-
-    let mut notifications: Vec<SarifNotification<'_>> = Vec::new();
+fn sarif_notifications<'a>(
+    report: &'a ScanReport,
+    verbose_incomplete: bool,
+) -> Vec<SarifNotification<'a>> {
+    let mut notifications = Vec::new();
     for diag in &report.completeness.diagnostics {
         if diag.class == IncompleteClass::AnalysisDegradation {
             let level = match diag.code {
@@ -958,15 +909,10 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
             "Precision-tier gaps ({gap_total}): {}",
             format_category_counts(&report.completeness.summary.precision_gap)
         );
-        notifications.push(SarifNotification {
-            descriptor: SarifDescriptorRef {
-                id: "PRECISION_TIER_GAP_SUMMARY",
-            },
-            level: "note",
-            message: SarifOwnedMessage { text },
-            locations: Vec::new(),
-            associated_rule: None,
-        });
+        notifications.push(sarif_summary_notification(
+            "PRECISION_TIER_GAP_SUMMARY",
+            text,
+        ));
     }
 
     for diag in &report.completeness.diagnostics {
@@ -980,26 +926,80 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
             "Skipped scope ({skipped_total}): {}",
             format_category_counts(&report.completeness.summary.skipped_scope)
         );
-        notifications.push(SarifNotification {
-            descriptor: SarifDescriptorRef {
-                id: "SKIPPED_SCOPE_SUMMARY",
-            },
-            level: "note",
-            message: SarifOwnedMessage { text },
-            locations: Vec::new(),
-            associated_rule: None,
-        });
+        notifications.push(sarif_summary_notification("SKIPPED_SCOPE_SUMMARY", text));
     }
 
     for (id, text) in notes(report) {
-        notifications.push(SarifNotification {
-            descriptor: SarifDescriptorRef { id },
-            level: "note",
-            message: SarifOwnedMessage { text },
-            locations: Vec::new(),
-            associated_rule: None,
-        });
+        notifications.push(sarif_summary_notification(id, text));
     }
+    notifications
+}
+
+fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> SarifLog<'a> {
+    let mut rules: Vec<SarifRuleDescriptor<'a>> = report
+        .header
+        .rules
+        .iter()
+        .map(|r| SarifRuleDescriptor {
+            id: &r.id,
+            short_description: SarifMessage {
+                text: &r.short_description,
+            },
+            default_configuration: SarifReportingConfig {
+                level: r.default_level.sarif_level(),
+            },
+        })
+        .collect();
+    rules.sort_unstable_by(|a, b| a.id.cmp(b.id));
+    rules.dedup_by(|a, b| a.id == b.id);
+
+    let results: Vec<SarifResult<'_>> = report
+        .findings
+        .iter()
+        .map(|f| {
+            let code_flows = if f.trace.is_empty() {
+                Vec::new()
+            } else {
+                let locations = f
+                    .trace
+                    .iter()
+                    .map(|step| SarifThreadFlowLocation {
+                        location: SarifLocation {
+                            message: Some(SarifMessage {
+                                text: &step.message,
+                            }),
+                            ..sarif_location(
+                                &step.file,
+                                step.start_byte,
+                                step.end_byte,
+                                Some([
+                                    (step.start_line, step.start_col),
+                                    (step.end_line, step.end_col),
+                                ]),
+                            )
+                        },
+                        kinds: vec![step.kind.as_str()],
+                    })
+                    .collect();
+                vec![SarifCodeFlow {
+                    thread_flows: vec![SarifThreadFlow { locations }],
+                }]
+            };
+
+            SarifResult {
+                rule_id: &f.rule,
+                level: f.severity.sarif_level(),
+                message: SarifMessage { text: &f.message },
+                locations: vec![sarif_location(
+                    &f.file,
+                    f.start_byte,
+                    f.end_byte,
+                    Some([(f.start_line, f.start_col), (f.end_line, f.end_col)]),
+                )],
+                code_flows,
+            }
+        })
+        .collect();
 
     SarifLog {
         schema: SARIF_SCHEMA_URI,
@@ -1015,7 +1015,7 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
             results,
             invocations: vec![SarifInvocation {
                 execution_successful: !report.completeness.has_degradation,
-                tool_execution_notifications: notifications,
+                tool_execution_notifications: sarif_notifications(report, verbose_incomplete),
             }],
         }],
     }
