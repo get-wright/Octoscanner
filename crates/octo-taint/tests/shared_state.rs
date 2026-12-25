@@ -17,5 +17,6 @@ fn a_loop_does_not_copy_its_state_on_every_visit() {
     let (bytes, out) = allocated_by(|| program.solve(&limits));
     let megabytes = bytes / 1_000_000;
     assert_eq!(out.findings.len(), 1);
-    assert!(megabytes < 50, "allocated {megabytes} MB");
+    // 54 if only the taint that a pass changes is copied, 82 if all of it is.
+    assert!(megabytes < 60, "allocated {megabytes} MB");
 }

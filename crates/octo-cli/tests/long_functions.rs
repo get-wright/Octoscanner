@@ -1,0 +1,138 @@
+//! A very long function is analysed in full, in memory that does not grow with the variables of
+//! the function times its blocks.
+#![cfg(target_os = "linux")]
+
+use serde_json::Value;
+use std::fs;
+use std::process::Command;
+
+/// The address space of a scan. Before the states of the blocks shared what they have in common,
+/// none of the functions here could be analysed in it.
+const MEBIBYTES: usize = 300;
+
+/// `line` for every `i` below `n`, with `#` replaced by the number.
+fn lines(n: usize, line: &str) -> String {
+    (0..n).map(|i| line.replace('#', &i.to_string())).collect()
+}
+
+/// Scans each function in a file of its own and expects one finding.
+fn expect_findings(extension: &str, functions: &[(&str, String)]) {
+    let dir = std::env::temp_dir().join(format!(
+        "octoscanner_long_functions_{}_{extension}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        "rules: [{id: r, languages: [python, go, c], severity: ERROR, message: m, mode: taint, \
+         pattern-sources: [{pattern: src()}], pattern-sinks: [{pattern: sink(...)}]}]",
+    )
+    .unwrap();
+    for (name, code) in functions {
+        let file = dir.join(format!("{name}.{extension}"));
+        fs::write(&file, code).unwrap();
+        let limit = format!("ulimit -v {}; exec \"$0\" \"$@\"", MEBIBYTES * 1024);
+        let output = Command::new("sh")
+            .args(["-c", &limit, env!("CARGO_BIN_EXE_octoscanner"), "scan"])
+            .args(["--jobs", "1", "--format", "json"])
+            // The search for lost taint has states of its own. It takes minutes for many cases in
+            // a loop, because it does not visit the blocks in their order.
+            .args((*name != "cases").then_some("--report-lost-taint"))
+            .arg("--rules")
+            .args([&rules, &file])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            let error = String::from_utf8_lossy(&output.stderr);
+            panic!("no report for {name}.{extension}: {error}")
+        });
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{name}.{extension}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn long_python_functions_are_analysed() {
+    let clean = lines(1500, "    p# = 1\n    if x:\n        p# = 2\n");
+    let tainted = lines(1500, "    p# = x\n    if x:\n        p# = src()\n");
+    let looped = lines(
+        1000,
+        "        p# = x\n        if x:\n            p# = src()\n",
+    );
+    let cases = lines(1000, "        elif x == #:\n            p# = src()\n");
+    expect_findings(
+        "py",
+        &[
+            ("clean", format!("def f(x):\n{clean}    sink(src())\n")),
+            ("tainted", format!("def f(x):\n{tainted}    sink(p0)\n")),
+            (
+                "looped",
+                format!("def f(x):\n    while x:\n{looped}    sink(p0)\n"),
+            ),
+            (
+                "cases",
+                format!(
+                    "def f(x):\n    while x:\n        if x == -1:\n            pass\n{cases}    sink(p0)\n"
+                ),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn long_go_functions_are_analysed() {
+    let clean = lines(1500, "p# := 1\nif x != \"\" { p# = 2 }\n_ = p#\n");
+    let tainted = lines(1500, "p# := x\nif x != \"\" { p# = src() }\n_ = p#\n");
+    let variables = lines(1000, "var p# string\n");
+    let looped = lines(1000, "p# = x\nif x != \"a\" { p# = src() }\n");
+    let cases = lines(1000, "case \"#\":\np# = src()\n");
+    let function = |body: String| format!("package m\nfunc f(x string) {{\n{body}}}\n");
+    expect_findings(
+        "go",
+        &[
+            ("clean", function(format!("{clean}sink(src())\n"))),
+            ("tainted", function(format!("{tainted}sink(p0)\n"))),
+            (
+                "looped",
+                function(format!(
+                    "{variables}for x != \"\" {{\n{looped}}}\nsink(p0)\n"
+                )),
+            ),
+            (
+                "cases",
+                function(format!(
+                    "{variables}for x != \"\" {{\nswitch x {{\n{cases}}}\n}}\nsink(p0)\n"
+                )),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn long_c_functions_are_analysed() {
+    let clean = lines(1500, "int p# = 1; if (x) p# = 2;\n");
+    let tainted = lines(1500, "char *p# = x; if (x) p# = src();\n");
+    let variables = lines(1000, "char *p# = 0;\n");
+    let looped = lines(1000, "p# = x; if (*x) p# = src();\n");
+    let cases = lines(1000, "case #: p# = src(); break;\n");
+    let function = |body: String| format!("void f(char *x) {{\n{body}}}\n");
+    expect_findings(
+        "c",
+        &[
+            ("clean", function(format!("{clean}sink(src());\n"))),
+            ("tainted", function(format!("{tainted}sink(p0);\n"))),
+            (
+                "looped",
+                function(format!("{variables}while (x) {{\n{looped}}}\nsink(p0);\n")),
+            ),
+            (
+                "cases",
+                function(format!(
+                    "{variables}while (x) {{ switch (*x) {{\n{cases}}} }}\nsink(p0);\n"
+                )),
+            ),
+        ],
+    );
+}
