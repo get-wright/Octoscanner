@@ -294,15 +294,25 @@ enum Fit {
     Doubtful,
 }
 
+/// How surely a call means one of the functions found for it, the surest first.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Certainty {
+    /// They are what the name and the arguments lead to.
+    #[default]
+    Known,
+    /// They were guessed from headers, and the call surely means one of them.
+    SurelyOneOf,
+    /// The call may mean a function that is not among them.
+    MayBeOther,
+}
+
 /// The functions a call may mean.
 struct Found {
     targets: Vec<FuncId>,
     /// There are functions that the call may mean, even if none of them fits.
     in_reach: bool,
     tied: bool,
-    /// Set when they come from headers that were guessed, or may not fit: whether the call surely
-    /// means one.
-    certain: Option<bool>,
+    certainty: Certainty,
     fit: Fit,
 }
 
@@ -310,7 +320,8 @@ struct Found {
 #[derive(Default)]
 struct Gathered {
     methods: Vec<usize>,
-    certain: Option<bool>,
+    /// The least sure of the classes whose methods surely fit.
+    certainty: Certainty,
     /// The methods of one class may not fit.
     in_doubt: bool,
     is_guess: bool,
@@ -420,7 +431,7 @@ impl Resolver<'_> {
         let found = self.find_targets(site, &cands, &[&member], false, &call.arg_types);
         found
             .in_reach
-            .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certain))
+            .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certainty))
     }
 
     /// The RAII destructor call `~Guard(&g)`.
@@ -433,7 +444,7 @@ impl Resolver<'_> {
         let found = self.find_targets(site, cands, &[&member], false, &[]);
         // Unlike other calls, one that may mean several destructors is not noted as ambiguous.
         (!found.targets.is_empty())
-            .then(|| self.resolve_to(call, found.targets, false, false, found.certain))
+            .then(|| self.resolve_to(call, found.targets, false, false, found.certainty))
     }
 
     /// `obj.m(...)`, `ptr->m(...)`, `this->m(...)`, or implicit `this`.
@@ -458,11 +469,11 @@ impl Resolver<'_> {
         // Of the methods of several classes, those that fit best.
         let (mut target_fids, fit) =
             self.best_overloads(&gathered.methods, site.summary.file_id, &call.arg_types);
-        let mut certain = gathered.certain;
+        let mut certainty = gathered.certainty;
         let mut is_guess = gathered.is_guess;
         if is_virt {
             target_fids =
-                self.with_overrides(site, &cls, &method_short, &target_fids, &mut certain);
+                self.with_overrides(site, &cls, &method_short, &target_fids, &mut certainty);
         }
         let mut chain = self.classes.transitive_bases(&cls).into_iter();
         let lacks_one = chain.any(|class| self.lacks_body(&class, &method_short));
@@ -472,13 +483,13 @@ impl Resolver<'_> {
         is_guess |= gathered.in_doubt && fit > Fit::Unknown;
         is_guess |= lacks_one && (fit != Fit::Exact || uses_default);
         if is_guess {
-            certain = Some(false);
+            certainty = Certainty::MayBeOther;
         }
         let class_of = |func: &FuncId| self.indexed_funcs[func.0 as usize].f.class_name.as_deref();
         let classes: BTreeSet<_> = target_fids.iter().map(class_of).collect();
         let tied = target_fids.len() > if is_virt { classes.len() } else { 1 };
         (!target_fids.is_empty())
-            .then(|| self.resolve_to(call, target_fids, tied, is_virt, certain))
+            .then(|| self.resolve_to(call, target_fids, tied, is_virt, certainty))
     }
 
     /// Adds the methods of `class` that fit. Returns whether one surely does.
@@ -506,7 +517,7 @@ impl Resolver<'_> {
         );
         let is_sure = !found.targets.is_empty() && found.fit != Fit::Doubtful;
         if is_sure {
-            gathered.certain = both_certain(gathered.certain, found.certain);
+            gathered.certainty = gathered.certainty.max(found.certainty);
         }
         gathered.in_doubt |= !is_sure;
         // One with the same parameters in a class before hides it.
@@ -549,7 +560,7 @@ impl Resolver<'_> {
         cls: &str,
         method_short: &str,
         target_fids: &[FuncId],
-        certain: &mut Option<bool>,
+        certainty: &mut Certainty,
     ) -> Vec<FuncId> {
         let mut chosen: Vec<usize> = target_fids.iter().map(|func| func.0 as usize).collect();
         for sub in self
@@ -568,7 +579,7 @@ impl Resolver<'_> {
                     !cand.f.is_internal || cand.file == site.summary.file_id
                 });
                 if !is_sure || overrides.len() < found || self.lacks_body(sub, method_short) {
-                    *certain = Some(false);
+                    *certainty = Certainty::MayBeOther;
                 }
                 chosen.extend(overrides);
             }
@@ -604,7 +615,7 @@ impl Resolver<'_> {
         let found = self.find_targets(site, &candidates, &names, may_be_member, &call.arg_types);
         found
             .in_reach
-            .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certain))
+            .then(|| self.resolve_to(call, found.targets, found.tied, false, found.certainty))
     }
 
     /// The resolution of `call` to `targets`, cut to as many as a call may have, and the notes on
@@ -615,7 +626,7 @@ impl Resolver<'_> {
         mut targets: Vec<FuncId>,
         tied: bool,
         is_virtual: bool,
-        certain: Option<bool>,
+        certainty: Certainty,
     ) -> CallResolution {
         if targets.len() > self.max_poly {
             targets.truncate(self.max_poly);
@@ -624,7 +635,7 @@ impl Resolver<'_> {
         if tied {
             self.note(call, IncompleteCode::AmbiguousExternalDefinition);
         }
-        resolution_of(targets, is_virtual, certain)
+        resolution_of(targets, is_virtual, certainty)
     }
 
     fn note(&mut self, call: &CppCallHint, code: IncompleteCode) {
@@ -661,7 +672,11 @@ impl Resolver<'_> {
         let mut own = Found {
             in_reach: !own.is_empty(),
             tied: targets.len() > 1,
-            certain: (!is_sure(fit)).then_some(false),
+            certainty: if is_sure(fit) {
+                Certainty::Known
+            } else {
+                Certainty::MayBeOther
+            },
             targets,
             fit,
         };
@@ -700,7 +715,11 @@ impl Resolver<'_> {
             && !is_known_library_call(call)
             && fit != Fit::Doubtful
             && own.targets.is_empty();
-        own.certain = Some(guess.certain);
+        own.certainty = if guess.certain {
+            Certainty::SurelyOneOf
+        } else {
+            Certainty::MayBeOther
+        };
         own.fit = fit;
         let guess = guess.record(call.origin, self.incomplete);
         own.targets.extend_from_slice(guess.targets());
@@ -996,24 +1015,25 @@ fn fit(param: &str, arg: &str, conversion: impl Fn(&str, &str) -> Fit) -> Option
     (!is_changed || !is_temporary || may_be_same).then_some(fit)
 }
 
-/// Joins [`Found::certain`] of two sets of targets.
-fn both_certain(a: Option<bool>, b: Option<bool>) -> Option<bool> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a && b),
-        (a, b) => a.or(b),
-    }
-}
-
 /// The resolution of a call that may mean functions of the project, of which `targets` fit.
-fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certain: Option<bool>) -> CallResolution {
-    match certain {
+fn resolution_of(targets: Vec<FuncId>, is_virtual: bool, certainty: Certainty) -> CallResolution {
+    match certainty {
         _ if targets.is_empty() => CallResolution::Guessed {
             targets,
             certain: false,
         },
-        Some(certain) => CallResolution::Guessed { targets, certain },
-        None if is_virtual || targets.len() > 1 => CallResolution::PolymorphicMayTaint(targets),
-        None => CallResolution::Resolved(targets),
+        Certainty::MayBeOther => CallResolution::Guessed {
+            targets,
+            certain: false,
+        },
+        Certainty::SurelyOneOf => CallResolution::Guessed {
+            targets,
+            certain: true,
+        },
+        Certainty::Known if is_virtual || targets.len() > 1 => {
+            CallResolution::PolymorphicMayTaint(targets)
+        }
+        Certainty::Known => CallResolution::Resolved(targets),
     }
 }
 
