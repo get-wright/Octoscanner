@@ -432,7 +432,7 @@ pub(crate) enum CompiledFormula {
 
 impl CompiledFormula {
     /// Whether some of its matches may only lie around those of other patterns.
-    fn may_surround(&self) -> bool {
+    pub(crate) fn may_surround(&self) -> bool {
         match self {
             Self::Pattern { surrounds, .. } => *surrounds,
             Self::Either { alternatives } => alternatives.iter().any(Self::may_surround),

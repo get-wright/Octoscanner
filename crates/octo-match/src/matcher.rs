@@ -41,24 +41,13 @@ pub(crate) struct MatchHit<Env> {
     /// Whether it may only lie around other matches, as that of a `pattern-inside`, and not inside
     /// one that has a range of its own.
     pub(crate) surrounds: bool,
-    /// Whether its term may be joined after the others because of it, see [`is_late`].
-    pub(crate) late: bool,
 }
 
-/// Whether a term with these matches is joined after the others, wherever it is written. That is so
-/// if all that is left of it only lies around others, or comes from a `pattern-either` whose first
-/// alternative that matches anything does.
-pub(crate) fn is_late<Env>(hits: &[MatchHit<Env>]) -> bool {
-    hits.iter().all(|hit| hit.late)
-}
-
-/// The matches of a `pattern-either`, from those of its alternatives.
-pub(crate) fn of_either<Env>(alternatives: Vec<Vec<MatchHit<Env>>>) -> Vec<MatchHit<Env>> {
-    let first = alternatives.iter().find(|hits| !hits.is_empty());
-    let late = first.is_some_and(|hits| is_late(hits));
-    let mut hits: Vec<_> = alternatives.into_iter().flatten().collect();
-    hits.iter_mut().for_each(|hit| hit.late |= late);
-    hits
+/// Whether a term with these matches is joined after the others, wherever it is written: if its
+/// first match may only lie around others. The order of the matches is that of Semgrep and OpenGrep,
+/// described under "Ranges" as well.
+pub(crate) fn is_joined_late<Env>(hits: &[MatchHit<Env>]) -> bool {
+    hits.first().is_some_and(|hit| hit.surrounds)
 }
 
 impl<Env> MatchHit<Env> {
@@ -87,7 +76,7 @@ impl<Env> MatchHit<Env> {
     pub(crate) fn focused_on(mut self, target: FocusTarget) -> Option<Self> {
         if self.range().contains(target.span) {
             self.focus = Some(target);
-            (self.surrounds, self.late) = (false, false);
+            self.surrounds = false;
         } else if !target.span.contains(self.range()) {
             return None;
         }

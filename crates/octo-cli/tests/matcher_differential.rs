@@ -3507,6 +3507,12 @@ impl Numbers {
                 _ => entry(self, indent),
             };
         }
+        if self.below(3) == 0 {
+            let key = self.one_of(&["pattern-not", "pattern-not-inside"]);
+            let excluded = entry(self, indent);
+            let (_, pattern) = excluded.split_once(": ").unwrap();
+            out += &format!("{indent}- {key}: {pattern}");
+        }
         out
     }
 }

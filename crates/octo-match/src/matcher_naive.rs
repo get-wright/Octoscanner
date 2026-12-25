@@ -1,6 +1,6 @@
 use crate::compiled_plan::op_words;
 use crate::compiler::{CompiledFormula, CompiledRule, CompiledRuleSet};
-use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_late, of_either};
+use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_joined_late};
 use crate::names::{
     Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
 };
@@ -17,6 +17,7 @@ use octo_core::{
     TaintClauseKind, literal_equal,
 };
 use rustc_hash::FxHashSet;
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -138,8 +139,9 @@ impl<'a> RuleMatcher<'a> {
                 };
                 let mut hits = self.match_pattern(pat);
                 hits.retain(|hit| !surely || hit.env.doubts.is_empty());
-                hits.iter_mut()
-                    .for_each(|hit| (hit.surrounds, hit.late) = (*surrounds, *surrounds));
+                hits.iter_mut().for_each(|hit| hit.surrounds = *surrounds);
+                // The later ones come first, and the longer ones of those that start together.
+                hits.sort_by_key(|hit| Reverse(hit.span));
                 hits
             }
             CompiledFormula::Either { alternatives } => {
@@ -149,9 +151,9 @@ impl<'a> RuleMatcher<'a> {
                         break;
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
-                    out.push(self.eval_formula(alt, surely));
+                    out.extend(self.eval_formula(alt, surely));
                 }
-                of_either(out)
+                out
             }
             CompiledFormula::Conjunction {
                 positives,
@@ -170,28 +172,31 @@ impl<'a> RuleMatcher<'a> {
                 }
 
                 // 1. Of two positive terms, one has to match inside the other, from last to first.
-                terms.sort_by_key(|hits| !is_late(hits));
+                terms.sort_by_key(|hits| !is_joined_late(hits));
                 for hits in terms.into_iter().rev() {
                     current = Some(match current {
                         None => hits,
                         Some(prev) => {
-                            let mut joined = Vec::new();
+                            // First what lies in `hits`, then what lies in `prev`.
+                            let mut joined = [Vec::new(), Vec::new()];
                             for p in &prev {
                                 for h in &hits {
                                     if !self.tick() {
                                         return Vec::new();
                                     }
-                                    for (inner, outer) in [(p, h), (h, p)] {
+                                    for (at, (inner, outer)) in
+                                        [(p, h), (h, p)].into_iter().enumerate()
+                                    {
                                         if outer.range().contains(inner.range())
                                             && inner.may_lie_in(outer)
                                             && let Some(env) = inner.env.merge(self.ast, &outer.env)
                                         {
-                                            joined.push(inner.inside(outer, env));
+                                            joined[at].push(inner.inside(outer, env));
                                         }
                                     }
                                 }
                             }
-                            joined
+                            joined.concat()
                         }
                     });
                 }
@@ -334,7 +339,6 @@ impl<'a> RuleMatcher<'a> {
                         span: match_span(&pat.ast, pat_target, self.ast, src_id),
                         focus: None,
                         surrounds: false,
-                        late: false,
                         env,
                     });
                 }
@@ -373,7 +377,6 @@ impl<'a> RuleMatcher<'a> {
                             span: ByteSpan::new(start_byte, end_byte),
                             focus: None,
                             surrounds: false,
-                            late: false,
                             env,
                         });
                     }

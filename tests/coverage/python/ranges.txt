@@ -1430,3 +1430,154 @@ patterns:
 load("abc") #~ report
 guard(load("abc"))
 load(abc)
+
+=== range-first-match-removed-by-a-pattern-not
+--- rule
+patterns:
+  - pattern: |
+      a()
+      b()
+  - pattern: |
+      b()
+      c()
+  - patterns:
+      - pattern-either:
+          - pattern-inside: z()
+          - pattern: b()
+      - pattern-not: z()
+--- a.py
+a()
+b() #~ report
+c()
+z()
+
+=== range-first-match-not-removed
+--- rule
+patterns:
+  - pattern: |
+      a()
+      b()
+  - pattern: |
+      b()
+      c()
+  - patterns:
+      - pattern-either:
+          - pattern-inside: z()
+          - pattern: b()
+--- a.py
+a()
+b()
+c()
+z()
+
+=== range-first-match-removed-by-a-pattern-not-inside
+--- rule
+patterns:
+  - pattern: |
+      a()
+      b()
+  - pattern: |
+      b()
+      c()
+  - patterns:
+      - pattern-either:
+          - pattern-inside: z()
+          - pattern: b()
+      - pattern-not-inside: |
+          c()
+          ...
+          z()
+--- a.py
+a()
+b() #~ report
+c()
+z()
+
+=== range-first-match-removed-by-the-join
+--- rule
+patterns:
+  - pattern: |
+      a()
+      b()
+  - pattern: |
+      b()
+      c()
+  - patterns:
+      - pattern-either:
+          - pattern-inside: z()
+          - pattern: b()
+      - pattern-inside: |
+          a()
+          b()
+          c()
+--- a.py
+a()
+b() #~ report
+c()
+z()
+
+=== range-first-match-removed-by-the-focus
+--- rule
+patterns:
+  - pattern: |
+      a()
+      b()
+  - pattern: |
+      b()
+      c()
+  - patterns:
+      - pattern-either:
+          - pattern-inside: k($F)
+          - pattern: $F()
+      - focus-metavariable: $F
+--- a.py
+k(h)
+a()
+b() #~ report
+c()
+
+=== range-matches-of-one-pattern-from-the-end
+--- rule
+patterns:
+  - pattern: |
+      w(2)
+      c()
+  - patterns:
+      - pattern-either:
+          - pattern-inside: b()
+          - pattern: c()
+      - pattern-inside: |
+          w(...)
+          $M()
+  - pattern: |
+      c()
+      z()
+--- a.py
+w(1)
+b()
+w(2)
+c() #~ report
+z()
+
+=== range-matches-of-one-pattern-from-the-end-other-way
+--- rule
+patterns:
+  - pattern: |
+      w(2)
+      c()
+  - patterns:
+      - pattern-either:
+          - pattern-inside: b()
+          - pattern: c()
+      - pattern-inside: |
+          w(...)
+          $M()
+  - pattern: |
+      c()
+      z()
+--- a.py
+w(2)
+c()
+z()
+w(1)
+b()

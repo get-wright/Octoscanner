@@ -4,7 +4,7 @@ use crate::compiled_plan::{
     TokenBitSet, ast_kind_bit, ast_kind_index, op_words,
 };
 use crate::compiler::CompiledRuleSet;
-use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_late, of_either};
+use crate::matcher::{FileMatchOutput, MatchLimits, StructuralMatch, is_joined_late};
 use crate::names::{
     Binding, Doubt, Same, bindings_equal, doubts_between, imported_matches, is_doubted, same_import,
 };
@@ -21,6 +21,7 @@ use octo_core::{
     RuleId, RuleMode, TaintClauseKind, literal_equal,
 };
 use rustc_hash::FxHashSet;
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
@@ -411,14 +412,18 @@ impl<'a> OptRuleMatcher<'a> {
                 slot_count,
                 patterns,
                 surrounds,
+                ordered,
             } => {
                 let Some(pref) = patterns.iter().find(|p| p.language == self.ast.language) else {
                     return Vec::new();
                 };
                 let mut hits = self.eval_pattern_ref(pref, *slot_count as usize);
                 hits.retain(|hit| !surely || hit.env.doubts.is_empty());
-                hits.iter_mut()
-                    .for_each(|hit| (hit.surrounds, hit.late) = (*surrounds, *surrounds));
+                hits.iter_mut().for_each(|hit| hit.surrounds = *surrounds);
+                // The later ones come first, and the longer ones of those that start together.
+                if *ordered {
+                    hits.sort_by_key(|hit| Reverse(hit.span));
+                }
                 hits
             }
             CompiledFormulaPlan::Either {
@@ -433,9 +438,9 @@ impl<'a> OptRuleMatcher<'a> {
                     }
                     // Branch-local binding environments stay strictly isolated per alternative.
                     let hits = self.eval_formula(alt_plan, surely).into_iter();
-                    found.push(hits.map(|h| remap_hit(h, remap, sc)).collect());
+                    found.extend(hits.map(|h| remap_hit(h, remap, sc)));
                 }
-                of_either(found)
+                found
             }
             CompiledFormulaPlan::Conjunction {
                 slot_count,
@@ -460,7 +465,7 @@ impl<'a> OptRuleMatcher<'a> {
                     let (pos_plan, remap) = &positives[at];
                     let hits = self.eval_formula(pos_plan, surely).into_iter();
                     let mut hits: Vec<_> = hits.map(|h| remap_hit(h, remap, sc)).collect();
-                    let is_late = is_late(&hits);
+                    let is_late = is_joined_late(&hits);
                     if let Some(before) = before.replace(at) {
                         retain_overlapping(&mut hits, &unjoined[before].1);
                     }
@@ -471,9 +476,10 @@ impl<'a> OptRuleMatcher<'a> {
                 }
                 unjoined.sort_by_key(|&(is_late, _)| !is_late);
                 let (_, mut matches) = unjoined.pop().unwrap_or_default();
-                while let Some((_, mut hits)) = unjoined.pop() {
-                    let mut joined = self.join_nested(&mut matches, &mut hits);
-                    joined.extend(self.join_nested(&mut hits, &mut matches));
+                while let Some((_, hits)) = unjoined.pop() {
+                    // First what lies in `hits`, then what lies in `matches`.
+                    let mut joined = self.join_nested(&matches, &hits, |inner, _| inner);
+                    joined.extend(self.join_nested(&hits, &matches, |_, outer| outer));
                     if self.aborted() || joined.is_empty() {
                         return Vec::new();
                     }
@@ -492,7 +498,7 @@ impl<'a> OptRuleMatcher<'a> {
                     };
                     let mut inside_hits = self.eval_pattern_ref(iref, sc);
                     inside_hits.retain(|hit| !surely || hit.env.doubts.is_empty());
-                    matches = self.join_nested(&mut matches, &mut inside_hits);
+                    matches = self.join_nested(&matches, &inside_hits, |inner, _| inner);
                     if self.aborted() || matches.is_empty() {
                         return Vec::new();
                     }
@@ -551,11 +557,11 @@ impl<'a> OptRuleMatcher<'a> {
                     else {
                         continue;
                     };
-                    let mut around = self.eval_pattern_ref(nref, sc);
+                    let around = self.eval_pattern_ref(nref, sc);
                     let mut excluded = vec![false; matches.len()];
                     let ast = self.ast;
-                    self.for_nested(&mut matches, &mut around, |at, hit, neg| {
-                        excluded[at] = excludes(ast, &neg.env, &hit.env, surely);
+                    self.for_nested(&matches, &around, |at, neg| {
+                        excluded[at] = excludes(ast, &around[neg].env, &matches[at].env, surely);
                         excluded[at]
                     });
                     if self.aborted() {
@@ -592,47 +598,57 @@ impl<'a> OptRuleMatcher<'a> {
     }
 
     /// The hits of `inner` that lie in a hit of `outer` and bind the same, once for each such hit.
-    fn join_nested(&mut self, inner: &mut [MatchHit], outer: &mut [MatchHit]) -> Vec<MatchHit> {
+    /// They come in the order of the places that `by` takes, `inner` or `outer`, then of the others.
+    fn join_nested(
+        &mut self,
+        inner: &[MatchHit],
+        outer: &[MatchHit],
+        by: impl Fn(usize, usize) -> usize,
+    ) -> Vec<MatchHit> {
         let ast = self.ast;
         let mut joined = Vec::new();
-        self.for_nested(inner, outer, |_, hit, around| {
-            if hit.may_lie_in(around)
-                && let Some(env) = merge_slots(ast, &hit.env, &around.env)
+        self.for_nested(inner, outer, |at, around| {
+            let (hit, other) = (&inner[at], &outer[around]);
+            if hit.may_lie_in(other)
+                && let Some(env) = merge_slots(ast, &hit.env, &other.env)
             {
-                joined.push(hit.inside(around, env));
+                joined.push((at, around, hit.inside(other, env)));
             }
             false
         });
-        joined
+        joined.sort_unstable_by_key(|&(at, around, _)| (by(at, around), at, around));
+        joined.into_iter().map(|(_, _, hit)| hit).collect()
     }
 
-    /// Calls `visit` for each hit of `inner`, with its place, and each hit of `outer` that it lies in,
-    /// until `visit` says that this one is settled. Sorts both lists, then sweeps over them.
+    /// Calls `visit` with the place of each hit of `inner` and of each hit of `outer` that it lies in,
+    /// until `visit` says that this one is settled. Sweeps over both by range.
     fn for_nested(
         &mut self,
-        inner: &mut [MatchHit],
-        outer: &mut [MatchHit],
-        mut visit: impl FnMut(usize, &MatchHit, &MatchHit) -> bool,
+        inner: &[MatchHit],
+        outer: &[MatchHit],
+        mut visit: impl FnMut(usize, usize) -> bool,
     ) {
         if outer.is_empty() {
             return;
         }
-        sort_hits_by_range(inner);
-        sort_hits_by_range(outer);
+        let by_range = |hits: &[MatchHit]| {
+            let mut places: Vec<_> = (0..hits.len()).map(|at| (hits[at].range(), at)).collect();
+            places.sort_unstable();
+            places
+        };
         // Those that start before the current hit and reach it.
-        let mut active: Vec<&MatchHit> = Vec::new();
-        let mut upcoming = outer.iter().peekable();
-        for (at, hit) in inner.iter().enumerate() {
-            let range = hit.range();
-            while let Some(around) = upcoming.next_if(|o| o.range().start <= range.start) {
+        let mut active: Vec<(ByteSpan, usize)> = Vec::new();
+        let mut upcoming = by_range(outer).into_iter().peekable();
+        for (range, at) in by_range(inner) {
+            while let Some(around) = upcoming.next_if(|(outer, _)| outer.start <= range.start) {
                 active.push(around);
             }
-            active.retain(|around| around.range().end >= range.start);
-            for around in &active {
+            active.retain(|(outer, _)| outer.end >= range.start);
+            for &(outer, around) in &active {
                 if !self.tick() {
                     return;
                 }
-                if around.range().contains(range) && visit(at, hit, around) {
+                if outer.contains(range) && visit(at, around) {
                     break;
                 }
             }
@@ -1625,7 +1641,6 @@ fn remap_cached_hit(ch: &CachedPatternHit, remap: &[u16], target_slots: usize) -
         span: ch.span,
         focus: None,
         surrounds: false,
-        late: false,
         env: remap_env(&ch.env, remap, target_slots),
     }
 }
