@@ -1262,3 +1262,57 @@ pattern-sinks:
 class A:
     def h(self):
         y = src() #~ clean, gap no-issue: `...` in a class body reaches into methods
+
+=== range-mixed-either-pattern-first
+--- rule
+patterns:
+  - pattern-either:
+      - pattern: |
+          c()
+          d()
+      - pattern-inside: |
+          b()
+          c()
+  - pattern-inside: |
+      a()
+      b()
+      c()
+      d()
+  - pattern: |
+      b()
+      c()
+      d()
+      e()
+--- a.py
+a()
+b()
+c() #~ report
+d()
+e()
+
+=== range-mixed-either-inside-first
+--- rule
+patterns:
+  - pattern-either:
+      - pattern-inside: |
+          b()
+          c()
+      - pattern: |
+          c()
+          d()
+  - pattern-inside: |
+      a()
+      b()
+      c()
+      d()
+  - pattern: |
+      b()
+      c()
+      d()
+      e()
+--- a.py
+a()
+b()
+c()
+d()
+e()

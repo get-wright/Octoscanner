@@ -449,7 +449,9 @@ impl<'a> OptRuleMatcher<'a> {
                 let sc = *slot_count as usize;
                 // 1. Of two positive terms, one has to match inside the other. They are joined from last
                 // to first, which only counts where two matches overlap and neither lies in the other.
-                let mut unjoined: Vec<Vec<MatchHit>> = vec![Vec::new(); positives.len()];
+                // A term comes after the others if the first of its matches can only lie around them.
+                let mut unjoined: Vec<(bool, Vec<MatchHit>)> =
+                    vec![(false, Vec::new()); positives.len()];
                 // What is left lies in a match of each term, so those that share no code with the
                 // term before are of no use. Only this matcher drops them; the naive one shows that
                 // nothing gets lost. The broad terms wait until this leaves out the most.
@@ -460,16 +462,18 @@ impl<'a> OptRuleMatcher<'a> {
                     let (pos_plan, remap) = &positives[at];
                     let hits = self.eval_formula(pos_plan, surely).into_iter();
                     let mut hits: Vec<_> = hits.map(|h| remap_hit(h, remap, sc)).collect();
+                    let is_around = hits.first().is_some_and(|hit| hit.surrounds);
                     if let Some(before) = before.replace(at) {
-                        retain_overlapping(&mut hits, &unjoined[before]);
+                        retain_overlapping(&mut hits, &unjoined[before].1);
                     }
                     if self.aborted() || hits.is_empty() {
                         return Vec::new();
                     }
-                    unjoined[at] = hits;
+                    unjoined[at] = (is_around, hits);
                 }
-                let mut matches = unjoined.pop().unwrap_or_default();
-                while let Some(mut hits) = unjoined.pop() {
+                unjoined.sort_by_key(|&(is_around, _)| !is_around);
+                let (_, mut matches) = unjoined.pop().unwrap_or_default();
+                while let Some((_, mut hits)) = unjoined.pop() {
                     let mut joined = self.join_nested(&mut matches, &mut hits);
                     joined.extend(self.join_nested(&mut hits, &mut matches));
                     if self.aborted() || joined.is_empty() {

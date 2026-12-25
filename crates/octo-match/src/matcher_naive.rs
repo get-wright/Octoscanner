@@ -160,13 +160,18 @@ impl<'a> RuleMatcher<'a> {
                 focus_metavariable,
             } => {
                 let mut current: Option<Vec<MatchHit>> = None;
+                let mut terms: Vec<Vec<MatchHit>> = Vec::new();
+                for pos in positives {
+                    terms.push(self.eval_formula(pos, surely));
+                }
+                if self.aborted() {
+                    return Vec::new();
+                }
 
                 // 1. Of two positive terms, one has to match inside the other, from last to first.
-                for pos in positives.iter().rev() {
-                    let hits = self.eval_formula(pos, surely);
-                    if self.aborted() {
-                        return Vec::new();
-                    }
+                // Those whose first match can only lie around others come after the rest.
+                terms.sort_by_key(|hits| hits.first().is_none_or(|hit| !hit.surrounds));
+                for hits in terms.into_iter().rev() {
                     current = Some(match current {
                         None => hits,
                         Some(prev) => {

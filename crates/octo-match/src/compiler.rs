@@ -1340,7 +1340,6 @@ fn compile_conjunction(
     }
 
     let mut positives = Vec::new();
-    let mut insides = Vec::new();
     let mut nots = Vec::new();
     let mut not_insides = Vec::new();
     let mut focus: Option<(String, saphyr_parser::Span)> = None;
@@ -1353,20 +1352,13 @@ fn compile_conjunction(
         };
 
         match clause_key {
-            "pattern" | "patterns" | "pattern-either" => {
+            "pattern" | "patterns" | "pattern-either" | "pattern-inside" => {
                 saw_positive = true;
                 if let Some((formula, term_bound)) =
                     compile_positive_formula(clause_key, clause_val, ctx)
                 {
                     bound.extend(term_bound);
                     positives.push(formula);
-                }
-            }
-            "pattern-inside" => {
-                saw_positive = true;
-                if let Some((patterns, inside_bound)) = compile_pattern_scalar(clause_val, ctx) {
-                    bound.extend(inside_bound);
-                    insides.push(patterns);
                 }
             }
             "pattern-not" | "pattern-not-inside" => {
@@ -1445,16 +1437,19 @@ fn compile_conjunction(
         return None;
     }
 
-    // Where nothing else has to match, the smallest of those around is the match.
-    if positives.iter().all(CompiledFormula::may_surround) {
-        let surrounding = |patterns| CompiledFormula::Pattern {
-            patterns,
-            surrounds: true,
-        };
-        positives.extend(insides.drain(..).map(surrounding));
+    // Next to terms that all have a range of their own, a `pattern-inside` only filters. Otherwise
+    // it is a term like the others, and its range can be the smallest.
+    let has_range = |formula: &CompiledFormula| !formula.may_surround();
+    let is_plain = |formula: &CompiledFormula| matches!(formula, CompiledFormula::Pattern { .. });
+    let mut insides = Vec::new();
+    if positives.iter().any(has_range) && positives.iter().all(|f| has_range(f) || is_plain(f)) {
+        let (terms, filters): (Vec<_>, Vec<_>) = positives.into_iter().partition(has_range);
+        positives = terms;
+        insides.extend(filters.into_iter().filter_map(|filter| match filter {
+            CompiledFormula::Pattern { patterns, .. } => Some(patterns),
+            _ => None,
+        }));
     }
-    // They are joined last, because what the others leave has to lie inside of these.
-    positives.sort_by_key(|formula| !formula.may_surround());
 
     let focus_metavariable = if let Some((mv, mv_span)) = focus {
         if !bound.contains(&mv) {

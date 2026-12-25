@@ -1292,6 +1292,40 @@ fn watch_finds_sinks_inside_other_patterns_like_a_cold_scan() {
     }
 }
 
+/// What a name in `pattern-not-inside` stands for can change with another file.
+#[test]
+fn watch_follows_pattern_not_inside_like_a_cold_scan() {
+    let dir = TempDir::new("not_inside");
+    let sink = "      - patterns:\n          - pattern: run(...)\n          - pattern-not-inside: lib.guard(...)\n";
+    let rules = dir.write(
+        "rules.yaml",
+        &format!(
+            "rules:\n  - id: r\n    languages: [python]\n    mode: taint\n    message: m\n    severity: ERROR\n    \
+             pattern-sources: [{{pattern: src(...)}}]\n    pattern-sinks:\n{sink}"
+        ),
+    );
+    dir.write("src/a.py", "from names import guard\nguard(run(src()))\n");
+    dir.write("src/names.py", "from lib import guard\n");
+    let src = dir.path().join("src");
+    let (watch, first) = Watch::spawn(&rules, &src, &[], &[]);
+    assert_eq!(finding_count(&first), 0);
+    for (file, code, findings) in [
+        ("src/names.py", "from other import guard\n", 1),
+        ("src/names.py", "from lib import guard\n", 0),
+        ("src/a.py", "from names import guard\nrun(src())\n", 1),
+        (
+            "src/a.py",
+            "from names import guard\nguard(g(run(src())))\n",
+            0,
+        ),
+    ] {
+        dir.write(file, code);
+        let (_, cold) = cold_scan_json(&rules, &src, &[]);
+        assert_eq!(finding_count(&cold), findings, "{code}");
+        watch.expect(code, &cold);
+    }
+}
+
 #[test]
 fn watch_reports_malformed_go_metadata_like_scan() {
     let dir = TempDir::new("go_metadata_error");

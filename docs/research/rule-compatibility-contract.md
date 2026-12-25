@@ -69,9 +69,9 @@ The [pinned evaluation strategy](https://github.com/semgrep/semgrep-docs/blob/d1
 3. Filter using negative matches.
 4. Apply focus using an existing positive binding's range. [Ranges](#ranges) has the details.
 
-YAML child order does not change this semantic ordering. The suite intentionally declares a negative before its positive pattern, and focus before the pattern that binds it.
+YAML child order does not change this semantic ordering. It only matters among positive patterns whose ranges overlap, see [Ranges](#ranges). The suite intentionally declares a negative before its positive pattern, and focus before the pattern that binds it.
 
-`pattern-not` is not a substitute for a containing exclusion: the suite verifies that a larger negative statement-sequence range does not remove a smaller positive call inside it. The supported profile does not include `pattern-not-inside`; report that key as unsupported instead of treating it like `pattern-not`.
+`pattern-not` is not a substitute for a containing exclusion: the suite verifies that a larger negative statement-sequence range does not remove a smaller positive call inside it. That is what `pattern-not-inside` is for.
 
 `pattern-either` unions alternative matches; branch binding environments must remain associated with their matches, not merged into a fictitious global binding. Deduplicate exact duplicate rule/range results for reporting, while preserving distinct matches needed by taint analysis.
 
@@ -185,7 +185,7 @@ Every match has one range of code. How the entries of a `patterns` combine, as S
 3. Three or more are combined from last to first: the last two, then their smaller range with the pattern before them, and so on. `pattern-inside` comes after all of them, wherever it is written. So the smallest range is reported, and two that lie side by side inside a third do not match. The order in the rule only matters where two ranges overlap and neither lies inside the other: for `start()`, `probe()`, `end()`, the patterns `start()` + `probe()`, `probe()` + `end()` and `probe()` match in this order, but not with `probe()` first.
 4. Each small match inside a large one is reported, and once however many large ones are around it.
 5. Each alternative of a `pattern-either` counts on its own.
-6. `pattern-inside` has to lie around the range that is left, or be the same. It is the range itself only where nothing else has to match: alone in a `patterns`, or as an alternative without a `pattern` beside it. Several of them combine like patterns do. A `patterns` or an alternative that has only `pattern-inside` lies around the others in the same way, unless a focus inside gives it a range of its own.
+6. `pattern-inside` has to lie around the range that is left, or be the same. It is the range itself only where nothing else has to match: alone in a `patterns`, or as an alternative without a `pattern` beside it. Several of them combine like patterns do. A `patterns` or an alternative that has only `pattern-inside` lies around the others in the same way, unless a focus inside gives it a range of its own. If a `pattern-either` has both kinds, the first of its matches in the file decides whether it is combined with the patterns or after them, which only matters where ranges overlap.
 7. `pattern-not` removes a match only when it has the same range, so it does not see the larger patterns. `pattern-not-inside` removes it when it has the same range or lies around it. Both compare the metavariables that the match has, and look at the range before the focus of their own `patterns` is applied.
 8. `focus-metavariable` leaves the smaller of the range and the code of the metavariable, and nothing where they lie apart. It is applied last. Of a `patterns` inside another one, the outer one sees only the range that is left.
 9. The range of a source, sink or sanitizer is found in the same way.
