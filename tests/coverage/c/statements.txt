@@ -369,3 +369,95 @@ int main() {
     strcpy((p = a) ? a : b, s);
     sink(a); //~ report
 }
+
+=== empty-body-keeps-the-writes
+int main() {
+    char a[9] = "", b[9] = "", c[9] = "", d[9] = "", e[9] = "", f[9] = "", *k = src();
+    int i = 2;
+    while (i-- && !strcpy(a, src())) ;
+    sink(a); //~ report
+    for (strcpy(b, src()); i > 5; i--) ;
+    sink(b); //~ report
+    for (i = 2; i-- && strcpy(c, src()); )
+        /* nothing */;
+    sink(c); //~ report
+    for (i = 2; i--; strcpy(d, src())) ;
+    sink(d); //~ report
+    do ; while (!strcpy(e, src()));
+    sink(e); //~ report
+    if (strcpy(f, src())) ;
+    sink(f); //~ report
+    while (!(k = "x")) ;
+    sink(k);
+}
+
+=== empty-body-sink-in-condition
+int main() {
+    int i = 2;
+    if (sink(src()), i) ; //~ report
+    if (sink("x"), i) ;
+    while (i--)
+        if (sink(src()), i) ; //~ report
+    while (sink(src()), 0) ; //~ report
+    for (sink(src()); sink("x"), 0; ) ; //~ report
+    for (; sink(src()), 0; ) ; //~ report
+    do ; while (sink(src()), 0); //~ report
+}
+
+=== empty-body-with-else
+int main() {
+    char *s = src(), *t = src(), *u = src();
+    int i = 1;
+    if (i) ; else s = "x";
+    sink(s); //~ report
+    if (!i) t = "x"; else ;
+    sink(t); //~ report
+    if ((u = "x")) ; else ;
+    sink(u);
+    if (!i) ;
+    else if (sink(src()), i) ; //~ report
+    else ;
+    if (!i) ;
+    else sink(src()); //~ report
+}
+
+=== empty-body-of-a-copy-loop
+void cp(char *d, const char *s) { while ((*d++ = *s++)) ; }
+void cpn(char *d, const char *s, int n) { for (; n-- && (*d = *s); d++, s++) ; }
+int main() {
+    char a[99] = "", b[99] = "", c[99] = "", k[9] = "x";
+    cp(a, src());
+    sink(a); //~ report
+    cpn(b, src(), 9);
+    sink(b); //~ report
+    cp(c, k);
+    sink(c);
+}
+
+=== empty-body-condition-is-searched
+--- rule
+pattern: copy($D, ...)
+--- a.c
+int main() {
+    int i = 2;
+    while (copy(1, i)) ; //~ report
+    if (copy(2, i)) ; //~ report
+    for (copy(3, i); copy(4, i); copy(5, i)) ; //~ report
+    do ; while (copy(6, i)); //~ report
+    if (i) ; else copy(7, i); //~ report
+    while (other(1, i)) ;
+}
+
+=== empty-body-after-a-syntax-error
+--- rule
+mode: taint
+pattern-sources:
+  - pattern: src(...)
+pattern-sinks:
+  - pattern: sink(...)
+--- a.c
+int main() {
+    char *s = src();
+    int i = 0;
+    if (i)) ; else sink(s); //~ report
+}
