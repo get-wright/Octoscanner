@@ -393,6 +393,47 @@ func moved(isOn bool) {
 	sink(z.Name)
 }
 
+func written(isOn bool) {
+	var x options
+	p := &x
+	func() { show(&p) }()
+	if isOn {
+		x.Name = "a"
+	}
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	x = options{}
+	sink(x.Name)
+	json.Unmarshal(text(src()), p)
+	sink(p.Name) //~ report
+}
+
+func otherWritten(isOn bool) {
+	var x, y, z options
+	p := &x
+	if isOn {
+		p = &y
+	}
+	y.Name = "a"
+	json.Unmarshal(text(src()), p)
+	sink(x.Name) //~ report
+	sink(y.Name) //~ report
+	sink(z.Name)
+}
+
+func inOtherWay(isOn bool) {
+	var x options
+	p := &x
+	pp := &p
+	func() { show(&p) }()
+	if isOn {
+		func() { show(pp) }()
+	} else {
+		json.Unmarshal(text(src()), p)
+	}
+	sink(x.Name) //~ report
+}
+
 func inLiteral() {
 	var x, y options
 	p, q := &x, &y

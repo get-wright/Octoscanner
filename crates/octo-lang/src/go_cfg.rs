@@ -966,7 +966,7 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
                     .certain()
                     .filter(|&pointer| self.may_move_unseen(pointer));
                 for pointer in movable.collect::<Vec<_>>() {
-                    joined.doubt_which(pointer);
+                    joined.doubt_unless_known(pointer);
                 }
                 joined
             }
@@ -2053,9 +2053,8 @@ impl<'a, 'r> CfgBuilder<'a, 'r> {
     fn doubt(&mut self, pointer: SymbolId) {
         if self.pointers.get(pointer).is_some() {
             self.update_pointer(pointer);
-            self.pointers.set_possible(pointer, BTreeSet::new());
         }
-        self.pointers.set_uncertain(pointer);
+        self.pointers.doubt(pointer);
     }
 
     /// The variable at the end of `var`, `*var`, `**var` and so on.
