@@ -191,10 +191,11 @@ struct FsWorkspaceSource {
     rel_to_abs: Mutex<FxHashMap<String, PathBuf>>,
     abs_to_rel: Mutex<FxHashMap<PathBuf, String>>,
     ignore_matcher: Mutex<Option<CachedIgnoreMatcher>>,
-    /// The roots, if all of them are files.
     single_file_roots: BTreeSet<PathBuf>,
     /// Default exclusions found by the last successful discovery.
     skipped: Mutex<Vec<String>>,
+    /// Whether the watcher polls.
+    polling: AtomicBool,
     /// The roots that were missing at the last discovery.
     missing_roots: Mutex<Vec<PathBuf>>,
     /// The ignore files that the user was last told about.
@@ -213,9 +214,13 @@ impl FsWorkspaceSource {
         cancel: Arc<AtomicBool>,
     ) -> Self {
         let mut single_file_roots = BTreeSet::new();
-        if roots.iter().all(|r| r.is_file()) {
-            let canon = |r: &PathBuf| fs::canonicalize(r).unwrap_or_else(|_| r.clone());
-            single_file_roots.extend(roots.iter().map(canon));
+        for r in &roots {
+            if let Ok(meta) = fs::metadata(r)
+                && meta.is_file()
+            {
+                let canon = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+                single_file_roots.insert(canon);
+            }
         }
         Self {
             roots,
@@ -229,13 +234,19 @@ impl FsWorkspaceSource {
             ignore_matcher: Mutex::new(None),
             single_file_roots,
             skipped: Mutex::new(Vec::new()),
+            polling: AtomicBool::new(false),
             missing_roots: Mutex::new(Vec::new()),
             unused_ignore_files: Mutex::new(BTreeSet::new()),
             cancel,
         }
     }
 
+    /// The roots that count as empty because they are missing. Only polling notices when such a
+    /// root is back, so without it the discovery fails instead.
     fn find_missing_roots(&self) -> Vec<PathBuf> {
+        if !self.polling.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let missing = self.roots.iter().filter(|root| path_is_missing(root));
         missing.cloned().collect()
     }
@@ -298,7 +309,13 @@ impl FsWorkspaceSource {
 
     fn rel_for_abs(&self, abs: &Path) -> Option<String> {
         let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.to_path_buf());
-        if !self.single_file_roots.is_empty() && !self.single_file_roots.contains(&canon) {
+        if !self.single_file_roots.is_empty()
+            && !self.single_file_roots.contains(&canon)
+            && self
+                .roots
+                .iter()
+                .all(|r| fs::metadata(r).is_ok_and(|m| m.is_file()))
+        {
             return None;
         }
         if let Ok(guard) = self.abs_to_rel.lock()
@@ -390,9 +407,7 @@ impl WorkspaceSource for FsWorkspaceSource {
     }
 
     fn is_target(&self, rel_path: &str) -> bool {
-        let abs = self.abs_for_rel(rel_path);
-        let has = |root| fs::canonicalize(root).is_ok_and(|root| abs.starts_with(root));
-        self.roots.iter().any(has) && !self.is_ignored_by_ignore_files(&abs)
+        !self.is_ignored_by_ignore_files(&self.abs_for_rel(rel_path))
     }
 }
 
@@ -1123,7 +1138,6 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
     let backend = raw_watcher.backend_name();
     let mut os_adapter =
         OsWatchAdapter::new(raw_watcher, watch_roots, poll_interval, Arc::clone(&cancel));
-    let mut opened_without = Vec::new();
     let classifier = WatchClassifier::new(&config, &probe_root);
 
     // Emit initial cycle (cycle 0).
@@ -1161,12 +1175,12 @@ pub fn run_watch(config: WatchConfig) -> ExitCode {
             eprintln!("cancelled: watch interrupted by signal");
             return ExitCode::from(130);
         }
-        // The watch on a missing path has ended, and no event may say that the path is back.
+        fs_source
+            .polling
+            .store(os_adapter.is_polling(), Ordering::Relaxed);
         let missing = fs_source.find_missing_roots();
         let listed = fs_source.missing_roots.lock().is_ok_and(|m| *m == missing);
-        if !listed || missing != opened_without {
-            os_adapter.reopen(force_polling);
-            opened_without = missing;
+        if !listed {
             initial_events.push(RawWatchEvent::Overflow);
         }
         if initial_events.is_empty() {

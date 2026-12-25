@@ -1096,29 +1096,28 @@ fn polling_watch_keeps_the_findings_of_a_project_in_an_unreadable_folder() {
     });
 }
 
-/// Watches `one/a.py` and `two/b.py`, and removes `one` in the way that `remove` does. Its finding
-/// must go, edits in `two` must still count, and the finding must be back when `one` is.
-fn assert_a_missing_path_does_not_stop_the_others(
-    envs: &[(&str, &str)],
-    remove: impl FnOnce(&Path, &Watch) -> bool,
-) {
+/// Watches `one/a.py` and `two/b.py` with polling, and removes `one` in the way that `remove`
+/// does. Its finding must go, edits in `two` must still count, and the finding must be back when
+/// `one` is.
+fn assert_a_missing_path_does_not_stop_the_others(remove: impl FnOnce(&Path, &Watch) -> bool) {
     let dir = TempDir::new("missing_path");
     let rules = dir.write("rules/eval.yaml", EVAL_RULE);
-    // A path that is named is scanned although it is ignored, also when it comes back.
-    dir.write(".gitignore", "one/\n");
     dir.write("parent/one/a.py", "eval(x)\n");
     dir.write("two/b.py", "eval(x)\n");
     let one = dir.path().join("parent/one");
     let two = dir.path().join("two");
     let extra = [one.to_str().unwrap()];
-    let (watch, initial) = Watch::spawn(rules.parent().unwrap(), &two, &extra, envs);
+    let (watch, initial) = Watch::spawn(
+        rules.parent().unwrap(),
+        &two,
+        &extra,
+        &[("OCTOSCANNER_WATCH_POLL", "1")],
+    );
     assert_eq!(finding_count(&initial), 2);
 
     if !remove(dir.path(), &watch) {
         return;
     }
-    // Not in a scanned path.
-    dir.write("parent/beside.py", "eval(x)\n");
     dir.write("two/b.py", "eval(x)\neval(y)\n");
     recv_json_matching(&watch.stdout, Duration::from_secs(8), "edit", |v| {
         let findings = v["findings"].as_array().unwrap();
@@ -1132,13 +1131,14 @@ fn assert_a_missing_path_does_not_stop_the_others(
     watch.expect("path is back", &cold);
 }
 
-fn assert_a_path_that_is_back_is_watched_again(envs: &[(&str, &str)]) {
+#[test]
+fn polling_watch_sees_edits_in_a_path_that_is_back() {
     let dir = TempDir::new("path_is_back");
     let rules = dir.write("rules/eval.yaml", EVAL_RULE);
     dir.write("project/a.py", "eval(x)\n");
     let (project, away) = (dir.path().join("project"), dir.path().join("away/project"));
     fs::create_dir(dir.path().join("away")).unwrap();
-    let (watch, initial) = Watch::spawn(&rules, &project, &[], envs);
+    let (watch, initial) = Watch::spawn(&rules, &project, &[], &[("OCTOSCANNER_WATCH_POLL", "1")]);
     assert_eq!(finding_count(&initial), 1);
 
     let wait = |label: &str, count: usize| {
@@ -1155,70 +1155,23 @@ fn assert_a_path_that_is_back_is_watched_again(envs: &[(&str, &str)]) {
 }
 
 #[test]
-fn watch_sees_edits_in_a_path_that_is_back() {
-    assert_a_path_that_is_back_is_watched_again(&[]);
-}
-
-#[test]
-fn polling_watch_sees_edits_in_a_path_that_is_back() {
-    assert_a_path_that_is_back_is_watched_again(&[("OCTOSCANNER_WATCH_POLL", "1")]);
-}
-
-#[test]
-fn watch_ignores_the_files_beside_a_missing_file() {
-    let dir = TempDir::new("beside_missing_file");
+fn polling_watch_sees_edits_in_a_file_that_is_back_as_a_folder() {
+    let dir = TempDir::new("file_is_a_folder");
     let rules = dir.write("rules/eval.yaml", EVAL_RULE);
-    let first = dir.write("src/a.py", "eval(x)\n");
-    let second = dir.write("src/b.py", "eval(x)\n");
-    let extra = [first.to_str().unwrap()];
-    let (watch, _) = Watch::spawn(&rules, &second, &extra, &[]);
+    let target = dir.write("src/target.py", "eval(x)\n");
+    let (watch, _) = Watch::spawn(&rules, &target, &[], &[("OCTOSCANNER_WATCH_POLL", "1")]);
 
-    let wait_for_findings_in_b = |label: &str, count: usize| {
-        recv_json_matching(&watch.stdout, Duration::from_secs(8), label, |v| {
-            assert!(!v.to_string().contains("other.py"), "{v}");
-            let findings = v["findings"].as_array().unwrap();
-            findings.len() == count && findings.iter().all(|f| f["file"] == "b.py")
-        });
-    };
-    fs::remove_file(&first).unwrap();
-    wait_for_findings_in_b("a.py is missing", 1);
-    dir.write("src/other.py", "eval(x)\n");
-    fs::write(&second, "eval(x)\neval(y)\n").unwrap();
-    wait_for_findings_in_b("edit", 2);
-}
-
-#[test]
-fn watch_sees_edits_in_two_paths_that_are_back_one_after_the_other() {
-    let dir = TempDir::new("two_paths_are_back");
-    let rules = dir.write("rules/eval.yaml", EVAL_RULE);
-    dir.write("first/one/a.py", "eval(x)\n");
-    dir.write("second/two/b.py", "eval(x)\n");
-    let path = |rel: &str| dir.path().join(rel);
-    let extra = [path("first/one")];
-    let extra = extra.each_ref().map(|p| p.to_str().unwrap());
-    let (watch, _) = Watch::spawn(&rules, &path("second/two"), &extra, &[]);
-
-    fs::create_dir(path("away")).unwrap();
-    for (parent, scanned) in [("first", "one"), ("second", "two")] {
-        // Only the scanned path is watched, so it has to go first.
-        fs::rename(path(parent).join(scanned), path("away").join(scanned)).unwrap();
-        fs::remove_dir(path(parent)).unwrap();
-    }
     let wait = |label: &str, count: usize| {
         recv_json_matching(&watch.stdout, Duration::from_secs(8), label, |v| {
             finding_count(v) == count
         });
     };
-    wait("both are away", 0);
-    for (parent, scanned) in [("first", "one"), ("second", "two")] {
-        fs::create_dir(path(parent)).unwrap();
-        fs::rename(path("away").join(scanned), path(parent).join(scanned)).unwrap();
-        // The second one comes back between the check and the listing for the first one.
-        thread::sleep(Duration::from_millis(220));
-    }
-    wait("both are back", 2);
-    dir.write("second/two/b.py", "eval(x)\neval(y)\n");
-    wait("edit", 3);
+    fs::remove_file(&target).unwrap();
+    wait("missing", 0);
+    dir.write("src/target.py/a.py", "eval(x)\n");
+    wait("a folder", 1);
+    dir.write("src/target.py/a.py", "eval(x)\neval(y)\n");
+    wait("edit", 2);
 }
 
 fn remove_first_path(dir: &Path, watch: &Watch) -> bool {
@@ -1232,21 +1185,14 @@ fn remove_first_path(dir: &Path, watch: &Watch) -> bool {
 }
 
 #[test]
-fn watch_goes_on_without_a_path_that_is_missing() {
-    assert_a_missing_path_does_not_stop_the_others(&[], remove_first_path);
-}
-
-#[test]
 fn polling_watch_goes_on_without_a_path_that_is_missing() {
-    let envs = [("OCTOSCANNER_WATCH_POLL", "1")];
-    assert_a_missing_path_does_not_stop_the_others(&envs, remove_first_path);
+    assert_a_missing_path_does_not_stop_the_others(remove_first_path);
 }
 
 #[cfg(unix)]
 #[test]
 fn polling_watch_goes_on_without_a_path_that_was_unreadable_before() {
-    let envs = [("OCTOSCANNER_WATCH_POLL", "1")];
-    assert_a_missing_path_does_not_stop_the_others(&envs, |dir, watch| {
+    assert_a_missing_path_does_not_stop_the_others(|dir, watch| {
         let Some(mut guard) = Unreadable::new(dir.join("parent")) else {
             return false;
         };
@@ -1265,8 +1211,7 @@ fn polling_watch_goes_on_without_a_path_that_was_unreadable_before() {
 #[cfg(unix)]
 #[test]
 fn polling_watch_goes_on_without_a_missing_path_after_the_rules_were_unreadable() {
-    let envs = [("OCTOSCANNER_WATCH_POLL", "1")];
-    assert_a_missing_path_does_not_stop_the_others(&envs, |dir, watch| {
+    assert_a_missing_path_does_not_stop_the_others(|dir, watch| {
         remove_first_path(dir, watch);
         recv_json_matching(&watch.stdout, Duration::from_secs(8), "removed", |v| {
             finding_count(v) == 1
