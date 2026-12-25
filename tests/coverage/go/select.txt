@@ -1,0 +1,869 @@
+=== select-receive-forms
+package m
+
+func f(c, e, g chan string) {
+	d := src()
+	v, ok := "", false
+	select {
+	case v := <-c:
+		sink(v)
+		sink(d) //~ report
+	case v, ok := <-e:
+		sink(v)
+		sink(ok)
+		sink(d + "!") //~ report
+	case v, ok = <-g:
+		sink(d + v) //~ report
+	default:
+		sink("a" + d) //~ report
+	}
+	use(v, ok)
+}
+
+=== select-send
+package m
+
+func f(c, e chan string) {
+	d := src()
+	select {
+	case c <- "a":
+		sink(d) //~ report
+	case e <- d:
+		d = "b"
+		sink(d)
+	}
+}
+
+=== select-receive-overwrites
+package m
+
+func f(c chan string) {
+	d, e, g := src(), src(), src()
+	select {
+	case d = <-c:
+		sink(d)
+		sink(e) //~ report
+	case e, _ = <-c:
+		sink(e)
+		sink(d) //~ report
+	case v := <-c:
+		g := v
+		sink(g)
+	}
+	sink(g) //~ report
+}
+
+=== select-receive-overwrites-in-every-case
+package m
+
+func f(c, e chan string) {
+	d := src()
+	select {
+	case d = <-c:
+	case d = <-e:
+	}
+	sink(d)
+}
+
+=== select-default-keeps-value
+package m
+
+func f(c, e chan string) {
+	d := src()
+	select {
+	case <-c:
+		d = "a"
+	case <-e:
+		d = "b"
+	default:
+	}
+	sink(d) //~ report
+}
+
+=== select-default-cleans-too
+package m
+
+func f(c chan string) {
+	d := src()
+	select {
+	default:
+		d = "a"
+	case <-c:
+		d = "b"
+	}
+	sink(d)
+}
+
+=== select-returns-in-the-other-cases
+package m
+
+func f(c, e chan string) {
+	d := src()
+	select {
+	case <-c:
+		d = "a"
+	case <-e:
+		return
+	}
+	sink(d)
+}
+
+=== select-evaluates-every-channel
+package m
+
+func w(s string) chan string {
+	sink(s) //~ report
+	return make(chan string, 1)
+}
+
+func x(s string) string {
+	sink(s) //~ report
+	return "a"
+}
+
+func y(s string) chan string {
+	sink(s)
+	return make(chan string, 1)
+}
+
+func f(c chan string) {
+	select {
+	case <-w(src()):
+		return
+	case y("a") <- x(src()):
+		return
+	default:
+	}
+}
+
+=== select-evaluates-before-it-chooses
+package m
+
+type T struct{ d, e string }
+
+func (t *T) fill() chan string {
+	t.d = src()
+	return make(chan string, 1)
+}
+
+func f(c chan string) {
+	t := &T{}
+	select {
+	case <-c:
+		sink(t.d) //~ report
+		sink(t.e)
+	case <-t.fill():
+	default:
+	}
+}
+
+=== select-target-is-evaluated-after-it-chooses
+package m
+
+func at(s string) int {
+	sink(s) //~ report
+	return 0
+}
+
+func f(c chan string) {
+	parts, d := []string{""}, "a"
+	select {
+	case parts[at(d)] = <-c:
+	default:
+		d = src()
+		parts[at(d)] = d
+	}
+	sink(parts[0]) //~ report
+}
+
+=== select-break
+package m
+
+func f(c, e chan string) {
+	d := src()
+	select {
+	case <-c:
+		if len(d) > 2 {
+			break
+		}
+		d = "a"
+	case <-e:
+		d = "b"
+	}
+	sink(d) //~ report
+}
+
+=== select-break-after-clean
+package m
+
+func f(c, e chan string) {
+	d := src()
+	select {
+	case v := <-c:
+		d = "a"
+		if v == "" {
+			break
+		}
+		sink(d)
+	case <-e:
+		d = "b"
+	}
+	sink(d)
+}
+
+=== select-in-loop
+package m
+
+func f(c, e chan string) {
+	d := ""
+	for i := 0; i < 3; i++ {
+		select {
+		case <-c:
+			sink(d) //~ report
+		case <-e:
+			d = src()
+			continue
+		default:
+			d = "a"
+			break
+		}
+		sink("a")
+	}
+}
+
+=== select-leaves-labeled-loop
+package m
+
+func f(c, e chan string) {
+	d := "a"
+loop:
+	for {
+		select {
+		case <-c:
+			d = src()
+			break loop
+		case <-e:
+			d = src()
+			d = "b"
+			continue loop
+		default:
+			return
+		}
+	}
+	sink(d) //~ report
+}
+
+=== select-labeled
+package m
+
+func f(c, e chan string) {
+	d := src()
+choose:
+	select {
+	case <-c:
+		for {
+			if len(d) > 2 {
+				break choose
+			}
+			return
+		}
+	case <-e:
+		d = "a"
+	}
+	sink(d) //~ report
+}
+
+=== select-endless-loop-returns
+package m
+
+func g(c, e chan string) (string, string) {
+	d := src()
+	for {
+		select {
+		case <-c:
+			return "a", d
+		case <-e:
+			return "b", d
+		}
+	}
+}
+
+func f(c, e chan string) {
+	x, y := g(c, e)
+	sink(x)
+	sink(y) //~ report
+}
+
+=== select-without-cases
+package m
+
+func f(c chan string) {
+	d := src()
+	if len(d) > 100 {
+		select {}
+	}
+	sink(d) //~ report
+}
+
+=== select-without-cases-overwrites
+package m
+
+func f(c chan string) {
+	d := ""
+	if len(c) < 100 {
+		d = "a"
+	} else {
+		d = src()
+		select {}
+	}
+	sink(d)
+}
+
+=== select-without-cases-waits-for-others
+package m
+
+type S struct{ d, e string }
+
+func (s *S) serve() { sink(s.d) } //~ report
+
+func f() {
+	s := &S{}
+	s.d = src()
+	x := src()
+	go s.serve()
+	go func() {
+		sink(x) //~ report
+		sink(s.e)
+	}()
+	select {}
+}
+
+=== select-without-cases-in-a-goroutine
+package m
+
+import "time"
+
+type S struct{ d, e string }
+
+func fill(s *S) {
+	s.d = src()
+	select {}
+}
+
+func f() {
+	s := &S{}
+	go fill(s)
+	time.Sleep(20 * time.Millisecond)
+	sink(s.d) //~ report
+	sink(s.e)
+}
+
+=== select-without-cases-pointer
+package m
+
+import "time"
+
+func f() {
+	x := ""
+	p := &x
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		sink(*p) //~ report
+	}()
+	x = src()
+	select {}
+}
+
+=== select-without-cases-after-defer
+package m
+
+func w(s string) { sink(s) } //~ clean, gap no-issue: a deferred call before a `select {}`
+
+func f(c string) {
+	defer w("a")
+	if len(c) > 1000 {
+		defer w(src())
+		select {}
+	}
+}
+
+=== select-in-function-literal-that-returns-constants
+package m
+
+type R struct {
+	done chan string
+	name string
+}
+
+func f(c chan string) {
+	q := func(r R) string {
+		select {
+		case <-r.done:
+			return "a"
+		default:
+			return "b"
+		}
+	}
+	p := func(r R) string {
+		select {
+		case <-r.done:
+			return "a"
+		default:
+			return r.name
+		}
+	}
+	sink(q(R{c, src()}))
+	sink(p(R{c, src()})) //~ report
+}
+
+=== select-receive-from-cleaned
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sanitizers: [{pattern: clean(...)}]
+pattern-sinks: [{pattern: <-$C}]
+--- a.go
+package m
+
+func f(p T, c chan string) {
+	d := src()
+	<-clean(d)
+	select {
+	case <-clean(d):
+	case <-p.d:
+	case v := <-clean(d):
+		use(v)
+	case <-get(d): //~ report
+	}
+}
+
+=== select-received-value-as-source
+--- rule
+mode: taint
+pattern-sources: [{pattern: <-$C}]
+pattern-sinks: [{pattern: sink(...)}]
+--- a.go
+package m
+
+func f(c chan string) {
+	var w string
+	select {
+	case v := <-c:
+		sink(v) //~ report
+	case v, ok := <-c:
+		sink(v) //~ report
+		sink(ok)
+	case w = <-c:
+		sink(w) //~ report
+	case <-c:
+		sink(w)
+	case c <- "a":
+		sink(w)
+	}
+	sink(w) //~ report
+}
+
+=== select-sent-value-as-sink
+--- rule
+mode: taint
+pattern-sources: [{pattern: src(...)}]
+pattern-sinks: [{pattern: $C <- $X}]
+--- a.go
+package m
+
+func f(c chan string) {
+	d := src()
+	select {
+	case c <- d: //~ report
+	case c <- "a":
+		d = "a"
+		c <- d
+	case v := <-c:
+		c <- v
+		c <- d //~ report
+	}
+}
+
+=== select-keeps-a-field-in-one-case
+package m
+
+type T struct{ y string }
+
+func f(c chan string) {
+	t, u := &T{y: src()}, &T{y: src()}
+	select {
+	case t.y = <-c:
+	default:
+	}
+	sink(t.y) //~ report
+	select {
+	case u.y = <-c:
+	}
+	sink(u.y)
+}
+
+=== select-defer
+package m
+
+func w(s string) { sink(s) } //~ report
+
+func v(s string) { sink(s) }
+
+func f(c, e chan string) {
+	select {
+	case <-c:
+		defer w(src())
+	case <-e:
+		defer v("a")
+	}
+}
+
+=== select-defer-before-continue
+package m
+
+func w(s string) { sink(s) } //~ report
+
+func v(s string) { sink(s) }
+
+func f(c chan string) {
+	for i := 0; i < 2; i++ {
+		if i == 0 {
+			defer w(src())
+			defer v("a")
+			select {
+			default:
+				continue
+			case <-c:
+				return
+			}
+		}
+	}
+}
+
+=== select-pointer
+package m
+
+type T struct{ d, e string }
+
+func f(c, e chan string) {
+	d, t := "", &T{d: src(), e: src()}
+	select {
+	case t.d = <-c:
+		p := &d
+		*p = src()
+		sink(d) //~ report
+		sink(t.d)
+		sink(t.e) //~ report
+	case <-e:
+		sink(d)
+	}
+	sink(d) //~ report
+}
+
+=== select-moves-pointer
+package m
+
+func toDirty(p **string) {
+	dirty := src()
+	*p = &dirty
+}
+
+func f(c, e chan string) {
+	x, y := "ok", src()
+	p, q := &x, &y
+	select {
+	case <-c:
+		toDirty(&p)
+		sink(*p) //~ report
+	case <-e:
+		sink(*p)
+	}
+	sink(*p) //~ report
+	sink(x)
+	select {
+	case <-c:
+		q = &x
+		sink(*q)
+	case <-e:
+		q = &x
+	}
+	sink(*q)
+	sink(y) //~ report
+}
+
+func fills(c chan string) {
+	x, y := "ok", "ok"
+	p := &x
+	select {
+	case <-c:
+		p = &y
+	default:
+	}
+	*p = src()
+	sink(x) //~ report
+	sink(y) //~ report
+	select {
+	case *p = <-c:
+	}
+	sink(*p)
+}
+
+=== select-scopes
+package m
+
+func f(c, e chan string) {
+	d := src()
+	select {
+	case d := <-c:
+		sink(d)
+	case e := <-e:
+		d := e
+		sink(d)
+	default:
+		sink(d) //~ report
+	}
+	sink(d) //~ report
+}
+
+=== select-nested
+package m
+
+func f(c, e chan string) {
+	d := src()
+	var never chan string
+	select {
+	case <-c:
+		select {
+		case <-never:
+			d = "a"
+		default:
+			sink(d) //~ report
+			d = "b"
+		}
+	case <-e:
+		d = "c"
+	}
+	sink(d)
+}
+
+=== select-function-literal-uses-received
+package m
+
+func f(c chan string) {
+	d := src()
+	select {
+	case v := <-c:
+		run(func() {
+			sink(v)
+			sink(d) //~ report
+		})
+	default:
+	}
+}
+
+=== select-goto-out-of-a-case
+package m
+
+func f(c, e chan string) {
+	d, g := src(), src()
+	select {
+	case <-c:
+		goto end
+	case <-e:
+		d = "a"
+	}
+	sink(d)
+	sink(g) //~ report
+	g = "b"
+end:
+	sink(d) //~ report
+	sink(g) //~ report
+}
+
+=== select-goto-back
+package m
+
+func f(c, e chan string) {
+	d, n := "", 0
+again:
+	sink(d) //~ report
+	n++
+	select {
+	case <-c:
+		if n < 3 {
+			d = src()
+			goto again
+		}
+		d = "a"
+	case <-e:
+		d = "b"
+	}
+	sink(d)
+}
+
+=== select-in-a-goroutine
+package m
+
+import "time"
+
+func f(c, e chan string) {
+	d, g := src(), ""
+	go func() {
+		select {
+		case <-c:
+			sink(d) //~ report
+		case v, ok := <-e:
+			sink(v)
+			sink(ok)
+		}
+		g = src()
+		sink(g) //~ report
+	}()
+	time.Sleep(20 * time.Millisecond)
+}
+
+=== select-in-a-stored-literal
+package m
+
+func f(c, e chan string) {
+	d, g := src(), ""
+	clean := func() {
+		select {
+		case d = <-c:
+		case <-e:
+			d = "a"
+		}
+		sink(d)
+	}
+	taint := func() {
+		select {
+		case <-c:
+			g = src()
+		default:
+		}
+	}
+	clean()
+	taint()
+	sink(g) //~ report
+}
+
+=== select-writes-through-two-pointers
+package m
+
+func fill(q **string, c, e chan string) {
+	select {
+	case <-c:
+		**q = src()
+	case <-e:
+	}
+}
+
+func move(q **string, c, e chan string) {
+	s := src()
+	select {
+	case <-c:
+		*q = &s
+	case <-e:
+	}
+}
+
+func receive(q **string, c chan string) {
+	select {
+	case **q = <-c:
+	}
+}
+
+func f(c, e chan string) {
+	x, y, z := "ok", "ok", "ok"
+	p, q, r := &x, &y, &z
+	fill(&p, c, e)
+	sink(x)  //~ report
+	sink(*p) //~ report
+	move(&q, c, e)
+	sink(y)
+	sink(*q) //~ report
+	receive(&r, c)
+	sink(z)
+	sink(*r)
+}
+
+=== select-moves-a-pointer-to-a-pointer
+package m
+
+func f(c, e chan string) {
+	x, y := "ok", "ok"
+	p, q := &x, &y
+	pp := &p
+	select {
+	case <-c:
+		pp = &q
+	case <-e:
+	}
+	**pp = src()
+	sink(x) //~ report
+	sink(y) //~ report
+}
+
+=== select-without-cases-keeps-defers-of-other-ways
+package m
+
+func w(s string) { sink(s) } //~ report
+
+func v(s string) { sink(s) } //~ report
+
+func f(c chan string) {
+	for i := 0; i < 2; i++ {
+		if i == 0 {
+			defer w(src())
+			if len(c) < 100 {
+				continue
+			}
+			select {}
+		}
+	}
+}
+
+func g(c chan string) {
+	for i := 0; i < 2; i++ {
+		if i == 0 {
+			defer v(src())
+			select {
+			case <-c:
+				continue
+			default:
+				if len(c) < 100 {
+					goto end
+				}
+				select {}
+			}
+		}
+	}
+end:
+}
+
+=== select-evaluates-a-channel-once
+package m
+
+func get(s string) chan string {
+	sink(s)
+	return make(chan string, 1)
+}
+
+func fill(p *string) chan string {
+	*p = src()
+	c := make(chan string, 1)
+	c <- "a"
+	return c
+}
+
+func f() {
+	x, y := "ok", "ok"
+	select {
+	case <-get(x):
+	case get(y) <- "a":
+	case <-fill(&x):
+		sink(x) //~ report
+	case <-fill(&y):
+		sink(y) //~ report
+	}
+}

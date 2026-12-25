@@ -209,7 +209,6 @@ C and C++:
 - Python: `$X[:$N]` also matches `a[n:]`, and `yield $X` also matches `yield from a`.
 - Python: a tuple written without parentheses as the whole pattern (`1, 2`, `$A, $B`) matches nothing, `print $X` does not match `print(x)`, and `print($X)` does not match the statement `print x`.
 - Go: `var $V struct { ... }` matches nothing.
-- Go: a `select` rule with one case matches only a `select` with one case.
 - C++: `$T $P` misses a parameter with a default value, which therefore cannot be a taint source either.
 - C++: `throw $X;` does not match a bare `throw;`, which Semgrep reports; write `throw;` as well.
 - C and C++: taint does not pass through `sizeof`, `alignof` or `offsetof`, and a source or sink inside the operand is ignored, because the operand is not evaluated. The same holds in C for the controlling expression of `_Generic`, and in C++ for `noexcept` and for `typeid` of a pointer or built-in type. `sizeof(int[n])` depends on `n`. The size of a variable declared as `int a[n]` also does, and its operand is evaluated, but the engine follows neither.

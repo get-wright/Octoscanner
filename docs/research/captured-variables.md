@@ -92,7 +92,7 @@ So if a body gives the argument to an unknown call, the result of the literal st
 These count as unknown calls too:
 
 - using the argument as a key, for reading (`return table[s]`) or writing (`m[s] = 1`),
-- sending it through a channel, and any statement that is not lowered, such as a Go `select`,
+- sending it through a channel, and any statement that is not lowered, such as a Go `go`,
 - passing it to a project function or a nested literal that gives it to an unknown call,
 - arguments beyond the last parameter (`a ...any`, `*a`, `**k`, C++ parameter packs).
 

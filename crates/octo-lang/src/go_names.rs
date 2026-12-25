@@ -121,16 +121,17 @@ pub(crate) fn resolve(
 fn declared(ast: &NormalizedAst, id: AstNodeId) -> Vec<(AstNodeId, Range<u32>)> {
     let (node, children) = (ast.node(id), ast.child_ids(id));
     let end = || {
-        let is_block = |&id: &AstNodeId| match ast.node(id).kind {
-            AstNodeKind::FunctionDef
-            | AstNodeKind::Lambda
-            | AstNodeKind::Block
-            | AstNodeKind::If
-            | AstNodeKind::Loop
-            | AstNodeKind::Switch
-            | AstNodeKind::Case => true,
-            AstNodeKind::Opaque(_) => ast.node_text(id).starts_with("case"),
-            _ => false,
+        let is_block = |&id: &AstNodeId| {
+            matches!(
+                ast.node(id).kind,
+                AstNodeKind::FunctionDef
+                    | AstNodeKind::Lambda
+                    | AstNodeKind::Block
+                    | AstNodeKind::If
+                    | AstNodeKind::Loop
+                    | AstNodeKind::Switch
+                    | AstNodeKind::Case
+            )
         };
         let mut around = std::iter::successors(node.parent, |&id| ast.node(id).parent);
         let block = around.find(is_block).unwrap_or(ast.root);
@@ -151,8 +152,8 @@ fn declared(ast: &NormalizedAst, id: AstNodeId) -> Vec<(AstNodeId, Range<u32>)> 
             Some(&first) => from(node.span.end, &targets(first)),
             None => Vec::new(),
         },
-        // `case v := <-c`, and `range`
-        AstNodeKind::Opaque(_) | AstNodeKind::Container => match *children {
+        // `range`
+        AstNodeKind::Container => match *children {
             [first, value]
                 if ast.text
                     [ast.node(first).span.end as usize..ast.node(value).span.start as usize]
