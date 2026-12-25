@@ -498,7 +498,8 @@ struct CCfgBuilder<'a, 'r> {
     global_vars: &'r FxHashSet<String>,
     /// Local address-of aliases (`p = &x`).
     addr_of: FxHashMap<VarBase, Alias>,
-    /// The aliases that the place lowered last goes through, each with what it stands for.
+    /// The aliases that were followed for the target of the current assignment, each with what it
+    /// stands for.
     followed: Vec<(VarBase, Lval)>,
     followed_writes: FollowedWrites,
     indirect_call_targets: BTreeMap<IlNodeId, Vec<String>>,
@@ -762,10 +763,7 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 // `x++`
                 [place] => {
                     if let Some(dst) = self.lower_lval(place) {
-                        let one = Rval::new(None, origin, RvalKind::Literal);
-                        let src = joined(self.ast, id, &dst, one);
-                        let step = IlInstrKind::Assign { dst, src };
-                        self.push_instr(Some(id), origin, false, false, step);
+                        self.push_step(id, dst);
                     }
                 }
                 _ => {}
@@ -857,6 +855,15 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         }
     }
 
+    /// Adds that `id`, which is `dst++` or the like, changes `dst`.
+    fn push_step(&mut self, id: AstNodeId, dst: Lval) {
+        let origin = self.node_origin(id);
+        let one = Rval::new(None, origin, RvalKind::Literal);
+        let src = joined(self.ast, id, &dst, one);
+        let step = IlInstrKind::Assign { dst, src };
+        self.push_instr(Some(id), origin, false, false, step);
+    }
+
     fn lower_declaration(&mut self, decl_id: AstNodeId) {
         let kids: Vec<AstNodeId> = self
             .ast
@@ -907,9 +914,16 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
         let origin = self.node_origin(id);
         let rhs_node = kids[1];
         let rhs_val = self.lower_expr(rhs_node);
-        self.followed.clear();
+        // `*p++ = v` also moves `p`.
+        if let Some(&pointer) = self.ast.child_ids(kids[0]).first()
+            && let pointer = without_casts(self.ast, pointer)
+            && self.ast.node(pointer).kind == AstNodeKind::AugAssign
+        {
+            self.lower_expr(pointer);
+        }
+        let around = std::mem::take(&mut self.followed);
         let target = self.lower_target(kids[0], rhs_node);
-        let followed = std::mem::take(&mut self.followed);
+        let followed = std::mem::replace(&mut self.followed, around);
         let Some((dst, is_part)) = target else {
             let lost = not_followed(rhs_val.clone());
             self.push_instr(None, origin, false, true, lost);
@@ -1543,8 +1557,13 @@ impl<'a, 'r> CCfgBuilder<'a, 'r> {
                 Rval::new(Some(id), origin, RvalKind::Container(items))
             }
             AstNodeKind::Conditional => self.lower_either(id),
-            // `x++` leaves the taint of `x` as it is.
+            // `x++` leaves the taint of `x` as it is, but `*x` is another place.
             AstNodeKind::AugAssign if let &[place] = self.ast.child_ids(id) => {
+                if let Some(dst) = self.lower_lval(place)
+                    && self.addr_of.contains_key(&dst.base)
+                {
+                    self.push_step(id, dst);
+                }
                 self.lower_expr(place)
             }
             AstNodeKind::Assign | AstNodeKind::AugAssign => self

@@ -1,11 +1,11 @@
 //! Which variable a pointer of a C function points to, at each place of its finished control-flow
 //! graph.
 
-use crate::c_family::{is_unary, joined};
+use crate::c_family::{is_declaration, is_unary, joined};
 use crate::chain::subtree;
 use octo_core::{
-    AstNodeId, AstNodeKind, BasicBlockId, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, Lval,
-    LvalOffset, NormalizedAst, Rval, RvalKind, VarBase,
+    AstNodeId, AstNodeKind, FunctionCfg, IlInstr, IlInstrKind, IlNodeId, Lval, LvalOffset,
+    NormalizedAst, Rval, RvalKind, VarBase,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,17 +24,16 @@ pub(crate) fn keep_if_uncertain(
         return;
     }
     let mut uncertain = FxHashSet::default();
-    let at_start = Pointers::at_start(ast, cfg);
-    for (block, pointers) in cfg.blocks.iter().zip(at_start) {
+    let function = Function::new(ast, writes);
+    for (block, pointers) in cfg.blocks.iter().zip(function.pointers_at_start(cfg)) {
         let Some(mut pointers) = pointers else {
             continue;
         };
         for instr in &block.instrs {
-            let mut through = writes.get(&instr.id).into_iter().flatten();
-            if !through.all(|pair| pointers.is_known(pair)) {
+            if writes.contains_key(&instr.id) && !function.is_sure(instr, &pointers) {
                 uncertain.insert(instr.id);
             }
-            pointers.follow(ast, instr);
+            function.follow(instr, &mut pointers);
         }
     }
     for instr in cfg.blocks.iter_mut().flat_map(|block| &mut block.instrs) {
@@ -57,7 +56,7 @@ struct Target<'a> {
 }
 
 impl<'a> Target<'a> {
-    /// The `x` of the value `&x`.
+    /// The `x` of the value `&x`. Not known for `&*p`, which goes to where `p` may point.
     fn of(ast: &NormalizedAst, value: &'a Rval) -> Option<Self> {
         let address = value.origin_ast.filter(|&id| is_unary(ast, id, "&"))?;
         let RvalKind::Unary(inner) = &value.kind else {
@@ -66,15 +65,11 @@ impl<'a> Target<'a> {
         let RvalKind::Var(place) = &inner.kind else {
             return None;
         };
-        let is_step = |id: AstNodeId| match ast.node(id).kind {
-            AstNodeKind::Attribute => ast.op_text(id).trim() == "->",
-            AstNodeKind::Subscript => true,
-            _ => is_unary(ast, id, "*"),
-        };
-        Some(Self {
+        let has_deref = |id| is_unary(ast, id, "*");
+        (!subtree(ast, address).into_iter().any(has_deref)).then(|| Self {
             base: place.base,
             offsets: &place.offsets,
-            is_behind_pointer: subtree(ast, address).into_iter().any(is_step),
+            is_behind_pointer: leads_through_pointer(ast, address),
         })
     }
 
@@ -87,81 +82,135 @@ impl<'a> Target<'a> {
     }
 }
 
-/// What holds at a place in the function.
+/// Whether the place that `id` names is found by following a pointer.
+fn leads_through_pointer(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let is_step = |id: AstNodeId| match ast.node(id).kind {
+        AstNodeKind::Attribute => ast.op_text(id).trim() == "->",
+        AstNodeKind::Subscript => true,
+        _ => is_unary(ast, id, "*"),
+    };
+    subtree(ast, id).into_iter().any(is_step)
+}
+
+/// What is known at a place in the function.
 #[derive(Clone, Default, PartialEq)]
 struct Pointers<'a> {
     targets: BTreeMap<VarBase, Target<'a>>,
-    /// The variables whose address was taken on some way to here.
+    /// The variables that other code may have the address of.
     exposed: BTreeSet<VarBase>,
 }
 
-impl<'a> Pointers<'a> {
-    /// What holds where each block starts. `None` for a block that is never reached.
-    fn at_start(ast: &NormalizedAst, cfg: &'a FunctionCfg) -> Vec<Option<Self>> {
-        let mut next: FxHashMap<BasicBlockId, Vec<BasicBlockId>> = FxHashMap::default();
-        for &(from, to, _) in &cfg.edges {
-            next.entry(from).or_default().push(to);
+struct Function<'a> {
+    ast: &'a NormalizedAst,
+    writes: &'a FollowedWrites,
+    /// The pointers that `writes` go through.
+    pointers: FxHashSet<VarBase>,
+}
+
+impl<'a> Function<'a> {
+    fn new(ast: &'a NormalizedAst, writes: &'a FollowedWrites) -> Self {
+        let pointers = writes.values().flatten().map(|&(pointer, _)| pointer);
+        Self {
+            ast,
+            writes,
+            pointers: pointers.collect(),
         }
+    }
+
+    /// What is known where each block starts. `None` for a block that is never reached.
+    fn pointers_at_start<'c>(&self, cfg: &'c FunctionCfg) -> Vec<Option<Pointers<'c>>> {
+        let mut next = vec![Vec::new(); cfg.blocks.len()];
+        for &(from, to, _) in &cfg.edges {
+            next[from.0 as usize].push(to.0 as usize);
+        }
+        let order = in_order(&next, cfg.entry.0 as usize);
         let mut at_start = vec![None; cfg.blocks.len()];
-        at_start[cfg.entry.0 as usize] = Some(Self::default());
-        let mut waiting = vec![cfg.entry];
-        while let Some(bb) = waiting.pop() {
-            let Some(mut pointers) = at_start[bb.0 as usize].clone() else {
-                continue;
-            };
-            for instr in &cfg.block(bb).instrs {
-                pointers.follow(ast, instr);
-            }
-            for &to in next.get(&bb).into_iter().flatten() {
-                let joined = match &at_start[to.0 as usize] {
-                    Some(others) => pointers.clone().joined(others),
-                    None => pointers.clone(),
+        at_start[cfg.entry.0 as usize] = Some(Pointers::default());
+        let mut is_changing = true;
+        while is_changing {
+            is_changing = false;
+            for &block in &order {
+                let Some(mut pointers) = at_start[block].clone() else {
+                    continue;
                 };
-                if at_start[to.0 as usize].as_ref() != Some(&joined) {
-                    at_start[to.0 as usize] = Some(joined);
-                    waiting.push(to);
+                for instr in &cfg.blocks[block].instrs {
+                    self.follow(instr, &mut pointers);
+                }
+                for &to in &next[block] {
+                    let met = match &at_start[to] {
+                        Some(others) => pointers.meet(others),
+                        None => pointers.clone(),
+                    };
+                    if at_start[to].as_ref() != Some(&met) {
+                        at_start[to] = Some(met);
+                        is_changing = true;
+                    }
                 }
             }
         }
         at_start
     }
 
-    /// What holds where a way with `self` and a way with `other` meet.
-    fn joined(mut self, other: &Self) -> Self {
-        self.targets
-            .retain(|pointer, target| other.targets.get(pointer) == Some(target));
-        self.exposed.extend(&other.exposed);
-        self
+    /// Whether each pointer that the write `instr` goes through surely points to where it was taken to.
+    fn is_sure(&self, instr: &IlInstr, pointers: &Pointers) -> bool {
+        let through = self.writes.get(&instr.id);
+        through.is_some_and(|through| {
+            through.iter().all(|(pointer, place)| {
+                let target = pointers.targets.get(pointer);
+                target.is_some_and(|it| it.base == place.base && it.offsets == place.offsets)
+            })
+        })
     }
 
-    /// Whether `pointer` surely points to `place`.
-    fn is_known(&self, (pointer, place): &(VarBase, Lval)) -> bool {
-        let target = self.targets.get(pointer);
-        target.is_some_and(|it| it.base == place.base && it.offsets == place.offsets)
-    }
-
-    fn follow(&mut self, ast: &NormalizedAst, instr: &'a IlInstr) {
+    fn follow<'c>(&self, instr: &'c IlInstr, pointers: &mut Pointers<'c>) {
+        let ast = self.ast;
         instr.kind.for_each_read(&mut |value, place| {
             let parent = value.origin_ast.and_then(|id| ast.node(id).parent);
             if place.offsets.is_empty() && parent.is_some_and(|parent| is_unary(ast, parent, "&")) {
-                self.exposed.insert(place.base);
+                pointers.exposed.insert(place.base);
             }
         });
         let (dst, src) = match &instr.kind {
             IlInstrKind::Assign { dst, src } => (dst, src),
-            IlInstrKind::Call(_) => return self.forget_unseen(),
-            IlInstrKind::Opaque { .. } => return self.targets.clear(),
+            IlInstrKind::Call(_) => return pointers.forget_unseen(),
+            IlInstrKind::Opaque { .. } => return pointers.targets.clear(),
         };
-        self.targets.retain(|pointer, target| {
+        let assigned = instr.origin_ast.and_then(|id| ast.child_ids(id).first());
+        let is_through_pointer = assigned.is_some_and(|&it| leads_through_pointer(ast, it));
+        let may_go_elsewhere = is_through_pointer && !self.is_sure(instr, pointers);
+        pointers.targets.retain(|pointer, target| {
             let is_assigned = *pointer == dst.base && dst.offsets.is_empty();
             !is_assigned && !target.is_moved_with(dst)
         });
-        let assigned = instr.origin_ast.and_then(|id| ast.child_ids(id).first());
-        if !dst.offsets.is_empty() || assigned.is_some_and(|&it| is_unary(ast, it, "*")) {
-            self.forget_unseen();
-        } else if let Some(target) = Target::of(ast, src) {
-            self.targets.insert(dst.base, target);
+        if may_go_elsewhere {
+            pointers.forget_unseen();
+        } else if instr.origin_ast.is_some_and(|id| is_static(ast, id)) {
+            // It has this value only in the first call.
+            pointers.exposed.insert(dst.base);
+        } else if dst.offsets.is_empty()
+            && self.pointers.contains(&dst.base)
+            && let Some(target) = Target::of(ast, src)
+        {
+            pointers.targets.insert(dst.base, target);
         }
+    }
+}
+
+/// Whether `id` gives a `static` variable its first value.
+fn is_static(ast: &NormalizedAst, id: AstNodeId) -> bool {
+    let declaration = ast.node(id).parent.filter(|&it| is_declaration(ast, it));
+    let mut words = declaration.into_iter().flat_map(|it| ast.child_ids(it));
+    words.any(|&word| ast.node_text(word) == "static")
+}
+
+impl Pointers<'_> {
+    /// What is known where a way with `self` and a way with `other` meet.
+    fn meet(&self, other: &Self) -> Self {
+        let mut both = self.clone();
+        both.targets
+            .retain(|pointer, target| other.targets.get(pointer) == Some(target));
+        both.exposed.extend(&other.exposed);
+        both
     }
 
     /// Forgets what other code, or a write through a pointer, may move without naming it.
@@ -174,4 +223,26 @@ impl<'a> Pointers<'a> {
             !is_open(pointer) && !may_lead_elsewhere
         });
     }
+}
+
+/// The blocks that can be reached from `entry`, each before those that follow it, apart from the way
+/// back in a loop. `next` has the blocks after each one.
+fn in_order(next: &[Vec<usize>], entry: usize) -> Vec<usize> {
+    let mut order = Vec::new();
+    let mut is_seen = vec![false; next.len()];
+    is_seen[entry] = true;
+    let mut open = vec![(entry, 0)];
+    while let Some((block, number)) = open.last_mut() {
+        if let Some(&to) = next[*block].get(*number) {
+            *number += 1;
+            if !std::mem::replace(&mut is_seen[to], true) {
+                open.push((to, 0));
+            }
+        } else {
+            order.push(*block);
+            open.pop();
+        }
+    }
+    order.reverse();
+    order
 }

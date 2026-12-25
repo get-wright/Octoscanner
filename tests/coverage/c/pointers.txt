@@ -149,6 +149,14 @@ int main() {
     p++;
     *p = "ok";
     sink(s.a); //~ report
+    p = &s.a;
+    *p++ = src();
+    *p = "ok";
+    sink(s.a); //~ report
+    p = &s.a;
+    for (int n = 1; n-- > 0; p++) {}
+    *p = "ok";
+    sink(s.a); //~ report
 }
 
 === field-behind-a-pointer-that-moves
@@ -179,6 +187,55 @@ int main(int argc, char **argv) {
     if (argc > 5) p = &t;
     (*p).a = "ok";
     sink(t.a); //~ report
+}
+
+=== address-taken-through-an-uncertain-pointer
+struct S { char *a; };
+int main(int argc, char **argv) {
+    struct S s = {"x"}, t = {"y"};
+    t.a = src();
+    struct S *q = &s;
+    if (argc > 5) q = &t;
+    char **p = &(*q).a;
+    *p = "ok";
+    sink(t.a); //~ report
+}
+
+=== address-of-what-a-pointer-leads-to
+struct N { char *a; struct N *next; };
+static void f(char **q, char **r) {
+    char **p = &*q;
+    q = r;
+    *p = "ok";
+    sink(*q); //~ report
+}
+static void next(struct N **l) { *l = (*l)->next; }
+static void g(struct N **l) {
+    char **p = &(*l)->a;
+    next(l);
+    *p = "ok";
+    sink((*l)->a); //~ report
+}
+int main() {
+    char *x = "x", *y = src();
+    f(&x, &y);
+    struct N b = {src(), 0}, a = {"x", &b};
+    struct N *l = &a;
+    g(&l);
+}
+
+=== static-pointer-moved-in-an-earlier-call
+static void f(void) {
+    static char *a = "a", *b = "b";
+    static char **p = &a;
+    a = src();
+    *p = "ok";
+    sink(a); //~ report
+    p = &b;
+}
+int main() {
+    f();
+    f();
 }
 
 === parameter-that-may-point-elsewhere
@@ -234,6 +291,18 @@ int main(int argc, char **argv) {
     *u = "ok";
     sink(z);
     fill((struct S *)&u);
+    x = src();
+    y = src();
+    char **v = &x, **w = &y;
+    char ***vw = &w;
+    *v = "ok";
+    *w = "ok";
+    sink(x);
+    sink(y);
+    y = src();
+    *vw = &y;
+    *w = "ok";
+    sink(y);
 }
 
 === value-read-back-through-an-uncertain-pointer
