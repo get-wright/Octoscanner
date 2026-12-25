@@ -11,7 +11,8 @@ use octo_core::{
     TaintClauseKind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use saphyr::{LoadableYamlNode, MarkedYaml, YamlData};
+use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
+use saphyr_parser::Span;
 use std::collections::BTreeSet;
 
 /// Input YAML rule source passed to [`compile_rules`].
@@ -38,6 +39,8 @@ pub struct CompiledRuleMeta {
     pub mode: RuleMode,
     pub languages: Vec<LanguageId>,
     pub metadata: Option<serde_json::Value>,
+    /// Whether the rule has a `fix` or `fix-regex`. Fixes are checked but not applied.
+    pub has_fix: bool,
     pub sources: Vec<CompiledTaintClauseMeta>,
     pub sanitizers: Vec<CompiledTaintClauseMeta>,
     pub sinks: Vec<CompiledTaintClauseMeta>,
@@ -78,6 +81,11 @@ impl CompiledRuleSet {
     /// Returns the number of compiled rules.
     pub fn rule_count(&self) -> usize {
         self.meta.len()
+    }
+
+    /// The number of rules whose `fix` or `fix-regex` is not applied.
+    pub fn rules_with_fix(&self) -> usize {
+        self.meta.iter().filter(|rule| rule.has_fix).count()
     }
 
     /// Returns read-only metadata for all compiled rules in deterministic input order.
@@ -676,6 +684,7 @@ fn compile_single_rule(
     let mut mode: RuleMode = RuleMode::Search;
     let mut languages: Vec<LanguageId> = Vec::new();
     let mut metadata: Option<serde_json::Value> = None;
+    let mut has_fix = false;
     let mut search_roots: Vec<(&str, &MarkedYaml<'_>, &MarkedYaml<'_>)> = Vec::new();
     let mut sources_node: Option<&MarkedYaml<'_>> = None;
     let mut sanitizers_node: Option<&MarkedYaml<'_>> = None;
@@ -781,6 +790,16 @@ fn compile_single_rule(
             }
             "metadata" => match yaml_to_json(v_node) {
                 Ok(val) => metadata = Some(val),
+                Err((span, msg)) => errors.push(RuleConfigError::new(
+                    RuleConfigErrorCode::RuleShape,
+                    rule_id_opt.clone(),
+                    index.location_from_span(span),
+                    index.slice_span(span),
+                    msg,
+                )),
+            },
+            "fix" | "fix-regex" => match check_fix(key, v_node) {
+                Ok(()) => has_fix = true,
                 Err((span, msg)) => errors.push(RuleConfigError::new(
                     RuleConfigErrorCode::RuleShape,
                     rule_id_opt.clone(),
@@ -982,12 +1001,49 @@ fn compile_single_rule(
             mode,
             languages,
             metadata,
+            has_fix,
             sources: sources_meta,
             sanitizers: sanitizers_meta,
             sinks: sinks_meta,
         },
         compiled_rule?,
     ))
+}
+
+/// Checks the shape of a `fix` or `fix-regex`, which is all that is done with it. Returns what is
+/// wrong and where.
+fn check_fix(key: &str, value: &MarkedYaml<'_>) -> Result<(), (Span, String)> {
+    if key == "fix" {
+        return match as_str(value) {
+            Some(_) => Ok(()),
+            None => Err((value.span, "rule field `fix` must be a string".to_string())),
+        };
+    }
+    let YamlData::Mapping(map) = &value.data else {
+        let message = "rule field `fix-regex` must be a mapping with `regex` and `replacement`";
+        return Err((value.span, message.to_string()));
+    };
+    for (key, setting) in map {
+        let name = as_str(key).unwrap_or_default();
+        let (valid, expected) = match name {
+            "regex" | "replacement" => (as_str(setting).is_some(), "a string"),
+            "count" => (
+                matches!(setting.data, YamlData::Value(Scalar::Integer(_))),
+                "an integer",
+            ),
+            _ => return Err((key.span, format!("unexpected key `{name}` in `fix-regex`"))),
+        };
+        if !valid {
+            let message = format!("`{name}` in `fix-regex` must be {expected}");
+            return Err((setting.span, message));
+        }
+    }
+    for required in ["regex", "replacement"] {
+        if !map.iter().any(|(name, _)| as_str(name) == Some(required)) {
+            return Err((value.span, format!("`fix-regex` is missing `{required}`")));
+        }
+    }
+    Ok(())
 }
 
 /// A metavariable that one formula uses both as `"$X"` (string content) and as `$X` (code).
@@ -1767,6 +1823,8 @@ fn is_supported_but_misplaced_key(key: &str) -> bool {
             | "pattern-sources"
             | "pattern-sanitizers"
             | "pattern-sinks"
+            | "fix"
+            | "fix-regex"
     )
 }
 
@@ -1786,8 +1844,6 @@ fn classify_unknown_key(key: &str) -> RuleConfigErrorCode {
         | "metavariable-name"
         | "pattern-propagators"
         | "by-side-effect"
-        | "fix"
-        | "fix-regex"
         | "paths"
         | "r2c-internal-project-depends-on"
         | "extract"

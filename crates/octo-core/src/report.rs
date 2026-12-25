@@ -184,12 +184,38 @@ impl CompletenessReport {
     }
 }
 
+/// What a report says that is neither a finding nor an incomplete event, as an id and a text.
+fn notes(report: &ScanReport) -> Vec<(&'static str, String)> {
+    let mut notes = Vec::new();
+    let fixes = report.header.rules_with_unapplied_fix;
+    if fixes > 0 {
+        notes.push(("FIXES_NOT_APPLIED", fixes_note(fixes)));
+    }
+    if let Some(skipped) = &report.completeness.lost_taint_not_checked {
+        notes.push(("LOST_TAINT_NOT_CHECKED", lost_taint_note(&skipped.flag)));
+    }
+    notes
+}
+
+/// Says that the fixes of `rules` rules are not applied.
+pub fn fixes_note(rules: usize) -> String {
+    format!("fixes are not applied. {rules} rule(s) have a `fix` or `fix-regex`.")
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 /// Metadata header emitted in versioned JSON reports (with SARIF rule descriptors excluded from JSON v1.0).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ReportHeader {
     pub tool_version: String,
     pub grammar_versions: BTreeMap<String, usize>,
     pub rule_count: usize,
+    /// How many of the rules have a `fix` or `fix-regex`. This is a note: fixes are not applied,
+    /// and nothing else in the report depends on it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rules_with_unapplied_fix: usize,
     #[serde(skip)]
     pub rules: Vec<RuleDescriptor>,
 }
@@ -576,11 +602,12 @@ pub fn render_human(
         }
     }
 
-    if let Some(skipped) = &report.completeness.lost_taint_not_checked {
-        if !report.findings.is_empty() || deg > 0 || gap > 0 {
-            writeln!(out)?;
-        }
-        writeln!(out, "Note: {}", lost_taint_note(&skipped.flag))?;
+    let notes = notes(report);
+    if !notes.is_empty() && (!report.findings.is_empty() || deg > 0 || gap > 0) {
+        writeln!(out)?;
+    }
+    for (_, text) in notes {
+        writeln!(out, "Note: {text}")?;
     }
 
     Ok(())
@@ -964,15 +991,11 @@ fn build_sarif_log<'a>(report: &'a ScanReport, verbose_incomplete: bool) -> Sari
         });
     }
 
-    if let Some(skipped) = &report.completeness.lost_taint_not_checked {
+    for (id, text) in notes(report) {
         notifications.push(SarifNotification {
-            descriptor: SarifDescriptorRef {
-                id: "LOST_TAINT_NOT_CHECKED",
-            },
+            descriptor: SarifDescriptorRef { id },
             level: "note",
-            message: SarifOwnedMessage {
-                text: lost_taint_note(&skipped.flag),
-            },
+            message: SarifOwnedMessage { text },
             locations: Vec::new(),
             associated_rule: None,
         });

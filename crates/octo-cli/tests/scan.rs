@@ -936,3 +936,94 @@ fn scan_timeout_keeps_search_findings_and_is_reported() {
     assert_eq!(rule_files(nothing), pairs(&[]));
     assert_eq!(*without, Some(3));
 }
+
+/// Three rules, two of them with a fix, and one more thing to say in a text report.
+const RULES_WITH_FIXES: &str = "\
+rules:
+  - id: with-fix
+    languages: [python]
+    severity: ERROR
+    message: m
+    pattern: load($X)
+    fix: safe_load($X)
+  - id: with-fix-by-regex
+    languages: [python]
+    severity: ERROR
+    message: m
+    pattern: read(...)
+    fix-regex:
+      regex: read
+      replacement: safe_read
+      count: 1
+  - id: without
+    languages: [python]
+    severity: ERROR
+    message: m
+    pattern: run(...)
+";
+
+#[test]
+fn a_scan_says_once_for_how_many_rules_fixes_are_not_applied() {
+    let dir = TempDir::new("fixes");
+    let with = dir.write("with.yaml", RULES_WITH_FIXES);
+    let bare = RULES_WITH_FIXES
+        .replace("    fix: safe_load($X)\n", "")
+        .replace(
+            "    fix-regex:\n      regex: read\n      replacement: safe_read\n      count: 1\n",
+            "",
+        );
+    let without = dir.write("without.yaml", &bare);
+    let bad = dir.write("bad/a.py", "load(1)\nsafe_load(1)\nread(1)\nrun(1)\n");
+    let clean = dir.write("clean/a.py", "safe_load(1)\n");
+    let scan = |rules: &Path, target: &Path, format: &str| {
+        let out = Command::new(bin())
+            .args(["scan", "--format", format, "--rules"])
+            .arg(rules)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.stderr.is_empty(), "{out:?}");
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let note = "fixes are not applied. 2 rule(s) have a `fix` or `fix-regex`.";
+
+    for (target, code) in [(&bad, 1), (&clean, 0)] {
+        let json = |rules| {
+            let (exit, out) = scan(rules, target, "json");
+            assert_eq!(exit, Some(code));
+            serde_json::from_str::<Value>(&out).unwrap()
+        };
+        let (mut fixes, no_fixes) = (json(&with), json(&without));
+        let header = fixes["header"].as_object_mut().unwrap();
+        assert_eq!(header.remove("rules_with_unapplied_fix"), Some(2.into()));
+        assert_eq!(fixes, no_fixes, "only the notice differs");
+
+        let (exit, text) = scan(&with, target, "text");
+        assert_eq!(exit, Some(code));
+        assert_eq!(text.matches(&format!("Note: {note}\n")).count(), 1);
+        assert!(!scan(&without, target, "text").1.contains("Note:"));
+
+        let (exit, sarif) = scan(&with, target, "sarif");
+        assert_eq!(exit, Some(code));
+        let sarif: Value = serde_json::from_str(&sarif).unwrap();
+        let run = &sarif["runs"][0]["invocations"][0];
+        assert_eq!(run["executionSuccessful"], true);
+        assert_eq!(
+            run["toolExecutionNotifications"],
+            serde_json::json!([{
+                "descriptor": { "id": "FIXES_NOT_APPLIED" },
+                "level": "note",
+                "message": { "text": note },
+            }])
+        );
+    }
+
+    let out = Command::new(bin())
+        .args(["validate-rules", "--rules"])
+        .arg(&with)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.ends_with(&format!("Note: {note}\n")), "{stderr}");
+}
