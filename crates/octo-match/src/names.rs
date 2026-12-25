@@ -272,16 +272,17 @@ impl RuleNames {
         };
         while let Some(formula) = formulas.pop() {
             match formula {
-                CompiledFormula::Pattern { patterns } => self.add_patterns(rule, patterns),
+                CompiledFormula::Pattern { patterns, .. } => self.add_patterns(rule, patterns),
                 CompiledFormula::Either { alternatives } => formulas.extend(alternatives),
                 CompiledFormula::Conjunction {
                     positives,
                     insides,
                     nots,
+                    not_insides,
                     ..
                 } => {
                     formulas.extend(positives);
-                    let patterns = insides.iter().chain(nots).flatten();
+                    let patterns = insides.iter().chain(nots).chain(not_insides).flatten();
                     self.add_patterns(rule, patterns);
                 }
             }

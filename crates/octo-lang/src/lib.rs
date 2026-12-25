@@ -15,6 +15,7 @@ mod chain;
 mod cpp_cfg;
 mod cpp_index;
 mod cpp_names;
+mod cpp_resolve;
 mod go_cfg;
 mod go_index;
 mod go_lower;
