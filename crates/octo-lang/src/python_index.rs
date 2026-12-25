@@ -868,11 +868,11 @@ impl<'a> CalleeNames<'a> {
         let is_own = held.other;
         let mut names = Vec::new();
         let mut seen = FxHashSet::default();
-        let mut pending = vec![(held, attributes.to_string())];
-        while let Some((held, attributes)) = pending.pop() {
+        let mut pending = vec![(held, attributes.to_string(), false)];
+        while let Some((held, attributes, is_static)) = pending.pop() {
             for &value in &held.values {
                 let function = static_function(self.ast, value);
-                let is_static = function.is_some();
+                let is_static = is_static || function.is_some();
                 let value = function.unwrap_or(value);
                 // `None` cannot be called.
                 let Some(text) = dotted_expr_name(self.ast, value) else {
@@ -881,7 +881,7 @@ impl<'a> CalleeNames<'a> {
                 if seen.len() == MAX_VALUE_NAMES {
                     return (names, true);
                 }
-                if !seen.insert((value, attributes.clone())) {
+                if !seen.insert((value, attributes.clone(), is_static)) {
                     continue;
                 }
                 let first = self.first(value);
@@ -889,7 +889,7 @@ impl<'a> CalleeNames<'a> {
                 name.is_static = is_static;
                 if let Some(held) = self.meanings.values.get(&first) {
                     name.is_own = held.other;
-                    pending.push((held, attributes_of(&name.text).to_string()));
+                    pending.push((held, attributes_of(&name.text).to_string(), is_static));
                 }
                 if name.is_own || name.meaning.is_some() {
                     names.push(name);
@@ -1735,7 +1735,13 @@ fn build_program_model_with_state_inner(
 
         for (local_ci, cls) in s.classes.iter().enumerate() {
             if let Some(&gid) = file_class_map.get(&(s.file_id, local_ci)) {
-                for (mname, &cid) in &cls.methods {
+                // By an assignment after it, unless that is `show = staticmethod(show)`.
+                let is_replaced = |name: &String| {
+                    let assigned = cls.attributes.get(name).filter(|value| !value.is_own);
+                    assigned.is_some_and(|new| new.values.iter().all(|value| value.text != *name))
+                };
+                let methods = cls.methods.iter();
+                for (mname, &cid) in methods.filter(|(name, _)| !is_replaced(name)) {
                     if let Some(&fid) = model.local_to_func.get(&(s.file_id, cid)) {
                         classes[gid.0].methods.insert(mname.clone(), fid);
                     }
@@ -1958,12 +1964,8 @@ impl Objects<'_> {
         for owner in self.owners(classes, name) {
             let owner = &self.classes[owner.0];
             if let Some(&method) = owner.methods.get(name) {
-                leads.push(Lead {
-                    text: name.to_string(),
-                    object: None,
-                    origin: Origin::Other(Other::Module),
-                    target: Some(ResolvedEntity::Method(method)),
-                });
+                let method = Some(ResolvedEntity::Method(method));
+                leads.push(Lead::new(name, Origin::Other(Other::Module), method));
                 continue;
             }
             for value in &owner.attributes[name].values {
@@ -2119,13 +2121,11 @@ fn resolve_call(
     let mut found = Vec::new();
     for callee in &callees {
         for created in &created {
-            found.push(resolve_call_site(
-                ctx,
-                call,
-                callee.as_ref(),
-                created.as_ref(),
-                resolver,
-            ));
+            let (callee, created) = (callee.as_ref(), created.as_ref());
+            match resolve_on_created(ctx, call, created, resolver) {
+                Some(mut of_object) => found.append(&mut of_object),
+                None => found.push(resolve_call_site(ctx, call, callee, created, resolver)),
+            }
         }
     }
     found.extend(inner.map(|inner| (inner, SelfArg::None)));
@@ -2216,6 +2216,33 @@ fn lost_call(
     (CallResolution::Unresolved(code), SelfArg::None)
 }
 
+/// What `MyClass().method(...)` may run, if `created` is a class of the project.
+fn resolve_on_created(
+    ctx: &CallResolveCtx<'_>,
+    call: &PyCallHint,
+    created: Option<&Lead>,
+    resolver: &mut PyResolver<'_>,
+) -> Option<Vec<(CallResolution, SelfArg)>> {
+    let method = call.method_name.as_deref()?;
+    let Some(ResolvedEntity::Class(class)) = created?.target else {
+        return None;
+    };
+    if ctx.objects.is_method(class, method) {
+        let methods = ctx.objects.methods(class, method, 0);
+        return Some(vec![(CallResolution::Resolved(methods), SelfArg::Bound)]);
+    }
+    let assigned = ctx.objects.members(&[class], method, true, resolver);
+    let targets = assigned.iter().filter_map(|lead| lead.target.as_ref());
+    let targets = targets.take(ctx.objects.max_poly);
+    let mut found: Vec<_> = targets
+        .map(|target| entity_to_call_resolution(ctx, call, target, resolver))
+        .collect();
+    // It may always be something else as well.
+    let dynamic = IncompleteCode::DynamicDispatchOrReflection;
+    found.push(lost_call(call, dynamic, resolver));
+    Some(found)
+}
+
 /// What a call runs if the name of the callee, and of what is called to get its object, stand for
 /// one thing each.
 fn resolve_call_site(
@@ -2283,23 +2310,6 @@ fn resolve_call_site(
     // 3. Module/class call `pkg.mod.func(...)` / `MyClass.method(...)`.
     if let Some(entity) = &lead.target {
         return entity_to_call_resolution(ctx, call, entity, resolver);
-    }
-
-    // `MyClass().method(...)` (temporary constructor receiver).
-    if let Some(created) = created
-        && let Some(method) = &call.method_name
-        && let Some(ResolvedEntity::Class(class)) = created.target
-    {
-        if ctx.objects.is_method(class, method) {
-            let methods = ctx.objects.methods(class, method, 0);
-            return (CallResolution::Resolved(methods), SelfArg::Bound);
-        }
-        let assigned = ctx.objects.members(&[class], method, true, resolver);
-        if let Some(entity) = assigned.into_iter().find_map(|lead| lead.target) {
-            report(call, dynamic, resolver);
-            return entity_to_call_resolution(ctx, call, &entity, resolver);
-        }
-        return lost_call(call, dynamic, resolver);
     }
 
     // 4. Method call on a locally known receiver variable (`obj.method(...)`, `self.method(...)`).

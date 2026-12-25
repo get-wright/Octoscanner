@@ -1228,3 +1228,73 @@ class Edit(View):
     check = staticmethod(check)
 def main():
     Edit().go()
+
+=== class-attribute-with-two-values-of-a-new-object
+def quiet(self, x):
+    pass
+def loud(self, x):
+    sink(x) #~ report
+def bare(x):
+    sink(x) #~ report
+class A:
+    show = quiet if quiet is None else loud
+    step = quiet if quiet is None else staticmethod(bare)
+def main():
+    A().show(src())
+    A().step(src())
+
+=== method-of-a-class-in-a-variable
+def bare(x):
+    sink(x) #~ report
+class A:
+    step = staticmethod(bare)
+    def show(self, x):
+        sink(x) #~ report
+    def both(self, x):
+        sink(self)
+        sink(x) #~ report
+    @classmethod
+    def make(cls, x):
+        return x
+step = A.step
+def main():
+    show = A.show
+    show(A(), src())
+    both = A.both
+    both("ok", src())
+    step(src())
+    make = A.make
+    sink(make(src())) #~ report
+
+=== assignment-that-replaces-a-method-of-the-same-class
+def loud(self, x):
+    sink(x) #~ report
+class A:
+    def show(self, x):
+        pass
+    show = loud
+class B:
+    show = loud
+    def show(self, x):
+        pass
+class C:
+    def step(x):
+        sink(x) #~ report
+    step = staticmethod(step)
+def main():
+    a = A()
+    show = a.show
+    show(src())
+    a.show(src())
+    B().show(src())
+    C.step(src())
+    C().step(src())
+
+=== class-attribute-that-is-static-behind-another-name
+def bare(x):
+    sink(x) #~ report
+other = bare
+class A:
+    step = staticmethod(other)
+def main():
+    A().step(src())

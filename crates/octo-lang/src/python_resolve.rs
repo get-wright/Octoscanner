@@ -182,39 +182,46 @@ impl<'a> PyResolver<'a> {
     }
 
     fn follow(&mut self, file: FileId, name: &DottedName, way: &mut Way) -> Vec<Lead> {
-        let mut leads = Vec::new();
-        for value in &name.values {
-            let mut of_value = self.follow(file, value, way);
-            if !name.text.contains('.') {
-                // `make = A.make`: a class method would be taken for a plain function.
-                let is_method = |target: &mut ResolvedEntity| {
-                    matches!(target, ResolvedEntity::ClassAttribute(..))
-                };
-                for lead in &mut of_value {
-                    lead.target.take_if(is_method);
+        let own = |resolver: &mut Self, way: &mut Way| resolver.own(file, name, way);
+        match &name.meaning {
+            Some(meaning) => self.meant(file, &name.text, meaning, name.other, own, way),
+            None => own(self, way),
+        }
+    }
+
+    /// What `name` leads to by what the file itself binds it to.
+    fn own(&mut self, file: FileId, name: &DottedName, way: &mut Way) -> Vec<Lead> {
+        let values = name.values.iter();
+        let mut leads: Vec<Lead> = values
+            .flat_map(|value| self.follow(file, value, way))
+            .collect();
+        if !name.text.contains('.') {
+            // `make = A.make` may be a class method, which gets the class as well.
+            for at in 0..leads.len() {
+                if let Some(ResolvedEntity::ClassAttribute(..)) = leads[at].target {
+                    let target = None;
+                    leads.push(Lead {
+                        target,
+                        ..leads[at].clone()
+                    });
                 }
             }
-            leads.append(&mut of_value);
         }
-        let own = |resolver: &mut Self, _: &mut Way| match name.other {
-            _ if !name.is_own => Found::new(),
-            Other::Module => resolver.defined(file, &name.text),
-            Other::Local => vec![None],
-        };
-        let lead = |target| Lead {
-            text: name.text.clone(),
-            object: name.object,
-            origin: Origin::Other(name.other),
-            target,
-        };
-        let mut of_name: Vec<Lead> = match &name.meaning {
-            Some(meaning) => self.meant(file, &name.text, meaning, name.other, own, way),
-            None => own(self, way).into_iter().map(lead).collect(),
-        };
-        if of_name.is_empty() && name.is_own {
-            of_name.push(lead(None));
+        if name.is_own {
+            let mut found = match name.other {
+                Other::Module => self.defined(file, &name.text),
+                Other::Local => Found::new(),
+            };
+            if found.is_empty() {
+                found.push(None);
+            }
+            leads.extend(found.into_iter().map(|target| Lead {
+                text: name.text.clone(),
+                object: name.object,
+                origin: Origin::Other(name.other),
+                target,
+            }));
         }
-        leads.append(&mut of_name);
         leads
     }
 
@@ -226,24 +233,16 @@ impl<'a> PyResolver<'a> {
         path: &str,
         meaning: &Meaning,
         other: Other,
-        own: impl FnOnce(&mut Self, &mut Way) -> Found,
+        own: impl FnOnce(&mut Self, &mut Way) -> Vec<Lead>,
         way: &mut Way,
     ) -> Vec<Lead> {
         let (_, attributes) = split_first(path);
         let (of_stars, is_on_every_way) = self.brought(file, path, &meaning.imports, way);
-        let with_origin = |origin| {
-            move |target| Lead {
-                text: path.to_string(),
-                object: None,
-                origin,
-                target,
-            }
-        };
+        let with_origin = |origin| move |target| Lead::new(path, origin, target);
         let mut leads = Vec::new();
         if !(meaning.replaced && is_on_every_way) {
             if meaning.own {
-                let own = own(self, way).into_iter();
-                leads.extend(own.map(with_origin(Origin::Other(other))));
+                leads = own(self, way);
             }
             for import in meaning.imports.iter().filter(|import| !import.is_star()) {
                 let imported = self.imported(file, import, attributes, &meaning.loaded, way);
@@ -444,7 +443,11 @@ impl<'a> PyResolver<'a> {
             let exports = &self.names[&file].imports;
             let is_sure = !exports.in_branch.contains(name);
             if let Some(meaning) = exports.imported.get(name) {
-                let own = |resolver: &mut Self, way: &mut Way| resolver.bound(file, path, way);
+                let own = |resolver: &mut Self, way: &mut Way| {
+                    let found = resolver.bound(file, path, way).into_iter();
+                    let origin = Origin::Other(Other::Module);
+                    found.map(|to| Lead::new(path, origin, to)).collect()
+                };
                 let leads = self.meant(file, path, meaning, Other::Module, own, way);
                 return (leads.into_iter().map(|lead| lead.target).collect(), is_sure);
             }
@@ -457,6 +460,17 @@ impl<'a> PyResolver<'a> {
             let (found, is_on_every_way) = self.brought(file, path, &exports.stars, way);
             (found, is_sure && is_on_every_way && !exports.star_in_branch)
         })
+    }
+}
+
+impl Lead {
+    pub(crate) fn new(text: &str, origin: Origin, target: Option<ResolvedEntity>) -> Self {
+        Self {
+            text: text.to_string(),
+            object: None,
+            origin,
+            target,
+        }
     }
 }
 

@@ -1883,3 +1883,21 @@ if len("ok") == 2:
     made = m.fourth
 else:
     made = str
+
+=== import-star-after-an-assignment
+--- a.py
+def loud(x):
+    sink(x)
+def left(x):
+    sink(x) #~ report
+show = loud
+keep = left
+from b import *
+def main():
+    loud("ok")
+    show(src())
+    keep(src())
+main()
+--- b.py
+def show(x):
+    pass
